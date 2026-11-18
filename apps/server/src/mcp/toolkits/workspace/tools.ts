@@ -1,0 +1,283 @@
+import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import { McpSchema, Tool, Toolkit } from "effect/ai";
+
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../../project/ProjectService.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
+import * as VcsProcess from "../../../vcs/VcsProcess.ts";
+import * as McpInvocationContext from "../../McpInvocationContext.ts";
+
+const dependencies = [
+  McpInvocationContext.McpInvocationContext,
+  ThreadManagementService.ThreadManagementService,
+  ProjectService.ProjectService,
+  ServerSettings.ServerSettingsService,
+  FileSystem.FileSystem,
+  Path.Path,
+  VcsProcess.VcsProcess,
+];
+
+const WorkspaceRoot = Schema.optional(
+  Schema.String.check(Schema.isMaxLength(1_000)).annotate({
+    description:
+      "Optional absolute workspace folder from the allow-list. When set, `path` is relative to this root instead of the default workspace.",
+  }),
+);
+
+const WorkspacePath = Schema.optional(
+  Schema.String.check(Schema.isMaxLength(1_000)).annotate({
+    description:
+      'File or directory relative to the selected workspace root (default "."). With `root`, paths are relative to that allowed folder. Paths outside the selected root are rejected.',
+  }),
+);
+
+const SearchHit = Schema.Struct({
+  file: Schema.String.annotate({ description: "Workspace-relative path of the match." }),
+  line: Schema.Int.annotate({ description: "1-based line number of the match." }),
+  column: Schema.Int.annotate({ description: "1-based character column of the match." }),
+  context: Schema.String.annotate({ description: "The full source line containing the match." }),
+  language: Schema.String.annotate({ description: "Detected language of the file." }),
+});
+
+const SearchResult = Schema.Struct({
+  total: Schema.Int.annotate({ description: "Total matches found across the scanned scope." }),
+  truncated: Schema.Boolean.annotate({
+    description: "True when hits were capped or the scan hit a size bound.",
+  }),
+  hits: Schema.Array(
+    Schema.Struct({
+      ...SearchHit.fields,
+      before: Schema.optional(
+        Schema.Array(Schema.String).annotate({
+          description: "Lines before the match, when context_lines was requested.",
+        }),
+      ),
+      after: Schema.optional(
+        Schema.Array(Schema.String).annotate({
+          description: "Lines after the match, when context_lines was requested.",
+        }),
+      ),
+    }),
+  ),
+});
+
+interface WorkspaceMapNode {
+  readonly name: string;
+  readonly path: string;
+  readonly kind: "file" | "directory";
+  readonly size?: number;
+  readonly language?: string;
+  readonly children?: ReadonlyArray<WorkspaceMapNode>;
+}
+
+const WorkspaceMapNode: Schema.Codec<WorkspaceMapNode> = Schema.Struct({
+  name: Schema.String,
+  path: Schema.String.annotate({ description: "Workspace-relative path." }),
+  kind: Schema.Literals(["file", "directory"]),
+  size: Schema.optionalKey(
+    Schema.Int.annotate({ description: "File size in bytes (files only)." }),
+  ),
+  language: Schema.optionalKey(Schema.String),
+  children: Schema.optionalKey(
+    Schema.mutable(
+      Schema.Array(Schema.suspend((): Schema.Codec<WorkspaceMapNode> => WorkspaceMapNode)),
+    ),
+  ),
+});
+
+const workspaceTool = <
+  const Name extends string,
+  Fields extends Schema.Struct.Fields,
+  Success extends Schema.Top,
+>(
+  name: Name,
+  options: {
+    readonly description: string;
+    readonly parameters: Fields;
+    readonly success: Success;
+    readonly title: string;
+  },
+) =>
+  Tool.make(name, {
+    description: options.description,
+    parameters: Schema.Struct(options.parameters),
+    success: options.success,
+    failure: OrchestratorMcpFailure,
+    failureMode: "return",
+    dependencies,
+  })
+    .annotate(Tool.Title, options.title)
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+export const WorkspaceToolkit = Toolkit.make(
+  workspaceTool("ec_ws_map", {
+    title: "Map the workspace tree",
+    description:
+      "Annotated tree of the calling thread's workspace: directories, file names, byte sizes, and detected languages. Optional `root` selects an allowed extra folder; `path` is relative to that root. Ignore rules (.gitignore/.ignore) and .git are honored. The tree is cached until the workspace changes; pass refresh to rebuild it. Read-only.",
+    parameters: {
+      root: WorkspaceRoot,
+      path: WorkspacePath,
+      depth: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(8)).annotate({
+          description: "Tree depth to return (default 4).",
+        }),
+      ),
+      refresh: Schema.optional(
+        Schema.Boolean.annotate({
+          description: "Rebuild the cached tree instead of serving it from cache.",
+        }),
+      ),
+    },
+    success: Schema.Struct({
+      root: Schema.String.annotate({ description: "Absolute workspace root." }),
+      path: Schema.String.annotate({ description: "Workspace-relative directory mapped." }),
+      truncated: Schema.Boolean.annotate({
+        description: "True when the workspace exceeded the entry cap.",
+      }),
+      totalEntries: Schema.Int,
+      tree: Schema.Array(WorkspaceMapNode),
+      roots: Schema.optional(
+        Schema.Array(
+          Schema.Struct({
+            path: Schema.String.annotate({ description: "Absolute allowed workspace root." }),
+            label: Schema.String.annotate({ description: "Short label for the root in the UI." }),
+            selected: Schema.Boolean.annotate({
+              description: "True for the root whose tree is returned in this response.",
+            }),
+          }),
+        ),
+      ),
+    }),
+  }),
+  workspaceTool("ec_ws_search", {
+    title: "Search workspace contents",
+    description:
+      "Ripgrep-style content search inside the calling thread's workspace. Optional `root` selects an allowed extra folder; `path` is relative to that root. Each hit carries file, line, column, the matching line, and the file's language. Returns at most 50 hits plus the total match count. Smart-case: an all-lowercase query matches case-insensitively. Read-only.",
+    parameters: {
+      query: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)).annotate({
+        description: "Regular expression to search for (set literal to disable regex).",
+      }),
+      root: WorkspaceRoot,
+      path: WorkspacePath,
+      literal: Schema.optional(
+        Schema.Boolean.annotate({
+          description: "Treat the query as a literal string instead of a regular expression.",
+        }),
+      ),
+      case_sensitive: Schema.optional(
+        Schema.Boolean.annotate({
+          description:
+            "Force case sensitivity on or off. Omit for ripgrep smart-case (insensitive when the query is all lowercase).",
+        }),
+      ),
+      context_lines: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(5)).annotate({
+          description: "Lines of context to include before and after each hit (default 0).",
+        }),
+      ),
+    },
+    success: SearchResult,
+  }),
+  workspaceTool("ec_ws_symbols", {
+    title: "Find symbol definitions and references",
+    description:
+      "Definitions and references in Rust and TypeScript sources inside the calling thread's workspace. Optional `root` selects an allowed extra folder; `path` is relative to that root. With `name`, returns its definitions and references; without it, lists definitions in scope. Files in other languages fall back to the same result shape as ec_ws_search. Read-only; no language server.",
+    parameters: {
+      name: Schema.optional(
+        Schema.String.check(Schema.isMaxLength(256)).annotate({
+          description:
+            "Symbol to look up. With it, definitions and references are returned for Rust/TypeScript files and search hits for other languages.",
+        }),
+      ),
+      root: WorkspaceRoot,
+      path: WorkspacePath,
+      kind: Schema.optional(
+        Schema.Literals(["definition", "reference", "all"]).annotate({
+          description: "Limit results to definitions or references (default all).",
+        }),
+      ),
+    },
+    success: Schema.Struct({
+      mode: Schema.Literals(["symbols", "search"]).annotate({
+        description: "search when no Rust or TypeScript file could be analyzed.",
+      }),
+      total: Schema.Int,
+      truncated: Schema.Boolean,
+      hits: Schema.Array(
+        Schema.Struct({
+          ...SearchHit.fields,
+          kind: Schema.Literals(["definition", "reference", "match"]),
+          name: Schema.optional(Schema.String),
+        }),
+      ),
+    }),
+  }),
+  workspaceTool("ec_ws_read", {
+    title: "Read a workspace file slice",
+    description:
+      "Read a bounded slice of a file inside the calling thread's workspace. Optional `root` selects an allowed extra folder; `path` is relative to that root. Defaults to the first 200 lines; an explicit range is capped at 500 lines. Always reports total_lines. Never writes. Paths outside the selected root are rejected.",
+    parameters: {
+      root: WorkspaceRoot,
+      path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)).annotate({
+        description: "Workspace-relative file path to read.",
+      }),
+      start_line: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
+          description: "First line to return, 1-based (default 1).",
+        }),
+      ),
+      max_lines: Schema.optional(
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(1),
+          Schema.isLessThanOrEqualTo(500),
+        ).annotate({
+          description: "Lines to return (default 200, at most 500).",
+        }),
+      ),
+    },
+    success: Schema.Struct({
+      path: Schema.String,
+      language: Schema.String,
+      sizeBytes: Schema.Int,
+      start_line: Schema.Int,
+      end_line: Schema.Int.annotate({ description: "Last line returned, inclusive." }),
+      total_lines: Schema.Int,
+      truncated: Schema.Boolean.annotate({
+        description: "True when the requested range did not cover the whole file.",
+      }),
+      content: Schema.String,
+    }),
+  }),
+  workspaceTool("ec_ws_recent", {
+    title: "List recently changed workspace files",
+    description:
+      "Files touched by the last N git commits in the calling thread's workspace (default 20 commits). Optional `root` selects an allowed extra folder. Read-only git log; no staging, commits, or config changes. Not a git repository returns an empty list.",
+    parameters: {
+      root: WorkspaceRoot,
+      commits: Schema.optional(
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(1),
+          Schema.isLessThanOrEqualTo(200),
+        ).annotate({ description: "Commits to scan back (default 20)." }),
+      ),
+    },
+    success: Schema.Struct({
+      is_repository: Schema.Boolean,
+      commits_scanned: Schema.Int,
+      truncated: Schema.Boolean,
+      files: Schema.Array(
+        Schema.Struct({
+          path: Schema.String,
+          commit: Schema.String.annotate({ description: "Newest commit touching the file." }),
+          subject: Schema.String,
+        }),
+      ),
+    }),
+  }),
+);
