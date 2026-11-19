@@ -133,7 +133,7 @@ const postBotThreadMessage = Effect.fn("environment.bot.postBotThreadMessage")(f
   const principal = yield* EnvironmentBotAuthenticatedPrincipal;
   const callerText = yield* validateBotPostText(args.payload);
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const shell = yield* threads.readShellSnapshot({ location: "active" });
+  const shell = yield* Effect.flatten(threads.readShellSnapshot({ location: "active" }));
   if (shellRowForThread(shell, args.params.threadId) === undefined) {
     return yield* failEnvironmentNotFound("thread_not_found");
   }
@@ -163,7 +163,7 @@ const postBotThreadMessage = Effect.fn("environment.bot.postBotThreadMessage")(f
 
 const listBotThreads = Effect.fn("environment.bot.listThreads")(function* () {
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const shell = yield* threads.readShellSnapshot({ location: "active" });
+  const shell = yield* Effect.flatten(threads.readShellSnapshot({ location: "active" }));
   const rows = [...shell.threads, ...shell.archivedThreads].filter(
     (thread) => thread.deletedAt === null,
   );
@@ -175,7 +175,7 @@ const readBotThread = Effect.fn("environment.bot.readThread")(function* (args: {
   readonly query: { readonly cursor?: string | undefined; readonly limit?: number | undefined };
 }) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const shell = yield* threads.readShellSnapshot({ location: "active" });
+  const shell = yield* Effect.flatten(threads.readShellSnapshot({ location: "active" }));
   const shellRow = shellRowForThread(shell, args.params.threadId);
   const snapshot = yield* threads
     .getThreadSnapshot(args.params.threadId)

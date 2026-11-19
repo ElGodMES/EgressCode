@@ -172,10 +172,12 @@ const shellThread = {
 const layerThreadManagement = () =>
   Layer.mock(ThreadManagementService.ThreadManagementService)({
     readShellSnapshot: () =>
-      Effect.succeed({
-        threads: [shellThread],
-        archivedThreads: [],
-      } as never),
+      Effect.succeed(
+        Effect.succeed({
+          threads: [shellThread],
+          archivedThreads: [],
+        } as never),
+      ),
     getThreadSnapshot: (threadId) =>
       postDispatchState.knownThreadIds.has(threadId)
         ? Effect.succeed({
