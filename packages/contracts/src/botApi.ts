@@ -19,8 +19,8 @@ export const BotCredentialRecord = Schema.Struct({
   name: TrimmedNonEmptyString,
   scope: BotCredentialScope,
   digest: TrimmedNonEmptyString,
-  createdAt: Schema.DateTimeUtc,
-  revokedAt: Schema.NullOr(Schema.DateTimeUtc),
+  createdAt: Schema.DateTimeUtcFromString,
+  revokedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
 });
 export type BotCredentialRecord = typeof BotCredentialRecord.Type;
 
@@ -35,7 +35,7 @@ export const BotCredentialMintResult = Schema.Struct({
   name: TrimmedNonEmptyString,
   scope: BotCredentialScope,
   token: TrimmedNonEmptyString,
-  createdAt: Schema.DateTimeUtc,
+  createdAt: Schema.DateTimeUtcFromString,
 });
 export type BotCredentialMintResult = typeof BotCredentialMintResult.Type;
 
@@ -53,8 +53,8 @@ export const BotCredentialListEntry = Schema.Struct({
   id: BotCredentialId,
   name: TrimmedNonEmptyString,
   scope: BotCredentialScope,
-  createdAt: Schema.DateTimeUtc,
-  revokedAt: Schema.NullOr(Schema.DateTimeUtc),
+  createdAt: Schema.DateTimeUtcFromString,
+  revokedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
 });
 export type BotCredentialListEntry = typeof BotCredentialListEntry.Type;
 

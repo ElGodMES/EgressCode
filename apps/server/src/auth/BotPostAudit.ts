@@ -63,7 +63,7 @@ const make = Effect.gen(function* () {
       .split("\n")
       .map((line) => line.trim())
       .filter((line) => line.length > 0)
-      .map((line) => decodeLine(line));
+      .map((line) => decodeLine(JSON.parse(line)));
     yield* SynchronizedRef.set(linesRef, lines);
   });
 

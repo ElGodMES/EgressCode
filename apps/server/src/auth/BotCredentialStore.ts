@@ -117,7 +117,7 @@ const make = Effect.gen(function* () {
       name: input.name,
       scope: input.scope,
       digest,
-      createdAt,
+      createdAt: DateTime.formatIso(createdAt),
       revokedAt: null,
     });
     yield* Ref.update(recordsRef, (records) => [...records, record]);
@@ -199,7 +199,7 @@ export const layerMemory = Layer.effect(
         name: input.name,
         scope: input.scope,
         digest,
-        createdAt,
+        createdAt: DateTime.formatIso(createdAt),
         revokedAt: null,
       });
       yield* Ref.update(recordsRef, (records) => [...records, record]);
