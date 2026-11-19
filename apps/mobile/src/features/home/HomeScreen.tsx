@@ -13,10 +13,10 @@ import { THREAD_LIST_ROW_LAYOUT } from "../threads/threadListAnimations";
 import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
-import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
-import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
+} from "@egresscode/client-runtime/state/shell";
+import { pickableProjectGroups } from "@egresscode/client-runtime/state/project-grouping";
+import { threadSearchMatchKey } from "@egresscode/client-runtime/state/thread-search";
+import { type EnvironmentId, type SidebarProjectGroupingMode } from "@egresscode/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import {
   use,

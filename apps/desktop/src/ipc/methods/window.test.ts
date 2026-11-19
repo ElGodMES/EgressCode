@@ -1,10 +1,10 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type { ManagedPolicyLimits } from "@t3tools/contracts";
-import { EDITORS, REMOTE_CAPABLE_EDITOR_IDS } from "@t3tools/contracts";
-import { resolveEditorCommand } from "@t3tools/shared/editor";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import { ManagedPolicyFileError } from "@t3tools/shared/managedPolicyFile";
+import type { ManagedPolicyLimits } from "@egresscode/contracts";
+import { EDITORS, REMOTE_CAPABLE_EDITOR_IDS } from "@egresscode/contracts";
+import { resolveEditorCommand } from "@egresscode/shared/editor";
+import * as HostProcess from "@egresscode/shared/HostProcess";
+import { ManagedPolicyFileError } from "@egresscode/shared/managedPolicyFile";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Effect from "effect/Effect";

@@ -1,5 +1,9 @@
-import { type EnvironmentId, EC_PROJECT_FILE_NAME, type T3ProjectFile } from "@t3tools/contracts";
-import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
+import {
+  type EnvironmentId,
+  EC_PROJECT_FILE_NAME,
+  type T3ProjectFile,
+} from "@egresscode/contracts";
+import { parseT3ProjectFile } from "@egresscode/shared/t3ProjectFile";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useMessages } from "gt-react";

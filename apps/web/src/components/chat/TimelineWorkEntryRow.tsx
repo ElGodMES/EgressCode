@@ -5,27 +5,27 @@ import {
   getQuestionAnswerText,
   getQuestionTextPreview,
   hasQuestionAnswer,
-} from "@t3tools/client-runtime/work-log/user-input";
+} from "@egresscode/client-runtime/work-log/user-input";
 import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type EnvironmentId,
   ThreadId,
-} from "@t3tools/contracts";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+} from "@egresscode/contracts";
+import { scopeThreadRef } from "@egresscode/client-runtime/environment";
 import { Link } from "@tanstack/react-router";
-import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
+import { notificationChildThreadId } from "@egresscode/client-runtime/state/thread-execution";
 import {
   resolveViewedImageAsset,
   resolveWorkEntryToolPresentation,
   toolGroupAction,
   workEntryViewedImagePath,
-} from "@t3tools/client-runtime/work-log/presentation";
-import { t3ToolResultIndicatesFailure } from "@t3tools/client-runtime/t3ToolSummary";
+} from "@egresscode/client-runtime/work-log/presentation";
+import { ecToolResultIndicatesFailure } from "@egresscode/client-runtime/ecToolSummary";
 import {
   turnItemHasDetail,
   turnItemNeedsDetailFetch,
-} from "@t3tools/client-runtime/work-log/item-detail";
-import { claudeSkillInvocation } from "@t3tools/shared/toolActivity";
+} from "@egresscode/client-runtime/work-log/item-detail";
+import { claudeSkillInvocation } from "@egresscode/shared/toolActivity";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { memo, use, useState, type KeyboardEvent } from "react";
 import {
@@ -93,7 +93,7 @@ function threadReadStatus(
 ): ThreadReadStatus | null {
   const payload = entry.structuredPayload;
   if (payload?.type !== "dynamic_tool") return null;
-  if (t3ToolResultIndicatesFailure(payload.output)) return "failed";
+  if (ecToolResultIndicatesFailure(payload.output)) return "failed";
   for (const resolver of [resolve, undefined]) {
     for (const status of THREAD_READ_STATUSES) {
       const presentation = resolveWorkEntryToolPresentation(
@@ -699,7 +699,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
 function QuestionAnswerHistory({
   answer,
 }: {
-  answer: import("@t3tools/contracts").UserInputAttachmentAnswerPayload;
+  answer: import("@egresscode/contracts").UserInputAttachmentAnswerPayload;
 }) {
   const { activeThreadEnvironmentId } = use(TimelineRowCtx);
   const attachments = Object.values(answer.attachmentsByQuestionId).flat();

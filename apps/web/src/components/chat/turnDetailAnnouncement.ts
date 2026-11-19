@@ -1,4 +1,4 @@
-import type { RunId, ScreenReaderAnnouncements } from "@t3tools/contracts";
+import type { RunId, ScreenReaderAnnouncements } from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
 
 import type { TimelineEntry, WorkLogEntry } from "../../session-logic";

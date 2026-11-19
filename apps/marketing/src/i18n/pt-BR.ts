@@ -2,13 +2,14 @@ import type { Messages } from "./en";
 
 export const ptBR: Messages = {
   layout: {
-    defaultTitle: "T3 Code",
-    defaultDescription: "T3 Code. O painel de controle open source para agentes de programação.",
+    defaultTitle: "Egress Code",
+    defaultDescription:
+      "Egress Code. O painel de controle open source para agentes de programação.",
     socialImageAlt:
-      "T3 Code: o painel de controle open source para agentes de programação, com Claude Code, Codex, Cursor, OpenCode, Grok e Antigravity.",
-    homeLabel: "Página inicial do T3 Code",
+      "Egress Code: o painel de controle open source para agentes de programação, com Claude Code, Codex, Cursor, OpenCode, Grok e Antigravity.",
+    homeLabel: "Página inicial do Egress Code",
     download: "Baixar",
-    starsLabel: "Dê uma estrela ao T3 Code no GitHub, {stars} estrelas",
+    starsLabel: "Dê uma estrela ao Egress Code no GitHub, {stars} estrelas",
     githubStars: "{stars} estrelas no GitHub",
     language: "Idioma",
     mitLicensed: "Licença MIT",
@@ -19,8 +20,8 @@ export const ptBR: Messages = {
     security: "Segurança",
   },
   home: {
-    title: "T3 Code | O painel de controle open source para agentes de programação",
-    description: "T3 Code. O painel de controle open source para agentes de programação.",
+    title: "Egress Code | O painel de controle open source para agentes de programação",
+    description: "Egress Code. O painel de controle open source para agentes de programação.",
     heroTitle: ["O painel de controle", "open source para", "agentes de código."],
     heroSub:
       "Orquestre Claude Code, Codex, Antigravity, OpenCode, Cursor e Grok em um só lugar. Use a sua própria assinatura. Faça um fork do projeto inteiro.",
@@ -32,14 +33,14 @@ export const ptBR: Messages = {
     sourceLink: "Roube nosso código (legalmente)",
     alsoOnPhone: "Também no seu celular:",
     screenshotAlt:
-      "T3 Code executando subagentes do Claude, Codex, Muse e Gemini em uma mesma thread",
+      "Egress Code executando subagentes do Claude, Codex, Muse e Gemini em uma mesma thread",
     endorsementsTitle: "Tolerado por mais de {users} devs",
     endorsementsSub: "Alguns até tuitaram sobre isso.",
     endorsementsLabel: "Depoimentos de desenvolvedores",
     readPost: "Ler o post de {handle} no X",
     harnessTitle: "Traga sua própria assinatura",
     harnessBody:
-      "O T3 Code não revende tokens. Conecte Claude Code, Codex, Antigravity, OpenCode, Cursor ou Grok com as credenciais que você já tem. Nós orquestramos, você mantém seu plano.",
+      "O Egress Code não revende tokens. Conecte Claude Code, Codex, Antigravity, OpenCode, Cursor ou Grok com as credenciais que você já tem. Nós orquestramos, você mantém seu plano.",
     googleSignIn: "Login com Google",
     harnessPoints: [
       "Sem revenda de chaves. Sem limite de cota.",
@@ -47,7 +48,7 @@ export const ptBR: Messages = {
       "Novos agentes toda semana.",
     ],
     gitVisualLabel:
-      "Ilustração do fluxo de Git no T3 Code: revisar um diff, fazer commit e push das alterações e abrir um pull request.",
+      "Ilustração do fluxo de Git no Egress Code: revisar um diff, fazer commit e push das alterações e abrir um pull request.",
     prReady: "Pronto",
     prCommits: "3 commits",
     viewDiff: "Ver diff",
@@ -76,15 +77,15 @@ export const ptBR: Messages = {
     browseSource: "Ver o código",
     ctaTitle: "Seus agentes merecem mais do que um terminal.",
     ctaSub:
-      "O T3 Code é gratuito, open source e rápido. Instale, conecte a assinatura que você já tem e deixe seus agentes trabalharem.",
+      "O Egress Code é gratuito, open source e rápido. Instale, conecte a assinatura que você já tem e deixe seus agentes trabalharem.",
     otherPlatforms: "Outras plataformas",
   },
   download: {
-    title: "Baixe o T3 Code para macOS, Windows e Linux | T3 Code",
+    title: "Baixe o Egress Code para macOS, Windows e Linux | Egress Code",
     description:
-      "Baixe o app oficial de desktop do T3 Code para macOS, Windows ou Linux, ou os apps para iOS e Android. t3.codes é o único site oficial de download.",
+      "Baixe o app oficial de desktop do Egress Code para macOS, Windows ou Linux, ou os apps para iOS e Android. github.com/ElGodMES/EgressCode é o único site oficial de download.",
     breadcrumb: "Baixar",
-    heading: "Baixar o T3 Code",
+    heading: "Baixar o Egress Code",
     channelLabel: "Canal de versões",
     stable: "Estável",
     nightly: "Nightly",

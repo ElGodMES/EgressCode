@@ -1,15 +1,15 @@
-import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { errorDisplayMessage } from "@egresscode/client-runtime/errors";
 import { AsyncResult } from "effect/reactivity";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtomRefresh } from "@effect/atom-react";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { squashAtomCommandFailure } from "@egresscode/client-runtime/state/runtime";
+import { sourceControlClients } from "@egresscode/client-runtime/source-control-clients";
 import { changeRequestTermKind } from "../../lib/changeRequestTerm";
 import type {
   PullRequestAction,
   PullRequestDetail,
   PullRequestUpdateMethod,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import { useGT, useMessages } from "gt-react-native";
 import { useRef, useState } from "react";
 import { composerPullRequests } from "../../state/pull-requests";

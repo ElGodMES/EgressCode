@@ -1,12 +1,12 @@
-import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-model-mentions";
-import type { AssistantCitation } from "@t3tools/contracts";
-import { collectAssistantCitations } from "@t3tools/shared/assistantCitations";
-import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import { collectComposerModelMentions } from "@egresscode/client-runtime/composer-model-mentions";
+import type { AssistantCitation } from "@egresscode/contracts";
+import { collectAssistantCitations } from "@egresscode/shared/assistantCitations";
+import { collectComposerContextReferences } from "@egresscode/shared/composerContextReferences";
 import {
   collectComposerInlineTokens,
   composerMathRanges,
   type ComposerInlineToken,
-} from "@t3tools/shared/composerInlineTokens";
+} from "@egresscode/shared/composerInlineTokens";
 
 export type ComposerPromptSegment =
   | {

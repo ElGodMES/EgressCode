@@ -7,19 +7,19 @@ import {
   managedRelaySessionAtom,
   readManagedRelaySnapshotState,
   unlinkManagedRelayT3Chat,
-} from "@t3tools/client-runtime/relay";
+} from "@egresscode/client-runtime/relay";
 import {
   createAtomCommandScheduler,
   createRuntimeCommand,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@egresscode/client-runtime/state/runtime";
 import {
   DEFAULT_MANAGED_TUNNEL_LIMIT,
   T3CHAT_PLAN_TUNNEL_LIMITS,
   type RelayClientDeviceRecord,
   type RelayClientEnvironmentRecord,
   type RelayT3ChatLinkResponse,
-} from "@t3tools/contracts/relay";
-import type { EnvironmentId } from "@t3tools/contracts";
+} from "@egresscode/contracts/relay";
+import type { EnvironmentId } from "@egresscode/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

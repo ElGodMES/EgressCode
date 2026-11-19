@@ -1,8 +1,8 @@
 import {
   nodeProcessRuntimeAttributes,
   processServiceInstanceId,
-} from "@t3tools/shared/observability";
-import * as RelayTracing from "@t3tools/shared/relayTracing";
+} from "@egresscode/shared/observability";
+import * as RelayTracing from "@egresscode/shared/relayTracing";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 

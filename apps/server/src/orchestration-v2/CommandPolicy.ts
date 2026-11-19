@@ -9,8 +9,8 @@ import {
   OrchestrationV2ThreadProjection,
   ProviderInstanceId,
   ThreadId,
-} from "@t3tools/contracts";
-import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
+} from "@egresscode/contracts";
+import { latestExecutedRun } from "@egresscode/shared/orchestrationV2ThreadError";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -62,7 +62,7 @@ type MessageDispatchMode = Extract<
 export function isNativeMaintenanceCommand(message: {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
-  readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
+  readonly context?: import("@egresscode/contracts").OrchestrationMessageContext | undefined;
 }): boolean {
   return (
     message.attachments.length === 0 &&

@@ -1,4 +1,4 @@
-import { parseFileUrlHref, resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
+import { parseFileUrlHref, resolvePathLinkTarget } from "@egresscode/shared/fileLinks";
 import { isMacPlatform } from "./lib/utils";
 
 export type TerminalLinkKind = "url" | "path";

@@ -16,9 +16,9 @@ import type {
   IssueReaction,
   IssueReactionContent,
   IssueState,
-} from "@t3tools/contracts";
-import { decodeJsonResult } from "@t3tools/shared/schemaJson";
-import type { TrackerIssueSummary } from "@t3tools/source-control-core/server/IssueTracker";
+} from "@egresscode/contracts";
+import { decodeJsonResult } from "@egresscode/shared/schemaJson";
+import type { TrackerIssueSummary } from "@egresscode/source-control-core/server/IssueTracker";
 
 /** Lowercased names of the states a project treats as finished, read by `closedStateNames`. */
 export type ClosedStates = ReadonlySet<string>;

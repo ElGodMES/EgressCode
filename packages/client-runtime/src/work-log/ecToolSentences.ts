@@ -2,19 +2,19 @@ import { msg } from "gt-i18n";
 
 /**
  * Whole sentences for each T3 MCP tool row, keyed by the tool's labels from
- * `@t3tools/shared/t3McpToolPresentation`. Resolve with `{ status }`, and for
+ * `@egresscode/shared/t3McpToolPresentation`. Resolve with `{ status }`, and for
  * `changeRequest` also `{ changeRequest, number }`.
  */
-export interface T3ToolSentence {
+export interface EcToolSentence {
   readonly detail: string;
   readonly changeRequest?: string;
 }
 
-export function t3ToolSentence(labels: ReadonlyArray<string>): T3ToolSentence | undefined {
+export function ecToolSentence(labels: ReadonlyArray<string>): EcToolSentence | undefined {
   return EC_TOOL_SENTENCES.get(labels.join("\n"));
 }
 
-const EC_TOOL_SENTENCES: ReadonlyMap<string, T3ToolSentence> = new Map<string, T3ToolSentence>([
+const EC_TOOL_SENTENCES: ReadonlyMap<string, EcToolSentence> = new Map<string, EcToolSentence>([
   [
     "Link\nLinking\nLinked\na pull request",
     {

@@ -4,8 +4,13 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { test as base } from "@e2e-dev/web";
 import { expect } from "e2e";
-import { CommandId, EnvironmentHttpApi, type ProjectMutation, ProjectId } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  CommandId,
+  EnvironmentHttpApi,
+  type ProjectMutation,
+  ProjectId,
+} from "@egresscode/contracts";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

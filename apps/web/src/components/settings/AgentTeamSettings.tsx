@@ -7,8 +7,8 @@ import {
   type ProviderInstanceId,
   type ServerProvider,
   type UnifiedSettings,
-} from "@t3tools/contracts";
-import { pickModelSelection } from "@t3tools/shared/model";
+} from "@egresscode/contracts";
+import { pickModelSelection } from "@egresscode/shared/model";
 import { useNavigate } from "@tanstack/react-router";
 import { PlusIcon, XIcon } from "lucide-react";
 

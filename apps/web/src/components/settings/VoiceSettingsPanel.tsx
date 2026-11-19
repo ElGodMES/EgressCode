@@ -1,4 +1,4 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { thrownErrorMessage } from "@egresscode/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import {
   cancelEnvironmentSpeechModelDownload,
@@ -10,9 +10,9 @@ import {
   selectEnvironmentSpeechModel,
   updateEnvironmentSpeechAcceleration,
   updateEnvironmentSpeechModelUnloadTimeout,
-} from "@t3tools/client-runtime/voice-input";
-import type { PreparedConnection } from "@t3tools/client-runtime/connection";
-import { openRouterIcon } from "@t3tools/client-runtime/provider-clients";
+} from "@egresscode/client-runtime/voice-input";
+import type { PreparedConnection } from "@egresscode/client-runtime/connection";
+import { openRouterIcon } from "@egresscode/client-runtime/provider-clients";
 import {
   AuthFilesystemReadScope,
   AuthSettingsWriteScope,
@@ -29,14 +29,14 @@ import {
   type SpeechCustomWords,
   type SpeechModelUnloadTimeout,
   type VoiceShortcutMode,
-} from "@t3tools/contracts";
-import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
-import { resolveSpeechPostProcessingModelSelection } from "@t3tools/shared/serverSettings";
+} from "@egresscode/contracts";
+import { createModelSelection, pickModelSelection } from "@egresscode/shared/model";
+import { resolveSpeechPostProcessingModelSelection } from "@egresscode/shared/serverSettings";
 import {
   cloudSpeechLanguages,
   recommendSpeechModels,
   type SpeechRecommendationRole,
-} from "@t3tools/shared/speech";
+} from "@egresscode/shared/speech";
 import {
   ArrowDownUpIcon,
   AudioLinesIcon,

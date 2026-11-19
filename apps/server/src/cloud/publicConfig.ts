@@ -2,10 +2,10 @@ import {
   connectLoopbackRedirectUri,
   CONNECT_OAUTH_SCOPES,
   DEFAULT_HOSTED_APP_URL,
-} from "@t3tools/shared/connectAuth";
-import { clerkFrontendApiUrlFromPublishableKey } from "@t3tools/shared/relayAuth";
-import { isRelayTracingEnabled } from "@t3tools/shared/otelEnvironment";
-import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+} from "@egresscode/shared/connectAuth";
+import { clerkFrontendApiUrlFromPublishableKey } from "@egresscode/shared/relayAuth";
+import { isRelayTracingEnabled } from "@egresscode/shared/otelEnvironment";
+import { normalizeSecureRelayUrl } from "@egresscode/shared/relayUrl";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -115,11 +115,11 @@ export const hostedAppUrlConfig = makePublicValueConfig(
   DEFAULT_HOSTED_APP_URL,
 ).pipe(Config.mapEffect(validateHostedAppUrl));
 
-const NIGHTLY_HOSTED_APP_URL = "https://nightly.app.t3.codes";
+const NIGHTLY_HOSTED_APP_URL = "https://github.com/ElGodMES/EgressCode";
 
 /**
  * Where agent sign-ins on the T3 Connect address are approved. A nightly build defaults to the
- * nightly hosted app, which ships the same approval page; app.t3.codes serves stable.
+ * nightly hosted app, which ships the same approval page; github.com/ElGodMES/EgressCode serves stable.
  */
 export const agentApprovalAppUrlConfig = makePublicValueConfig(
   "ECCODE_HOSTED_APP_URL",

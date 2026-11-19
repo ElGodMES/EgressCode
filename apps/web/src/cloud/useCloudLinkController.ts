@@ -1,13 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useAuth } from "@clerk/react";
-import { findErrorTraceId, thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { AuthRelayReadScope, AuthRelayWriteScope, type EnvironmentId } from "@t3tools/contracts";
-import { ManagedRelay } from "@t3tools/client-runtime/relay";
+import { findErrorTraceId, thrownErrorMessage } from "@egresscode/client-runtime/errors";
+import { AuthRelayReadScope, AuthRelayWriteScope, type EnvironmentId } from "@egresscode/contracts";
+import { ManagedRelay } from "@egresscode/client-runtime/relay";
 import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@egresscode/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
 import { useState } from "react";
 import { msg } from "gt-react";

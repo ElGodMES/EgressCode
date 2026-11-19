@@ -1,10 +1,10 @@
-import { createAttachmentEnvironmentAtoms } from "@t3tools/client-runtime/state/attachments";
-import type { AtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { createAttachmentEnvironmentAtoms } from "@egresscode/client-runtime/state/attachments";
+import type { AtomCommand } from "@egresscode/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
   EnvironmentAuthorizationError,
   type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import * as Cause from "effect/Cause";
 import { msg } from "gt-react-native";
 import { m } from "../i18n/messages";

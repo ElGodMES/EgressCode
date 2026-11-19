@@ -5,7 +5,7 @@ import {
   retainedTerminalHistory,
   TerminalSessionSnapshot,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 
 import {
   applyTerminalAttachStreamEvent,

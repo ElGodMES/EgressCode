@@ -4,7 +4,7 @@ import * as NodeHttp from "node:http";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import type { InteractionUpdate } from "@cursor/sdk";
-import { toolOutputImages } from "@t3tools/shared/toolOutput";
+import { toolOutputImages } from "@egresscode/shared/toolOutput";
 import {
   CheckpointId,
   EnvironmentId,
@@ -17,15 +17,15 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as ChildProcess from "effect/process/ChildProcess";
-import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import { spawnAndCollect } from "@egresscode/provider-core/server/snapshotProbe";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -33,12 +33,12 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import { vi } from "vite-plus/test";
 
-import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
-import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { symlinksSupported } from "@egresscode/shared/testing/symlinks";
+import * as TestProviderHost from "@egresscode/provider-testing/TestProviderHost";
+import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
+import { makeProviderFailure } from "@egresscode/provider-core/server/failure";
 import {
   cursorMcpServers,
   cursorRuntimeAgentPolicy,
@@ -897,8 +897,8 @@ describe("CursorAdapterV2", () => {
           lastProviderTurn = providerTurn.providerTurn;
         const sent = sentMessages.at(-1)!;
         return {
-          orchestration: sent.includes("## T3 Code orchestration"),
-          devices: sent.includes("## T3 Code devices"),
+          orchestration: sent.includes("## Egress Code orchestration"),
+          devices: sent.includes("## Egress Code devices"),
         };
       });
       const told = (orchestration: boolean, devices: boolean) => ({ orchestration, devices });
@@ -2545,7 +2545,7 @@ describe("CursorAdapterV2", () => {
     };
 
     assert.deepEqual(cursorMcpServers(mcpSession), {
-      "t3-code": {
+      eccode: {
         type: "http",
         url: "http://127.0.0.1:43123/mcp",
         headers: {

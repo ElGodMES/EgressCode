@@ -24,9 +24,9 @@ import {
   injectMcpAppCookieBootstrap,
   injectMcpAppThemeBootstrap,
   MCP_APP_MAX_HTML_BYTES,
-} from "@t3tools/shared/mcpApp";
-import { ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts";
-import { FILE_PREVIEW_SCROLL_SCRIPT } from "@t3tools/shared/htmlRender";
+} from "@egresscode/shared/mcpApp";
+import { ORCHESTRATION_PROTOCOL_HEADER } from "@egresscode/contracts";
+import { FILE_PREVIEW_SCROLL_SCRIPT } from "@egresscode/shared/htmlRender";
 
 import * as ServerConfig from "./config.ts";
 
@@ -149,7 +149,7 @@ describe("browser API CORS", () => {
         new Request("https://backend.example/api/environment", {
           method: "OPTIONS",
           headers: {
-            origin: "https://app.t3.codes",
+            origin: "https://github.com/ElGodMES/EgressCode",
             "access-control-request-method": "GET",
             "access-control-request-headers": [
               ORCHESTRATION_PROTOCOL_HEADER,

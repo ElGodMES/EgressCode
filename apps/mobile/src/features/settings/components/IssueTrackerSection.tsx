@@ -1,11 +1,11 @@
-import { issueTrackerSummary } from "@t3tools/client-runtime/state/issue-trackers";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { issueTrackerSummary } from "@egresscode/client-runtime/state/issue-trackers";
+import { squashAtomCommandFailure } from "@egresscode/client-runtime/state/runtime";
 import type {
   EnvironmentId,
   IssueTrackerConnection,
   IssueTrackerConnectionList,
   ProjectId,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { useNavigation } from "@react-navigation/native";
 import { useGT, useMessages } from "gt-react-native";

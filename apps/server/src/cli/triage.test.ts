@@ -4,8 +4,8 @@ import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { TRIAGE_PROMPT_FILE_NAME } from "@t3tools/contracts";
-import * as NetService from "@t3tools/shared/Net";
+import { TRIAGE_PROMPT_FILE_NAME } from "@egresscode/contracts";
+import * as NetService from "@egresscode/shared/Net";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

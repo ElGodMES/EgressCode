@@ -14,12 +14,12 @@ import {
   SystemSettingsPaneSchema,
   type DesktopEnvironmentBootstrap,
   type PickedThemeFile,
-} from "@t3tools/contracts";
-import { PROJECT_FAVICON_EXTENSIONS } from "@t3tools/shared/projectFavicon";
-import { resolveEditorCommand } from "@t3tools/shared/editor";
-import { withPathDirectoryListings } from "@t3tools/shared/shell";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import { isRelayTracingEnabled } from "@t3tools/shared/otelEnvironment";
+} from "@egresscode/contracts";
+import { PROJECT_FAVICON_EXTENSIONS } from "@egresscode/shared/projectFavicon";
+import { resolveEditorCommand } from "@egresscode/shared/editor";
+import { withPathDirectoryListings } from "@egresscode/shared/shell";
+import * as HostProcess from "@egresscode/shared/HostProcess";
+import { isRelayTracingEnabled } from "@egresscode/shared/otelEnvironment";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Effect from "effect/Effect";

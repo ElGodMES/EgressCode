@@ -1,4 +1,4 @@
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@egresscode/contracts";
 
 import type { IssuesSearch } from "./IssuesPage";
 

@@ -6,10 +6,10 @@ import {
   type ProviderDriverKind,
   type ResolvedKeybindingsConfig,
   MODEL_PICKER_JUMP_KEYBINDING_COMMANDS,
-} from "@t3tools/contracts";
-import { resolveSelectableModel } from "@t3tools/shared/model";
+} from "@egresscode/contracts";
+import { resolveSelectableModel } from "@egresscode/shared/model";
 import { useAtomValue } from "@effect/atom-react";
-import { formatProviderUpdateRequiredNotice } from "@t3tools/client-runtime/providerUpdateRequiredModels";
+import { formatProviderUpdateRequiredNotice } from "@egresscode/client-runtime/providerUpdateRequiredModels";
 import { useNavigate } from "@tanstack/react-router";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import {
@@ -32,7 +32,7 @@ import {
   parseModelPickerLegacySectionKey,
   parseModelPickerModelKey,
 } from "./modelPickerKeys";
-import { rankModelPickerSearch } from "@t3tools/client-runtime/model-search";
+import { rankModelPickerSearch } from "@egresscode/client-runtime/model-search";
 import {
   Combobox,
   ComboboxEmpty,
@@ -1059,7 +1059,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   aria-label={props.teamSendHeader.sendToTeamLabel}
                   disabled={props.teamSendHeader.disabled}
                   title={props.teamSendHeader.disabledTooltip ?? undefined}
-                  className={cn(props.teamSendHeader.pressed && "text-foreground")}
                   onClick={props.teamSendHeader.onToggle}
                   onKeyDown={(event) => {
                     if (event.key === " " || event.key === "Enter") {

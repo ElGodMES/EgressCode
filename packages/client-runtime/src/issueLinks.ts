@@ -1,4 +1,4 @@
-import type { IssueRef } from "@t3tools/contracts";
+import type { IssueRef } from "@egresscode/contracts";
 
 import { sourceControlClients } from "./sourceControlClients.ts";
 import type { EnvironmentProject } from "./state/shell.ts";

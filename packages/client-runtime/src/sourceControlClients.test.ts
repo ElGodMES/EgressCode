@@ -1,4 +1,4 @@
-import { ProjectId, SourceControlProviderKind } from "@t3tools/contracts";
+import { ProjectId, SourceControlProviderKind } from "@egresscode/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { appSignInTargetForRemote, sourceControlClients } from "./sourceControlClients.ts";
@@ -14,19 +14,19 @@ const kindOf = (url: string) => sourceControlClients.parseChangeRequestUrl(url)?
 
 describe("sourceControlClients.parseChangeRequestUrl", () => {
   it("reads a GitHub pull request, lower-casing the repository", () => {
-    expect(parse("https://github.com/T3Tools/T3Code/pull/123")).toEqual({
+    expect(parse("https://github.com/EgressCode/T3Code/pull/123")).toEqual({
       host: "github.com",
-      repository: "t3tools/eccode",
+      repository: "elgodmes/eccode",
       number: 123,
     });
   });
 
   it("reads a GitCafe pull request at its canonical /pull/ path and the older /pulls/ path", () => {
     for (const path of ["pull", "pulls"]) {
-      const url = `https://git.cafe/PingDotGG/T3Code/${path}/23897`;
+      const url = `https://git.cafe/ElGodMES/EgressCode/${path}/23897`;
       expect(parse(url), path).toEqual({
         host: "git.cafe",
-        repository: "pingdotgg/t3code",
+        repository: "ElGodMES/EgressCode",
         number: 23897,
       });
       expect(kindOf(url), path).toBe("gitcafe");
@@ -83,9 +83,9 @@ describe("sourceControlClients.parseChangeRequestUrl", () => {
   });
 
   it("reads a GitLab merge request on any host, nested groups and all", () => {
-    expect(parse("https://gitlab.com/t3tools/platform/eccode/-/merge_requests/42")).toEqual({
+    expect(parse("https://gitlab.com/egresscode/platform/eccode/-/merge_requests/42")).toEqual({
       host: "gitlab.com",
-      repository: "t3tools/platform/eccode",
+      repository: "egresscode/platform/eccode",
       number: 42,
     });
     expect(parse("https://code.acme.test/team/project/-/merge_requests/9")).toEqual({
@@ -152,28 +152,28 @@ describe("sourceControlClients.parseChangeRequestUrl", () => {
   });
 
   it("survives trailing segments, a trailing slash and a query string", () => {
-    expect(parse("https://github.com/t3tools/eccode/pull/123/files?w=1")).toEqual({
+    expect(parse("https://github.com/elgodmes/eccode/pull/123/files?w=1")).toEqual({
       host: "github.com",
-      repository: "t3tools/eccode",
+      repository: "elgodmes/eccode",
       number: 123,
     });
-    expect(parse("https://github.com/t3tools/eccode/pull/123/")).toEqual({
+    expect(parse("https://github.com/elgodmes/eccode/pull/123/")).toEqual({
       host: "github.com",
-      repository: "t3tools/eccode",
+      repository: "elgodmes/eccode",
       number: 123,
     });
   });
 
   it("claims nothing it cannot be sure of", () => {
     for (const link of [
-      "https://github.com/t3tools/eccode/issues/123",
-      "https://git.cafe/pingdotgg/t3code/issues/23897",
-      "https://git.cafe/pingdotgg/t3code/pull/abc",
-      "https://git.cafe/pingdotgg/t3code",
-      "https://github.com/t3tools/eccode/commit/0a1b2c3",
-      "https://github.com/t3tools/eccode",
-      "https://github.com/t3tools/eccode/pull/abc",
-      "https://gitlab.com/t3tools/eccode/-/issues/12",
+      "https://github.com/elgodmes/eccode/issues/123",
+      "https://git.cafe/ElGodMES/EgressCode/issues/23897",
+      "https://git.cafe/ElGodMES/EgressCode/pull/abc",
+      "https://git.cafe/ElGodMES/EgressCode",
+      "https://github.com/elgodmes/eccode/commit/0a1b2c3",
+      "https://github.com/elgodmes/eccode",
+      "https://github.com/elgodmes/eccode/pull/abc",
+      "https://gitlab.com/egresscode/eccode/-/issues/12",
       "https://blog.example.test/2026/updates/archive/pull/3",
       "https://scm.example.test/tfs/Collection/Project/_git/Repo",
       "https://scm.example.test/tfs/Collection/Project/pullrequest/123",
@@ -181,7 +181,7 @@ describe("sourceControlClients.parseChangeRequestUrl", () => {
       "https://scm.example.test/tfs/Collection/Project/_git/Repo/pullrequest/0",
       "https://scm.example.test/tfs/Collection/Project/_git/Repo/pullrequest/9007199254740992",
       "ftp://scm.example.test/tfs/Collection/Project/_git/Repo/pullrequest/123",
-      "javascript:alert(1)//github.com/t3tools/eccode/pull/1",
+      "javascript:alert(1)//github.com/elgodmes/eccode/pull/1",
       "not a url",
     ]) {
       expect(parse(link), link).toBeNull();
@@ -190,13 +190,13 @@ describe("sourceControlClients.parseChangeRequestUrl", () => {
 });
 
 describe("sourceControlClients.isSameChangeRequest", () => {
-  const linked = "https://github.com/pingdotgg/t3code/pull/42";
+  const linked = "https://github.com/ElGodMES/EgressCode/pull/42";
 
   it("matches the same pull request whatever its case or trailing path", () => {
     expect(
       sourceControlClients.isSameChangeRequest(
         linked,
-        "https://github.com/PingDotGG/T3Code/pull/42/files",
+        "https://github.com/ElGodMES/EgressCode/pull/42/files",
       ),
     ).toBe(true);
   });
@@ -274,7 +274,7 @@ describe("sourceControlClients.recognizeRemote", () => {
     expect(kindOfRemote("https://gitlab.github.example/o/r")).toBe("github");
     expect(kindOfRemote("https://bitbucket.gitlab.example/o/r")).toBe("gitlab");
     expect(kindOfRemote("https://bitbucket.visualstudio.com/p/_git/r")).toBe("azure-devops");
-    expect(kindOfRemote("git@git.cafe:pingdotgg/t3code.git")).toBe("gitcafe");
+    expect(kindOfRemote("git@git.cafe:ElGodMES/EgressCode.git")).toBe("gitcafe");
     expect(kindOfRemote("https://origin.cursor.com/acme/web.git")).toBe("cursor-origin");
   });
 
@@ -300,19 +300,19 @@ describe("sourceControlClients.recognizeRemote", () => {
 describe("sourceControlClients repository keys", () => {
   // Persisted as `repositoryIdentity.canonicalKey` and in thread pull request keys.
   it.each([
-    ["git@github.com:T3Tools/T3Code.git", "github.com/t3tools/eccode"],
+    ["git@github.com:EgressCode/T3Code.git", "github.com/elgodmes/eccode"],
     ["ssh://git@gitlab.company.com:2222/team/project.git", "gitlab.company.com/team/project"],
     [
-      "git@ssh.dev.azure.com:v3/T3Tools/Platform/T3Code",
-      "dev.azure.com/t3tools/platform/_git/eccode",
+      "git@ssh.dev.azure.com:v3/EgressCode/Platform/T3Code",
+      "dev.azure.com/egresscode/platform/_git/eccode",
     ],
     [
-      "T3Tools@vs-ssh.visualstudio.com:v3/T3Tools/Platform/T3Code",
-      "t3tools.visualstudio.com/platform/_git/eccode",
+      "EgressCode@vs-ssh.visualstudio.com:v3/EgressCode/Platform/T3Code",
+      "egresscode.visualstudio.com/platform/_git/eccode",
     ],
     [
-      "https://T3Tools.visualstudio.com/DefaultCollection/Platform/_git/T3Code",
-      "t3tools.visualstudio.com/defaultcollection/platform/_git/eccode",
+      "https://EgressCode.visualstudio.com/DefaultCollection/Platform/_git/T3Code",
+      "egresscode.visualstudio.com/defaultcollection/platform/_git/eccode",
     ],
     ["git@ssh.dev.azure.com:v3/o/p", "ssh.dev.azure.com/v3/o/p"],
     ["ssh.dev.azure.com/v3/o/p/r", "ssh.dev.azure.com/v3/o/p/r"],

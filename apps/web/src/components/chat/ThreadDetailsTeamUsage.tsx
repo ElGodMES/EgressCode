@@ -1,7 +1,7 @@
-import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { threadKey } from "@t3tools/client-runtime/state/entities";
-import { useLayoutEffect, useRef, useState } from "react";
+import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@egresscode/contracts";
+import { scopeThreadRef } from "@egresscode/client-runtime/environment";
+import { threadKey } from "@egresscode/client-runtime/state/entities";
+import { useLayoutEffect, useState } from "react";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { useQuietThreadProjection, useQuietThreadShells } from "../../state/entities";
@@ -23,12 +23,11 @@ function ChildUsageProbe({
   const projection = useQuietThreadProjection(threadRef);
   const totals = summarizeTurnUsage(projection?.projection.providerTurns ?? []);
   const key = threadKey(threadRef);
-  const signature = usageSignature(totals);
-  const totalsRef = useRef(totals);
-  totalsRef.current = totals;
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- reports delegate token usage to the parent aggregator when totals change
   useLayoutEffect(() => {
-    onUsage(key, totalsRef.current);
-  }, [key, onUsage, signature]);
+    onUsage(key, totals);
+  }, [key, onUsage, totals]);
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- clears delegate usage when a child probe unmounts
   useLayoutEffect(() => () => onUsage(key, null), [key, onUsage]);
   return null;
 }

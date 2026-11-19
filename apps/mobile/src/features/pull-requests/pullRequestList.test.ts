@@ -5,7 +5,7 @@ import {
   SourceControlProviderKind,
   type PullRequestListEntry,
   type PullRequestListResult,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import {
   appendPullRequestListPage,
   DEFAULT_PR_LIST_CONTROLS,
@@ -412,7 +412,7 @@ describe("pullRequestProjectChoices", () => {
     environmentId,
     title: "eccode",
     workspaceRoot: `/work/${id}`,
-    repositoryIdentity: { canonicalKey: "github.com/pingdotgg/t3code" },
+    repositoryIdentity: { canonicalKey: "github.com/ElGodMES/EgressCode" },
   });
   const projects = [project("main", laptop), project("worktree", laptop), project("main", desktop)];
   const choices = (

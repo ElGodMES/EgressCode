@@ -1,4 +1,4 @@
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { thrownErrorMessage } from "@egresscode/client-runtime/errors";
 import {
   useEffect,
   useEffectEvent,

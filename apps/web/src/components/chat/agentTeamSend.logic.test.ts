@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
-import { createModelSelection } from "@t3tools/shared/model";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
-import { DEFAULT_AGENT_ROLES, normalizeAgentRoles } from "@t3tools/contracts/settings";
+import { createModelSelection } from "@egresscode/shared/model";
+import { ProviderDriverKind, ProviderInstanceId } from "@egresscode/contracts";
+import { DEFAULT_AGENT_ROLES, normalizeAgentRoles } from "@egresscode/contracts/settings";
 import {
   agentTeamSendBlockReason,
   buildAgentTeamSendPlan,

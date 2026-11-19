@@ -1,6 +1,6 @@
 import * as NodeAssert from "node:assert/strict";
 
-import { EC_CODE_DEVICE_TOOL_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { EC_CODE_DEVICE_TOOL_INSTRUCTIONS } from "@egresscode/provider-core/server/orchestrationInstructions";
 import { describe, it } from "vite-plus/test";
 
 import {
@@ -75,7 +75,7 @@ describe("Codex device context", () => {
 
     NodeAssert.ok(tools(true).includes(EC_CODE_DEVICE_TOOL_INSTRUCTIONS));
     NodeAssert.ok(!tools(true).includes("ToolSearch"));
-    NodeAssert.ok(!tools(false).includes("## T3 Code devices"));
+    NodeAssert.ok(!tools(false).includes("## Egress Code devices"));
   });
 });
 

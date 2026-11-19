@@ -1,5 +1,5 @@
-import type { IssueCandidatesTarget } from "@t3tools/client-runtime/state/issues";
-import type { IssueInvolvement, IssueListState } from "@t3tools/contracts";
+import type { IssueCandidatesTarget } from "@egresscode/client-runtime/state/issues";
+import type { IssueInvolvement, IssueListState } from "@egresscode/contracts";
 import { LayersIcon, ListFilterIcon, TagIcon, UserIcon } from "lucide-react";
 import { T, useGT } from "gt-react";
 import { useState } from "react";

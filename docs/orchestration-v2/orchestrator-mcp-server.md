@@ -35,7 +35,7 @@ The orchestration tools share the existing authenticated HTTP MCP endpoint:
 http://127.0.0.1:<server-port>/mcp
 ```
 
-The provider-visible server key is `t3-code`. The endpoint registers both the
+The provider-visible server key is `eccode`. The endpoint registers both the
 preview toolkit and the orchestration toolkit.
 
 Before `ProviderSessionManager` opens a new V2 provider session, it asks
@@ -63,8 +63,8 @@ Codex gets T3's MCP server in each thread's `thread/start`, `thread/resume`,
 and `thread/fork` config, with the provider-session token in an
 `Authorization` header. The same server is registered twice:
 
-- `t3-code`: every tool except `ec_thread_wait` and `delegate_task`.
-- `t3-code-direct`: only `ec_thread_wait` and `delegate_task`, with
+- `eccode`: every tool except `ec_thread_wait` and `delegate_task`.
+- `eccode-direct`: only `ec_thread_wait` and `delegate_task`, with
   `omit_tools_from = ["code_mode", "deferred"]`.
 
 Code Mode yields a script after about 30 seconds, so the model polls a blocking
@@ -81,7 +81,7 @@ Claude receives an HTTP MCP server in its query options:
 ```ts
 {
   mcpServers: {
-    "t3-code": {
+    "eccode": {
       type: "http",
       url: "http://127.0.0.1:<port>/mcp",
       headers: {
@@ -239,7 +239,7 @@ inputs and results, including target options and linked-environment fields.
 import type {
   OrchestratorMcpDelegateTaskInput as DelegateTaskInput,
   OrchestratorMcpDelegateTaskResult as DelegateTaskResult,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 ```
 
 For local delegation, provider, model, runtime mode, and interaction mode inherit
@@ -327,7 +327,7 @@ optional cancellation reason.
 Creates between one and twenty ordinary top-level T3 threads:
 
 ```ts
-import type { OrchestratorMcpCreateThreadsInput as CreateThreadsInput } from "@t3tools/contracts";
+import type { OrchestratorMcpCreateThreadsInput as CreateThreadsInput } from "@egresscode/contracts";
 ```
 
 Each entry independently resolves provider, model, and modes. The new threads
@@ -396,7 +396,7 @@ know renders as a label that opens nothing. Older `t3-thread://v1/<threadId>`
 links name no environment: clients resolve them in the message's environment,
 then by a unique match in another enabled environment. An outside OAuth client,
 one that is not a linked environment, cannot render `t3-thread://` links, so it
-gets the link Copy thread copies, `https://app.t3.codes/threads/<environmentId>/<threadId>`
+gets the link Copy thread copies, `https://github.com/ElGodMES/EgressCode/threads/<environmentId>/<threadId>`
 on the server's `ECCODE_HOSTED_APP_URL`, for threads in this environment. The
 hosted app offers the desktop app, the mobile app, or itself.
 

@@ -4,7 +4,7 @@ import {
   ProviderDriverKind,
   SettingsSecretValue,
   TrimmedString,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import * as Schema from "effect/Schema";
 
 import { providerClients } from "./providerDriverMeta";

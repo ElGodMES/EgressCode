@@ -4,9 +4,9 @@ import { explorerSelectedPathForRoot, resolveFileExplorerRoots } from "./fileExp
 
 describe("resolveFileExplorerRoots", () => {
   it("returns the project root alone when no additional roots are configured", () => {
-    expect(
-      resolveFileExplorerRoots({ workspaceRoot: "/repo/app", additionalRoots: [] }),
-    ).toEqual([{ cwd: "/repo/app", label: "app", host: false }]);
+    expect(resolveFileExplorerRoots({ workspaceRoot: "/repo/app", additionalRoots: [] })).toEqual([
+      { cwd: "/repo/app", label: "app", host: false },
+    ]);
   });
 
   it("appends each additional root as a sibling host root labeled by basename", () => {
@@ -61,9 +61,7 @@ describe("explorerSelectedPathForRoot", () => {
     expect(explorerSelectedPathForRoot({ relativePath: "src/index.ts", root: primary! })).toBe(
       "src/index.ts",
     );
-    expect(
-      explorerSelectedPathForRoot({ relativePath: "src/index.ts", root: extra! }),
-    ).toBeNull();
+    expect(explorerSelectedPathForRoot({ relativePath: "src/index.ts", root: extra! })).toBeNull();
   });
 
   it("maps an absolute selection into the root containing it", () => {

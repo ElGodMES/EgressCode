@@ -5,8 +5,8 @@ import {
   type OrchestrationV2ThreadShell,
   ProviderInstanceId,
   ThreadId,
-} from "@t3tools/contracts";
-import { serializeScratchpad } from "@t3tools/shared/scratchpad";
+} from "@egresscode/contracts";
+import { serializeScratchpad } from "@egresscode/shared/scratchpad";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -304,11 +304,7 @@ it.effect(
         const teamBThreadId = ThreadId.make("thread-team-b");
         const childAThreadId = ThreadId.make("thread-team-a-child");
         const teamDir = (threadId: string) =>
-          path.join(
-            config.stateDir,
-            TEAM_SCRATCHPAD_ROOT_DIR,
-            teamScratchpadDirName(threadId),
-          );
+          path.join(config.stateDir, TEAM_SCRATCHPAD_ROOT_DIR, teamScratchpadDirName(threadId));
         const scratchpadPathA = path.join(teamDir(teamAThreadId), "scratchpad.md");
         const scratchpadPathB = path.join(teamDir(teamBThreadId), "scratchpad.md");
         const checklistPathA = path.join(teamDir(teamAThreadId), TEAM_CHECKLIST_FILE_NAME);
@@ -366,9 +362,7 @@ it.effect(
         // 2. Team B sees neither A's notes nor its checklist, nor the legacy file's.
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
-          const notesRead = yield* lastResult(
-            toolkit.handle("ec_scratchpad", { action: "read" }),
-          );
+          const notesRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(notesRead).toMatchObject({
             path: scratchpadPathB,
             exists: false,
@@ -404,9 +398,7 @@ it.effect(
         // 3. Team A's scoped read returns only its own notes and rows.
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
-          const notesRead = yield* lastResult(
-            toolkit.handle("ec_scratchpad", { action: "read" }),
-          );
+          const notesRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(notesRead).toMatchObject({
             path: scratchpadPathA,
             exists: true,
@@ -431,9 +423,7 @@ it.effect(
           expect(resultPath(childRead).startsWith(config.stateDir)).toBe(true);
           expect(resultPath(childRead).startsWith(childWorktreeRoot)).toBe(false);
 
-          const notesRead = yield* lastResult(
-            toolkit.handle("ec_scratchpad", { action: "read" }),
-          );
+          const notesRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(notesRead).toMatchObject({
             path: scratchpadPathA,
             notes: "### [Planner]\nteam a notes",

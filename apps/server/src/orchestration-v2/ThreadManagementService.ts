@@ -1,7 +1,7 @@
 import type {
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import type {
   ActiveThreadListEntry,
   ProjectionRecordField,
@@ -42,10 +42,10 @@ import {
   type ScheduledTaskId,
   ThreadId,
   type TurnItemId,
-} from "@t3tools/contracts";
-import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
-import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
-import { AgentScope } from "@t3tools/shared/AgentScope";
+} from "@egresscode/contracts";
+import { delegatedTaskProgress } from "@egresscode/provider-core/server/subagentProjection";
+import { threadTranscriptHeader } from "@egresscode/shared/threadTranscript";
+import { AgentScope } from "@egresscode/shared/AgentScope";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

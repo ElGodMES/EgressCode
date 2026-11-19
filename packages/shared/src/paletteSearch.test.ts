@@ -219,9 +219,9 @@ describe("scoreThreadSearch", () => {
     expect(
       rankTitles("eccode", [
         thread("Fix sidebar lag", { ...busy, projectTitle: "eccode", branch: "eccode/sidebar" }),
-        thread("T3 Code vs Gemini Token Volume", { projectTitle: "slophouse" }),
+        thread("Egress Code vs Gemini Token Volume", { projectTitle: "slophouse" }),
       ])[0],
-    ).toBe("T3 Code vs Gemini Token Volume");
+    ).toBe("Egress Code vs Gemini Token Volume");
   });
 
   it("matches pull request numbers, branches, and projects with every token somewhere", () => {
@@ -371,7 +371,9 @@ describe("scoreThreadSearch beyond Latin text and titles", () => {
     // Short words before a mere prefix are a coincidence.
     expect(rankTitles("inth", [thread("Show skill names in thread overview")])).toEqual([]);
     expect(rankTitles("tos", [thread("Move Client State to Server")])).toEqual([]);
-    expect(rankTitles("t3co", [thread("T3 Code vs Gemini")])).toEqual(["T3 Code vs Gemini"]);
+    expect(rankTitles("t3co", [thread("Egress Code vs Gemini")])).toEqual([
+      "Egress Code vs Gemini",
+    ]);
     expect(rankTitles('"sidebar lag"', [thread("Fix sidebar lag")])).toEqual(["Fix sidebar lag"]);
     // A pasted query with a separate accent mark matches the composed title.
     expect(rankTitles("cafe\u0301", [thread("Café menu")])).toEqual(["Café menu"]);
@@ -460,14 +462,17 @@ describe("scoreThreadSearch with heavy use and loose input", () => {
       pullRequests: [
         {
           number: 22889,
-          references: ["pingdotgg/t3code#22889", "https://github.com/pingdotgg/t3code/pull/22889"],
+          references: [
+            "ElGodMES/EgressCode#22889",
+            "https://github.com/ElGodMES/EgressCode/pull/22889",
+          ],
         },
       ],
     });
     for (const query of [
       "eccode#22889",
-      "github.com/pingdotgg/t3code/pull/22889",
-      "https://github.com/pingdotgg/t3code/pull/22889/files",
+      "github.com/ElGodMES/EgressCode/pull/22889",
+      "https://github.com/ElGodMES/EgressCode/pull/22889/files",
       "5fe6f59c",
       "beebox",
     ]) {
@@ -475,7 +480,7 @@ describe("scoreThreadSearch with heavy use and loose input", () => {
     }
     expect(scoreThreadSearch("github.com", subject, NOW)).toBeNull();
     // A number is never cut short.
-    for (const query of ["github.com/pingdotgg/t3code/pull/2288", "eccode#2288"]) {
+    for (const query of ["github.com/ElGodMES/EgressCode/pull/2288", "eccode#2288"]) {
       expect(scoreThreadSearch(foldSearchQuery(query), subject, NOW), query).toBeNull();
     }
   });

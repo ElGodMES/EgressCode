@@ -7,7 +7,7 @@ export function providerAuthReturnUrl(value: string | undefined): string | undef
     const desktop = ["eccode:", "eccode-dev:"].includes(url.protocol) && url.host === "app";
     const web =
       ["http:", "https:"].includes(url.protocol) &&
-      (isLoopbackHost(url.hostname) || url.origin === "https://app.t3.codes");
+      (isLoopbackHost(url.hostname) || url.origin === "https://github.com/ElGodMES/EgressCode");
     if (
       url.username ||
       url.password ||

@@ -27,14 +27,14 @@ import {
   xAiSubagentFinishedNotice,
   XAiAskUserQuestionRequest,
 } from "./xaiAcpExtension.ts";
-import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import * as AcpSessionRuntime from "@egresscode/provider-acp/server/AcpSessionRuntime";
 import {
   type AcpToolCallState,
   extractMcpToolCallIdentity,
   mergeToolCallState,
   parseSessionUpdateEvent,
-} from "@t3tools/provider-acp/server/runtimeModel";
-import { compactDynamicToolOutput, htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
+} from "@egresscode/provider-acp/server/runtimeModel";
+import { compactDynamicToolOutput, htmlRenderFromToolItem } from "@egresscode/shared/toolOutput";
 
 const decodeXAiAskUserQuestionRequest = Schema.decodeUnknownSync(XAiAskUserQuestionRequest);
 
@@ -383,18 +383,18 @@ describe("XAiAcpExtension", () => {
         rawOutput: {
           type: "MCP",
           tool_name: "html_render",
-          server_name: "t3-code",
+          server_name: "eccode",
           output: { OkayOutput: JSON.stringify({ htmlRender: page, message: "Shown" }) },
         },
       },
     );
     expect(extractMcpToolCallIdentity(rendered)).toEqual({
-      server: "t3-code",
+      server: "eccode",
       tool: "html_render",
     });
     expect(rendered.data.rawInput).toMatchObject({ arguments: { path: "a.html" } });
     expect(
-      htmlRenderFromToolItem({ toolName: "t3-code.html_render", output: rendered.data.rawOutput }),
+      htmlRenderFromToolItem({ toolName: "eccode.html_render", output: rendered.data.rawOutput }),
     ).toEqual(page);
 
     const failed = grokCall(

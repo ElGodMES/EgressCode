@@ -1,5 +1,5 @@
-import type { ModelSelection, ProviderInstanceId, RuntimeMode } from "@t3tools/contracts";
-import { createModelSelection } from "@t3tools/shared/model";
+import type { ModelSelection, ProviderInstanceId, RuntimeMode } from "@egresscode/contracts";
+import { createModelSelection } from "@egresscode/shared/model";
 import { type ComponentProps, memo, useId, useRef, useState } from "react";
 
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
@@ -251,9 +251,7 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
         hideCompactToggle={props.hideCompactToggle}
         keepFullHistory={props.keepFullHistory}
         onToggleKeepFullHistory={props.onToggleKeepFullHistory}
-        {...(props.submitLabelOverride
-          ? { submitLabelOverride: props.submitLabelOverride }
-          : {})}
+        {...(props.submitLabelOverride ? { submitLabelOverride: props.submitLabelOverride } : {})}
         {...(props.submitTooltipOverride
           ? { submitTooltipOverride: props.submitTooltipOverride }
           : {})}

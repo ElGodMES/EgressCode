@@ -1,6 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import { issueEventSentence, issueWriteAccess } from "@t3tools/client-runtime/issue-presentation";
-import { prependIssueComments } from "@t3tools/client-runtime/state/issues";
+import {
+  issueEventSentence,
+  issueWriteAccess,
+} from "@egresscode/client-runtime/issue-presentation";
+import { prependIssueComments } from "@egresscode/client-runtime/state/issues";
 import {
   issueAssigneeHeld,
   issueAssigneesAfterPicks,
@@ -9,10 +12,10 @@ import {
   issuePicksFor,
   issueWriteAfterPicks,
   noIssuePicks,
-} from "@t3tools/client-runtime/issue-selection";
-import { isSelected, toggleSelection } from "@t3tools/client-runtime/pull-request-selection";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import { AuthOrchestrationOperateScope, threadIssueKeysEqual } from "@t3tools/contracts";
+} from "@egresscode/client-runtime/issue-selection";
+import { isSelected, toggleSelection } from "@egresscode/client-runtime/pull-request-selection";
+import { squashAtomCommandFailure } from "@egresscode/client-runtime/state/runtime";
+import { AuthOrchestrationOperateScope, threadIssueKeysEqual } from "@egresscode/contracts";
 import type {
   EnvironmentId,
   IssueAssigneeCandidate,
@@ -26,7 +29,7 @@ import type {
   IssueRef,
   PullRequestRef,
   ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import {
   CheckIcon,
   ChevronDownIcon,

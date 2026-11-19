@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure } from "@egresscode/contracts";
 import {
   appendScratchpadNote,
   normalizeChecklistItems,
@@ -7,7 +7,7 @@ import {
   updateChecklistItem,
   type ChecklistItem,
   type ChecklistItemInput,
-} from "@t3tools/shared/scratchpad";
+} from "@egresscode/shared/scratchpad";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -51,18 +51,16 @@ const writeOrRemoveScratchpad = Effect.fn("ScratchpadHandlers.writeOrRemoveScrat
     yield* fileSystem.remove(filePath, { force: true }).pipe(Effect.ignore);
     return false;
   }
-  yield* fileSystem
-    .makeDirectory(path.dirname(filePath), { recursive: true })
-    .pipe(
-      Effect.andThen(fileSystem.writeFileString(filePath, content)),
-      Effect.mapError(
-        () =>
-          new OrchestratorMcpFailure({
-            code: "orchestration_error",
-            message: `Failed to write ${filePath}.`,
-          }),
-      ),
-    );
+  yield* fileSystem.makeDirectory(path.dirname(filePath), { recursive: true }).pipe(
+    Effect.andThen(fileSystem.writeFileString(filePath, content)),
+    Effect.mapError(
+      () =>
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: `Failed to write ${filePath}.`,
+        }),
+    ),
+  );
   return true;
 });
 

@@ -1,7 +1,7 @@
 import { PermissionChecklist, PermissionContinueButton } from "../permissions/PermissionChecklist";
 import { usePermissionStatus } from "../permissions/usePermissionStatus";
-import type { BrowserImportSource } from "@t3tools/contracts";
-import { BROWSER_IMPORT_FAILURE_COPY } from "@t3tools/contracts";
+import type { BrowserImportSource } from "@egresscode/contracts";
+import { BROWSER_IMPORT_FAILURE_COPY } from "@egresscode/contracts";
 import { ArrowDownIcon, ArrowRightIcon, CheckIcon, HardDriveIcon } from "lucide-react";
 import { useRef, useState } from "react";
 
@@ -266,9 +266,9 @@ function FullDiskAccessStep({
       <DialogHeader>
         <DialogTitle>Let Egress Code read {source.name}&rsquo;s cookies</DialogTitle>
         <DialogDescription>
-          To import cookies from {source.name}, Egress Code needs Full Disk Access. Turn it on in System
-          Settings, then come back to finish the import. You can revoke it again once the import is
-          done.
+          To import cookies from {source.name}, Egress Code needs Full Disk Access. Turn it on in
+          System Settings, then come back to finish the import. You can revoke it again once the
+          import is done.
         </DialogDescription>
       </DialogHeader>
       <DialogPanel>

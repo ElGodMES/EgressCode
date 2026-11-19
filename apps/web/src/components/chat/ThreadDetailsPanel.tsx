@@ -5,10 +5,10 @@ import type {
   ProjectScript,
   ResolvedKeybindingsConfig,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { isScratchProject } from "@t3tools/client-runtime/state/projects";
+import { scopeProjectRef } from "@egresscode/client-runtime/environment";
+import { isScratchProject } from "@egresscode/client-runtime/state/projects";
 
 import type { ComposerThreadTarget, DraftId } from "../../composerDraftStore";
 import { useT3ProjectFileScripts } from "../../hooks/useT3ProjectFileScripts";
@@ -40,13 +40,14 @@ import { useClientSettings, useEnvironmentSettings } from "../../hooks/useSettin
 import { useProject, useQuietThreadProjection, useServerConfigs } from "../../state/entities";
 import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
 import { cn } from "../../lib/utils";
-import { fileBasename } from "@t3tools/shared/path";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { fileBasename } from "@egresscode/shared/path";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { FolderIcon, SlidersHorizontalIcon } from "lucide-react";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { resolveFileExplorerRoots } from "../files/fileExplorerRoots";
 import { launchBoundWorkspaceRoot, sameWorkspaceRoot } from "./boundWorkspaceRoot";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
   THREAD_DETAILS_PANEL_LABEL_CLASS,
@@ -247,16 +248,27 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                     ) : null}
 
                     {show.root && boundRootLabel && boundRootPath ? (
-                      <div
-                        className={cn("flex items-center", THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS)}
-                        title={boundRootPath}
-                        aria-label={`Workspace root ${boundRootLabel}`}
-                      >
-                        <FolderIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
-                        <span className={cn("min-w-0 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
-                          {boundRootLabel}
-                        </span>
-                      </div>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <div
+                              className={cn(
+                                "flex items-center",
+                                THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS,
+                              )}
+                              aria-label={`Workspace root ${boundRootLabel}`}
+                            >
+                              <FolderIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+                              <span
+                                className={cn("min-w-0 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}
+                              >
+                                {boundRootLabel}
+                              </span>
+                            </div>
+                          }
+                        />
+                        <TooltipPopup side="top">{boundRootPath}</TooltipPopup>
+                      </Tooltip>
                     ) : null}
 
                     {show.openIn ? (

@@ -1,9 +1,9 @@
-import type { DpopFailureReason } from "@t3tools/contracts";
+import type { DpopFailureReason } from "@egresscode/contracts";
 import {
   T3CHAT_PLAN_TUNNEL_LIMITS,
   type RelayEnvironmentStatusResponse,
   type RelayProtectedError,
-} from "@t3tools/contracts/relay";
+} from "@egresscode/contracts/relay";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -175,7 +175,7 @@ export function relayOfflineReasonMessage(
     case "tunnel_released":
       return resolve(
         msg(
-          "Offline for a while, so its T3 Connect tunnel was removed. Start T3 Code on that computer and update it to the latest version to reconnect.",
+          "Offline for a while, so its T3 Connect tunnel was removed. Start Egress Code on that computer and update it to the latest version to reconnect.",
         ),
       );
     case undefined:

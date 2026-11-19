@@ -15,15 +15,15 @@ import {
   EnvironmentHttpUnauthorizedError,
   EnvironmentId,
   WS_METHODS,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import {
   type RelayEnvironmentLinkResponse,
   type RelayManagedEndpointProviderKind,
-} from "@t3tools/contracts/relay";
-import { EnvironmentRegistry, EnvironmentSupervisor } from "@t3tools/client-runtime/connection";
-import { request, runStream } from "@t3tools/client-runtime/rpc";
-import { ManagedRelay, relayRequestFailureDetail } from "@t3tools/client-runtime/relay";
-import { executeConnectedEnvironmentHttpRequest } from "@t3tools/client-runtime/state/environmentHttpAuth";
+} from "@egresscode/contracts/relay";
+import { EnvironmentRegistry, EnvironmentSupervisor } from "@egresscode/client-runtime/connection";
+import { request, runStream } from "@egresscode/client-runtime/rpc";
+import { ManagedRelay, relayRequestFailureDetail } from "@egresscode/client-runtime/relay";
+import { executeConnectedEnvironmentHttpRequest } from "@egresscode/client-runtime/state/environmentHttpAuth";
 
 import { resolveCloudPublicConfig } from "./publicConfig";
 import {

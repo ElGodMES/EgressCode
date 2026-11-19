@@ -1,7 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off - PowerShell is one process per call, killed on a deadline.
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { spawn } from "node:child_process";
+import * as NodeChildProcess from "node:child_process";
 
 const MAX_IMAGE_EDGE = 1280;
 
@@ -9,6 +10,8 @@ export class ComputerUseFailure extends Schema.TaggedError<ComputerUseFailure>()
   "ComputerUseFailure",
   { message: Schema.String },
 ) {}
+
+const isComputerUseFailure = Schema.is(ComputerUseFailure);
 
 export interface ScreenPoint {
   readonly x: number;
@@ -66,7 +69,10 @@ const MODIFIERS: Readonly<Record<string, number>> = {
 };
 
 /** `ctrl+alt+p` becomes modifier virtual keys, then the key itself. */
-export function parseKeyChord(chord: string): { readonly modifiers: readonly number[]; readonly key: number } {
+export function parseKeyChord(chord: string): {
+  readonly modifiers: readonly number[];
+  readonly key: number;
+} {
   const parts = chord
     .trim()
     .toLowerCase()
@@ -245,18 +251,18 @@ switch ($req.op) {
 }
 `;
 
-function runRequest(request: unknown): Effect.Effect<ComputerResponse, ComputerUseFailure> {
-  if (process.platform !== "win32") {
-    return Effect.fail(
+const runRequest = Effect.fn("computerUse.runRequest")(function* (request: unknown) {
+  if ((yield* HostProcess.Platform) !== "win32") {
+    return yield* Effect.fail(
       new ComputerUseFailure({
         message: "Computer use runs on the Windows desktop this server is on.",
       }),
     );
   }
-  return Effect.tryPromise({
+  return yield* Effect.tryPromise({
     try: () =>
       new Promise<ComputerResponse>((resolve, reject) => {
-        const child = spawn(
+        const child = NodeChildProcess.spawn(
           "powershell.exe",
           ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", SCRIPT],
           {
@@ -309,11 +315,10 @@ function runRequest(request: unknown): Effect.Effect<ComputerResponse, ComputerU
   }).pipe(
     Effect.filterOrFail(
       (response) => response.ok,
-      (response) =>
-        new ComputerUseFailure({ message: response.message ?? "Computer use failed." }),
+      (response) => new ComputerUseFailure({ message: response.message ?? "Computer use failed." }),
     ),
   );
-}
+});
 
 export interface DesktopShot {
   readonly png: Uint8Array;
@@ -385,7 +390,7 @@ export const pressKeys = Effect.fn("computerUse.pressKeys")(function* (chord: st
   const parsed = yield* Effect.try({
     try: () => parseKeyChord(chord),
     catch: (cause) =>
-      Schema.is(ComputerUseFailure)(cause)
+      isComputerUseFailure(cause)
         ? cause
         : new ComputerUseFailure({ message: "Key chord is not valid." }),
   });
@@ -427,7 +432,7 @@ const screenPoint = Effect.fn("computerUse.screenPoint")(function* (input: {
         },
       ),
     catch: (cause) =>
-      Schema.is(ComputerUseFailure)(cause)
+      isComputerUseFailure(cause)
         ? cause
         : new ComputerUseFailure({ message: "Screenshot dimensions are missing." }),
   });

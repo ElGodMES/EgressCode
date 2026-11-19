@@ -1,8 +1,8 @@
 # Observability
 
-> For maintainers. Using T3 Code? See [docs/user](../user/).
+> For maintainers. Using Egress Code? See [docs/user](../user/).
 
-T3 Code has one server-side observability model:
+Egress Code has one server-side observability model:
 
 - pretty logs go to stdout for humans
 - completed spans go to a local NDJSON trace file
@@ -239,7 +239,7 @@ macOS app bundle example:
 ECCODE_OTLP_TRACES_URL=http://localhost:4318/v1/traces \
 ECCODE_OTLP_METRICS_URL=http://localhost:4318/v1/metrics \
 ECCODE_OTLP_LOGS_URL=http://localhost:4318/v1/logs \
-"/Applications/T3 Code.app/Contents/MacOS/T3 Code"
+"/Applications/Egress Code.app/Contents/MacOS/Egress Code"
 ```
 
 Direct binary example:
@@ -653,7 +653,7 @@ set `VITE_RELEASE_CHANNEL=preview` because their `APP_VERSION` must stay compara
 server's, and the mobile app maps its build variant (`development`, `preview`, `production`), or
 reports `dev` from a development bundle.
 
-Attributes specific to T3 Code use the `eccode.` prefix. The UI runs as `eccode-web` in both a
+Attributes specific to Egress Code use the `eccode.` prefix. The UI runs as `eccode-web` in both a
 browser and the desktop window, since it is the same code, and `eccode.client.surface` is `desktop`
 or `web`. The server's `eccode.server.managed_by` is `desktop` when the desktop app launched it and
 `standalone` otherwise. The desktop main process reports `eccode.desktop.mode` as `development` or
@@ -724,7 +724,7 @@ pid="$(jq .pid "${ECCODE_HOME:-$HOME/.ec}/userdata/server-runtime.json")"
 ps -p "$pid" -o command=
 ```
 
-If `ps` shows the T3 Code server, send the signal:
+If `ps` shows the Egress Code server, send the signal:
 
 ```bash
 kill -USR2 "$pid"

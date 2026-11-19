@@ -4,7 +4,7 @@ import {
   type EnvironmentId,
   type ProviderDriverKind,
   type ResolvedKeybindingsConfig,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import { RegistryContext } from "@effect/atom-react";
 import {
   createContext,
@@ -260,23 +260,23 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     models: ReadonlyArray<{ instanceId: ProviderInstanceId; model: string }>,
   ) =>
     models.map((selection) => {
-    const entry = props.instanceEntries.find(
-      (candidate) => candidate.instanceId === selection.instanceId,
-    );
-    const model = resolveModelPickerSelectedModel({
-      driverKind: entry?.driverKind,
-      model: selection.model,
-      options: props.modelOptionsByInstance.get(selection.instanceId) ?? [],
-    });
-    const unavailable = model?.isUnavailable ? " (Unavailable)" : "";
-    return {
-      ...selection,
-      entry,
-      label: model
-        ? `${getTriggerDisplayModelName(model, entry?.driverKind)}${unavailable}`
-        : selection.model,
-      fullLabel: model ? `${getDisplayModelName(model)}${unavailable}` : selection.model,
-    };
+      const entry = props.instanceEntries.find(
+        (candidate) => candidate.instanceId === selection.instanceId,
+      );
+      const model = resolveModelPickerSelectedModel({
+        driverKind: entry?.driverKind,
+        model: selection.model,
+        options: props.modelOptionsByInstance.get(selection.instanceId) ?? [],
+      });
+      const unavailable = model?.isUnavailable ? " (Unavailable)" : "";
+      return {
+        ...selection,
+        entry,
+        label: model
+          ? `${getTriggerDisplayModelName(model, entry?.driverKind)}${unavailable}`
+          : selection.model,
+        fullLabel: model ? `${getDisplayModelName(model)}${unavailable}` : selection.model,
+      };
     });
   const selectedEntries = props.selectedModels
     ? mapSelectionEntries(props.selectedModels)
@@ -295,8 +295,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     ? selectedEntries.map((selection) => selection.fullLabel).join(", ") || "Choose models"
     : undefined;
   const triggerTooltipContent = [
-    props.triggerTooltip ??
-      (props.triggerLabel ?? allModelNames ?? triggerLabel),
+    props.triggerTooltip ?? props.triggerLabel ?? allModelNames ?? triggerLabel,
     props.triggerDetail,
     shortcutLabel,
   ]

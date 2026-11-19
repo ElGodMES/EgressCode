@@ -65,13 +65,13 @@ import {
   latestProviderTurnForAttempt,
   resolveProjectProviderInstanceEnabled,
   SECRET_REQUEST_UNSAVED_NOTE,
-} from "@t3tools/contracts";
-import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { formatThreadLink } from "@t3tools/shared/threadLinks";
-import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
+} from "@egresscode/contracts";
+import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@egresscode/shared/model";
+import { backgroundWorkHoldsCompletion } from "@egresscode/shared/orchestrationV2PendingBackgroundWork";
+import { runRanAfter } from "@egresscode/shared/orchestrationV2ThreadError";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
+import { formatThreadLink } from "@egresscode/shared/threadLinks";
+import { threadPullRequestUpdatedAtMs } from "@egresscode/shared/threadPullRequests";
 import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
@@ -88,13 +88,14 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   subagentResultForRun,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
-} from "@t3tools/provider-core/server/subagentProjection";
+} from "@egresscode/provider-core/server/subagentProjection";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
@@ -129,6 +130,9 @@ import {
 import * as Metrics from "../observability/Metrics.ts";
 import {
   interactionModeRank,
+  isLeafInspectorPrompt,
+  leafInspectorDelegationModes,
+  leafInspectorDelegationRefused,
   resolveInteractionMode,
   resolveRuntimeMode,
   runtimeModeRank,
@@ -161,7 +165,7 @@ const THREAD_PULL_REQUEST_PREVIEW_LIMIT = 5;
 // chars: CJK text runs near one token per char, which a char budget lets through at 30k tokens.
 const THREAD_READ_RESULT_MAX_BYTES = 30_000;
 const WAIT_DELIVERED_RESULT_NOTE =
-  '[Result already returned by delegate_task (mode: "wait") — use that summary directly instead of calling task_status.]';
+  '[Result already returned by delegate_task (mode: "wait"). Use that summary directly instead of calling task_status.]';
 
 interface ResolvedTarget {
   readonly modelSelection: ModelSelection;
@@ -241,6 +245,25 @@ export class OrchestratorMcpService extends Context.Service<
   OrchestratorMcpService,
   OrchestratorMcpServiceShape
 >()("t3/mcp/OrchestratorMcpService") {}
+
+const countActiveLeafInspectorChildren = (
+  subagents: ReadonlyArray<{
+    readonly origin: string;
+    readonly childThreadId: string | null;
+    readonly prompt: string;
+    readonly status: string;
+  }>,
+) =>
+  subagents.filter(
+    (task) =>
+      task.origin === "app_owned" &&
+      task.childThreadId !== null &&
+      isLeafInspectorPrompt(task.prompt) &&
+      task.status !== "completed" &&
+      task.status !== "failed" &&
+      task.status !== "cancelled" &&
+      task.status !== "interrupted",
+  ).length;
 
 export const isThreadManagementError = Schema.is(ThreadManagementService.ThreadManagementError);
 
@@ -1272,6 +1295,41 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const leafInspectorDispatchReservations = yield* SynchronizedRef.make(
+    new Map<ThreadId, number>(),
+  );
+
+  const acquireLeafInspectorDispatchSlot = (
+    parentThreadId: ThreadId,
+  ): Effect.Effect<boolean, OrchestratorMcpFailure> =>
+    SynchronizedRef.modifyEffect(leafInspectorDispatchReservations, (reserved) =>
+      threadManagement.getThreadRecords(parentThreadId, ["subagents"]).pipe(
+        Effect.map(({ subagents }) => {
+          if ((reserved.get(parentThreadId) ?? 0) > 0) {
+            return [false, reserved] as const;
+          }
+          if (countActiveLeafInspectorChildren(subagents) > 0) {
+            return [false, reserved] as const;
+          }
+          const next = new Map(reserved);
+          next.set(parentThreadId, 1);
+          return [true, next] as const;
+        }),
+        Effect.mapError(() =>
+          failure(
+            "orchestration_error",
+            "Unable to verify active leaf Inspector delegates for delegate_task.",
+          ),
+        ),
+      ),
+    );
+
+  const releaseLeafInspectorDispatchSlot = (parentThreadId: ThreadId) =>
+    SynchronizedRef.update(leafInspectorDispatchReservations, (reserved) => {
+      const next = new Map(reserved);
+      next.delete(parentThreadId);
+      return next;
+    });
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -1902,9 +1960,7 @@ const make = Effect.gen(function* () {
       latestTerminalStatus:
         terminalStatus !== null && isTerminalTaskStatus(terminalStatus) ? terminalStatus : null,
       latestTerminalSummary:
-        alreadyDelivered || latestTerminalSummary === derivedResult
-          ? null
-          : latestTerminalSummary,
+        alreadyDelivered || latestTerminalSummary === derivedResult ? null : latestTerminalSummary,
       latestTerminalResultContextTransferId:
         latestTerminalResultContextTransferId === resultContextTransferId
           ? null
@@ -2105,8 +2161,7 @@ const make = Effect.gen(function* () {
       providerInstanceId: task.providerInstanceId,
       model: task.model,
       executedModel: task.executedModel ?? null,
-      summary:
-        alreadyDelivered && task.result !== null ? WAIT_DELIVERED_RESULT_NOTE : task.result,
+      summary: alreadyDelivered && task.result !== null ? WAIT_DELIVERED_RESULT_NOTE : task.result,
       resultContextTransferId: null,
       latestTerminalRunId: null,
       latestTerminalStatus: terminal
@@ -2861,9 +2916,96 @@ const make = Effect.gen(function* () {
           : readTask(scope, taskId, false, true);
       }
       const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
+      const delegationGuardrailFailure = (message: string) =>
+        failure("orchestration_error", message);
+      const callerIsLeafInspector =
+        parent.thread.lineage.relationshipToParent === "subagent" &&
+        parent.thread.lineage.parentThreadId !== null
+          ? yield* threadManagement
+              .getThreadRecords(parent.thread.lineage.parentThreadId, ["subagents"])
+              .pipe(
+                Effect.map(({ subagents }) =>
+                  subagents.some(
+                    (task) =>
+                      task.origin === "app_owned" &&
+                      task.childThreadId === parent.thread.id &&
+                      isLeafInspectorPrompt(task.prompt),
+                  ),
+                ),
+                Effect.mapError(() =>
+                  delegationGuardrailFailure(
+                    "Unable to verify delegate lineage for delegate_task.",
+                  ),
+                ),
+              )
+          : false;
+      if (callerIsLeafInspector) {
+        return yield* failure(
+          "invalid_request",
+          "Leaf Inspector delegates cannot call delegate_task.",
+        );
+      }
+      let activeLeafInspectorChildCount = yield* threadManagement
+        .getThreadRecords(scope.thread.threadId, ["subagents"])
+        .pipe(
+          Effect.map(({ subagents }) => countActiveLeafInspectorChildren(subagents)),
+          Effect.mapError(() =>
+            delegationGuardrailFailure(
+              "Unable to verify active leaf Inspector delegates for delegate_task.",
+            ),
+          ),
+        );
+      const leafInspectorRefusal = leafInspectorDelegationRefused(input, {
+        callerIsLeafInspector,
+        activeLeafInspectorChildCount,
+      });
+      if (leafInspectorRefusal !== undefined) {
+        return yield* failure("invalid_request", leafInspectorRefusal);
+      }
+      let delegateInput = input;
+      if (input.role === "inspector") {
+        const settings = yield* serverSettings.getSettings.pipe(
+          Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+        );
+        const projectOverrides = settings.projectSettingsOverrides?.[parent.thread.projectId];
+        const inspectorSelection =
+          projectOverrides?.agentRoleAssignments?.inspector ??
+          settings.agentRoleAssignments?.inspector;
+        if (inspectorSelection === undefined) {
+          return yield* failure(
+            "invalid_request",
+            "No Inspector teammate is configured. Assign Inspector in agent team settings or pass target with the Inspector provider and model.",
+          );
+        }
+        if (
+          input.target?.providerInstanceId !== undefined &&
+          (input.target.providerInstanceId !== inspectorSelection.instanceId ||
+            (input.target.model !== undefined && input.target.model !== inspectorSelection.model))
+        ) {
+          return yield* failure(
+            "invalid_request",
+            'role "inspector" must target the configured Inspector teammate. Omit target or pass its providerInstanceId and model.',
+          );
+        }
+        const inspectorOptions = input.target?.options ?? inspectorSelection.options;
+        const forcedModes = leafInspectorDelegationModes(parent.thread.runtimeMode);
+        delegateInput = {
+          ...input,
+          target: {
+            ...(input.target ?? {}),
+            providerInstanceId: inspectorSelection.instanceId,
+            ...(inspectorSelection.model === undefined ? {} : { model: inspectorSelection.model }),
+            ...(inspectorOptions === undefined || inspectorOptions.length === 0
+              ? {}
+              : { options: inspectorOptions }),
+          },
+          runtimeMode: forcedModes.runtimeMode,
+          interactionMode: forcedModes.interactionMode,
+        };
+      }
       if (
-        input.target?.projectId !== undefined &&
-        input.target.projectId !== parent.thread.projectId
+        delegateInput.target?.projectId !== undefined &&
+        delegateInput.target.projectId !== parent.thread.projectId
       ) {
         return yield* failure(
           "invalid_request",
@@ -2891,84 +3033,103 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
-      const target = yield* resolveTargetRechecking({
-        parent,
-        target: input.target,
-        providers,
-        skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
-      });
-      const runtimeMode = yield* resolveRuntimeMode(
-        parent.thread.runtimeMode,
-        input.runtimeMode,
-        target,
-      );
-      const interactionMode = yield* resolveInteractionMode(
-        parent.thread.interactionMode,
-        input.interactionMode,
-      );
-      let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-      if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
-        const project = yield* requireProject(parent.thread.projectId);
-        const base = yield* gitDriver
-          .resolveCommit({
-            cwd: parent.thread.worktreePath ?? project.workspaceRoot,
-            revision: "HEAD",
-          })
-          .pipe(
-            Effect.mapError(() =>
-              failure("invalid_request", "Unable to resolve the parent checkout commit."),
-            ),
+      const leafInspectorDispatchReserved =
+        delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation
+          ? yield* acquireLeafInspectorDispatchSlot(scope.thread.threadId)
+          : false;
+      if (delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation) {
+        if (!leafInspectorDispatchReserved) {
+          return yield* failure(
+            "invalid_request",
+            "This thread already has an active leaf Inspector delegate. Wait for it to finish or cancel it before starting another.",
           );
-        // Launch preparation creates the worktree from the project root, so a
-        // parent checkout in another repository (such as a Git folder inside
-        // Scratch) would hand it a commit it cannot find.
-        if (parent.thread.worktreePath !== null) {
-          yield* gitDriver
-            .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
+        }
+      }
+      const dispatchDelegatedTask = Effect.gen(function* () {
+        const target = yield* resolveTargetRechecking({
+          parent,
+          target: delegateInput.target,
+          providers,
+          skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
+        });
+        const runtimeMode = yield* resolveRuntimeMode(
+          parent.thread.runtimeMode,
+          delegateInput.runtimeMode,
+          target,
+        );
+        const interactionMode = yield* resolveInteractionMode(
+          parent.thread.interactionMode,
+          delegateInput.interactionMode,
+        );
+        let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+        if (delegateInput.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
+          const project = yield* requireProject(parent.thread.projectId);
+          const base = yield* gitDriver
+            .resolveCommit({
+              cwd: parent.thread.worktreePath ?? project.workspaceRoot,
+              revision: "HEAD",
+            })
             .pipe(
               Effect.mapError(() =>
-                failure(
-                  "invalid_request",
-                  `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
-                ),
+                failure("invalid_request", "Unable to resolve the parent checkout commit."),
               ),
             );
-        }
-        workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
-      }
-      // ThreadManagementService.dispatch is the chokepoint for this command
-      // type's own enablement check, using the same command id and its
-      // receipt-replay exemption, so no separate assert runs here.
-      const result = yield* threadManagement
-        .dispatch({
-          type: "delegated_task.request",
-          createdBy: "agent",
-          creationSource: "mcp",
-          commandId,
-          parentThreadId: scope.thread.threadId,
-          parentRunId: parentRun.id,
-          parentNodeId: parentRun.rootNodeId,
-          task: taskPrompt(input),
-          ...(input.title === undefined ? {} : { title: input.title }),
-          modelSelection: target.modelSelection,
-          runtimeMode,
-          interactionMode,
-          ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-          // Async delegations wake the parent on every child terminal; wait
-          // delegations deliver through the blocking tool call until `awaitTask`
-          // gives up the wait (timeout, cancelled call) and upgrades the wake.
-          completionWake: input.mode === "wait" ? "settled_only" : "always",
-        })
-        .pipe(
-          Effect.mapError((error) =>
-            error._tag === "ThreadManagementProviderInstanceDisabledError"
-              ? threadManagementFailure(error)
-              : failure(
-                  "orchestration_error",
-                  `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+          // Launch preparation creates the worktree from the project root, so a
+          // parent checkout in another repository (such as a Git folder inside
+          // Scratch) would hand it a commit it cannot find.
+          if (parent.thread.worktreePath !== null) {
+            yield* gitDriver
+              .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
+              .pipe(
+                Effect.mapError(() =>
+                  failure(
+                    "invalid_request",
+                    `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+                  ),
                 ),
-          ),
-        );
+              );
+          }
+          workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
+        }
+        // ThreadManagementService.dispatch is the chokepoint for this command
+        // type's own enablement check, using the same command id and its
+        // receipt-replay exemption, so no separate assert runs here.
+        return yield* threadManagement
+          .dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId,
+            parentThreadId: scope.thread.threadId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId,
+            task: taskPrompt(delegateInput),
+            ...(delegateInput.title === undefined ? {} : { title: delegateInput.title }),
+            modelSelection: target.modelSelection,
+            runtimeMode,
+            interactionMode,
+            ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+            // Async delegations wake the parent on every child terminal; wait
+            // delegations deliver through the blocking tool call until `awaitTask`
+            // gives up the wait (timeout, cancelled call) and upgrades the wake.
+            completionWake: delegateInput.mode === "wait" ? "settled_only" : "always",
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              error._tag === "ThreadManagementProviderInstanceDisabledError"
+                ? threadManagementFailure(error)
+                : failure(
+                    "orchestration_error",
+                    `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                  ),
+            ),
+          );
+      });
+      const result = yield* leafInspectorDispatchReserved
+        ? dispatchDelegatedTask.pipe(
+            Effect.ensuring(releaseLeafInspectorDispatchSlot(scope.thread.threadId)),
+          )
+        : dispatchDelegatedTask;
       const taskEvent = result.storedEvents.find(
         (stored) =>
           stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
@@ -2996,8 +3157,8 @@ const make = Effect.gen(function* () {
         });
       }
 
-      return yield* input.mode === "wait"
-        ? awaitTask(scope, taskId, key, input.timeoutMs)
+      return yield* delegateInput.mode === "wait"
+        ? awaitTask(scope, taskId, key, delegateInput.timeoutMs)
         : readTask(scope, taskId, false, true);
     }),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {

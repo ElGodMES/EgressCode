@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { IssueInvolvement, IssueListState } from "@t3tools/contracts";
+import { IssueInvolvement, IssueListState } from "@egresscode/contracts";
 
 /**
  * What the issues page remembers between visits; the selection in the URL is not part of it.

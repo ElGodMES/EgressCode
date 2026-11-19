@@ -1,5 +1,5 @@
-import { createModelSelection } from "@t3tools/shared/model";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { createModelSelection } from "@egresscode/shared/model";
+import { ProviderInstanceId } from "@egresscode/contracts";
 import { describe, expect, it } from "vitest";
 import {
   formatSendingToTeamStatus,
@@ -16,7 +16,10 @@ describe("resolveSendToTeamControlVisibility", () => {
   it("hides on multi-select, existing team threads, and pending input", () => {
     expect(
       resolveSendToTeamControlVisibility({
-        multipleModelSelections: [{ instanceId: ProviderInstanceId.make("a"), model: "m1" }, { instanceId: ProviderInstanceId.make("b"), model: "m2" }],
+        multipleModelSelections: [
+          { instanceId: ProviderInstanceId.make("a"), model: "m1" },
+          { instanceId: ProviderInstanceId.make("b"), model: "m2" },
+        ],
         isExistingTeamThread: false,
         pendingOrApprovalBlocksComposer: false,
         roleAssignmentCount: 3,

@@ -1,5 +1,5 @@
-import type { ProviderInstanceEnvironment } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import type { ProviderInstanceEnvironment } from "@egresscode/contracts";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as Effect from "effect/Effect";
 
 import { expandHomeVariable } from "./pathExpansion.ts";

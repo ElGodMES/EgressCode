@@ -1,4 +1,4 @@
-import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
+import { tokenizeCliArgs } from "@egresscode/shared/cliArgs";
 
 const ECCODE_CODEX_LAUNCH_ARGS_ENV = "ECCODE_CODEX_LAUNCH_ARGS";
 

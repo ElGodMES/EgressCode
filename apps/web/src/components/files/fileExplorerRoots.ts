@@ -4,7 +4,7 @@ import {
   isHostPath,
   normalizeProjectPathForComparison,
   workspaceRelativeFilePath,
-} from "@t3tools/shared/path";
+} from "@egresscode/shared/path";
 
 export interface FileExplorerRoot {
   /** Passed to `FileBrowserPanel` as `cwd`. */

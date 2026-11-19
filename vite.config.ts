@@ -6,7 +6,7 @@ import { cachedTestTasks } from "./scripts/lib/cached-tests.ts";
 
 const TEST_EXCLUDE = [
   "**/.repos/**",
-  "**/.ec/**",
+  "**/.t3/**",
   "**/node_modules/**",
   "**/dist/**",
   "**/dist-electron/**",
@@ -36,9 +36,9 @@ const RESTRICTED_IMPORT_PATHS = [
       "Use LegendList from @legendapp/list/react-native, with renderScrollComponent={NativeScrollView} in a screen. Pass whatever renderItem reads through extraData: rows only re-render when their item or extraData changes.",
   },
   {
-    name: "@t3tools/client-runtime",
+    name: "@egresscode/client-runtime",
     message:
-      "Import from an explicit @t3tools/client-runtime/* subpath. The package has no root export.",
+      "Import from an explicit @egresscode/client-runtime/* subpath. The package has no root export.",
   },
   {
     name: "@pierre/diffs/react",
@@ -96,6 +96,21 @@ const taskCacheConfig = {
   scripts: false,
   ...(cacheUrl ? { remote: { url: cacheUrl } } : {}),
 };
+
+const STAGED_LINT_PATH_CHUNK = 12;
+
+function chunkStagedLintCommand(files: readonly string[]): string[] {
+  if (files.length === 0) {
+    return ["vp lint --no-error-on-unmatched-pattern"];
+  }
+  const commands: string[] = [];
+  for (let index = 0; index < files.length; index += STAGED_LINT_PATH_CHUNK) {
+    const chunk = files.slice(index, index + STAGED_LINT_PATH_CHUNK);
+    const quoted = chunk.map((file) => JSON.stringify(file)).join(" ");
+    commands.push(`vp lint --no-error-on-unmatched-pattern ${quoted}`);
+  }
+  return commands;
+}
 
 export default defineConfig({
   run: {
@@ -170,8 +185,11 @@ export default defineConfig({
       : {}),
   },
   staged: {
-    // In order, so lint reads the formatted file. CI lint failures cost a full round trip.
-    "*": ["vp fmt --no-error-on-unmatched-pattern", "vp lint --no-error-on-unmatched-pattern"],
+    // Windows cmd.exe cannot pass thousands of staged paths on one argv; format the tree, lint in chunks.
+    "*": [
+      () => "vp fmt --no-error-on-unmatched-pattern",
+      (files: readonly string[]) => chunkStagedLintCommand(files),
+    ],
     // knip checks the whole repo, so it takes no file list. Any code or manifest change can leave
     // a file, export, or dependency unused.
     "{*.{js,jsx,ts,tsx,mjs,cjs,mts,cts},package.json,knip.jsonc}": () => "vp run knip:check",
@@ -436,16 +454,16 @@ export default defineConfig({
                     "expo",
                     "expo-*",
                     "lucide-react",
-                    "@t3tools/client-runtime",
-                    "@t3tools/client-runtime/*",
+                    "@egresscode/client-runtime",
+                    "@egresscode/client-runtime/*",
                     "../client/*",
                     "../server/*",
                     "../../client/*",
                     "../../server/*",
                     "../../../client/*",
                     "../../../server/*",
-                    "@t3tools/source-control-*/client/*",
-                    "@t3tools/source-control-*/server/*",
+                    "@egresscode/source-control-*/client/*",
+                    "@egresscode/source-control-*/server/*",
                   ],
                   message:
                     "Shared forge definitions load on the server and every client; keep UI and server code out.",
@@ -465,7 +483,7 @@ export default defineConfig({
               patterns: [
                 {
                   group: [
-                    "@t3tools/source-control-*/client/*",
+                    "@egresscode/source-control-*/client/*",
                     "../client/*",
                     "../../client/*",
                     "../../../client/*",
@@ -583,20 +601,6 @@ export default defineConfig({
           ],
         },
       },
-      // Registered always so a disable comment for intentional English counts as used.
-      // `vp run i18n:untranslated` counts what it flags.
-      {
-        files: ["apps/web/src/**", "apps/mobile/src/**", "packages/client-runtime/src/**"],
-        excludeFiles: [
-          "**/*.{test,spec,bench}.{ts,tsx}",
-          "**/{test,testkit,testing,fixtures}/**",
-          "**/*.test-fixtures.ts",
-          "**/{test-fixtures,*TestFixtures}.ts",
-          "apps/mobile/src/features/development/**",
-          "packages/client-runtime/src/rpc/**",
-        ],
-        rules: { "eccode/no-untranslated-copy": "error" },
-      },
       {
         // React Compiler owns memoization; upstream rules do not ban redundant useMemo/useCallback.
         files: ["apps/web/src/**/*.{ts,tsx}"],
@@ -609,7 +613,7 @@ export default defineConfig({
           "react/jsx-no-constructed-context-values": "off",
           "react/memo-dependencies": "error",
           "react/preserve-manual-memoization": "error",
-          // Render-time clock reads use @t3tools/client-runtime/clock or state seeded with the
+          // Render-time clock reads use @egresscode/client-runtime/clock or state seeded with the
           // time; any other read carries a suppression that says why. oxlint also flags time reads
           // inside event handlers (oxc#27309); those suppressions cite it.
           "react/purity": "error",

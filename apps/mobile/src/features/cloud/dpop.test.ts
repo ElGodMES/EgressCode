@@ -4,8 +4,8 @@ import * as NodeCrypto from "node:crypto";
 
 import { vi } from "vite-plus/test";
 import { describe, expect, it } from "@effect/vitest";
-import { DpopProof } from "@t3tools/client-runtime/relay";
-import { verifyDpopProof } from "@t3tools/shared/dpop";
+import { DpopProof } from "@egresscode/client-runtime/relay";
+import { verifyDpopProof } from "@egresscode/shared/dpop";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 
@@ -124,7 +124,7 @@ describe("mobile DPoP", () => {
     Effect.gen(function* () {
       secureStore.clear();
       const key = yield* loadOrCreateProofKey();
-      const url = "https://relay.t3.codes/v1/environments";
+      const url = "https://github.com/ElGodMES/EgressCode/v1/environments";
       const proof = yield* DpopProof.createProof({
         method: "GET",
         url,

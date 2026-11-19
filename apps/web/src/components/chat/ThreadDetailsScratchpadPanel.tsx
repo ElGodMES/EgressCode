@@ -1,6 +1,6 @@
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@egresscode/contracts";
 import { CheckCircle2Icon, CircleDotIcon, CircleIcon, NotebookTextIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { ComposerThreadTarget } from "../../composerDraftStore";
 import { handlePanelSelectionContextMenu } from "../../lib/selectionAddToChat";
@@ -22,55 +22,30 @@ function checklistStatusLabel(status: "pending" | "in_progress" | "completed"): 
   }
 }
 
-export function ThreadDetailsScratchpadPanel({
+function ThreadDetailsScratchpadPanelContent({
   environmentId,
   threadId,
-  workspaceMutationId,
   composerDraftTarget,
 }: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
-  readonly workspaceMutationId: string | null;
   readonly composerDraftTarget: ComposerThreadTarget;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
-  const [notesExpanded, setNotesExpanded] = useState(false);
-  const shells = useQuietThreadShells();
-  const childSignature = shells
-    .filter((shell) => {
-      if (shell.lineage.sideChat === true) return false;
-      const delegatedHere =
-        shell.delegatedFrom?.threadId === threadId &&
-        shell.delegatedFrom.environmentId === environmentId;
-      const childHere =
-        shell.environmentId === environmentId &&
-        shell.lineage.parentThreadId === threadId &&
-        shell.lineage.relationshipToParent === "subagent";
-      return delegatedHere || childHere;
-    })
-    .map((shell) => `${shell.id}:${shell.updatedAt}`)
-    .join("|");
-
-  const refreshRevision = `${workspaceMutationId ?? ""}:${childSignature}`;
-  const queryAtom = useMemo(
-    () =>
-      orchestrationEnvironment.threadScratchpad({
-        environmentId,
-        input: { threadId },
-      }),
-    [environmentId, threadId],
-  );
+  const [notesUi, setNotesUi] = useState<{
+    readonly threadId: ThreadId;
+    readonly expanded: boolean;
+  } | null>(null);
+  const notesExpanded = notesUi?.threadId === threadId && notesUi.expanded;
+  const queryAtom = orchestrationEnvironment.threadScratchpad({
+    environmentId,
+    input: { threadId },
+  });
   const query = useEnvironmentQuery(queryAtom);
-
-  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- notes stay collapsed whenever the open thread changes
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- refetch scratchpad when remounted after workspace/delegate signature change
   useEffect(() => {
-    setNotesExpanded(false);
-  }, [threadId]);
-
-  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- child shell and workspace writes should refresh the team scratchpad read
-  useEffect(() => {
-    query.refresh();
-  }, [refreshRevision, query.refresh]);
+    void query.refresh();
+  }, [query]);
 
   if (query.isPending) {
     return (
@@ -135,7 +110,9 @@ export function ThreadDetailsScratchpadPanel({
           getSourceText={() => checklistSource}
         />
         {isEmpty ? (
-          <p className="px-2.5 text-xs text-muted-foreground">No checklist or notes for this thread.</p>
+          <p className="px-2.5 text-xs text-muted-foreground">
+            No checklist or notes for this thread.
+          </p>
         ) : null}
 
         {checklist.length > 0 ? (
@@ -151,14 +128,11 @@ export function ThreadDetailsScratchpadPanel({
                 <li key={item.id} className="flex items-start gap-1.5 text-xs leading-snug">
                   {item.status === "completed" ? (
                     <CheckCircle2Icon
-                      className="mt-0.5 size-3.5 shrink-0 text-emerald-500"
+                      className="mt-0.5 size-3.5 shrink-0 text-success"
                       aria-hidden
                     />
                   ) : item.status === "in_progress" ? (
-                    <CircleDotIcon
-                      className="mt-0.5 size-3.5 shrink-0 text-amber-500"
-                      aria-hidden
-                    />
+                    <CircleDotIcon className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden />
                   ) : (
                     <CircleIcon
                       className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70"
@@ -174,7 +148,7 @@ export function ThreadDetailsScratchpadPanel({
                   >
                     <span className="sr-only">{checklistStatusLabel(item.status)}: </span>
                     {item.owner ? (
-                      <span className="mr-1 inline-block rounded bg-muted px-1 py-0.5 text-[10px] font-medium text-muted-foreground">
+                      <span className="mr-1 inline-block rounded bg-muted px-1 py-0.5 text-3xs font-medium text-muted-foreground">
                         {item.owner}
                       </span>
                     ) : null}
@@ -190,7 +164,13 @@ export function ThreadDetailsScratchpadPanel({
           <div className="space-y-1">
             <button
               type="button"
-              onClick={() => setNotesExpanded((prev) => !prev)}
+              onClick={() =>
+                setNotesUi((prev) =>
+                  prev?.threadId === threadId && prev.expanded
+                    ? null
+                    : { threadId, expanded: true },
+                )
+              }
               className="flex w-full items-center justify-between text-left text-xs font-medium text-foreground/90 hover:text-foreground"
               aria-expanded={notesExpanded}
             >
@@ -198,14 +178,14 @@ export function ThreadDetailsScratchpadPanel({
                 <NotebookTextIcon className="size-3.5 text-muted-foreground" aria-hidden />
                 <span>Scratchpad</span>
               </span>
-              <span className="text-[11px] text-muted-foreground">
+              <span className="text-2xs text-muted-foreground">
                 {notesExpanded ? "Hide" : "Show"}
               </span>
             </button>
             {notesExpanded ? (
               <pre
                 data-thread-scratchpad-notes
-                className="max-h-44 overflow-y-auto rounded border border-border/60 bg-muted/30 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-muted-foreground"
+                className="max-h-44 overflow-y-auto rounded border border-border/60 bg-muted/30 p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-muted-foreground"
               >
                 {notes}
               </pre>
@@ -214,5 +194,44 @@ export function ThreadDetailsScratchpadPanel({
         ) : null}
       </div>
     </ThreadDetailsSection>
+  );
+}
+
+export function ThreadDetailsScratchpadPanel({
+  environmentId,
+  threadId,
+  workspaceMutationId,
+  composerDraftTarget,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly workspaceMutationId: string | null;
+  readonly composerDraftTarget: ComposerThreadTarget;
+}) {
+  const shells = useQuietThreadShells();
+  const childSignature = shells
+    .filter((shell) => {
+      if (shell.lineage.sideChat === true) return false;
+      const delegatedHere =
+        shell.delegatedFrom?.threadId === threadId &&
+        shell.delegatedFrom.environmentId === environmentId;
+      const childHere =
+        shell.environmentId === environmentId &&
+        shell.lineage.parentThreadId === threadId &&
+        shell.lineage.relationshipToParent === "subagent";
+      return delegatedHere || childHere;
+    })
+    .map((shell) => `${shell.id}:${shell.updatedAt}`)
+    .join("|");
+
+  const refreshRevision = `${workspaceMutationId ?? ""}:${childSignature}`;
+
+  return (
+    <ThreadDetailsScratchpadPanelContent
+      key={refreshRevision}
+      environmentId={environmentId}
+      threadId={threadId}
+      composerDraftTarget={composerDraftTarget}
+    />
   );
 }

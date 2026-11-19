@@ -8,7 +8,7 @@ import {
   ProviderInstanceId,
   ProviderSetupError,
   type ServerProviderUsageLimits,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -24,8 +24,8 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderHostLive from "./ProviderHostLive.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
-import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import type { ServerProvider } from "@t3tools/contracts";
+import type * as AcpSessionRuntime from "@egresscode/provider-acp/server/AcpSessionRuntime";
+import type { ServerProvider } from "@egresscode/contracts";
 import {
   buildAntigravityModelsFromSession,
   makeAntigravityProvider,

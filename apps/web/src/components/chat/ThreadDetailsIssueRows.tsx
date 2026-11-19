@@ -1,4 +1,4 @@
-import { threadIssueKeyOf, type ThreadIssueLink } from "@t3tools/contracts";
+import { threadIssueKeyOf, type ThreadIssueLink } from "@egresscode/contracts";
 import { useGT } from "gt-react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 

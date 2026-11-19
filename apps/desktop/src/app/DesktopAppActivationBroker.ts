@@ -4,7 +4,7 @@ import {
   type DesktopAppActivationFailure,
   type DesktopAppActivationRequest,
   type DesktopAppActivationResponse,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 
 interface PendingActivation {
   readonly request: DesktopAppActivationRequest;
@@ -102,7 +102,11 @@ export class DesktopAppActivationBroker {
 
   cancel(requestId: string): void {
     this.#settle(
-      failure(requestId, "renderer-unavailable", "The command closed before Egress Code was ready."),
+      failure(
+        requestId,
+        "renderer-unavailable",
+        "The command closed before Egress Code was ready.",
+      ),
     );
   }
 

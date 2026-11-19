@@ -2,8 +2,8 @@ import type {
   EnvironmentId,
   OrchestrationV2PendingBackgroundTask,
   ThreadId,
-} from "@t3tools/contracts";
-import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
+} from "@egresscode/contracts";
+import type { ThreadStructure } from "@egresscode/client-runtime/state/shell";
 import { T, useGT } from "gt-react";
 import { useState } from "react";
 

@@ -1,5 +1,9 @@
 import { msg } from "gt-react-native";
-import { AuthAccessWriteScope, type AuthPairingLink, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthAccessWriteScope,
+  type AuthPairingLink,
+  type EnvironmentId,
+} from "@egresscode/contracts";
 import { useEffect, useEffectEvent } from "react";
 
 import * as Dialog from "../../components/ui/Dialog";

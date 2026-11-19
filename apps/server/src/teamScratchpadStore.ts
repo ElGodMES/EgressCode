@@ -1,9 +1,9 @@
-import { type ThreadId } from "@t3tools/contracts";
+import { type ThreadId } from "@egresscode/contracts";
 import {
   parseScratchpad,
   SCRATCHPAD_FILE_NAME,
   type ChecklistItemStatus,
-} from "@t3tools/shared/scratchpad";
+} from "@egresscode/shared/scratchpad";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -90,9 +90,7 @@ export const resolveTeamThreadId = Effect.fn("TeamScratchpadStore.resolveTeamThr
         ? shell.lineage.parentThreadId
         : (shell.delegatedFrom?.threadId ?? null);
     if (parentId === null) break;
-    const parent = yield* threads
-      .getThreadShell(parentId)
-      .pipe(Effect.orElseSucceed(() => null));
+    const parent = yield* threads.getThreadShell(parentId).pipe(Effect.orElseSucceed(() => null));
     if (parent === null || parent.deletedAt !== null) break;
     shell = parent;
     teamThreadId = parent.id;
@@ -157,4 +155,3 @@ export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratch
     })),
   } satisfies TeamScratchpadContents;
 });
-

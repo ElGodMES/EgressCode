@@ -1,5 +1,5 @@
-import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
-import type { ManagedPolicySummary, RuntimeMode } from "@t3tools/contracts";
+import { managedRuntimeModeDenial } from "@egresscode/client-runtime/contract-labels";
+import type { ManagedPolicySummary, RuntimeMode } from "@egresscode/contracts";
 import { msg } from "gt-react";
 import { m, type MessageResolver } from "~/i18n/messages";
 import {
@@ -71,7 +71,7 @@ export function resolveRuntimeModeOption(
 }
 
 /** Why `mode` is unavailable under `managedPolicy`, or undefined when it is allowed. */
-export function runtimeModeDenial(
+function runtimeModeDenial(
   managedPolicy: ManagedPolicySummary | undefined,
   mode: RuntimeMode,
   resolve: MessageResolver = m,

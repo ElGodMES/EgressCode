@@ -1,9 +1,9 @@
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { squashAtomCommandFailure } from "@egresscode/client-runtime/state/runtime";
 import {
   findProjectByPath,
   inferProjectTitleFromPath,
-} from "@t3tools/client-runtime/state/projects";
-import type { DesktopAppActivationRequest } from "@t3tools/contracts";
+} from "@egresscode/client-runtime/state/projects";
+import type { DesktopAppActivationRequest } from "@egresscode/contracts";
 
 import { handleDesktopAppActivationRequest } from "../desktopAppActivation";
 import { newProjectId } from "../lib/utils";
@@ -70,7 +70,9 @@ export function useOpenLocalWorkspace() {
         });
         if (result._tag === "Failure") {
           const error = squashAtomCommandFailure(result);
-          throw error instanceof Error ? error : new Error("Egress Code could not add the project.");
+          throw error instanceof Error
+            ? error
+            : new Error("Egress Code could not add the project.");
         }
         return projectId;
       },

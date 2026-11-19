@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
-import { isAbsolutePath } from "@t3tools/shared/path";
+import { OrchestratorMcpFailure } from "@egresscode/contracts";
+import { isAbsolutePath } from "@egresscode/shared/path";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -10,10 +10,7 @@ import type { Tool } from "effect/ai";
 
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertLiveCaller, loadCaller } from "../../threadAccess.ts";
-import {
-  resolveInsideWorkspace,
-  resolveSelectedWorkspaceRoot,
-} from "../workspace/handlers.ts";
+import { resolveInsideWorkspace, resolveSelectedWorkspaceRoot } from "../workspace/handlers.ts";
 import { LessonToolkit } from "./tools.ts";
 
 const LESSONS_RELATIVE = ".agents/lessons.md";
@@ -30,9 +27,9 @@ export interface LessonEntry {
 export const normalizeLessonText = (text: string): string => text.trim().replace(/\s+/g, " ");
 
 export const lessonIdForText = (normalized: string): string =>
-  createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 8);
+  NodeCrypto.createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 8);
 
-export const utcDateFromMillis = (millis: number): string => {
+const utcDateFromMillis = (millis: number): string => {
   const date = new Date(millis);
   const year = date.getUTCFullYear();
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");
@@ -43,7 +40,7 @@ export const utcDateFromMillis = (millis: number): string => {
 const BULLET_RE = /^- ([0-9a-f]{8}) (.+)$/;
 const HEADING_RE = /^## (\d{4}-\d{2}-\d{2})$/;
 
-export const parseLessonsFile = (content: string): Array<LessonEntry> => {
+const parseLessonsFile = (content: string): Array<LessonEntry> => {
   const lessons: Array<LessonEntry> = [];
   let currentDate: string | null = null;
   for (const line of content.split("\n")) {
@@ -65,7 +62,7 @@ export const parseLessonsFile = (content: string): Array<LessonEntry> => {
   return lessons;
 };
 
-export const serializeLessonsFile = (lessons: ReadonlyArray<LessonEntry>): string => {
+const serializeLessonsFile = (lessons: ReadonlyArray<LessonEntry>): string => {
   const byDate = new Map<string, Array<LessonEntry>>();
   for (const lesson of lessons) {
     const bucket = byDate.get(lesson.date);
@@ -99,17 +96,15 @@ const readLessonsAtRoot = Effect.fn("LessonHandlers.readLessonsAtRoot")(function
   if (!exists) {
     return { root: rootAbsolute, raw: "", lessons: [] as Array<LessonEntry> };
   }
-  const raw = yield* fileSystem
-    .readFileString(resolved.target)
-    .pipe(
-      Effect.mapError(
-        () =>
-          new OrchestratorMcpFailure({
-            code: "orchestration_error",
-            message: `Failed to read ${LESSONS_RELATIVE}.`,
-          }),
-      ),
-    );
+  const raw = yield* fileSystem.readFileString(resolved.target).pipe(
+    Effect.mapError(
+      () =>
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: `Failed to read ${LESSONS_RELATIVE}.`,
+        }),
+    ),
+  );
   return { root: rootAbsolute, raw, lessons: parseLessonsFile(raw), path: resolved.target };
 });
 
@@ -125,18 +120,16 @@ const writeLessonsFile = Effect.fn("LessonHandlers.writeLessonsFile")(function* 
     yield* fileSystem.remove(resolved.target, { force: true }).pipe(Effect.ignore);
     return;
   }
-  yield* fileSystem
-    .makeDirectory(path.dirname(resolved.target), { recursive: true })
-    .pipe(
-      Effect.andThen(fileSystem.writeFileString(resolved.target, `${content}\n`)),
-      Effect.mapError(
-        () =>
-          new OrchestratorMcpFailure({
-            code: "orchestration_error",
-            message: `Failed to write ${LESSONS_RELATIVE}.`,
-          }),
-      ),
-    );
+  yield* fileSystem.makeDirectory(path.dirname(resolved.target), { recursive: true }).pipe(
+    Effect.andThen(fileSystem.writeFileString(resolved.target, `${content}\n`)),
+    Effect.mapError(
+      () =>
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: `Failed to write ${LESSONS_RELATIVE}.`,
+        }),
+    ),
+  );
 });
 
 const agentsContainsLesson = Effect.fn("LessonHandlers.agentsContainsLesson")(function* (

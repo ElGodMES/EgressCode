@@ -15,12 +15,12 @@ it("removes URL credentials, query parameters, and fragments from error transpor
 });
 
 it.each([
-  ["git@github.com:T3Tools/eccode.git", "T3Tools/eccode"],
-  ["github.com:T3Tools/eccode.git", "T3Tools/eccode"],
-  ["gitlab.com:T3Tools/platform/eccode", "T3Tools/platform/eccode"],
-  ["https://github.com/T3Tools/eccode.git", "T3Tools/eccode"],
-  ["https://github.com/T3Tools/eccode.git?view=compact", "T3Tools/eccode"],
-  ["https://github.com/T3Tools/eccode.git#section", "T3Tools/eccode"],
+  ["git@github.com:EgressCode/eccode.git", "EgressCode/eccode"],
+  ["github.com:EgressCode/eccode.git", "EgressCode/eccode"],
+  ["gitlab.com:EgressCode/platform/eccode", "EgressCode/platform/eccode"],
+  ["https://github.com/EgressCode/eccode.git", "EgressCode/eccode"],
+  ["https://github.com/EgressCode/eccode.git?view=compact", "EgressCode/eccode"],
+  ["https://github.com/EgressCode/eccode.git#section", "EgressCode/eccode"],
   ["C:/repos/eccode", null],
 ])("reads the repository path of %s", (remoteUrl, expected) => {
   assert.strictEqual(repositoryPathFromRemoteUrl(remoteUrl), expected);

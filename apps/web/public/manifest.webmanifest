@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "T3 Code",
-  "short_name": "T3 Code",
+  "name": "Egress Code",
+  "short_name": "Egress Code",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

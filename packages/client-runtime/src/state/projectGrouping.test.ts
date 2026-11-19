@@ -1,4 +1,4 @@
-import { EnvironmentId, ProjectId, SourceControlProviderKind } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, SourceControlProviderKind } from "@egresscode/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentProject } from "./models.ts";
@@ -79,16 +79,16 @@ describe("load balancing shared project machines", () => {
   });
 });
 const repositoryIdentity = {
-  canonicalKey: "github.com/t3tools/eccode",
+  canonicalKey: "github.com/elgodmes/eccode",
   locator: {
     source: "git-remote" as const,
     remoteName: "upstream",
-    remoteUrl: "https://github.com/t3tools/eccode.git",
+    remoteUrl: "https://github.com/elgodmes/eccode.git",
   },
   provider: SourceControlProviderKind.make("github"),
-  owner: "t3tools",
+  owner: "elgodmes",
   name: "eccode",
-  displayName: "T3 Code",
+  displayName: "Egress Code",
 };
 
 function makeProject(
@@ -282,7 +282,7 @@ describe("buildProjectGroups", () => {
 
     const groups = buildProjectGroups({ projects, settings: settings("repository") });
     expect(groups.map((group) => group.key)).toEqual([
-      "github.com/t3tools/eccode",
+      "github.com/elgodmes/eccode",
       "github.com/julius/eccode-fork",
     ]);
     expect(groups[1]?.members.map((member) => member.project.id)).toEqual(["fork", "fork-2"]);
@@ -299,7 +299,7 @@ describe("buildProjectGroups", () => {
 
     const label = (projects: ReadonlyArray<EnvironmentProject>) =>
       buildProjectGroups({ projects, settings: settings("repository") })[0]?.label;
-    expect(label(folderTitles)).toBe("T3 Code");
+    expect(label(folderTitles)).toBe("Egress Code");
     expect(label(renamed)).toBe("eccode");
   });
 
@@ -310,7 +310,7 @@ describe("buildProjectGroups", () => {
     const root = makeProject("NewCo", "/work/NewCo");
     const lowercasedClone = makeProject("NewCo", "/remote/NewCo", {
       environmentId: EnvironmentId.make("remote"),
-      repositoryIdentity: { ...repositoryIdentity, name: "ECCODE", displayName: "t3 code" },
+      repositoryIdentity: { ...repositoryIdentity, name: "ECCODE", displayName: "Egress Code" },
     });
 
     const groups = buildProjectGroups({
@@ -319,7 +319,7 @@ describe("buildProjectGroups", () => {
       preferredEnvironmentId: environmentId,
     });
     expect(groups).toHaveLength(1);
-    expect(groups[0]?.label).toBe("T3 Code");
+    expect(groups[0]?.label).toBe("Egress Code");
 
     // A subfolder group in repository_path mode keeps its own title.
     const localIdentity = { ...repositoryIdentity, rootPath: "/work/eccode" };
@@ -336,7 +336,7 @@ describe("buildProjectGroups", () => {
             ...repositoryIdentity,
             rootPath: "/remote/eccode",
             name: "ECCODE",
-            displayName: "t3 code",
+            displayName: "Egress Code",
           },
         }),
         makeProject("eccode", "/work/eccode", { repositoryIdentity: localIdentity }),
@@ -388,7 +388,7 @@ describe("buildProjectGroups", () => {
   it("uses the freshest winner's repository identity when stale duplicates disagree", () => {
     const staleIdentity = {
       ...repositoryIdentity,
-      canonicalKey: "github.com/t3tools/old-repository",
+      canonicalKey: "github.com/elgodmes/old-repository",
       name: "old-repository",
       displayName: "Old Repository",
     };
@@ -412,7 +412,7 @@ describe("buildProjectGroups", () => {
   it("uses the freshest identity-bearing duplicate when the winner lacks identity", () => {
     const staleIdentity = {
       ...repositoryIdentity,
-      canonicalKey: "github.com/t3tools/old-repository",
+      canonicalKey: "github.com/elgodmes/old-repository",
       name: "old-repository",
       displayName: "Old Repository",
     };

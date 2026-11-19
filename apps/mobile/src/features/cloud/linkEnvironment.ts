@@ -8,14 +8,14 @@ import {
   EnvironmentHttpForbiddenError,
   EnvironmentHttpInternalServerError,
   EnvironmentHttpUnauthorizedError,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import {
   type RelayEnvironmentLinkResponse as RelayEnvironmentLinkResponseType,
   type RelayManagedEndpointProviderKind,
-} from "@t3tools/contracts/relay";
-import { findErrorTraceId } from "@t3tools/client-runtime/errors";
-import { ManagedRelay, relayRequestFailureDetail } from "@t3tools/client-runtime/relay";
-import { makeEnvironmentHttpApiClient } from "@t3tools/client-runtime/rpc";
+} from "@egresscode/contracts/relay";
+import { findErrorTraceId } from "@egresscode/client-runtime/errors";
+import { ManagedRelay, relayRequestFailureDetail } from "@egresscode/client-runtime/relay";
+import { makeEnvironmentHttpApiClient } from "@egresscode/client-runtime/rpc";
 
 import { msg } from "gt-react-native";
 

@@ -9,8 +9,8 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
-} from "@t3tools/contracts";
-import type { Project } from "@t3tools/contracts";
+} from "@egresscode/contracts";
+import type { Project } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -61,10 +61,7 @@ const makeLayer = (input: {
     Layer.provideMerge(
       Layer.mergeAll(
         NodeServices.layer,
-        Layer.succeed(
-          VcsProcess.VcsProcess,
-          VcsProcess.VcsProcess.of({ run: notGit }),
-        ),
+        Layer.succeed(VcsProcess.VcsProcess, VcsProcess.VcsProcess.of({ run: notGit })),
         Layer.succeed(McpInvocationContext.McpInvocationContext, {
           environmentId,
           requestNamespace: input.callerId ? `provider:${input.callerId}` : "anonymous",
@@ -162,22 +159,24 @@ const pinClock = Effect.gen(function* () {
   yield* TestClock.adjust(Duration.millis(PINNED_TIME));
 });
 
-it.effect("ec_lesson_read on a missing file returns empty lessons and does not create .agents", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-empty-" });
-      const realRoot = yield* fs.realPath(workspaceRoot);
+it.effect(
+  "ec_lesson_read on a missing file returns empty lessons and does not create .agents",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-empty-" });
+        const realRoot = yield* fs.realPath(workspaceRoot);
 
-      yield* pinClock;
-      yield* Effect.gen(function* () {
-        const result = yield* call("ec_lesson_read", {});
-        expect(result).toMatchObject({ root: realRoot, lessons: [] });
-        expect(yield* fs.exists(path.join(realRoot, ".agents"))).toBe(false);
-      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
-    }),
-  ).pipe(Effect.provide(NodeServices.layer)),
+        yield* pinClock;
+        yield* Effect.gen(function* () {
+          const result = yield* call("ec_lesson_read", {});
+          expect(result).toMatchObject({ root: realRoot, lessons: [] });
+          expect(yield* fs.exists(path.join(realRoot, ".agents"))).toBe(false);
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("ec_lesson_add appends under today's UTC date and a read returns it", () =>
@@ -255,9 +254,10 @@ it.effect("ec_lesson_search matches case-insensitively and caps at 20 hits", () 
           yield* call("ec_lesson_add", { text: `SearchCAP token lesson number ${i}` });
         }
         const hits = yield* call("ec_lesson_search", { query: "searchcap" });
-        expect(hits?.lessons).toHaveLength(20);
+        expect(hits).not.toBeNull();
+        expect(hits.lessons).toHaveLength(20);
         expect(
-          (hits?.lessons as Array<{ text: string }>).every((lesson) =>
+          (hits.lessons as Array<{ text: string }>).every((lesson) =>
             lesson.text.toLowerCase().includes("searchcap"),
           ),
         ).toBe(true);
@@ -304,12 +304,16 @@ it.effect("lessons stay in separate files per allowed workspace root", () =>
 
         const primaryRead = yield* call("ec_lesson_read", {});
         const extraRead = yield* call("ec_lesson_read", { root: realExtra });
-        expect(primaryRead?.lessons).toHaveLength(1);
-        expect(extraRead?.lessons).toHaveLength(1);
-        expect((primaryRead?.lessons as Array<{ text: string }>)[0]?.text).toContain("Primary");
-        expect((extraRead?.lessons as Array<{ text: string }>)[0]?.text).toContain("Extra");
+        expect(primaryRead).not.toBeNull();
+        expect(extraRead).not.toBeNull();
+        expect(primaryRead.lessons).toHaveLength(1);
+        expect(extraRead.lessons).toHaveLength(1);
+        expect((primaryRead.lessons as Array<{ text: string }>)[0]?.text).toContain("Primary");
+        expect((extraRead.lessons as Array<{ text: string }>)[0]?.text).toContain("Extra");
 
-        const primaryDisk = yield* fs.readFileString(path.join(realPrimary, ".agents", "lessons.md"));
+        const primaryDisk = yield* fs.readFileString(
+          path.join(realPrimary, ".agents", "lessons.md"),
+        );
         const extraDisk = yield* fs.readFileString(path.join(realExtra, ".agents", "lessons.md"));
         expect(primaryDisk).toContain("Primary root");
         expect(extraDisk).toContain("Extra root");
@@ -330,36 +334,35 @@ it.effect("lessons stay in separate files per allowed workspace root", () =>
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("ec_lesson_add rejects single-word lessons, path-only lessons, and AGENTS.md duplicates", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-reject-" });
-      const realRoot = yield* fs.realPath(workspaceRoot);
-      const standingRule = "Never commit secrets to the repository";
-      yield* fs.writeFileString(
-        path.join(realRoot, "AGENTS.md"),
-        `# Rules\n\n${standingRule}\n`,
-      );
+it.effect(
+  "ec_lesson_add rejects single-word lessons, path-only lessons, and AGENTS.md duplicates",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-reject-" });
+        const realRoot = yield* fs.realPath(workspaceRoot);
+        const standingRule = "Never commit secrets to the repository";
+        yield* fs.writeFileString(path.join(realRoot, "AGENTS.md"), `# Rules\n\n${standingRule}\n`);
 
-      yield* pinClock;
-      yield* Effect.gen(function* () {
-        const word = yield* callWithFailure("ec_lesson_add", { text: "secrets" });
-        expect(word).toMatchObject({ code: "invalid_request" });
+        yield* pinClock;
+        yield* Effect.gen(function* () {
+          const word = yield* callWithFailure("ec_lesson_add", { text: "secrets" });
+          expect(word).toMatchObject({ code: "invalid_request" });
 
-        const pathOnly = yield* callWithFailure("ec_lesson_add", {
-          text: "C:\\Program Files\\App",
-        });
-        expect(pathOnly).toMatchObject({ code: "invalid_request" });
+          const pathOnly = yield* callWithFailure("ec_lesson_add", {
+            text: "C:\\Program Files\\App",
+          });
+          expect(pathOnly).toMatchObject({ code: "invalid_request" });
 
-        const duplicateRule = yield* callWithFailure("ec_lesson_add", { text: standingRule });
-        expect(duplicateRule).toMatchObject({ code: "invalid_request" });
+          const duplicateRule = yield* callWithFailure("ec_lesson_add", { text: standingRule });
+          expect(duplicateRule).toMatchObject({ code: "invalid_request" });
 
-        expect(yield* fs.exists(path.join(realRoot, ".agents", "lessons.md"))).toBe(false);
-        const agents = yield* fs.readFileString(path.join(realRoot, "AGENTS.md"));
-        expect(agents).toContain(standingRule);
-      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
-    }),
-  ).pipe(Effect.provide(NodeServices.layer)),
+          expect(yield* fs.exists(path.join(realRoot, ".agents", "lessons.md"))).toBe(false);
+          const agents = yield* fs.readFileString(path.join(realRoot, "AGENTS.md"));
+          expect(agents).toContain(standingRule);
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -5,12 +5,9 @@ import { readLocalApi } from "~/localApi";
 import { toastManager } from "~/components/ui/toast";
 
 import { readPanelTextSelection } from "./panelTextSelection";
-import {
-  buildUiSelectionReviewComment,
-  type UiSelectionSurface,
-} from "./uiSelectionReviewComment";
+import { buildUiSelectionReviewComment, type UiSelectionSurface } from "./uiSelectionReviewComment";
 
-export async function showSelectionAddToChatContextMenu(options: {
+async function showSelectionAddToChatContextMenu(options: {
   x: number;
   y: number;
   selectedText: string;

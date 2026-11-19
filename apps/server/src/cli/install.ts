@@ -1,5 +1,5 @@
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import { pathSetupCommand, resolveCommandPath } from "@t3tools/shared/shell";
+import * as HostProcess from "@egresscode/shared/HostProcess";
+import { pathSetupCommand, resolveCommandPath } from "@egresscode/shared/shell";
 import * as Console from "effect/Console";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -54,8 +54,8 @@ export const installCli = Effect.fn("cli.install.install")(function* () {
   const windows = platform === "win32";
   if (Option.isNone(runtime)) {
     const script = windows
-      ? "irm https://t3.codes/install.ps1 | iex"
-      : "curl -fsSL https://t3.codes/install.sh | sh";
+      ? "irm https://github.com/ElGodMES/EgressCode/blob/cursor/antigravity-extra-workspace-roots/scripts/install.ps1 | iex"
+      : "curl -fsSL https://github.com/ElGodMES/EgressCode/blob/cursor/antigravity-extra-workspace-roots/scripts/install.sh | sh";
     return yield* new CliInstallError({
       reason: `Only the standalone t3 can install itself. Use \`${script}\`, or Settings in the desktop app.`,
     });

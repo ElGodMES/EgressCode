@@ -10,16 +10,16 @@ import {
   type AcpRegistrySearchInput,
   type AcpRegistrySearchResult,
   type AcpRegistryDistribution as AcpRegistryDistributionKind,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import type { AcpRegistryDistributionPreference } from "../settings.ts";
 import type { AcpRegistrySettings } from "../settings.ts";
-import { cliArchiveTarCommand } from "@t3tools/shared/cliRelease";
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import { cliArchiveTarCommand } from "@egresscode/shared/cliRelease";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import {
   mergePathEntries,
   resolveSpawnCommand,
   SpawnExecutableResolution,
-} from "@t3tools/shared/shell";
+} from "@egresscode/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -44,9 +44,9 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
-import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { collectUint8StreamText } from "@egresscode/provider-core/server/collectStreamText";
+import * as ProviderHost from "@egresscode/provider-core/server/ProviderHost";
+import type * as AcpSessionRuntime from "@egresscode/provider-acp/server/AcpSessionRuntime";
 
 const ACP_REGISTRY_URL = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 
@@ -525,7 +525,7 @@ export class AcpRegistryCatalog extends Context.Service<
       input: AcpRegistryManagedBinaryUninstallInput,
     ) => Effect.Effect<AcpRegistryManagedBinaryUninstallResult, AcpRegistryError>;
   }
->()("@t3tools/provider-acp-registry/server/AcpRegistrySupport/AcpRegistryCatalog") {}
+>()("@egresscode/provider-acp-registry/server/AcpRegistrySupport/AcpRegistryCatalog") {}
 
 const layer = (options: AcpRegistryCatalogOptions) =>
   Layer.effect(AcpRegistryCatalog, makeAcpRegistryCatalog(options));
@@ -1562,11 +1562,8 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         // win32: bare "tar" may resolve to Git Bash's GNU tar, which cannot read zip archives
         // and parses "C:\..." as a remote host. System32 tar is bsdtar and handles both.
         const tarCommand =
-          platform === "win32"
-            ? cliArchiveTarCommand(platform, hostEnvironment)
-            : "tar";
-        const localFlag =
-          platform === "win32" && tarCommand === "tar" ? ["--force-local"] : [];
+          platform === "win32" ? cliArchiveTarCommand(platform, hostEnvironment) : "tar";
+        const localFlag = platform === "win32" && tarCommand === "tar" ? ["--force-local"] : [];
         const listArgs =
           kind === "tar_gz"
             ? [...localFlag, "-tzf", archivePath]
@@ -1590,7 +1587,13 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           yield* runCommand("unzip", ["-q", archivePath, "-d", extractionRoot]);
         } else {
           const extractFlag = kind === "tar_gz" ? "-xzf" : kind === "tar_bz2" ? "-xjf" : "-xf";
-          yield* runCommand(tarCommand, [...localFlag, extractFlag, archivePath, "-C", extractionRoot]);
+          yield* runCommand(tarCommand, [
+            ...localFlag,
+            extractFlag,
+            archivePath,
+            "-C",
+            extractionRoot,
+          ]);
         }
       }
 

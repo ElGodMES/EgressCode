@@ -7,7 +7,7 @@ import {
   type MobileThemeVariables,
 } from "./mobileTheme";
 
-import { EC_CHAT_THEME } from "@t3tools/shared/themePalettes";
+import { EC_CHAT_THEME } from "@egresscode/shared/themePalettes";
 
 const MOBILE_THEME_VARIABLE_NAMES = Object.keys(
   createMobileThemeVariables(EC_CHAT_THEME.colors, "light"),

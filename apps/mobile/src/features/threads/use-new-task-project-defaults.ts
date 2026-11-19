@@ -1,10 +1,13 @@
-import { resolveFilesystemReadAccess } from "@t3tools/client-runtime/state/filesystem";
-import { isScratchProject } from "@t3tools/client-runtime/state/projects";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { ProjectReadFileResult } from "@t3tools/contracts";
-import { DEFAULT_SERVER_SETTINGS, EC_PROJECT_FILE_NAME } from "@t3tools/contracts";
-import { resolveNewThreadEnvMode, resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
+import { resolveFilesystemReadAccess } from "@egresscode/client-runtime/state/filesystem";
+import { isScratchProject } from "@egresscode/client-runtime/state/projects";
+import type { EnvironmentProject } from "@egresscode/client-runtime/state/shell";
+import type { ProjectReadFileResult } from "@egresscode/contracts";
+import { DEFAULT_SERVER_SETTINGS, EC_PROJECT_FILE_NAME } from "@egresscode/contracts";
+import {
+  resolveNewThreadEnvMode,
+  resolveProjectSettings,
+} from "@egresscode/shared/projectSettings";
+import { parseT3ProjectFile } from "@egresscode/shared/t3ProjectFile";
 
 import { m } from "../../i18n/messages";
 import { useEnvironmentServerConfig } from "../../state/entities";

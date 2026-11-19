@@ -33,9 +33,7 @@ export const SendToTeamFooterToggle = memo(function SendToTeamFooterToggle(props
       )}
     </ComposerControl>
   );
-  const tooltip = props.disabled
-    ? (props.disabledTooltip ?? props.label)
-    : props.enabledTooltip;
+  const tooltip = props.disabled ? (props.disabledTooltip ?? props.label) : props.enabledTooltip;
   return (
     <Tooltip>
       <TooltipTrigger render={control} />

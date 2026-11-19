@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@egresscode/contracts";
 import * as Schema from "effect/Schema";
 
 /**

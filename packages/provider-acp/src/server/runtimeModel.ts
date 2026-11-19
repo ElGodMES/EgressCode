@@ -9,13 +9,13 @@ import * as EffectAcpSchemaV1 from "effect-acp/schema-v1";
 import {
   deriveToolActivityPresentation,
   mergeToolActivityData,
-} from "@t3tools/shared/toolActivity";
-import { EC_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
+} from "@egresscode/shared/toolActivity";
+import { EC_MCP_TOOL_NAMES } from "@egresscode/shared/t3McpToolPresentation";
 import type {
   OrchestrationV2ProviderThreadNativeMetadata,
   ThreadTokenUsageSnapshot,
   ToolLifecycleItemType,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1080,7 +1080,7 @@ function acpMcpFallbackInput(value: string | undefined): Record<string, unknown>
   return undefined;
 }
 
-// Known T3 inventory gates matches, so server-name separators can stay loose. Kiro titles "@t3-code/<tool>".
+// Known T3 inventory gates matches, so server-name separators can stay loose. Kiro titles "@eccode/<tool>".
 const EC_MCP_TITLE_CALL =
   /^(?:@|mcp[-_]{1,2})?t3[-_ ]?code[-_.:/ ]{1,3}(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*)(?::.*)?$/i;
 
@@ -1137,7 +1137,7 @@ export function extractMcpToolCallIdentity(
           boundary >= 0 &&
           !/[A-Za-z0-9]/.test(metaToolName.charAt(boundary)))
       ) {
-        return { server: "t3-code", tool: knownTool };
+        return { server: "eccode", tool: knownTool };
       }
     }
   }
@@ -1162,7 +1162,7 @@ export function extractMcpToolCallIdentity(
     const deviceTool = EC_MCP_TITLE_CALL.exec(devicePath.slice("xd://".length))?.groups?.tool;
     if (deviceTool !== undefined && EC_MCP_TOOL_NAMES.has(deviceTool)) {
       const input = acpMcpFallbackInput(rawInput.content);
-      return { server: "t3-code", tool: deviceTool, ...(input === undefined ? {} : { input }) };
+      return { server: "eccode", tool: deviceTool, ...(input === undefined ? {} : { input }) };
     }
   }
   const candidates = [
@@ -1181,7 +1181,7 @@ export function extractMcpToolCallIdentity(
       /^editor_ec_?code_[0-9a-f]{8}$/.test(qualified[1]) &&
       EC_MCP_TOOL_NAMES.has(qualified[2])
     ) {
-      return { server: "t3-code", tool: qualified[2] };
+      return { server: "eccode", tool: qualified[2] };
     }
     if (qualified?.[1] && qualified[2] && !/^t3[-_ ]?code$/i.test(qualified[1]))
       return { server: qualified[1], tool: qualified[2] };
@@ -1191,7 +1191,7 @@ export function extractMcpToolCallIdentity(
       EC_MCP_BARE_TITLE_CALL.exec(trimmed);
     const candidateTool = match?.groups?.tool;
     if (candidateTool !== undefined && EC_MCP_TOOL_NAMES.has(candidateTool)) {
-      return { server: "t3-code", tool: candidateTool };
+      return { server: "eccode", tool: candidateTool };
     }
   }
   const commands = [
@@ -1204,7 +1204,7 @@ export function extractMcpToolCallIdentity(
     const match = ACP_MCP_FALLBACK_CALL.exec(command);
     if (match?.[1] !== undefined) {
       const input = acpMcpFallbackInput(match[2]);
-      return { server: "t3-code", tool: match[1], ...(input === undefined ? {} : { input }) };
+      return { server: "eccode", tool: match[1], ...(input === undefined ? {} : { input }) };
     }
   }
   return undefined;

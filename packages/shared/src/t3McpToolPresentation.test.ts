@@ -15,15 +15,15 @@ describe("resolveT3McpToolPresentation", () => {
         "mcp__t3-code__",
         "mcp__ec_code__",
         "mcp__eccode__",
-        "T3-code.",
         "eccode.",
-        "t3-code-direct.",
+        "eccode.",
+        "eccode-direct.",
         "mcp__ec_code_direct__",
         "ec_code/",
         "eccode:",
         "mcp_t3-code_",
-        "T3 Code ",
-        "t3-code · ",
+        "Egress Code ",
+        "eccode · ",
       ]) {
         expect(resolveT3McpToolPresentation(`${prefix}${tool} completed`), tool).toEqual(
           presentation,
@@ -35,9 +35,9 @@ describe("resolveT3McpToolPresentation", () => {
 
   it("matches OpenCode 2's per-thread server names, whose thread ids hold underscores", () => {
     expect(
-      resolveT3McpToolPresentation("t3-code-thread_opencode2-adapter_delegate_task")?.displayName,
+      resolveT3McpToolPresentation("eccode-thread_opencode2-adapter_delegate_task")?.displayName,
     ).toBe("Delegate a child task");
-    expect(resolveT3McpToolPresentation("t3-code-thread_opencode2-adapter_not_a_tool")).toBeNull();
+    expect(resolveT3McpToolPresentation("eccode-thread_opencode2-adapter_not_a_tool")).toBeNull();
   });
 });
 

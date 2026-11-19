@@ -1,4 +1,4 @@
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@egresscode/client-runtime/state/shell";
 import {
   EnvironmentId,
   IssueTrackerKind,
@@ -7,7 +7,7 @@ import {
   ThreadId,
   type PullRequestCheck,
   type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import { DraftId } from "~/composerDraftStore";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";

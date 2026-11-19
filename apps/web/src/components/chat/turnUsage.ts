@@ -2,7 +2,7 @@ import type {
   OrchestrationV2ProviderTurn,
   OrchestrationV2RunAttempt,
   RunId,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 

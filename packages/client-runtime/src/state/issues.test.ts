@@ -10,7 +10,7 @@ import {
   type IssueCommentsPage,
   type IssueListEntry,
   type IssueListResult,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";

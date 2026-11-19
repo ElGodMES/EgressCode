@@ -1,17 +1,17 @@
 import {
   DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
   DESKTOP_UPDATE_IN_PROGRESS_TTL_MS,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import type {
   DesktopSshEnvironmentBootstrap,
   DesktopSshEnvironmentTarget,
-} from "@t3tools/contracts";
-import { waitForHttpReady as waitForHttpReadyShared } from "@t3tools/shared/httpReadiness";
-import { cliReleaseDownloadBaseUrl } from "@t3tools/shared/cliRelease";
-import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import * as NetService from "@t3tools/shared/Net";
-import { extractJsonObject, fromLenientJson } from "@t3tools/shared/schemaJson";
-import { satisfiesSemverRange } from "@t3tools/shared/semver";
+} from "@egresscode/contracts";
+import { waitForHttpReady as waitForHttpReadyShared } from "@egresscode/shared/httpReadiness";
+import { cliReleaseDownloadBaseUrl } from "@egresscode/shared/cliRelease";
+import * as KeyedLock from "@egresscode/shared/KeyedLock";
+import * as NetService from "@egresscode/shared/Net";
+import { extractJsonObject, fromLenientJson } from "@egresscode/shared/schemaJson";
+import { satisfiesSemverRange } from "@egresscode/shared/semver";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Duration from "effect/Duration";
@@ -534,7 +534,7 @@ if ! ec_runtime_ready; then
     elif command -v wget >/dev/null 2>&1; then wget -q --timeout=30 --tries=1 "$1" -O "$2"
     else printf 'Remote host needs curl or wget to download %s.\\n' "$EC_ARCHIVE" >&2; exit 1
     fi || {
-      printf 'Could not download t3 %s from %s. If this host cannot reach it, install t3 %s on it with https://t3.codes/install.sh (ECCODE_VERSION=%s; ECCODE_RELEASE_BASE_URL selects a mirror).\\n' "$EC_ARCHIVE_VERSION" "$1" "$EC_ARCHIVE_VERSION" "$EC_ARCHIVE_VERSION" >&2
+      printf 'Could not download t3 %s from %s. If this host cannot reach it, install t3 %s on it with https://github.com/ElGodMES/EgressCode/blob/cursor/antigravity-extra-workspace-roots/scripts/install.sh (ECCODE_VERSION=%s; ECCODE_RELEASE_BASE_URL selects a mirror).\\n' "$EC_ARCHIVE_VERSION" "$1" "$EC_ARCHIVE_VERSION" "$EC_ARCHIVE_VERSION" >&2
       exit 1
     }
   }
@@ -2124,7 +2124,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
 export class SshEnvironmentManager extends Context.Service<
   SshEnvironmentManager,
   SshEnvironmentManagerShape
->()("@t3tools/ssh/tunnel/SshEnvironmentManager") {
+>()("@egresscode/ssh/tunnel/SshEnvironmentManager") {
   static readonly layer = (options: SshEnvironmentManagerOptions = {}) =>
     Layer.effect(SshEnvironmentManager, makeSshEnvironmentManager(options));
 }

@@ -1,5 +1,5 @@
 {
-  "name": "@t3tools/client-runtime",
+  "name": "@egresscode/client-runtime",
   "private": true,
   "type": "module",
   "exports": {
@@ -171,9 +171,9 @@
       "types": "./src/voice-input/index.ts",
       "default": "./src/voice-input/index.ts"
     },
-    "./t3ToolSummary": {
-      "types": "./src/t3ToolSummary.ts",
-      "default": "./src/t3ToolSummary.ts"
+    "./ecToolSummary": {
+      "types": "./src/ecToolSummary.ts",
+      "default": "./src/ecToolSummary.ts"
     },
     "./relay": {
       "types": "./src/relay/index.ts",
@@ -625,21 +625,21 @@
     "test": "vp test run"
   },
   "dependencies": {
+    "@egresscode/contracts": "workspace:*",
+    "@egresscode/provider-acp-registry": "workspace:*",
+    "@egresscode/provider-core": "workspace:*",
+    "@egresscode/provider-cursor": "workspace:*",
+    "@egresscode/provider-fx": "workspace:*",
+    "@egresscode/provider-grok": "workspace:*",
+    "@egresscode/provider-kiro": "workspace:*",
+    "@egresscode/provider-muse": "workspace:*",
+    "@egresscode/provider-opencode": "workspace:*",
+    "@egresscode/provider-pi": "workspace:*",
+    "@egresscode/secret-provider-definitions": "workspace:*",
+    "@egresscode/shared": "workspace:*",
+    "@egresscode/source-control-core": "workspace:*",
+    "@egresscode/source-control-definitions": "workspace:*",
     "@pierre/diffs": "catalog:",
-    "@t3tools/contracts": "workspace:*",
-    "@t3tools/provider-acp-registry": "workspace:*",
-    "@t3tools/provider-core": "workspace:*",
-    "@t3tools/provider-cursor": "workspace:*",
-    "@t3tools/provider-fx": "workspace:*",
-    "@t3tools/provider-grok": "workspace:*",
-    "@t3tools/provider-kiro": "workspace:*",
-    "@t3tools/provider-muse": "workspace:*",
-    "@t3tools/provider-opencode": "workspace:*",
-    "@t3tools/provider-pi": "workspace:*",
-    "@t3tools/secret-provider-definitions": "workspace:*",
-    "@t3tools/shared": "workspace:*",
-    "@t3tools/source-control-core": "workspace:*",
-    "@t3tools/source-control-definitions": "workspace:*",
     "effect": "catalog:",
     "gt-i18n": "1.0.40",
     "jszip": "3.10.1",

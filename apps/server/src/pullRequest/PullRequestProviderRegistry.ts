@@ -1,10 +1,10 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type { SourceControlProviderKind } from "@t3tools/contracts";
+import type { SourceControlProviderKind } from "@egresscode/contracts";
 
 import * as BuiltInDrivers from "../sourceControl/builtInDrivers.ts";
-import type { PullRequestProviderApi } from "@t3tools/source-control-core/server/PullRequestProvider";
+import type { PullRequestProviderApi } from "@egresscode/source-control-core/server/PullRequestProvider";
 
 export class PullRequestProviderRegistry extends Context.Service<
   PullRequestProviderRegistry,

@@ -3,7 +3,7 @@ import {
   ProjectId,
   type RepositoryIdentity,
   SourceControlProviderKind,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -21,17 +21,17 @@ describe("findProjectForChangeRequest", () => {
   it("matches a nested GitLab group by the whole path below the host", () => {
     const projects = [
       project({
-        canonicalKey: "gitlab.com/t3tools/platform/eccode",
+        canonicalKey: "gitlab.com/egresscode/platform/eccode",
         provider: SourceControlProviderKind.make("gitlab"),
-        displayName: "t3tools/platform/eccode",
-        owner: "t3tools",
+        displayName: "egresscode/platform/eccode",
+        owner: "elgodmes",
         name: "eccode",
       }),
     ];
     expect(
       findProjectForChangeRequest(projects, {
         host: "gitlab.com",
-        repository: "t3tools/platform/eccode",
+        repository: "egresscode/platform/eccode",
         number: 42,
       }),
     ).toBe(projects[0]);
@@ -40,7 +40,7 @@ describe("findProjectForChangeRequest", () => {
   it("claims nothing for a lookalike host, which is what keeps a link a link", () => {
     const projects = [
       project({
-        canonicalKey: "github.com/pingdotgg/t3code",
+        canonicalKey: "github.com/ElGodMES/EgressCode",
         provider: SourceControlProviderKind.make("github"),
         owner: "pingdotgg",
         name: "eccode",
@@ -49,7 +49,7 @@ describe("findProjectForChangeRequest", () => {
     expect(
       findProjectForChangeRequest(projects, {
         host: "github.com-evil.test",
-        repository: "pingdotgg/t3code",
+        repository: "ElGodMES/EgressCode",
         number: 1,
       }),
     ).toBeUndefined();

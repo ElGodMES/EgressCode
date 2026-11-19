@@ -4,7 +4,7 @@ import type {
   ServerProvider,
   ServerProviderUsageWindow,
   UsageLimitSourceSnapshots,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import {
   collectProviderUsageLimits,
   formatDuration,
@@ -12,13 +12,13 @@ import {
   limitsNotice,
   paceOf,
   remainingPercent,
-} from "@t3tools/shared/usageLimits";
+} from "@egresscode/shared/usageLimits";
 import type { ReactNode } from "react";
 import { DateTime } from "effect";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
-import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
+import type { ContextWindowSnapshot } from "@egresscode/client-runtime/state/context-window";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { formatTurnUsage, formatUsd, summarizeTurnUsage } from "./turnUsage";
 import { cn } from "../../lib/utils";

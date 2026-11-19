@@ -9,7 +9,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as HttpClient from "effect/http/HttpClient";
 import { ChildProcessSpawner } from "effect/process";
-import * as NetService from "@t3tools/shared/Net";
+import * as NetService from "@egresscode/shared/Net";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -333,8 +333,8 @@ it.effect("points a stale t3 launcher at the updated AppImage with Local environ
       baseDir,
       platform: "linux",
     } as DesktopEnvironment.DesktopEnvironment["Service"]);
-    const removedAppImage = path.join(baseDir, "T3-Code-0.1.6-x86_64.AppImage");
-    const updatedAppImage = path.join(baseDir, "T3-Code-0.1.7-x86_64.AppImage");
+    const removedAppImage = path.join(baseDir, "EgressCode-0.1.6-x86_64.AppImage");
+    const updatedAppImage = path.join(baseDir, "EgressCode-0.1.7-x86_64.AppImage");
     yield* fs.makeDirectory(path.dirname(launcher), { recursive: true });
     yield* fs.writeFileString(
       launcher,

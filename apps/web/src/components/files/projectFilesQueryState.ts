@@ -5,8 +5,8 @@ import {
   ProjectReadFileError,
   type ProjectReadFileResult,
   EC_PROJECT_FILE_NAME,
-} from "@t3tools/contracts";
-import { SCRATCHPAD_FILE_NAME } from "@t3tools/shared/scratchpad";
+} from "@egresscode/contracts";
+import { SCRATCHPAD_FILE_NAME } from "@egresscode/shared/scratchpad";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

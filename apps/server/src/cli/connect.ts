@@ -7,10 +7,10 @@ import {
   formatConnectReachable,
   type RelayClientInstallProgressEvent,
   type RelayClientInstallProgressStage,
-} from "@t3tools/contracts";
-import { RelayOkResponse } from "@t3tools/contracts/relay";
-import * as RelayClient from "@t3tools/shared/relayClient";
-import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+} from "@egresscode/contracts";
+import { RelayOkResponse } from "@egresscode/contracts/relay";
+import * as RelayClient from "@egresscode/shared/relayClient";
+import { withRelayClientTracing } from "@egresscode/shared/relayTracing";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";

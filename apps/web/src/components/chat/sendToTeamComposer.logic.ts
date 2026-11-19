@@ -1,4 +1,4 @@
-import type { AgentRole, AgentRoleAssignments, ModelSelection } from "@t3tools/contracts";
+import type { AgentRole, AgentRoleAssignments, ModelSelection } from "@egresscode/contracts";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import type { AppModelOption } from "../../modelSelection";
 import { getTriggerDisplayModelName, getDisplayModelName } from "./providerIconUtils";
@@ -60,9 +60,7 @@ export function sendToTeamDisabledTooltip(
   return AGENT_TEAM_SEND_BLOCK_MESSAGES[reason];
 }
 
-export function formatTeamRosterTriggerLabel(
-  displayNames: ReadonlyArray<string>,
-): string {
+export function formatTeamRosterTriggerLabel(displayNames: ReadonlyArray<string>): string {
   if (displayNames.length === 0) {
     return "Team";
   }
@@ -116,10 +114,7 @@ export function resolveRosterDisplayEntries(input: {
   const roleIdForSelection = (selection: ModelSelection) => {
     if (!input.roleAssignments) return undefined;
     for (const [roleId, assigned] of Object.entries(input.roleAssignments)) {
-      if (
-        assigned.instanceId === selection.instanceId &&
-        assigned.model === selection.model
-      ) {
+      if (assigned.instanceId === selection.instanceId && assigned.model === selection.model) {
         return input.agentRoles.find((role) => role.id === roleId)?.label;
       }
     }
@@ -138,9 +133,7 @@ export function resolveRosterDisplayEntries(input: {
     const shortLabel = model
       ? `${getTriggerDisplayModelName(model, entry?.driverKind)}${unavailable}`
       : selection.model;
-    const fullLabel = model
-      ? `${getDisplayModelName(model)}${unavailable}`
-      : selection.model;
+    const fullLabel = model ? `${getDisplayModelName(model)}${unavailable}` : selection.model;
     const roleLabel = roleIdForSelection(selection);
     return {
       instanceId: selection.instanceId,

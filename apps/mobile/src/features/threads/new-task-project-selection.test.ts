@@ -1,7 +1,7 @@
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId } from "@egresscode/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@egresscode/client-runtime/state/shell";
 import type { HomeProjectScope } from "../home/homeThreadList";
 import {
   getProjectScopeSelectionTarget,
@@ -46,8 +46,8 @@ function makeProject(
 
 function makeScope(projects: ReadonlyArray<EnvironmentProject>): HomeProjectScope {
   return {
-    key: "github.com/t3tools/eccode",
-    title: "T3 Code",
+    key: "github.com/elgodmes/eccode",
+    title: "Egress Code",
     representative: projects[0]!,
     projects,
     projectRefs: projects.map((project) => ({
@@ -112,10 +112,10 @@ describe("newTaskFilteredProject", () => {
 
 describe("resolveEnvironmentProjectMatch", () => {
   it("follows the same repository onto the target machine", () => {
-    const selected = makeProject("eccode", "mac", { repositoryKey: "github.com/t3tools/eccode" });
+    const selected = makeProject("eccode", "mac", { repositoryKey: "github.com/elgodmes/eccode" });
     const target = [
-      makeProject("other", "server", { repositoryKey: "github.com/t3tools/other" }),
-      makeProject("eccode-clone", "server", { repositoryKey: "github.com/t3tools/eccode" }),
+      makeProject("other", "server", { repositoryKey: "github.com/elgodmes/other" }),
+      makeProject("eccode-clone", "server", { repositoryKey: "github.com/elgodmes/eccode" }),
     ];
     expect(resolveEnvironmentProjectMatch(target, selected)).toBe(target[1]);
     expect(isSameRepository(target[1]!, selected)).toBe(true);
@@ -139,7 +139,7 @@ describe("resolveEnvironmentProjectMatch", () => {
 
   it("does not treat a known different repository as a basename or title match", () => {
     const selected = makeProject("eccode", "mac", {
-      repositoryKey: "github.com/t3tools/eccode",
+      repositoryKey: "github.com/elgodmes/eccode",
       workspaceRoot: "/Users/me/eccode",
     });
     const fork = makeProject("fork", "server", {

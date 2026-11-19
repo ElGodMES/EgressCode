@@ -11,15 +11,15 @@ import {
   RunId,
   type RuntimeMode,
   ThreadId,
-} from "@t3tools/contracts";
-import { ACP_PROTOCOL } from "@t3tools/provider-acp/server/adapter";
-import { FxSettings } from "@t3tools/provider-fx/settings";
-import { FX_DRIVER_KIND, makeFxAdapterV2 } from "@t3tools/provider-fx/testing";
-import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
-import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
-import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+} from "@egresscode/contracts";
+import { ACP_PROTOCOL } from "@egresscode/provider-acp/server/adapter";
+import { FxSettings } from "@egresscode/provider-fx/settings";
+import { FX_DRIVER_KIND, makeFxAdapterV2 } from "@egresscode/provider-fx/testing";
+import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import { ProviderAdapterV2RuntimePolicy } from "@egresscode/provider-core/server/ProviderAdapter";
+import * as TestProviderHost from "@egresscode/provider-testing/TestProviderHost";
+import { resolveSelfInvocation } from "@egresscode/shared/nodeRuntime";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

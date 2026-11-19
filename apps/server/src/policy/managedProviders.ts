@@ -14,16 +14,16 @@ import {
   resolveProviderInstanceEnabled,
   type RuntimeMode,
   type ServerSettings,
-} from "@t3tools/contracts";
-import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
-import { cursorClient } from "@t3tools/provider-cursor/client";
-import { fxClient } from "@t3tools/provider-fx/client";
-import { grokClient } from "@t3tools/provider-grok/client";
-import { kiroClient } from "@t3tools/provider-kiro/client";
-import { museClient } from "@t3tools/provider-muse/client";
-import { openCodeClient } from "@t3tools/provider-opencode/client";
-import { piClient } from "@t3tools/provider-pi/client";
-import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
+} from "@egresscode/contracts";
+import { acpRegistryClient } from "@egresscode/provider-acp-registry/client";
+import { cursorClient } from "@egresscode/provider-cursor/client";
+import { fxClient } from "@egresscode/provider-fx/client";
+import { grokClient } from "@egresscode/provider-grok/client";
+import { kiroClient } from "@egresscode/provider-kiro/client";
+import { museClient } from "@egresscode/provider-muse/client";
+import { openCodeClient } from "@egresscode/provider-opencode/client";
+import { piClient } from "@egresscode/provider-pi/client";
+import type { ProviderClientDefinition } from "@egresscode/provider-core/client";
 
 interface KnownDriver {
   readonly label: string;
@@ -87,7 +87,7 @@ type PinnedConfigField = (typeof PINNED_CONFIG_FIELDS)[number];
 /**
  * Fields that decide what a provider starts and reads on startup; a driver has those its schema
  * has. Under a ceiling they are the administrator's: a wrapper binary, a skip-permissions flag, or
- * a config directory with allow rules each outrank T3 Code's mode, and no flag filter stops a wrapper.
+ * a config directory with allow rules each outrank Egress Code's mode, and no flag filter stops a wrapper.
  */
 const LAUNCH_CONFIG_FIELDS = [
   "binaryPath",

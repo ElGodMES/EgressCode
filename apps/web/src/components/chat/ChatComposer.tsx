@@ -37,7 +37,7 @@ import type {
   ScopedThreadRef,
   ServerProvider,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import {
   EnvironmentRequestInvalidError,
   AuthOrchestrationOperateScope,
@@ -47,18 +47,18 @@ import {
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
-} from "@t3tools/contracts";
-import type { EnvironmentConnectionPresentation } from "@t3tools/client-runtime/connection";
-import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+} from "@egresscode/contracts";
+import type { EnvironmentConnectionPresentation } from "@egresscode/client-runtime/connection";
+import { settlePromise, squashAtomCommandFailure } from "@egresscode/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
-import { formatComposerModelMention } from "@t3tools/client-runtime/composer-model-mentions";
-import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
+import { formatComposerModelMention } from "@egresscode/client-runtime/composer-model-mentions";
+import { isPasteAsTextShortcut } from "@egresscode/client-runtime/text-paste";
+import { scopedThreadKey, scopeThreadRef } from "@egresscode/client-runtime/environment";
+import { serializeComposerFileLink } from "@egresscode/shared/composerTrigger";
 import { type FolderDropTarget, folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
 import { splitTransferredFiles } from "./workspaceFileDrop";
-import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
-import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
+import { createModelSelection, normalizeModelSlug } from "@egresscode/shared/model";
+import { USAGE_LIMITS_COMMAND } from "@egresscode/shared/usageLimits";
 import {
   memo,
   use,
@@ -181,7 +181,7 @@ import {
   formatComposerContextReference,
   threadContextRecord,
   toKindScopedComposerContextId,
-} from "@t3tools/shared/composerContextReferences";
+} from "@egresscode/shared/composerContextReferences";
 import {
   shouldUseCompactComposerPrimaryActions,
   shouldUseCompactComposerFooter,
@@ -223,12 +223,12 @@ import { useThreadContextDrop, threadContextDropTargetProps } from "./threadCont
 import { droppedThreadContextRecord } from "./threadContextDrop.logic";
 import { readThreadShell } from "~/state/entities";
 import { useLinkedEnvironments } from "~/state/peerLinks";
-import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
+import { encodeComposerContextFragment } from "@egresscode/shared/composerContextClipboard";
 import type {
   ComposerContextRecord,
   OrchestrationV2Run,
   ThreadPullRequestLink,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import { threadContextAttachment } from "~/lib/threadContextAttachment";
 import {
   type ComposerCommandItem,
@@ -272,13 +272,17 @@ const isEnvironmentRequestInvalidError = Schema.is(EnvironmentRequestInvalidErro
 import { toastManager } from "../ui/toast";
 import { BuildingIcon, PlayIcon, ReplyIcon, UsersIcon, XIcon } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
-import { assistantCitationLabel } from "@t3tools/shared/assistantCitations";
+import { assistantCitationLabel } from "@egresscode/shared/assistantCitations";
 import { assistantCitationNavigation } from "../../lib/assistantCitationNavigation";
 import { Button } from "../ui/button";
 import { useManagedPolicy } from "../../state/managedPolicy";
 import { hasProviderSetup } from "./ProviderStatusBanner";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
-import type { AgentRole, AgentRoleAssignments, UnifiedSettings } from "@t3tools/contracts/settings";
+import type {
+  AgentRole,
+  AgentRoleAssignments,
+  UnifiedSettings,
+} from "@egresscode/contracts/settings";
 import { isVideoAttachment, type SessionPhase, type Thread } from "../../types";
 import { type ComposerPromptHistoryPosition } from "./composerPromptHistory";
 import { usePendingUserInputDraft } from "./usePendingThreadRequests";
@@ -287,11 +291,11 @@ import {
   composerRunsDraftLocally,
   resolveComposerDispatchMode,
   type ComposerDispatchMode,
-} from "@t3tools/client-runtime/state/composer-dispatch";
+} from "@egresscode/client-runtime/state/composer-dispatch";
 import {
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
-} from "@t3tools/client-runtime/providerSkills";
+} from "@egresscode/client-runtime/providerSkills";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { Kbd } from "../ui/kbd";
 import { useSoftwareKeyboardOpen } from "../../hooks/useSoftwareKeyboardOpen";
@@ -2526,12 +2530,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     : composerControlsCollapsed
       ? 0
       : expandedControlsIconOnlyBlockCount;
-  const [sendWithoutTeam, setSendWithoutTeam] = useState(false);
-  if (props.sendWithoutTeamRef) props.sendWithoutTeamRef.current = sendWithoutTeam;
+  const [sendWithoutTeam, setSendWithoutTeamState] = useState(false);
+  const setSendWithoutTeam = useStableCallback((next: boolean) => {
+    setSendWithoutTeamState(next);
+    const ref = props.sendWithoutTeamRef;
+    if (ref) Object.assign(ref, { current: next });
+  });
+  const threadMessages = props.threadMessages;
   const teamSelectionsForThread = useAtomValue(teamThreadSelectionsAtom(routeThreadRef.threadId));
   const isExistingTeamThread =
     teamSelectionsForThread !== null ||
-    (routeKind === "server" && isAgentTeamThread(props.threadMessages));
+    (routeKind === "server" && isAgentTeamThread(threadMessages));
   const teamSendAvailable =
     (routeKind === "draft" &&
       (multipleModelSelections?.length ?? 0) > 1 &&
@@ -2543,26 +2552,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const sendToTeam = sendToTeamByRoute[routeSendToTeamKey] ?? false;
   const setSendToTeam = useStableCallback((next: boolean) => {
     setSendToTeamByRoute((current) =>
-      current[routeSendToTeamKey] === next
-        ? current
-        : { ...current, [routeSendToTeamKey]: next },
+      current[routeSendToTeamKey] === next ? current : { ...current, [routeSendToTeamKey]: next },
     );
+    const ref = props.sendToTeamRef;
+    if (ref) Object.assign(ref, { current: next });
   });
-  if (props.sendToTeamRef) props.sendToTeamRef.current = sendToTeam;
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- exposes clear() for the send hook after a successful team dispatch
   useEffect(() => {
-    if (!props.clearSendToTeamRef) return;
-    props.clearSendToTeamRef.current = () => setSendToTeam(false);
+    const clearRef = props.clearSendToTeamRef;
+    if (!clearRef) return;
+    Object.assign(clearRef, { current: () => setSendToTeam(false) });
     return () => {
-      props.clearSendToTeamRef.current = null;
+      Object.assign(clearRef, { current: null });
     };
-  }, [props.clearSendToTeamRef, routeSendToTeamKey, setSendToTeam]);
+  }, [props.clearSendToTeamRef, setSendToTeam]);
   const roleAssignmentCount = Object.keys(agentRoleAssignments).length;
   const sendToTeamVisibility = resolveSendToTeamControlVisibility({
     multipleModelSelections,
     isExistingTeamThread,
-    pendingOrApprovalBlocksComposer:
-      pendingUserInputs.length > 0 || isComposerApprovalState,
+    pendingOrApprovalBlocksComposer: pendingUserInputs.length > 0 || isComposerApprovalState,
     roleAssignmentCount,
   });
   const teamRoster = resolveTeamSelectionsFromRoleAssignments(agentRoleAssignments);

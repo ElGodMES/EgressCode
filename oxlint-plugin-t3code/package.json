@@ -1,5 +1,5 @@
 {
-  "name": "@t3tools/oxlint-plugin-eccode",
+  "name": "@egresscode/oxlint-plugin-eccode",
   "private": true,
   "type": "module",
   "scripts": {

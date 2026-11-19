@@ -1,11 +1,17 @@
 import {
   OrchestratorMcpFailure,
+  type OrchestrationV2Run,
   type OrchestrationV2ShellThreadStatus,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItem,
   type ThreadId,
-} from "@t3tools/contracts";
-import { isAbsolutePath, normalizeProjectPathForComparison } from "@t3tools/shared/path";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+} from "@egresscode/contracts";
+import {
+  isAbsolutePath,
+  normalizeProjectPathForComparison,
+  resolveWorkspaceFilePath,
+} from "@egresscode/shared/path";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { Tool } from "effect/ai";
@@ -28,13 +34,40 @@ const LIVE_HINT_STATUSES: ReadonlySet<OrchestrationV2ShellThreadStatus> = new Se
   "waiting",
 ]);
 
+const LIVE_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
+  "queued",
+  "preparing",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+const IN_FLIGHT_ITEM_STATUSES: ReadonlySet<OrchestrationV2TurnItem["status"]> = new Set([
+  "pending",
+  "running",
+  "waiting",
+]);
+
+const FILE_PATH_INPUT_KEYS = [
+  "file_path",
+  "filePath",
+  "notebook_path",
+  "filename",
+  "fileName",
+  "path",
+  "old_path",
+  "target_file",
+] as const;
+
+const FILE_PATH_LIST_INPUT_KEYS = ["files", "paths", "file_paths", "filePaths"] as const;
+
 const invalidRequest = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 
-export const pathSeparatorFor = (normalized: string): "/" | "\\" =>
+const pathSeparatorFor = (normalized: string): "/" | "\\" =>
   normalized.includes("\\") ? "\\" : "/";
 
-export const pathsOverlapForBuildHint = (buildPath: string, candidate: string): boolean => {
+const pathsOverlapForBuildHint = (buildPath: string, candidate: string): boolean => {
   const a = normalizeProjectPathForComparison(buildPath);
   const b = normalizeProjectPathForComparison(candidate);
   if (a === b) return true;
@@ -44,11 +77,10 @@ export const pathsOverlapForBuildHint = (buildPath: string, candidate: string): 
   return b.startsWith(aPrefix) || a.startsWith(bPrefix);
 };
 
-export const pickMatchedRoot = (
-  buildPath: string,
-  candidates: ReadonlyArray<string>,
-): string | null => {
-  const overlapping = candidates.filter((candidate) => pathsOverlapForBuildHint(buildPath, candidate));
+const pickMatchedRoot = (buildPath: string, candidates: ReadonlyArray<string>): string | null => {
+  const overlapping = candidates.filter((candidate) =>
+    pathsOverlapForBuildHint(buildPath, candidate),
+  );
   if (overlapping.length === 0) return null;
   const buildNorm = normalizeProjectPathForComparison(buildPath);
   const exact = overlapping.find(
@@ -60,6 +92,65 @@ export const pickMatchedRoot = (
       normalizeProjectPathForComparison(right).length -
       normalizeProjectPathForComparison(left).length,
   )[0]!;
+};
+
+/** `candidate` is the declared file itself or sits under it, at a path-component boundary. */
+const declaredCoversPath = (declared: string, candidate: string): boolean => {
+  if (candidate === declared) return true;
+  const sep = pathSeparatorFor(declared);
+  return candidate.startsWith(declared.endsWith(sep) ? declared : `${declared}${sep}`);
+};
+
+/** Two declared footprints conflict when either entry names the other or a file under it. */
+const footprintsOverlap = (left: string, right: string): boolean =>
+  declaredCoversPath(left, right) || declaredCoversPath(right, left);
+
+const resolveHintPath = (base: string, entry: string): string | null => {
+  const trimmed = entry.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("~")) return null;
+  return isAbsolutePath(trimmed) ? trimmed : resolveWorkspaceFilePath(trimmed, base);
+};
+
+const isBuildHintToolName = (toolName: string | null): boolean => {
+  if (toolName === null) return false;
+  const normalized = toolName.toLowerCase();
+  return normalized === "ec_build_hint" || normalized.endsWith("__ec_build_hint");
+};
+
+const stringField = (input: object, key: string): string | null => {
+  const value = Reflect.get(input, key);
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+};
+
+const toolInputFilePaths = (input: unknown): ReadonlyArray<string> => {
+  if (typeof input !== "object" || input === null) return [];
+  const paths: string[] = [];
+  for (const key of FILE_PATH_INPUT_KEYS) {
+    const value = stringField(input, key);
+    if (value !== null) paths.push(value);
+  }
+  for (const key of FILE_PATH_LIST_INPUT_KEYS) {
+    const value = Reflect.get(input, key);
+    if (!Array.isArray(value)) continue;
+    for (const entry of value) {
+      if (typeof entry === "string" && entry.trim().length > 0) paths.push(entry);
+    }
+  }
+  return paths;
+};
+
+const declaredBuildHintFiles = (input: unknown): ReadonlyArray<string> => {
+  if (typeof input !== "object" || input === null) return [];
+  const base = stringField(input, "path");
+  const files = Reflect.get(input, "files");
+  if (base === null || !isAbsolutePath(base) || !Array.isArray(files)) return [];
+  const resolved: string[] = [];
+  for (const entry of files) {
+    if (typeof entry !== "string") continue;
+    const path = resolveHintPath(base, entry);
+    if (path !== null) resolved.push(path);
+  }
+  return resolved;
 };
 
 const parentThreadIdForChildWalk = (
@@ -167,6 +258,82 @@ const threadRootCandidates = Effect.fn("BuildHintHandlers.threadRootCandidates")
   return candidates;
 });
 
+const currentRunFileOverlap = Effect.fn("BuildHintHandlers.currentRunFileOverlap")(function* (
+  shell: OrchestrationV2ThreadShell,
+  roots: ReadonlyArray<string>,
+  declared: ReadonlyArray<string>,
+) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const runRecords = yield* threads
+    .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
+    .pipe(Effect.orElseSucceed(() => null));
+  if (runRecords === null) return null;
+  const liveRunIds = new Set(
+    runRecords.runs.filter((run) => LIVE_RUN_STATUSES.has(run.status)).map((run) => run.id),
+  );
+  if (liveRunIds.size === 0) return null;
+
+  const itemRecords = yield* threads
+    .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["turnItems"], {
+      turnItemRunIds: [...liveRunIds],
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (itemRecords === null) return null;
+
+  const accessed: string[] = [];
+  const declarations: Array<{ ordinal: number; files: ReadonlyArray<string> }> = [];
+  const inFlightCommandOrdinals: number[] = [];
+
+  for (const item of itemRecords.turnItems) {
+    if (item.runId === null || !liveRunIds.has(item.runId)) continue;
+    if (item.type === "file_change") {
+      accessed.push(item.fileName);
+      for (const change of item.changes ?? []) {
+        accessed.push(change.path);
+        if (change.oldPath !== undefined) accessed.push(change.oldPath);
+      }
+    } else if (item.type === "dynamic_tool") {
+      if (isBuildHintToolName(item.toolName)) {
+        declarations.push({
+          ordinal: item.ordinal,
+          files: declaredBuildHintFiles(item.input),
+        });
+      } else {
+        if (item.viewedImagePath !== undefined) accessed.push(item.viewedImagePath);
+        accessed.push(...toolInputFilePaths(item.input));
+      }
+    } else if (item.type === "command_execution" && IN_FLIGHT_ITEM_STATUSES.has(item.status)) {
+      inFlightCommandOrdinals.push(item.ordinal);
+    }
+  }
+
+  // A declared footprint alone is not file use; an in-flight command after it is the build.
+  const activeFootprints: string[] = [];
+  for (const declaration of declarations) {
+    if (inFlightCommandOrdinals.some((ordinal) => ordinal > declaration.ordinal)) {
+      activeFootprints.push(...declaration.files);
+    }
+  }
+
+  for (const path of accessed) {
+    const resolved = isAbsolutePath(path)
+      ? [path]
+      : roots.flatMap((root) => {
+          const resolvedPath = resolveHintPath(root, path);
+          return resolvedPath === null ? [] : [resolvedPath];
+        });
+    for (const candidate of resolved) {
+      const normalized = normalizeProjectPathForComparison(candidate);
+      if (declared.some((entry) => declaredCoversPath(entry, normalized))) return candidate;
+    }
+  }
+  for (const path of activeFootprints) {
+    const normalized = normalizeProjectPathForComparison(path);
+    if (declared.some((entry) => footprintsOverlap(entry, normalized))) return path;
+  }
+  return null;
+});
+
 const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
   input: Tool.Parameters<typeof BuildHintToolkit.tools.ec_build_hint>,
 ) {
@@ -177,6 +344,15 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
   const trimmed = input.path.trim();
   if (trimmed.length === 0 || !isAbsolutePath(trimmed)) {
     return yield* invalidRequest("Build hint path must be an absolute path.");
+  }
+
+  const declared: string[] = [];
+  for (const entry of input.files) {
+    const resolved = resolveHintPath(trimmed, entry);
+    if (resolved === null) {
+      return yield* invalidRequest("Build hint files must be file or folder paths.");
+    }
+    declared.push(normalizeProjectPathForComparison(resolved));
   }
 
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -195,14 +371,14 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
     if (yield* isCallerChild(shell, callerId)) continue;
 
     const candidates = yield* threadRootCandidates(shell);
-    const matchedRoot = pickMatchedRoot(trimmed, candidates);
-    if (matchedRoot === null) continue;
+    const overlap = yield* currentRunFileOverlap(shell, candidates, declared);
+    if (overlap === null) continue;
 
     hints.push({
       link: McpInvocationContext.threadLinkFor(scope, shell.id, shell.title),
       title: shell.title,
       status: shell.status,
-      root: matchedRoot,
+      root: pickMatchedRoot(trimmed, candidates) ?? overlap,
     });
   }
 

@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure } from "@egresscode/contracts";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
@@ -50,8 +50,12 @@ export const ComputerScreenshotTool = Tool.make("computer_screenshot", {
 const point = {
   x: Schema.Number.annotate({ description: "Horizontal pixel." }),
   y: Schema.Number.annotate({ description: "Vertical pixel." }),
-  imageWidth: Schema.optional(Schema.Int.annotate({ description: "Width of the screenshot you are aiming at." })),
-  imageHeight: Schema.optional(Schema.Int.annotate({ description: "Height of the screenshot you are aiming at." })),
+  imageWidth: Schema.optional(
+    Schema.Int.annotate({ description: "Width of the screenshot you are aiming at." }),
+  ),
+  imageHeight: Schema.optional(
+    Schema.Int.annotate({ description: "Height of the screenshot you are aiming at." }),
+  ),
 };
 
 export const ComputerActionToolkit = Toolkit.make(
@@ -60,7 +64,9 @@ export const ComputerActionToolkit = Toolkit.make(
     parameters: Schema.Struct({
       ...point,
       button: Schema.optional(Schema.Literals(["left", "right"])),
-      count: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(3))),
+      count: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(3)),
+      ),
     }),
     success: Schema.Struct({ clicked: Schema.Boolean }),
     failure: OrchestratorMcpFailure,

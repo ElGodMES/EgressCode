@@ -1,4 +1,4 @@
-const DEFAULT_MARKETING_SITE_URL = "https://t3.codes";
+const DEFAULT_MARKETING_SITE_URL = "https://github.com/ElGodMES/EgressCode";
 
 function resolveMarketingSiteUrl(override: string | undefined): URL {
   try {

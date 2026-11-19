@@ -1,5 +1,5 @@
 {
-  "name": "@t3tools/source-control-cursor-origin",
+  "name": "@egresscode/source-control-cursor-origin",
   "private": true,
   "type": "module",
   "exports": {
@@ -18,10 +18,10 @@
   },
   "dependencies": {
     "@effect/platform-node": "catalog:",
-    "@t3tools/contracts": "workspace:*",
-    "@t3tools/provider-core": "workspace:*",
-    "@t3tools/shared": "workspace:*",
-    "@t3tools/source-control-core": "workspace:*",
+    "@egresscode/contracts": "workspace:*",
+    "@egresscode/provider-core": "workspace:*",
+    "@egresscode/shared": "workspace:*",
+    "@egresscode/source-control-core": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

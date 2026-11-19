@@ -1,4 +1,4 @@
-import type { DesktopBridge } from "@t3tools/contracts";
+import type { DesktopBridge } from "@egresscode/contracts";
 
 const SNAP_SHOT_FOCUS_EVENT = "eccode:focus-composer";
 

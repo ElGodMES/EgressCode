@@ -1,8 +1,8 @@
-import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
-import { type ServerProviderAuth, type ServerProviderModel } from "@t3tools/contracts";
+import { resolveProviderProbeTimeoutMs } from "@egresscode/provider-core/server/snapshotProbe";
+import { type ServerProviderAuth, type ServerProviderModel } from "@egresscode/contracts";
 import type { FxSettings } from "../settings.ts";
-import { createModelCapabilities } from "@t3tools/shared/model";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { createModelCapabilities } from "@egresscode/shared/model";
+import { resolveSpawnCommand } from "@egresscode/shared/shell";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -28,7 +28,7 @@ import {
   type ServerProviderDraft,
   providerProbeEnvironment,
   spawnAndCollect,
-} from "@t3tools/provider-core/server/snapshotProbe";
+} from "@egresscode/provider-core/server/snapshotProbe";
 
 const FX_PRESENTATION = {
   displayName: "fx",
@@ -103,7 +103,7 @@ export const buildInitialFxProviderSnapshot = (
       auth: { status: "unknown" },
       message: settings.enabled
         ? "Checking fx CLI availability..."
-        : "fx is disabled in T3 Code settings.",
+        : "fx is disabled in Egress Code settings.",
     }),
   );
 
@@ -159,7 +159,7 @@ export const checkFxProviderStatus = Effect.fn("checkFxProviderStatus")(function
       version: null,
       status: "warning",
       auth: { status: "unknown" },
-      message: "fx is disabled in T3 Code settings.",
+      message: "fx is disabled in Egress Code settings.",
     });
   }
 

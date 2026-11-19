@@ -10,12 +10,12 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import type { Project } from "@t3tools/contracts";
+import type { Project } from "@egresscode/contracts";
 import { ChildProcessSpawner } from "effect/process";
 import * as Stream from "effect/Stream";
 
@@ -27,6 +27,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as McpToolExposure from "../../McpToolExposure.ts";
+import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceHandlers from "./handlers.ts";
 import { WorkspaceToolkit } from "./tools.ts";
 
@@ -58,6 +59,7 @@ const makeLayer = (input: {
   readonly serverSettings?: ServerSettingsModel;
   readonly getSettings?: Effect.Effect<ServerSettingsModel, unknown>;
   readonly projects?: Readonly<Record<string, Project>>;
+  readonly workspaceSearchContents?: WorkspaceEntries.WorkspaceEntries["Service"]["searchContents"];
 }) => {
   const shells = input.shells ?? {
     [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
@@ -135,6 +137,11 @@ const makeLayer = (input: {
                 additionalWorkspaceRoots: [],
               },
             ),
+        }),
+        Layer.mock(WorkspaceEntries.WorkspaceEntries)({
+          searchContents:
+            input.workspaceSearchContents ??
+            (() => Effect.succeed({ matches: [], truncated: false })),
         }),
       ),
     ),
@@ -245,52 +252,252 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("ec_ws_map keeps ancestor directories when search can reach nested files", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-map-empty-" });
+      yield* fs.makeDirectory(path.join(workspaceRoot, "visible", "deep"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "visible", "deep", "marker.ts"),
+        "export const marker = true;\n",
+      );
+
+      const layer = makeLayer({
+        callerId: parentThreadId,
+        workspaceRoot,
+        vcsRun: notGit,
+      });
+
+      yield* Effect.gen(function* () {
+        const mapped = yield* call("ec_ws_map", { depth: 6 });
+        const find = (tree: unknown, name: string, from?: Array<Record<string, unknown>>) => {
+          const nodes = from ?? (tree as Array<Record<string, unknown>>);
+          const direct = nodes.find((node) => node.name === name);
+          if (direct !== undefined) return direct;
+          for (const node of nodes) {
+            if (node.kind !== "directory") continue;
+            const nested = find(tree, name, childNames(node));
+            if (nested !== undefined) return nested;
+          }
+          return undefined;
+        };
+
+        const visible = find(mapped!.tree, "visible");
+        expect(visible).toMatchObject({ kind: "directory" });
+        expect(find(mapped!.tree, "deep", childNames(visible))).toMatchObject({
+          kind: "directory",
+        });
+
+        const hits = yield* call("ec_ws_search", { query: "marker", path: "visible" });
+        expect(hits).toMatchObject({ total: 1 });
+        expect(hits!.hits).toHaveLength(1);
+      }).pipe(Effect.provide(layer));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_ws_search returns indexed content hits when WorkspaceEntries succeeds", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-index-search-" });
+      yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "apps", "server", "handlers.ts"),
+        "const MAX_WALK_ENTRIES = 20_000;\n",
+      );
+
+      yield* Effect.gen(function* () {
+        const result = yield* call("ec_ws_search", {
+          query: "MAX_WALK_ENTRIES",
+          literal: true,
+        });
+        expect(result).toMatchObject({
+          total: 1,
+          truncated: false,
+          corpusTruncated: false,
+          countComplete: true,
+        });
+        expect(result).not.toHaveProperty("filesScanned");
+        expect(result!.hits).toHaveLength(1);
+        expect((result!.hits as Array<Record<string, unknown>>)[0]).toMatchObject({
+          file: "apps/server/handlers.ts",
+          line: 1,
+          column: 7,
+          language: "typescript",
+        });
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            callerId: parentThreadId,
+            workspaceRoot,
+            workspaceSearchContents: () =>
+              Effect.succeed({
+                matches: [
+                  {
+                    path: "apps/server/handlers.ts",
+                    lineNumber: 1,
+                    lineContent: "const MAX_WALK_ENTRIES = 20_000;",
+                    matchRanges: [{ start: 6, end: 24 }],
+                  },
+                ],
+                truncated: false,
+              }),
+          }),
+        ),
+      );
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
-  "ec_ws_map keeps ancestor directories when search can reach nested files",
+  "ec_ws_search scopes indexed hits before the backend cap when cwd is a subdirectory",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-map-empty-" });
-        yield* fs.makeDirectory(path.join(workspaceRoot, "visible", "deep"), { recursive: true });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-index-scope-" });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server"), { recursive: true });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "noise"), { recursive: true });
         yield* fs.writeFileString(
-          path.join(workspaceRoot, "visible", "deep", "marker.ts"),
-          "export const marker = true;\n",
+          path.join(workspaceRoot, "apps", "server", "handlers.ts"),
+          "const scopedMarker = 1;\n",
         );
 
-        const layer = makeLayer({
-          callerId: parentThreadId,
-          workspaceRoot,
-          vcsRun: notGit,
-        });
-
+        let searchCwd = "";
         yield* Effect.gen(function* () {
-          const mapped = yield* call("ec_ws_map", { depth: 6 });
-          const find = (tree: unknown, name: string, from?: Array<Record<string, unknown>>) => {
-            const nodes = from ?? (tree as Array<Record<string, unknown>>);
-            const direct = nodes.find((node) => node.name === name);
-            if (direct !== undefined) return direct;
-            for (const node of nodes) {
-              if (node.kind !== "directory") continue;
-              const nested = find(tree, name, childNames(node));
-              if (nested !== undefined) return nested;
-            }
-            return undefined;
-          };
-
-          const visible = find(mapped!.tree, "visible");
-          expect(visible).toMatchObject({ kind: "directory" });
-          expect(find(mapped!.tree, "deep", childNames(visible))).toMatchObject({
-            kind: "directory",
+          const result = yield* call("ec_ws_search", {
+            query: "scopedMarker",
+            path: "apps/server",
+            literal: true,
           });
-
-          const hits = yield* call("ec_ws_search", { query: "marker", path: "visible" });
-          expect(hits).toMatchObject({ total: 1 });
-          expect(hits!.hits).toHaveLength(1);
-        }).pipe(Effect.provide(layer));
+          expect(searchCwd).not.toBe(workspaceRoot);
+          expect(result).toMatchObject({ total: 1, truncated: false, countComplete: true });
+          expect((result!.hits as Array<Record<string, unknown>>)[0]).toMatchObject({
+            file: "apps/server/handlers.ts",
+          });
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              workspaceSearchContents: (input) => {
+                searchCwd = input.cwd;
+                return Effect.succeed({
+                  matches: [
+                    {
+                      path: "handlers.ts",
+                      lineNumber: 1,
+                      lineContent: "const scopedMarker = 1;",
+                      matchRanges: [{ start: 6, end: 18 }],
+                    },
+                  ],
+                  truncated: false,
+                });
+              },
+            }),
+          ),
+        );
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_search falls back to the scoped file when indexed search misses an exact-file path",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-index-file-" });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "server", "handlers.ts"),
+          "const exactFileMarker = 1;\n",
+        );
+
+        yield* Effect.gen(function* () {
+          const result = yield* call("ec_ws_search", {
+            query: "exactFileMarker",
+            path: "apps/server/handlers.ts",
+            literal: true,
+          });
+          expect(result).toMatchObject({ total: 1, truncated: false });
+          expect((result!.hits as Array<Record<string, unknown>>)[0]).toMatchObject({
+            file: "apps/server/handlers.ts",
+            line: 1,
+          });
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              workspaceSearchContents: () =>
+                Effect.succeed({
+                  matches: Array.from({ length: 500 }, (_, index) => ({
+                    path: `noise-${index}.ts`,
+                    lineNumber: 1,
+                    lineContent: "noise",
+                    matchRanges: [{ start: 0, end: 4 }],
+                  })),
+                  truncated: true,
+                }),
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_ws_map defers vendor roots so late top-level siblings stay reachable", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-defer-" });
+      yield* fs.makeDirectory(path.join(workspaceRoot, ".repos", "fill"), { recursive: true });
+      yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "apps", "server", "marker.ts"),
+        "export const lateSiblingMarker = true;\n",
+      );
+      for (let index = 0; index < 1500; index += 1) {
+        yield* fs.makeDirectory(path.join(workspaceRoot, ".repos", "fill", `dir-${index}`), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, ".repos", "fill", `dir-${index}`, "noise.ts"),
+          `const noise${index} = ${index};\n`,
+        );
+      }
+
+      yield* Effect.gen(function* () {
+        const mapped = yield* call("ec_ws_map", { depth: 8 });
+        const find = (tree: unknown, name: string, from?: Array<Record<string, unknown>>) => {
+          const nodes = from ?? (tree as Array<Record<string, unknown>>);
+          const direct = nodes.find((node) => node.name === name);
+          if (direct !== undefined) return direct;
+          for (const node of nodes) {
+            if (node.kind !== "directory") continue;
+            const nested = find(tree, name, childNames(node));
+            if (nested !== undefined) return nested;
+          }
+          return undefined;
+        };
+        const apps = find(mapped!.tree, "apps");
+        expect(apps).toMatchObject({ kind: "directory" });
+        const server = find(mapped!.tree, "server", childNames(apps));
+        expect(find(mapped!.tree, "marker.ts", childNames(server))).toMatchObject({
+          kind: "file",
+          language: "typescript",
+        });
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -380,6 +587,8 @@ it.effect(
         yield* fs.writeFileString(
           path.join(workspaceRoot, "src", "app.ts"),
           [
+            "import { useState } from 'react';",
+            "export { helper as exportedHelper } from './util';",
             "export class Service {",
             "  private helper(): number { return 1; }",
             "}",
@@ -388,8 +597,16 @@ it.effect(
           ].join("\n"),
         );
         yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "tokens.ts"),
+          "export const maxWalkEntries = 20_000;\n",
+        );
+        yield* fs.writeFileString(
           path.join(workspaceRoot, "src", "notes.py"),
           "def alpha():\n    return helper\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "barrel.ts"),
+          "export * from './util';\n",
         );
 
         yield* Effect.gen(function* () {
@@ -436,6 +653,56 @@ it.effect(
 
           const noName = yield* call("ec_ws_symbols", { path: "src/notes.py" });
           expect(noName).toMatchObject({ code: "invalid_request" });
+
+          const relationships = yield* call("ec_ws_symbols", { path: "src/app.ts" });
+          const relHits = relationships!.hits as Array<Record<string, unknown>>;
+          expect(relHits).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                name: "useState",
+                relationKind: "import",
+                sourceModule: "react",
+                identifierTokens: ["use", "state"],
+              }),
+              expect.objectContaining({
+                name: "exportedHelper",
+                relationKind: "reexport",
+                sourceModule: "./util",
+              }),
+            ]),
+          );
+
+          const exportOnly = yield* call("ec_ws_symbols", {
+            name: "exportedHelper",
+            path: "src/app.ts",
+          });
+          const exportNames = (exportOnly!.hits as Array<{ name?: string; kind: string }>)
+            .filter((hit) => hit.kind === "definition")
+            .map((hit) => hit.name);
+          expect(exportNames).toContain("exportedHelper");
+          expect(exportNames).not.toContain("Service");
+
+          const tokenLookup = yield* call("ec_ws_symbols", {
+            name: "walk",
+            path: "src/tokens.ts",
+          });
+          const tokenHits = tokenLookup!.hits as Array<Record<string, unknown>>;
+          expect(tokenHits.length).toBeGreaterThan(0);
+          expect(tokenHits[0]).toMatchObject({
+            name: "maxWalkEntries",
+            kind: "definition",
+            matchRank: expect.any(Number),
+          });
+          expect((tokenHits[0]!.matchRank as number) <= 6).toBe(true);
+
+          const wildcardLookup = yield* call("ec_ws_symbols", {
+            name: "helper",
+            path: "src/barrel.ts",
+          });
+          const wildcardNames = (wildcardLookup!.hits as Array<{ name?: string }>).map(
+            (hit) => hit.name,
+          );
+          expect(wildcardNames).not.toContain("*");
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -712,9 +979,9 @@ it.effect("optional absolute workspace root selects allowed extra folders", () =
         expect((primaryMap!.tree as Array<{ name: string }>).map((node) => node.name)).toContain(
           "primary.txt",
         );
-        expect((primaryMap!.tree as Array<{ name: string }>).map((node) => node.name)).not.toContain(
-          "extra-only.txt",
-        );
+        expect(
+          (primaryMap!.tree as Array<{ name: string }>).map((node) => node.name),
+        ).not.toContain("extra-only.txt");
 
         expect(primaryMap).toHaveProperty("roots");
         const roots = primaryMap!.roots as Array<{
@@ -733,7 +1000,10 @@ it.effect("optional absolute workspace root selects allowed extra folders", () =
           "extra-only.txt",
         );
 
-        const primaryReadViaRoot = yield* call("ec_ws_read", { root: realPrimary, path: "primary.txt" });
+        const primaryReadViaRoot = yield* call("ec_ws_read", {
+          root: realPrimary,
+          path: "primary.txt",
+        });
         expect(String(primaryReadViaRoot!.content)).toBe("primary marker");
 
         const extraSearch = yield* call("ec_ws_search", {

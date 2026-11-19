@@ -17,7 +17,7 @@ import {
   HttpServerRequest,
   type HttpClientRequest,
 } from "effect/http";
-import { RELAY_LINK_PROOF_TYP, signRelayJwt, verifyRelayJwt } from "@t3tools/shared/relayJwt";
+import { RELAY_LINK_PROOF_TYP, signRelayJwt, verifyRelayJwt } from "@egresscode/shared/relayJwt";
 import * as NetAddress from "effect/net/NetAddress";
 
 import {
@@ -25,7 +25,7 @@ import {
   type AuthEnvironmentScope,
   EnvironmentAuthenticatedPrincipal,
   EnvironmentId,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import * as EnvironmentKeys from "./environmentKeys.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -44,7 +44,7 @@ import * as CliTokenManager from "./CliTokenManager.ts";
 import {
   RelayEnvironmentLinkProofPayload,
   RelayManagedEndpointRecoveryRegistrationRequest,
-} from "@t3tools/contracts/relay";
+} from "@egresscode/contracts/relay";
 import {
   CLOUD_ENDPOINT_CONFIRMED_ORIGIN,
   CLOUD_ENDPOINT_RUNTIME_CONFIG,

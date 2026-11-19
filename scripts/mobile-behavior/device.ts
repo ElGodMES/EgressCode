@@ -29,7 +29,7 @@ export class DeviceError extends Schema.TaggedError<DeviceError>()("DeviceError"
   message: Schema.String,
 }) {}
 
-export const APP_ID = "com.t3tools.t3code.dev";
+export const APP_ID = "com.egresscode.app.dev";
 export const SCHEME = "eccode-dev";
 
 export interface ProbeState {

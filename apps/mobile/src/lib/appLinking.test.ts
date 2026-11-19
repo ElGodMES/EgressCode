@@ -21,7 +21,7 @@ describe("shouldHandleAppLink", () => {
     "eccode://threads/env-1/thread-1",
     "eccode://pair?pairingUrl=x",
     "eccode-dev://settings/usage?tab=limits",
-    "https://app.t3.codes/threads/env/thread?prompt=Fix%20expo-development-client%20and%20eccode://expo-sharing",
+    "https://github.com/ElGodMES/EgressCode/threads/env/thread?prompt=Fix%20expo-development-client%20and%20eccode://expo-sharing",
   ])("handles path-bearing URL %s", (url) => {
     expect(shouldHandleAppLink(url, true)).toBe(true);
   });

@@ -4,9 +4,9 @@ import {
   type ModelSelection,
   type WorktreeSubmodules,
   managedRuntimeModeDenial,
-} from "@t3tools/contracts";
-import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+} from "@egresscode/contracts";
+import { createModelSelection, pickModelSelection } from "@egresscode/shared/model";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { useNavigate } from "@tanstack/react-router";
 
 import { useClientSettings } from "../../hooks/useSettings";

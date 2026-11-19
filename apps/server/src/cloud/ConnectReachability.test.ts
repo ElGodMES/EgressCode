@@ -2,7 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 
-import { EC_CONNECT_TROUBLESHOOTING_SECTIONS } from "@t3tools/contracts";
+import { EC_CONNECT_TROUBLESHOOTING_SECTIONS } from "@egresscode/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";

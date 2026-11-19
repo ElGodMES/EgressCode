@@ -8,8 +8,8 @@ import type {
   PullRequestMergeability,
   PullRequestReviewDecision,
   PullRequestState,
-} from "@t3tools/contracts";
-import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
+} from "@egresscode/contracts";
+import { formatDiffCount } from "@egresscode/client-runtime/diff-count";
 import {
   CircleCheckIcon,
   CircleDashedIcon,

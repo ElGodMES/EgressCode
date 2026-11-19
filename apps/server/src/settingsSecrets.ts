@@ -12,14 +12,14 @@ import {
   UsageLimitSourceConfig,
   isSecretReference,
   secretSettingsFields,
-} from "@t3tools/contracts";
-import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
-import { cursorClient } from "@t3tools/provider-cursor/client";
-import { grokClient } from "@t3tools/provider-grok/client";
-import { kiroClient } from "@t3tools/provider-kiro/client";
-import { museClient } from "@t3tools/provider-muse/client";
-import { openCodeClient } from "@t3tools/provider-opencode/client";
-import { piClient } from "@t3tools/provider-pi/client";
+} from "@egresscode/contracts";
+import { acpRegistryClient } from "@egresscode/provider-acp-registry/client";
+import { cursorClient } from "@egresscode/provider-cursor/client";
+import { grokClient } from "@egresscode/provider-grok/client";
+import { kiroClient } from "@egresscode/provider-kiro/client";
+import { museClient } from "@egresscode/provider-muse/client";
+import { openCodeClient } from "@egresscode/provider-opencode/client";
+import { piClient } from "@egresscode/provider-pi/client";
 import {
   readSecretFieldValues,
   SOURCE_CONTROL_HOST_SECRET_FIELDS,

@@ -4,16 +4,16 @@ import type {
   VcsRef,
   ProjectId,
   WorktreeSubmodules,
-} from "@t3tools/contracts";
-import type { ThreadStructureRuntime } from "@t3tools/client-runtime/state/shell";
+} from "@egresscode/contracts";
+import type { ThreadStructureRuntime } from "@egresscode/client-runtime/state/shell";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-react";
-import { sanitizeNewRefName } from "@t3tools/shared/git";
-import { workspaceRelativeFilePath } from "@t3tools/shared/path";
-import { toSortableTimestamp } from "@t3tools/client-runtime/state/thread-sort";
+import { sanitizeNewRefName } from "@egresscode/shared/git";
+import { workspaceRelativeFilePath } from "@egresscode/shared/path";
+import { toSortableTimestamp } from "@egresscode/client-runtime/state/thread-sort";
 import { m, type MessageResolver } from "../i18n/messages";
 import { deriveCanInterruptRunningThread } from "../session-logic";
-export { deriveLocalBranchNameFromRemoteRef, sanitizeNewRefName } from "@t3tools/shared/git";
+export { deriveLocalBranchNameFromRemoteRef, sanitizeNewRefName } from "@egresscode/shared/git";
 
 export interface EnvironmentOption {
   environmentId: EnvironmentId;

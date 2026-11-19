@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 
-
 export function StandalonePage({ children }: { readonly children: ReactNode }) {
   return (
     // The page owns scrolling because root cannot scroll; safe centering keeps oversized cards top-aligned.

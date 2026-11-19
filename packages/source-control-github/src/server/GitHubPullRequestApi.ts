@@ -1,9 +1,12 @@
-import { isCommitSha, normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
+import {
+  isCommitSha,
+  normalizeHost,
+} from "@egresscode/source-control-core/server/pullRequestUtils";
 import {
   diffFileSection,
   truncateLongDiffLines,
-} from "@t3tools/source-control-core/server/diffFileRevisions";
-import { removeAgentCredits } from "@t3tools/source-control-core/server/mergeMessage";
+} from "@egresscode/source-control-core/server/diffFileRevisions";
+import { removeAgentCredits } from "@egresscode/source-control-core/server/mergeMessage";
 import { KnownWorkflowRuns, makeChecksRevalidator } from "./gitHubConditionalChecks.ts";
 import { runGitHubStackAction, type GitHubStackActionError } from "./githubStackActions.ts";
 import * as Cache from "effect/Cache";
@@ -47,7 +50,7 @@ import {
   type PullRequestThreadCommentsResult,
   type PullRequestUpdateMethod,
   type PullRequestPreview,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 
 import * as GitHubAppAccess from "./GitHubAppAccess.ts";
 import * as GitHubRest from "./GitHubRest.ts";
@@ -65,8 +68,8 @@ import {
   PullRequestReadsGraphQLGroup,
 } from "./pullRequestReads.graphql.ts";
 import { PullRequestReviewsGraphQLGroup } from "./pullRequestReviews.graphql.ts";
-import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
-import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
+import * as SourceControlHost from "@egresscode/source-control-core/server/SourceControlHost";
+import * as SourceControlRateLimit from "@egresscode/source-control-core/server/SourceControlRateLimit";
 import {
   buildReviewSubmission,
   buildReviewerRequest,
@@ -133,7 +136,7 @@ import type {
   ProviderChangeRequestSummary,
   ProviderAcrossListCursor,
   ProviderListCursor,
-} from "@t3tools/source-control-core/server/PullRequestProvider";
+} from "@egresscode/source-control-core/server/PullRequestProvider";
 
 export class GitHubPullRequestReadError extends Schema.TaggedError<GitHubPullRequestReadError>()(
   "GitHubPullRequestReadError",
@@ -842,7 +845,7 @@ export class GitHubPullRequestApi extends Context.Service<
       readonly body: string;
     }) => Effect.Effect<void, GitHubPullRequestApiError>;
   }
->()("@t3tools/source-control-github/server/GitHubPullRequestApi") {}
+>()("@egresscode/source-control-github/server/GitHubPullRequestApi") {}
 
 function parseRepositorySelector(value: string): {
   readonly owner: string;

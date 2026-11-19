@@ -44,7 +44,7 @@ describe("T3 device instructions", () => {
 
   it("reach OpenCode and Cursor only when the session holds device access", () => {
     assert.include(t3OrchestrationSystemPrompt(true, true), EC_CODE_DEVICE_TOOL_INSTRUCTIONS);
-    assert.notInclude(t3OrchestrationSystemPrompt(true, false), "## T3 Code devices");
+    assert.notInclude(t3OrchestrationSystemPrompt(true, false), "## Egress Code devices");
     assert.isUndefined(t3OrchestrationSystemPrompt(false, true));
 
     const firstRun = (hasDeviceTools: boolean) =>
@@ -56,7 +56,7 @@ describe("T3 device instructions", () => {
         deviceInstructionsDelivered: false,
       });
     assert.include(firstRun(true), EC_CODE_DEVICE_TOOL_INSTRUCTIONS);
-    assert.notInclude(firstRun(false), "## T3 Code devices");
+    assert.notInclude(firstRun(false), "## Egress Code devices");
 
     const laterRun = (deviceInstructionsDelivered: boolean) =>
       t3OrchestrationPrompt({
@@ -88,7 +88,10 @@ describe("T3 device instructions", () => {
       t3AcpPromptWithInstructions({ prompt: "Again.", state, previousState: state }),
       "Again.",
     );
-    assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "## T3 Code devices");
+    assert.notInclude(
+      t3AcpPromptWithInstructions({ prompt: "Hi.", state }),
+      "## Egress Code devices",
+    );
   });
 });
 
@@ -158,6 +161,10 @@ describe("T3 orchestration instructions", () => {
     assert.include(EC_CODE_ORCHESTRATION_INSTRUCTIONS, "pass `root`");
     assert.include(EC_CODE_ORCHESTRATION_INSTRUCTIONS, "ec_lesson_read");
     assert.include(EC_CODE_ORCHESTRATION_INSTRUCTIONS, "ec_build_hint");
+    assert.include(
+      EC_CODE_ORCHESTRATION_INSTRUCTIONS,
+      "wait only when a hint reports a live thread on one of them",
+    );
   });
 
   it("reach ACP agents again when the roster becomes pre-resolved mid-thread", () => {

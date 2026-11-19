@@ -1,12 +1,12 @@
 import type { V2TurnStartParams__AdditionalContextEntry } from "effect-codex-app-server/schema";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import { buildRuntimeInstructions } from "@egresscode/provider-core/server/runtimeInstructions";
 
 import {
   EC_CODE_BROWSER_TOOL_INSTRUCTIONS,
   EC_CODE_DEVICE_TOOL_INSTRUCTIONS,
   EC_CODE_ORCHESTRATION_SECTIONS,
   EC_CODE_ORCHESTRATION_SECTIONS_RESOLVED_ROSTER,
-} from "@t3tools/provider-core/server/orchestrationInstructions";
+} from "@egresscode/provider-core/server/orchestrationInstructions";
 
 /** Codex silently truncates additionalContext values over 1,000 tokens, counted as UTF-8 bytes / 4. */
 export const CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES = 4_000;

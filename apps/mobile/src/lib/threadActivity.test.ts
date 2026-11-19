@@ -16,9 +16,9 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2TurnItem,
-} from "@t3tools/contracts";
-import { deriveThreadCheckpointSummaries } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { summarizeToolGroup } from "@t3tools/client-runtime/work-log/presentation";
+} from "@egresscode/contracts";
+import { deriveThreadCheckpointSummaries } from "@egresscode/client-runtime/state/thread-checkpoints";
+import { summarizeToolGroup } from "@egresscode/client-runtime/work-log/presentation";
 import { getReviewSectionIdForCheckpoint } from "../features/review/reviewModel";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
@@ -1636,7 +1636,7 @@ describe("retained v2 feed presentation", () => {
           {
             ...base(id, "2026-06-20T00:00:02.000Z", index),
             type: "dynamic_tool",
-            toolName: "t3-code.delegate_task",
+            toolName: "eccode.delegate_task",
             input: { task: "Identical task" },
             output,
             ...overrides,
@@ -2028,7 +2028,7 @@ describe("streamed feed updates", () => {
   const delegation: OrchestrationV2TurnItem = {
     ...item("delegation", 3, runs[0]),
     type: "dynamic_tool",
-    toolName: "t3-code.delegate_task",
+    toolName: "eccode.delegate_task",
     input: { task: "Check" },
     output: { taskId: "child" },
   };

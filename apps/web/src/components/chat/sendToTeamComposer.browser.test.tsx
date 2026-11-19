@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
@@ -9,8 +9,8 @@ import {
   resolveSendToTeamControlVisibility,
   shouldClearSendToTeamOnMultiSelect,
 } from "./sendToTeamComposer.logic";
-import { createModelSelection } from "@t3tools/shared/model";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { createModelSelection } from "@egresscode/shared/model";
+import { ProviderInstanceId } from "@egresscode/contracts";
 
 function TeamSendUiHarness(props: {
   readonly roleAssignmentCount: number;
@@ -26,20 +26,19 @@ function TeamSendUiHarness(props: {
     pendingOrApprovalBlocksComposer: false,
     roleAssignmentCount: props.roleAssignmentCount,
   });
-  useEffect(() => {
-    if (shouldClearSendToTeamOnMultiSelect(multi as never)) {
-      setSendToTeam(false);
-    }
-  }, [multi]);
+  const sendToTeamEnabled = sendToTeam && !shouldClearSendToTeamOnMultiSelect(multi as never);
   const teamSendAvailable = props.isExistingTeamThread === true;
-  const triggerLabel = sendToTeam
+  const triggerLabel = sendToTeamEnabled
     ? formatTeamRosterTriggerLabel(["Composer 2.5", "Grok 4.7", "Planner"])
     : "Composer 2.5";
   return (
     <div>
       <span data-testid="trigger-label">{triggerLabel}</span>
-      <input data-testid="composer-editor" placeholder={sendToTeam ? "Message the team…" : "Ask anything"} />
-      {sendToTeam ? (
+      <input
+        data-testid="composer-editor"
+        placeholder={sendToTeamEnabled ? "Message the team…" : "Ask anything"}
+      />
+      {sendToTeamEnabled ? (
         <div role="status">{formatSendingToTeamStatus("Composer 2.5", 3)}</div>
       ) : null}
       {visibility === "footer-and-picker" ? (
@@ -56,7 +55,16 @@ function TeamSendUiHarness(props: {
         />
       ) : null}
       {teamSendAvailable ? <label>Send without the team</label> : null}
-      <button type="button" onClick={() => setMulti([createModelSelection(ProviderInstanceId.make("a"), "m1"), createModelSelection(ProviderInstanceId.make("b"), "m2")])}>
+      <button
+        type="button"
+        onClick={() => {
+          setMulti([
+            createModelSelection(ProviderInstanceId.make("a"), "m1"),
+            createModelSelection(ProviderInstanceId.make("b"), "m2"),
+          ]);
+          setSendToTeam(false);
+        }}
+      >
         Enter multi-select
       </button>
     </div>
@@ -64,12 +72,16 @@ function TeamSendUiHarness(props: {
 }
 
 it("hides the team chip when there are no role assignments", async () => {
-  await using screen = await render(<TeamSendUiHarness roleAssignmentCount={0} />, { router: false });
+  await using _screen = await render(<TeamSendUiHarness roleAssignmentCount={0} />, {
+    router: false,
+  });
   await expect.element(page.getByRole("button", { name: "Send to team" })).not.toBeInTheDocument();
 });
 
 it("shows a disabled orchestrator tooltip on the team chip", async () => {
-  await using screen = await render(<TeamSendUiHarness roleAssignmentCount={2} />, { router: false });
+  await using _screen = await render(<TeamSendUiHarness roleAssignmentCount={2} />, {
+    router: false,
+  });
   const chip = page.getByRole("button", { name: "Send to team" });
   await expect.element(chip).toBeInTheDocument();
 });
@@ -85,10 +97,9 @@ it("shows the status strip, roster trigger label, and placeholder with the toggl
   await expect
     .element(screen.getByTestId("trigger-label"))
     .toHaveTextContent("Team · Composer 2.5, Grok 4.7, 1 more");
-  await expect.element(screen.getByTestId("composer-editor")).toHaveAttribute(
-    "placeholder",
-    "Message the team…",
-  );
+  await expect
+    .element(screen.getByTestId("composer-editor"))
+    .toHaveAttribute("placeholder", "Message the team…");
 });
 
 it("resets the toggle when entering multi-select", async () => {
@@ -102,7 +113,7 @@ it("resets the toggle when entering multi-select", async () => {
 });
 
 it("shows only Send without the team on an existing team thread", async () => {
-  await using screen = await render(
+  await using _screen = await render(
     <TeamSendUiHarness roleAssignmentCount={3} isExistingTeamThread />,
     { router: false },
   );

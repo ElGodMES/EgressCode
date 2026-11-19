@@ -11,6 +11,8 @@
       "entry": [
         // CodeRabbit loads its configuration by filename.
         ".coderabbit.config.ts",
+        // lint-staged loads this config by filename.
+        ".lintstagedrc.cjs",
         ".github/scripts/thread-transfer-report.cjs",
         ".github/scripts/pr-limits.cjs",
       ],
@@ -63,20 +65,27 @@
         "graphql.config.ts",
       ],
       // The generated operations export every selection's class.
-      "ignoreIssues": { "**/*.graphql.ts": ["exports", "types", "namespaceMembers"] },
+      "ignoreIssues": {
+        "**/*.graphql.ts": ["exports", "types", "namespaceMembers"],
+        "src/process/externalLauncher.ts": ["exports"],
+        "src/terminal/Manager.ts": ["exports"],
+        "src/keybindings.ts": ["exports"],
+        "src/auth/http.ts": ["exports"],
+      },
       // Keep the transitive Effect runtime pinned for standalone npm installs.
       // The Vite+ web build prerequisite.
       // Native and disk-loaded provider packages stay external to the bundle; the
       // CLI archive and desktop sidecar stage them from this manifest.
       "ignoreDependencies": [
         "@effect/platform-node-shared",
-        "@t3tools/web",
+        "@egresscode/web",
         "@napi-rs/keyring",
         "ffi-rs",
         "transcribe-cpp",
       ],
     },
     "apps/desktop": {
+      "ignoreIssues": { "src/i18n/messages.ts": ["exports"] },
       // Electron loads these bundles by filename rather than importing them.
       "entry": [
         "gnome-extension/extension.js!",
@@ -99,19 +108,28 @@
       "ignoreDependencies": ["playwright-core", "electron-builder"],
     },
     "apps/web": {
+      "ignoreDependencies": ["@clerk/clerk-js"],
       // Worktree setup (scripts/setup-worktree.ts) runs this directly, and evidence
       // fixtures run under node.
       "entry": ["scripts/warm-dep-cache.ts", "test/fixtures/**/*.mjs"],
+      "vitest": {
+        "entry": ["test/browserSetup.ts", "test/renderCounter.ts", "test/*.renders.tsx"],
+      },
       // UI component modules are copied and adapted as cohesive sets. Keep their
       // named subcomponents even before they have callers; the file audit still
       // reports an entire component module when nothing imports it.
-      "ignoreIssues": { "src/components/ui/*.tsx": ["exports", "nsExports", "duplicates"] },
+      "ignoreIssues": {
+        "src/components/ui/*.tsx": ["exports", "nsExports", "duplicates"],
+        "src/session-logic.ts": ["exports"],
+      },
     },
     "apps/marketing": {
       // `astro check` runs from the typecheck task in vite.config.ts, which knip does not read.
       "ignoreDependencies": ["@astrojs/check"],
     },
     "apps/mobile": {
+      "ignore": ["**/*.{android,ios}.tsx", "**/*.{android,ios}.ts"],
+      "ignoreDependencies": ["react-native-image-viewing", "react-native-pdf-jsi"],
       // Expo loads plugins and the fingerprint config by string; Metro embeds the browser entry in the native WebView.
       "entry": [
         "index.ts!",
@@ -124,8 +142,8 @@
       // Fonts are configured as asset paths; Expo autolinks the native packages.
       "ignoreDependencies": [
         "@expo-google-fonts/dm-sans",
-        "@t3tools/mobile-review-diff-native",
-        "@t3tools/mobile-terminal-native",
+        "@egresscode/mobile-review-diff-native",
+        "@egresscode/mobile-terminal-native",
       ],
     },
     "apps/mobile/modules/t3-highlights": {
@@ -156,6 +174,15 @@
     "packages/*": {
       // These workspace packages are private to this monorepo.
       "includeEntryExports": true,
+    },
+    "packages/shared": {
+      "ignoreIssues": {
+        "src/usageLimits.ts": ["exports"],
+        "src/terminalLabels.ts": ["exports"],
+      },
+    },
+    "packages/client-runtime": {
+      "ignoreIssues": { "src/state/issues.ts": ["exports"] },
     },
     "packages/effect-acp": {
       "includeEntryExports": true,

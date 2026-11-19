@@ -17,11 +17,11 @@ import {
   type ProviderInstanceId,
   type RuntimeMode,
   type ServerProvider,
-} from "@t3tools/contracts";
-import type { EffortDisplay } from "@t3tools/contracts/settings";
+} from "@egresscode/contracts";
+import type { EffortDisplay } from "@egresscode/contracts/settings";
 import { cn } from "~/lib/utils";
 import { resolveComposerTraitsInput } from "./composerProviderState";
-import { createModelSelection } from "@t3tools/shared/model";
+import { createModelSelection } from "@egresscode/shared/model";
 import { resolveModelPickerSelectedModel } from "./ModelPickerContent";
 import { useState } from "react";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";

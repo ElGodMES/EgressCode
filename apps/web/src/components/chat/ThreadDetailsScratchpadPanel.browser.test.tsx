@@ -1,4 +1,8 @@
-import { EnvironmentId, ThreadId, type OrchestrationV2ThreadScratchpad } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+  type OrchestrationV2ThreadScratchpad,
+} from "@egresscode/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 

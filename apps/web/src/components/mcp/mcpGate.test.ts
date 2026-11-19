@@ -1,4 +1,4 @@
-import type { EnvironmentCloudLinkStateResult } from "@t3tools/contracts";
+import type { EnvironmentCloudLinkStateResult } from "@egresscode/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { afterFailedCheck, resolveMcpGate } from "./mcpGate";
@@ -143,7 +143,7 @@ describe("resolveMcpGate", () => {
           cause: "no_connector",
           reason: "Cloudflare has no live connection from this machine for the tunnel.",
           hint: null,
-          fix: "Restart T3 Code.",
+          fix: "Restart Egress Code.",
         },
       },
       "offline",

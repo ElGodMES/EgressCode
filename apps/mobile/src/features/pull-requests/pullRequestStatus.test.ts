@@ -1,4 +1,8 @@
-import type { PullRequestActivity, PullRequestCheck, PullRequestComment } from "@t3tools/contracts";
+import type {
+  PullRequestActivity,
+  PullRequestCheck,
+  PullRequestComment,
+} from "@egresscode/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   normalizedReviewState,

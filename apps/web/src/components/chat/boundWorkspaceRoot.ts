@@ -1,4 +1,4 @@
-import { isAbsolutePath, normalizeProjectPathForComparison } from "@t3tools/shared/path";
+import { isAbsolutePath, normalizeProjectPathForComparison } from "@egresscode/shared/path";
 
 interface LaunchRun {
   readonly ordinal?: number;

@@ -8,16 +8,16 @@ import {
   type ThreadId,
   type AgentRoleAssignments,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import {
   wasBootstrapThreadDeleted,
   wasBootstrapThreadNotCreated,
-} from "@t3tools/client-runtime/errors";
+} from "@egresscode/client-runtime/errors";
 import { Atom } from "effect/reactivity";
 import {
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@egresscode/client-runtime/state/runtime";
 import { readLocalApi } from "../../localApi";
 import {
   getUploadedAttachments,
@@ -35,8 +35,8 @@ import {
   useComposerDraftStore,
   DraftId,
 } from "../../composerDraftStore";
-import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
-import { createModelSelection } from "@t3tools/shared/model";
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@egresscode/shared/composerContextReferences";
+import { createModelSelection } from "@egresscode/shared/model";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { getComposerPromptInjectionState, getComposerProviderState } from "./composerProviderState";
 import {
@@ -404,7 +404,7 @@ const FLASH_INSPECTOR_CANDIDATES: ReadonlyArray<{
   { slugPattern: /^composer-2$/i, lowEffortOption: { id: "reasoning_effort", value: "low" } },
 ];
 
-export function resolveDefaultInspectorSelection(
+function resolveDefaultInspectorSelection(
   providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>,
 ): ModelSelection | null {
   const readyEntries = providerInstanceEntries.filter(
@@ -427,16 +427,16 @@ export function resolveDefaultInspectorSelection(
 
 const TEAM_LEAD_INSTRUCTIONS = `You are leading an agent team. Orchestrate end-to-end execution across your teammates until every part is implemented and verified.
 Rules:
-1. Tools & Init: Read \`ec_scratchpad\` and \`ec_checklist\` first. Teammates below are pre-resolved—pass their \`providerInstanceId\` and \`model\` directly to \`delegate_task\` without calling \`orchestrator_capabilities\` (and do not call \`task_status\` after \`mode: "wait"\`).
-2. Read-Only Probes: Route read-only probes and codebase exploration (surveys, symbol lookup, bounded file reads) to Inspector in a single \`delegate_task\` (\`mode: "wait"\`) instructing it to use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\` for bounded reads—never whole files, never LSP, never writes through those tools; batch any remaining shell checks into one command and return verbatim output directly (update \`ec_scratchpad\`/\`ec_checklist\` yourself from its returned \`summary\`).
+1. Tools & Init: Read \`ec_scratchpad\` and \`ec_checklist\` first. Teammates below are pre-resolved: pass their \`providerInstanceId\` and \`model\` directly to \`delegate_task\` without calling \`orchestrator_capabilities\` (and do not call \`task_status\` after \`mode: "wait"\`).
+2. Read-Only Probes: Route read-only probes and codebase exploration (surveys, symbol lookup, bounded file reads) to Inspector in a single \`delegate_task\` (\`mode: "wait"\`) instructing it to use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\` for bounded reads. Never whole files, never LSP, never writes through those tools; batch any remaining shell checks into one command and return verbatim output directly (update \`ec_scratchpad\`/\`ec_checklist\` yourself from its returned \`summary\`).
 3. Lesson & Skills: Before the first delegate for a root, call \`ec_lesson_read\` and \`ec_ws_read\` of that root's AGENTS.md, and find the matching skill under \`.agents/skills\`. The delegate task names the absolute root, the AGENTS.md path, and the skill path.
-4. Build Coordination: Before any build or release of a folder, call \`ec_build_hint\` and wait when another live thread is there.
+4. Build Coordination: Before any build or release of a folder, call \`ec_build_hint\` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.
 5. Checklists: Track ordered tasks in \`ec_checklist\` with at most one item \`in_progress\` at a time.
 6. Scratchpad: Append shared decisions, edits, test commands, and handoffs to \`ec_scratchpad\` (\`action: "append"\`).
 7. Parallel Independent Work: Inspection-only tasks (Designer UI review, codebase surveys, read-only verification) may run parallel to the Planner. Only tasks that consume the plan's output wait for it. Sequential-by-default wastes wall-clock on every task.
 8. Bounded Review Loop: Reviewer↔Coder fix cycles cap at 2 rounds. Anything unresolved after that escalates to the user with BOTH positions stated verbatim. No silent ping-ponging.
-9. Approval Boundary: No teammate may take an irreversible or externally visible action (delete, deploy, send, ship, push to prod) without explicit user approval for that specific action. A prior approval never extends to a new action. When a tool refuses (BLOCKED_*), report the block — never work around it.
-10. Verbatim Relay: When handing artifacts between teammates, relay file paths, diffs, error text, and test output verbatim. Summaries are for the user, not for handoffs — a paraphrased error message is a corrupted error message.
+9. Approval Boundary: No teammate may take an irreversible or externally visible action (delete, deploy, send, ship, push to prod) without explicit user approval for that specific action. A prior approval never extends to a new action. When a tool refuses (BLOCKED_*), report the block. Never work around it.
+10. Verbatim Relay: When handing artifacts between teammates, relay file paths, diffs, error text, and test output verbatim. Summaries are for the user, not for handoffs. A paraphrased error message is a corrupted error message.
 11. Clarification Round: The Coder may request exactly one clarification round-trip through the orchestrator when design guidance is ambiguous, instead of guessing.
 12. Execution loop:
    - When Planner returns the breakdown, inspect \`ec_checklist\` and immediately dispatch the first implementation item to Coder (or Designer). Do NOT stop or declare planning complete as the end of the turn.
@@ -454,7 +454,7 @@ const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \
  * `delegate_task` instead of independent fan-out threads. Null when no
  * orchestrator is assigned or its provider cannot take the send.
  */
-export function buildAgentTeamSendPlan(input: {
+function buildAgentTeamSendPlan(input: {
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   readonly messageText: string;
@@ -595,7 +595,7 @@ export const AGENT_TEAM_SEND_BLOCK_MESSAGES: Record<AgentTeamSendBlockReason, st
  * Why a team send cannot start, mirroring the checks `buildAgentTeamSendPlan`
  * makes before it returns null. Null when nothing blocks it.
  */
-export function agentTeamSendBlockReason(input: {
+function agentTeamSendBlockReason(input: {
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly roleAssignments: AgentRoleAssignments | undefined;
   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
@@ -632,13 +632,7 @@ export type AgentTeamSendResolution =
   | { readonly kind: "blocked"; readonly reason: AgentTeamSendBlockReason }
   | { readonly kind: "none" };
 
-/**
- * Decides whether this send goes to the agent team. `sendToTeam` is the
- * explicit next-send intent: on a thread that is not already a team it resolves
- * the roster from the role assignments (never `multipleModelSelections`), and
- * when the plan cannot be built the send is blocked instead of falling back to
- * fan-out or a single-model turn. `sendWithoutTeam` always opts out.
- */
+/** Resolves agent-team send from `sendToTeam` / role roster; blocks when the plan cannot be built. */
 export function resolveAgentTeamSend(input: {
   readonly sendToTeam: boolean;
   readonly sendWithoutTeam: boolean;

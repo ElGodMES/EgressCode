@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure } from "@egresscode/contracts";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -40,9 +40,12 @@ export const LessonToolkit = Toolkit.make(
     parameters: Schema.Struct({
       root: WorkspaceRoot,
       limit: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(50)).annotate({
-          description: "Maximum lessons to return (default 30, max 50). Newest page, oldest-first within the page.",
-        }),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(50)).annotate(
+          {
+            description:
+              "Maximum lessons to return (default 30, max 50). Newest page, oldest-first within the page.",
+          },
+        ),
       ),
     }),
     success: Schema.Struct({

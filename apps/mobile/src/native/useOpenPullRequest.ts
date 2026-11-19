@@ -1,11 +1,11 @@
 import { useNavigation, useRoute, StackActions } from "@react-navigation/native";
-import { resolveIssueLinkTarget } from "@t3tools/client-runtime/issue-links";
+import { resolveIssueLinkTarget } from "@egresscode/client-runtime/issue-links";
 import {
   nativePullRequestDestination,
   pullRequestCandidateForIssueLink,
 } from "../lib/pullRequestNavigation";
-import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { isAtomCommandInterrupted } from "@egresscode/client-runtime/state/runtime";
+import { EnvironmentId, ThreadId } from "@egresscode/contracts";
 import { useProjects, useThreadShell } from "../state/entities";
 import { tryOpenExternalUrl } from "../lib/openExternalUrl";
 import { appAtomRegistry } from "../state/atom-registry";

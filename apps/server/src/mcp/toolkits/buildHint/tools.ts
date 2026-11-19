@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure, TrimmedNonEmptyString } from "@egresscode/contracts";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
@@ -24,12 +24,18 @@ const BuildHintSchema = Schema.Struct({
 export const BuildHintToolkit = Toolkit.make(
   Tool.make("ec_build_hint", {
     description:
-      "Before building or releasing in a folder, check whether another live T3 thread is already working in that path or a parent/child folder. Advisory only: does not lock, stop builds, or write to other threads.",
+      "Before building or releasing, pass the files this build reads or writes and check whether another live T3 thread is already using one of them in its current run: a file it read or wrote, or a build it is running that declared the same files. Wait only when clear is false because those files overlap. Advisory only: does not lock, stop builds, or write to other threads.",
     parameters: Schema.Struct({
       path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)).annotate({
         description:
-          "Absolute path of the folder about to be built or released. Relative paths are rejected.",
+          "Absolute path of the folder the build runs in; relative `files` entries resolve against it. Relative paths are rejected.",
       }),
+      files: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000)))
+        .check(Schema.isMinLength(1), Schema.isMaxLength(200))
+        .annotate({
+          description:
+            "The files and folders this build will read or write: source folders, manifests, and build outputs such as the exe a package build produces. A folder entry covers every file under it.",
+        }),
     }),
     success: Schema.Struct({
       clear: Schema.Boolean,

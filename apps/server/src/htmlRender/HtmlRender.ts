@@ -1,7 +1,7 @@
-import type { ThreadId } from "@t3tools/contracts";
-import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import { isNetworkPath } from "@t3tools/shared/path";
+import type { ThreadId } from "@egresscode/contracts";
+import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import * as HostProcess from "@egresscode/shared/HostProcess";
+import { isNetworkPath } from "@egresscode/shared/path";
 import {
   clampHtmlRenderHeight,
   HTML_RENDER_COLUMN_WIDTH,
@@ -12,12 +12,12 @@ import {
   htmlRenderThemeFragment,
   injectHtmlRenderBootstrap,
   type HtmlRenderReference,
-} from "@t3tools/shared/htmlRender";
+} from "@egresscode/shared/htmlRender";
 import {
   EC_CODE_DARK_THEME_COLORS,
   EC_CODE_LIGHT_THEME_COLORS,
   type ThemeAppearance,
-} from "@t3tools/shared/themePalettes";
+} from "@egresscode/shared/themePalettes";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

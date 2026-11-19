@@ -1,9 +1,6 @@
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@egresscode/contracts";
 
-import {
-  inferReviewCommentFenceLanguage,
-  type ReviewCommentContext,
-} from "~/reviewCommentContext";
+import { inferReviewCommentFenceLanguage, type ReviewCommentContext } from "~/reviewCommentContext";
 import { randomUUID } from "~/lib/utils";
 
 import { selectionLineRangeInText } from "./panelTextSelection";

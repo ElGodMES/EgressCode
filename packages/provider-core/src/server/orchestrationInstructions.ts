@@ -1,4 +1,4 @@
-import type { ProviderInteractionMode } from "@t3tools/contracts";
+import type { ProviderInteractionMode } from "@egresscode/contracts";
 
 const EC_CODE_ORCHESTRATION_DISCOVERY_BULLET = `- Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.`;
 
@@ -6,7 +6,7 @@ const EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET = `- Teammates are pre-resolv
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 const t3CodeOrchestrationSections = (rosterResolved: boolean): ReadonlyArray<string> => [
-  `## T3 Code orchestration
+  `## Egress Code orchestration
 
 Ordinary coding tasks need no T3 tools.
 
@@ -17,7 +17,7 @@ ${rosterResolved ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET : EC_CODE_ORCHES
 - As a subagent or child, do the work yourself. Start no subagents unless your task says to.
 - Non-trivial or multi-step work: track ordered tasks in \`ec_checklist\` (keep at most one item \`in_progress\` at a time) and record shared findings, decisions, failed attempts, and handoffs in \`ec_scratchpad\` (use \`action:"append"\` so existing notes are preserved).
 - Orchestrator leading an agent team: continuously drive execution across all checklist items. When woken by a delegate completion, call \`task_status\`, record notes in \`ec_scratchpad\`, update \`ec_checklist\`, and immediately dispatch the next pending task. Never stop after planning or a single task; only declare the overall request complete when all checklist items are verified.
-- Workspace exploration: route read-only codebase surveys to Inspector via \`delegate_task\`, or use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\` for bounded reads. Do not pull whole files into context, open an LSP, or write through these tools. One \`ec_ws_map\` discovers \`roots\`; pass \`root\` for another folder; read \`ec_lesson_read\` for that root; call \`ec_build_hint\` before building a folder.`,
+- Workspace exploration: route read-only codebase surveys to Inspector via \`delegate_task\`, or use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\` for bounded reads. Do not pull whole files into context, open an LSP, or write through these tools. One \`ec_ws_map\` discovers \`roots\`; pass \`root\` for another folder; read \`ec_lesson_read\` for that root; call \`ec_build_hint\` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.`,
   `- \`ec_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
 - Given a thread id, \`ec_thread_read\` it before you answer about it. Asked to settle a thread, this one too: \`ec_thread_organize\`.
 - Another machine: \`ec_environment_links\` lists linked ones. Pass its \`environmentId\` and that machine's \`threadId\` to T3 tools.
@@ -50,14 +50,14 @@ ${EC_CODE_ORCHESTRATION_SECTIONS_RESOLVED_ROSTER.join("\n\n")}
 
 export const EC_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
-## T3 Code browser
+## Egress Code browser
 
 When browser work was asked, \`preview_*\` is the browser you share with the user: \`preview_status\` first, then \`preview_open\` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or \`preview_open\` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
 `;
 
 const EC_CODE_DEVICE_TOOLS = ["device_list", "device_open", "device_screenshot", "device_close"];
 
-const deviceToolInstructions = (loadTools: string) => `## T3 Code devices
+const deviceToolInstructions = (loadTools: string) => `## Egress Code devices
 
 When a task needs an iOS Simulator or Android Emulator, on this machine or on an SSH device host such as a remote Mac, use the device tools so the user can watch it in the Device panel.${loadTools}
 1. Call \`device_list\` unless you already have the device's \`hostId\` and \`id\`.
@@ -78,13 +78,13 @@ export const EC_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH = deviceToolInstr
 // its tools, so they need the terminal transport other harnesses never use.
 const EC_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the T3 tools are absent and \`EC_ACP_MCP_NODE\` is present, call them through the terminal: \`ELECTRON_RUN_AS_NODE=1 "$EC_ACP_MCP_NODE" \${EC_ACP_MCP_ENTRYPOINT:+"$EC_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (\`EC_ACP_MCP_ENTRYPOINT\` is unset for a standalone executable). Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'\`.`;
 
-const EC_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Default
+const EC_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS = `## Egress Code interaction mode: Default
 
-Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until Egress Code supplies a different interaction-mode instruction.`;
 
-const EC_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Plan
+const EC_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## Egress Code interaction mode: Plan
 
-Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
+Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until Egress Code supplies a different interaction-mode instruction.`;
 
 export interface T3AcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;

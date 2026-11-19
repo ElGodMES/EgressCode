@@ -2,13 +2,13 @@
 // `{name}` placeholders are filled at render time and must survive translation.
 export const en = {
   layout: {
-    defaultTitle: "T3 Code",
-    defaultDescription: "T3 Code. The open-source control plane for coding agents.",
+    defaultTitle: "Egress Code",
+    defaultDescription: "Egress Code. The open-source control plane for coding agents.",
     socialImageAlt:
-      "T3 Code: the open-source control plane for coding agents, with Claude Code, Codex, Cursor, OpenCode, Grok and Antigravity.",
-    homeLabel: "T3 Code home",
+      "Egress Code: the open-source control plane for coding agents, with Claude Code, Codex, Cursor, OpenCode, Grok and Antigravity.",
+    homeLabel: "Egress Code home",
     download: "Download",
-    starsLabel: "Star T3 Code on GitHub, {stars} stars",
+    starsLabel: "Star Egress Code on GitHub, {stars} stars",
     githubStars: "{stars} GitHub stars",
     language: "Language",
     mitLicensed: "MIT licensed",
@@ -19,8 +19,8 @@ export const en = {
     security: "Security",
   },
   home: {
-    title: "T3 Code | The open-source control plane for coding agents",
-    description: "T3 Code. The open-source control plane for coding agents.",
+    title: "Egress Code | The open-source control plane for coding agents",
+    description: "Egress Code. The open-source control plane for coding agents.",
     heroTitle: ["The open-source", "control plane", "for coding agents."],
     heroSub:
       "Orchestrate Claude Code, Codex, Antigravity, OpenCode, Cursor, and Grok from one surface. Bring your own subscription. Fork the whole thing.",
@@ -31,14 +31,14 @@ export const en = {
     downloadForAndroid: "Download for Android",
     sourceLink: "Steal our code (legally)",
     alsoOnPhone: "Also on your phone:",
-    screenshotAlt: "T3 Code running Claude, Codex, Muse, and Gemini subagents in one thread",
+    screenshotAlt: "Egress Code running Claude, Codex, Muse, and Gemini subagents in one thread",
     endorsementsTitle: "Tolerated by over {users} devs",
     endorsementsSub: "Some of them even tweeted about it.",
     endorsementsLabel: "Developer endorsements",
     readPost: "Read {handle}'s post on X",
     harnessTitle: "Bring your own sub",
     harnessBody:
-      "T3 Code doesn't resell tokens. Plug in Claude Code, Codex, Antigravity, OpenCode, Cursor, or Grok with the credentials you already have. We orchestrate them, you keep your plan.",
+      "Egress Code doesn't resell tokens. Plug in Claude Code, Codex, Antigravity, OpenCode, Cursor, or Grok with the credentials you already have. We orchestrate them, you keep your plan.",
     googleSignIn: "Google sign-in",
     harnessPoints: [
       "No keys resold. No quota caps.",
@@ -46,7 +46,7 @@ export const en = {
       "More harnesses shipping weekly.",
     ],
     gitVisualLabel:
-      "Illustration of the T3 Code Git workflow: review a diff, commit and push changes, and open a pull request.",
+      "Illustration of the Egress Code Git workflow: review a diff, commit and push changes, and open a pull request.",
     prReady: "Ready",
     prCommits: "3 commits",
     viewDiff: "View diff",
@@ -72,15 +72,15 @@ export const en = {
     browseSource: "Browse source",
     ctaTitle: "Your agents deserve better than a terminal.",
     ctaSub:
-      "T3 Code is free, open source and fast. Install it, plug in the harness you already pay for, and let your agents get to work.",
+      "Egress Code is free, open source and fast. Install it, plug in the harness you already pay for, and let your agents get to work.",
     otherPlatforms: "Other platforms",
   },
   download: {
-    title: "Download T3 Code for macOS, Windows, and Linux | T3 Code",
+    title: "Download Egress Code for macOS, Windows, and Linux | Egress Code",
     description:
-      "Download the official T3 Code desktop app for macOS, Windows, or Linux, or get the iOS and Android apps. t3.codes is the only official download site.",
+      "Download the official Egress Code desktop app for macOS, Windows, or Linux, or get the iOS and Android apps. github.com/ElGodMES/EgressCode is the only official download site.",
     breadcrumb: "Download",
-    heading: "Download T3 Code",
+    heading: "Download Egress Code",
     channelLabel: "Release channel",
     stable: "Stable",
     nightly: "Nightly",
