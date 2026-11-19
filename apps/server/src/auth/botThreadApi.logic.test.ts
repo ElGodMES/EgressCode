@@ -1,0 +1,93 @@
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2PlanArtifact,
+  OrchestrationV2Run,
+} from "@t3tools/contracts";
+import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
+
+import { resolveUserMessagePresentation } from "../../../../packages/client-runtime/src/userMessage.ts";
+import {
+  BotInvalidMessageCursorError,
+  botChecklistFromProjection,
+  formatBotEtIso,
+  formatBotPrefixedMessageText,
+  pageBotThreadMessages,
+} from "./botThreadApi.ts";
+
+const january = DateTime.makeUnsafe("2026-01-15T15:00:00.000Z");
+const july = DateTime.makeUnsafe("2026-07-15T15:00:00.000Z");
+
+it("formats Eastern offsets for standard and daylight instants", () => {
+  expect(formatBotEtIso(january)).toBe("2026-01-15T10:00:00.000-05:00");
+  expect(formatBotEtIso(july)).toBe("2026-07-15T11:00:00.000-04:00");
+});
+
+it("pages messages and rejects unknown cursors", () => {
+  const at = (id: string, offset: number) =>
+    ({
+      id,
+      role: "user",
+      text: id,
+      createdAt: DateTime.makeUnsafe(new Date(Date.UTC(2026, 0, 1, 0, offset)).toISOString()),
+      updatedAt: january,
+      threadId: "thread-1",
+      runId: null,
+      nodeId: null,
+      streaming: false,
+      attachments: [],
+    }) satisfies OrchestrationV2ConversationMessage;
+  const messages = [at("m1", 0), at("m2", 1), at("m3", 2)];
+  const first = pageBotThreadMessages({ messages, limit: 2 });
+  expect(first.messages.map((message) => message.id)).toEqual(["m1", "m2"]);
+  expect(first.nextCursor).toBe("m2");
+  const second = pageBotThreadMessages({ messages, cursor: "m2", limit: 2 });
+  expect(second.messages.map((message) => message.id)).toEqual(["m3"]);
+  expect(second.nextCursor).toBeNull();
+  expect(() => pageBotThreadMessages({ messages, cursor: "missing" })).toThrow(
+    BotInvalidMessageCursorError,
+  );
+});
+
+it("prefixes bot posts for ordinary user bubbles", () => {
+  const text = formatBotPrefixedMessageText("Procury", "Status update: all tests passing.");
+  expect(text).toBe("[Bot: Procury] Status update: all tests passing.");
+  const presentation = resolveUserMessagePresentation({
+    role: "user",
+    text,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  expect(presentation.attribution).toBeNull();
+  expect(presentation.text).toBe(text);
+});
+
+it("maps the latest todo_list plan to checklist items", () => {
+  const runs = [
+    {
+      id: "run-1",
+      ordinal: 1,
+    },
+  ] as unknown as ReadonlyArray<OrchestrationV2Run>;
+  const plans = [
+    {
+      id: "plan-1",
+      kind: "todo_list",
+      status: "active",
+      runId: "run-1",
+      nodeId: "node-1",
+      steps: [
+        { id: "s1", text: "First", status: "completed" },
+        { id: "s2", text: "Second", status: "running" },
+      ],
+    },
+  ] as unknown as ReadonlyArray<OrchestrationV2PlanArtifact>;
+  const checklist = botChecklistFromProjection({
+    plans,
+    runs,
+  } as never);
+  expect(checklist.items).toEqual([
+    { id: "s1", text: "First", status: "completed" },
+    { id: "s2", text: "Second", status: "running" },
+  ]);
+});

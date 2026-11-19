@@ -156,6 +156,9 @@ import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as AuthHttp from "./auth/http.ts";
+import * as botHttp from "./auth/botHttp.ts";
+import * as BotCredentialStore from "./auth/BotCredentialStore.ts";
+import * as BotPostAudit from "./auth/BotPostAudit.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as CodexManagedTokenBroker from "./provider/CodexManagedTokenBroker.ts";
@@ -566,6 +569,8 @@ const layerAuth = EnvironmentAuth.layer.pipe(
   Layer.provideMerge(layerPersistence),
   Layer.provide(layerServerEnvironment),
   Layer.provide(ServerSecretStore.layer),
+  Layer.provide(BotCredentialStore.layer),
+  Layer.provide(BotPostAudit.layer),
 );
 
 const layerCloudManagedEndpointRuntime = Layer.mergeAll(
@@ -841,6 +846,8 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(McpOAuthHttp.layer.pipe(Layer.provide(McpOAuth.layer))),
       Layer.provide(CloudHttp.layer),
       Layer.provide(OrchestrationHttp.layer),
+      Layer.provide(botHttp.layerBotAdmin),
+      Layer.provide(botHttp.layerBotRoutes),
       Layer.provide(PullRequestHttp.layer),
       Layer.provide(ProjectHttp.layer),
       Layer.provide(speechHttpApiLayer),

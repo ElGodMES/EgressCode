@@ -71,6 +71,21 @@ import {
 } from "./speech.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
+  BotCredentialListResult,
+  BotCredentialMintRequest,
+  BotCredentialMintResult,
+  BotCredentialRevokeRequest,
+  BotCredentialRevokeResult,
+  BotMessagePostRequest,
+  BotMessagePostResult,
+  BotThreadListResult,
+  BotThreadReadQuery,
+  BotThreadReadResult,
+  BotThreadWaitRequest,
+  BotThreadWaitResult,
+  EnvironmentBotPeerRefusedError,
+} from "./botApi.ts";
+import {
   OrchestrationV2ShellHttpSnapshot,
   OrchestrationV2ShellResumable,
   OrchestrationV2ThreadBoundedSnapshot,
@@ -1057,6 +1072,76 @@ const webhookEndpoint = {
 } as const;
 const WEBHOOK_PATH = "/api/hooks/:hookId/:token";
 
+const EnvironmentBotCredentialAdminErrors = [
+  EnvironmentRequestInvalidError,
+  EnvironmentScopeRequiredError,
+  EnvironmentOperationForbiddenError,
+  EnvironmentInternalError,
+] as const;
+
+const EnvironmentBotRouteErrors = [
+  EnvironmentAuthInvalidError,
+  EnvironmentScopeRequiredError,
+  EnvironmentBotPeerRefusedError,
+  EnvironmentInternalError,
+  EnvironmentRequestInvalidError,
+  EnvironmentResourceNotFoundError,
+] as const;
+
+class EnvironmentBotAdminHttpApi extends HttpApiGroup.make("botAdmin")
+  .add(
+    HttpApiEndpoint.post("mintBotCredential", "/api/auth/bot-credentials", {
+      payload: BotCredentialMintRequest,
+      success: BotCredentialMintResult,
+      error: EnvironmentBotCredentialAdminErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("revokeBotCredential", "/api/auth/bot-credentials/revoke", {
+      payload: BotCredentialRevokeRequest,
+      success: BotCredentialRevokeResult,
+      error: EnvironmentBotCredentialAdminErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("listBotCredentials", "/api/auth/bot-credentials", {
+      success: BotCredentialListResult,
+      error: EnvironmentBotCredentialAdminErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
+
+class EnvironmentBotHttpApi extends HttpApiGroup.make("bot")
+  .add(
+    HttpApiEndpoint.get("listThreads", "/bot/v1/threads", {
+      success: BotThreadListResult,
+      error: EnvironmentBotRouteErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("readThread", "/bot/v1/threads/:threadId", {
+      params: Schema.Struct({ threadId: ThreadId }),
+      query: BotThreadReadQuery,
+      success: BotThreadReadResult,
+      error: EnvironmentBotRouteErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("postMessage", "/bot/v1/threads/:threadId/messages", {
+      params: Schema.Struct({ threadId: ThreadId }),
+      payload: BotMessagePostRequest,
+      success: BotMessagePostResult,
+      error: EnvironmentBotRouteErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("waitForReply", "/bot/v1/threads/:threadId/wait", {
+      params: Schema.Struct({ threadId: ThreadId }),
+      payload: BotThreadWaitRequest,
+      success: BotThreadWaitResult,
+      error: EnvironmentBotRouteErrors,
+    }),
+  ) {}
+
 class EnvironmentWebhooksHttpApi extends HttpApiGroup.make("webhooks")
   .add(HttpApiEndpoint.post("webhookPost", WEBHOOK_PATH, webhookEndpoint))
   .add(HttpApiEndpoint.put("webhookPut", WEBHOOK_PATH, webhookEndpoint))
@@ -1072,4 +1157,6 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentProjectsHttpApi)
   .add(EnvironmentVoiceHttpApi)
   .add(EnvironmentConnectHttpApi)
-  .add(EnvironmentWebhooksHttpApi) {}
+  .add(EnvironmentWebhooksHttpApi)
+  .add(EnvironmentBotAdminHttpApi)
+  .add(EnvironmentBotHttpApi) {}

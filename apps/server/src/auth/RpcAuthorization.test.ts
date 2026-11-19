@@ -9,6 +9,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProjectId,
+  NodeId,
   IssueTrackerKind,
   SecretProviderId,
   ThreadId,
@@ -17,6 +18,10 @@ import {
   AuthSourceControlWriteScope,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
+  BOT_CREDENTIAL_SUBJECT_PREFIX,
+  BOT_FORBIDDEN_DISPATCH_COMMAND_TYPES,
+  CommandId,
+  ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
   WsRpcGroup,
 } from "@egresscode/contracts";
@@ -32,6 +37,7 @@ import {
   requiredScopeForDeviceList,
 } from "./RpcAuthorization.ts";
 import * as RpcAuthorization from "./RpcAuthorization.ts";
+import { botDeniedDispatchCommand, botDeniedRpcScope } from "./botAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
   it("declares exactly one scope for every RPC in the server group", () => {
@@ -606,3 +612,116 @@ it.effect("denies manual cleanup before the handler without settings permission"
     expect(handled).toBe(false);
   }),
 );
+const botSubject = `${BOT_CREDENTIAL_SUBJECT_PREFIX}test-bot`;
+
+describe("bot credential RPC denials", () => {
+  it.each([
+    {
+      label: "stop",
+      method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      payload: { type: "thread.stop", commandId: "c1", threadId: "t1" },
+    },
+    {
+      label: "forceStop",
+      method: ORCHESTRATION_V2_WS_METHODS.forceStopThread,
+      payload: { threadId: "t1" },
+    },
+    {
+      label: "stopWorkflow",
+      method: ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
+      payload: { workflowPath: "w" },
+    },
+    {
+      label: "approve",
+      method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      payload: {
+        type: "runtime-request.respond",
+        commandId: "c1",
+        threadId: "t1",
+        requestId: "r1",
+      },
+    },
+    {
+      label: "commit",
+      method: WS_METHODS.gitRunStackedAction,
+      payload: { actionId: "a1", cwd: "/repo", action: "commit", commitMessage: "x" },
+    },
+    {
+      label: "push",
+      method: WS_METHODS.gitRunStackedAction,
+      payload: { actionId: "a1", cwd: "/repo", action: "push" },
+    },
+    {
+      label: "thread.create",
+      method: ORCHESTRATION_V2_WS_METHODS.launchThread,
+      payload: { projectId: "p1" },
+    },
+    {
+      label: "thread.delete",
+      method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      payload: { type: "thread.delete", commandId: "c1", threadId: "t1" },
+    },
+  ])("rejects $label for bot sessions", ({ method, payload }) => {
+    expect(botDeniedRpcScope(botSubject, method, payload)).toBe(AuthOrchestrationOperateScope);
+  });
+
+  it.each([...BOT_FORBIDDEN_DISPATCH_COMMAND_TYPES])(
+    "rejects orchestration.dispatchCommand type %s for bot sessions",
+    (type) => {
+      expect(
+        botDeniedDispatchCommand(botSubject, {
+          type,
+          commandId: CommandId.make("cmd-1"),
+          threadId: ThreadId.make("thread-1"),
+          requestId: "req-1",
+        } as never),
+      ).toBe(AuthOrchestrationOperateScope);
+    },
+  );
+
+  const botLaunchThreadInput = {
+    commandId: CommandId.make("cmd-launch"),
+    projectId: ProjectId.make("project-1"),
+    title: "Bot denial",
+    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.1-codex" },
+    runtimeMode: "full-access" as const,
+    interactionMode: "default" as const,
+    workspaceStrategy: { type: "root" as const },
+  };
+
+  it.effect.each([
+    [ORCHESTRATION_V2_WS_METHODS.forceStopThread, { threadId: ThreadId.make("thread-1") }],
+    [
+      ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
+      { threadId: ThreadId.make("thread-1"), subagentId: NodeId.make("node-1") },
+    ],
+    [ORCHESTRATION_V2_WS_METHODS.launchThread, botLaunchThreadInput],
+    [
+      ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      {
+        type: "thread.stop",
+        commandId: CommandId.make("cmd-1"),
+        threadId: ThreadId.make("thread-1"),
+      },
+    ],
+  ] as const)("blocks %s before the handler runs for a bot subject", ([method, payload]) =>
+    Effect.gen(function* () {
+      const handled: string[] = [];
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter((tag): tag is typeof method => tag !== method),
+      );
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(method, () => Effect.sync(() => handled.push(method))),
+            RpcAuthorization.layer([AuthOrchestrationReadScope], undefined, botSubject),
+          ),
+        ),
+      );
+      expect(yield* client[method](payload as never).pipe(Effect.flip)).toMatchObject({
+        requiredPermission: AuthOrchestrationOperateScope,
+      });
+      expect(handled).toEqual([]);
+    }),
+  );
+});

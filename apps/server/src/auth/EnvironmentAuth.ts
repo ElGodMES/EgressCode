@@ -2,6 +2,7 @@ import {
   AuthAccessTokenType,
   AuthAccessWriteScope,
   AuthMcpClientAccess,
+  BOT_TOKEN_PREFIX,
   AuthOrchestrationOperateScope,
   AuthStandardClientScopes,
   type AuthAccessTokenResult,
@@ -13,7 +14,7 @@ import {
   type AuthEnvironmentScope,
   type AuthPairingLink,
   type AuthPairingCredentialResult,
-  type AuthSessionId,
+  AuthSessionId,
   type AuthSessionState,
   authScopeResponse,
   type ServerAuthDescriptor,
@@ -42,6 +43,8 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
 import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
+import * as BotCredentialStore from "./BotCredentialStore.ts";
+import { botOrchestrationReadScopes } from "./botAuthorization.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./ReusableDevAuth.ts";
@@ -794,6 +797,7 @@ function isBrowserOriginAllowed(
 export const make = Effect.gen(function* () {
   const policy = yield* EnvironmentAuthPolicy.EnvironmentAuthPolicy;
   const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
+  const botCredentials = yield* BotCredentialStore.BotCredentialStore;
   const sessions = yield* SessionStore.SessionStore;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const digest = yield* Digest.Digest;
@@ -860,6 +864,17 @@ export const make = Effect.gen(function* () {
     const credential = resolveRequestCredential(request);
     if (!credential?.token) {
       return Effect.fail(new ServerAuthMissingCredentialError({}));
+    }
+    if (credential.token.startsWith(BOT_TOKEN_PREFIX)) {
+      return botCredentials.verify(credential.token).pipe(
+        Effect.map((verified) => ({
+          sessionId: AuthSessionId.make(`bot-${verified.id}`),
+          subject: verified.subject,
+          method: "bearer-access-token" as const,
+          scopes: [...botOrchestrationReadScopes],
+        })),
+        Effect.mapError(() => new ServerAuthInvalidCredentialError({})),
+      );
     }
     if (
       isBrowserCookieCredential(credential.source) &&
@@ -1564,6 +1579,19 @@ export const make = Effect.gen(function* () {
         }
       }
 
+      const bearer = parseBearerToken(request);
+      if (bearer !== null && bearer.startsWith(BOT_TOKEN_PREFIX)) {
+        return yield* botCredentials.verify(bearer).pipe(
+          Effect.map((verified) => ({
+            sessionId: AuthSessionId.make(`bot-${verified.id}`),
+            subject: verified.subject,
+            method: "bearer-access-token" as const,
+            scopes: [...botOrchestrationReadScopes],
+          })),
+          Effect.mapError(() => new ServerAuthInvalidCredentialError({})),
+        );
+      }
+
       return yield* authenticateRequest(request);
     });
 
@@ -1741,6 +1769,7 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
 export const layer = Layer.effect(EnvironmentAuth, make).pipe(
   Layer.provideMerge(PairingGrantStore.layer),
   Layer.provideMerge(SessionStore.layer),
+  Layer.provideMerge(BotCredentialStore.layer),
   Layer.provideMerge(EnvironmentAuthPolicy.layer),
 );
 
