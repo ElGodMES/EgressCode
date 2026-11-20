@@ -2988,11 +2988,11 @@ const make = Effect.gen(function* () {
           );
         }
         const inspectorOptions = input.target?.options ?? inspectorSelection.options;
-        const forcedModes = leafInspectorDelegationModes(parent.thread.runtimeMode);
+        const forcedModes = leafInspectorDelegationModes();
         delegateInput = {
           ...input,
           target: {
-            ...(input.target ?? {}),
+            ...input.target,
             providerInstanceId: inspectorSelection.instanceId,
             ...(inspectorSelection.model === undefined ? {} : { model: inspectorSelection.model }),
             ...(inspectorOptions === undefined || inspectorOptions.length === 0

@@ -153,7 +153,7 @@ describe("T3 orchestration instructions", () => {
     }
     assert.include(
       EC_CODE_ORCHESTRATION_INSTRUCTIONS,
-      "route read-only codebase surveys to Inspector",
+      'route read-only codebase surveys to a leaf Inspector via `delegate_task` with `role:"inspector"`',
     );
     assert.include(EC_CODE_ORCHESTRATION_INSTRUCTIONS, "Do not pull whole files into context");
     assert.include(EC_CODE_ORCHESTRATION_INSTRUCTIONS, "open an LSP");
