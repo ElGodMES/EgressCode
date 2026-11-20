@@ -61,12 +61,12 @@ function makeProject(
     locator: {
       source: "git-remote",
       remoteName: "origin",
-      remoteUrl: "git@github.com:EgressCode/T3Code.git",
+      remoteUrl: "git@github.com:elgodmes/eccode.git",
     },
     provider: SourceControlProviderKind.make("github"),
-    displayName: "EgressCode/T3Code",
-    owner: "EgressCode",
-    name: "T3Code",
+    displayName: "elgodmes/eccode",
+    owner: "elgodmes",
+    name: "eccode",
   },
 ): OrchestrationProjectShell {
   return {
@@ -260,13 +260,13 @@ describe("pull request toolkit handlers", () => {
     Effect.gen(function* () {
       const harness = yield* makeHarness();
       const result = yield* harness.call("link_pull_request", {
-        url: "https://github.com/EgressCode/T3Code/pull/123/files",
+        url: "https://github.com/elgodmes/eccode/pull/123/files",
       });
       expect(result).toEqual({
         host: "github.com",
         repository: "elgodmes/eccode",
         number: 123,
-        url: "https://github.com/EgressCode/T3Code/pull/123/files",
+        url: "https://github.com/elgodmes/eccode/pull/123/files",
         alreadyLinked: false,
       });
       expect(yield* Ref.get(harness.commands)).toMatchObject([
@@ -312,10 +312,10 @@ describe("pull request toolkit handlers", () => {
           ]) {
             const harness = yield* makeHarness({ project });
             const result = yield* harness.call("link_pull_request", target);
-            const url = `https://${host}/ElGodMES/EgressCode/pulls/21353`;
+            const url = `https://${host}/elgodmes/egresscode/pulls/21353`;
             expect(result).toMatchObject({
               host,
-              repository: "ElGodMES/EgressCode",
+              repository: "elgodmes/egresscode",
               number: 21353,
               url,
             });
@@ -323,7 +323,7 @@ describe("pull request toolkit handlers", () => {
               {
                 type: "thread.pull-request.link",
                 host,
-                repository: "ElGodMES/EgressCode",
+                repository: "elgodmes/egresscode",
                 number: 21353,
                 url,
               },

@@ -11,8 +11,7 @@
 <p align="center">
   <a href="https://github.com/ElGodMES/EgressCode/releases"><strong>Download</strong></a> ·
   <a href="https://github.com/ElGodMES/EgressCode">Web</a> ·
-  <a href="./docs/README.md">Docs</a> ·
-  <a href="https://discord.gg/jn4EGJjrvv">Discord</a>
+  <a href="./docs/README.md">Docs</a>
 </p>
 
 <p align="center">
@@ -22,6 +21,8 @@
 </p>
 
 ## Overview
+
+Egress Code is rebuild from T3 Code. We have more capabilities and features built in that T3 Code lacks of.
 
 Egress Code runs the coding agents on your machine and gives them one interface. Start a thread at your desk, then approve the next step from your phone.
 
@@ -72,10 +73,6 @@ irm https://github.com/ElGodMES/EgressCode/blob/cursor/antigravity-extra-workspa
 
 To try it once without an install, run `npx -p t3@latest ec`.
 
-### Phone
-
-Get the app from the [App Store](https://apps.apple.com/us/app/eccode-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.egresscode.app). Then follow [remote access](./docs/user/remote-access.md) to connect it to your computer.
-
 ## Why it is free
 
 Nothing is being sold. Egress Code was built to be performant, remote-ready, and truly open, inspired by the Codex desktop app, Conductor, Claude Desktop, and Cursor Glass. It is MIT licensed so you can fork it and build the tool you want.
@@ -95,10 +92,8 @@ Nothing is being sold. Egress Code was built to be performant, remote-ready, and
 
 We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
 
-- Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
 - Put feature requests in [Ideas](https://github.com/ElGodMES/EgressCode/discussions/categories/ideas).
 - Build from source with the [development runbook](./docs/operations/development.md#first-checkout). The [architecture overview](./docs/internals/overview.md) explains how it works.
-- Get help in [Discord](https://discord.gg/jn4EGJjrvv).
 
 ## License
 

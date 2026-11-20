@@ -29,6 +29,9 @@ squashfs-root/
 .plans/
 /audits/
 dist-electron/
+dist-desktop/
+_scripts/
+*.patch
 .electron-runtime/
 .showcase/
 apps/mobile/.showcase/

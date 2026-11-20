@@ -22,6 +22,8 @@ describe("resolveT3McpToolPresentation", () => {
         "ec_code/",
         "eccode:",
         "mcp_t3-code_",
+        "mcp_eccode_",
+        "mcp_ec_code_",
         "Egress Code ",
         "eccode · ",
       ]) {
