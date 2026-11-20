@@ -9,6 +9,7 @@ import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
+import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const dependencies = [
@@ -20,6 +21,7 @@ const dependencies = [
   Path.Path,
   VcsProcess.VcsProcess,
   WorkspaceEntries.WorkspaceEntries,
+  WorkspaceFileSystem.WorkspaceFileSystem,
 ];
 
 const WorkspaceRoot = Schema.optional(
@@ -129,6 +131,7 @@ const workspaceTool = <
     readonly parameters: Fields;
     readonly success: Success;
     readonly title: string;
+    readonly mutation?: boolean;
   },
 ) =>
   Tool.make(name, {
@@ -140,9 +143,9 @@ const workspaceTool = <
     dependencies,
   })
     .annotate(Tool.Title, options.title)
-    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Readonly, options.mutation !== true)
     .annotate(Tool.Destructive, false)
-    .annotate(Tool.Idempotent, true)
+    .annotate(Tool.Idempotent, options.mutation !== true)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 export const WorkspaceToolkit = Toolkit.make(
@@ -201,11 +204,31 @@ export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_search", {
     title: "Search workspace contents",
     description:
-      "Ripgrep-style content search inside the calling thread's workspace. Optional `root` selects an allowed extra folder; `path` is relative to that root. Each hit carries file, line, column, the matching line, and the file's language. Returns at most 50 hits plus the total match count. Smart-case: an all-lowercase query matches case-insensitively. Read-only.",
+      "Ripgrep-style content search inside the calling thread's workspace. Optional `root` selects an allowed extra folder; `path` is relative to that root. Each hit carries file, line, column, the matching line, and the file's language. Returns at most 50 hits plus the total match count. Smart-case: an all-lowercase query matches case-insensitively. `pattern` is an alias of `query`. `glob` limits files (`**`, `*`, `{a,b}`). `limit` caps returned hits. Read-only.",
     parameters: {
-      query: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)).annotate({
-        description: "Regular expression to search for (set literal to disable regex).",
-      }),
+      query: Schema.optional(
+        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)).annotate({
+          description: "Regular expression to search for (set literal to disable regex).",
+        }),
+      ),
+      pattern: Schema.optional(
+        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)).annotate({
+          description: "Alias for `query`.",
+        }),
+      ),
+      glob: Schema.optional(
+        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)).annotate({
+          description:
+            "Only search files matching this glob. Supports `**`, `*`, `?`, and `{a,b}`.",
+        }),
+      ),
+      limit: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(50)).annotate(
+          {
+            description: "Maximum hits to return (default 50).",
+          },
+        ),
+      ),
       root: WorkspaceRoot,
       path: WorkspacePath,
       literal: Schema.optional(
@@ -219,9 +242,19 @@ export const WorkspaceToolkit = Toolkit.make(
             "Force case sensitivity on or off. Omit for ripgrep smart-case (insensitive when the query is all lowercase).",
         }),
       ),
+      caseSensitive: Schema.optional(
+        Schema.Boolean.annotate({
+          description: "Alias for `case_sensitive`.",
+        }),
+      ),
       context_lines: Schema.optional(
         Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(5)).annotate({
           description: "Lines of context to include before and after each hit (default 0).",
+        }),
+      ),
+      contextLines: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(5)).annotate({
+          description: "Alias for `context_lines`.",
         }),
       ),
     },
@@ -296,12 +329,54 @@ export const WorkspaceToolkit = Toolkit.make(
           description: "First line to return, 1-based (default 1).",
         }),
       ),
+      startLine: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
+          description: "Alias for `start_line`.",
+        }),
+      ),
+      StartLine: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
+          description: "Alias for `start_line`.",
+        }),
+      ),
+      end_line: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
+          description:
+            "Last line to return, inclusive (1-based). When set, lines to return is capped at 500.",
+        }),
+      ),
+      endLine: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
+          description: "Alias for `end_line`.",
+        }),
+      ),
+      EndLine: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
+          description: "Alias for `end_line`.",
+        }),
+      ),
       max_lines: Schema.optional(
         Schema.Int.check(
           Schema.isGreaterThanOrEqualTo(1),
           Schema.isLessThanOrEqualTo(500),
         ).annotate({
           description: "Lines to return (default 200, at most 500).",
+        }),
+      ),
+      maxLines: Schema.optional(
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(1),
+          Schema.isLessThanOrEqualTo(500),
+        ).annotate({
+          description: "Alias for `max_lines`.",
+        }),
+      ),
+      MaxLines: Schema.optional(
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(1),
+          Schema.isLessThanOrEqualTo(500),
+        ).annotate({
+          description: "Alias for `max_lines`.",
         }),
       ),
     },
@@ -316,6 +391,40 @@ export const WorkspaceToolkit = Toolkit.make(
         description: "True when the requested range did not cover the whole file.",
       }),
       content: Schema.String,
+    }),
+  }),
+  workspaceTool("ec_ws_replace", {
+    title: "Replace text on one line of a workspace file",
+    mutation: true,
+    description:
+      "Replace `old` with `new` on `line` of a workspace file and return short excerpts around the edit. `line` is 1-based and the match is confined to it: `old` is literal and case-sensitive, must not contain a newline, and must occur exactly once on that line. `new` must not contain a newline; an empty string deletes the match. Only the matched bytes change: line endings, a trailing newline, and a leading UTF-8 BOM are preserved. Edits through this server's workspace file tools are serialized, so a concurrent edit through them cannot be lost; writers outside this server are not serialized, though the edit still fails without writing if the file changed since it was read. When `old` equals `new` the match is still validated and `changed` returns false. Optional `root` selects an allowed extra folder; `path` is relative to that root. Paths outside the root are rejected.",
+    parameters: {
+      root: WorkspaceRoot,
+      path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)).annotate({
+        description: "Workspace-relative file path to edit.",
+      }),
+      line: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
+        description: "1-based line to edit.",
+      }),
+      old: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2_000)).annotate({
+        description: "Literal, case-sensitive text that must occur exactly once on `line`.",
+      }),
+      new: Schema.String.check(Schema.isMaxLength(2_000)).annotate({
+        description: "Replacement text (empty deletes the match). Must not contain a newline.",
+      }),
+    },
+    success: Schema.Struct({
+      path: Schema.String.annotate({ description: "Workspace-relative path edited." }),
+      line: Schema.Int,
+      before: Schema.String.annotate({
+        description: "Line text around the match before the edit.",
+      }),
+      after: Schema.String.annotate({
+        description: "Line text around the match after the edit.",
+      }),
+      changed: Schema.Boolean.annotate({
+        description: "False when `old` equals `new`; nothing was written.",
+      }),
     }),
   }),
   workspaceTool("ec_ws_recent", {

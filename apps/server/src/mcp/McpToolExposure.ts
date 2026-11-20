@@ -18,6 +18,7 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "ec_ws_search",
   "ec_ws_symbols",
   "ec_ws_read",
+  "ec_ws_replace",
   "ec_ws_recent",
   TOOL_SEARCH,
 ]);

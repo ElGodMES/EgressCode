@@ -15,11 +15,13 @@ import { expandHomePath } from "@egresscode/provider-core/server/pathExpansion";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { isNetworkPath } from "@egresscode/shared/path";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
@@ -30,6 +32,7 @@ import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
+const REPLACE_EXCERPT_RADIUS = 80;
 
 // NTFS reaches .git through trailing dots/spaces, stream suffixes and GIT~1; compare uppercased names.
 const isGitMetadataName = (segment: string) => {
@@ -102,6 +105,28 @@ export class WorkspaceBinaryFileError extends Schema.TaggedError<WorkspaceBinary
   }
 }
 
+export class WorkspaceFileReplaceError extends Schema.TaggedError<WorkspaceFileReplaceError>()(
+  "WorkspaceFileReplaceError",
+  {
+    workspaceRoot: Schema.String,
+    relativePath: Schema.String,
+    resolvedPath: Schema.String,
+    failure: Schema.Literals([
+      "invalid-input",
+      "file-missing",
+      "file-changed",
+      "line-past-end",
+      "match-missing",
+      "match-ambiguous",
+    ]),
+    detail: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Workspace file '${this.relativePath}' in '${this.workspaceRoot}': ${this.detail}`;
+  }
+}
+
 export const WorkspaceFileSystemError = Schema.Union([
   WorkspaceFileSystemOperationError,
   WorkspaceFilePathEscapeError,
@@ -109,6 +134,15 @@ export const WorkspaceFileSystemError = Schema.Union([
   WorkspaceBinaryFileError,
 ]);
 export type WorkspaceFileSystemError = typeof WorkspaceFileSystemError.Type;
+
+export interface WorkspaceReplaceTextResult {
+  readonly relativePath: string;
+  readonly line: number;
+  /** The line's text clipped to a short window around the match, before and after. */
+  readonly before: string;
+  readonly after: string;
+  readonly changed: boolean;
+}
 
 export class WorkspaceFileSystem extends Context.Service<
   WorkspaceFileSystem,
@@ -132,8 +166,38 @@ export class WorkspaceFileSystem extends Context.Service<
       | WorkspacePaths.WorkspacePathOutsideRootError
       | KnownWorkspaces.UnknownWorkspaceError
     >;
+    /** Replaces a unique literal match on one 1-based line; every byte outside it is preserved. */
+    readonly replaceText: (input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly line: number;
+      readonly oldText: string;
+      readonly newText: string;
+    }) => Effect.Effect<
+      WorkspaceReplaceTextResult,
+      | WorkspaceFileSystemError
+      | WorkspaceFileReplaceError
+      | WorkspacePaths.WorkspacePathOutsideRootError
+      | KnownWorkspaces.UnknownWorkspaceError
+    >;
   }
 >()("t3/workspace/WorkspaceFileSystem") {}
+
+/**
+ * Test seam: the effect runs inside the mutation permit after replaceText has
+ * read the file and before it writes, letting a test hold one mutation while a
+ * second caller contends for the permit. Production keeps the default no-op.
+ */
+export const WorkspaceFileMutationGate = Context.Reference<Effect.Effect<void>>(
+  "t3/workspace/WorkspaceFileMutationGate",
+  { defaultValue: () => Effect.void },
+);
+
+/** Fires when a mutation has to wait because another mutation holds the permit. */
+export const WorkspaceFileMutationQueue = Context.Reference<Effect.Effect<void>>(
+  "t3/workspace/WorkspaceFileMutationQueue",
+  { defaultValue: () => Effect.void },
+);
 
 const UTF8_BOM = "\uFEFF";
 
@@ -156,6 +220,92 @@ async function startsWithUtf8Bom(filePath: string): Promise<boolean> {
   }
 }
 
+/**
+ * Opens like readFile: a non-blocking no-follow open so a FIFO or a swapped-in
+ * symlink cannot hang or redirect the read, then fstat to reject non-files.
+ */
+const readExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileBytes")(function* (
+  input: { readonly cwd: string; readonly relativePath: string },
+  realTargetPath: string,
+) {
+  const operationError = (operation: WorkspaceFileSystemOperationError["operation"]) =>
+    (cause: unknown) =>
+      new WorkspaceFileSystemOperationError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: realTargetPath,
+        operationPath: realTargetPath,
+        operation,
+        cause,
+      });
+  const initialStat = yield* Effect.tryPromise({
+    try: () => NodeFSP.stat(realTargetPath),
+    catch: (cause) =>
+      (cause as NodeJS.ErrnoException).code === "ENOENT" ||
+      (cause as NodeJS.ErrnoException).code === "ENOTDIR"
+        ? new WorkspaceFileReplaceError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: realTargetPath,
+            failure: "file-missing",
+            detail: "The file does not exist.",
+          })
+        : operationError("stat")(cause),
+  });
+  if (!initialStat.isFile()) {
+    return yield* new WorkspacePathNotFileError({
+      workspaceRoot: input.cwd,
+      relativePath: input.relativePath,
+      resolvedPath: realTargetPath,
+    });
+  }
+  return yield* Effect.acquireUseRelease(
+    Effect.tryPromise({
+      try: () =>
+        NodeFSP.open(
+          realTargetPath,
+          NodeFS.constants.O_RDONLY |
+            (NodeFS.constants.O_NONBLOCK ?? 0) |
+            (NodeFS.constants.O_NOFOLLOW ?? 0),
+        ),
+      catch: (cause) =>
+        (cause as NodeJS.ErrnoException).code === "ENOENT" ||
+        (cause as NodeJS.ErrnoException).code === "ENOTDIR"
+          ? new WorkspaceFileReplaceError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+              resolvedPath: realTargetPath,
+              failure: "file-missing",
+              detail: "The file does not exist.",
+            })
+          : operationError("open")(cause),
+    }),
+    (handle) =>
+      Effect.gen(function* () {
+        const stat = yield* Effect.tryPromise({
+          try: () => handle.stat(),
+          catch: operationError("stat"),
+        });
+        if (!stat.isFile()) {
+          return yield* new WorkspacePathNotFileError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: realTargetPath,
+          });
+        }
+        return yield* Effect.tryPromise({
+          try: () => handle.readFile(),
+          catch: operationError("read"),
+        });
+      }),
+    (handle) =>
+      Effect.tryPromise({
+        try: () => handle.close(),
+        catch: operationError("close"),
+      }),
+  );
+});
+
 /** @public */
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -165,6 +315,41 @@ export const make = Effect.gen(function* () {
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  // One permit from the first read through the write. A waiter signals before it
+  // parks, so a test can see contention without polling.
+  const mutationGate = yield* WorkspaceFileMutationGate;
+  const mutationQueue = yield* WorkspaceFileMutationQueue;
+  const mutationLock = yield* Ref.make<{
+    readonly held: boolean;
+    readonly waiters: ReadonlyArray<Deferred.Deferred<void>>;
+  }>({ held: false, waiters: [] });
+  const acquireMutation = Effect.gen(function* () {
+    const ticket = yield* Deferred.make<void>();
+    const acquired = yield* Ref.modify(mutationLock, (state) =>
+      state.held
+        ? ([false, { held: true, waiters: [...state.waiters, ticket] }] as const)
+        : ([true, { held: true, waiters: state.waiters }] as const),
+    );
+    if (!acquired) {
+      yield* mutationQueue;
+      yield* Deferred.await(ticket);
+    }
+  });
+  const releaseMutation = Effect.gen(function* () {
+    const next = yield* Ref.modify(mutationLock, (state) => {
+      const [head, ...rest] = state.waiters;
+      return head === undefined
+        ? ([undefined, { held: false, waiters: [] }] as const)
+        : ([head, { held: true, waiters: rest }] as const);
+    });
+    if (next) yield* Deferred.succeed(next, undefined);
+  });
+  const withMutation = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      acquireMutation,
+      () => effect,
+      () => releaseMutation,
+    );
 
   const toHostPath = (requestedPath: string) =>
     toHostDrivePath(requestedPath).pipe(
@@ -504,7 +689,7 @@ export const make = Effect.gen(function* () {
 
   // Resolve existing ancestors and reject dangling links so creation cannot follow symlinks outside root.
   const resolveWriteTarget = Effect.fn("WorkspaceFileSystem.resolveWriteTarget")(function* (
-    input: ProjectWriteFileInput,
+    input: Pick<ProjectWriteFileInput, "cwd" | "relativePath">,
   ) {
     const target = yield* workspacePaths.resolveRelativePathWithinRoot({
       workspaceRoot: input.cwd,
@@ -642,7 +827,220 @@ export const make = Effect.gen(function* () {
     return { relativePath: target.relativePath };
   });
 
-  return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile });
+  const replaceText: WorkspaceFileSystem["Service"]["replaceText"] = Effect.fn(
+    "WorkspaceFileSystem.replaceText",
+  )(function* (input) {
+    yield* knownWorkspaces.assertContains(input.cwd);
+    const target = yield* resolveWriteTarget(input);
+    const realTargetPath = target.realTargetPath;
+    const reject = (failure: WorkspaceFileReplaceError["failure"], detail: string) =>
+      new WorkspaceFileReplaceError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: realTargetPath,
+        failure,
+        detail,
+      });
+    if (!Number.isInteger(input.line) || input.line < 1) {
+      return yield* reject(
+        "invalid-input",
+        `Line must be a positive 1-based integer, got ${input.line}.`,
+      );
+    }
+    if (input.oldText.length === 0) {
+      return yield* reject("invalid-input", "Search text must not be empty.");
+    }
+    if (
+      input.oldText.includes("\n") ||
+      input.oldText.includes("\r") ||
+      input.newText.includes("\n") ||
+      input.newText.includes("\r")
+    ) {
+      return yield* reject(
+        "invalid-input",
+        "Search and replacement text must not contain CR or LF.",
+      );
+    }
+
+    const fileBytes = yield* readExistingFileBytes(input, realTargetPath);
+    yield* mutationGate;
+    const binaryError = () =>
+      new WorkspaceBinaryFileError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: realTargetPath,
+      });
+    if (fileBytes.includes(0)) return yield* binaryError();
+    // Same 'binary' as readFile: a splice never decodes, but a file it cannot
+    // decode is not text it should edit.
+    yield* Effect.try({
+      try: () => new TextDecoder("utf-8", { fatal: true }).decode(fileBytes),
+      catch: binaryError,
+    });
+
+    // Lines are byte ranges ending before each \n; a final newline starts no line.
+    let lineStart = 0;
+    let lineNumber = 0;
+    let lineEnd = -1;
+    for (let index = 0; index <= fileBytes.length; index += 1) {
+      const atEnd = index === fileBytes.length;
+      if (!atEnd && fileBytes[index] !== 0x0a) continue;
+      if (atEnd && index === lineStart) break;
+      lineNumber += 1;
+      if (lineNumber === input.line) {
+        lineEnd = index;
+        break;
+      }
+      lineStart = index + 1;
+    }
+    if (lineEnd === -1) {
+      return yield* reject("line-past-end", `Line ${input.line} does not exist.`);
+    }
+
+    // A leading UTF-8 BOM belongs to the file, not line 1's text: starting the
+    // range after it keeps a match from consuming bytes the splice must keep.
+    if (
+      input.line === 1 &&
+      fileBytes[0] === 0xef &&
+      fileBytes[1] === 0xbb &&
+      fileBytes[2] === 0xbf
+    ) {
+      lineStart = 3;
+    }
+
+    // `old` cannot span a line boundary (no \n), so byte matches inside the range are the rule.
+    const oldBytes = Buffer.from(input.oldText, "utf8");
+    let matchIndex = -1;
+    let occurrences = 0;
+    for (let searchFrom = lineStart; ; ) {
+      const at = fileBytes.indexOf(oldBytes, searchFrom);
+      if (at === -1 || at >= lineEnd) break;
+      occurrences += 1;
+      if (occurrences > 1) break;
+      matchIndex = at;
+      searchFrom = at + 1; // overlaps count toward ambiguity
+    }
+    if (occurrences === 0) {
+      return yield* reject(
+        "match-missing",
+        `Line ${input.line} does not contain the search text.`,
+      );
+    }
+    if (occurrences > 1) {
+      return yield* reject(
+        "match-ambiguous",
+        `Line ${input.line} contains the search text more than once.`,
+      );
+    }
+
+    const lineText = fileBytes.subarray(lineStart, lineEnd).toString("utf8");
+    const matchCharStart = fileBytes.subarray(lineStart, matchIndex).toString("utf8").length;
+    const excerpt = (text: string, matchStart: number, matchLength: number) =>
+      text.slice(
+        Math.max(0, matchStart - REPLACE_EXCERPT_RADIUS),
+        Math.min(text.length, matchStart + matchLength + REPLACE_EXCERPT_RADIUS),
+      );
+    const before = excerpt(lineText, matchCharStart, input.oldText.length);
+    const afterLine =
+      lineText.slice(0, matchCharStart) +
+      input.newText +
+      lineText.slice(matchCharStart + input.oldText.length);
+    const after = excerpt(afterLine, matchCharStart, input.newText.length);
+
+    if (input.oldText === input.newText) {
+      return {
+        relativePath: target.relativePath,
+        line: input.line,
+        before,
+        after,
+        changed: false,
+      };
+    }
+
+    const nextBytes = Buffer.concat([
+      fileBytes.subarray(0, matchIndex),
+      Buffer.from(input.newText, "utf8"),
+      fileBytes.subarray(matchIndex + oldBytes.length),
+    ]);
+    const fileChanged = () =>
+      reject("file-changed", "The file changed while the edit was being prepared; retry.");
+    const recheck = yield* readExistingFileBytes(input, realTargetPath).pipe(
+      Effect.mapError((error) =>
+        error._tag === "WorkspacePathNotFileError" ||
+        (error._tag === "WorkspaceFileReplaceError" && error.failure === "file-missing")
+          ? fileChanged()
+          : error,
+      ),
+    );
+    if (!recheck.equals(fileBytes)) return yield* fileChanged();
+    // O_TRUNC requires O_CREAT on Windows, so the open is write-only without
+    // create — a file removed after the check fails here instead of being
+    // recreated — and the truncate is an explicit call on the handle.
+    yield* Effect.acquireUseRelease(
+      Effect.tryPromise({
+        try: () =>
+          NodeFSP.open(
+            realTargetPath,
+            NodeFS.constants.O_WRONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
+          ),
+        catch: (cause) =>
+          (cause as NodeJS.ErrnoException).code === "ENOENT" ||
+          (cause as NodeJS.ErrnoException).code === "ENOTDIR"
+            ? fileChanged()
+            : new WorkspaceFileSystemOperationError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedPath: realTargetPath,
+                operationPath: realTargetPath,
+                operation: "open",
+                cause,
+              }),
+      }),
+      (handle) =>
+        Effect.tryPromise({
+          try: async () => {
+            await handle.truncate(0);
+            await handle.writeFile(nextBytes);
+          },
+          catch: (cause) =>
+            new WorkspaceFileSystemOperationError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+              resolvedPath: realTargetPath,
+              operationPath: realTargetPath,
+              operation: "write-file",
+              cause,
+            }),
+        }),
+      (handle) =>
+        Effect.tryPromise({
+          try: () => handle.close(),
+          catch: (cause) =>
+            new WorkspaceFileSystemOperationError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+              resolvedPath: realTargetPath,
+              operationPath: realTargetPath,
+              operation: "close",
+              cause,
+            }),
+        }),
+    );
+    return {
+      relativePath: target.relativePath,
+      line: input.line,
+      before,
+      after,
+      changed: true,
+    };
+  });
+
+  return WorkspaceFileSystem.of({
+    getMetadata,
+    readFile,
+    writeFile: (input) => withMutation(writeFile(input)),
+    replaceText: (input) => withMutation(replaceText(input)),
+  });
 });
 
 export const layer = Layer.effect(WorkspaceFileSystem, make);

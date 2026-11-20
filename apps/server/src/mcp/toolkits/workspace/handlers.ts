@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - readdir with file types avoids an lstat per child
 import * as NodeFSP from "node:fs/promises";
-import { performance } from "node:perf_hooks";
+import * as NodePerfHooks from "node:perf_hooks";
 
 import { OrchestratorMcpFailure, type OrchestrationV2ThreadShell } from "@egresscode/contracts";
 import { isAbsolutePath, normalizeProjectPathForComparison } from "@egresscode/shared/path";
@@ -17,6 +17,7 @@ import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
+import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import { unavailable } from "../../threadAccess.ts";
 import { type IgnoreFile, parseIgnoreFile } from "../../../workspace/IgnorePatterns.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -35,9 +36,9 @@ const MAX_SYMBOL_HITS = 50;
 const MAX_RECENT_FILES = 200;
 const GIT_TIMEOUT_MS = 15_000;
 
-const monotonicMs = (): number => performance.now();
+const monotonicMs = (): number => NodePerfHooks.performance.now();
 const elapsedMs = (startedAtMs: number): number =>
-  Math.max(0, Math.round(performance.now() - startedAtMs));
+  Math.max(0, Math.round(NodePerfHooks.performance.now() - startedAtMs));
 
 const invalidRequest = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
@@ -289,7 +290,22 @@ const walkWorkspace = Effect.fn("WorkspaceHandlers.walkWorkspace")(function* (
   });
 
   const scopeAbsolute = path.join(rootAbsolute, scopeRelative);
-  yield* walk(scopeAbsolute, scopeRelative, rootLayers);
+  // The walk loads ignore rules at the start directory and below. Ancestors
+  // between the root and that directory, such as apps/.gitignore for apps/web,
+  // have to be stacked first or a scoped map disagrees with the root map.
+  const startLayers = [...rootLayers];
+  if (scopeRelative !== "") {
+    const ancestors = scopeRelative.split("/").slice(0, -1);
+    let prefix = "";
+    for (const segment of ancestors) {
+      prefix = prefix.length === 0 ? segment : `${prefix}/${segment}`;
+      startLayers.push({
+        directory: prefix,
+        ...(yield* readIgnoreLayers(path.join(rootAbsolute, prefix))),
+      });
+    }
+  }
+  yield* walk(scopeAbsolute, scopeRelative, startLayers);
   let filesListed = 0;
   for (const entry of entries) {
     if (entry.kind === "file") filesListed += 1;
@@ -716,11 +732,13 @@ const compileQuery = (input: {
   readonly query: string;
   readonly literal?: boolean | undefined;
   readonly case_sensitive?: boolean | undefined;
+  readonly caseSensitive?: boolean | undefined;
 }): RegExp | null => {
   const source = input.literal === true ? escapeRegExp(input.query) : input.query;
+  const caseSensitive = input.case_sensitive ?? input.caseSensitive;
   const insensitive =
-    input.case_sensitive !== undefined
-      ? !input.case_sensitive
+    caseSensitive !== undefined
+      ? !caseSensitive
       : input.query === input.query.toLowerCase();
   try {
     return new RegExp(source, insensitive ? "gi" : "g");
@@ -732,10 +750,55 @@ const compileQuery = (input: {
 const smartCaseSensitive = (input: {
   readonly query: string;
   readonly case_sensitive?: boolean | undefined;
-}): boolean => input.case_sensitive ?? input.query !== input.query.toLowerCase();
+  readonly caseSensitive?: boolean | undefined;
+}): boolean => (input.case_sensitive ?? input.caseSensitive) ?? input.query !== input.query.toLowerCase();
 
 const fileInSearchScope = (filePath: string, scopeRelative: string): boolean =>
   scopeRelative === "" || filePath === scopeRelative || filePath.startsWith(`${scopeRelative}/`);
+
+const expandGlobBraces = (pattern: string): ReadonlyArray<string> => {
+  const match = /\{([^{}]+)\}/.exec(pattern);
+  if (match === null || match[1] === undefined) return [pattern];
+  const options = match[1].split(",");
+  return options.flatMap((option) =>
+    expandGlobBraces(
+      pattern.slice(0, match.index) + option + pattern.slice(match.index + match[0].length),
+    ),
+  );
+};
+
+const globToRegExp = (glob: string): RegExp => {
+  const source = expandGlobBraces(glob)
+    .map((alternative) => {
+      let out = "";
+      for (let index = 0; index < alternative.length; index += 1) {
+        const char = alternative[index]!;
+        if (char === "*" && alternative[index + 1] === "*") {
+          out += ".*";
+          index += 1;
+          if (alternative[index + 1] === "/") index += 1;
+          continue;
+        }
+        if (char === "*") {
+          out += "[^/]*";
+          continue;
+        }
+        if (char === "?") {
+          out += "[^/]";
+          continue;
+        }
+        out += /[.+^${}()|[\]\\]/.test(char) ? `\\${char}` : char;
+      }
+      return out;
+    })
+    .join("|");
+  return new RegExp(`^(?:${source})$`);
+};
+
+const fileMatchesGlob = (filePath: string, glob: string | undefined): boolean => {
+  if (glob === undefined) return true;
+  return globToRegExp(glob).test(filePath.replaceAll("\\", "/"));
+};
 
 const workspaceRelativeIndexedPath = (matchPath: string, indexedUnderRelative: string): string => {
   if (indexedUnderRelative === "") return matchPath;
@@ -756,6 +819,8 @@ const searchWorkspaceByWalk = Effect.fn("WorkspaceHandlers.searchWorkspaceByWalk
     readonly scopeFileSize?: number | undefined;
     readonly matcher: RegExp;
     readonly startedAtMs: number;
+    readonly glob?: string | undefined;
+    readonly hitCap: number;
   }) {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -781,6 +846,7 @@ const searchWorkspaceByWalk = Effect.fn("WorkspaceHandlers.searchWorkspaceByWalk
     let hitsTruncated = false;
     let filesScanned = 0;
     for (const candidate of candidates) {
+      if (!fileMatchesGlob(candidate.path, input.glob)) continue;
       const resolvedSize = candidate.size ?? 0;
       if (resolvedSize > MAX_SEARCH_FILE_BYTES) continue;
       const text = yield* fileSystem
@@ -791,7 +857,7 @@ const searchWorkspaceByWalk = Effect.fn("WorkspaceHandlers.searchWorkspaceByWalk
       const found = searchFileLines(text.split("\n"), input.matcher, input.context_lines ?? 0);
       total += found.total;
       for (const hit of found.hits) {
-        if (hits.length >= MAX_SEARCH_HITS) {
+        if (hits.length >= input.hitCap) {
           hitsTruncated = true;
           continue;
         }
@@ -854,6 +920,8 @@ const mapIndexedContentMatches = (
   scopeRelative: string,
   indexedUnderRelative: string,
   contextLines: number,
+  glob: string | undefined,
+  hitCap: number,
 ): {
   hits: Array<LineHit & { file: string; language: string }>;
   scopedMatchCount: number;
@@ -863,10 +931,12 @@ const mapIndexedContentMatches = (
       ...match,
       path: workspaceRelativeIndexedPath(match.path, indexedUnderRelative),
     }))
-    .filter((match) => fileInSearchScope(match.path, scopeRelative));
+    .filter(
+      (match) => fileInSearchScope(match.path, scopeRelative) && fileMatchesGlob(match.path, glob),
+    );
   const hits: Array<LineHit & { file: string; language: string }> = [];
   for (const match of scoped) {
-    if (hits.length >= MAX_SEARCH_HITS) break;
+    if (hits.length >= hitCap) break;
     const range = match.matchRanges[0];
     const column = (range?.start ?? 0) + 1;
     const hit: LineHit & { file: string; language: string } = {
@@ -886,19 +956,29 @@ const mapIndexedContentMatches = (
 };
 
 const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function* (input: {
-  readonly query: string;
+  readonly query?: string | undefined;
+  readonly pattern?: string | undefined;
+  readonly glob?: string | undefined;
+  readonly limit?: number | undefined;
   readonly root?: string | undefined;
   readonly path?: string | undefined;
   readonly literal?: boolean | undefined;
   readonly case_sensitive?: boolean | undefined;
+  readonly caseSensitive?: boolean | undefined;
   readonly context_lines?: number | undefined;
+  readonly contextLines?: number | undefined;
 }) {
   const startedAtMs = monotonicMs();
-  const fileSystem = yield* FileSystem.FileSystem;
-  const matcher = compileQuery(input);
-  if (matcher === null) {
-    return yield* invalidRequest(`Invalid regular expression '${input.query}'.`);
+  const query = input.query ?? input.pattern;
+  if (query === undefined) {
+    return yield* invalidRequest("Pass `query` or `pattern`.");
   }
+  const fileSystem = yield* FileSystem.FileSystem;
+  const matcher = compileQuery({ ...input, query });
+  if (matcher === null) {
+    return yield* invalidRequest(`Invalid regular expression '${query}'.`);
+  }
+  const hitCap = Math.min(MAX_SEARCH_HITS, input.limit ?? MAX_SEARCH_HITS);
   const root = yield* resolveSelectedWorkspaceRoot(input.root);
   const scope = yield* resolveInsideWorkspace(root, input.path);
   const scopeInfo = yield* fileSystem.stat(scope.target).pipe(Effect.orElseSucceed(() => null));
@@ -912,26 +992,29 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
   const indexed = yield* workspaceEntries
     .searchContents({
       cwd: indexedSearchRoot,
-      query: input.query,
+      query,
       limit: INDEXED_CONTENT_SEARCH_LIMIT,
-      caseSensitive: smartCaseSensitive(input),
+      caseSensitive: smartCaseSensitive({ ...input, query }),
       wholeWord: false,
       useRegex: input.literal !== true,
     })
     .pipe(Effect.option);
+  const contextLines = input.context_lines ?? input.contextLines ?? 0;
   if (Option.isSome(indexed)) {
-    const contextLines = input.context_lines ?? 0;
     const mapped = mapIndexedContentMatches(
       indexed.value.matches,
       scope.relative,
       indexedUnderRelative,
       contextLines,
+      input.glob,
+      hitCap,
     );
     const indexTruncated = indexed.value.truncated;
+    // A truncated index can be only out-of-scope hits. A requested path still walks.
     const needsScopedFallback =
-      mapped.scopedMatchCount === 0 && (scopeIsFile || (scope.relative !== "" && !indexTruncated));
+      mapped.scopedMatchCount === 0 && (scopeIsFile || scope.relative !== "");
     if (!needsScopedFallback) {
-      const hitsTruncated = mapped.scopedMatchCount > MAX_SEARCH_HITS;
+      const hitsTruncated = mapped.scopedMatchCount > hitCap;
       const hits = yield* attachSearchContextLines(mapped.hits, {
         context_lines: contextLines,
         root: scope.root,
@@ -948,15 +1031,17 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     }
   }
   return yield* searchWorkspaceByWalk({
-    query: input.query,
+    query,
     literal: input.literal,
-    case_sensitive: input.case_sensitive,
-    context_lines: input.context_lines,
+    case_sensitive: input.case_sensitive ?? input.caseSensitive,
+    context_lines: contextLines,
     scope,
     scopeIsFile,
     scopeFileSize: scopeIsFile ? Number(scopeInfo.size) : undefined,
     matcher,
     startedAtMs,
+    glob: input.glob,
+    hitCap,
   });
 });
 
@@ -1162,7 +1247,7 @@ const symbolNameMatches = (query: string | undefined, candidate: string): boolea
 const IMPORT_FROM = /\bfrom\s+['"]([^'"]+)['"]/;
 const IMPORT_BINDING = /\bimport\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"][^'"]+['"]/;
 const REEXPORT = /\bexport\s+(?:(\*(?:\s+as\s+(\w+))?)|(\{[^}]*\}))\s+from\s+['"]([^'"]+)['"]/;
-const EXPORT_NAMED =
+const _EXPORT_NAMED =
   /\bexport\s+(?:declare\s+)?(?:const|let|var|function\*?|class|enum|interface|type)\s+/;
 const NAMED_IMPORT_SPEC = /(?:^|,)\s*(?:type\s+)?(?:(\w+)\s+as\s+(\w+)|(\w+))/g;
 
@@ -1192,7 +1277,7 @@ const scanTypeScriptModuleRelationships = (
 ): void => {
   const reexport = REEXPORT.exec(code);
   if (reexport !== null) {
-    const sourceModule = reexport[4]!;
+    const sourceModule = REEXPORT.exec(sourceLine)?.[4] ?? reexport[4]!;
     const starAlias = reexport[2];
     const namedBlock = reexport[3];
     const exportKeyword = code.indexOf("export");
@@ -1255,7 +1340,7 @@ const scanTypeScriptModuleRelationships = (
 
   const importMatch = IMPORT_BINDING.exec(code);
   if (importMatch !== null && IMPORT_FROM.test(code)) {
-    const fromMatch = IMPORT_FROM.exec(code)!;
+    const fromMatch = IMPORT_FROM.exec(sourceLine) ?? IMPORT_FROM.exec(code)!;
     const sourceModule = fromMatch[1]!;
     const clause = importMatch[1]!.trim();
     const importKeyword = code.indexOf("import");
@@ -1587,10 +1672,20 @@ const handlers = {
             `Path '${input.path ?? "."}' is not a directory in the workspace.`,
           );
         }
-        const cached = yield* cachedWalk(scope.root, input.refresh);
-        const { tree, totalEntries } = buildTree(cached.entries, scope.relative, input.depth ?? 4);
+        // A root walk fair-shares its budget and stops before later directories.
+        // A requested path walks that directory on its own budget.
+        const walked =
+          scope.relative === ""
+            ? yield* cachedWalk(scope.root, input.refresh)
+            : yield* walkWorkspace(scope.root, scope.relative).pipe(
+                Effect.map((result) => ({
+                  entries: result.entries,
+                  truncated: result.truncated,
+                })),
+              );
+        const { tree, totalEntries } = buildTree(walked.entries, scope.relative, input.depth ?? 4);
         let filesListed = 0;
-        for (const entry of cached.entries) {
+        for (const entry of walked.entries) {
           if (entry.kind === "file") filesListed += 1;
         }
         const includeRoots =
@@ -1600,9 +1695,9 @@ const handlers = {
         return {
           root: scope.root,
           path: scope.relative === "" ? "." : scope.relative,
-          truncated: cached.truncated,
-          corpusTruncated: cached.truncated,
-          countComplete: !cached.truncated,
+          truncated: walked.truncated,
+          corpusTruncated: walked.truncated,
+          countComplete: !walked.truncated,
           totalEntries,
           filesScanned: filesListed,
           durationMs: elapsedMs(startedAtMs),
@@ -1779,8 +1874,14 @@ const handlers = {
         const lines = text.split("\n");
         if (lines.at(-1) === "") lines.pop();
         const totalLines = lines.length;
-        const startLine = input.start_line ?? 1;
-        const maxLines = input.max_lines ?? 200;
+        const startLine = input.start_line ?? input.startLine ?? input.StartLine ?? 1;
+        const endLine = input.end_line ?? input.endLine ?? input.EndLine;
+        const explicitMaxLines = input.max_lines ?? input.maxLines ?? input.MaxLines;
+        const maxLines =
+          explicitMaxLines ??
+          (endLine !== undefined
+            ? Math.min(Math.max(1, endLine - startLine + 1), 500)
+            : 200);
         const startIndex = Math.min(startLine - 1, totalLines);
         const endIndex = Math.min(startIndex + maxLines, totalLines);
         return {
@@ -1792,6 +1893,40 @@ const handlers = {
           total_lines: totalLines,
           truncated: !(startIndex === 0 && endIndex === totalLines),
           content: lines.slice(startIndex, endIndex).join("\n"),
+        };
+      }),
+  ),
+  ec_ws_replace: McpToolAccess.actsAsCaller(
+    (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_replace>) =>
+      Effect.gen(function* () {
+        const root = yield* resolveSelectedWorkspaceRoot(input.root);
+        const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const result = yield* files
+          .replaceText({
+            cwd: root,
+            relativePath: input.path,
+            line: input.line,
+            oldText: input.old,
+            newText: input.new,
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              error._tag === "WorkspaceFileSystemOperationError"
+                ? ioFailure(error.message)
+                : error._tag === "UnknownWorkspaceError"
+                  ? new OrchestratorMcpFailure({
+                      code: "capability_denied",
+                      message: error.message,
+                    })
+                  : invalidRequest(error.message),
+            ),
+          );
+        return {
+          path: result.relativePath,
+          line: result.line,
+          before: result.before,
+          after: result.after,
+          changed: result.changed,
         };
       }),
   ),
