@@ -43,7 +43,7 @@ export const ScratchpadToolkit = Toolkit.make(
     parameters: Schema.Struct({
       action: Schema.Literals(["read", "append", "write", "clear"]),
       note: Schema.optional(
-        Schema.String.check(Schema.isMaxLength(20_000)).annotate({
+        Schema.String.check(Schema.isMaxLength(1_048_576)).annotate({
           description: "Markdown note to append or write.",
         }),
       ),

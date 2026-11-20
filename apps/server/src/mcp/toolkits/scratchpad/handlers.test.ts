@@ -275,6 +275,11 @@ it.effect(
             items: [],
             totalCount: 0,
           });
+
+          const longNote = "x".repeat(20_001);
+          yield* lastResult(toolkit.handle("ec_scratchpad", { action: "write", note: longNote }));
+          const longRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
+          expect(longRead).toMatchObject({ notes: longNote });
         }).pipe(Effect.provide(makeLayer(parentThreadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
