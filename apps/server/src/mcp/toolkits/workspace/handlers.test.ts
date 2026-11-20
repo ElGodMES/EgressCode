@@ -437,45 +437,43 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect(
-  "ec_ws_search walks a directory when a truncated index has no in-scope hit",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-index-starve-" });
-        yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server"), { recursive: true });
-        yield* fs.writeFileString(
-          path.join(workspaceRoot, "apps", "server", "handlers.ts"),
-          "const starvedMarker = 1;\n",
-        );
+it.effect("ec_ws_search walks a directory when a truncated index has no in-scope hit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-index-starve-" });
+      yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "apps", "server", "handlers.ts"),
+        "const starvedMarker = 1;\n",
+      );
 
-        yield* Effect.gen(function* () {
-          const result = yield* call("ec_ws_search", {
-            query: "starvedMarker",
-            path: "apps/server",
-            literal: true,
-          });
-          expect(result).toMatchObject({ total: 1, countComplete: true });
-          expect((result!.hits as Array<Record<string, unknown>>)[0]).toMatchObject({
-            file: "apps/server/handlers.ts",
-          });
-        }).pipe(
-          Effect.provide(
-            makeLayer({
-              callerId: parentThreadId,
-              workspaceRoot,
-              workspaceSearchContents: () =>
-                Effect.succeed({
-                  matches: [],
-                  truncated: true,
-                }),
-            }),
-          ),
-        );
-      }),
-    ).pipe(Effect.provide(NodeServices.layer)),
+      yield* Effect.gen(function* () {
+        const result = yield* call("ec_ws_search", {
+          query: "starvedMarker",
+          path: "apps/server",
+          literal: true,
+        });
+        expect(result).toMatchObject({ total: 1, countComplete: true });
+        expect((result!.hits as Array<Record<string, unknown>>)[0]).toMatchObject({
+          file: "apps/server/handlers.ts",
+        });
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            callerId: parentThreadId,
+            workspaceRoot,
+            workspaceSearchContents: () =>
+              Effect.succeed({
+                matches: [],
+                truncated: true,
+              }),
+          }),
+        ),
+      );
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -579,9 +577,12 @@ it.effect("ec_ws_map walks a requested directory the root budget skipped", () =>
       const path = yield* Path.Path;
       const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-map-scope-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "desktop"), { recursive: true });
-      yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "web", "src", "components", "chat"), {
-        recursive: true,
-      });
+      yield* fs.makeDirectory(
+        path.join(workspaceRoot, "apps", "web", "src", "components", "chat"),
+        {
+          recursive: true,
+        },
+      );
       yield* fs.writeFileString(
         path.join(workspaceRoot, "apps", "web", "src", "components", "chat", "marker.tsx"),
         "export const marker = true;\n",
@@ -636,7 +637,10 @@ it.effect("ec_ws_map keeps an ancestor gitignore when the path starts below it",
       const path = yield* Path.Path;
       const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-map-ignore-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "web"), { recursive: true });
-      yield* fs.writeFileString(path.join(workspaceRoot, "apps", ".gitignore"), "web/generated.ts\n");
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "apps", ".gitignore"),
+        "web/generated.ts\n",
+      );
       yield* fs.writeFileString(
         path.join(workspaceRoot, "apps", "web", "generated.ts"),
         "export const generated = true;\n",
@@ -723,53 +727,52 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect(
-  "ec_ws_search accepts pattern, glob, and limit",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-search-alias-" });
-        yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
-        yield* fs.writeFileString(
-          path.join(workspaceRoot, "src", "carton_zpl.rs"),
-          "Pw label\nLL next\n",
-        );
-        yield* fs.writeFileString(
-          path.join(workspaceRoot, "src", "carton_print_confirm.rs"),
-          "keep me\n",
-        );
-        yield* fs.writeFileString(path.join(workspaceRoot, "src", "windows_printer.rs"), "keep me\n");
-        yield* fs.writeFileString(path.join(workspaceRoot, "src", "other.rs"), "keep me\nPw no\n");
+it.effect("ec_ws_search accepts pattern, glob, and limit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-search-alias-" });
+      yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "src", "carton_zpl.rs"),
+        "Pw label\nLL next\n",
+      );
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "src", "carton_print_confirm.rs"),
+        "keep me\n",
+      );
+      yield* fs.writeFileString(path.join(workspaceRoot, "src", "windows_printer.rs"), "keep me\n");
+      yield* fs.writeFileString(path.join(workspaceRoot, "src", "other.rs"), "keep me\nPw no\n");
 
-        yield* Effect.gen(function* () {
-          const zpl = yield* call("ec_ws_search", {
-            pattern: "^Pw|^LL",
-            glob: "**/carton_zpl.rs",
-            limit: 30,
-          });
-          expect(zpl).toMatchObject({ total: 2, truncated: false });
-          expect(zpl!.hits).toEqual([
-            expect.objectContaining({ file: "src/carton_zpl.rs", line: 1 }),
-            expect.objectContaining({ file: "src/carton_zpl.rs", line: 2 }),
-          ]);
+      yield* Effect.gen(function* () {
+        const zpl = yield* call("ec_ws_search", {
+          pattern: "^Pw|^LL",
+          glob: "**/carton_zpl.rs",
+          limit: 30,
+        });
+        expect(zpl).toMatchObject({ total: 2, truncated: false });
+        expect(zpl!.hits).toEqual([
+          expect.objectContaining({ file: "src/carton_zpl.rs", line: 1 }),
+          expect.objectContaining({ file: "src/carton_zpl.rs", line: 2 }),
+        ]);
 
-          const braced = yield* call("ec_ws_search", {
-            pattern: "keep me",
-            glob: "**/{carton_print_confirm,windows_printer}.rs",
-          });
-          expect(braced).toMatchObject({ total: 2, truncated: false });
-          expect(
-            (braced!.hits as Array<{ file: string }>).map((hit) => hit.file).sort(),
-          ).toEqual(["src/carton_print_confirm.rs", "src/windows_printer.rs"]);
+        const braced = yield* call("ec_ws_search", {
+          pattern: "keep me",
+          glob: "**/{carton_print_confirm,windows_printer}.rs",
+        });
+        expect(braced).toMatchObject({ total: 2, truncated: false });
+        expect((braced!.hits as Array<{ file: string }>).map((hit) => hit.file).sort()).toEqual([
+          "src/carton_print_confirm.rs",
+          "src/windows_printer.rs",
+        ]);
 
-          const capped = yield* call("ec_ws_search", { query: "keep me", limit: 1 });
-          expect(capped).toMatchObject({ total: 3, truncated: true });
-          expect(capped!.hits).toHaveLength(1);
-        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
-      }),
-    ).pipe(Effect.provide(NodeServices.layer)),
+        const capped = yield* call("ec_ws_search", { query: "keep me", limit: 1 });
+        expect(capped).toMatchObject({ total: 3, truncated: true });
+        expect(capped!.hits).toHaveLength(1);
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -1448,10 +1451,7 @@ it.effect("ec_ws_replace rewrites the unique match on one line byte-exactly", ()
       const path = yield* Path.Path;
       const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-" });
       const target = path.join(workspaceRoot, "code.ts");
-      yield* fs.writeFileString(
-        target,
-        "const alpha = 1;\nneedle keep\nconst needle = 3;\n",
-      );
+      yield* fs.writeFileString(target, "const alpha = 1;\nneedle keep\nconst needle = 3;\n");
 
       yield* Effect.gen(function* () {
         const result = yield* call("ec_ws_replace", {
@@ -1495,66 +1495,64 @@ it.effect("ec_ws_replace rewrites the unique match on one line byte-exactly", ()
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect(
-  "ec_ws_replace rejects missing, ambiguous and out-of-range matches without writing",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-rej-" });
-        const target = path.join(workspaceRoot, "file.txt");
-        const original = "alpha\nx x\nbeta\naaa\n";
-        yield* fs.writeFileString(target, original);
-        const bytesBefore = yield* fs.readFile(target);
+it.effect("ec_ws_replace rejects missing, ambiguous and out-of-range matches without writing", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-rej-" });
+      const target = path.join(workspaceRoot, "file.txt");
+      const original = "alpha\nx x\nbeta\naaa\n";
+      yield* fs.writeFileString(target, original);
+      const bytesBefore = yield* fs.readFile(target);
 
-        yield* Effect.gen(function* () {
-          const absent = yield* call("ec_ws_replace", {
-            path: "file.txt",
-            line: 1,
-            old: "gamma",
-            new: "x",
-          });
-          expect(absent).toMatchObject({ code: "invalid_request" });
+      yield* Effect.gen(function* () {
+        const absent = yield* call("ec_ws_replace", {
+          path: "file.txt",
+          line: 1,
+          old: "gamma",
+          new: "x",
+        });
+        expect(absent).toMatchObject({ code: "invalid_request" });
 
-          const ambiguous = yield* call("ec_ws_replace", {
-            path: "file.txt",
-            line: 2,
-            old: "x",
-            new: "y",
-          });
-          expect(ambiguous).toMatchObject({ code: "invalid_request" });
+        const ambiguous = yield* call("ec_ws_replace", {
+          path: "file.txt",
+          line: 2,
+          old: "x",
+          new: "y",
+        });
+        expect(ambiguous).toMatchObject({ code: "invalid_request" });
 
-          // Overlapping occurrences still count toward ambiguity.
-          const overlapping = yield* call("ec_ws_replace", {
-            path: "file.txt",
-            line: 4,
-            old: "aa",
-            new: "b",
-          });
-          expect(overlapping).toMatchObject({ code: "invalid_request" });
+        // Overlapping occurrences still count toward ambiguity.
+        const overlapping = yield* call("ec_ws_replace", {
+          path: "file.txt",
+          line: 4,
+          old: "aa",
+          new: "b",
+        });
+        expect(overlapping).toMatchObject({ code: "invalid_request" });
 
-          const pastEnd = yield* call("ec_ws_replace", {
-            path: "file.txt",
-            line: 99,
-            old: "alpha",
-            new: "x",
-          });
-          expect(pastEnd).toMatchObject({ code: "invalid_request" });
+        const pastEnd = yield* call("ec_ws_replace", {
+          path: "file.txt",
+          line: 99,
+          old: "alpha",
+          new: "x",
+        });
+        expect(pastEnd).toMatchObject({ code: "invalid_request" });
 
-          const newlineInNew = yield* call("ec_ws_replace", {
-            path: "file.txt",
-            line: 1,
-            old: "alpha",
-            new: "a\nb",
-          });
-          expect(newlineInNew).toMatchObject({ code: "invalid_request" });
+        const newlineInNew = yield* call("ec_ws_replace", {
+          path: "file.txt",
+          line: 1,
+          old: "alpha",
+          new: "a\nb",
+        });
+        expect(newlineInNew).toMatchObject({ code: "invalid_request" });
 
-          // A rejected call leaves the file bytes alone.
-          expect(yield* fs.readFile(target)).toEqual(bytesBefore);
-        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
-      }),
-    ).pipe(Effect.provide(NodeServices.layer)),
+        // A rejected call leaves the file bytes alone.
+        expect(yield* fs.readFile(target)).toEqual(bytesBefore);
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("ec_ws_replace refuses escapes, missing files, directories and binary bytes", () =>

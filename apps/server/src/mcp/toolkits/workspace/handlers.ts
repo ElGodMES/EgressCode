@@ -737,9 +737,7 @@ const compileQuery = (input: {
   const source = input.literal === true ? escapeRegExp(input.query) : input.query;
   const caseSensitive = input.case_sensitive ?? input.caseSensitive;
   const insensitive =
-    caseSensitive !== undefined
-      ? !caseSensitive
-      : input.query === input.query.toLowerCase();
+    caseSensitive !== undefined ? !caseSensitive : input.query === input.query.toLowerCase();
   try {
     return new RegExp(source, insensitive ? "gi" : "g");
   } catch {
@@ -751,7 +749,8 @@ const smartCaseSensitive = (input: {
   readonly query: string;
   readonly case_sensitive?: boolean | undefined;
   readonly caseSensitive?: boolean | undefined;
-}): boolean => (input.case_sensitive ?? input.caseSensitive) ?? input.query !== input.query.toLowerCase();
+}): boolean =>
+  input.case_sensitive ?? input.caseSensitive ?? input.query !== input.query.toLowerCase();
 
 const fileInSearchScope = (filePath: string, scopeRelative: string): boolean =>
   scopeRelative === "" || filePath === scopeRelative || filePath.startsWith(`${scopeRelative}/`);
@@ -1879,9 +1878,7 @@ const handlers = {
         const explicitMaxLines = input.max_lines ?? input.maxLines ?? input.MaxLines;
         const maxLines =
           explicitMaxLines ??
-          (endLine !== undefined
-            ? Math.min(Math.max(1, endLine - startLine + 1), 500)
-            : 200);
+          (endLine !== undefined ? Math.min(Math.max(1, endLine - startLine + 1), 500) : 200);
         const startIndex = Math.min(startLine - 1, totalLines);
         const endIndex = Math.min(startIndex + maxLines, totalLines);
         return {

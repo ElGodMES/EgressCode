@@ -100,6 +100,7 @@ it("loads thread scratchpad via RPC with owners, wrapping, and thread switches",
   state.isPending = false;
   state.error = null;
   state.projectFileReads = 0;
+  state.refresh.mockClear();
 
   const composerDraftTarget: ComposerThreadTarget = {
     environmentId,
@@ -171,4 +172,5 @@ it("loads thread scratchpad via RPC with owners, wrapping, and thread switches",
   expect(mount.container.textContent).toContain("Beta thread only row");
   expect(mount.container.textContent).not.toContain(state.longTask);
   expect(state.projectFileReads).toBe(0);
+  expect(state.refresh).toHaveBeenCalledTimes(1);
 });

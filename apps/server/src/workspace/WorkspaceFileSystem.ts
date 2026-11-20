@@ -228,8 +228,8 @@ const readExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileByt
   input: { readonly cwd: string; readonly relativePath: string },
   realTargetPath: string,
 ) {
-  const operationError = (operation: WorkspaceFileSystemOperationError["operation"]) =>
-    (cause: unknown) =>
+  const operationError =
+    (operation: WorkspaceFileSystemOperationError["operation"]) => (cause: unknown) =>
       new WorkspaceFileSystemOperationError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
@@ -912,7 +912,7 @@ export const make = Effect.gen(function* () {
     const oldBytes = Buffer.from(input.oldText, "utf8");
     let matchIndex = -1;
     let occurrences = 0;
-    for (let searchFrom = lineStart; ; ) {
+    for (let searchFrom = lineStart; ;) {
       const at = fileBytes.indexOf(oldBytes, searchFrom);
       if (at === -1 || at >= lineEnd) break;
       occurrences += 1;
@@ -921,10 +921,7 @@ export const make = Effect.gen(function* () {
       searchFrom = at + 1; // overlaps count toward ambiguity
     }
     if (occurrences === 0) {
-      return yield* reject(
-        "match-missing",
-        `Line ${input.line} does not contain the search text.`,
-      );
+      return yield* reject("match-missing", `Line ${input.line} does not contain the search text.`);
     }
     if (occurrences > 1) {
       return yield* reject(

@@ -42,10 +42,11 @@ function ThreadDetailsScratchpadPanelContent({
     input: { threadId },
   });
   const query = useEnvironmentQuery(queryAtom);
+  const refreshQuery = query.refresh;
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- refetch scratchpad when remounted after workspace/delegate signature change
   useEffect(() => {
-    void query.refresh();
-  }, [query]);
+    void refreshQuery();
+  }, [refreshQuery]);
 
   if (query.isPending) {
     return (
