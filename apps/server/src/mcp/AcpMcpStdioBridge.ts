@@ -7,6 +7,8 @@ import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as NodeFSP from "node:fs/promises";
+
 import { discardResponseBody, responsePayloads } from "@egresscode/shared/mcpResponsePayloads";
 
 /** ACP mandates stdio MCP support; HTTP/SSE support varies. */
@@ -342,6 +344,38 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
   });
 }
 
+const readProcessStdin = async (): Promise<string> => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+};
+
+/**
+ * `-` reads the JSON object from stdin. `@path` reads a UTF-8 file.
+ * Windows cmd.exe treats `^` as an escape, so those payloads must not sit on the command line.
+ */
+export async function loadAcpMcpCallArguments(
+  argumentsJson: string,
+  io: {
+    readonly readStdin?: () => Promise<string>;
+    readonly readFile?: (path: string) => Promise<string>;
+  } = {},
+): Promise<string> {
+  if (argumentsJson === "-") {
+    return (io.readStdin ?? readProcessStdin)();
+  }
+  if (argumentsJson.startsWith("@")) {
+    const filePath = argumentsJson.slice(1);
+    if (filePath.length === 0) {
+      throw new Error("@path is missing a file path.");
+    }
+    return (io.readFile ?? ((path: string) => NodeFSP.readFile(path, "utf8")))(filePath);
+  }
+  return argumentsJson;
+}
+
 /** Avoid heavy imports on the ACP first-message path. */
 export async function runAcpMcpCliFastPath(
   command: "acp-mcp-bridge" | "acp-mcp-call",
@@ -367,13 +401,24 @@ export async function runAcpMcpCliFastPath(
   }
   const [tool, argumentsJson] = args;
   if (tool === undefined || argumentsJson === undefined) {
-    process.stderr.write("acp-mcp-call requires <tool> and <arguments-json>.\n");
+    process.stderr.write(
+      "acp-mcp-call requires <tool> and <arguments-json>. Use - to read JSON from stdin, or @path to read a UTF-8 file.\n",
+    );
+    process.exitCode = 2;
+    return;
+  }
+  let argumentsText: string;
+  try {
+    argumentsText = await loadAcpMcpCallArguments(argumentsJson);
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    process.stderr.write(`acp-mcp-call could not read arguments: ${message}\n`);
     process.exitCode = 2;
     return;
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(argumentsJson);
+    parsed = JSON.parse(argumentsText);
   } catch {
     process.stderr.write("acp-mcp-call arguments must be valid JSON.\n");
     process.exitCode = 2;

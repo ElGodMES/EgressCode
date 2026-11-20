@@ -7,7 +7,12 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { vi } from "vite-plus/test";
 
-import { mcpToolSession, runAcpMcpCliFastPath, runAcpMcpStdioBridge } from "./AcpMcpStdioBridge.ts";
+import {
+  loadAcpMcpCallArguments,
+  mcpToolSession,
+  runAcpMcpCliFastPath,
+  runAcpMcpStdioBridge,
+} from "./AcpMcpStdioBridge.ts";
 
 function makeHarness(
   responder: (request: Request) => Promise<Response> | Response,
@@ -39,6 +44,25 @@ function pendingFetch(started: Deferred.Deferred<AbortSignal | undefined>) {
     return new Promise(() => {});
   };
 }
+
+describe("loadAcpMcpCallArguments", () => {
+  it("keeps a caret-bearing payload off the command line", async () => {
+    const payload = '{"pattern":"^Pw|^LL|^LH","glob":"**/carton_zpl.rs"}';
+    await expect(loadAcpMcpCallArguments(payload)).resolves.toBe(payload);
+    await expect(loadAcpMcpCallArguments("-", { readStdin: async () => payload })).resolves.toBe(
+      payload,
+    );
+    await expect(
+      loadAcpMcpCallArguments("@C:/tmp/args.json", {
+        readFile: async (path) => {
+          expect(path).toBe("C:/tmp/args.json");
+          return payload;
+        },
+      }),
+    ).resolves.toBe(payload);
+    await expect(loadAcpMcpCallArguments("@")).rejects.toThrow("@path is missing a file path.");
+  });
+});
 
 describe("AcpMcpStdioBridge", () => {
   it("prints structured results once in the terminal while retaining other content and errors", async () => {
