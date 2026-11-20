@@ -1,11 +1,19 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto digest is effectful; a sync SHA-256 hash keeps lessonIdForText a plain function.
 import * as NodeCrypto from "node:crypto";
 
 import { OrchestratorMcpFailure } from "@egresscode/contracts";
-import { isAbsolutePath } from "@egresscode/shared/path";
-import * as Clock from "effect/Clock";
+import { isWindowsRenameLock } from "@egresscode/shared/atomicWrite";
+import * as HostProcess from "@egresscode/shared/HostProcess";
+import { isAbsolutePath, normalizeProjectPathForComparison } from "@egresscode/shared/path";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import type { Tool } from "effect/ai";
 
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -16,68 +24,350 @@ import { LessonToolkit } from "./tools.ts";
 const LESSONS_RELATIVE = ".agents/lessons.md";
 const MAX_SEARCH_HITS = 20;
 const DEFAULT_READ_LIMIT = 30;
+const MIN_READ_MAX_BYTES = 2;
+const DEFAULT_READ_MAX_BYTES = 8_192;
+const MAX_READ_MAX_BYTES = 16_384;
 const AGENTS_FILE = "AGENTS.md";
+const LOCKED_RENAME_RETRIES = 20;
+const LOCKED_RENAME_RETRY_DELAY = "100 millis";
 
 export interface LessonEntry {
   readonly id: string;
   readonly date: string;
   readonly text: string;
+  readonly updatedAt: string;
+  readonly occurrences: number;
 }
+
+interface ParsedLesson {
+  readonly entry: LessonEntry;
+  readonly bulletLineIndex: number;
+  readonly metadataLineIndex: number | null;
+}
+
+interface ParsedLessonsDocument {
+  readonly lines: Array<string>;
+  readonly lessons: Array<ParsedLesson>;
+}
+
+interface RootLockState {
+  readonly waiters: ReadonlyArray<Deferred.Deferred<void>>;
+}
+
+// Shared across all invocation layers in the owning server process, keyed by canonical root path.
+const sharedRootLocks = Ref.makeUnsafe<ReadonlyMap<string, RootLockState>>(new Map());
+
+// Test seams for deterministic concurrency verification; production uses default no-ops.
+export const LessonMutationGate = Context.Reference<Effect.Effect<void>>(
+  "t3/mcp/lesson/LessonMutationGate",
+  { defaultValue: () => Effect.void },
+);
+
+export const LessonMutationQueue = Context.Reference<Effect.Effect<void>>(
+  "t3/mcp/lesson/LessonMutationQueue",
+  { defaultValue: () => Effect.void },
+);
 
 export const normalizeLessonText = (text: string): string => text.trim().replace(/\s+/g, " ");
 
 export const lessonIdForText = (normalized: string): string =>
   NodeCrypto.createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 8);
 
-const utcDateFromMillis = (millis: number): string => {
-  const date = new Date(millis);
-  const year = date.getUTCFullYear();
-  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(date.getUTCDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-};
+const utcDateFromUtc = (instant: DateTime.Utc): string => DateTime.formatIso(instant).slice(0, 10);
 
 const BULLET_RE = /^- ([0-9a-f]{8}) (.+)$/;
 const HEADING_RE = /^## (\d{4}-\d{2}-\d{2})$/;
+const ANY_HEADING_RE = /^#{1,6}\s+/;
+const METADATA_RE = /^\s*<!--\s*ec_lesson:\s*(\{.*\})\s*-->\s*$/;
 
-const parseLessonsFile = (content: string): Array<LessonEntry> => {
-  const lessons: Array<LessonEntry> = [];
+const BENIGN_ARTICLES = new Set(["a", "an", "the"]);
+const PLAIN_PROSE_WORD_RE = /^[a-zA-Z]+(?:'[a-zA-Z]+)?$/;
+const HYPHENATED_PROSE_WORD_RE = /^[a-zA-Z]+(?:-[a-z]+)+$/;
+const SENTENCE_INITIAL_WORD_RE = /^[A-Z][a-z]*(?:'[a-z]+)?$/;
+const SENTENCE_INITIAL_HYPHENATED_RE = /^[A-Z][a-z]*(?:-[a-z]+)+$/;
+const SENTENCE_END_PUNCT_RE = /[.!?;:]+$/;
+const TRAILING_BENIGN_PUNCT_RE = /[.,;:!?]+$/;
+const TRAILING_DOT_PATH_RE = /(?:^|[/\\])\.{1,2}$/;
+
+const isOrdinaryProse = (word: string, isSentenceStart: boolean): boolean => {
+  if (!PLAIN_PROSE_WORD_RE.test(word) && !HYPHENATED_PROSE_WORD_RE.test(word)) {
+    return false;
+  }
+  if (/[a-z][A-Z]/.test(word) || /[A-Z]{2,}/.test(word)) {
+    return false;
+  }
+  if (word === word.toLowerCase()) return true;
+  return (
+    isSentenceStart &&
+    (SENTENCE_INITIAL_WORD_RE.test(word) || SENTENCE_INITIAL_HYPHENATED_RE.test(word))
+  );
+};
+
+type RawSegment =
+  | { readonly kind: "span"; readonly text: string; readonly endsSentence: boolean }
+  | { readonly kind: "prose"; readonly text: string };
+
+const findClosingQuote = (text: string, openIndex: number, quote: string): number => {
+  for (let i = openIndex + 1; i < text.length; i += 1) {
+    if (text[i] === "\\" && quote !== "`") {
+      i += 1;
+      continue;
+    }
+    if (text[i] !== quote) continue;
+    if (quote === "`") return i;
+    const next = text[i + 1];
+    if (next === undefined || /[\s)\],.:;!?]/.test(next)) return i;
+  }
+  return -1;
+};
+
+const segmentLessonText = (normalized: string): Array<RawSegment> => {
+  const segments: Array<RawSegment> = [];
+  let proseStart = 0;
+  let i = 0;
+  while (i < normalized.length) {
+    const ch = normalized[i]!;
+    const isCodeQuote = ch === "`";
+    const isStringQuote =
+      (ch === '"' || ch === "'") && (i === 0 || /[\s([,:;]/.test(normalized[i - 1]!));
+    if (isCodeQuote || isStringQuote) {
+      const close = findClosingQuote(normalized, i, ch);
+      if (close > i) {
+        if (i > proseStart) {
+          segments.push({ kind: "prose", text: normalized.slice(proseStart, i) });
+        }
+        let end = close + 1;
+        let endsSentence = false;
+        const tailMatch = normalized.slice(end).match(/^([.,;:!?]+)(?=\s|$)/);
+        if (tailMatch !== null) {
+          endsSentence = SENTENCE_END_PUNCT_RE.test(tailMatch[1]!);
+          end += tailMatch[1]!.length;
+        }
+        segments.push({ kind: "span", text: normalized.slice(i, close + 1), endsSentence });
+        i = end;
+        proseStart = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (proseStart < normalized.length) {
+    segments.push({ kind: "prose", text: normalized.slice(proseStart) });
+  }
+  return segments;
+};
+
+const nearDuplicateKey = (normalized: string): string | null => {
+  const tokens: Array<string> = [];
+  let isSentenceStart = true;
+
+  for (const segment of segmentLessonText(normalized)) {
+    if (segment.kind === "span") {
+      tokens.push(`span:${segment.text}`);
+      isSentenceStart = segment.endsSentence;
+      continue;
+    }
+
+    for (const rawWord of segment.text.trim().split(/\s+/)) {
+      if (rawWord.length === 0) continue;
+      let cleaned = rawWord;
+      let endsSentence = false;
+      if (!TRAILING_DOT_PATH_RE.test(rawWord)) {
+        const punctMatch = rawWord.match(TRAILING_BENIGN_PUNCT_RE);
+        if (punctMatch !== null) {
+          cleaned = rawWord.slice(0, -punctMatch[0].length);
+          endsSentence = SENTENCE_END_PUNCT_RE.test(punctMatch[0]);
+        }
+      }
+      if (cleaned.length === 0) {
+        if (endsSentence) isSentenceStart = true;
+        continue;
+      }
+      if (isOrdinaryProse(cleaned, isSentenceStart)) {
+        const lowered = cleaned.toLowerCase();
+        if (!BENIGN_ARTICLES.has(lowered)) {
+          tokens.push(`prose:${lowered}`);
+        }
+      } else {
+        tokens.push(`raw:${cleaned}`);
+      }
+      isSentenceStart = endsSentence;
+    }
+  }
+
+  return tokens.length >= 2 ? tokens.join("\0") : null;
+};
+
+const formatMetadataLine = (updatedAt: string, occurrences: number): string =>
+  `  <!-- ec_lesson: ${JSON.stringify({ updatedAt, occurrences })} -->`;
+
+const splitDocumentLines = (raw: string): Array<string> => {
+  if (raw.length === 0) return [];
+  const normalized = raw.replace(/\r\n/g, "\n");
+  const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
+  return trimmed.split("\n");
+};
+
+const parseMetadataComment = (
+  line: string,
+  defaultUpdatedAt: string,
+): { readonly updatedAt: string; readonly occurrences: number } | null => {
+  const match = line.match(METADATA_RE);
+  if (match === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(match[1]!);
+    if (typeof parsed !== "object" || parsed === null) {
+      return { updatedAt: defaultUpdatedAt, occurrences: 1 };
+    }
+    const record = parsed as Record<string, unknown>;
+    const updatedAt =
+      typeof record.updatedAt === "string" && !Number.isNaN(Date.parse(record.updatedAt))
+        ? record.updatedAt
+        : defaultUpdatedAt;
+    const occurrences =
+      typeof record.occurrences === "number" &&
+      Number.isSafeInteger(record.occurrences) &&
+      record.occurrences >= 1
+        ? record.occurrences
+        : 1;
+    return { updatedAt, occurrences };
+  } catch {
+    return { updatedAt: defaultUpdatedAt, occurrences: 1 };
+  }
+};
+
+const parseLessonsDocument = (raw: string): ParsedLessonsDocument => {
+  const lines = splitDocumentLines(raw);
+  const lessons: Array<ParsedLesson> = [];
   let currentDate: string | null = null;
-  for (const line of content.split("\n")) {
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
     const heading = line.match(HEADING_RE);
-    if (heading) {
+    if (heading !== null) {
       currentDate = heading[1] ?? null;
+      continue;
+    }
+    if (ANY_HEADING_RE.test(line)) {
+      currentDate = null;
       continue;
     }
     if (currentDate === null) continue;
     const bullet = line.match(BULLET_RE);
-    if (bullet) {
-      lessons.push({
+    if (bullet === null) continue;
+
+    const defaultUpdatedAt = `${currentDate}T00:00:00.000Z`;
+    const nextLine = lines[i + 1];
+    const parsedMeta =
+      nextLine !== undefined ? parseMetadataComment(nextLine, defaultUpdatedAt) : null;
+    const metadataLineIndex = parsedMeta !== null ? i + 1 : null;
+    if (metadataLineIndex !== null) {
+      i += 1;
+    }
+
+    lessons.push({
+      entry: {
         id: bullet[1]!,
         date: currentDate,
         text: bullet[2]!,
-      });
-    }
+        updatedAt: parsedMeta?.updatedAt ?? defaultUpdatedAt,
+        occurrences: parsedMeta?.occurrences ?? 1,
+      },
+      bulletLineIndex: metadataLineIndex !== null ? i - 1 : i,
+      metadataLineIndex,
+    });
   }
-  return lessons;
+
+  return { lines, lessons };
 };
 
-const serializeLessonsFile = (lessons: ReadonlyArray<LessonEntry>): string => {
-  const byDate = new Map<string, Array<LessonEntry>>();
-  for (const lesson of lessons) {
-    const bucket = byDate.get(lesson.date);
-    if (bucket === undefined) byDate.set(lesson.date, [lesson]);
-    else bucket.push(lesson);
+const applyLessonUpdate = (
+  lines: ReadonlyArray<string>,
+  target: ParsedLesson,
+  updated: LessonEntry,
+): string => {
+  const next = [...lines];
+  const metadataLine = formatMetadataLine(updated.updatedAt, updated.occurrences);
+  if (target.metadataLineIndex !== null) {
+    next[target.metadataLineIndex] = metadataLine;
+  } else {
+    next.splice(target.bulletLineIndex + 1, 0, metadataLine);
   }
-  const lines: string[] = [];
-  for (const date of byDate.keys()) {
-    lines.push(`## ${date}`, "");
-    for (const lesson of byDate.get(date) ?? []) {
-      lines.push(`- ${lesson.id} ${lesson.text}`);
+  return next.join("\n");
+};
+
+const applyLessonInsert = (lines: ReadonlyArray<string>, lesson: LessonEntry): string => {
+  const next = [...lines];
+  const wantedHeading = `## ${lesson.date}`;
+  const entryLines = [
+    `- ${lesson.id} ${lesson.text}`,
+    formatMetadataLine(lesson.updatedAt, lesson.occurrences),
+  ];
+
+  let headingIndex = -1;
+  for (let i = next.length - 1; i >= 0; i -= 1) {
+    if (next[i] === wantedHeading) {
+      headingIndex = i;
+      break;
     }
-    lines.push("");
   }
-  return lines.join("\n").trimEnd();
+
+  if (headingIndex !== -1) {
+    let sectionEnd = next.length;
+    for (let i = headingIndex + 1; i < next.length; i += 1) {
+      if (ANY_HEADING_RE.test(next[i]!)) {
+        sectionEnd = i;
+        break;
+      }
+    }
+    let insertAt = sectionEnd;
+    while (insertAt > headingIndex + 1 && next[insertAt - 1]!.trim() === "") {
+      insertAt -= 1;
+    }
+    if (insertAt === headingIndex + 1) {
+      const needsTrailingBlank = insertAt < next.length && next[insertAt] !== "";
+      next.splice(insertAt, 0, "", ...entryLines, ...(needsTrailingBlank ? [""] : []));
+    } else {
+      next.splice(insertAt, 0, ...entryLines);
+    }
+    return next.join("\n");
+  }
+
+  while (next.length > 0 && next[next.length - 1]!.trim() === "") {
+    next.pop();
+  }
+  if (next.length > 0) next.push("");
+  next.push(wantedHeading, "", ...entryLines);
+  return next.join("\n");
+};
+
+const findDuplicateLesson = (
+  lessons: ReadonlyArray<ParsedLesson>,
+  normalized: string,
+): ParsedLesson | null => {
+  const exactMatches = lessons.filter(
+    (item) => normalizeLessonText(item.entry.text) === normalized,
+  );
+  if (exactMatches.length === 1) return exactMatches[0]!;
+  if (exactMatches.length > 1) return null;
+
+  const targetKey = nearDuplicateKey(normalized);
+  if (targetKey === null) return null;
+
+  const nearMatches = lessons.filter(
+    (item) => nearDuplicateKey(normalizeLessonText(item.entry.text)) === targetKey,
+  );
+  return nearMatches.length === 1 ? nearMatches[0]! : null;
+};
+
+const allocateLessonId = (normalized: string, lessons: ReadonlyArray<ParsedLesson>): string => {
+  const usedIds = new Set(lessons.map((item) => item.entry.id));
+  const baseId = lessonIdForText(normalized);
+  if (!usedIds.has(baseId)) return baseId;
+  for (let suffix = 1; ; suffix += 1) {
+    const candidate = lessonIdForText(`${normalized}\0${suffix}`);
+    if (!usedIds.has(candidate)) return candidate;
+  }
 };
 
 const isFilesystemPathLesson = (text: string): boolean => {
@@ -87,14 +377,37 @@ const isFilesystemPathLesson = (text: string): boolean => {
   return false;
 };
 
+const canonicalRootKey = Effect.fn("LessonHandlers.canonicalRootKey")(function* (
+  rootAbsolute: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const realRoot = yield* fileSystem
+    .realPath(rootAbsolute)
+    .pipe(Effect.orElseSucceed(() => rootAbsolute));
+  return normalizeProjectPathForComparison(realRoot);
+});
+
 const readLessonsAtRoot = Effect.fn("LessonHandlers.readLessonsAtRoot")(function* (
   rootAbsolute: string,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const resolved = yield* resolveInsideWorkspace(rootAbsolute, LESSONS_RELATIVE);
-  const exists = yield* fileSystem.exists(resolved.target);
+  const exists = yield* fileSystem.exists(resolved.target).pipe(
+    Effect.mapError(
+      () =>
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: `Failed to access ${LESSONS_RELATIVE}.`,
+        }),
+    ),
+  );
   if (!exists) {
-    return { root: rootAbsolute, raw: "", lessons: [] as Array<LessonEntry> };
+    return {
+      root: rootAbsolute,
+      raw: "",
+      document: { lines: [], lessons: [] } satisfies ParsedLessonsDocument,
+      lessons: [] as Array<LessonEntry>,
+    };
   }
   const raw = yield* fileSystem.readFileString(resolved.target).pipe(
     Effect.mapError(
@@ -105,23 +418,67 @@ const readLessonsAtRoot = Effect.fn("LessonHandlers.readLessonsAtRoot")(function
         }),
     ),
   );
-  return { root: rootAbsolute, raw, lessons: parseLessonsFile(raw), path: resolved.target };
+  const document = parseLessonsDocument(raw);
+  return {
+    root: rootAbsolute,
+    raw,
+    document,
+    lessons: document.lessons.map((item) => item.entry),
+    path: resolved.target,
+  };
 });
 
-const writeLessonsFile = Effect.fn("LessonHandlers.writeLessonsFile")(function* (
+const renameWithWindowsRetry = Effect.fn("LessonHandlers.renameWithWindowsRetry")(function* (
+  tempPath: string,
+  targetPath: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const platform = yield* HostProcess.Platform;
+  if (platform !== "win32") {
+    return yield* fileSystem.rename(tempPath, targetPath);
+  }
+  const firstAttempt = yield* Effect.result(fileSystem.rename(tempPath, targetPath));
+  if (Result.isSuccess(firstAttempt)) return;
+  let lastError = firstAttempt.failure;
+  if (!isWindowsRenameLock(lastError)) {
+    return yield* lastError;
+  }
+  for (let retry = 0; retry < LOCKED_RENAME_RETRIES; retry += 1) {
+    yield* Effect.sleep(LOCKED_RENAME_RETRY_DELAY);
+    const attempt = yield* Effect.result(fileSystem.rename(tempPath, targetPath));
+    if (Result.isSuccess(attempt)) return;
+    lastError = attempt.failure;
+    if (!isWindowsRenameLock(lastError)) {
+      return yield* lastError;
+    }
+  }
+  return yield* lastError;
+});
+
+const writeLessonsDocument = Effect.fn("LessonHandlers.writeLessonsDocument")(function* (
   rootAbsolute: string,
-  lessons: ReadonlyArray<LessonEntry>,
+  content: string,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const resolved = yield* resolveInsideWorkspace(rootAbsolute, LESSONS_RELATIVE);
-  const content = serializeLessonsFile(lessons);
   if (content.length === 0) {
     yield* fileSystem.remove(resolved.target, { force: true }).pipe(Effect.ignore);
     return;
   }
-  yield* fileSystem.makeDirectory(path.dirname(resolved.target), { recursive: true }).pipe(
-    Effect.andThen(fileSystem.writeFileString(resolved.target, `${content}\n`)),
+  const dir = path.dirname(resolved.target);
+  yield* Effect.scoped(
+    Effect.gen(function* () {
+      yield* fileSystem.makeDirectory(dir, { recursive: true });
+      const tempPath = yield* fileSystem.makeTempFileScoped({
+        directory: dir,
+        prefix: ".lessons.md.",
+        suffix: ".tmp",
+      });
+      yield* fileSystem.writeFileString(tempPath, `${content}\n`);
+      yield* renameWithWindowsRetry(tempPath, resolved.target);
+    }),
+  ).pipe(
     Effect.mapError(
       () =>
         new OrchestratorMcpFailure({
@@ -138,7 +495,7 @@ const agentsContainsLesson = Effect.fn("LessonHandlers.agentsContainsLesson")(fu
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const resolved = yield* resolveInsideWorkspace(rootAbsolute, AGENTS_FILE);
-  const exists = yield* fileSystem.exists(resolved.target);
+  const exists = yield* fileSystem.exists(resolved.target).pipe(Effect.orElseSucceed(() => false));
   if (!exists) return false;
   const agents = yield* fileSystem
     .readFileString(resolved.target)
@@ -146,12 +503,112 @@ const agentsContainsLesson = Effect.fn("LessonHandlers.agentsContainsLesson")(fu
   return agents.toLowerCase().includes(normalized.toLowerCase());
 });
 
-const pageLessons = (lessons: ReadonlyArray<LessonEntry>, limit: number): Array<LessonEntry> => {
-  if (lessons.length <= limit) return [...lessons];
-  return lessons.slice(lessons.length - limit);
+const selectLessonsPage = (
+  lessons: ReadonlyArray<LessonEntry>,
+  limit: number,
+  maxBytes: number,
+): { readonly lessons: Array<LessonEntry>; readonly truncated: boolean } => {
+  const ranked = lessons
+    .map((entry, index) => ({
+      entry,
+      index,
+      updatedAtMs: Date.parse(entry.updatedAt),
+    }))
+    .sort((a, b) => {
+      const aMs = Number.isNaN(a.updatedAtMs) ? 0 : a.updatedAtMs;
+      const bMs = Number.isNaN(b.updatedAtMs) ? 0 : b.updatedAtMs;
+      if (bMs !== aMs) return bMs - aMs;
+      return b.index - a.index;
+    });
+
+  const selectedNewestFirst: Array<LessonEntry> = [];
+  let usedBytes = 2;
+  for (const item of ranked) {
+    if (selectedNewestFirst.length >= limit) break;
+    const entryBytes = Buffer.byteLength(JSON.stringify(item.entry), "utf8");
+    const nextBytes =
+      selectedNewestFirst.length === 0 ? 2 + entryBytes : usedBytes + 1 + entryBytes;
+    if (nextBytes > maxBytes) break;
+    selectedNewestFirst.push(item.entry);
+    usedBytes = nextBytes;
+  }
+
+  selectedNewestFirst.reverse();
+  return {
+    lessons: selectedNewestFirst,
+    truncated: selectedNewestFirst.length < lessons.length,
+  };
 };
 
 const requireActiveCaller = loadCaller().pipe(Effect.tap(assertLiveCaller), Effect.asVoid);
+
+const releaseRootLock = (rootKey: string) =>
+  Ref.modify(sharedRootLocks, (map) => {
+    const existing = map.get(rootKey);
+    if (existing === undefined) return [undefined, map] as const;
+    const [head, ...rest] = existing.waiters;
+    const next = new Map(map);
+    if (head === undefined) {
+      next.delete(rootKey);
+      return [undefined, next] as const;
+    }
+    next.set(rootKey, { waiters: rest });
+    return [head, next] as const;
+  }).pipe(
+    Effect.flatMap((nextTicket) =>
+      nextTicket === undefined
+        ? Effect.void
+        : Deferred.succeed(nextTicket, undefined).pipe(Effect.asVoid),
+    ),
+  );
+
+const withRootMutationLock = <A, E, R>(
+  rootKey: string,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const queueHook = yield* LessonMutationQueue;
+      const ticket = yield* Deferred.make<void>();
+      const acquired = yield* Ref.modify(sharedRootLocks, (map) => {
+        const existing = map.get(rootKey);
+        const next = new Map(map);
+        if (existing === undefined) {
+          next.set(rootKey, { waiters: [] });
+          return [true, next] as const;
+        }
+        next.set(rootKey, { waiters: [...existing.waiters, ticket] });
+        return [false, next] as const;
+      });
+
+      if (!acquired) {
+        yield* restore(queueHook.pipe(Effect.andThen(Deferred.await(ticket)))).pipe(
+          Effect.onExit((exit) =>
+            Exit.isSuccess(exit)
+              ? Effect.void
+              : Ref.modify(sharedRootLocks, (map) => {
+                  const existing = map.get(rootKey);
+                  if (existing === undefined) return [false, map] as const;
+                  const index = existing.waiters.indexOf(ticket);
+                  if (index === -1) return [false, map] as const;
+                  const next = new Map(map);
+                  next.set(rootKey, {
+                    waiters: [
+                      ...existing.waiters.slice(0, index),
+                      ...existing.waiters.slice(index + 1),
+                    ],
+                  });
+                  return [true, next] as const;
+                }).pipe(
+                  Effect.flatMap((removed) => (removed ? Effect.void : releaseRootLock(rootKey))),
+                ),
+          ),
+        );
+      }
+
+      return yield* restore(effect).pipe(Effect.ensuring(releaseRootLock(rootKey)));
+    }),
+  );
 
 const handlers = {
   ec_lesson_read: McpToolAccess.readsAsCaller(
@@ -165,8 +622,16 @@ const handlers = {
             message: "Lesson read limit must be between 1 and 50.",
           });
         }
+        const maxBytes = input.maxBytes ?? DEFAULT_READ_MAX_BYTES;
+        if (maxBytes < MIN_READ_MAX_BYTES || maxBytes > MAX_READ_MAX_BYTES) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Lesson read maxBytes must be between ${MIN_READ_MAX_BYTES} and ${MAX_READ_MAX_BYTES}.`,
+          });
+        }
         const { lessons } = yield* readLessonsAtRoot(root);
-        return { root, lessons: pageLessons(lessons, limit) };
+        const page = selectLessonsPage(lessons, limit, maxBytes);
+        return { root, lessons: page.lessons, truncated: page.truncated };
       }),
   ),
   ec_lesson_search: McpToolAccess.readsAsCaller(
@@ -215,27 +680,53 @@ const handlers = {
             message: "Lessons cannot be only a filesystem path.",
           });
         }
-        if (yield* agentsContainsLesson(root, normalized)) {
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message:
-              "This lesson text already appears in AGENTS.md for this workspace root. Keep AGENTS.md as the source of standing rules.",
-          });
-        }
 
-        const snapshot = yield* readLessonsAtRoot(root);
-        const id = lessonIdForText(normalized);
-        const existing = snapshot.lessons.find((lesson) => lesson.id === id);
-        if (existing !== undefined) {
-          return { root, lesson: existing };
-        }
+        const rootKey = yield* canonicalRootKey(root);
+        return yield* withRootMutationLock(
+          rootKey,
+          Effect.gen(function* () {
+            yield* requireActiveCaller;
+            if (yield* agentsContainsLesson(root, normalized)) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message:
+                  "This lesson text already appears in AGENTS.md for this workspace root. Keep AGENTS.md as the source of standing rules.",
+              });
+            }
 
-        yield* requireActiveCaller;
-        const now = yield* Clock.currentTimeMillis;
-        const date = utcDateFromMillis(now);
-        const lesson: LessonEntry = { id, date, text: normalized };
-        yield* writeLessonsFile(root, [...snapshot.lessons, lesson]);
-        return { root, lesson };
+            const snapshot = yield* readLessonsAtRoot(root);
+            yield* yield* LessonMutationGate;
+
+            const now = yield* DateTime.now;
+            const updatedAt = DateTime.formatIso(now);
+            const existing = findDuplicateLesson(snapshot.document.lessons, normalized);
+
+            if (existing !== null) {
+              const updated: LessonEntry = {
+                id: existing.entry.id,
+                date: existing.entry.date,
+                text: existing.entry.text,
+                updatedAt,
+                occurrences: existing.entry.occurrences + 1,
+              };
+              const nextContent = applyLessonUpdate(snapshot.document.lines, existing, updated);
+              yield* writeLessonsDocument(root, nextContent);
+              return { root, lesson: updated, deduplicated: true };
+            }
+
+            const id = allocateLessonId(normalized, snapshot.document.lessons);
+            const lesson: LessonEntry = {
+              id,
+              date: utcDateFromUtc(now),
+              text: normalized,
+              updatedAt,
+              occurrences: 1,
+            };
+            const nextContent = applyLessonInsert(snapshot.document.lines, lesson);
+            yield* writeLessonsDocument(root, nextContent);
+            return { root, lesson, deduplicated: false };
+          }),
+        );
       }),
   ),
 } satisfies McpToolAccess.Handlers<typeof LessonToolkit.tools>;

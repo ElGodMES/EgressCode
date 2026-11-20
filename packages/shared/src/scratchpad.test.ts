@@ -1,72 +1,203 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  addChecklistItem,
   appendScratchpadNote,
+  DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
   parseScratchpad,
+  patchChecklistItem,
+  readScratchpadNotes,
+  removeChecklistItem,
   serializeScratchpad,
   updateChecklistItem,
+  utf8ByteLength,
+  verifyChecklistRoundTrip,
 } from "./scratchpad.ts";
 
 describe("scratchpad", () => {
-  it("round-trips checklist items with owners and notes while enforcing a single in-progress item", () => {
+  it("round-trips checklist items with stable ids, owners, multiple in_progress items, and notes", () => {
     const serialized = serializeScratchpad({
       checklist: [
-        { text: "Inspect workspace", status: "completed", owner: "Planner" },
-        { text: "Implement endpoints", status: "in_progress", owner: "Coder" },
-        { text: "Style details card", status: "in_progress", owner: "Designer" },
-        { text: "Verify edge cases", status: "pending", owner: "Reviewer" },
+        { id: "chk_a", text: "Inspect workspace", status: "completed", owner: "Planner" },
+        { id: "chk_b", text: "Implement endpoints", status: "in_progress", owner: "Coder" },
+        { id: "chk_c", text: "Style details card", status: "in_progress", owner: "Designer" },
+        { id: "chk_d", text: "[Brackets] task without owner", status: "pending" },
       ],
       notes: "### [Planner] Findings\nRoot is C:\\EgressHS.",
     });
 
     const parsed = parseScratchpad(serialized);
     expect(parsed.checklist).toEqual([
-      { id: "1", text: "Inspect workspace", status: "completed", owner: "Planner" },
-      { id: "2", text: "Implement endpoints", status: "pending", owner: "Coder" },
-      { id: "3", text: "Style details card", status: "in_progress", owner: "Designer" },
-      { id: "4", text: "Verify edge cases", status: "pending", owner: "Reviewer" },
+      { id: "chk_a", text: "Inspect workspace", status: "completed", owner: "Planner" },
+      { id: "chk_b", text: "Implement endpoints", status: "in_progress", owner: "Coder" },
+      { id: "chk_c", text: "Style details card", status: "in_progress", owner: "Designer" },
+      { id: "chk_d", text: "[Brackets] task without owner", status: "pending" },
     ]);
+    expect(verifyChecklistRoundTrip(serialized, parsed.checklist)).toBe(true);
     expect(parsed.notes).toBe("### [Planner] Findings\nRoot is C:\\EgressHS.");
   });
 
-  it("appends notes without overwriting existing notes or checklist items", () => {
+  it("preserves legacy positional ids and avoids renumbering survivors on atomic item ops", () => {
+    const legacy = [
+      "# Scratchpad",
+      "",
+      "## Checklist",
+      "",
+      "- [ ] [Planner] First legacy row",
+      "- [/] [Coder] Second legacy row",
+      "- [x] Third legacy row",
+      "",
+    ].join("\n");
+
+    const parsed = parseScratchpad(legacy);
+    expect(parsed.checklist).toEqual([
+      { id: "1", text: "First legacy row", status: "pending", owner: "Planner" },
+      { id: "2", text: "Second legacy row", status: "in_progress", owner: "Coder" },
+      { id: "3", text: "Third legacy row", status: "completed" },
+    ]);
+
+    const removed = removeChecklistItem(parsed.checklist, "2");
+    expect(removed.ok).toBe(true);
+    if (!removed.ok) return;
+    expect(removed.items.map((item) => item.id)).toEqual(["1", "3"]);
+
+    const added = addChecklistItem(removed.items, {
+      text: "Fourth generated row",
+      status: "in_progress",
+      owner: "Reviewer",
+    });
+    expect(added.ok).toBe(true);
+    if (!added.ok) return;
+    expect(added.item.id).toMatch(/^chk_[0-9a-f]{12}$/);
+    expect(added.item.id).not.toBe("2");
+
+    const patched = patchChecklistItem(added.items, {
+      id: "1",
+      owner: "",
+      status: "in_progress",
+    });
+    expect(patched.ok).toBe(true);
+    if (!patched.ok) return;
+    expect(patched.items).toEqual([
+      { id: "1", text: "First legacy row", status: "in_progress" },
+      { id: "3", text: "Third legacy row", status: "completed" },
+      { id: added.item.id, text: "Fourth generated row", status: "in_progress", owner: "Reviewer" },
+    ]);
+  });
+
+  it("appends structured timestamped notes without splitting nested headings or fake markers", () => {
+    const t1 = "2026-11-20T15:00:00.000Z";
+    const t2 = "2026-11-20T15:01:00.000Z";
     const first = appendScratchpadNote("", {
       author: "Planner",
       heading: "Plan",
       note: "1. Update tools\n2. Verify tests",
+      timestamp: t1,
     });
     const withChecklist = serializeScratchpad({
-      checklist: [{ text: "Update tools", status: "in_progress", owner: "Coder" }],
-      notes: first.notes,
+      checklist: [{ id: "1", text: "Update tools", status: "in_progress", owner: "Coder" }],
+      notes: first.rawNotes,
     });
+    const nestedBody = [
+      "Implemented tool handlers.",
+      "## Checklist",
+      "- [ ] Not a real checklist row",
+      "### [Impostor] Fake heading",
+      '<!-- ec-note:v1 ts=2020-01-01T00:00:00.000Z author="Fake" len=4 -->',
+      "fake",
+    ].join("\n");
     const second = appendScratchpadNote(withChecklist, {
       author: "Coder",
-      note: "Implemented tool handlers.",
+      note: nestedBody,
+      timestamp: t2,
     });
 
     expect(second.checklist).toEqual([
       { id: "1", text: "Update tools", status: "in_progress", owner: "Coder" },
     ]);
-    expect(second.notes).toContain("### [Planner] Plan\n1. Update tools\n2. Verify tests");
-    expect(second.notes).toContain("### [Coder]\nImplemented tool handlers.");
+    expect(second.entries).toHaveLength(2);
+    expect(second.entries[0]?.timestamp).toBe(t1);
+    expect(second.entries[1]?.timestamp).toBe(t2);
+    expect(second.entries[1]?.author).toBe("Coder");
+    expect(second.notes).toBe(
+      `### [Planner] Plan\n1. Update tools\n2. Verify tests\n\n### [Coder]\n${nestedBody}`,
+    );
   });
 
-  it("updates checklist items by id or text and switches the active in-progress item", () => {
+  it("updates checklist items by id or unique text, rejects ambiguity, and preserves concurrent in_progress", () => {
     const initial = parseScratchpad(
       serializeScratchpad({
         checklist: [
-          { text: "Step one", status: "in_progress", owner: "Coder" },
-          { text: "Step two", status: "pending", owner: "Reviewer" },
+          { id: "1", text: "Step one", status: "in_progress", owner: "Coder" },
+          { id: "2", text: "Step two", status: "pending", owner: "Reviewer" },
         ],
         notes: "",
       }),
     ).checklist;
 
-    const updated = updateChecklistItem(initial, { id: "2", status: "in_progress" });
+    const ambiguous = updateChecklistItem(initial, { text: "Step", status: "completed" });
+    expect(ambiguous.matched).toBe(false);
+    expect(ambiguous.reason).toBe("ambiguous");
+
+    const updated = updateChecklistItem(initial, { id: "2", status: "in_progress", owner: "" });
     expect(updated.matched).toBe(true);
     expect(updated.items).toEqual([
-      { id: "1", text: "Step one", status: "pending", owner: "Coder" },
-      { id: "2", text: "Step two", status: "in_progress", owner: "Reviewer" },
+      { id: "1", text: "Step one", status: "in_progress", owner: "Coder" },
+      { id: "2", text: "Step two", status: "in_progress" },
     ]);
+  });
+
+  it("filters mixed legacy and structured notes and preserves newest tail within UTF-8 byte caps", () => {
+    const legacy = [
+      "# Scratchpad",
+      "",
+      "## Notes",
+      "",
+      "### [Planner] Legacy",
+      "Old untimestamped finding.",
+      "",
+    ].join("\n");
+    const t1 = "2026-11-20T15:00:00.000Z";
+    const t2 = "2026-11-20T15:00:00.000Z";
+    const t3 = "2026-11-20T15:05:00.000Z";
+
+    const s1 = appendScratchpadNote(legacy, {
+      author: "Coder",
+      note: "Same-timestamp A",
+      timestamp: t1,
+    });
+    const s2 = appendScratchpadNote(s1.content, {
+      author: "Coder",
+      note: "Same-timestamp B",
+      timestamp: t2,
+    });
+    const s3 = appendScratchpadNote(s2.content, {
+      author: "Reviewer",
+      note: "Newest emoji 🚀日本語 tail",
+      timestamp: t3,
+    });
+
+    const coderAll = readScratchpadNotes(s3.content, { author: "CODER" });
+    expect(coderAll.truncated).toBe(false);
+    expect(coderAll.notes).toBe("### [Coder]\nSame-timestamp A\n\n### [Coder]\nSame-timestamp B");
+
+    const sinceT1 = readScratchpadNotes(s3.content, { since: t1 });
+    expect(sinceT1.truncated).toBe(false);
+    expect(sinceT1.notes).toBe("### [Reviewer]\nNewest emoji 🚀日本語 tail");
+
+    const byteCapped = readScratchpadNotes(s3.content, { maxBytes: 18 });
+    expect(byteCapped.truncated).toBe(true);
+    expect(utf8ByteLength(byteCapped.notes)).toBeLessThanOrEqual(18);
+    expect(byteCapped.notes.endsWith("日本語 tail")).toBe(true);
+    expect(byteCapped.notes).not.toContain("\uFFFD");
+
+    const huge = appendScratchpadNote("", {
+      author: "Coder",
+      note: "x".repeat(DEFAULT_SCRATCHPAD_READ_MAX_BYTES + 200),
+      timestamp: t3,
+    });
+    const defaultBounded = readScratchpadNotes(huge.content);
+    expect(defaultBounded.truncated).toBe(true);
+    expect(utf8ByteLength(defaultBounded.notes)).toBe(DEFAULT_SCRATCHPAD_READ_MAX_BYTES);
   });
 });

@@ -22,8 +22,7 @@ const dependencies = [
 
 const WorkspaceRoot = Schema.optional(
   Schema.String.check(Schema.isMaxLength(1_000)).annotate({
-    description:
-      "Optional absolute workspace folder from the allow-list. When omitted, the default workspace root is used.",
+    description: "Optional allowed absolute workspace folder; defaults to the active root.",
   }),
 );
 
@@ -31,26 +30,35 @@ const LessonSchema = Schema.Struct({
   id: Schema.String,
   date: Schema.String,
   text: Schema.String,
+  updatedAt: Schema.String,
+  occurrences: Schema.Int,
 });
 
 export const LessonToolkit = Toolkit.make(
   Tool.make("ec_lesson_read", {
-    description:
-      "Read the newest lessons from this workspace root's `.agents/lessons.md` log. Lessons are dated notes agents add over time; missing files read as empty.",
+    description: "Read newest lessons from `.agents/lessons.md`; missing files read as empty.",
     parameters: Schema.Struct({
       root: WorkspaceRoot,
       limit: Schema.optional(
         Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(50)).annotate(
           {
-            description:
-              "Maximum lessons to return (default 30, max 50). Newest page, oldest-first within the page.",
+            description: "Max lessons (default 30, max 50).",
           },
         ),
+      ),
+      maxBytes: Schema.optional(
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(2),
+          Schema.isLessThanOrEqualTo(16_384),
+        ).annotate({
+          description: "Max UTF-8 JSON bytes for `lessons` (default 8192, max 16384).",
+        }),
       ),
     }),
     success: Schema.Struct({
       root: Schema.String,
       lessons: Schema.Array(LessonSchema),
+      truncated: Schema.Boolean,
     }),
     failure: OrchestratorMcpFailure,
     dependencies,
@@ -63,7 +71,7 @@ export const LessonToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_lesson_search", {
     description:
-      "Search lessons in this workspace root's `.agents/lessons.md` by case-insensitive substring match (up to 20 hits, in file order).",
+      "Search `.agents/lessons.md` by case-insensitive substring (up to 20 hits, file order).",
     parameters: Schema.Struct({
       query: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
       root: WorkspaceRoot,
@@ -83,7 +91,7 @@ export const LessonToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_lesson_add", {
     description:
-      "Append one lesson to this workspace root's `.agents/lessons.md`. Rejects duplicates, single-word notes, path-only notes, and text already present in AGENTS.md.",
+      "Record a lesson in `.agents/lessons.md`, merging duplicates. Rejects single-word, path-only, or AGENTS.md duplicates.",
     parameters: Schema.Struct({
       text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
       root: WorkspaceRoot,
@@ -91,6 +99,7 @@ export const LessonToolkit = Toolkit.make(
     success: Schema.Struct({
       root: Schema.String,
       lesson: LessonSchema,
+      deduplicated: Schema.Boolean,
     }),
     failure: OrchestratorMcpFailure,
     dependencies,

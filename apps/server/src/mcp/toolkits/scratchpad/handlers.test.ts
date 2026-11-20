@@ -2,24 +2,39 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  OrchestratorMcpFailure,
   type OrchestrationV2ThreadShell,
   ProviderInstanceId,
   ThreadId,
 } from "@egresscode/contracts";
-import { serializeScratchpad } from "@egresscode/shared/scratchpad";
+import {
+  DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+  serializeScratchpad,
+  type ChecklistItem,
+} from "@egresscode/shared/scratchpad";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import {
+  readTeamScratchpad,
   TEAM_CHECKLIST_FILE_NAME,
   TEAM_SCRATCHPAD_ROOT_DIR,
+  TeamScratchpadMutationGate,
+  TeamScratchpadMutationQueue,
   teamScratchpadDirName,
 } from "../../../teamScratchpadStore.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -29,14 +44,56 @@ import * as ScratchpadHandlers from "./handlers.ts";
 import { ScratchpadToolkit } from "./tools.ts";
 
 const environmentId = EnvironmentId.make("environment:scratchpad");
+const PINNED_TIME = Date.UTC(2026, 10, 18, 18, 0, 0);
+const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
 
-const lastResult = <Part extends { readonly result: unknown }, E, E2, Req>(
+const pinClock = TestClock.adjust(Duration.millis(PINNED_TIME));
+
+const isoAtOffsetMs = (offsetMs: number): string =>
+  DateTime.formatIso(DateTime.makeUnsafe(PINNED_TIME + offsetMs));
+
+type ToolSuccessResult<Part extends { readonly result: unknown }> = Exclude<
+  Part["result"],
+  OrchestratorMcpFailure | { readonly type: "execution-denied" | "execution-interrupted" }
+>;
+
+const lastResult = <
+  Part extends { readonly isFailure: boolean; readonly result: unknown },
+  E,
+  E2,
+  Req,
+>(
   call: Effect.Effect<Stream.Stream<Part, E, Req>, E2, Req>,
-): Effect.Effect<Part["result"] | undefined, E | E2, Req> =>
+): Effect.Effect<ToolSuccessResult<Part> | undefined, E | E2, Req> =>
   call.pipe(
     Stream.unwrap,
     Stream.runCollect,
-    Effect.map((parts) => parts.at(-1)?.result),
+    Effect.map((parts) => {
+      const last = parts.at(-1);
+      if (last === undefined) return undefined;
+      if (last.isFailure) {
+        throw new Error(`Unexpected tool failure result: ${JSON.stringify(last.result)}`);
+      }
+      return last.result as ToolSuccessResult<Part>;
+    }),
+  );
+
+const expectMcpFailure = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<OrchestratorMcpFailure, never, R> =>
+  Effect.exit(effect).pipe(
+    Effect.map((exit) => {
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isSuccess(exit)) {
+        throw new Error(`Expected failure, got success: ${JSON.stringify(exit.value)}`);
+      }
+      const squashed = Cause.squash(exit.cause);
+      expect(isOrchestratorMcpFailure(squashed)).toBe(true);
+      if (!isOrchestratorMcpFailure(squashed)) {
+        throw new Error(`Expected OrchestratorMcpFailure, got: ${String(squashed)}`);
+      }
+      return squashed;
+    }),
   );
 
 const resultPath = (result: unknown): string =>
@@ -47,35 +104,54 @@ const resultPath = (result: unknown): string =>
     ? result.path
     : "";
 
+interface CallerLayerOptions {
+  readonly fileSystem?: FileSystem.FileSystem;
+  readonly mutationGate?: Effect.Effect<void>;
+  readonly mutationQueue?: Effect.Effect<void>;
+}
+
 const makeCallerLayer = (
   shells: Readonly<Record<string, OrchestrationV2ThreadShell>>,
   configLayer: Layer.Layer<ServerConfig.ServerConfig>,
 ) => {
-  const makeLayer = (callerId: ThreadId, subagent: boolean) =>
-    McpToolAccess.HandlersLayer.layer(ScratchpadHandlers.layer).pipe(
-      Layer.provideMerge(
-        Layer.mergeAll(
-          NodeServices.layer,
-          configLayer,
-          Layer.succeed(McpInvocationContext.McpInvocationContext, {
-            environmentId,
-            requestNamespace: `provider:${callerId}`,
-            thread: {
-              threadId: callerId,
-              providerSessionId: `provider:${callerId}`,
-              providerInstanceId: ProviderInstanceId.make("codex"),
-              subagent,
-            },
-            client: undefined,
-            capabilities: new Set(["orchestration" as const]),
-            issuedAt: 0,
-          }),
-          Layer.mock(ThreadManagement.ThreadManagementService)({
-            getThreadShell: ((id: ThreadId) => Effect.succeed(shells[id] ?? null)) as never,
-          }),
-        ),
-      ),
+  const makeLayer = (callerId: ThreadId, subagent: boolean, options: CallerLayerOptions = {}) => {
+    const baseServices = Layer.mergeAll(
+      NodeServices.layer,
+      configLayer,
+      Layer.succeed(McpInvocationContext.McpInvocationContext, {
+        environmentId,
+        requestNamespace: `provider:${callerId}`,
+        thread: {
+          threadId: callerId,
+          providerSessionId: `provider:${callerId}`,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          subagent,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration" as const]),
+        issuedAt: 0,
+      }),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: ((id: ThreadId) => Effect.succeed(shells[id] ?? null)) as never,
+      }),
+      ...(options.mutationGate === undefined
+        ? []
+        : [Layer.succeed(TeamScratchpadMutationGate, options.mutationGate)]),
+      ...(options.mutationQueue === undefined
+        ? []
+        : [Layer.succeed(TeamScratchpadMutationQueue, options.mutationQueue)]),
     );
+    const effectiveServices =
+      options.fileSystem === undefined
+        ? baseServices
+        : Layer.provideMerge(
+            Layer.succeed(FileSystem.FileSystem, options.fileSystem),
+            baseServices,
+          );
+    return McpToolAccess.HandlersLayer.layer(ScratchpadHandlers.layer).pipe(
+      Layer.provideMerge(effectiveServices),
+    );
+  };
   return makeLayer;
 };
 
@@ -123,8 +199,12 @@ it.effect(
           configLayer,
         );
 
+        let initialItems: ReadonlyArray<ChecklistItem> = [];
+        let scratchpadRev = "0";
+
         // 1. A subagent writes: both files land under the environment state dir,
         // never in its own worktree or the workspace root.
+        yield* pinClock;
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
           const setChecklist = yield* lastResult(
@@ -137,17 +217,18 @@ it.effect(
               ],
             }),
           );
-          expect(setChecklist).toEqual({
+          expect(setChecklist).toMatchObject({
             path: checklistPath,
-            items: [
-              { id: "1", text: "Plan architecture", status: "completed", owner: "Planner" },
-              { id: "2", text: "Implement handler", status: "in_progress", owner: "Coder" },
-              { id: "3", text: "Review diff", status: "pending", owner: "Reviewer" },
-            ],
-            inProgressId: "2",
+            revision: expect.stringMatching(/^[0-9a-f]{12}$/),
             completedCount: 1,
             totalCount: 3,
           });
+          initialItems = setChecklist!.items;
+          expect(initialItems).toHaveLength(3);
+          expect(initialItems[0]!.id).toMatch(/^chk_[0-9a-f]{12}$/);
+          expect(initialItems[1]!.id).toMatch(/^chk_[0-9a-f]{12}$/);
+          expect(initialItems[2]!.id).toMatch(/^chk_[0-9a-f]{12}$/);
+          expect(setChecklist!.inProgressId).toBe(initialItems[1]!.id);
 
           const appended = yield* lastResult(
             toolkit.handle("ec_scratchpad", {
@@ -165,6 +246,7 @@ it.effect(
           expect(appended).not.toHaveProperty("content");
           expect(appended).not.toHaveProperty("notes");
           expect(appended).not.toHaveProperty("checklist");
+          scratchpadRev = appended!.revision;
         }).pipe(Effect.provide(makeLayer(childThreadId, true)));
 
         expect(scratchpadPath.startsWith(config.stateDir)).toBe(true);
@@ -173,14 +255,17 @@ it.effect(
         expect(yield* fs.exists(path.join(workspaceRoot, "scratchpad.md"))).toBe(false);
 
         // 2. The parent reads the same files and updates checklist progress.
-        // The team checklist lives in its own file, so scratchpad notes report no items.
+        // Multiple items may be `in_progress` simultaneously without demoting siblings.
+        let checklistRev = "0";
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
           const readResult = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(readResult).toMatchObject({
             path: scratchpadPath,
+            revision: scratchpadRev,
             exists: true,
             notes: "### [Planner] Context\nTarget file is handlers.ts.",
+            truncated: false,
             checklist: [],
           });
 
@@ -189,32 +274,48 @@ it.effect(
           );
           expect(checklistRead).toMatchObject({ path: checklistPath, totalCount: 3 });
 
-          // Mark item 3 in_progress -> automatically moves item 2 out of in_progress
           const updated = yield* lastResult(
             toolkit.handle("ec_checklist", {
-              action: "update",
-              id: "3",
+              action: "update_item",
+              id: initialItems[2]!.id,
               status: "in_progress",
             }),
           );
           expect(updated).toMatchObject({
             path: checklistPath,
-            inProgressId: "3",
+            inProgressId: initialItems[1]!.id,
             items: [
-              { id: "1", text: "Plan architecture", status: "completed", owner: "Planner" },
-              { id: "2", text: "Implement handler", status: "pending", owner: "Coder" },
-              { id: "3", text: "Review diff", status: "in_progress", owner: "Reviewer" },
+              {
+                id: initialItems[0]!.id,
+                text: "Plan architecture",
+                status: "completed",
+                owner: "Planner",
+              },
+              {
+                id: initialItems[1]!.id,
+                text: "Implement handler",
+                status: "in_progress",
+                owner: "Coder",
+              },
+              {
+                id: initialItems[2]!.id,
+                text: "Review diff",
+                status: "in_progress",
+                owner: "Reviewer",
+              },
             ],
           });
+          checklistRev = updated!.revision;
         }).pipe(Effect.provide(makeLayer(parentThreadId, false)));
 
-        // 3. Write returns metadata only, replaces notes, and preserves the team checklist
+        // 3. Write returns metadata only, replaces notes, and preserves the team checklist.
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
           const written = yield* lastResult(
             toolkit.handle("ec_scratchpad", {
               action: "write",
               note: "Rewritten notes body.",
+              expectedRevision: scratchpadRev,
             }),
           );
           expect(written).toEqual({
@@ -231,39 +332,68 @@ it.effect(
             path: scratchpadPath,
             exists: true,
             notes: "Rewritten notes body.",
+            truncated: false,
             checklist: [],
           });
 
           const teamRead = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
           expect(teamRead).toMatchObject({
             path: checklistPath,
+            revision: checklistRev,
             items: [
-              { id: "1", text: "Plan architecture", status: "completed", owner: "Planner" },
-              { id: "2", text: "Implement handler", status: "pending", owner: "Coder" },
-              { id: "3", text: "Review diff", status: "in_progress", owner: "Reviewer" },
+              {
+                id: initialItems[0]!.id,
+                text: "Plan architecture",
+                status: "completed",
+                owner: "Planner",
+              },
+              {
+                id: initialItems[1]!.id,
+                text: "Implement handler",
+                status: "in_progress",
+                owner: "Coder",
+              },
+              {
+                id: initialItems[2]!.id,
+                text: "Review diff",
+                status: "in_progress",
+                owner: "Reviewer",
+              },
             ],
           });
 
           const emptiedNotes = yield* lastResult(
-            toolkit.handle("ec_scratchpad", { action: "write", note: "" }),
+            toolkit.handle("ec_scratchpad", {
+              action: "write",
+              note: "",
+              expectedRevision: written!.revision,
+            }),
           );
           expect(emptiedNotes).toEqual({
             path: scratchpadPath,
             byteLength: 0,
             revision: "0",
           });
-          expect(emptiedNotes).not.toHaveProperty("content");
-          expect(emptiedNotes).not.toHaveProperty("notes");
-          expect(emptiedNotes).not.toHaveProperty("checklist");
 
-          const cleared = yield* lastResult(toolkit.handle("ec_checklist", { action: "clear" }));
-          expect(cleared).toMatchObject({ path: checklistPath, items: [], totalCount: 0 });
+          const cleared = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "clear",
+              expectedRevision: checklistRev,
+            }),
+          );
+          expect(cleared).toMatchObject({
+            path: checklistPath,
+            revision: "0",
+            items: [],
+            totalCount: 0,
+          });
 
           const afterClear = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(afterClear).toMatchObject({
             path: scratchpadPath,
             exists: false,
             notes: "",
+            truncated: false,
             checklist: [],
           });
 
@@ -272,14 +402,27 @@ it.effect(
           );
           expect(emptyChecklist).toMatchObject({
             path: checklistPath,
+            revision: "0",
             items: [],
             totalCount: 0,
           });
 
-          const longNote = "x".repeat(20_001);
+          // Default read caps at 8 KiB preserving tail; maxBytes override returns up to 32 KiB.
+          const longNote = `HEAD-${"a".repeat(19_990)}-TAIL`;
           yield* lastResult(toolkit.handle("ec_scratchpad", { action: "write", note: longNote }));
-          const longRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
-          expect(longRead).toMatchObject({ notes: longNote });
+          const defaultRead = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read" }),
+          );
+          expect(defaultRead?.truncated).toBe(true);
+          expect(Buffer.byteLength(defaultRead?.notes ?? "", "utf8")).toBe(
+            DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+          );
+          expect(defaultRead?.notes?.endsWith("-TAIL")).toBe(true);
+
+          const expandedRead = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", maxBytes: 32_768 }),
+          );
+          expect(expandedRead).toMatchObject({ notes: longNote, truncated: false });
         }).pipe(Effect.provide(makeLayer(parentThreadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -338,23 +481,23 @@ it.effect(
           configLayer,
         );
 
-        // A legacy scratchpad.md at the workspace root predates team scoping:
-        // it stays on disk untouched and is never read or copied.
         const legacyMarkdown = serializeScratchpad({
           checklist: [{ text: "Legacy triage", status: "completed", owner: "Planner" }],
           notes: "pre-existing notes",
         });
         yield* fs.writeFileString(legacyScratchpadPath, legacyMarkdown);
 
-        // 1. Team A populates its own pair.
+        let teamAItemId = "";
+        yield* pinClock;
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
-          yield* lastResult(
+          const setA = yield* lastResult(
             toolkit.handle("ec_checklist", {
               action: "set",
               items: [{ text: "Team A plan", status: "in_progress", owner: "Coder" }],
             }),
           );
+          teamAItemId = setA!.items[0]!.id;
           yield* lastResult(
             toolkit.handle("ec_scratchpad", {
               action: "append",
@@ -364,7 +507,6 @@ it.effect(
           );
         }).pipe(Effect.provide(makeLayer(teamAThreadId, false)));
 
-        // 2. Team B sees neither A's notes nor its checklist, nor the legacy file's.
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
           const notesRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
@@ -372,12 +514,14 @@ it.effect(
             path: scratchpadPathB,
             exists: false,
             notes: "",
+            truncated: false,
             checklist: [],
           });
 
           const emptyRead = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
           expect(emptyRead).toEqual({
             path: checklistPathB,
+            revision: "0",
             items: [],
             inProgressId: null,
             completedCount: 0,
@@ -400,7 +544,6 @@ it.effect(
           );
         }).pipe(Effect.provide(makeLayer(teamBThreadId, false)));
 
-        // 3. Team A's scoped read returns only its own notes and rows.
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
           const notesRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
@@ -410,17 +553,18 @@ it.effect(
             notes: "### [Planner]\nteam a notes",
             checklist: [],
           });
-          expect((notesRead as { notes?: string }).notes).not.toContain("team b notes");
-          expect((notesRead as { notes?: string }).notes).not.toContain("pre-existing notes");
+          expect(notesRead?.notes).not.toContain("team b notes");
+          expect(notesRead?.notes).not.toContain("pre-existing notes");
 
           const readA = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
           expect(readA).toMatchObject({
             path: checklistPathA,
-            items: [{ id: "1", text: "Team A plan", status: "in_progress", owner: "Coder" }],
+            items: [
+              { id: teamAItemId, text: "Team A plan", status: "in_progress", owner: "Coder" },
+            ],
           });
         }).pipe(Effect.provide(makeLayer(teamAThreadId, false)));
 
-        // 4. A delegated child in a separate worktree shares the parent's pair.
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
           const childRead = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
@@ -435,7 +579,6 @@ it.effect(
           });
         }).pipe(Effect.provide(makeLayer(childAThreadId, true)));
 
-        // 5. The legacy file is byte-for-byte intact.
         const legacyAfter = yield* fs.readFileString(legacyScratchpadPath);
         expect(legacyAfter).toBe(legacyMarkdown);
       }),
@@ -445,8 +588,6 @@ it.effect(
 it.effect("ec_checklist add uses non-empty items, falls back to text, and never adds both", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-checklist-add-" });
       const configLayer = Layer.succeedContext(
         yield* Layer.build(
           ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-state-" }),
@@ -459,7 +600,6 @@ it.effect("ec_checklist add uses non-empty items, falls back to text, and never 
       yield* Effect.gen(function* () {
         const toolkit = yield* ScratchpadToolkit;
 
-        // A single item plus the same text produces one row, not two.
         const single = yield* lastResult(
           toolkit.handle("ec_checklist", {
             action: "add",
@@ -469,16 +609,21 @@ it.effect("ec_checklist add uses non-empty items, falls back to text, and never 
         );
         expect(single).toMatchObject({
           totalCount: 1,
-          items: [{ id: "1", text: "Implement handler", status: "pending", owner: "Coder" }],
+          items: [
+            {
+              id: expect.stringMatching(/^chk_[0-9a-f]{12}$/),
+              text: "Implement handler",
+              status: "pending",
+              owner: "Coder",
+            },
+          ],
         });
 
-        // Empty items falls back to text.
         const textOnly = yield* lastResult(
           toolkit.handle("ec_checklist", { action: "add", text: "Second row" }),
         );
         expect(textOnly).toMatchObject({ totalCount: 2 });
 
-        // Non-empty items ignore text entirely.
         const multi = yield* lastResult(
           toolkit.handle("ec_checklist", {
             action: "add",
@@ -488,24 +633,983 @@ it.effect("ec_checklist add uses non-empty items, falls back to text, and never 
         );
         expect(multi).toMatchObject({ totalCount: 4 });
         const read = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
-        expect((read as { items: Array<{ text: string }> }).items.map((item) => item.text)).toEqual(
-          ["Implement handler", "Second row", "Third", "Fourth"],
-        );
+        expect(read!.items.map((item) => item.text)).toEqual([
+          "Implement handler",
+          "Second row",
+          "Third",
+          "Fourth",
+        ]);
 
-        // Neither given is still an error.
-        const failed = yield* Effect.exit(
+        const failure = yield* expectMcpFailure(
           lastResult(toolkit.handle("ec_checklist", { action: "add" })),
         );
-        expect(Exit.isFailure(failed)).toBe(true);
-        if (Exit.isFailure(failed)) {
-          const squashed = Cause.squash(failed.cause);
-          expect(squashed instanceof Error ? squashed.message : "").toContain(
-            "Pass 'items' or 'text'",
-          );
-        }
+        expect(failure.code).toBe("invalid_request");
+        expect(failure.message).toContain("Pass 'items' or 'text'");
       }).pipe(Effect.provide(makeLayer(threadId, false)));
-
-      expect(workspaceRoot.length).toBeGreaterThan(0);
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_checklist atomic item ops preserve stable IDs, support multiple in_progress items, owner clearing, legacy migration, and reject ambiguous updates",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-checklist-atomic-" }),
+          ),
+        );
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+        const threadId = ThreadId.make("thread-atomic");
+        const checklistPath = path.join(
+          config.stateDir,
+          TEAM_SCRATCHPAD_ROOT_DIR,
+          teamScratchpadDirName(threadId),
+          TEAM_CHECKLIST_FILE_NAME,
+        );
+        const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+
+          const first = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "add_item",
+              text: "T1 implement lock",
+              status: "in_progress",
+              owner: "CoderA",
+            }),
+          );
+          const id1 = first!.items[0]!.id;
+
+          // Second in_progress item does not demote first.
+          const second = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "add_item",
+              text: "T2 implement lessons",
+              status: "in_progress",
+              owner: "CoderB",
+            }),
+          );
+          const id2 = second!.items[1]!.id;
+          expect(second!.items.map((i) => i.status)).toEqual(["in_progress", "in_progress"]);
+
+          // Text starting with [Tag] without an owner round-trips without being mistaken for an owner.
+          const third = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "add_item",
+              text: "[C4] Harden build hints",
+              status: "completed",
+            }),
+          );
+          const id3 = third!.items[2]!.id;
+          expect(third!.items[2]).toEqual({
+            id: id3,
+            text: "[C4] Harden build hints",
+            status: "completed",
+          });
+
+          // update_item preserves owner when omitted, clears owner when owner: "".
+          const preservedOwner = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update_item",
+              id: id1,
+              text: "T1 implement lock + tests",
+            }),
+          );
+          expect(preservedOwner!.items[0]).toEqual({
+            id: id1,
+            text: "T1 implement lock + tests",
+            status: "in_progress",
+            owner: "CoderA",
+          });
+
+          const clearedOwner = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update_item",
+              id: id1,
+              owner: "",
+            }),
+          );
+          expect(clearedOwner!.items[0]).toEqual({
+            id: id1,
+            text: "T1 implement lock + tests",
+            status: "in_progress",
+          });
+
+          // update_item requires exact id (no fuzzy fallback).
+          const missingId = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "update_item",
+                id: "T1 implement",
+                status: "completed",
+              }),
+            ),
+          );
+          expect(missingId.code).toBe("invalid_request");
+
+          // remove_item removes id1 without renumbering id2 or id3.
+          const afterRemove = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "remove_item",
+              id: id1,
+            }),
+          );
+          expect(afterRemove!.items.map((i) => i.id)).toEqual([id2, id3]);
+
+          // clear onlyCompleted keeps remaining item's original stable ID.
+          const afterClearDone = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "clear",
+              onlyCompleted: true,
+              expectedRevision: afterRemove!.revision,
+            }),
+          );
+          expect(afterClearDone!.items.map((i) => i.id)).toEqual([id2]);
+
+          // Ambiguous legacy `update` selector fails without mutating disk.
+          yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "add_item",
+              text: "T3 implement lessons follow-up",
+            }),
+          );
+          const beforeAmbiguous = yield* fs.readFileString(checklistPath);
+          const ambiguous = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "update",
+                text: "implement lessons",
+                status: "completed",
+              }),
+            ),
+          );
+          expect(ambiguous.code).toBe("invalid_request");
+          expect(ambiguous.message).toContain("Ambiguous");
+          expect(ambiguous.message).toContain(id2);
+          expect(yield* fs.readFileString(checklistPath)).toBe(beforeAmbiguous);
+
+          // Unique substring legacy `update` still works and preserves sibling in_progress status.
+          const uniqueLegacyUpdate = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update",
+              text: "follow-up",
+              status: "in_progress",
+            }),
+          );
+          expect(uniqueLegacyUpdate!.items.map((i) => i.status)).toEqual([
+            "in_progress",
+            "in_progress",
+          ]);
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+
+        // Legacy checklist file without <!-- ec-item:v1 ... --> markers parses with positional IDs
+        // and migrates cleanly on write without changing IDs.
+        yield* fs.writeFileString(
+          checklistPath,
+          "# Scratchpad\n\n## Checklist\n\n- [ ] [Planner] Legacy first\n- [/] [Coder] Legacy second\n",
+        );
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const legacyRead = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
+          expect(legacyRead!.items).toEqual([
+            { id: "1", text: "Legacy first", status: "pending", owner: "Planner" },
+            { id: "2", text: "Legacy second", status: "in_progress", owner: "Coder" },
+          ]);
+
+          const upgraded = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update_item",
+              id: "1",
+              status: "completed",
+            }),
+          );
+          expect(upgraded!.items).toEqual([
+            { id: "1", text: "Legacy first", status: "completed", owner: "Planner" },
+            { id: "2", text: "Legacy second", status: "in_progress", owner: "Coder" },
+          ]);
+          const onDisk = yield* fs.readFileString(checklistPath);
+          expect(onDisk).toContain("<!-- ec-item:v1 id=1 -->");
+          expect(onDisk).toContain("<!-- ec-item:v1 id=2 -->");
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "enforces optimistic concurrency (expectedRevision) and rejects non-live callers without mutating disk",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-cas-" }),
+          ),
+        );
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+        const activeThreadId = ThreadId.make("thread-cas-active");
+        const idleThreadId = ThreadId.make("thread-cas-idle");
+        const teamDir = path.join(
+          config.stateDir,
+          TEAM_SCRATCHPAD_ROOT_DIR,
+          teamScratchpadDirName(activeThreadId),
+        );
+        const checklistPath = path.join(teamDir, TEAM_CHECKLIST_FILE_NAME);
+        const scratchpadPath = path.join(teamDir, "scratchpad.md");
+
+        const idleChildShell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(idleThreadId, { activeRunId: null }),
+          status: "idle",
+          lineage: {
+            rootThreadId: activeThreadId,
+            parentThreadId: activeThreadId,
+            relationshipToParent: "subagent",
+            sideChat: false,
+          },
+        };
+        const makeLayer = makeCallerLayer(
+          {
+            [activeThreadId]: liveThreadShell(activeThreadId),
+            [idleThreadId]: idleChildShell,
+          },
+          configLayer,
+        );
+
+        yield* pinClock;
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const seededChecklist = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: [{ text: "Initial task", owner: "Coder" }],
+            }),
+          );
+          const itemId = seededChecklist!.items[0]!.id;
+          const currentChecklistRev = seededChecklist!.revision;
+          const checklistBytes = yield* fs.readFileString(checklistPath);
+
+          // Populated set without expectedRevision fails and returns current revision & items.
+          const missingSetRev = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "set",
+                items: [{ text: "Clobber task" }],
+              }),
+            ),
+          );
+          expect(missingSetRev.code).toBe("invalid_request");
+          expect(missingSetRev.message).toContain("expected_revision_required");
+          expect(missingSetRev.message).toContain(currentChecklistRev);
+          expect(missingSetRev.message).toContain(itemId);
+          expect(yield* fs.readFileString(checklistPath)).toBe(checklistBytes);
+
+          // Populated clear without expectedRevision fails.
+          const missingClearRev = yield* expectMcpFailure(
+            lastResult(toolkit.handle("ec_checklist", { action: "clear" })),
+          );
+          expect(missingClearRev.message).toContain("expected_revision_required");
+          expect(yield* fs.readFileString(checklistPath)).toBe(checklistBytes);
+
+          // Stale expectedRevision on update_item fails with revision_conflict without mutating disk.
+          const staleUpdate = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "update_item",
+                id: itemId,
+                status: "completed",
+                expectedRevision: "deadbeef0000",
+              }),
+            ),
+          );
+          expect(staleUpdate.message).toContain("revision_conflict");
+          expect(staleUpdate.message).toContain(currentChecklistRev);
+          expect(yield* fs.readFileString(checklistPath)).toBe(checklistBytes);
+
+          // Scratchpad populated write/clear require expectedRevision; stale CAS on append fails.
+          const seededNote = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Planner",
+              note: "Seeded note.",
+            }),
+          );
+          const currentNoteRev = seededNote!.revision;
+          const noteBytes = yield* fs.readFileString(scratchpadPath);
+
+          const missingWriteRev = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "write",
+                note: "Overwrite attempt",
+              }),
+            ),
+          );
+          expect(missingWriteRev.message).toContain("expected_revision_required");
+          expect(missingWriteRev.message).toContain(currentNoteRev);
+          expect(yield* fs.readFileString(scratchpadPath)).toBe(noteBytes);
+
+          const missingNoteClearRev = yield* expectMcpFailure(
+            lastResult(toolkit.handle("ec_scratchpad", { action: "clear" })),
+          );
+          expect(missingNoteClearRev.message).toContain("expected_revision_required");
+          expect(yield* fs.readFileString(scratchpadPath)).toBe(noteBytes);
+
+          const staleAppend = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "append",
+                author: "Coder",
+                note: "Stale append",
+                expectedRevision: "000000000000",
+              }),
+            ),
+          );
+          expect(staleAppend.message).toContain("revision_conflict");
+          expect(staleAppend.message).toContain(currentNoteRev);
+          expect(yield* fs.readFileString(scratchpadPath)).toBe(noteBytes);
+
+          // Retry with authoritative revision succeeds.
+          const retryWrite = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "write",
+              note: "Authoritative rewrite",
+              expectedRevision: currentNoteRev,
+            }),
+          );
+          expect(retryWrite!.revision).not.toBe(currentNoteRev);
+        }).pipe(Effect.provide(makeLayer(activeThreadId, false)));
+
+        // Idle caller cannot mutate checklist or scratchpad.
+        const checklistBeforeIdle = yield* fs.readFileString(checklistPath);
+        const scratchpadBeforeIdle = yield* fs.readFileString(scratchpadPath);
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const checklistDenied = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "add_item",
+                text: "Should be blocked",
+              }),
+            ),
+          );
+          expect(checklistDenied.code).not.toBeUndefined();
+
+          const noteDenied = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "append",
+                note: "Should be blocked",
+              }),
+            ),
+          );
+          expect(noteDenied.code).not.toBeUndefined();
+        }).pipe(Effect.provide(makeLayer(idleThreadId, true)));
+
+        expect(yield* fs.readFileString(checklistPath)).toBe(checklistBeforeIdle);
+        expect(yield* fs.readFileString(scratchpadPath)).toBe(scratchpadBeforeIdle);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "serializes concurrent parent and child checklist and scratchpad mutations across separate invocation layers without lost updates",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-race-" }),
+          ),
+        );
+        const parentThreadId = ThreadId.make("thread-race-parent");
+        const childThreadId = ThreadId.make("thread-race-child");
+        const childShell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(childThreadId),
+          lineage: {
+            rootThreadId: parentThreadId,
+            parentThreadId,
+            relationshipToParent: "subagent",
+            sideChat: false,
+          },
+        };
+        const makeLayer = makeCallerLayer(
+          {
+            [parentThreadId]: liveThreadShell(parentThreadId),
+            [childThreadId]: childShell,
+          },
+          configLayer,
+        );
+
+        yield* pinClock;
+        const seeded = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: [
+                { text: "Sibling A", status: "pending", owner: "CoderA" },
+                { text: "Sibling B", status: "pending", owner: "CoderB" },
+              ],
+            }),
+          );
+        }).pipe(Effect.provide(makeLayer(parentThreadId, false)));
+
+        const idA = seeded!.items[0]!.id;
+        const idB = seeded!.items[1]!.id;
+
+        // 1. Concurrent sibling update_item calls across separate parent & child layers.
+        const firstHeld = yield* Deferred.make<void>();
+        const releaseFirst = yield* Deferred.make<void>();
+        const secondQueued = yield* Deferred.make<void>();
+        const secondEntered = yield* Deferred.make<void>();
+
+        const parentChecklistLayer = makeLayer(parentThreadId, false, {
+          mutationGate: Effect.gen(function* () {
+            yield* Deferred.succeed(firstHeld, undefined);
+            yield* Deferred.await(releaseFirst);
+          }),
+        });
+        const childChecklistLayer = makeLayer(childThreadId, true, {
+          mutationGate: Deferred.succeed(secondEntered, undefined),
+          mutationQueue: Deferred.succeed(secondQueued, undefined),
+        });
+
+        const parentUpdate = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update_item",
+              id: idA,
+              status: "completed",
+            }),
+          );
+        }).pipe(Effect.provide(parentChecklistLayer), Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(firstHeld);
+
+        const childUpdate = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update_item",
+              id: idB,
+              status: "in_progress",
+            }),
+          );
+        }).pipe(Effect.provide(childChecklistLayer), Effect.forkChild({ startImmediately: true }));
+
+        const checklistOutcome = yield* Deferred.await(secondQueued).pipe(
+          Effect.as("queued" as const),
+          Effect.raceFirst(Deferred.await(secondEntered).pipe(Effect.as("entered" as const))),
+        );
+        yield* Deferred.succeed(releaseFirst, undefined);
+
+        expect(checklistOutcome).toBe("queued");
+        yield* Fiber.join(parentUpdate);
+        yield* Fiber.join(childUpdate);
+
+        const afterSiblingUpdates = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
+        }).pipe(Effect.provide(makeLayer(parentThreadId, false)));
+        expect(afterSiblingUpdates!.items).toEqual([
+          { id: idA, text: "Sibling A", status: "completed", owner: "CoderA" },
+          { id: idB, text: "Sibling B", status: "in_progress", owner: "CoderB" },
+        ]);
+
+        // 2. Concurrent add_item calls preserve both new items with distinct stable IDs.
+        const addHeld = yield* Deferred.make<void>();
+        const releaseAdd = yield* Deferred.make<void>();
+        const addQueued = yield* Deferred.make<void>();
+        const addEntered = yield* Deferred.make<void>();
+
+        const addParent = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "add_item", text: "Added by parent" }),
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer(parentThreadId, false, {
+              mutationGate: Effect.gen(function* () {
+                yield* Deferred.succeed(addHeld, undefined);
+                yield* Deferred.await(releaseAdd);
+              }),
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.await(addHeld);
+
+        const addChild = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "add_item", text: "Added by child" }),
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer(childThreadId, true, {
+              mutationGate: Deferred.succeed(addEntered, undefined),
+              mutationQueue: Deferred.succeed(addQueued, undefined),
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+
+        const addOutcome = yield* Deferred.await(addQueued).pipe(
+          Effect.as("queued" as const),
+          Effect.raceFirst(Deferred.await(addEntered).pipe(Effect.as("entered" as const))),
+        );
+        yield* Deferred.succeed(releaseAdd, undefined);
+        expect(addOutcome).toBe("queued");
+        yield* Fiber.join(addParent);
+        yield* Fiber.join(addChild);
+
+        const afterConcurrentAdds = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
+        }).pipe(Effect.provide(makeLayer(parentThreadId, false)));
+        expect(afterConcurrentAdds!.items.map((item) => item.text)).toEqual([
+          "Sibling A",
+          "Sibling B",
+          "Added by parent",
+          "Added by child",
+        ]);
+        expect(new Set(afterConcurrentAdds!.items.map((item) => item.id)).size).toBe(4);
+
+        // 3. Concurrent scratchpad appends across separate parent & child layers preserve both notes.
+        const noteHeld = yield* Deferred.make<void>();
+        const releaseNote = yield* Deferred.make<void>();
+        const noteQueued = yield* Deferred.make<void>();
+        const noteEntered = yield* Deferred.make<void>();
+
+        const parentAppend = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Parent",
+              note: "Parent finding.",
+            }),
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer(parentThreadId, false, {
+              mutationGate: Effect.gen(function* () {
+                yield* Deferred.succeed(noteHeld, undefined);
+                yield* Deferred.await(releaseNote);
+              }),
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.await(noteHeld);
+
+        const childAppend = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Child",
+              note: "Child finding.",
+            }),
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer(childThreadId, true, {
+              mutationGate: Deferred.succeed(noteEntered, undefined),
+              mutationQueue: Deferred.succeed(noteQueued, undefined),
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+
+        const noteOutcome = yield* Deferred.await(noteQueued).pipe(
+          Effect.as("queued" as const),
+          Effect.raceFirst(Deferred.await(noteEntered).pipe(Effect.as("entered" as const))),
+        );
+        yield* Deferred.succeed(releaseNote, undefined);
+
+        expect(noteOutcome).toBe("queued");
+        yield* Fiber.join(parentAppend);
+        yield* Fiber.join(childAppend);
+
+        const notesRead = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
+        }).pipe(Effect.provide(makeLayer(parentThreadId, false)));
+        expect(notesRead!.notes).toBe(
+          "### [Parent]\nParent finding.\n\n### [Child]\nChild finding.",
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "releases per-file permits on interruption and rename failure, cleans temp files, and does not block unrelated teams",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-lock-" }),
+          ),
+        );
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+        const teamA = ThreadId.make("thread-lock-a");
+        const teamB = ThreadId.make("thread-lock-b");
+        const teamADir = path.join(
+          config.stateDir,
+          TEAM_SCRATCHPAD_ROOT_DIR,
+          teamScratchpadDirName(teamA),
+        );
+        const makeLayer = makeCallerLayer(
+          {
+            [teamA]: liveThreadShell(teamA),
+            [teamB]: liveThreadShell(teamB),
+          },
+          configLayer,
+        );
+
+        const holderParked = yield* Deferred.make<void>();
+        const neverRelease = yield* Deferred.make<void>();
+        const waiter1Queued = yield* Deferred.make<void>();
+        const waiter2Queued = yield* Deferred.make<void>();
+
+        yield* pinClock;
+        const holder = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "add_item", text: "Interrupted holder" }),
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer(teamA, false, {
+              mutationGate: Effect.gen(function* () {
+                yield* Deferred.succeed(holderParked, undefined);
+                yield* Deferred.await(neverRelease);
+              }),
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.await(holderParked);
+
+        // Team B writes immediately without waiting for Team A's held lock.
+        const teamBRes = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "add_item", text: "Team B unblocked" }),
+          );
+        }).pipe(Effect.provide(makeLayer(teamB, false)));
+        expect(teamBRes!.totalCount).toBe(1);
+
+        // Team A's scratchpad file also does not block on Team A's checklist lock.
+        const teamAScratchpadRes = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "append", note: "Independent file" }),
+          );
+        }).pipe(Effect.provide(makeLayer(teamA, false)));
+        expect(teamAScratchpadRes!.byteLength).toBeGreaterThan(0);
+
+        const cancelledWaiter = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "add_item", text: "Cancelled waiter" }),
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer(teamA, false, {
+              mutationQueue: Deferred.succeed(waiter1Queued, undefined),
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.await(waiter1Queued);
+
+        const survivorWaiter = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "add_item", text: "Survivor committed" }),
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer(teamA, false, {
+              mutationQueue: Deferred.succeed(waiter2Queued, undefined),
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.await(waiter2Queued);
+
+        yield* Fiber.interrupt(cancelledWaiter);
+        yield* Fiber.interrupt(holder);
+
+        const survivorRes = yield* Fiber.join(survivorWaiter);
+        expect(survivorRes!.items.map((item) => item.text)).toEqual(["Survivor committed"]);
+
+        // Simulated rename failure releases permit and cleans up temporary file.
+        let failFirstRename = true;
+        const failingFs = FileSystem.FileSystem.of({
+          ...fs,
+          rename: (oldPath, newPath) => {
+            if (failFirstRename && oldPath.includes(".checklist.md.")) {
+              failFirstRename = false;
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "FileSystem",
+                  method: "rename",
+                  pathOrDescriptor: newPath,
+                  cause: Object.assign(new Error("EIO, simulated rename failure"), {
+                    code: "EIO",
+                  }),
+                }),
+              );
+            }
+            return fs.rename(oldPath, newPath);
+          },
+        });
+
+        const renameFailure = yield* expectMcpFailure(
+          Effect.gen(function* () {
+            const toolkit = yield* ScratchpadToolkit;
+            return yield* lastResult(
+              toolkit.handle("ec_checklist", { action: "add_item", text: "Fails on rename" }),
+            );
+          }).pipe(Effect.provide(makeLayer(teamA, false, { fileSystem: failingFs }))),
+        );
+        expect(renameFailure.code).toBe("orchestration_error");
+
+        const afterFailure = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "add_item", text: "Recovered after failure" }),
+          );
+        }).pipe(Effect.provide(makeLayer(teamA, false)));
+        expect(afterFailure!.items.map((item) => item.text)).toEqual([
+          "Survivor committed",
+          "Recovered after failure",
+        ]);
+
+        const entries = yield* fs.readDirectory(teamADir);
+        expect(entries.toSorted()).toEqual(["checklist.md", "scratchpad.md"]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_scratchpad supports filtered bounded tail reads, UTF-8 multibyte caps, nested Markdown safety, legacy files, and full panel reads",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-read-" }),
+          ),
+        );
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+        const threadId = ThreadId.make("thread-read-filters");
+        const scratchpadPath = path.join(
+          config.stateDir,
+          TEAM_SCRATCHPAD_ROOT_DIR,
+          teamScratchpadDirName(threadId),
+          "scratchpad.md",
+        );
+        const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+
+        yield* pinClock;
+        const t0 = isoAtOffsetMs(0);
+        const t1 = isoAtOffsetMs(60_000);
+        const t2 = isoAtOffsetMs(120_000);
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Planner",
+              heading: "Plan",
+              note: "Entry zero from planner.",
+            }),
+          );
+
+          yield* TestClock.adjust(Duration.minutes(1));
+          // Nested Markdown headings and fake ec-note markers must stay inside one entry.
+          const trickyBody = [
+            "Nested structure test:",
+            "## Checklist",
+            "- [ ] Fake item inside note",
+            "### [Impostor] Not a new entry",
+            '<!-- ec-note:v1 ts=2020-01-01T00:00:00.000Z author="Fake" len=5 -->',
+            "hello",
+          ].join("\n");
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              heading: "Tricky",
+              note: trickyBody,
+            }),
+          );
+
+          yield* TestClock.adjust(Duration.minutes(1));
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Reviewer",
+              note: "Final verdict 日本語🚀 with multibyte tail!",
+            }),
+          );
+
+          // limit / tail return newest N entries chronologically.
+          const tailOne = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", tail: 1 }),
+          );
+          expect(tailOne).toMatchObject({
+            notes: "### [Reviewer]\nFinal verdict 日本語🚀 with multibyte tail!",
+            truncated: true,
+            checklist: [],
+          });
+
+          // Identical limit and tail succeeds; conflicting limit and tail fails.
+          const sameLimitTail = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", limit: 2, tail: 2 }),
+          );
+          expect(sameLimitTail!.truncated).toBe(true);
+          expect(sameLimitTail!.notes).toContain("### [Coder] Tricky");
+          expect(sameLimitTail!.notes).toContain("### [Reviewer]");
+          expect(sameLimitTail!.notes).not.toContain("Entry zero from planner.");
+
+          const conflictLimitTail = yield* expectMcpFailure(
+            lastResult(toolkit.handle("ec_scratchpad", { action: "read", limit: 2, tail: 3 })),
+          );
+          expect(conflictLimitTail.code).toBe("invalid_request");
+
+          // `since` is strictly exclusive.
+          const afterT0 = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", since: t0 }),
+          );
+          expect(afterT0!.truncated).toBe(false);
+          expect(afterT0!.notes).not.toContain("Entry zero");
+          expect(afterT0!.notes).toContain("### [Coder] Tricky");
+          expect(afterT0!.notes).toContain("### [Reviewer]");
+
+          const afterT1 = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", since: t1 }),
+          );
+          expect(afterT1!.notes).toBe(
+            "### [Reviewer]\nFinal verdict 日本語🚀 with multibyte tail!",
+          );
+          expect(afterT1!.truncated).toBe(false);
+
+          const afterT2 = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", since: t2 }),
+          );
+          expect(afterT2!.notes).toBe("");
+          expect(afterT2!.truncated).toBe(false);
+
+          const badSince = yield* expectMcpFailure(
+            lastResult(toolkit.handle("ec_scratchpad", { action: "read", since: "not-a-date" })),
+          );
+          expect(badSince.code).toBe("invalid_request");
+
+          // Case-insensitive exact author filter; nested impostor heading never matches.
+          const coderOnly = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", author: "coder" }),
+          );
+          expect(coderOnly!.notes).toBe(`### [Coder] Tricky\n${trickyBody}`);
+          expect(coderOnly!.truncated).toBe(false);
+
+          const impostorRead = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", author: "Impostor" }),
+          );
+          expect(impostorRead!.notes).toBe("");
+
+          const emptyAuthor = yield* expectMcpFailure(
+            lastResult(toolkit.handle("ec_scratchpad", { action: "read", author: "   " })),
+          );
+          expect(emptyAuthor.code).toBe("invalid_request");
+
+          // UTF-8 byte cap preserves tail on valid multibyte character boundaries.
+          const tinyRead = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", maxBytes: 28 }),
+          );
+          expect(tinyRead!.truncated).toBe(true);
+          expect(Buffer.byteLength(tinyRead!.notes ?? "", "utf8")).toBeLessThanOrEqual(28);
+          expect(tinyRead!.notes!.endsWith("with multibyte tail!")).toBe(true);
+          expect(tinyRead!.notes!).not.toContain("\uFFFD");
+
+          // Panel read returns full un-truncated visible notes with storage markers stripped.
+          const panel = yield* readTeamScratchpad(threadId);
+          expect(panel.exists).toBe(true);
+          expect(panel.notes).toContain("Entry zero from planner.");
+          expect(panel.notes).toContain(trickyBody);
+          expect(panel.notes).toContain("Final verdict 日本語🚀 with multibyte tail!");
+          expect(panel.notes).not.toContain(`<!-- ec-note:v1 ts=${t0}`);
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+
+        // Legacy un-delimited scratchpad.md reads cleanly with author/limit/maxBytes filters
+        // and respects fenced code blocks containing `###` headings.
+        yield* fs.writeFileString(
+          scratchpadPath,
+          [
+            "# Scratchpad",
+            "",
+            "## Notes",
+            "",
+            "### [LegacyPlanner] First",
+            "Legacy body one.",
+            "```md",
+            "### [InsideFence] Not an entry boundary",
+            "```",
+            "",
+            "### [LegacyCoder] Second",
+            "Legacy body two.",
+            "",
+          ].join("\n"),
+        );
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const legacyAll = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
+          expect(legacyAll!.truncated).toBe(false);
+          expect(legacyAll!.notes).toContain("### [LegacyPlanner] First");
+          expect(legacyAll!.notes).toContain("### [InsideFence] Not an entry boundary");
+          expect(legacyAll!.notes).toContain("### [LegacyCoder] Second");
+
+          const legacyPlanner = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", author: "legacyplanner" }),
+          );
+          expect(legacyPlanner!.notes).toContain("Legacy body one.");
+          expect(legacyPlanner!.notes).toContain("### [InsideFence] Not an entry boundary");
+          expect(legacyPlanner!.notes).not.toContain("Legacy body two.");
+
+          const legacyTail = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", limit: 1 }),
+          );
+          expect(legacyTail).toMatchObject({
+            notes: "### [LegacyCoder] Second\nLegacy body two.",
+            truncated: true,
+          });
+
+          // Legacy untimestamped entries are excluded when `since` is specified.
+          const legacySince = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", since: t0 }),
+          );
+          expect(legacySince!.notes).toBe("");
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );

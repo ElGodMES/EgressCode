@@ -3,7 +3,6 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ShellThreadStatus,
   type OrchestrationV2ThreadShell,
-  type OrchestrationV2TurnItem,
   type ThreadId,
 } from "@egresscode/contracts";
 import {
@@ -26,27 +25,50 @@ import { BuildHintToolkit } from "./tools.ts";
 
 const MAX_LINEAGE_DEPTH = 8;
 
-const LIVE_HINT_STATUSES: ReadonlySet<OrchestrationV2ShellThreadStatus> = new Set([
+const ACTIVE_SHELL_STATUSES: ReadonlySet<OrchestrationV2ShellThreadStatus> = new Set([
   "queued",
   "preparing",
   "starting",
   "running",
-  "waiting",
 ]);
 
-const LIVE_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
-  "queued",
+const ACTIVE_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
   "preparing",
   "starting",
   "running",
-  "waiting",
 ]);
 
-const IN_FLIGHT_ITEM_STATUSES: ReadonlySet<OrchestrationV2TurnItem["status"]> = new Set([
-  "pending",
-  "running",
-  "waiting",
-]);
+const isEligiblePeerShell = (shell: OrchestrationV2ThreadShell): boolean =>
+  shell.deletedAt === null &&
+  shell.archivedAt === null &&
+  ACTIVE_SHELL_STATUSES.has(shell.status) &&
+  shell.blockedOnThreadWait !== true &&
+  shell.activityRunStatus !== "waiting" &&
+  (shell.pendingRuntimeRequest === null || shell.pendingRuntimeRequest.blocking === false) &&
+  shell.activeRunId !== null;
+
+const resolveCurrentRun = (
+  shell: OrchestrationV2ThreadShell,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): OrchestrationV2Run | null => {
+  if (shell.activeRunId === null) return null;
+  const latestRun =
+    shell.latestRunId === null ? undefined : runs.find((run) => run.id === shell.latestRunId);
+  const currentRun =
+    latestRun !== undefined && latestRun.id !== shell.activeRunId && latestRun.status !== "queued"
+      ? latestRun
+      : runs.find((run) => run.id === shell.activeRunId);
+  if (currentRun === undefined || !ACTIVE_RUN_STATUSES.has(currentRun.status)) {
+    return null;
+  }
+  const superseded = runs.some(
+    (candidate) =>
+      candidate.ordinal > currentRun.ordinal &&
+      candidate.status !== "queued" &&
+      !(candidate.status === "cancelled" && candidate.startedAt === null),
+  );
+  return superseded ? null : currentRun;
+};
 
 const FILE_PATH_INPUT_KEYS = [
   "file_path",
@@ -268,24 +290,22 @@ const currentRunFileOverlap = Effect.fn("BuildHintHandlers.currentRunFileOverlap
     .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
     .pipe(Effect.orElseSucceed(() => null));
   if (runRecords === null) return null;
-  const liveRunIds = new Set(
-    runRecords.runs.filter((run) => LIVE_RUN_STATUSES.has(run.status)).map((run) => run.id),
-  );
-  if (liveRunIds.size === 0) return null;
+  const currentRun = resolveCurrentRun(shell, runRecords.runs);
+  if (currentRun === null) return null;
 
   const itemRecords = yield* threads
     .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["turnItems"], {
-      turnItemRunIds: [...liveRunIds],
+      turnItemRunIds: [currentRun.id],
     })
     .pipe(Effect.orElseSucceed(() => null));
   if (itemRecords === null) return null;
 
   const accessed: string[] = [];
   const declarations: Array<{ ordinal: number; files: ReadonlyArray<string> }> = [];
-  const inFlightCommandOrdinals: number[] = [];
+  const runningCommandOrdinals: number[] = [];
 
   for (const item of itemRecords.turnItems) {
-    if (item.runId === null || !liveRunIds.has(item.runId)) continue;
+    if (item.runId !== currentRun.id) continue;
     if (item.type === "file_change") {
       accessed.push(item.fileName);
       for (const change of item.changes ?? []) {
@@ -302,15 +322,15 @@ const currentRunFileOverlap = Effect.fn("BuildHintHandlers.currentRunFileOverlap
         if (item.viewedImagePath !== undefined) accessed.push(item.viewedImagePath);
         accessed.push(...toolInputFilePaths(item.input));
       }
-    } else if (item.type === "command_execution" && IN_FLIGHT_ITEM_STATUSES.has(item.status)) {
-      inFlightCommandOrdinals.push(item.ordinal);
+    } else if (item.type === "command_execution" && item.status === "running") {
+      runningCommandOrdinals.push(item.ordinal);
     }
   }
 
-  // A declared footprint alone is not file use; an in-flight command after it is the build.
+  // A declared footprint alone is not file use; a running command after it is the build.
   const activeFootprints: string[] = [];
   for (const declaration of declarations) {
-    if (inFlightCommandOrdinals.some((ordinal) => ordinal > declaration.ordinal)) {
+    if (runningCommandOrdinals.some((ordinal) => ordinal > declaration.ordinal)) {
       activeFootprints.push(...declaration.files);
     }
   }
@@ -366,8 +386,7 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
     if (entry.id === callerId) continue;
 
     const shell = yield* threads.getThreadShell(entry.id).pipe(Effect.orElseSucceed(() => null));
-    if (shell === null || shell.deletedAt !== null) continue;
-    if (!LIVE_HINT_STATUSES.has(shell.status)) continue;
+    if (shell === null || !isEligiblePeerShell(shell)) continue;
     if (yield* isCallerChild(shell, callerId)) continue;
 
     const candidates = yield* threadRootCandidates(shell);
