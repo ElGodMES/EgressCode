@@ -8478,6 +8478,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         if (lastErrorClass === "usage_limit") {
           assert.deepEqual(candidate, {
             id: sqlShell.id,
+            projectId: sqlShell.projectId,
+            modelSelection: sqlShell.modelSelection,
             status: sqlShell.status,
             lastErrorClass: sqlShell.lastErrorClass,
             usageLimitResetAt: sqlShell.usageLimitResetAt,
@@ -8652,6 +8654,37 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = NULL WHERE thread_id = ${threadId}`;
       const recoveryOptions = { now, autoResume: false, snooze: false };
+      assert.isDefined(
+        (yield* store.getLimitRecoveryCandidates(recoveryOptions)).find(
+          (row) => row.id === threadId,
+        ),
+      );
+      const choicePayload = encodeUnknownJsonString({
+        id: "limit-shell:choice-request",
+        nodeId: original.rootNodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "usage_limit_choice",
+        status: "pending",
+        responseCapability: { type: "message" },
+        createdAt: DateTime.formatIso(now),
+        resolvedAt: null,
+        usageLimitChoice: {
+          runId: original.id,
+          resetAt: limitItem.failure.resetAt,
+          limitedModelSelection: modelSelection,
+          alternates: [
+            {
+              selection: { instanceId: providerInstanceId, model: "gpt-5.5" },
+              label: "Codex · GPT-5.5",
+              description: "Switch to GPT-5.5.",
+            },
+          ],
+        },
+      });
+      yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
+        (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
+        VALUES ('limit-shell:choice-request', ${threadId}, ${original.rootNodeId}, 'usage_limit_choice', 'pending', ${DateTime.formatIso(now)}, ${choicePayload})`;
       assert.isUndefined(
         (yield* store.getLimitRecoveryCandidates(recoveryOptions)).find(
           (row) => row.id === threadId,
@@ -8679,6 +8712,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         now: reset,
       })).find((row) => row.id === threadId)!;
       assert.deepEqual(due.limitRecovery, recovery);
+      assert.strictEqual(due.pendingRuntimeRequest?.kind, "usage_limit_choice");
+      yield* sql`DELETE FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id = 'limit-shell:choice-request'`;
       yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
         (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
         VALUES ('limit-shell:pending-request', ${threadId}, ${original.rootNodeId}, 'approval', 'pending', ${DateTime.formatIso(now)}, '{}')`;

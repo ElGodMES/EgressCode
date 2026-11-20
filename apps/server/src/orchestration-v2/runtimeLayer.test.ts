@@ -1,6 +1,6 @@
 import { PullRequestProviderError } from "@egresscode/source-control-core/server/PullRequestProvider";
 import { SourceControlProviderKind } from "@egresscode/contracts";
-import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import { limitRecoveryCommand, usageLimitChoiceCommand } from "./UsageLimitRecoveryWorker.ts";
 import { createOrchestrationV2TurnItemVisibility } from "@egresscode/shared/orchestrationV2Timeline";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -22,6 +22,7 @@ import {
   RuntimeRequestId,
   TurnItemId,
   type ModelSelection,
+  OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type OrchestrationV2ShellSnapshot,
@@ -50,6 +51,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -103,6 +105,8 @@ import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import type * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
+
+const decodePublicOrchestrationV2CommandExit = Schema.decodeUnknownExit(OrchestrationV2Command);
 
 const layerPlatformTest = Layer.merge(
   Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
@@ -7202,6 +7206,58 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("stores and clears a thread's agent team override through metadata updates", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-layer-agent-team-thread");
+      const roles = [
+        { id: "coder", label: "Coder", prompt: "Team Coder brief." },
+        { id: "inspector", label: "Inspector", prompt: "Team Inspector brief." },
+      ];
+      const assignments = { coder: modelSelection };
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("runtime-layer-agent-team-create"),
+        threadId,
+        projectId: ProjectId.make("runtime-layer-agent-team-project"),
+        title: "Agent team override",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: "/tmp/runtime-layer-agent-team",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("runtime-layer-agent-team-set"),
+        threadId,
+        agentRoles: roles,
+        agentRoleAssignments: assignments,
+      });
+
+      const overridden = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(overridden.thread.agentRoles, roles);
+      assert.deepEqual(overridden.thread.agentRoleAssignments, assignments);
+
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("runtime-layer-agent-team-clear"),
+        threadId,
+        agentRoles: null,
+        agentRoleAssignments: null,
+        title: "Agent team cleared",
+      });
+
+      const cleared = yield* orchestrator.getThreadProjection(threadId);
+      assert.isNull(cleared.thread.agentRoles);
+      assert.isNull(cleared.thread.agentRoleAssignments);
+      assert.equal(cleared.thread.title, "Agent team cleared");
+    }),
+  );
+
   it.effect("keeps a pull request watch its agent started after asking to settle", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -12904,6 +12960,398 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       }
     }),
   );
+
+  it.effect(
+    "offers usage-limit choice internally, switches authoritatively on alternate, arms wait without chat turn, and validates invalid/stale answers",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const events = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const projectId = ProjectId.make("project:usage-limit-choice");
+        const modelSelection = {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        } satisfies ModelSelection;
+        const alternateSelection = {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.5",
+        } satisfies ModelSelection;
+        yield* seedProject({
+          projectId,
+          title: "Choice project",
+          workspaceRoot: process.cwd(),
+          defaultModelSelection: modelSelection,
+          createdAt: DateTime.formatIso(yield* DateTime.now),
+        });
+
+        const seedLimited = Effect.fnUntraced(function* (suffix: string) {
+          const threadId = ThreadId.make(`usage-limit-choice:${suffix}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`choice:create:${suffix}`),
+            threadId,
+            projectId,
+            title: `Choice ${suffix}`,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`choice:msg:${suffix}`),
+            threadId,
+            messageId: MessageId.make(`choice:msg:${suffix}`),
+            text: "Finish the task.",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          const run = before.runs[0]!;
+          const now = yield* DateTime.now;
+          const resetAt = DateTime.formatIso(DateTime.add(now, { minutes: 30 }));
+          yield* events.write({
+            commandId: CommandId.make(`choice:fail:${suffix}`),
+            events: [
+              {
+                id: EventId.make(`choice:run:${suffix}`),
+                type: "run.updated",
+                threadId,
+                occurredAt: now,
+                payload: { ...run, status: "failed", completedAt: now },
+              },
+              {
+                id: EventId.make(`choice:err:${suffix}`),
+                type: "turn-item.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`choice:err:${suffix}`),
+                  type: "error",
+                  threadId,
+                  runId: run.id,
+                  nodeId: run.rootNodeId,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 2,
+                  status: "failed",
+                  title: "Usage limit reached",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  failure: {
+                    class: "usage_limit",
+                    message: "Plan limit reached.",
+                    code: "usageLimitExceeded",
+                    retryable: null,
+                    resetAt,
+                  },
+                },
+              },
+            ],
+          });
+          return { threadId, run, now, resetAt };
+        });
+
+        // 1. Public WS command schema rejects internal thread.usage-limit-choice.offer.
+        const altSeed = yield* seedLimited("alternate");
+        const alternates = [
+          {
+            selection: alternateSelection,
+            label: "Codex Alternate · GPT-5.5",
+            description: "Switch to GPT-5.5.",
+          },
+        ] as const;
+
+        // Default settings (autoResume: false, snooze: false) still surface the unoffered candidate once.
+        const defaultCandidates = yield* projections.getLimitRecoveryCandidates({
+          now: altSeed.now,
+          autoResume: false,
+          snooze: false,
+        });
+        const altCandidate = defaultCandidates.find((row) => row.id === altSeed.threadId);
+        assert.isDefined(altCandidate);
+        const offer = usageLimitChoiceCommand(
+          altCandidate!,
+          alternates,
+          DateTime.toEpochMillis(altSeed.now),
+        );
+        assert.isNotNull(offer);
+        assert.equal(
+          decodePublicOrchestrationV2CommandExit(offer)._tag,
+          "Failure",
+          "thread.usage-limit-choice.offer must not be accepted as a public command",
+        );
+
+        yield* orchestrator.dispatch(offer!);
+
+        // After offering, default settings no longer loop on the thread, and live context + shell expose the card.
+        const afterOfferCandidates = yield* projections.getLimitRecoveryCandidates({
+          now: altSeed.now,
+          autoResume: false,
+          snooze: false,
+        });
+        assert.isUndefined(afterOfferCandidates.find((row) => row.id === altSeed.threadId));
+        const liveContext = yield* projections.getRuntimeRecoveryProjection(altSeed.threadId);
+        assert.equal(liveContext.runtimeRequests[0]?.kind, "usage_limit_choice");
+        assert.isTrue(
+          liveContext.turnItems.some(
+            (item) => item.type === "user_input_request" && item.requestId === offer!.requestId,
+          ),
+        );
+        const shellAfterOffer = (yield* orchestrator.getShellSnapshot()).threads.find(
+          (row) => row.id === altSeed.threadId,
+        );
+        assert.equal(shellAfterOffer?.pendingRuntimeRequest?.kind, "usage_limit_choice");
+        assert.isTrue(shellAfterOffer?.pendingRuntimeRequest?.userOnly);
+        assert.isFalse(shellAfterOffer?.pendingRuntimeRequest?.blocking);
+
+        // Invalid answers (out-of-range, non-numeric, leading zero, extra keys, attachments) fail without mutating.
+        const invalidPayloads: ReadonlyArray<
+          readonly [
+            string,
+            Pick<
+              Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }>,
+              "answers" | "attachmentsByQuestionId"
+            >,
+          ]
+        > = [
+          ["out-of-range", { answers: { model: "5" } }],
+          ["non-numeric", { answers: { model: "gpt-5.5" } }],
+          ["leading-zero", { answers: { model: "00" } }],
+          ["extra-key", { answers: { model: "0", extra: "1" } }],
+          [
+            "attachments",
+            {
+              answers: { model: "0" },
+              attachmentsByQuestionId: {
+                model: [
+                  {
+                    type: "image",
+                    id: createAttachmentId(altSeed.threadId)!,
+                    name: "img.png",
+                    mimeType: "image/png",
+                    sizeBytes: 4,
+                  },
+                ],
+              },
+            },
+          ],
+        ];
+        for (const [label, payload] of invalidPayloads) {
+          const invalid = yield* orchestrator
+            .dispatch({
+              type: "runtime-request.respond",
+              commandId: CommandId.make(`choice:invalid:${label}`),
+              threadId: altSeed.threadId,
+              requestId: offer!.requestId,
+              ...payload,
+            })
+            .pipe(Effect.exit);
+          assert.equal(invalid._tag, "Failure", `invalid response "${label}" must be rejected`);
+        }
+
+        // Selecting index "0" authoritatively uses choice.alternates[0].selection with user/server provenance.
+        yield* orchestrator.dispatch({
+          type: "runtime-request.respond",
+          commandId: CommandId.make("choice:pick:0"),
+          threadId: altSeed.threadId,
+          requestId: offer!.requestId,
+          answers: { model: "0" },
+        });
+        const afterPick = yield* orchestrator.getThreadProjection(altSeed.threadId);
+        assert.equal(afterPick.thread.modelSelection.instanceId, alternateSelection.instanceId);
+        assert.equal(afterPick.thread.modelSelection.model, alternateSelection.model);
+        assert.lengthOf(afterPick.runs, 2);
+        const continuationRun = afterPick.runs[1]!;
+        assert.equal(continuationRun.manualContinuationOfRunId, altSeed.run.id);
+        assert.equal(continuationRun.modelSelection.instanceId, alternateSelection.instanceId);
+        assert.equal(continuationRun.modelSelection.model, alternateSelection.model);
+        const continuationMessage = afterPick.messages.find(
+          (msg) => msg.id === continuationRun.userMessageId,
+        );
+        assert.equal(continuationMessage?.createdBy, "user");
+        assert.equal(continuationMessage?.creationSource, "server");
+        const answeredItem = afterPick.turnItems.find(
+          (item) => item.type === "user_input_request" && item.requestId === offer!.requestId,
+        );
+        assert.deepEqual(
+          answeredItem?.type === "user_input_request"
+            ? answeredItem.questionAnswer?.answers
+            : undefined,
+          { model: "Codex Alternate · GPT-5.5" },
+        );
+
+        // 2. Selecting "wait" emits NO chat turn and arms limitRecovery so reset auto-resumes.
+        const waitSeed = yield* seedLimited("wait");
+        const waitCandidate = (yield* projections.getLimitRecoveryCandidates({
+          now: waitSeed.now,
+          autoResume: false,
+          snooze: false,
+        })).find((row) => row.id === waitSeed.threadId)!;
+        const waitOffer = usageLimitChoiceCommand(
+          waitCandidate,
+          alternates,
+          DateTime.toEpochMillis(waitSeed.now),
+        )!;
+        yield* orchestrator.dispatch(waitOffer);
+        yield* orchestrator.dispatch({
+          type: "runtime-request.respond",
+          commandId: CommandId.make("choice:pick:wait"),
+          threadId: waitSeed.threadId,
+          requestId: waitOffer.requestId,
+          answers: { model: "wait" },
+        });
+        const afterWait = yield* orchestrator.getThreadProjection(waitSeed.threadId);
+        assert.lengthOf(afterWait.runs, 1, '"wait" must not emit a generic chat turn');
+        assert.lengthOf(afterWait.messages, 1);
+        assert.deepInclude(afterWait.thread.limitRecovery, {
+          runId: waitSeed.run.id,
+          resetAt: waitSeed.resetAt,
+          autoResume: true,
+        });
+        const waitItem = afterWait.turnItems.find(
+          (item) => item.type === "user_input_request" && item.requestId === waitOffer.requestId,
+        );
+        assert.deepEqual(
+          waitItem?.type === "user_input_request" ? waitItem.questionAnswer?.answers : undefined,
+          { model: "Wait for reset" },
+        );
+        const afterReset = DateTime.add(waitSeed.now, { minutes: 31 });
+        const dueCandidate = (yield* projections.getLimitRecoveryCandidates({
+          now: afterReset,
+          autoResume: false,
+          snooze: false,
+        })).find((row) => row.id === waitSeed.threadId);
+        assert.isDefined(dueCandidate);
+        const resumeCmd = limitRecoveryCommand(
+          dueCandidate!,
+          false,
+          DateTime.toEpochMillis(afterReset),
+        );
+        assert.equal(resumeCmd?.type, "message.dispatch");
+
+        // 3. Newer run expires pending choice card; archived thread rejects stale response; dismiss/snooze/auto-arm work.
+        const expireSeed = yield* seedLimited("expire");
+        const expireOffer = usageLimitChoiceCommand(
+          (yield* projections.getLimitRecoveryCandidates({
+            now: expireSeed.now,
+            autoResume: false,
+            snooze: false,
+          })).find((row) => row.id === expireSeed.threadId)!,
+          alternates,
+          DateTime.toEpochMillis(expireSeed.now),
+        )!;
+        yield* orchestrator.dispatch(expireOffer);
+        yield* orchestrator.dispatch({
+          type: "thread.snooze",
+          commandId: CommandId.make("choice:snooze:expire"),
+          threadId: expireSeed.threadId,
+          snoozedUntil: DateTime.formatIso(DateTime.add(expireSeed.now, { minutes: 10 })),
+        });
+        yield* orchestrator.autoArmLimitRecovery({
+          commandId: CommandId.make("choice:arm:expire"),
+          threadId: expireSeed.threadId,
+          limitRecovery: {
+            runId: expireSeed.run.id,
+            resetAt: expireSeed.resetAt,
+            autoResume: true,
+            snooze: false,
+          },
+        });
+        const resetDue = (yield* projections.getLimitRecoveryCandidates({
+          now: DateTime.add(expireSeed.now, { minutes: 31 }),
+          autoResume: true,
+          snooze: false,
+        })).find((row) => row.id === expireSeed.threadId);
+        assert.isDefined(resetDue);
+        assert.equal(resetDue?.pendingRuntimeRequest?.kind, "usage_limit_choice");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("choice:newer-msg:expire"),
+          threadId: expireSeed.threadId,
+          messageId: MessageId.make("choice:newer-msg:expire"),
+          text: "Do something else.",
+          attachments: [],
+          dispatchMode: { type: "defer_start" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const afterExpire = yield* orchestrator.getThreadProjection(expireSeed.threadId);
+        const expiredReq = afterExpire.runtimeRequests.find((r) => r.id === expireOffer.requestId);
+        assert.equal(expiredReq?.status, "expired");
+        const staleRespond = yield* orchestrator
+          .dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make("choice:stale-after-expire"),
+            threadId: expireSeed.threadId,
+            requestId: expireOffer.requestId,
+            answers: { model: "0" },
+          })
+          .pipe(Effect.exit);
+        assert.equal(staleRespond._tag, "Failure");
+
+        // Archived thread rejects answering even while request is pending; dismiss works cleanly.
+        const archiveSeed = yield* seedLimited("archive");
+        const archiveOffer = usageLimitChoiceCommand(
+          (yield* projections.getLimitRecoveryCandidates({
+            now: archiveSeed.now,
+            autoResume: false,
+            snooze: false,
+          })).find((row) => row.id === archiveSeed.threadId)!,
+          alternates,
+          DateTime.toEpochMillis(archiveSeed.now),
+        )!;
+        yield* orchestrator.dispatch(archiveOffer);
+        yield* orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("choice:archive"),
+          threadId: archiveSeed.threadId,
+        });
+        const archivedWait = yield* orchestrator
+          .dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make("choice:archived-wait"),
+            threadId: archiveSeed.threadId,
+            requestId: archiveOffer.requestId,
+            answers: { model: "wait" },
+          })
+          .pipe(Effect.exit);
+        assert.equal(archivedWait._tag, "Failure");
+
+        const dismissSeed = yield* seedLimited("dismiss");
+        const dismissOffer = usageLimitChoiceCommand(
+          (yield* projections.getLimitRecoveryCandidates({
+            now: dismissSeed.now,
+            autoResume: false,
+            snooze: false,
+          })).find((row) => row.id === dismissSeed.threadId)!,
+          alternates,
+          DateTime.toEpochMillis(dismissSeed.now),
+        )!;
+        yield* orchestrator.dispatch(dismissOffer);
+        yield* orchestrator.dispatch({
+          type: "thread.user-input.dismiss",
+          commandId: CommandId.make("choice:dismiss"),
+          threadId: dismissSeed.threadId,
+          requestId: dismissOffer.requestId,
+        });
+        const afterDismiss = yield* orchestrator.getThreadProjection(dismissSeed.threadId);
+        assert.equal(
+          afterDismiss.runtimeRequests.find((r) => r.id === dismissOffer.requestId)?.decision,
+          "cancel",
+        );
+        assert.lengthOf(afterDismiss.runs, 1);
+      }),
+  );
 });
 
 const queueResumeDisabledInstanceProjectId = ProjectId.make(
@@ -13028,6 +13476,232 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
             resumedQueuedRun?.queueHeld,
             "a refused resume re-holds the queue instead of leaving it looking resumable",
           );
+        }),
+    );
+
+    it.effect(
+      "rejects a usage-limit choice alternate whose provider instance is disabled for the project",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const events = yield* EventSink.EventSinkV2;
+          const threadId = ThreadId.make("usage-limit-choice-disabled-alt-thread");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: queueResumeDisabledInstanceProjectId,
+            title: "Disabled alternate choice",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5.4",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:msg`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:msg`),
+            text: "Start turn.",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          const run = before.runs[0]!;
+          const now = yield* DateTime.now;
+          const resetAt = DateTime.formatIso(DateTime.add(now, { minutes: 30 }));
+          yield* events.write({
+            commandId: CommandId.make(`${threadId}:fail`),
+            events: [
+              {
+                id: EventId.make(`${threadId}:run-failed`),
+                type: "run.updated",
+                threadId,
+                occurredAt: now,
+                payload: { ...run, status: "failed", completedAt: now },
+              },
+              {
+                id: EventId.make(`${threadId}:err`),
+                type: "turn-item.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`${threadId}:err`),
+                  type: "error",
+                  threadId,
+                  runId: run.id,
+                  nodeId: run.rootNodeId,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 2,
+                  status: "failed",
+                  title: "Usage limit reached",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  failure: {
+                    class: "usage_limit",
+                    message: "Plan limit reached.",
+                    code: "usageLimitExceeded",
+                    retryable: null,
+                    resetAt,
+                  },
+                },
+              },
+            ],
+          });
+          const requestId = RuntimeRequestId.make(`${threadId}:choice`);
+          yield* orchestrator.dispatch({
+            type: "thread.usage-limit-choice.offer",
+            commandId: CommandId.make(`${threadId}:offer`),
+            threadId,
+            requestId,
+            runId: run.id,
+            resetAt,
+            alternates: [
+              {
+                selection: { instanceId: alternateInstanceId, model: "gpt-5.5" },
+                label: "Codex Alternate · GPT-5.5",
+                description: "Disabled alternate.",
+              },
+            ],
+          });
+          const rejected = yield* orchestrator
+            .dispatch({
+              type: "runtime-request.respond",
+              commandId: CommandId.make(`${threadId}:pick-disabled`),
+              threadId,
+              requestId,
+              answers: { model: "0" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(rejected._tag, "OrchestratorDispatchError");
+          assert.equal(rejected.cause, "The provider for this project is disabled.");
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(after.runtimeRequests.find((r) => r.id === requestId)?.status, "pending");
+          assert.lengthOf(after.runs, 1);
+
+          // On a project where the alternate provider instance is enabled, cross-instance switching succeeds.
+          const enabledProjectId = ProjectId.make("project:usage-limit-choice-enabled-alt");
+          yield* seedProject({
+            projectId: enabledProjectId,
+            title: "Enabled alternate choice project",
+            workspaceRoot: process.cwd(),
+            defaultModelSelection: modelSelection,
+            createdAt: DateTime.formatIso(yield* DateTime.now),
+          });
+          const enabledThreadId = ThreadId.make("usage-limit-choice-enabled-alt-thread");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`${enabledThreadId}:create`),
+            threadId: enabledThreadId,
+            projectId: enabledProjectId,
+            title: "Enabled alternate choice",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5.4",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${enabledThreadId}:msg`),
+            threadId: enabledThreadId,
+            messageId: MessageId.make(`${enabledThreadId}:msg`),
+            text: "Start turn.",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const enabledBefore = yield* orchestrator.getThreadProjection(enabledThreadId);
+          const enabledRun = enabledBefore.runs[0]!;
+          yield* events.write({
+            commandId: CommandId.make(`${enabledThreadId}:fail`),
+            events: [
+              {
+                id: EventId.make(`${enabledThreadId}:run-failed`),
+                type: "run.updated",
+                threadId: enabledThreadId,
+                occurredAt: now,
+                payload: { ...enabledRun, status: "failed", completedAt: now },
+              },
+              {
+                id: EventId.make(`${enabledThreadId}:err`),
+                type: "turn-item.updated",
+                threadId: enabledThreadId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`${enabledThreadId}:err`),
+                  type: "error",
+                  threadId: enabledThreadId,
+                  runId: enabledRun.id,
+                  nodeId: enabledRun.rootNodeId,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 2,
+                  status: "failed",
+                  title: "Usage limit reached",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  failure: {
+                    class: "usage_limit",
+                    message: "Plan limit reached.",
+                    code: "usageLimitExceeded",
+                    retryable: null,
+                    resetAt,
+                  },
+                },
+              },
+            ],
+          });
+          const enabledRequestId = RuntimeRequestId.make(`${enabledThreadId}:choice`);
+          yield* orchestrator.dispatch({
+            type: "thread.usage-limit-choice.offer",
+            commandId: CommandId.make(`${enabledThreadId}:offer`),
+            threadId: enabledThreadId,
+            requestId: enabledRequestId,
+            runId: enabledRun.id,
+            resetAt,
+            alternates: [
+              {
+                selection: { instanceId: alternateInstanceId, model: "gpt-5.5" },
+                label: "Codex Alternate · GPT-5.5",
+                description: "Enabled alternate.",
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make(`${enabledThreadId}:pick-enabled`),
+            threadId: enabledThreadId,
+            requestId: enabledRequestId,
+            answers: { model: "0" },
+          });
+          const enabledAfter = yield* orchestrator.getThreadProjection(enabledThreadId);
+          assert.equal(enabledAfter.thread.providerInstanceId, alternateInstanceId);
+          assert.equal(enabledAfter.thread.modelSelection.instanceId, alternateInstanceId);
+          assert.equal(enabledAfter.thread.modelSelection.model, "gpt-5.5");
+          assert.lengthOf(enabledAfter.runs, 2);
+          assert.equal(enabledAfter.runs[1]?.providerInstanceId, alternateInstanceId);
         }),
     );
   },

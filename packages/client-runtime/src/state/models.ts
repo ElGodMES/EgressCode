@@ -323,11 +323,15 @@ export function presentThreadShell(
     hasPendingApprovals:
       thread.pendingRuntimeRequest !== null &&
       thread.pendingRuntimeRequest.kind !== "user_input" &&
+      thread.pendingRuntimeRequest.kind !== "usage_limit_choice" &&
       thread.pendingRuntimeRequest.kind !== "auth_refresh",
     // Async questions count too, so a thread with any open question leaves Working.
-    hasPendingUserInput: thread.pendingRuntimeRequest?.kind === "user_input",
+    hasPendingUserInput:
+      thread.pendingRuntimeRequest?.kind === "user_input" ||
+      thread.pendingRuntimeRequest?.kind === "usage_limit_choice",
     pendingUserInputAt:
-      thread.pendingRuntimeRequest?.kind === "user_input"
+      thread.pendingRuntimeRequest?.kind === "user_input" ||
+      thread.pendingRuntimeRequest?.kind === "usage_limit_choice"
         ? iso(thread.pendingRuntimeRequest.createdAt)
         : null,
     pendingSubagentRequest,

@@ -52,7 +52,7 @@ export function sendToTeamDisabledTooltip(
   noRoles: boolean,
 ): string | null {
   if (noRoles) {
-    return "Assign roles in Project settings → Agent team";
+    return "Assign roles in Settings → Agent team";
   }
   if (reason === null) {
     return null;

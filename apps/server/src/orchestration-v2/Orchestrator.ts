@@ -57,12 +57,15 @@ import {
   type OrchestrationV2ModelSwitch,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
+  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2UsageLimitAlternate,
+  type OrchestrationV2UserInputQuestion,
   latestProviderTurnForAttempt,
   parseGoalCommand,
   orchestrationV2RunWorkStartedAt,
@@ -679,6 +682,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "runtime-request.respond":
     case "runtime-request.delivery.fail":
     case "thread.user-input.dismiss":
+    case "thread.usage-limit-choice.offer":
     case "checkpoint.rollback":
     case "checkpoint.rollback.fail":
     case "thread.background-work.settle":
@@ -4380,7 +4384,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (request) => request.status === "pending",
       );
       const blockingRequestExists = pendingRequests.some(
-        (request) => request.kind !== "user_input" || request.responseCapability.type !== "message",
+        (request) =>
+          (request.kind !== "user_input" && request.kind !== "usage_limit_choice") ||
+          request.responseCapability.type !== "message",
       );
       const blocker = blockingRequestExists
         ? "is waiting on an approval or question. Answer it before settling."
@@ -4555,7 +4561,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failure?.class !== "usage_limit" ||
         failure.resetAt !== command.limitRecovery.resetAt ||
         resetMs <= DateTime.toEpochMillis(run.completedAt ?? run.requestedAt) ||
-        projection.runtimeRequests.some((request) => request.status === "pending")
+        projection.runtimeRequests.some(
+          (request) => request.status === "pending" && request.kind !== "usage_limit_choice",
+        )
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -4597,7 +4605,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       if (
         projection.runtimeRequests.some(
-          (request) => request.status === "pending" && request.kind !== "user_input",
+          (request) =>
+            request.status === "pending" &&
+            request.kind !== "user_input" &&
+            request.kind !== "usage_limit_choice",
         )
       ) {
         return yield* new OrchestratorDispatchError({
@@ -4850,6 +4861,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 : {}),
             ...(command.branch === undefined ? {} : { branch: command.branch }),
             ...(command.worktreePath === undefined ? {} : { worktreePath: command.worktreePath }),
+            ...(command.agentRoles === undefined ? {} : { agentRoles: command.agentRoles }),
+            ...(command.agentRoleAssignments === undefined
+              ? {}
+              : { agentRoleAssignments: command.agentRoleAssignments }),
             ...(command.linkedPullRequest === undefined
               ? {}
               : {
@@ -6795,6 +6810,74 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ]);
   });
 
+  /** A newer run answers the usage-limit question, so an unanswered card expires with it. */
+  const expireUsageLimitChoiceRequests = Effect.fnUntraced(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    projection: Pick<OrchestrationV2ThreadProjection, "nodes" | "runtimeRequests" | "turnItems">,
+    now: DateTime.Utc,
+  ) {
+    const emitEvent = emit(events, command);
+    for (const request of projection.runtimeRequests) {
+      if (request.status !== "pending" || request.kind !== "usage_limit_choice") continue;
+      // A filtered projection keeps only recent runs; the card lives on the blocked run.
+      let node = projection.nodes.find((candidate) => candidate.id === request.nodeId);
+      let item = projection.turnItems.find(
+        (candidate) =>
+          candidate.type === "user_input_request" && candidate.requestId === request.id,
+      );
+      if (node === undefined || item === undefined) {
+        const fallback = yield* projectionStore
+          .getThreadRecords(command.threadId, ["nodes", "turnItems"], {
+            nodeIds: [request.nodeId],
+            turnItemTypes: ["user_input_request"],
+          })
+          .pipe(mapDispatchError(command));
+        node ??= fallback.nodes.find((candidate) => candidate.id === request.nodeId);
+        item ??= fallback.turnItems.find(
+          (candidate) =>
+            candidate.type === "user_input_request" && candidate.requestId === request.id,
+        );
+      }
+      yield* emitEvent({
+        type: "runtime-request.updated",
+        threadId: command.threadId,
+        ...(node?.runId == null ? {} : { runId: node.runId }),
+        nodeId: request.nodeId,
+        occurredAt: now,
+        payload: {
+          ...request,
+          status: "expired",
+          resolvedAt: now,
+          responseCapability: {
+            type: "not_resumable",
+            reason: "A newer run superseded this model choice.",
+          },
+        },
+      });
+      if (node !== undefined) {
+        yield* emitEvent({
+          type: "node.updated",
+          threadId: command.threadId,
+          ...(node.runId === null ? {} : { runId: node.runId }),
+          nodeId: node.id,
+          occurredAt: now,
+          payload: { ...node, status: "cancelled", completedAt: now },
+        });
+      }
+      if (item !== undefined) {
+        yield* emitEvent({
+          type: "turn-item.updated",
+          threadId: command.threadId,
+          ...(item.runId === null ? {} : { runId: item.runId }),
+          ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+          occurredAt: now,
+          payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+        });
+      }
+    }
+  });
+
   // Providers own native subagent conversations; messages cannot target them, and adapters ask questions on the parent.
   const refuseNativeSubagentMessage = Effect.fnUntraced(function* (
     command: Pick<OrchestrationV2Command, "commandId"> & { readonly threadId: ThreadId },
@@ -6901,7 +6984,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         latestExecutedRun(projection.runs)?.id !== source.id ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
-        projection.runtimeRequests.some((request) => request.status === "pending")
+        projection.runtimeRequests.some(
+          (request) => request.status === "pending" && request.kind !== "usage_limit_choice",
+        )
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -6928,7 +7013,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.deletedAt !== null ||
         projection.thread.settledOverride === "settled" ||
         projection.thread.providerInstanceId !== run.providerInstanceId ||
-        projection.runtimeRequests.some((request) => request.status === "pending") ||
+        projection.runtimeRequests.some(
+          (request) => request.status === "pending" && request.kind !== "usage_limit_choice",
+        ) ||
         (projection.thread.snoozedUntil != null &&
           DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now))
       ) {
@@ -7849,6 +7936,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: run,
       });
+      yield* expireUsageLimitChoiceRequests(command, events, projection, now);
       if (steerFollowUpQueuePosition !== undefined) {
         for (const queued of projection.runs) {
           if (
@@ -8331,6 +8419,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: run,
       });
+      yield* expireUsageLimitChoiceRequests(command, events, projection, now);
       yield* completeSourcePlan(now);
       yield* emitEvent({
         type: "run-attempt.created",
@@ -9341,6 +9430,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: run,
     });
+    yield* expireUsageLimitChoiceRequests(command, events, projection, now);
     yield* completeSourcePlan(now);
     yield* emitEvent({
       type: "run-attempt.created",
@@ -10932,7 +11022,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       let answers = command.answers;
-      if (runtimeRequest.kind === "user_input" && answers !== undefined) {
+      if (
+        (runtimeRequest.kind === "user_input" || runtimeRequest.kind === "usage_limit_choice") &&
+        answers !== undefined
+      ) {
         const decoded = yield* decodeUserInputAnswers(answers).pipe(mapDispatchError(command));
         answers = Object.fromEntries(
           Object.entries(decoded).map(([questionId, answer]) => [
@@ -10948,6 +11041,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? ("cancelled" as const)
           : ("completed" as const);
       const replies: string[] = [];
+      let usageLimitChoiceState:
+        | {
+            readonly choice: NonNullable<OrchestrationV2RuntimeRequest["usageLimitChoice"]>;
+            readonly questionId: string;
+            readonly alternate: OrchestrationV2UsageLimitAlternate | undefined;
+            readonly thread: OrchestrationV2AppThread;
+            readonly snoozeLimitedThreads: boolean;
+          }
+        | undefined;
       if (
         runtimeRequest.responseCapability.type === "message" &&
         resolvedNodeStatus !== "cancelled"
@@ -10959,57 +11061,129 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: "The question for this request was not found.",
           });
         }
-        const thread = yield* projectionStore
-          .getThread(command.threadId)
-          .pipe(mapDispatchError(command));
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-        if (
-          !resolveProjectProviderInstanceEnabled(
-            settings,
-            thread.projectId,
-            thread.providerInstanceId,
-          )
-        ) {
-          return yield* new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: "The provider for this project is disabled.",
+        if (runtimeRequest.kind === "usage_limit_choice") {
+          const choice = runtimeRequest.usageLimitChoice;
+          const questionId = approvalTurnItem.questions[0]?.id;
+          const answerKeys = Object.keys(answers ?? {});
+          const hasAttachments = Object.values(command.attachmentsByQuestionId ?? {}).some(
+            (attachments) => attachments.length > 0,
+          );
+          const answer = questionId === undefined ? undefined : answers?.[questionId];
+          const alternate =
+            choice !== undefined && typeof answer === "string" && /^(0|[1-9]\d*)$/.test(answer)
+              ? choice.alternates[Number(answer)]
+              : undefined;
+          if (
+            choice === undefined ||
+            questionId === undefined ||
+            hasAttachments ||
+            answerKeys.length !== 1 ||
+            answerKeys[0] !== questionId ||
+            (answer !== "wait" && alternate === undefined)
+          ) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "Choose one of the offered options before sending.",
+            });
+          }
+          const choiceProjection = yield* loadProjectionForCommand(command, ["runs", "turnItems"], {
+            turnItemTypes: ["error"],
           });
-        }
-        const questionIds = new Set(approvalTurnItem.questions.map((question) => question.id));
-        if (
-          !Object.entries(answers ?? {}).every(
-            ([questionId, answer]) =>
-              questionIds.has(questionId) || isMessageQuestionAnswer(answer),
-          )
-        ) {
-          return yield* new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: "Answer each question before sending.",
-          });
-        }
-        for (const question of approvalTurnItem.questions) {
-          const answer = answers?.[question.id];
-          const answered = isMessageQuestionAnswer(answer);
-          // Clients send "" for a skipped optional question, such as an attachment-only answer.
-          if (!answered && question.required === false) continue;
-          if (!answered) {
+          const blockedRun = usageLimitBlockedRun(
+            choiceProjection.runs,
+            choiceProjection.turnItems,
+            null,
+          );
+          const failure = latestRootProviderFailure(blockedRun, choiceProjection.turnItems);
+          if (
+            choiceProjection.thread.archivedAt !== null ||
+            choiceProjection.thread.deletedAt !== null ||
+            blockedRun?.id !== choice.runId ||
+            failure?.class !== "usage_limit" ||
+            failure.resetAt !== choice.resetAt ||
+            (yield* stopReachedRun(command, command.threadId, blockedRun.id))
+          ) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "This thread can no longer be resumed from that run.",
+            });
+          }
+          if (
+            alternate !== undefined &&
+            !resolveProjectProviderInstanceEnabled(
+              settings,
+              choiceProjection.thread.projectId,
+              alternate.selection.instanceId,
+            )
+          ) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "The provider for this project is disabled.",
+            });
+          }
+          usageLimitChoiceState = {
+            choice,
+            questionId,
+            alternate,
+            thread: choiceProjection.thread,
+            snoozeLimitedThreads: settings.snoozeLimitedThreads,
+          };
+        } else {
+          const thread = yield* projectionStore
+            .getThread(command.threadId)
+            .pipe(mapDispatchError(command));
+          if (
+            !resolveProjectProviderInstanceEnabled(
+              settings,
+              thread.projectId,
+              thread.providerInstanceId,
+            )
+          ) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "The provider for this project is disabled.",
+            });
+          }
+          const questionIds = new Set(approvalTurnItem.questions.map((question) => question.id));
+          if (
+            !Object.entries(answers ?? {}).every(
+              ([questionId, answer]) =>
+                questionIds.has(questionId) || isMessageQuestionAnswer(answer),
+            )
+          ) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,
               commandType: command.type,
               cause: "Answer each question before sending.",
             });
           }
-          const text = typeof answer === "string" ? answer : answer.join(", ");
-          replies.push(`${question.question}\n${text.trim()}`);
-        }
-        if (replies.length === 0) {
-          return yield* new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: "Enter an answer before sending.",
-          });
+          for (const question of approvalTurnItem.questions) {
+            const answer = answers?.[question.id];
+            const answered = isMessageQuestionAnswer(answer);
+            // Clients send "" for a skipped optional question, such as an attachment-only answer.
+            if (!answered && question.required === false) continue;
+            if (!answered) {
+              return yield* new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: "Answer each question before sending.",
+              });
+            }
+            const text = typeof answer === "string" ? answer : answer.join(", ");
+            replies.push(`${question.question}\n${text.trim()}`);
+          }
+          if (replies.length === 0) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "Enter an answer before sending.",
+            });
+          }
         }
       }
 
@@ -11122,6 +11296,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
 
       if (approvalTurnItem !== undefined) {
+        const displayedAnswers =
+          usageLimitChoiceState === undefined
+            ? answers
+            : {
+                [usageLimitChoiceState.questionId]:
+                  usageLimitChoiceState.alternate === undefined
+                    ? "Wait for reset"
+                    : usageLimitChoiceState.alternate.label,
+              };
         yield* emitEvent({
           type: "turn-item.updated",
           threadId: command.threadId,
@@ -11136,11 +11319,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           occurredAt: now,
           payload: {
             ...approvalTurnItem,
-            ...(approvalTurnItem.type === "user_input_request" && answers !== undefined
+            ...(approvalTurnItem.type === "user_input_request" && displayedAnswers !== undefined
               ? {
                   questionAnswer: {
                     requestId: command.requestId,
-                    answers,
+                    answers: displayedAnswers,
                     attachmentsByQuestionId: command.attachmentsByQuestionId ?? {},
                     questionTextById: Object.fromEntries(
                       approvalTurnItem.questions.map((question) => [
@@ -11159,6 +11342,65 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       if (runtimeRequest.responseCapability.type === "message") {
         if (resolvedNodeStatus === "cancelled") return;
+        if (usageLimitChoiceState !== undefined) {
+          const { choice, alternate, thread, snoozeLimitedThreads } = usageLimitChoiceState;
+          if (alternate === undefined) {
+            const existingRecovery =
+              thread.limitRecovery?.runId === choice.runId &&
+              thread.limitRecovery?.resetAt === choice.resetAt
+                ? thread.limitRecovery
+                : null;
+            if (thread.settledOverride !== "settled" && existingRecovery?.autoResume !== true) {
+              const resetMs = Date.parse(choice.resetAt);
+              const shouldSnooze =
+                (existingRecovery?.snooze ?? snoozeLimitedThreads) &&
+                Number.isFinite(resetMs) &&
+                resetMs > DateTime.toEpochMillis(now);
+              yield* emitEvent({
+                type: "thread.metadata-updated",
+                threadId: command.threadId,
+                occurredAt: now,
+                payload: {
+                  ...thread,
+                  limitRecovery: {
+                    runId: choice.runId,
+                    resetAt: choice.resetAt,
+                    autoResume: true,
+                    snooze: shouldSnooze,
+                    requestId: command.commandId,
+                  },
+                  ...(shouldSnooze &&
+                  (thread.snoozedUntil == null ||
+                    DateTime.toEpochMillis(thread.snoozedUntil) !== resetMs)
+                    ? {
+                        snoozedUntil: DateTime.makeUnsafe(choice.resetAt),
+                        snoozedAt: now,
+                      }
+                    : {}),
+                  updatedAt: now,
+                },
+              });
+            }
+            return;
+          }
+          const continuation = {
+            type: "message.dispatch" as const,
+            commandId: command.commandId,
+            threadId: command.threadId,
+            messageId: MessageId.make(`usage-limit-choice:${command.requestId}`),
+            text: "",
+            attachments: [],
+            createdBy: "user" as const,
+            creationSource: "server" as const,
+            modelSelection: alternate.selection,
+            manualContinuationOfRunId: choice.runId,
+            dispatchMode: { type: "start_immediately" as const },
+          };
+          yield* dispatchMessage(continuation, events, effects);
+          return yield* recordSubagentFollowup(continuation, events).pipe(
+            mapDispatchError(continuation),
+          );
+        }
         let dispatchMode: Extract<
           OrchestrationV2Command,
           { type: "message.dispatch" }
@@ -11319,7 +11561,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "This question has already been answered.",
         });
       }
-      if (request.kind !== "user_input" || request.responseCapability.type !== "message") {
+      if (
+        (request.kind !== "user_input" && request.kind !== "usage_limit_choice") ||
+        request.responseCapability.type !== "message"
+      ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -11339,6 +11584,150 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     },
   );
+
+  const dispatchThreadUsageLimitChoiceOffer = Effect.fn(
+    "Orchestrator.dispatchThreadUsageLimitChoiceOffer",
+  )(function* (
+    command: Extract<
+      OrchestrationV2InternalCommand,
+      { readonly type: "thread.usage-limit-choice.offer" }
+    >,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const projection = yield* loadProjectionForCommand(
+      command,
+      ["runs", "runtimeRequests", "turnItems"],
+      { turnItemTypes: ["error", "user_input_request"] },
+    );
+    const now = yield* DateTime.now;
+    const emitEvent = emit(events, command);
+    const run = usageLimitBlockedRun(projection.runs, projection.turnItems, null);
+    const failure = latestRootProviderFailure(run, projection.turnItems);
+    const resetMs = Date.parse(command.resetAt);
+    // A stale offer, like a stale arm, acknowledges itself so the sweep can re-offer if it applies.
+    if (
+      run?.id !== command.runId ||
+      run.rootNodeId === null ||
+      failure?.class !== "usage_limit" ||
+      failure.resetAt !== command.resetAt ||
+      !Number.isFinite(resetMs) ||
+      resetMs <= DateTime.toEpochMillis(run.completedAt ?? run.requestedAt) ||
+      resetMs <= DateTime.toEpochMillis(now) ||
+      (yield* stopReachedRun(command, command.threadId, run.id)) ||
+      projection.thread.archivedAt !== null ||
+      projection.thread.deletedAt !== null ||
+      projection.thread.settledOverride === "settled" ||
+      projection.runtimeRequests.some((request) => request.status === "pending")
+    ) {
+      yield* emitEvent({
+        type: "thread.metadata-updated",
+        threadId: command.threadId,
+        occurredAt: now,
+        payload: projection.thread,
+      });
+      return;
+    }
+    const rootNodeId = run.rootNodeId;
+    const nodeId = idAllocator.derive.approvalNode({ requestId: command.requestId });
+    const questions = [
+      {
+        id: "model",
+        header: "Usage limit",
+        question: `${run.modelSelection.model} hit its usage limit and resets at ${command.resetAt}. Choose how to continue:`,
+        options: [
+          ...command.alternates.map((alternate, index) => ({
+            label: alternate.label,
+            description: alternate.description,
+            value: `${index}`,
+          })),
+          {
+            label: "Wait for reset",
+            description: `Resume ${run.modelSelection.model} automatically when the limit resets.`,
+            value: "wait",
+          },
+        ],
+        allowCustomAnswer: false,
+      },
+    ] satisfies ReadonlyArray<OrchestrationV2UserInputQuestion>;
+    const node: OrchestrationV2ExecutionNode = {
+      id: nodeId,
+      threadId: command.threadId,
+      runId: run.id,
+      parentNodeId: rootNodeId,
+      rootNodeId,
+      kind: "user_input_request",
+      status: "waiting",
+      countsForRun: false,
+      providerThreadId: run.providerThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      runtimeRequestId: command.requestId,
+      checkpointScopeId: null,
+      startedAt: now,
+      completedAt: null,
+    };
+    const request: OrchestrationV2RuntimeRequest = {
+      id: command.requestId,
+      nodeId,
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "usage_limit_choice",
+      status: "pending",
+      responseCapability: { type: "message" },
+      createdAt: now,
+      resolvedAt: null,
+      usageLimitChoice: {
+        runId: run.id,
+        resetAt: command.resetAt,
+        limitedModelSelection: run.modelSelection,
+        alternates: command.alternates,
+      },
+    };
+    const turnItem: OrchestrationV2TurnItem = {
+      id: idAllocator.derive.approvalTurnItem({ requestId: command.requestId }),
+      threadId: command.threadId,
+      runId: run.id,
+      nodeId,
+      providerThreadId: run.providerThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: yield* nextTurnItemOrdinal(projection),
+      status: "waiting",
+      title: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+      type: "user_input_request",
+      requestId: command.requestId,
+      questions,
+      responseMode: "message",
+    };
+    yield* emitEvent({
+      type: "node.updated",
+      threadId: command.threadId,
+      runId: run.id,
+      nodeId,
+      occurredAt: now,
+      payload: node,
+    });
+    yield* emitEvent({
+      type: "runtime-request.updated",
+      threadId: command.threadId,
+      runId: run.id,
+      nodeId,
+      occurredAt: now,
+      payload: request,
+    });
+    yield* emitEvent({
+      type: "turn-item.updated",
+      threadId: command.threadId,
+      runId: run.id,
+      nodeId,
+      occurredAt: now,
+      payload: turnItem,
+    });
+  });
 
   const dispatchQueuedMessagePromoteToSteer = Effect.fn(
     "Orchestrator.dispatchQueuedMessagePromoteToSteer",
@@ -11872,7 +12261,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
 
   const loadProjectionForCommand = <K extends ProjectionRecordField>(
-    command: OrchestrationV2Command,
+    command: OrchestrationV2ServerCommand,
     fields: ReadonlyArray<K>,
     filter?: ProjectionRecordFilter,
   ) =>
@@ -15238,6 +15627,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "thread.user-input.dismiss":
         yield* dispatchThreadUserInputDismiss(command, events, effects);
+        break;
+      case "thread.usage-limit-choice.offer":
+        yield* dispatchThreadUsageLimitChoiceOffer(command, events);
         break;
       case "subagent.stop":
         yield* dispatchSubagentStop(command, events, effects);

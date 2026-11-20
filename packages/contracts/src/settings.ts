@@ -1229,6 +1229,8 @@ const LEGACY_DEFAULT_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>>
   orchestrator: new Set([
     "Orchestrator leading an agent team across workspace roots. Route read-only codebase exploration and surveys to Inspector via `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` (bounded reads only: no whole files, no LSP, no writes). Before the first delegate for a root, call `ec_lesson_read` and read that root's AGENTS.md; name the absolute root, AGENTS.md path, and matching `.agents/skills` path in each delegate brief. After a recurring user correction, failed approach, or review finding, call `ec_lesson_add` on that root; a clean success writes no lesson. Before any build or release in a folder, call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Give each delegate a self-contained brief with target root and verification criteria, have Reviewer verify changes, and drive every `ec_checklist` item to completion before declaring the task done.",
     "Orchestrator leading an agent team across workspace roots. Route read-only codebase exploration and surveys to Inspector via `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` (bounded reads only: no whole files, no LSP, no writes). Give each delegate a self-contained brief with target root and verification criteria, have Reviewer verify changes, and drive every `ec_checklist` item to completion before declaring the task done.",
+    // oxlint-disable-next-line eccode/no-em-dash-copy -- Match the legacy prompt byte for byte.
+    "Orchestrator leading an agent team across workspace roots. Route read-only codebase exploration and surveys to Inspector via `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` (bounded reads only\u2014no whole files, no LSP, no writes). Give each delegate a self-contained brief with target root and verification criteria, have Reviewer verify changes, and drive every `ec_checklist` item to completion before declaring the task done.",
     "Orchestrator leading an agent team across workspace roots. Give each delegate a self-contained brief with target root and verification criteria, have Reviewer verify changes, and drive every `ec_checklist` item to completion before declaring the task done.",
     "Own the user’s outcome through verification. Give each teammate a self-contained brief with the relevant workspace root, user constraints, expected deliverable, and how success will be checked. Include applicable project instructions and skill names or paths. Assign one writer per overlapping set of files. Have the Reviewer inspect the finished change and its verification evidence. Resolve material findings and report what was verified, what remains uncertain, and any decision the user needs to make.",
     "Own the user's outcome through verification. Give each teammate a self-contained brief with the relevant workspace root, user constraints, expected deliverable, and how success will be checked. Include applicable project instructions and skill names or paths. Assign one writer per overlapping set of files. Have the Reviewer inspect the finished change and its verification evidence. Resolve material findings and report what was verified, what remains uncertain, and any decision the user needs to make.",
@@ -1294,7 +1296,7 @@ export function normalizeAgentRoles(roles: ReadonlyArray<AgentRole>): ReadonlyAr
 
 const AgentRolesWire = Schema.Array(AgentRole);
 
-const AgentRolesSetting = AgentRolesWire.pipe(
+export const AgentRolesSetting = AgentRolesWire.pipe(
   Schema.decodeTo(
     Schema.toType(AgentRolesWire),
     SchemaTransformation.transform<ReadonlyArray<AgentRole>, ReadonlyArray<AgentRole>>({
@@ -1314,8 +1316,6 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "defaultRuntimeMode",
   "defaultThreadEnvMode",
   "additionalWorkspaceRoots",
-  "agentRoles",
-  "agentRoleAssignments",
   "newWorktreesStartFromOrigin",
   "worktreeSubmodules",
   "defaultAutoPull",
@@ -1355,8 +1355,6 @@ export const ProjectSettingsOverrides = Schema.Struct({
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvMode),
   additionalWorkspaceRoots: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
-  agentRoles: Schema.optionalKey(AgentRolesSetting),
-  agentRoleAssignments: Schema.optionalKey(AgentRoleAssignments),
   newWorktreesStartFromOrigin: Schema.optionalKey(Schema.Boolean),
   worktreeSubmodules: ForwardCompatibleOptional(WorktreeSubmodules),
   defaultAutoPull: Schema.optionalKey(Schema.Boolean),

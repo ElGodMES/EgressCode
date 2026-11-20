@@ -31,6 +31,11 @@ to pick up the new version. Wait for any remote update already in progress
 before updating; to match a remote client's version, follow
 [Updating Egress Code](./updating.md).
 
+Enable **Continue threads after restarts** in the server settings to resume
+eligible agent work the server saves during a normal stop or restart. If the
+server is forced to quit before it saves that work, start a new turn to continue
+the thread yourself.
+
 Pass an exact version (`ec update 0.0.42`) to pin one, `--channel nightly` to
 switch trains, or `--allow-downgrade` to move backwards. `preview` is a
 maintainers' test train: its builds can be broken and are never offered as

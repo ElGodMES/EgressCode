@@ -571,7 +571,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                       label={gt("Continue after restart")}
                       subtitle={managedSubtitle(
                         "continueThreadsAfterServerUpdate",
-                        gt("Resume interrupted threads after an update or restart."),
+                        gt("Resume eligible threads after a normal stop or restart."),
                       )}
                       value={uniform("continueThreadsAfterServerUpdate")}
                       disabled={disabledFor("continueThreadsAfterServerUpdate")}

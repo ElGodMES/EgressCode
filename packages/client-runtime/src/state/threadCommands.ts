@@ -519,7 +519,8 @@ export function createThreadEnvironmentAtoms<R, E>(
     snooze: optimistic.wrap(commands.snooze, (thread, input, now, accepted) =>
       (!accepted &&
         ((thread.pendingRuntimeRequest !== null &&
-          thread.pendingRuntimeRequest.kind !== "user_input") ||
+          thread.pendingRuntimeRequest.kind !== "user_input" &&
+          thread.pendingRuntimeRequest.kind !== "usage_limit_choice") ||
           ["preparing", "queued", "starting"].includes(thread.status))) ||
       !(Date.parse(input.snoozedUntil) > DateTime.toEpochMillis(now))
         ? thread

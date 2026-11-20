@@ -458,9 +458,8 @@ it("validates remote device hosts and rejects ambiguous host ids", () => {
   expect(() => decodeDeviceHostSettings({ deviceHosts: [{ ...host, port: 0 }] })).toThrow();
 });
 
-describe("ServerSettings project overrides across versions", () => {
+describe("ServerSettings agentRoles across versions", () => {
   it("upgrades stored agentRoles prompts that exactly match a legacy default and keeps custom ones", () => {
-    const projectId = ProjectId.make("project-roles");
     const legacyOrchestratorPrompt =
       "Own the user’s outcome through verification. Give each teammate a self-contained brief with the relevant workspace root, user constraints, expected deliverable, and how success will be checked. Include applicable project instructions and skill names or paths. Assign one writer per overlapping set of files. Have the Reviewer inspect the finished change and its verification evidence. Resolve material findings and report what was verified, what remains uncertain, and any decision the user needs to make.";
     const legacyCoderPrompt =
@@ -468,16 +467,12 @@ describe("ServerSettings project overrides across versions", () => {
     const customPlannerPrompt = "Custom planner brief that is not a shipped default.";
 
     const roles = decodeServerSettings({
-      projectSettingsOverrides: {
-        [projectId]: {
-          agentRoles: [
-            { id: "orchestrator", label: "Orchestrator", prompt: legacyOrchestratorPrompt },
-            { id: "planner", label: "Planner", prompt: customPlannerPrompt },
-            { id: "coder", label: "Coder", prompt: `${legacyCoderPrompt} (edited)` },
-          ],
-        },
-      },
-    }).projectSettingsOverrides[projectId]?.agentRoles;
+      agentRoles: [
+        { id: "orchestrator", label: "Orchestrator", prompt: legacyOrchestratorPrompt },
+        { id: "planner", label: "Planner", prompt: customPlannerPrompt },
+        { id: "coder", label: "Coder", prompt: `${legacyCoderPrompt} (edited)` },
+      ],
+    }).agentRoles;
 
     expect(roles).toHaveLength(3);
     expect(roles?.find((role) => role.id === "orchestrator")?.prompt).toBe(
@@ -499,19 +494,14 @@ describe("ServerSettings project overrides across versions", () => {
     const previousInspector =
       "Team Inspector (read-only). Prefer `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` for workspace inspection; batch any remaining checks into a single shell command, do not edit files or call `ec_scratchpad`/`ec_checklist`, and return verbatim output directly.";
 
-    const projectId = ProjectId.make("project-lesson-hint-roles");
     const roles = decodeServerSettings({
-      projectSettingsOverrides: {
-        [projectId]: {
-          agentRoles: [
-            { id: "orchestrator", label: "Orchestrator", prompt: previousOrchestrator },
-            { id: "planner", label: "Planner", prompt: previousPlanner },
-            { id: "coder", label: "Coder", prompt: previousCoder },
-            { id: "inspector", label: "Inspector", prompt: previousInspector },
-          ],
-        },
-      },
-    }).projectSettingsOverrides[projectId]?.agentRoles;
+      agentRoles: [
+        { id: "orchestrator", label: "Orchestrator", prompt: previousOrchestrator },
+        { id: "planner", label: "Planner", prompt: previousPlanner },
+        { id: "coder", label: "Coder", prompt: previousCoder },
+        { id: "inspector", label: "Inspector", prompt: previousInspector },
+      ],
+    }).agentRoles;
 
     for (const roleId of ["orchestrator", "planner", "coder", "inspector"] as const) {
       expect(roles?.find((role) => role.id === roleId)?.prompt).toBe(
@@ -560,10 +550,9 @@ describe("ServerSettings project overrides across versions", () => {
       },
     ];
 
-    const projectId = ProjectId.make("project-pre-replace-roles");
     const roles = decodeServerSettings({
-      projectSettingsOverrides: { [projectId]: { agentRoles: preReplaceRoles } },
-    }).projectSettingsOverrides[projectId]?.agentRoles;
+      agentRoles: preReplaceRoles,
+    }).agentRoles;
 
     for (const role of DEFAULT_AGENT_ROLES) {
       expect(roles?.find((candidate) => candidate.id === role.id)?.prompt).toBe(role.prompt);
@@ -596,8 +585,7 @@ describe("ServerSettings project overrides across versions", () => {
     expect(inspector?.prompt).toContain("start a build");
   });
 
-  it("appends the Inspector role to a stored override that has all five legacy builtins", () => {
-    const projectId = ProjectId.make("project-legacy-roles");
+  it("appends the Inspector role to a stored setting that has all five legacy builtins", () => {
     const legacyRoles = [
       {
         id: "orchestrator",
@@ -632,8 +620,8 @@ describe("ServerSettings project overrides across versions", () => {
     ];
 
     const roles = decodeServerSettings({
-      projectSettingsOverrides: { [projectId]: { agentRoles: legacyRoles } },
-    }).projectSettingsOverrides[projectId]?.agentRoles;
+      agentRoles: legacyRoles,
+    }).agentRoles;
 
     expect(roles?.map((role) => role.id)).toEqual([
       "orchestrator",
@@ -648,6 +636,27 @@ describe("ServerSettings project overrides across versions", () => {
         DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === role.id)?.prompt,
       );
     }
+  });
+});
+
+describe("ServerSettings project overrides across versions", () => {
+  it("keeps a stored project agent-team override as an unknown key that no longer applies", () => {
+    const projectId = ProjectId.make("project-legacy-agent-team");
+    const storedRoles = [{ id: "coder", label: "Coder", prompt: "legacy custom prompt" }];
+    const storedAssignments = {
+      coder: { instanceId: "inst", model: "model" },
+    };
+    const entry = decodeServerSettings({
+      projectSettingsOverrides: {
+        [projectId]: { agentRoles: storedRoles, agentRoleAssignments: storedAssignments },
+      },
+    }).projectSettingsOverrides[projectId] as Record<string, unknown> | undefined;
+
+    // The keys round-trip untouched, but they are not project-scoped settings anymore.
+    expect(entry?.agentRoles).toEqual(storedRoles);
+    expect(entry?.agentRoleAssignments).toEqual(storedAssignments);
+    expect(PROJECT_SCOPED_SERVER_SETTING_KEYS).not.toContain("agentRoles");
+    expect(PROJECT_SCOPED_SERVER_SETTING_KEYS).not.toContain("agentRoleAssignments");
   });
 
   it("sends back an override key from a newer server when an older client edits the entry", () => {

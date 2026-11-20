@@ -17,7 +17,6 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -196,22 +195,6 @@ export const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
-  type RecoverySession = ProjectionStore.ProjectionRuntimeRecoveryState["providerSessions"][number];
-  /** Shared sessions stop on their first recovered thread; later threads still decide wakes from pre-recovery liveness. */
-  const sessionsLiveAtStart = (
-    projection: ProjectionStore.ProjectionRuntimeRecoveryState,
-    stoppedThisPass: ReadonlyMap<string, RecoverySession>,
-  ) => {
-    const sessions = new Map(projection.providerSessions.map((session) => [session.id, session]));
-    for (const providerThread of projection.providerThreads) {
-      const stopped =
-        providerThread.providerSessionId === null
-          ? undefined
-          : stoppedThisPass.get(providerThread.providerSessionId);
-      if (stopped !== undefined) sessions.set(stopped.id, stopped);
-    }
-    return [...sessions.values()];
-  };
 
   /**
    * A run is marked running before its provider accepts the prompt, so only a provider turn of
@@ -274,7 +257,6 @@ export const make = Effect.gen(function* () {
       stored: ProjectionStore.ProjectionRuntimeRecoveryState,
       trigger: "startup" | "shutdown",
       continueAfterRestart: boolean,
-      stoppedThisPass: ReadonlyMap<string, RecoverySession> = new Map(),
     ) {
       const now = yield* DateTime.now;
       const projection = yield* rewindUnacceptedRuns(stored);
@@ -995,49 +977,6 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      const continuationRun =
-        continueAfterRestart && trigger === "startup"
-          ? restartContinuationRun(
-              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
-              now,
-            )
-          : undefined;
-      let processLossCount = 1;
-      // Normal upgrades must not exhaust an unfinished turn's crash allowance.
-      if (
-        continuationRun?.restartContinuationOfRunId !== undefined &&
-        continuationRun.status !== "completed" &&
-        continuationRun.status !== "waiting"
-      ) {
-        const previous = yield* outbox
-          .get(`effect:restart-continuation:${continuationRun.restartContinuationOfRunId}`)
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderRuntimeRecoveryError({
-                  operation: "reconcile",
-                  threadId: projection.thread.id,
-                  cause,
-                }),
-            ),
-          );
-        if (Option.isSome(previous) && previous.value.request.type === "provider-runtime.continue")
-          processLossCount += previous.value.request.processLossCount ?? 0;
-      }
-      const effects: Array<EffectOutbox.PendingOrchestrationEffectV2> = continuationRun
-        ? [
-            {
-              id: `effect:restart-continuation:${continuationRun.id}`,
-              commandId,
-              threadId: projection.thread.id,
-              request: {
-                type: "provider-runtime.continue",
-                sourceRunId: continuationRun.id,
-                processLossCount,
-              },
-            },
-          ]
-        : [];
       const stoppedSessions = projection.providerSessions.filter(
         (candidate) => candidate.status !== "stopped" && candidate.status !== "error",
       ).length;
@@ -1070,7 +1009,7 @@ export const make = Effect.gen(function* () {
             commandType: "provider-runtime.reconcile",
             acceptedAt: now,
             events,
-            effects,
+            effects: [],
             cancelUnsettledEffects: {
               effectTypes: EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
               reason: detail,
@@ -1115,7 +1054,6 @@ export const make = Effect.gen(function* () {
     let closedRequests = 0;
     let retiredEffects = 0;
     const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
-    const stoppedThisPass = new Map<string, RecoverySession>();
     const grouped = trigger === "shutdown" && threadIds.length > 1;
     const groupSize = grouped ? 32 : 1;
     for (let offset = 0; offset < threadIds.length; offset += groupSize) {
@@ -1137,12 +1075,7 @@ export const make = Effect.gen(function* () {
             continueAfterRestart !== null &&
             resolveProjectSettings(continueAfterRestart, projection.thread.projectId).settings
               .continueThreadsAfterServerUpdate;
-          const result = yield* reconcileProjection(projection, trigger, enabled, stoppedThisPass);
-          for (const session of projection.providerSessions) {
-            if (session.status !== "stopped" && session.status !== "error") {
-              stoppedThisPass.set(session.id, session);
-            }
-          }
+          const result = yield* reconcileProjection(projection, trigger, enabled);
           cancelledEffectIds.push(...result.cancelledEffectIds);
           resends.push(...result.resends);
           terminalizedRuns += result.terminalizedRuns;

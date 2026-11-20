@@ -79,6 +79,7 @@ export interface DesktopBackendStartConfig extends BackendProcessContext {
   readonly extendEnv: boolean;
   readonly bootstrap: DesktopBackendBootstrapValue;
   readonly bootstrapDelivery: DesktopBackendBootstrapDelivery;
+  readonly useShutdownPipe?: boolean;
   readonly httpBaseUrl: URL;
   readonly captureOutput: boolean;
   readonly preflightFailure: Option.Option<PreflightFailure>;
@@ -196,6 +197,7 @@ export const BackendProcessError = Schema.Union([
 export type BackendProcessError = typeof BackendProcessError.Type;
 
 interface RunBackendProcessOptions extends DesktopBackendStartConfig {
+  readonly shutdownRequest?: Deferred.Deferred<void>;
   readonly desktopTelemetryStream: Stream.Stream<Uint8Array>;
   readonly desktopBrowserStream?: Stream.Stream<Uint8Array>;
   readonly onDesktopBrowserCommand?: (line: string) => Effect.Effect<void>;
@@ -269,6 +271,7 @@ interface ActiveBackendRun {
   readonly pid: Option.Option<number>;
   readonly exitObserved: boolean;
   readonly stopRequested: boolean;
+  readonly shutdownRequest?: Deferred.Deferred<void>;
 }
 
 interface BackendManagerState {
@@ -306,7 +309,7 @@ const withActiveRun =
 const calculateRestartDelay = (attempt: number): Duration.Duration =>
   Duration.min(Duration.times(INITIAL_RESTART_DELAY, 2 ** attempt), MAX_RESTART_DELAY);
 
-const closeRun = (
+const closeRun = Effect.fn("desktop.backendInstance.closeRun")((
   run: ActiveBackendRun,
   parentScope: Scope.Scope,
   options?: { readonly timeout?: Duration.Duration },
@@ -315,7 +318,15 @@ const closeRun = (
     onNone: () => Effect.void,
     onSome: (fiber) => Fiber.await(fiber).pipe(Effect.asVoid),
   });
-  const close = Scope.close(run.scope, Exit.void).pipe(
+  const requestShutdown =
+    run.shutdownRequest !== undefined && !run.exitObserved
+      ? Deferred.succeed(run.shutdownRequest, undefined).pipe(
+          Effect.andThen(waitForFiber.pipe(Effect.timeoutOption(DEFAULT_BACKEND_TERMINATE_GRACE))),
+          Effect.asVoid,
+        )
+      : Effect.void;
+  const close = requestShutdown.pipe(
+    Effect.andThen(Scope.close(run.scope, Exit.void)),
     Effect.withSpan("desktop.backendInstance.closeScope"),
     Effect.andThen(waitForFiber.pipe(Effect.withSpan("desktop.backendInstance.awaitRun"))),
   );
@@ -342,7 +353,7 @@ const closeRun = (
       ),
     ),
   );
-};
+});
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 // Windows takes about a second to fail a refused connection to a non-loopback address such as a
@@ -481,7 +492,14 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
     cwd: options.cwd,
     env: options.env,
     extendEnv: options.extendEnv,
-    stdin: options.bootstrapDelivery === "stdin" ? bootstrapStream : "ignore",
+    stdin:
+      options.shutdownRequest !== undefined
+        ? Stream.encodeText(
+            Stream.fromEffect(Deferred.await(options.shutdownRequest).pipe(Effect.as("stop\n"))),
+          )
+        : options.bootstrapDelivery === "stdin"
+          ? bootstrapStream
+          : "ignore",
     stdout: options.captureOutput ? "pipe" : "inherit",
     stderr: options.captureOutput ? "pipe" : "inherit",
     killSignal: "SIGTERM",
@@ -837,6 +855,9 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
         }
 
         const runScope = yield* Scope.make("sequential");
+        const shutdownRequest = config.value.useShutdownPipe
+          ? yield* Deferred.make<void>()
+          : undefined;
         const runId = yield* SubscriptionRef.modify(state, (latest) => [
           latest.nextRunId,
           {
@@ -848,6 +869,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               pid: Option.none(),
               exitObserved: false,
               stopRequested: false,
+              ...(shutdownRequest === undefined ? {} : { shutdownRequest }),
             } satisfies ActiveBackendRun),
             nextRunId: latest.nextRunId + 1,
           },
@@ -943,6 +965,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
 
         const program = runBackendProcess({
           ...config.value,
+          ...(shutdownRequest === undefined ? {} : { shutdownRequest }),
           desktopTelemetryStream: desktopTelemetryPublisher.encoded,
           desktopBrowserStream: desktopBrowserHost.events,
           onDesktopBrowserCommand: desktopBrowserHost.handleCommandLine,

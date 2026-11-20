@@ -1,6 +1,9 @@
 import {
   isCompactionCommandMessage,
   type ModelSelection,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2Run,
+  type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
 } from "@egresscode/contracts";
@@ -39,4 +42,50 @@ export function modelSwitchSince(
   }
   const from = previous?.modelSelection ?? baseline;
   return from === undefined || modelSelectionsEqual(from, to) ? {} : { modelSwitch: { from, to } };
+}
+
+const describeModelSelection = (selection: ModelSelection) => {
+  const options = (selection.options ?? []).map((option) => `${option.id}=${option.value}`);
+  return options.length === 0 ? selection.model : `${selection.model} (${options.join(", ")})`;
+};
+
+/**
+ * The provider-facing counterpart of the timeline divider, measured from the latest run on the
+ * same provider thread whose turn reached the provider — the selection the agent actually ran
+ * last — so the note lands exactly once per change without a stored flag.
+ */
+export function deliveredModelSwitchNote(input: {
+  readonly run: Pick<OrchestrationV2Run, "id" | "ordinal" | "modelSelection" | "providerThreadId">;
+  readonly runs: ReadonlyArray<
+    Pick<OrchestrationV2Run, "id" | "ordinal" | "status" | "providerThreadId" | "modelSelection">
+  >;
+  readonly providerTurns: ReadonlyArray<
+    Pick<OrchestrationV2ProviderTurn, "providerThreadId" | "runAttemptId">
+  >;
+  readonly attempts: ReadonlyArray<Pick<OrchestrationV2RunAttempt, "id" | "runId">>;
+}): string {
+  const providerThreadId = input.run.providerThreadId;
+  if (providerThreadId === null) return "";
+  const deliveredAttemptIds = new Set(
+    input.providerTurns
+      .filter((turn) => turn.providerThreadId === providerThreadId)
+      .map((turn) => turn.runAttemptId),
+  );
+  const deliveredRunIds = new Set(
+    input.attempts
+      .filter((attempt) => deliveredAttemptIds.has(attempt.id))
+      .map((attempt) => attempt.runId),
+  );
+  // A restarted attempt of this run reuses the prompt; its first turn already carried the note.
+  if (deliveredRunIds.has(input.run.id)) return "";
+  const from = input.runs.findLast(
+    (source) =>
+      source.ordinal < input.run.ordinal &&
+      source.providerThreadId === providerThreadId &&
+      source.status !== "rolled_back" &&
+      deliveredRunIds.has(source.id),
+  )?.modelSelection;
+  return from === undefined || modelSelectionsEqual(from, input.run.modelSelection)
+    ? ""
+    : `Note: the model was changed from ${describeModelSelection(from)} to ${describeModelSelection(input.run.modelSelection)}.`;
 }

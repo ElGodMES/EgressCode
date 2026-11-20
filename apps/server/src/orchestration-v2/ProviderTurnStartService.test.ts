@@ -494,6 +494,14 @@ function makeLocalCommandHarness(input: {
     readonly switchedProvider?: boolean;
     readonly threadRuntimeMode?: OrchestrationV2ThreadProjection["thread"]["runtimeMode"];
   };
+  /**
+   * An earlier run on this provider thread already delivered a turn on `from`; the current run
+   * still asks for `gpt-5.4`. `resume` keeps a native thread ref and continues the earlier run.
+   */
+  readonly modelSwitch?: {
+    readonly from: string;
+    readonly resume?: boolean;
+  };
 }) {
   const settledRuns: Array<string> = [];
   const now = DateTime.makeUnsafe("2026-09-04T12:00:00Z");
@@ -1035,6 +1043,76 @@ function makeLocalCommandHarness(input: {
       ],
     };
   }
+  if (input.modelSwitch !== undefined) {
+    const previousRunId = RunId.make("model-switch-previous-run");
+    const previousAttemptId = RunAttemptId.make("model-switch-previous-attempt");
+    projection = {
+      ...projection,
+      providerThreads: [
+        {
+          ...providerThread,
+          firstRunOrdinal: 1,
+          ...(input.modelSwitch.resume === true
+            ? {
+                nativeThreadRef: {
+                  driver: providerThread.driver,
+                  nativeId: "model-switch-native-conversation",
+                  strength: "strong" as const,
+                },
+              }
+            : {}),
+        },
+      ],
+      runs: [
+        {
+          ...run,
+          manualContinuationOfRunId: undefined,
+          id: previousRunId,
+          ordinal: 1,
+          status: "completed" as const,
+          userMessageId: MessageId.make("model-switch-previous-message"),
+          activeAttemptId: previousAttemptId,
+          modelSelection: { instanceId: newInstanceId, model: input.modelSwitch.from },
+          completedAt: now,
+        },
+        input.modelSwitch.resume === true
+          ? { ...run, manualContinuationOfRunId: previousRunId }
+          : run,
+      ],
+      attempts: [
+        {
+          ...projection.attempts[0]!,
+          id: previousAttemptId,
+          runId: previousRunId,
+          status: "completed" as const,
+          completedAt: now,
+        },
+        ...projection.attempts,
+      ],
+      providerTurns: [
+        {
+          id: ProviderTurnId.make("model-switch-previous-turn"),
+          providerThreadId,
+          nodeId: rootNodeId,
+          runAttemptId: previousAttemptId,
+          ordinal: 1,
+          nativeTurnRef: null,
+          status: "completed" as const,
+          startedAt: now,
+          completedAt: now,
+        },
+      ],
+      messages: [
+        {
+          ...message,
+          id: MessageId.make("model-switch-previous-message"),
+          runId: previousRunId,
+          text: "Earlier request",
+        },
+        message,
+      ],
+    };
+  }
   let providerBusy =
     (input.previousTurn?.runStatus === "failed" ||
       input.previousTurn?.runStatus === "interrupted") &&
@@ -1167,21 +1245,31 @@ function makeLocalCommandHarness(input: {
                     ),
                   ),
                 )
-              : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+              : input.modelSwitch !== undefined
                 ? Effect.succeed({
                     driver: providerThread.driver,
                     providerSession,
-                    ensureThread: () => Effect.succeed(providerThread),
-                    resumeThread: () => Effect.succeed(projection.providerThreads[0]),
+                    ensureThread: () => Effect.succeed(projection.providerThreads[0]!),
+                    resumeThread: () => Effect.succeed(projection.providerThreads[0]!),
+                    startTurn,
+                    resumeTurn: (turn: ProviderAdapter.ProviderAdapterV2ResumeTurnInput) =>
+                      startTurn(ProviderAdapter.resumeTurnInput(turn)),
                   } as never)
-                : Effect.die("A local command must not open a native session."),
+                : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+                  ? Effect.succeed({
+                      driver: providerThread.driver,
+                      providerSession,
+                      ensureThread: () => Effect.succeed(providerThread),
+                      resumeThread: () => Effect.succeed(projection.providerThreads[0]),
+                    } as never)
+                  : Effect.die("A local command must not open a native session."),
   );
   const startRootRun = vi.fn<
     (
       input: RunExecutionService.RunExecutionServiceV2StartRootRunInput,
     ) => Effect.Effect<void, RunExecutionService.RunExecutionServiceV2Error>
   >((runInput) =>
-    input.sideChat !== undefined
+    input.sideChat !== undefined || input.modelSwitch !== undefined
       ? (runInput.resume
           ? runInput.session.resumeTurn!({
               ...runInput,
@@ -2356,6 +2444,53 @@ effectIt.effect.each(
       );
       if (nativeGoals)
         expect(harness.startTurn.mock.calls[0]?.[0].message.text).toBe("/goal all tests pass");
+    }),
+);
+
+effectIt.effect.each([
+  { from: "gpt-5.3", note: "Note: the model was changed from gpt-5.3 to gpt-5.4." },
+  { from: "gpt-5.4", note: undefined },
+] as const)(
+  "tells the next provider turn when the model changed mid-thread: %j",
+  ({ from, note }) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        modelSwitch: { from },
+      });
+
+      yield* harness.start;
+
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      expect(harness.startTurn.mock.calls[0]?.[0].message.text).toBe(
+        note === undefined ? "Continue" : withInlineContext(note, "Continue"),
+      );
+    }),
+);
+
+effectIt.effect.each([
+  { from: "gpt-5.3", prompted: true },
+  { from: "gpt-5.4", prompted: false },
+] as const)(
+  "carries the model change through the native-resume branch as a prompt: %j",
+  ({ from, prompted }) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        modelSwitch: { from, resume: true },
+      });
+
+      yield* harness.start;
+
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      const turn = harness.startTurn.mock.calls[0]![0];
+      // A native resume sends no prompt, so the note converts it into a prompted start.
+      expect(turn.resume === true).toBe(!prompted);
+      expect(turn.message.text).toBe(
+        prompted
+          ? withInlineContext("Note: the model was changed from gpt-5.3 to gpt-5.4.", "Continue")
+          : "",
+      );
     }),
 );
 

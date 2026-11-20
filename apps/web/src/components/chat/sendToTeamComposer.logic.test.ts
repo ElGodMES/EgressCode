@@ -135,9 +135,7 @@ describe("sendToTeam labels and reset rules", () => {
   });
 
   it("maps disabled tooltips", () => {
-    expect(sendToTeamDisabledTooltip(null, true)).toBe(
-      "Assign roles in Project settings → Agent team",
-    );
+    expect(sendToTeamDisabledTooltip(null, true)).toBe("Assign roles in Settings → Agent team");
     expect(sendToTeamDisabledTooltip("no-orchestrator", false)).toBe(
       "Assign an Orchestrator role to send to the team.",
     );

@@ -8,6 +8,7 @@ import {
   type OrchestrationV2Command,
 } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { modelSelectionCommandType } from "@egresscode/shared/model";
 import { topOfPinnedRunOrderKey } from "@egresscode/shared/pinOrderKey";
 
@@ -23,6 +24,7 @@ import {
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { ThreadToolkit } from "./tools.ts";
 
@@ -215,32 +217,70 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
   ),
   ec_thread_configure: McpToolAccess.either(
-    (input) => input.modelSelection === undefined,
+    (input) =>
+      input.modelSelection === undefined &&
+      input.agentRoles === undefined &&
+      input.agentRoleAssignments === undefined,
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
         const {
           projection: { thread },
         } = yield* readThread(input.threadId);
+        const settingsService = Option.getOrNull(
+          yield* Effect.serviceOption(ServerSettings.ServerSettingsService),
+        );
+        const settings = settingsService
+          ? yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null))
+          : null;
+        const agentRoles = thread.agentRoles ?? null;
+        const agentRoleAssignments = thread.agentRoleAssignments ?? null;
         return {
           threadId: thread.id,
           modelSelection: thread.modelSelection,
           runtimeMode: thread.runtimeMode,
           interactionMode: thread.interactionMode,
+          agentRoles,
+          agentRoleAssignments,
+          effectiveAgentRoles: agentRoles ?? settings?.agentRoles ?? null,
+          effectiveAgentRoleAssignments:
+            agentRoleAssignments ?? settings?.agentRoleAssignments ?? null,
         };
       }),
     ),
     writesThread((input) =>
       Effect.gen(function* () {
-        const modelSelection = yield* required(input.modelSelection, "modelSelection");
         const {
           threads,
           projection: { thread },
         } = yield* readThread(input.threadId);
-        const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
-        const result = yield* threads
-          .dispatch({ type, threadId: thread.id, commandId: yield* newCommandId(), modelSelection })
-          .pipe(Effect.mapError(dispatchFailure));
-        return { sequence: result.sequence };
+        let sequence = 0;
+        if (input.agentRoles !== undefined || input.agentRoleAssignments !== undefined) {
+          const result = yield* threads
+            .dispatch({
+              type: "thread.metadata.update",
+              threadId: thread.id,
+              commandId: yield* newCommandId(),
+              ...(input.agentRoles === undefined ? {} : { agentRoles: input.agentRoles }),
+              ...(input.agentRoleAssignments === undefined
+                ? {}
+                : { agentRoleAssignments: input.agentRoleAssignments }),
+            })
+            .pipe(Effect.mapError(dispatchFailure));
+          sequence = result.sequence;
+        }
+        if (input.modelSelection !== undefined) {
+          const type = modelSelectionCommandType(thread.providerInstanceId, input.modelSelection);
+          const result = yield* threads
+            .dispatch({
+              type,
+              threadId: thread.id,
+              commandId: yield* newCommandId(),
+              modelSelection: input.modelSelection,
+            })
+            .pipe(Effect.mapError(dispatchFailure));
+          sequence = result.sequence;
+        }
+        return { sequence };
       }),
     ),
   ),

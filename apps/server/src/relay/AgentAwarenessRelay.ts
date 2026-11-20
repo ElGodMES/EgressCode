@@ -784,7 +784,9 @@ export const make = Effect.gen(function* () {
         pending = {
           requestId,
           updatedAt: child.updatedAt,
-          waitsForInput: child.pendingRuntimeRequest?.kind === "user_input",
+          waitsForInput:
+            child.pendingRuntimeRequest?.kind === "user_input" ||
+            child.pendingRuntimeRequest?.kind === "usage_limit_choice",
         };
       }
     }

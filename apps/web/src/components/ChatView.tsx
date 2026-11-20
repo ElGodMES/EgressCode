@@ -2628,7 +2628,11 @@ export default function ChatView(props: ChatViewProps) {
           resetAt: serverRuntime?.usageLimitResetAt ?? null,
           stoppedAt: limitRecoveryRun.completedAt ?? activeThreadShell.updatedAt,
           settled: activeThreadShell.settledOverride === "settled",
-          requestPending: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
+          requestPending:
+            pendingApprovals.length > 0 ||
+            (serverProjection?.runtimeRequests ?? []).some(
+              (request) => request.status === "pending" && request.kind !== "usage_limit_choice",
+            ),
           recovery: activeThreadShell.limitRecovery ?? null,
           snoozedUntil: activeThreadShell.snoozedUntil,
           timestampFormat,
@@ -2960,6 +2964,11 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     setThreadError,
   });
+  const effectiveAgentRoles =
+    serverProjection?.thread.agentRoles ?? activeProjectSettings.settings.agentRoles;
+  const effectiveAgentRoleAssignments =
+    serverProjection?.thread.agentRoleAssignments ??
+    activeProjectSettings.settings.agentRoleAssignments;
   const { onSend } = useComposerSend({
     environmentId,
     routeThreadKey,
@@ -2972,8 +2981,8 @@ export default function ChatView(props: ChatViewProps) {
     activeProject,
     activeProjectIsScratch,
     activeProjectDefaultModelSelection,
-    agentRoles: activeProjectSettings.settings.agentRoles,
-    agentRoleAssignments: activeProjectSettings.settings.agentRoleAssignments,
+    agentRoles: effectiveAgentRoles,
+    agentRoleAssignments: effectiveAgentRoleAssignments,
     sendWithoutTeamRef,
     sendToTeamRef,
     clearSendToTeamRef,
@@ -3687,10 +3696,8 @@ export default function ChatView(props: ChatViewProps) {
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}
-                                agentRoles={activeProjectSettings.settings.agentRoles}
-                                agentRoleAssignments={
-                                  activeProjectSettings.settings.agentRoleAssignments
-                                }
+                                agentRoles={effectiveAgentRoles}
+                                agentRoleAssignments={effectiveAgentRoleAssignments}
                                 supportsMultipleModels={
                                   serverConfig?.environment.capabilities
                                     .requiredWorktreeBootstrap === true

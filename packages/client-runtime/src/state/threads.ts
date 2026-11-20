@@ -230,7 +230,11 @@ function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadStat
 function hasMissingPendingQuestionCard(projection: OrchestrationV2ThreadProjection): boolean {
   const pending = new Set(
     projection.runtimeRequests
-      .filter((request) => request.kind === "user_input" && request.status === "pending")
+      .filter(
+        (request) =>
+          (request.kind === "user_input" || request.kind === "usage_limit_choice") &&
+          request.status === "pending",
+      )
       .map((request) => request.id),
   );
   if (pending.size === 0) return false;

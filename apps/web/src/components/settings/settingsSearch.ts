@@ -832,7 +832,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "agent-team",
     title: "Agent team",
     to: "/settings/threads",
-    scope: "project-defaults",
+    scope: "environment-defaults",
     searchTerms: [
       "agent team roles orchestrator lead coder designer reviewer assignments fan-out multiple models",
     ],

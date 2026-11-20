@@ -2701,8 +2701,7 @@ const make = Effect.gen(function* () {
         parent === undefined
           ? undefined
           : settings.projectSettingsOverrides?.[parent.thread.projectId];
-      const roleAssignments =
-        projectOverrides?.agentRoleAssignments ?? settings.agentRoleAssignments;
+      const roleAssignments = parent?.thread.agentRoleAssignments ?? settings.agentRoleAssignments;
       const teamSelections =
         roleAssignments?.orchestrator !== undefined && Object.keys(roleAssignments).length > 1
           ? Object.values(roleAssignments)
@@ -2967,10 +2966,8 @@ const make = Effect.gen(function* () {
         const settings = yield* serverSettings.getSettings.pipe(
           Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
         );
-        const projectOverrides = settings.projectSettingsOverrides?.[parent.thread.projectId];
         const inspectorSelection =
-          projectOverrides?.agentRoleAssignments?.inspector ??
-          settings.agentRoleAssignments?.inspector;
+          parent.thread.agentRoleAssignments?.inspector ?? settings.agentRoleAssignments?.inspector;
         if (inspectorSelection === undefined) {
           return yield* failure(
             "invalid_request",

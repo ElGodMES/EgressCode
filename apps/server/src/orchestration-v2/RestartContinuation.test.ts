@@ -149,7 +149,7 @@ it("continues a live turn whose session the adapter never marked running", () =>
     assert.isUndefined(restartContinuationRun(withSessionStatus(status), now), status);
 });
 
-it.effect("recovers an admitted continuation after another crash before provider start", () =>
+it.effect("does not rearm an admitted continuation cut by a forced shutdown", () =>
   Effect.gen(function* () {
     const projection = makeProjection();
     const starting = {
@@ -195,16 +195,21 @@ it.effect("recovers an admitted continuation after another crash before provider
           IdAllocator.layer,
           Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
-            get: () => Effect.succeedNone,
             reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           }),
         ),
       ),
     );
     yield* recovery.reconcile("startup");
-    assert.deepEqual(
-      commits.flatMap((commit) => commit.effects.map((effect) => effect.request)),
-      [{ type: "provider-runtime.continue", sourceRunId: runId, processLossCount: 1 }],
+    assert.lengthOf(commits, 1);
+    assert.deepEqual(commits[0]?.effects, []);
+    assert.isTrue(
+      commits[0]!.events.some(
+        (event) =>
+          event.type === "run.updated" &&
+          event.payload.id === runId &&
+          event.payload.status === "cancelled",
+      ),
     );
   }),
 );
@@ -281,15 +286,18 @@ it.effect.each(["completed", "waiting", "cancelled"] as const)(
 );
 
 it.effect.each([
-  [false, undefined],
-  [true, undefined],
-  [false, true],
-  [true, false],
+  ["startup", true, undefined],
+  ["startup", false, true],
+  ["shutdown", false, undefined],
+  ["shutdown", true, undefined],
+  ["shutdown", false, true],
+  ["shutdown", true, false],
 ] as const)(
-  "atomically records restart intent with cancellation when opt-in is %s and project override is %s",
-  ([enabled, projectOverride]) =>
+  "reconciles %s with continuation opt-in %s and project override %s",
+  ([trigger, enabled, projectOverride]) =>
     Effect.gen(function* () {
       let committed: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | undefined;
+      const prepared: Parameters<EventSink.EventSinkV2["Service"]["writeWithEffects"]>[0][] = [];
       const recovery = yield* ProviderRuntimeRecovery.make.pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -309,6 +317,11 @@ it.effect.each([
               getRuntimeRecoveryProjection: () => Effect.succeed(makeProjection()),
             }),
             Layer.mock(EventSink.EventSinkV2)({
+              writeWithEffects: (input) =>
+                Effect.sync(() => {
+                  prepared.push(input);
+                  return [];
+                }),
               commitCommand: (input) => {
                 committed = input;
                 return Effect.succeed({ committed: true, cancelledEffectCount: 1 } as never);
@@ -324,20 +337,21 @@ it.effect.each([
           ),
         ),
       );
-      yield* recovery.reconcile("startup");
+      if (trigger === "shutdown") yield* recovery.prepareForShutdown;
+      yield* recovery.reconcile(trigger);
       assert.isDefined(committed);
       assert.isTrue(
         committed!.events.some(
           (event) => event.type === "run.updated" && event.payload.status === "cancelled",
         ),
       );
-      assert.lengthOf(committed!.effects, (projectOverride ?? enabled) ? 1 : 0);
-      if (projectOverride ?? enabled)
-        assert.deepEqual(committed!.effects[0]?.request, {
-          type: "provider-runtime.continue",
-          sourceRunId: runId,
-          processLossCount: 1,
-        });
+      assert.deepEqual(committed!.effects, []);
+      assert.deepEqual(
+        prepared.flatMap((write) => write.effects.map((effect) => effect.request)),
+        trigger === "shutdown" && (projectOverride ?? enabled)
+          ? [{ type: "provider-runtime.continue", sourceRunId: runId, processLossCount: 0 }]
+          : [],
+      );
     }),
 );
 
@@ -398,7 +412,7 @@ it.effect("lets a cut blocking delegate_task wake its parent like an async task"
 );
 
 it.effect.each(["running", "waiting"])(
-  "wakes a %s run to restart the native subagent it waited on",
+  "records lost native subagent work after a forced shutdown of a %s run",
   (status) =>
     Effect.gen(function* () {
       const base = makeProjection();
@@ -467,10 +481,7 @@ it.effect.each(["running", "waiting"])(
           ],
         },
       ]);
-      assert.deepEqual(
-        committed?.effects.map((effect) => effect.request),
-        [{ type: "provider-runtime.continue", sourceRunId: runId, processLossCount: 1 }],
-      );
+      assert.deepEqual(committed?.effects, []);
     }),
 );
 
@@ -666,7 +677,7 @@ it.effect.each([
     ", past a later prompt the provider never accepted",
   ],
 ] as const)(
-  "cleans up background work of a $0 run in project $1 and wakes it only for awaited work$4",
+  "cleans up background work of a $0 run in project $1 and wakes awaited work after graceful shutdown$4",
   ([status, projectId, background, wakes, followUp]) =>
     Effect.gen(function* () {
       const base = makeProjection();
@@ -742,12 +753,12 @@ it.effect.each([
         const recorded = [...writes.flatMap((write) => write.effects), ...commits[0]!.effects];
         assert.deepEqual(
           recorded.map((effect) => effect.request),
-          wakes
+          trigger === "shutdown" && wakes
             ? [
                 {
                   type: "provider-runtime.continue",
                   sourceRunId: runId,
-                  processLossCount: trigger === "shutdown" ? 0 : 1,
+                  processLossCount: 0,
                 },
               ]
             : [],
@@ -956,69 +967,67 @@ it.effect.each([
   [3, "running"],
   [3, "completed"],
   [3, "waiting"],
-] as const)("persists recovery after count %s and %s work", ([previousCount, status]) =>
-  Effect.gen(function* () {
-    const base = makeProjection();
-    const source = RunId.make("run:previous-loss");
-    const projection = {
-      ...base,
-      runs: [
-        {
-          ...base.runs[0]!,
-          status,
-          restartContinuationOfRunId: source,
-          requestedAt: DateTime.subtract(now, { minutes: 22 }),
-        },
-      ],
-      providerTurns: [
-        { ...base.providerTurns[0]!, status: status === "running" ? "running" : "completed" },
-      ],
-      turnItems: status === "running" ? [] : [backgroundSubagent.turnItem],
-    } as unknown as OrchestrationV2ThreadProjection;
-    const commits: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0][] = [];
-    const recovery = yield* ProviderRuntimeRecovery.make.pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
-          Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getRecoveryThreadIds: () => Effect.succeed([threadId]),
-            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
-          }),
-          Layer.mock(EventSink.EventSinkV2)({
-            commitCommand: (input) => {
-              commits.push(input);
-              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
-            },
-          }),
-          IdAllocator.layer,
-          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
-          Layer.mock(EffectOutbox.EffectOutboxV2)({
-            get: (id) => {
-              return Effect.succeed(
-                id === `effect:restart-continuation:${source}`
-                  ? Option.some({
-                      request: {
-                        type: "provider-runtime.continue",
-                        sourceRunId: source,
-                        processLossCount: previousCount,
-                      },
-                    } as EffectOutbox.OrchestrationEffectV2)
-                  : Option.none(),
-              );
-            },
-            listByCommandId: () => Effect.succeed([]),
-            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
-          }),
+] as const)(
+  "does not reuse earlier intent with count %s after forced shutdown of %s work",
+  ([previousCount, status]) =>
+    Effect.gen(function* () {
+      const base = makeProjection();
+      const source = RunId.make("run:previous-loss");
+      const projection = {
+        ...base,
+        runs: [
+          {
+            ...base.runs[0]!,
+            status,
+            restartContinuationOfRunId: source,
+            requestedAt: DateTime.subtract(now, { minutes: 22 }),
+          },
+        ],
+        providerTurns: [
+          { ...base.providerTurns[0]!, status: status === "running" ? "running" : "completed" },
+        ],
+        turnItems: status === "running" ? [] : [backgroundSubagent.turnItem],
+      } as unknown as OrchestrationV2ThreadProjection;
+      const commits: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0][] = [];
+      const recovery = yield* ProviderRuntimeRecovery.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getRecoveryThreadIds: () => Effect.succeed([threadId]),
+              getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            }),
+            Layer.mock(EventSink.EventSinkV2)({
+              commitCommand: (input) => {
+                commits.push(input);
+                return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+              },
+            }),
+            IdAllocator.layer,
+            Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
+            Layer.mock(EffectOutbox.EffectOutboxV2)({
+              get: (id) => {
+                return Effect.succeed(
+                  id === `effect:restart-continuation:${source}`
+                    ? Option.some({
+                        request: {
+                          type: "provider-runtime.continue",
+                          sourceRunId: source,
+                          processLossCount: previousCount,
+                        },
+                      } as EffectOutbox.OrchestrationEffectV2)
+                    : Option.none(),
+                );
+              },
+              listByCommandId: () => Effect.succeed([]),
+              reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+            }),
+          ),
         ),
-      ),
-    );
-    yield* recovery.reconcile("startup");
-    assert.deepEqual(commits[0]?.effects[0]?.request, {
-      type: "provider-runtime.continue",
-      sourceRunId: runId,
-      processLossCount: status === "running" ? previousCount + 1 : 1,
-    });
-  }),
+      );
+      yield* recovery.reconcile("startup");
+      assert.deepEqual(commits[0]?.effects, []);
+    }),
 );
 
 const continuationTexts = (projection: OrchestrationV2ThreadProjection) =>

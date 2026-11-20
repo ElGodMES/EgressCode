@@ -2,14 +2,19 @@ import {
   ContextHandoffId,
   MessageId,
   ProviderInstanceId,
+  ProviderThreadId,
+  RunAttemptId,
+  RunId,
+  type ModelSelection,
+  type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
 } from "@egresscode/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { modelSwitchSince } from "./modelSwitch.ts";
+import { deliveredModelSwitchNote, modelSwitchSince } from "./modelSwitch.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
-const selection = (model: string) => ({ instanceId, model });
+const selection = (model: string): ModelSelection => ({ instanceId, model });
 const run = (
   message: string,
   ordinal: number,
@@ -103,5 +108,97 @@ describe("modelSwitchSince", () => {
     expect(
       modelSwitchSince({ runs: [run("first", 1, "a")], turnItems: shown("first") }, selection("a")),
     ).toEqual({});
+  });
+});
+
+describe("deliveredModelSwitchNote", () => {
+  const threadId = ProviderThreadId.make("provider-thread");
+  const deliveredRun = (
+    id: string,
+    ordinal: number,
+    model: string,
+    providerThreadId: ProviderThreadId = threadId,
+    status: OrchestrationV2Run["status"] = "completed",
+  ) => ({
+    run: {
+      id: RunId.make(id),
+      ordinal,
+      status,
+      providerThreadId,
+      modelSelection: selection(model),
+    },
+    attempt: { id: RunAttemptId.make(`attempt-${id}`), runId: RunId.make(id) },
+    turn: {
+      providerThreadId,
+      runAttemptId: RunAttemptId.make(`attempt-${id}`),
+      status: "completed" as const,
+    },
+  });
+  type DeliveredRun = ReturnType<typeof deliveredRun>;
+  const note = (
+    model: string,
+    previous: ReadonlyArray<Omit<DeliveredRun, "turn"> & { turn: DeliveredRun["turn"] | null }>,
+    options?: OrchestrationV2Run["modelSelection"]["options"],
+  ) =>
+    deliveredModelSwitchNote({
+      run: {
+        id: RunId.make("current"),
+        ordinal: previous.length + 1,
+        modelSelection: { ...selection(model), ...(options === undefined ? {} : { options }) },
+        providerThreadId: threadId,
+      },
+      runs: previous.map((entry) => entry.run),
+      providerTurns: previous.flatMap((entry) => (entry.turn === null ? [] : [entry.turn])),
+      attempts: previous.map((entry) => entry.attempt),
+    });
+
+  it("names the model the provider thread last delivered, not just the previous run", () => {
+    // The "b" run was cut before its turn reached the provider: its attempt has no
+    // turn record, so the note still measures from delivered "a".
+    const undelivered = { ...deliveredRun("undelivered", 2, "b", threadId, "failed"), turn: null };
+    expect(note("b", [deliveredRun("first", 1, "a"), undelivered])).toBe(
+      "Note: the model was changed from a to b.",
+    );
+  });
+
+  it("measures from an interrupted turn, whose prompt the provider already had", () => {
+    const interrupted = deliveredRun("interrupted", 2, "b", threadId, "interrupted");
+    expect(note("c", [deliveredRun("first", 1, "a"), interrupted])).toBe(
+      "Note: the model was changed from b to c.",
+    );
+  });
+
+  it("stays quiet once the new model's turn delivered", () => {
+    expect(note("b", [deliveredRun("first", 1, "a"), deliveredRun("second", 2, "b")])).toBe("");
+    expect(note("b", [deliveredRun("first", 1, "b")])).toBe("");
+    // The current run's own earlier attempt already carried the note (steering restart).
+    const current = deliveredRun("current", 2, "b");
+    expect(
+      deliveredModelSwitchNote({
+        run: { ...current.run, modelSelection: selection("b"), providerThreadId: threadId },
+        runs: [deliveredRun("first", 1, "a").run, current.run],
+        providerTurns: [deliveredRun("first", 1, "a").turn, current.turn],
+        attempts: [deliveredRun("first", 1, "a").attempt, current.attempt],
+      }),
+    ).toBe("");
+  });
+
+  it("records nothing for a first run, a foreign thread, or a rolled-back run", () => {
+    expect(note("b", [])).toBe("");
+    expect(note("b", [deliveredRun("other", 1, "a", ProviderThreadId.make("other-thread"))])).toBe(
+      "",
+    );
+    expect(note("b", [deliveredRun("rolled", 1, "a", threadId, "rolled_back")])).toBe("");
+  });
+
+  it("names stated options when only the effort changed", () => {
+    const previous = deliveredRun("first", 1, "a");
+    previous.run.modelSelection = {
+      ...selection("a"),
+      options: [{ id: "effort", value: "high" }],
+    };
+    expect(note("a", [previous], [{ id: "effort", value: "low" }])).toBe(
+      "Note: the model was changed from a (effort=high) to a (effort=low).",
+    );
   });
 });

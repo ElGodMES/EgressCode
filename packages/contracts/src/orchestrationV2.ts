@@ -57,6 +57,7 @@ import {
   OrchestrationGetTurnDiffResult,
 } from "./checkpointDiff.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { AgentRoleAssignments, AgentRolesSetting } from "./settings.ts";
 import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
 import {
   ThreadLinkedPullRequest,
@@ -512,6 +513,9 @@ export const OrchestrationV2AppThread = Schema.Struct({
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
+  /** Per-thread agent team override; null/absent inherits the environment's server settings. */
+  agentRoles: Schema.optional(Schema.NullOr(AgentRolesSetting)),
+  agentRoleAssignments: Schema.optional(Schema.NullOr(AgentRoleAssignments)),
   guestShare: Schema.optional(Schema.NullOr(ThreadGuestShare)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -1284,6 +1288,23 @@ export function isQueuedProviderThreadPlaceholder(
   );
 }
 
+/** A model the server can offer on a usage-limit choice card, with its rendered label. */
+export const OrchestrationV2UsageLimitAlternate = Schema.Struct({
+  selection: ModelSelection,
+  label: TrimmedNonEmptyString,
+  description: TrimmedNonEmptyString,
+});
+export type OrchestrationV2UsageLimitAlternate = typeof OrchestrationV2UsageLimitAlternate.Type;
+
+/** The server asks which model to continue a usage-limited run on, or to wait for its reset. */
+export const OrchestrationV2UsageLimitChoice = Schema.Struct({
+  runId: RunId,
+  resetAt: IsoDateTime,
+  limitedModelSelection: ModelSelection,
+  alternates: Schema.NonEmptyArray(OrchestrationV2UsageLimitAlternate),
+});
+export type OrchestrationV2UsageLimitChoice = typeof OrchestrationV2UsageLimitChoice.Type;
+
 export const OrchestrationV2RuntimeRequest = Schema.Struct({
   id: RuntimeRequestId,
   nodeId: NodeId,
@@ -1291,7 +1312,7 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   nativeRequestRef: Schema.NullOr(OrchestrationV2ProviderRef),
   kind: Schema.Union([
     ProviderRequestKind,
-    Schema.Literals(["dynamic_tool_call", "user_input", "auth_refresh"]),
+    Schema.Literals(["dynamic_tool_call", "user_input", "auth_refresh", "usage_limit_choice"]),
   ]),
   status: Schema.Literals(["pending", "resolved", "expired", "cancelled"]),
   responseCapability: Schema.Union([
@@ -1308,6 +1329,7 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   decision: Schema.optional(ProviderApprovalDecision),
   feedback: Schema.optional(Schema.String),
   answers: Schema.optional(ProviderUserInputAnswers),
+  usageLimitChoice: Schema.optional(OrchestrationV2UsageLimitChoice),
 });
 export type OrchestrationV2RuntimeRequest = typeof OrchestrationV2RuntimeRequest.Type;
 
@@ -3273,6 +3295,9 @@ export const OrchestrationV2Command = Schema.Union([
     limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecoveryUpdate)),
     /** Link (object) or unlink (null) a pull request; absent leaves it unchanged. */
     linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
+    /** Set (value) or clear (null) the thread's agent team override; absent leaves it unchanged. */
+    agentRoles: Schema.optional(Schema.NullOr(AgentRolesSetting)),
+    agentRoleAssignments: Schema.optional(Schema.NullOr(AgentRoleAssignments)),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.pull-request.link"),
@@ -3842,6 +3867,16 @@ const OrchestrationV2InternalCommand = Schema.Union([
         notification: OrchestrationV2Notification,
       }),
     ),
+  }),
+  /** Internal so no client can forge a usage-limit choice card with arbitrary alternates. */
+  Schema.Struct({
+    type: Schema.Literal("thread.usage-limit-choice.offer"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+    runId: RunId,
+    resetAt: IsoDateTime,
+    alternates: Schema.NonEmptyArray(OrchestrationV2UsageLimitAlternate),
   }),
 ]);
 export type OrchestrationV2InternalCommand = typeof OrchestrationV2InternalCommand.Type;

@@ -149,20 +149,13 @@ const postBotThreadMessage = Effect.fn("environment.bot.postBotThreadMessage")(f
     return yield* failEnvironmentNotFound("thread_not_found");
   }
   const snapshot = yield* threads.getThreadSnapshot(args.params.threadId);
-  const projectService = yield* ProjectService.ProjectService;
-  const projectEntry = Option.getOrUndefined(
-    yield* projectService
-      .getById(shellRow.projectId)
-      .pipe(Effect.catch(() => Effect.succeed(Option.none()))),
-  );
   const dispatchPlan = yield* resolveBotTeamDispatchPlan({
     sendWithoutTeam: args.payload.sendWithoutTeam,
     botName: principal.name,
     callerText,
     isNewThread: false,
     threadMessages: snapshot.projection.messages,
-    projectId: shellRow.projectId,
-    projectEntry,
+    thread: snapshot.projection.thread,
   });
   const messageId = MessageId.make(NodeCrypto.randomUUID());
   const commandId = CommandId.make(`bot-post:${principal.credentialId}:${messageId}`);
@@ -351,8 +344,6 @@ const createBotThread = Effect.fn("environment.bot.createThread")(function* (arg
     botName: principal.name,
     callerText,
     isNewThread: true,
-    projectId: targetProjectId,
-    projectEntry,
   });
   if (dispatchPlan.orchestratorModel !== undefined) {
     modelSelection = dispatchPlan.orchestratorModel;

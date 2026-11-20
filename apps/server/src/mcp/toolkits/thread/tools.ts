@@ -8,6 +8,9 @@ import {
   OrchestrationV2ContextTransfer,
   TrimmedNonEmptyString,
   ModelSelection,
+  AgentRole,
+  AgentRoleAssignments,
+  AgentRolesSetting,
   RuntimeMode,
   ProviderInteractionMode,
   RuntimeRequestId,
@@ -151,15 +154,23 @@ const threadConfiguration = Schema.Struct({
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  /** The thread's agent-team override; null inherits the environment's defaults. */
+  agentRoles: Schema.NullOr(Schema.Array(AgentRole)),
+  agentRoleAssignments: Schema.NullOr(AgentRoleAssignments),
+  /** The effective team after the override: override, else the environment's defaults. */
+  effectiveAgentRoles: Schema.NullOr(Schema.Array(AgentRole)),
+  effectiveAgentRoleAssignments: Schema.NullOr(AgentRoleAssignments),
 });
 const ThreadConfigureTool = Tool.make("ec_thread_configure", {
   ...commandTool,
   description:
-    "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`.",
+    "Read a thread's provider, model, modes, and agent team, or set them. Omit `threadId` for this thread. `modelSelection` sets provider, model, and options; values from `orchestrator_capabilities`. `agentRoles`/`agentRoleAssignments` set the thread's agent-team override; null clears it back to the environment defaults. Permission modes stay.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
     modelSelection: Schema.optional(ModelSelection),
+    agentRoles: Schema.optional(Schema.NullOr(AgentRolesSetting)),
+    agentRoleAssignments: Schema.optional(Schema.NullOr(AgentRoleAssignments)),
   }),
   success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),
 }).annotate(Tool.Destructive, true);

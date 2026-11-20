@@ -197,7 +197,8 @@ export function isSnoozed(
   const snoozedAtMs = toMillis(thread.snoozedAt);
   if (
     thread.pendingRuntimeRequest !== null &&
-    (thread.pendingRuntimeRequest.kind !== "user_input" ||
+    ((thread.pendingRuntimeRequest.kind !== "user_input" &&
+      thread.pendingRuntimeRequest.kind !== "usage_limit_choice") ||
       snoozedAtMs === null ||
       DateTime.toEpochMillis(thread.pendingRuntimeRequest.createdAt) > snoozedAtMs)
   ) {

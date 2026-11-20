@@ -124,7 +124,7 @@ function subagentRequest(thread: OrchestrationV2ThreadShell): PendingSubagentReq
   ) {
     return null;
   }
-  return kind === "user_input" ? "user_input" : "approval";
+  return kind === "user_input" || kind === "usage_limit_choice" ? "user_input" : "approval";
 }
 
 /** A user-only card keeps its mark through roll-ups; clients see it as user_input. */
@@ -144,7 +144,7 @@ function sideChatRequest(thread: OrchestrationV2ThreadShell): PendingSubagentReq
   if (kind === undefined || kind === "auth_refresh" || thread.lineage.sideChat !== true) {
     return null;
   }
-  return kind === "user_input" ? "user_input" : "approval";
+  return kind === "user_input" || kind === "usage_limit_choice" ? "user_input" : "approval";
 }
 
 /**

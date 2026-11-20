@@ -114,6 +114,115 @@ export function resolveNewThreadModelSelection(input: {
   };
 }
 
+export interface UsageLimitAlternateOption {
+  readonly selection: ModelSelection;
+  readonly label: string;
+  readonly description: string;
+}
+
+const USAGE_LIMIT_ALTERNATE_LIMIT = 6;
+/** Same-account alternates keep the provider session, so they outrank other providers' defaults. */
+const USAGE_LIMIT_SAME_PROVIDER_ALTERNATE_LIMIT = 3;
+
+/**
+ * Models a usage-limited run could continue on right now: the configured fallback first, then
+ * other unexhausted models on the limited instance, then each other provider's default.
+ */
+export function usageLimitAlternateSelections(input: {
+  readonly limitedSelection: ModelSelection;
+  readonly fallbackSelection: ModelSelection | null;
+  readonly providers: readonly ServerProvider[];
+  readonly now: number;
+  readonly settings?: ServerSettings;
+  readonly projectId?: ProjectId | null;
+}): readonly UsageLimitAlternateOption[] {
+  const eligible = (provider: ServerProvider | undefined): provider is ServerProvider =>
+    provider !== undefined &&
+    provider.enabled &&
+    provider.installed &&
+    isProviderAvailable(provider) &&
+    provider.auth.status !== "unauthenticated" &&
+    (input.settings === undefined ||
+      resolveProjectProviderInstanceEnabled(
+        input.settings,
+        input.projectId ?? null,
+        provider.instanceId,
+      ));
+  const usableModel = (provider: ServerProvider, slug: string): boolean =>
+    !provider.updateRequiredModels?.some((model) => model.slug === slug) &&
+    exhaustedUsageWindow(provider, input.now, slug) === undefined;
+  const alternates: UsageLimitAlternateOption[] = [];
+  const seen = new Set([`${input.limitedSelection.instanceId}\0${input.limitedSelection.model}`]);
+  const offer = (
+    provider: ServerProvider,
+    model: ServerProvider["models"][number],
+    options?: ModelSelection["options"],
+  ) => {
+    const key = `${provider.instanceId}\0${model.slug}`;
+    if (seen.has(key) || alternates.length >= USAGE_LIMIT_ALTERNATE_LIMIT) return;
+    if (!usableModel(provider, model.slug)) return;
+    seen.add(key);
+    const providerName =
+      provider.displayName?.trim() || PROVIDER_DISPLAY_NAMES[provider.driver] || provider.driver;
+    const modelName = model.name.trim() || model.slug;
+    const sameProvider = provider.instanceId === input.limitedSelection.instanceId;
+    alternates.push({
+      selection: {
+        instanceId: provider.instanceId,
+        model: model.slug,
+        ...(options === undefined ? {} : { options }),
+      },
+      label: sameProvider ? modelName : `${providerName} · ${modelName}`,
+      description: sameProvider
+        ? `Continue now on ${modelName}.`
+        : `Continue now on ${providerName} with ${modelName}.`,
+    });
+  };
+
+  const fallback = input.providers.find(
+    (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
+  );
+  if (input.fallbackSelection !== null && eligible(fallback)) {
+    const slug = input.fallbackSelection.model;
+    const catalogModel = fallback.models.find((entry) => entry.slug === slug);
+    offer(
+      fallback,
+      catalogModel ?? { slug, name: slug, isCustom: false, capabilities: null },
+      input.fallbackSelection.options,
+    );
+  }
+
+  const limited = input.providers.find(
+    (entry) => entry.instanceId === input.limitedSelection.instanceId,
+  );
+  if (limited !== undefined && eligible(limited)) {
+    const catalog = limited.models.filter((model) => !model.isCustom);
+    const ordered = [
+      ...catalog.filter((model) => model.isDefault === true),
+      ...catalog.filter((model) => model.isDefault !== true),
+    ];
+    let offered = 0;
+    for (const model of ordered) {
+      if (offered >= USAGE_LIMIT_SAME_PROVIDER_ALTERNATE_LIMIT) break;
+      const key = `${limited.instanceId}\0${model.slug}`;
+      if (seen.has(key) || !usableModel(limited, model.slug)) continue;
+      offer(limited, model);
+      offered += 1;
+    }
+  }
+
+  for (const provider of input.providers) {
+    if (alternates.length >= USAGE_LIMIT_ALTERNATE_LIMIT) break;
+    if (provider.instanceId === input.limitedSelection.instanceId || !eligible(provider)) continue;
+    const model =
+      provider.models.find((entry) => entry.isDefault === true && !entry.isCustom) ??
+      provider.models.find((entry) => !entry.isCustom) ??
+      provider.models[0];
+    if (model !== undefined) offer(provider, model);
+  }
+  return alternates;
+}
+
 export const CHATGPT_USAGE_URL = "https://chatgpt.com/#settings/Usage";
 export const CHATGPT_USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded";
 /** A ChatGPT Business admin caps plan use in other apps; only the admin can raise it. */

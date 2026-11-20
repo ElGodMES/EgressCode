@@ -1,12 +1,23 @@
-import { CommandId, MessageId, type OrchestrationV2Command } from "@egresscode/contracts";
+import {
+  CommandId,
+  MessageId,
+  RuntimeRequestId,
+  type OrchestrationV2Command,
+  type OrchestrationV2InternalCommand,
+  type OrchestrationV2UsageLimitAlternate,
+  type ServerProvider,
+} from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import type { OrchestrationV2DomainEvent } from "@egresscode/contracts";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
+import { usageLimitAlternateSelections } from "@egresscode/shared/usageLimits";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -27,7 +38,8 @@ export function limitRecoveryCommand(
     !thread.usageLimitResetAt ||
     thread.archivedAt !== null ||
     thread.settledOverride === "settled" ||
-    thread.pendingRuntimeRequest !== null
+    (thread.pendingRuntimeRequest !== null &&
+      thread.pendingRuntimeRequest.kind !== "usage_limit_choice")
   )
     return null;
   const resetMs = Date.parse(thread.usageLimitResetAt);
@@ -78,6 +90,51 @@ export function limitRecoveryCommand(
   };
 }
 
+/**
+ * The ask-user card offers alternates only on a fresh, not-yet-armed failure whose reset is still
+ * ahead. Its deterministic command id makes a repeated offer commit nothing.
+ */
+export function usageLimitChoiceCommand(
+  thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
+  alternates: ReadonlyArray<OrchestrationV2UsageLimitAlternate>,
+  nowMs: number,
+): Extract<
+  OrchestrationV2InternalCommand,
+  { readonly type: "thread.usage-limit-choice.offer" }
+> | null {
+  if (
+    thread.status !== "failed" ||
+    thread.lastErrorClass !== "usage_limit" ||
+    !thread.latestRunId ||
+    !thread.usageLimitResetAt ||
+    thread.archivedAt !== null ||
+    thread.settledOverride === "settled" ||
+    thread.pendingRuntimeRequest !== null ||
+    alternates.length === 0
+  )
+    return null;
+  const resetMs = Date.parse(thread.usageLimitResetAt);
+  if (
+    !Number.isFinite(resetMs) ||
+    resetMs <= DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt) ||
+    resetMs <= nowMs
+  )
+    return null;
+  const recovery = thread.limitRecovery;
+  if (recovery?.runId === thread.latestRunId && recovery.resetAt === thread.usageLimitResetAt)
+    return null;
+  const identity = `${thread.id}:${thread.latestRunId}:${resetMs}`;
+  return {
+    type: "thread.usage-limit-choice.offer",
+    commandId: CommandId.make(`limit-ask:${identity}`),
+    threadId: thread.id,
+    requestId: RuntimeRequestId.make(`limit-choice:${identity}`),
+    runId: thread.latestRunId,
+    resetAt: thread.usageLimitResetAt,
+    alternates: [alternates[0]!, ...alternates.slice(1)],
+  };
+}
+
 // Events that can make a thread a candidate or change its command; streaming items cannot.
 const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
   event.type.startsWith("thread.") ||
@@ -91,6 +148,7 @@ const makeSweep = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const settings = yield* ServerSettings.ServerSettingsService;
   const due = DueHint.make();
   yield* forkParked(
@@ -111,6 +169,22 @@ const makeSweep = Effect.gen(function* () {
       snooze: preferences.snoozeLimitedThreads,
     });
     let acted = false;
+    let providers: ReadonlyArray<ServerProvider> | null = null;
+    const alternatesFor = Effect.fnUntraced(function* (
+      thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
+    ) {
+      providers ??= yield* providerRegistry.getProviders.pipe(Effect.orElseSucceed(() => []));
+      if (providers.length === 0) return [];
+      return usageLimitAlternateSelections({
+        limitedSelection: thread.modelSelection,
+        fallbackSelection: resolveProjectSettings(preferences, thread.projectId).settings
+          .fallbackModelSelection,
+        providers,
+        now: nowMs,
+        settings: preferences,
+        projectId: thread.projectId,
+      });
+    });
     for (const thread of candidates) {
       const command = limitRecoveryCommand(
         thread,
@@ -118,25 +192,41 @@ const makeSweep = Effect.gen(function* () {
         nowMs,
         preferences.snoozeLimitedThreads,
       );
-      if (command === null) continue;
-      acted = true;
+      const offer =
+        command?.type === "message.dispatch" ||
+        thread.pendingRuntimeRequest !== null ||
+        (thread.limitRecovery?.runId === thread.latestRunId &&
+          thread.limitRecovery.resetAt === thread.usageLimitResetAt) ||
+        thread.usageLimitResetAt == null ||
+        !(Date.parse(thread.usageLimitResetAt) > nowMs)
+          ? null
+          : usageLimitChoiceCommand(thread, yield* alternatesFor(thread), nowMs);
+      if (command === null && offer === null) continue;
       yield* Effect.gen(function* () {
+        if (offer !== null) {
+          const result = yield* threads.dispatch(offer);
+          if (result?.replayed !== true) acted = true;
+        }
+        if (command === null) return;
         if (command.type === "thread.metadata.update" && command.limitRecovery != null) {
+          acted = true;
           yield* orchestrator.autoArmLimitRecovery({
             commandId: command.commandId,
             threadId: command.threadId,
             limitRecovery: command.limitRecovery,
           });
         } else {
-          yield* threads.dispatch(command);
+          const result = yield* threads.dispatch(command);
+          if (result?.replayed !== true) acted = true;
         }
       }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
+        Effect.catchCause((cause) => {
+          acted = true;
+          return Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
             threadId: thread.id,
             cause,
-          }),
-        ),
+          });
+        }),
       );
     }
     // A sweep that acted, or failed to, re-checks on the next tick.

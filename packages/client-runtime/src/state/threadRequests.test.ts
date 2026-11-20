@@ -642,3 +642,79 @@ it("loads only child approvals and retains their destination across environments
   unmount();
   registry.dispose();
 });
+
+it("surfaces usage_limit_choice as a dismissible pending user input without blocking approvals", () => {
+  const choiceRequestId = RuntimeRequestId.make("limit-choice:1");
+  const choiceNodeId = NodeId.make("limit-choice:node:1");
+  const projection: OrchestrationV2ThreadProjection = {
+    ...v2Projection,
+    runtimeRequests: [
+      {
+        id: choiceRequestId,
+        nodeId: choiceNodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "usage_limit_choice",
+        status: "pending",
+        responseCapability: { type: "message" },
+        createdAt: v2Now,
+        resolvedAt: null,
+      },
+    ],
+    turnItems: [
+      {
+        id: TurnItemId.make("limit-choice:item:1"),
+        threadId: v2Projection.thread.id,
+        runId: null,
+        nodeId: choiceNodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "waiting",
+        title: null,
+        startedAt: v2Now,
+        completedAt: null,
+        updatedAt: v2Now,
+        type: "user_input_request",
+        requestId: choiceRequestId,
+        responseMode: "message",
+        questions: [
+          {
+            id: "model",
+            header: "Usage limit",
+            question: "Choose how to continue:",
+            allowCustomAnswer: false,
+            options: [
+              { label: "Claude · Sonnet 4.6", description: "Switch to Claude", value: "0" },
+              { label: "Wait for reset", description: "Resume automatically", value: "wait" },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const pending = derivePendingThreadRequests(projection);
+  expect(pending.approvals).toEqual([]);
+  expect(pending.userInputs).toHaveLength(1);
+  expect(pending.userInputs[0]).toMatchObject({
+    requestId: choiceRequestId,
+    responseMode: "message",
+  });
+  expect(pending.userInputs[0]?.questions[0]?.allowCustomAnswer).toBe(false);
+
+  const shell = presentThreadShell(EnvironmentId.make("local"), {
+    ...v2ThreadShell,
+    pendingRuntimeRequest: {
+      id: choiceRequestId,
+      kind: "usage_limit_choice",
+      createdAt: v2Now,
+      blocking: false,
+      userOnly: true,
+    },
+  });
+  expect(shell.hasPendingUserInput).toBe(true);
+  expect(shell.hasPendingApprovals).toBe(false);
+});

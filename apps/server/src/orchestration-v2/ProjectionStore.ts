@@ -184,6 +184,8 @@ export type ProjectionRecoveryKind =
 export type ProjectionLimitRecoveryCandidate = Pick<
   OrchestrationV2ThreadShell,
   | "id"
+  | "projectId"
+  | "modelSelection"
   | "status"
   | "lastErrorClass"
   | "latestRunId"
@@ -1706,6 +1708,7 @@ function pendingRuntimeRequestSummary(
     kind: request.kind,
     createdAt: request.createdAt,
     blocking: request.responseCapability.type !== "message",
+    ...(request.kind === "usage_limit_choice" ? { userOnly: true } : {}),
   };
 }
 
@@ -1770,12 +1773,13 @@ export function threadShellFromProjection(
     runs.filter(isActivityRunForShell).toSorted((left, right) => right.ordinal - left.ordinal)[0] ??
     null;
   const liveRunIds = new Set(runs.filter(isActivityRunForShell).map((run) => run.id));
+  const isQuestionKind = (kind: string) => kind === "user_input" || kind === "usage_limit_choice";
   let pendingRuntimeRequest = pendingRuntimeRequestSummary(
     projection.runtimeRequests
       .filter((request) => request.status === "pending")
       .toSorted(
         (left, right) =>
-          Number(left.kind === "user_input") - Number(right.kind === "user_input") ||
+          Number(isQuestionKind(left.kind)) - Number(isQuestionKind(right.kind)) ||
           DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
       )[0] ?? null,
   );
@@ -1788,7 +1792,7 @@ export function threadShellFromProjection(
     );
   const latestUserAuthoredMessageAt =
     userMessages.find((message) => message.createdBy === "user")?.updatedAt ?? null;
-  if (pendingRuntimeRequest === null || pendingRuntimeRequest.kind === "user_input") {
+  if (pendingRuntimeRequest === null || isQuestionKind(pendingRuntimeRequest.kind)) {
     const waitingCard = secretRequestAsPendingInput(
       projection.turnItems
         .filter(
@@ -4716,6 +4720,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly completed_at: string | null;
           readonly failure_payload_json: string;
           readonly last_error: string | null;
+          readonly pending_choice_payload_json: string | null;
         }>`
           SELECT t.payload_json, r.run_id, r.completed_at,
             item.payload_json AS failure_payload_json,
@@ -4729,7 +4734,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND session.provider_instance_id = t.provider_instance_id
               ORDER BY session.updated_at DESC, session.provider_session_id DESC
               LIMIT 1
-            ) AS last_error
+            ) AS last_error,
+            (
+              SELECT request.payload_json
+              FROM orchestration_v2_projection_runtime_requests request
+              WHERE request.thread_id = t.thread_id
+                AND request.status = 'pending'
+                AND request.kind = 'usage_limit_choice'
+              ORDER BY request.created_at DESC, request.runtime_request_id DESC
+              LIMIT 1
+            ) AS pending_choice_payload_json
           FROM orchestration_v2_projection_threads t
           INNER JOIN orchestration_v2_projection_runs r ON r.run_id = (
             SELECT latest.run_id FROM orchestration_v2_projection_runs latest
@@ -4785,6 +4799,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND (
                   ${booleanInt(options.autoResume)}
                   OR (${booleanInt(options.snooze)} AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)}))
+                  OR (
+                    julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)})
+                    AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_runtime_requests offered
+                      WHERE offered.thread_id = t.thread_id
+                        AND offered.kind = 'usage_limit_choice'
+                        AND json_extract(offered.payload_json, '$.usageLimitChoice.runId') = r.run_id
+                        AND json_extract(offered.payload_json, '$.usageLimitChoice.resetAt') = json_extract(item.payload_json, '$.failure.resetAt')
+                    )
+                  )
                 )
                 -- A subagent of a settled, archived or deleted parent is abandoned work.
                 AND NOT EXISTS (
@@ -4799,9 +4823,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 )
               )
             )
+            -- A usage-limit choice card waits on the user but must not freeze recovery.
             AND NOT EXISTS (
               SELECT 1 FROM orchestration_v2_projection_runtime_requests request
               WHERE request.thread_id = t.thread_id AND request.status = 'pending'
+                AND request.kind <> 'usage_limit_choice'
             )
           ORDER BY t.thread_id
         `;
@@ -4814,8 +4840,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             row.last_error,
           );
           if (summary.lastErrorClass !== "usage_limit") continue;
+          const pendingRuntimeRequest =
+            row.pending_choice_payload_json === null
+              ? null
+              : pendingRuntimeRequestSummary(
+                  yield* decodeRuntimeRequestPayload(row.pending_choice_payload_json),
+                );
           candidates.push({
             id: thread.id,
+            projectId: thread.projectId,
+            modelSelection: thread.modelSelection,
             status: "failed",
             lastErrorClass: summary.lastErrorClass,
             usageLimitResetAt: summary.usageLimitResetAt,
@@ -4825,7 +4859,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             updatedAt: thread.updatedAt,
             archivedAt: thread.archivedAt,
             settledOverride: thread.settledOverride,
-            pendingRuntimeRequest: null,
+            pendingRuntimeRequest,
             limitRecovery: thread.limitRecovery ?? null,
             snoozedUntil: thread.snoozedUntil ?? null,
           });
@@ -5423,7 +5457,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   (node.run_id IS NULL AND node.kind = 'root_turn')
                   OR node.node_id IN (
                     SELECT node_id FROM orchestration_v2_projection_runtime_requests
-                    WHERE thread_id = ${threadId} AND status = 'pending' AND kind = 'user_input'
+                    WHERE thread_id = ${threadId} AND status = 'pending'
+                      AND kind IN ('user_input', 'usage_limit_choice')
                   )
                   OR node.run_id IN (
                     SELECT run_id FROM orchestration_v2_projection_runs
@@ -5613,7 +5648,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     item.type = 'user_input_request'
                     AND json_extract(item.payload_json, '$.requestId') IN (
                       SELECT runtime_request_id FROM orchestration_v2_projection_runtime_requests
-                      WHERE thread_id = ${threadId} AND status = 'pending' AND kind = 'user_input'
+                      WHERE thread_id = ${threadId} AND status = 'pending'
+                        AND kind IN ('user_input', 'usage_limit_choice')
                     )
                   )
                   OR (
@@ -8070,7 +8106,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 FROM orchestration_v2_projection_runtime_requests request
                 WHERE request.thread_id = t.thread_id
                   AND request.status = 'pending'
-                ORDER BY (request.kind = 'user_input') ASC,
+                ORDER BY (request.kind IN ('user_input', 'usage_limit_choice')) ASC,
                   request.created_at DESC, request.runtime_request_id DESC
                 LIMIT 1
               ) AS pending_request_payload_json,
@@ -8650,7 +8686,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               )
             : null;
         if (
-          (pendingRuntimeRequest === null || pendingRuntimeRequest.kind === "user_input") &&
+          (pendingRuntimeRequest === null ||
+            pendingRuntimeRequest.kind === "user_input" ||
+            pendingRuntimeRequest.kind === "usage_limit_choice") &&
           waitingCards.length > 0
         ) {
           const waitingCard = secretRequestAsPendingInput(

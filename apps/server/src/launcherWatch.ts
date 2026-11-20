@@ -1,11 +1,28 @@
+import * as NodeStream from "@effect/platform-node/NodeStream";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 
 const DEFAULT_POLL_INTERVAL = Duration.seconds(2);
 
 // Capture before config and bootstrap reads to detect launcher loss during startup.
 const startupParentPid = process.ppid;
+
+export const readDesktopShutdownRequest = Effect.fn("launcherWatch.readDesktopShutdownRequest")(
+  function* (input = process.stdin as NodeJS.ReadableStream) {
+    const line = yield* NodeStream.fromReadable<Uint8Array>({
+      evaluate: () => input,
+    }).pipe(
+      Stream.decodeText(),
+      Stream.splitLines,
+      Stream.runHead,
+      Effect.orElseSucceed(() => Option.none()),
+    );
+    return Option.contains(line, "stop");
+  },
+);
 
 /**
  * Any parent change signals launcher loss, including adoption by a Linux subreaper;

@@ -1,6 +1,7 @@
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -24,6 +25,7 @@ import {
   paceRemainingPercent,
   usesChatGptSharing,
   resolveNewThreadModelSelection,
+  usageLimitAlternateSelections,
 } from "./usageLimits.ts";
 import { collectLimitNotices } from "./usageLimitsCopy.ts";
 
@@ -208,6 +210,183 @@ describe("new thread model fallback", () => {
       ).toEqual(usesFallback ? fallback : defaultSelection);
     },
   );
+});
+
+describe("usageLimitAlternateSelections", () => {
+  const model = (slug: string, name = slug, isDefault = false) => ({
+    slug,
+    name,
+    isCustom: false,
+    isDefault,
+    capabilities: null,
+  });
+
+  it("prioritizes fallback with preserved options, caps same-instance models at 3, and caps total at 6", () => {
+    const projectId = ProjectId.make("project:alt");
+    const limitedInstance = ProviderInstanceId.make("opencode");
+    const claudeInstance = ProviderInstanceId.make("claudeAgent");
+    const codexInstance = ProviderInstanceId.make("codex");
+    const geminiInstance = ProviderInstanceId.make("gemini");
+    const cursorInstance = ProviderInstanceId.make("cursor");
+    const disabledInstance = ProviderInstanceId.make("grok");
+
+    const providers: ReadonlyArray<ServerProvider> = [
+      provider({
+        instanceId: limitedInstance,
+        driver: ProviderDriverKind.make("opencode"),
+        displayName: "OpenCode",
+        models: [
+          model("opencode/limited", "Limited", true),
+          model("opencode/alt-1", "Alt 1"),
+          model("opencode/alt-2", "Alt 2"),
+          model("opencode/alt-3", "Alt 3"),
+          model("opencode/alt-4", "Alt 4"),
+        ],
+        usageLimits: {
+          checkedAt: "2026-09-03T11:00:00.000Z",
+          windows: [
+            {
+              ...window,
+              id: "budget_model",
+              usedPercent: 100,
+              modelIds: ["opencode/limited"],
+            },
+          ],
+        },
+      }),
+      provider({
+        instanceId: claudeInstance,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        displayName: "Claude",
+        models: [
+          model("claude-sonnet-4-6", "Sonnet 4.6", true),
+          model("claude-opus-4-6", "Opus 4.6"),
+        ],
+      }),
+      provider({
+        instanceId: codexInstance,
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Codex",
+        models: [model("gpt-5.4", "GPT-5.4", true)],
+      }),
+      provider({
+        instanceId: geminiInstance,
+        driver: ProviderDriverKind.make("gemini"),
+        displayName: "Gemini",
+        models: [model("gemini-2.5-pro", "Gemini 2.5 Pro", true)],
+      }),
+      provider({
+        instanceId: cursorInstance,
+        driver: ProviderDriverKind.make("cursor"),
+        displayName: "Cursor",
+        models: [model("composer-2.5", "Composer 2.5", true)],
+      }),
+      provider({
+        instanceId: disabledInstance,
+        driver: ProviderDriverKind.make("grok"),
+        displayName: "Grok",
+        models: [model("grok-4", "Grok 4", true)],
+      }),
+    ];
+
+    const alternates = usageLimitAlternateSelections({
+      limitedSelection: { instanceId: limitedInstance, model: "opencode/limited" },
+      fallbackSelection: {
+        instanceId: claudeInstance,
+        model: "claude-opus-4-6",
+        options: [{ id: "effort", value: "high" }],
+      },
+      providers,
+      now,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [limitedInstance]: { driver: ProviderDriverKind.make("opencode"), enabled: true },
+          [claudeInstance]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+          [codexInstance]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+          [geminiInstance]: { driver: ProviderDriverKind.make("gemini"), enabled: true },
+          [cursorInstance]: { driver: ProviderDriverKind.make("cursor"), enabled: true },
+          [disabledInstance]: { driver: ProviderDriverKind.make("grok"), enabled: true },
+        },
+        projectSettingsOverrides: {
+          [projectId]: {
+            providerInstances: {
+              [disabledInstance]: { enabled: false },
+            },
+          },
+        },
+      },
+      projectId,
+    });
+
+    expect(alternates).toHaveLength(6);
+    expect(alternates[0]).toEqual({
+      selection: {
+        instanceId: claudeInstance,
+        model: "claude-opus-4-6",
+        options: [{ id: "effort", value: "high" }],
+      },
+      label: "Claude · Opus 4.6",
+      description: "Continue now on Claude with Opus 4.6.",
+    });
+    expect(alternates.slice(1, 4).map((alt) => alt.selection.model)).toEqual([
+      "opencode/alt-1",
+      "opencode/alt-2",
+      "opencode/alt-3",
+    ]);
+    expect(alternates.slice(4).map((alt) => alt.selection.instanceId)).toEqual([
+      claudeInstance,
+      codexInstance,
+    ]);
+    expect(alternates.some((alt) => alt.selection.instanceId === disabledInstance)).toBe(false);
+  });
+
+  it("returns empty when all other providers are exhausted, unauthenticated, unavailable, or update-required", () => {
+    const exhaustedWindow = {
+      checkedAt: "2026-09-03T11:00:00.000Z",
+      windows: [{ ...window, usedPercent: 100 }],
+    };
+    const alternates = usageLimitAlternateSelections({
+      limitedSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      fallbackSelection: {
+        instanceId: ProviderInstanceId.make("claude"),
+        model: "claude-sonnet-4-6",
+      },
+      providers: [
+        provider({
+          instanceId: ProviderInstanceId.make("codex"),
+          models: [model("gpt-5.4", "GPT-5.4", true)],
+          usageLimits: exhaustedWindow,
+        }),
+        provider({
+          instanceId: ProviderInstanceId.make("claude"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          models: [model("claude-sonnet-4-6", "Sonnet 4.6", true)],
+          usageLimits: exhaustedWindow,
+        }),
+        provider({
+          instanceId: ProviderInstanceId.make("gemini"),
+          driver: ProviderDriverKind.make("gemini"),
+          auth: { status: "unauthenticated" },
+          models: [model("gemini-2.5-pro", "Gemini 2.5 Pro", true)],
+        }),
+        provider({
+          instanceId: ProviderInstanceId.make("cursor"),
+          driver: ProviderDriverKind.make("cursor"),
+          availability: "unavailable",
+          models: [model("composer-2.5", "Composer 2.5", true)],
+        }),
+        provider({
+          instanceId: ProviderInstanceId.make("grok"),
+          driver: ProviderDriverKind.make("grok"),
+          models: [model("grok-4", "Grok 4", true)],
+          updateRequiredModels: [{ slug: "grok-4", name: "Grok 4", minVersion: "2.0.0" }],
+        }),
+      ],
+      now,
+    });
+    expect(alternates).toEqual([]);
+  });
 });
 
 describe("pace", () => {

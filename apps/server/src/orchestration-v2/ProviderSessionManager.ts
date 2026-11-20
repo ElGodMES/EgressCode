@@ -490,16 +490,14 @@ export const layerWithOptions = (
           );
         },
       );
-      /** True when the thread's project has an agent-team roster: orchestrator plus teammates. */
+      /** True when the thread has an agent-team roster (thread override, else environment defaults): orchestrator plus teammates. */
       const resolvedTeamRoster = Effect.fn("ProviderSessionManagerV2.resolvedTeamRoster")(
         function* (threadId: ThreadId) {
           if (Option.isNone(serverSettings)) return false;
           return yield* Effect.gen(function* () {
             const settings = yield* serverSettings.value.getSettings;
             const thread = yield* projectionStore.getThread(threadId);
-            const assignments =
-              settings.projectSettingsOverrides[thread.projectId]?.agentRoleAssignments ??
-              settings.agentRoleAssignments;
+            const assignments = thread.agentRoleAssignments ?? settings.agentRoleAssignments;
             return assignments?.orchestrator !== undefined && Object.keys(assignments).length > 1;
           }).pipe(
             Effect.catch((cause) =>

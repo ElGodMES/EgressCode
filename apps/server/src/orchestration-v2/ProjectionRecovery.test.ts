@@ -1311,12 +1311,17 @@ it.effect.each([
       },
     });
 
+    yield* recovery.prepareForShutdown;
+    yield* recovery.reconcile("shutdown");
+    yield* recovery.reconcile("startup");
     yield* recovery.reconcile("startup");
 
-    const effects = yield* sql<{ readonly effect_id: string }>`
-      SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id = ${threadId}
+    const effects = yield* sql<{ readonly effect_id: string; readonly status: string }>`
+      SELECT effect_id, status FROM orchestration_v2_effect_outbox WHERE thread_id = ${threadId}
     `;
-    assert.deepEqual(effects, [{ effect_id: `effect:restart-continuation:${settledRun}` }]);
+    assert.deepEqual(effects, [
+      { effect_id: `effect:restart-continuation:${settledRun}`, status: "pending" },
+    ]);
     const projection = yield* projections.getThreadProjection(threadId);
     assert.deepEqual(projection.runs[0]?.restartCancelledBackgroundWork, [
       { kind: "subagent", label: "sleep 150 (subagent agent)", id: "agent" },
@@ -1444,7 +1449,8 @@ it.effect("wakes a settled run whose native subagent ran on its own provider thr
       },
     });
 
-    yield* recovery.reconcile("startup");
+    yield* recovery.prepareForShutdown;
+    yield* recovery.reconcile("shutdown");
 
     const effects = yield* sql<{ readonly effect_id: string }>`
       SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id = ${threadId}
@@ -1556,7 +1562,8 @@ it.effect("leaves a finished delegated child's background roster to the child", 
       },
     });
 
-    yield* recovery.reconcile("startup");
+    yield* recovery.prepareForShutdown;
+    yield* recovery.reconcile("shutdown");
 
     const effects = yield* sql<{ readonly effect_id: string }>`
       SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id = ${child}

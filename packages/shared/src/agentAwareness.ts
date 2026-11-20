@@ -155,7 +155,11 @@ function resolveThreadAwarenessPhaseV2(
   thread: ProjectThreadAwarenessV2Input["thread"],
   subagentRequest: SubagentRequestAwareness | null,
 ): AgentAwarenessPhase | null {
-  if (thread.pendingRuntimeRequest?.kind === "user_input") return "waiting_for_input";
+  if (
+    thread.pendingRuntimeRequest?.kind === "user_input" ||
+    thread.pendingRuntimeRequest?.kind === "usage_limit_choice"
+  )
+    return "waiting_for_input";
   if (
     thread.pendingRuntimeRequest !== null &&
     thread.pendingRuntimeRequest.kind !== "auth_refresh"

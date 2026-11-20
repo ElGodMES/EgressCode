@@ -149,6 +149,8 @@ export interface UpdateThreadMetadataInput extends ThreadCommandInput {
   readonly regenerateTitle?: boolean;
   readonly linkedPullRequest?: ThreadLinkedPullRequest | null;
   readonly expectedEmpty?: boolean;
+  readonly agentRoles?: import("@egresscode/contracts").AgentRole[] | null;
+  readonly agentRoleAssignments?: import("@egresscode/contracts").AgentRoleAssignments | null;
 }
 
 export interface SetThreadRuntimeModeInput extends ThreadCommandInput {
@@ -697,7 +699,9 @@ export const updateThreadMetadata = Effect.fn("EnvironmentCommands.updateThreadM
       input.worktreePath !== undefined ||
       input.regenerateTitle !== undefined ||
       input.linkedPullRequest !== undefined ||
-      input.limitRecovery !== undefined
+      input.limitRecovery !== undefined ||
+      input.agentRoles !== undefined ||
+      input.agentRoleAssignments !== undefined
     ) {
       result = yield* dispatch({
         type: "thread.metadata.update",
@@ -712,6 +716,10 @@ export const updateThreadMetadata = Effect.fn("EnvironmentCommands.updateThreadM
         ...(input.linkedPullRequest === undefined
           ? {}
           : { linkedPullRequest: input.linkedPullRequest }),
+        ...(input.agentRoles === undefined ? {} : { agentRoles: input.agentRoles }),
+        ...(input.agentRoleAssignments === undefined
+          ? {}
+          : { agentRoleAssignments: input.agentRoleAssignments }),
       });
     }
     if (input.modelSelection !== undefined) {

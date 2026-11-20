@@ -327,18 +327,17 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     </SettingsRow>
   );
 
-  const agentTeamRow = (
+  const agentTeamRow = !isProjectScope ? (
     <AgentTeamSettings
       entries={entries}
       providers={providers}
       settings={settings}
       environmentId={representative?.environmentId ?? null}
       scopeKey={scopeKey}
-      isProjectScope={isProjectScope}
       mixed={agentTeamMixed}
       modelDisabledReason={modelDisabledReason}
     />
-  );
+  ) : null;
 
   const fallbackRow = !isProjectScope ? (
     <SettingsRow

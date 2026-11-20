@@ -199,6 +199,49 @@ function makeTestInstance(input: MakeInstanceInput) {
 }
 
 describe("DesktopBackendManager", () => {
+  it.effect("waits for a backend using the shutdown pipe before closing its process scope", () =>
+    Effect.gen(function* () {
+      const ready = yield* Deferred.make<void>();
+      const canExit = yield* Deferred.make<void>();
+      const received = yield* Deferred.make<string>();
+      const scopeClosed = yield* Deferred.make<void>();
+      const spawnerLayer = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (command._tag !== "StandardCommand") throw new Error("Expected a standard command.");
+            const stdin = command.options.stdin;
+            if (!Stream.isStream(stdin)) throw new Error("Expected a shutdown pipe on stdin.");
+            yield* Effect.addFinalizer(() => Deferred.succeed(scopeClosed, undefined));
+            return makeProcess({
+              exitCode: stdin.pipe(
+                Stream.decodeText(),
+                Stream.mkString,
+                Effect.tap((text) => Deferred.succeed(received, text)),
+                Effect.andThen(Deferred.await(canExit)),
+                Effect.as(ChildProcessSpawner.ExitCode(0)),
+              ),
+            });
+          }),
+        ),
+      );
+      const instance = yield* makeTestInstance({
+        config: { ...baseConfig, useShutdownPipe: true },
+        spawnerLayer,
+        onReady: Deferred.succeed(ready, undefined).pipe(Effect.asVoid),
+      });
+
+      yield* instance.start;
+      yield* Deferred.await(ready);
+      const stop = yield* instance.stop().pipe(Effect.forkChild);
+      assert.equal(yield* Deferred.await(received), "stop\n");
+      assert.isFalse(yield* Deferred.isDone(scopeClosed));
+      yield* Deferred.succeed(canExit, undefined);
+      yield* Fiber.join(stop);
+      assert.isTrue(yield* Deferred.isDone(scopeClosed));
+    }),
+  );
+
   it.effect("notifies readiness waiters on HTTP readiness and stop without clock advancement", () =>
     Effect.gen(function* () {
       const probe = yield* Deferred.make<void>();

@@ -84,8 +84,13 @@ function pendingQuestionAt(shell: ThreadSnoozeShell): string | null {
   const request = shell.source?.pendingRuntimeRequest;
   return (
     shell.pendingUserInputAt ??
-    (request?.kind === "user_input" ? DateTime.formatIso(request.createdAt) : null)
+    (request != null && isUserQuestion(request.kind) ? DateTime.formatIso(request.createdAt) : null)
   );
+}
+
+/** Message-capability questions; a usage-limit choice asks the user like an ordinary question. */
+function isUserQuestion(kind: string): boolean {
+  return kind === "user_input" || kind === "usage_limit_choice";
 }
 
 /**
@@ -95,12 +100,12 @@ function pendingQuestionAt(shell: ThreadSnoozeShell): string | null {
  */
 export function threadRaisedHandWhileSnoozed(shell: ThreadSnoozeShell): boolean {
   const request = shell.source?.pendingRuntimeRequest;
-  if (shell.hasPendingApprovals || (request != null && request.kind !== "user_input")) return true;
+  if (shell.hasPendingApprovals || (request != null && !isUserQuestion(request.kind))) return true;
   const questionAt = pendingQuestionAt(shell);
   // Snoozing an existing question means "ask me later". Only a new question
   // wakes it early; missing or invalid timestamps keep the request visible.
   if (
-    (shell.hasPendingUserInput || request?.kind === "user_input") &&
+    (shell.hasPendingUserInput || (request != null && isUserQuestion(request.kind))) &&
     (shell.snoozedAt == null ||
       questionAt == null ||
       !(Date.parse(questionAt) <= Date.parse(shell.snoozedAt)))
@@ -147,7 +152,7 @@ export function canSnooze(
 ): boolean {
   if (shell.hasPendingApprovals) return false;
   const request = shell.source?.pendingRuntimeRequest;
-  if (request != null && request.kind !== "user_input") return false;
+  if (request != null && !isUserQuestion(request.kind)) return false;
   if (shell.pendingSubagentRequest != null) return false;
   // A waiting guest message would wake it at once.
   if ((shell.pendingGuestMessageCount ?? 0) > 0) return false;

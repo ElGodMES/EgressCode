@@ -253,7 +253,7 @@ export function derivePendingThreadRequests(
   for (const request of projection.runtimeRequests) {
     if (request.status !== "pending") continue;
     const responseCapability = request.responseCapability.type;
-    if (request.kind === "user_input") {
+    if (request.kind === "user_input" || request.kind === "usage_limit_choice") {
       const item = projection.turnItems.findLast(
         (candidate) =>
           candidate.type === "user_input_request" && candidate.requestId === request.id,
