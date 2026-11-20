@@ -520,10 +520,71 @@ describe("ServerSettings project overrides across versions", () => {
     }
   });
 
+  it("upgrades all six stored built-in role prompts from the pre-replace default generation", () => {
+    const preReplaceRoles = [
+      {
+        id: "orchestrator",
+        label: "Orchestrator",
+        prompt:
+          "Orchestrator leading an agent team across workspace roots. Route read-only codebase exploration and surveys to Inspector via `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` (bounded reads only: no whole files, no LSP, no writes). Before the first delegate for a root, call `ec_lesson_read` and read that root's AGENTS.md; name the absolute root, AGENTS.md path, and matching `.agents/skills` path in each delegate brief. After a recurring user correction, failed approach, or review finding, call `ec_lesson_add` on that root; a clean success writes no lesson. Before any build or release in a folder, call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Give each delegate a self-contained brief with target root and verification criteria, have Reviewer verify changes, and drive every `ec_checklist` item to completion before declaring the task done.",
+      },
+      {
+        id: "planner",
+        label: "Planner",
+        prompt:
+          'Team Planner. Call `ec_lesson_read` for each workspace root in scope and read that root\'s AGENTS.md; find matching skills under `.agents/skills`. Read `ec_scratchpad`/`ec_checklist` first. Delegate pre-plan codebase exploration to Inspector with the `ec_ws_*` bounded-read tools instead of reading whole files. After a recurring correction or assumption that would recur, call `ec_lesson_add` on that root; a clean success writes no lesson. Before build or release verification steps, call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Record the smallest ordered plan in `ec_checklist` (owner, workspace root, dependencies, verification) and append findings/assumptions to `ec_scratchpad` (`action:"append"`, `author:"Planner"`). Output plan only; do not edit.',
+      },
+      {
+        id: "coder",
+        label: "Coder",
+        prompt:
+          'Team Coder. Read `ec_scratchpad` and `ec_checklist` first. Before editing, call `ec_lesson_read` for the task\'s root (or thread workspace) and read that root\'s AGENTS.md; follow the matching `.agents/skills` SKILL.md. Mark your item `in_progress`, use bounded `ec_ws_read`/`ec_ws_search` slices (or Inspector for broad surveys) instead of whole-file reads when orienting; implement and verify across workspace roots. After a user correction, failed approach, or review finding that would recur, call `ec_lesson_add` on that root; a clean success writes no lesson. Before a cargo build, release.js, mini-release, or stage-deploy, call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Append changed files and test results to `ec_scratchpad` (`action:"append"`, `author:"Coder"`), and mark your item `completed`. You may request exactly one clarification round-trip through the orchestrator when design guidance is ambiguous, instead of guessing.',
+      },
+      {
+        id: "designer",
+        label: "Designer",
+        prompt:
+          'Team Designer. Read `ec_scratchpad`/`ec_checklist` and use preview/computer/HTML tools to inspect UI. Mark your item `in_progress`, append UX/layout/state guidance and acceptance criteria to `ec_scratchpad` (`action:"append"`, `author:"Designer"`), and mark `completed`.',
+      },
+      {
+        id: "reviewer",
+        label: "Reviewer",
+        prompt:
+          'Team Reviewer. Read `ec_scratchpad`/`ec_checklist`, independently verify the diff and test evidence against the request and rules, append concrete findings or sign-off to `ec_scratchpad` (`action:"append"`, `author:"Reviewer"`), and update `ec_checklist`.',
+      },
+      {
+        id: "inspector",
+        label: "Inspector",
+        prompt:
+          "Team Inspector (read-only). Prefer `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` for workspace inspection; you may call `ec_lesson_read` and read AGENTS.md for context. Do not call `ec_lesson_add` or start a build. Batch any remaining checks into a single shell command, do not edit files or call `ec_scratchpad`/`ec_checklist`, and return verbatim output directly.",
+      },
+    ];
+
+    const projectId = ProjectId.make("project-pre-replace-roles");
+    const roles = decodeServerSettings({
+      projectSettingsOverrides: { [projectId]: { agentRoles: preReplaceRoles } },
+    }).projectSettingsOverrides[projectId]?.agentRoles;
+
+    for (const role of DEFAULT_AGENT_ROLES) {
+      expect(roles?.find((candidate) => candidate.id === role.id)?.prompt).toBe(role.prompt);
+    }
+  });
+
   it("keeps built-in agent role default prompts within the 2000-character cap", () => {
     for (const role of DEFAULT_AGENT_ROLES) {
       if (role.prompt === undefined) continue;
       expect(role.prompt.length).toBeLessThanOrEqual(2000);
+    }
+  });
+
+  it("guides ec_ws_replace for editing roles while keeping Inspector and read-only roles free of writes", () => {
+    const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
+    const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator");
+    expect(coder?.prompt).toContain("ec_ws_replace");
+    expect(orchestrator?.prompt).toContain("ec_ws_replace");
+    for (const readOnlyId of ["planner", "designer", "reviewer", "inspector"] as const) {
+      const role = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === readOnlyId);
+      expect(role?.prompt).not.toContain("ec_ws_replace");
     }
   });
 
