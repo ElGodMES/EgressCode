@@ -583,6 +583,7 @@ export function useComposerSend(input: ComposerSendInput) {
       roles: agentRoles,
       providerInstanceEntries,
       messageText: sendCtx.prompt,
+      composerSelection: sendCtx.selectedModelSelection,
     });
     if (teamSendResolution.kind === "blocked") {
       toastManager.add(

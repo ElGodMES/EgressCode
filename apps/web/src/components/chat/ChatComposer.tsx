@@ -130,6 +130,8 @@ import {
   sendToTeamDisabledTooltip as formatSendToTeamDisabledTooltip,
   shouldClearSendToTeamOnEligibilityLoss,
   shouldClearSendToTeamOnMultiSelect,
+  shouldShowSendWithoutTeam,
+  shouldShowTeamRosterTrigger,
 } from "./sendToTeamComposer.logic";
 import {
   DONT_SEND_TO_TEAM_LABEL,
@@ -2541,11 +2543,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const isExistingTeamThread =
     teamSelectionsForThread !== null ||
     (routeKind === "server" && isAgentTeamThread(threadMessages));
-  const teamSendAvailable =
-    (routeKind === "draft" &&
-      (multipleModelSelections?.length ?? 0) > 1 &&
-      agentRoleAssignments.orchestrator !== undefined) ||
-    (routeKind === "server" && teamSelectionsForThread !== null);
+  const teamSendAvailable = shouldShowSendWithoutTeam({
+    routeKind,
+    multipleModelCount: multipleModelSelections?.length ?? 0,
+    hasOrchestrator: agentRoleAssignments.orchestrator !== undefined,
+    isExistingTeamThread,
+  });
   const composerMessages = useMessages();
   const routeSendToTeamKey = scopedThreadKey(routeThreadRef);
   const [sendToTeamByRoute, setSendToTeamByRoute] = useState<Record<string, boolean>>({});
@@ -2631,17 +2634,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           shortLabel: composerMessages(SEND_TO_TEAM_SHORT),
         }
       : undefined;
-  const teamTriggerLabel = sendToTeam
+  const showTeamRoster = shouldShowTeamRosterTrigger({
+    sendToTeam,
+    isExistingTeamThread,
+    sendWithoutTeam,
+    rosterCount: teamRoster.length,
+  });
+  const teamTriggerLabel = showTeamRoster
     ? formatTeamRosterTriggerLabel(rosterDisplay.map((entry) => entry.shortLabel))
     : undefined;
-  const teamTriggerTooltip = sendToTeam
+  const teamTriggerTooltip = showTeamRoster
     ? formatTeamRosterTooltip(
         rosterDisplay.map((entry) =>
           entry.roleLabel ? `${entry.fullLabel} (${entry.roleLabel})` : entry.fullLabel,
         ),
       )
     : undefined;
-  const teamRosterModels = sendToTeam ? teamRoster : undefined;
+  const teamRosterModels = showTeamRoster ? teamRoster : undefined;
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- clears team intent when multi-select or eligibility changes
   useEffect(() => {
     if (shouldClearSendToTeamOnMultiSelect(multipleModelSelections)) {
@@ -2735,10 +2744,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     />
   );
   const sendToTeamStatusText =
-    sendToTeam && orchestratorDisplay
+    showTeamRoster && orchestratorDisplay
       ? formatSendingToTeamStatus(orchestratorDisplay.shortLabel, teammateCount)
       : null;
-  const sendToTeamSubmitLabel = sendToTeam ? composerMessages(SEND_TO_TEAM_LABEL) : undefined;
+  const sendToTeamSubmitLabel = showTeamRoster ? composerMessages(SEND_TO_TEAM_LABEL) : undefined;
   // An open question owns the space above the composer. Only a machine problem,
   // which is why an answer could not go through, stays beside it.
   const replyTo = composerDraft?.replyTo ?? null;
@@ -2806,7 +2815,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       variant="ghost"
                       onClick={() => handleRuntimeModeChange(runtimeModeCeilingFallback)}
                     >
-                      Switch to {runtimeModeConfig[runtimeModeCeilingFallback].label}
+                      Switch to{" "}
+                      {composerMessages(runtimeModeConfig[runtimeModeCeilingFallback].label)}
                     </Button>
                   ),
                 }),
@@ -3919,7 +3929,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                             ? "Choose a project above to start a thread"
                             : showProviderUnavailable
                               ? "Enable a provider in Settings to send a message"
-                              : sendToTeam
+                              : showTeamRoster
                                 ? composerMessages(SEND_TO_TEAM_PLACEHOLDER)
                                 : (offeredPromptSuggestion ?? DEFAULT_COMPOSER_PLACEHOLDER)
                     }

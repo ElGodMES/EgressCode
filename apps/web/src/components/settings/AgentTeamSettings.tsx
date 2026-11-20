@@ -8,7 +8,7 @@ import {
   type ServerProvider,
   type UnifiedSettings,
 } from "@egresscode/contracts";
-import { pickModelSelection } from "@egresscode/shared/model";
+import { createModelSelection, pickModelSelection } from "@egresscode/shared/model";
 import { useNavigate } from "@tanstack/react-router";
 import { PlusIcon, XIcon } from "lucide-react";
 
@@ -19,7 +19,9 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
+import { ComposerEffortColumn, describeComposerEffort } from "../chat/ComposerModelEffort";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
+import type { TraitsSelectionInput } from "../chat/TraitsPicker";
 import {
   SETTINGS_PICKER_TRIGGER_CLASSNAME,
   SettingResetButton,
@@ -125,6 +127,24 @@ export function AgentTeamSettings({
           const anchorEntry = assigned
             ? entries.find((entry) => entry.instanceId === assigned.instanceId)
             : entries[0];
+          const roleEntry = anchorEntry;
+          const effortTraits: TraitsSelectionInput | null =
+            assigned && assigned.model.length > 0 && roleEntry
+              ? {
+                  provider: roleEntry.driverKind,
+                  instanceId: roleEntry.instanceId,
+                  models: roleEntry.models,
+                  model: assigned.model,
+                  modelOptions: assigned.options,
+                  onModelOptionsChange: (nextOptions) => {
+                    setAssignment(
+                      role.id,
+                      createModelSelection(roleEntry.instanceId, assigned.model, nextOptions),
+                    );
+                  },
+                }
+              : null;
+          const effort = describeComposerEffort(effortTraits, settings.effortDisplay, "sm");
           return (
             <div
               key={role.id}
@@ -175,6 +195,13 @@ export function AgentTeamSettings({
                     onInstanceModelChange={(instanceId, model) =>
                       assignModel(role, instanceId, model)
                     }
+                    {...(effortTraits
+                      ? {
+                          triggerSuffix: effort.suffix,
+                          triggerDetail: effort.detail,
+                          effortColumn: <ComposerEffortColumn traits={effortTraits} />,
+                        }
+                      : {})}
                   />
                 ) : (
                   <span className="text-sm text-muted-foreground">No providers available</span>

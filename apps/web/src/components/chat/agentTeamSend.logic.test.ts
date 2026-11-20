@@ -224,6 +224,63 @@ describe("Agent Team Send Plan", () => {
     expect(explicitPlan?.leadPrompt).not.toContain("- Inspector (Reviewer Prov)");
   });
 
+  it("lists effort options for every role, not only the orchestrator", () => {
+    const coder = createModelSelection(codexInstanceId, "gpt-4o", [
+      { id: "reasoningEffort", value: "high" },
+    ]);
+    const reviewer = createModelSelection(reviewerInstanceId, "o3-mini", [
+      { id: "reasoningEffort", value: "medium" },
+    ]);
+    const plan = buildAgentTeamSendPlan({
+      selections: [mockSelections[0]!, coder, reviewer],
+      providerInstanceEntries: mockEntries,
+      messageText: "Build it",
+      roleAssignments: new Map([
+        ["orchestrator", mockSelections[0]!],
+        ["coder", coder],
+        ["reviewer", reviewer],
+      ]),
+      roles: mockRoles,
+    });
+    expect(plan?.leadPrompt).toContain(
+      'Coder (Codex): providerInstanceId "codex-inst", model "gpt-4o", options [{"id":"reasoningEffort","value":"high"}]',
+    );
+    expect(plan?.leadPrompt).toContain(
+      'Reviewer (Reviewer Prov): providerInstanceId "reviewer-inst", model "o3-mini", options [{"id":"reasoningEffort","value":"medium"}]',
+    );
+    expect(plan?.leadPrompt).toContain("roster `options` in `target.options`");
+  });
+
+  it("keeps each role's effort when roles share a model, including the orchestrator's", () => {
+    const coderOnLeadModel = createModelSelection(claudeInstanceId, "claude-3-7-sonnet", [
+      { id: "reasoningEffort", value: "low" },
+    ]);
+    const reviewerOnCoderModel = createModelSelection(codexInstanceId, "gpt-4o", [
+      { id: "reasoningEffort", value: "medium" },
+    ]);
+    const coder = createModelSelection(codexInstanceId, "gpt-4o", [
+      { id: "reasoningEffort", value: "high" },
+    ]);
+    const plan = buildAgentTeamSendPlan({
+      selections: [mockSelections[0]!, coder],
+      providerInstanceEntries: mockEntries,
+      messageText: "Build it",
+      roleAssignments: new Map([
+        ["orchestrator", mockSelections[0]!],
+        ["coder", coderOnLeadModel],
+        ["reviewer", reviewerOnCoderModel],
+      ]),
+      roles: mockRoles,
+    });
+    expect(plan?.leadPrompt).toContain(
+      'Coder (Claude): providerInstanceId "claude-inst", model "claude-3-7-sonnet", options [{"id":"reasoningEffort","value":"low"}]',
+    );
+    expect(plan?.leadPrompt).toContain(
+      'Reviewer (Codex): providerInstanceId "codex-inst", model "gpt-4o", options [{"id":"reasoningEffort","value":"medium"}]',
+    );
+    expect(plan?.leadPrompt).not.toContain('"reasoningEffort","value":"high"');
+  });
+
   it("routes read-only probes to Inspector in the lead prompt", () => {
     const plan = buildAgentTeamSendPlan({
       selections: [mockSelections[0]!, mockSelections[1]!],
@@ -342,7 +399,7 @@ describe("Agent Team Send Plan", () => {
     expect(rulesStart).toBeGreaterThanOrEqual(0);
     expect(rulesEnd).toBeGreaterThan(rulesStart);
     const rulesSlice = plan!.leadPrompt.slice(rulesStart, rulesEnd + rulesEndMarker.length);
-    expect(Buffer.byteLength(rulesSlice, "utf8")).toBe(2091);
+    expect(Buffer.byteLength(rulesSlice, "utf8")).toBe(2085);
   });
 
   it("resolves team selections from role assignments", () => {

@@ -10,7 +10,38 @@ import {
   sendToTeamDisabledTooltip,
   shouldClearSendToTeamOnEligibilityLoss,
   shouldClearSendToTeamOnMultiSelect,
+  shouldShowSendWithoutTeam,
+  shouldShowTeamRosterTrigger,
 } from "./sendToTeamComposer.logic";
+
+describe("shouldShowSendWithoutTeam", () => {
+  it("shows on a team thread recognized from history, not only a live selection", () => {
+    expect(
+      shouldShowSendWithoutTeam({
+        routeKind: "server",
+        multipleModelCount: 0,
+        hasOrchestrator: true,
+        isExistingTeamThread: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowSendWithoutTeam({
+        routeKind: "server",
+        multipleModelCount: 0,
+        hasOrchestrator: true,
+        isExistingTeamThread: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowSendWithoutTeam({
+        routeKind: "draft",
+        multipleModelCount: 2,
+        hasOrchestrator: true,
+        isExistingTeamThread: false,
+      }),
+    ).toBe(true);
+  });
+});
 
 describe("resolveSendToTeamControlVisibility", () => {
   it("hides on multi-select, existing team threads, and pending input", () => {
@@ -134,6 +165,22 @@ describe("sendToTeam labels and reset rules", () => {
         blockReason: "orchestrator-unavailable",
         noRoles: false,
       }),
+    ).toBe(false);
+    expect(
+      shouldShowTeamRosterTrigger({
+        sendToTeam: false,
+        isExistingTeamThread: true,
+        sendWithoutTeam: false,
+        rosterCount: 2,
+      }),
     ).toBe(true);
+    expect(
+      shouldShowTeamRosterTrigger({
+        sendToTeam: false,
+        isExistingTeamThread: true,
+        sendWithoutTeam: true,
+        rosterCount: 2,
+      }),
+    ).toBe(false);
   });
 });

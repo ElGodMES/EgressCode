@@ -145,6 +145,36 @@ export function resolveRosterDisplayEntries(input: {
   });
 }
 
+/**
+ * The opt-out belongs on every team send, including a thread recognized from
+ * its history after the in-memory selection atom is gone.
+ */
+export function shouldShowSendWithoutTeam(input: {
+  readonly routeKind: "draft" | "server";
+  readonly multipleModelCount: number;
+  readonly hasOrchestrator: boolean;
+  readonly isExistingTeamThread: boolean;
+}): boolean {
+  return (
+    (input.routeKind === "draft" && input.multipleModelCount > 1 && input.hasOrchestrator) ||
+    (input.routeKind === "server" && input.isExistingTeamThread)
+  );
+}
+
+/** Keep the Team trigger after the first send, and while the user has not opted out. */
+export function shouldShowTeamRosterTrigger(input: {
+  readonly sendToTeam: boolean;
+  readonly isExistingTeamThread: boolean;
+  readonly sendWithoutTeam: boolean;
+  readonly rosterCount: number;
+}): boolean {
+  return (
+    (input.sendToTeam || input.isExistingTeamThread) &&
+    !input.sendWithoutTeam &&
+    input.rosterCount > 0
+  );
+}
+
 export function shouldClearSendToTeamOnEligibilityLoss(input: {
   readonly sendToTeam: boolean;
   readonly visibility: SendToTeamComposerVisibility;
@@ -157,8 +187,12 @@ export function shouldClearSendToTeamOnEligibilityLoss(input: {
   if (input.visibility === "hidden") {
     return true;
   }
-  if (input.noRoles || input.blockReason !== null) {
+  if (input.noRoles) {
     return true;
   }
-  return false;
+  // A usage-limited lead stays on the roster. Clearing the chip is what made Team disappear.
+  if (input.blockReason === null || input.blockReason === "orchestrator-unavailable") {
+    return false;
+  }
+  return true;
 }

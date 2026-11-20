@@ -229,6 +229,56 @@ describe("resolveAgentTeamSend", () => {
     expect(tooSmall).toEqual({ kind: "blocked", reason: "too-few-models" });
   });
 
+  it("follows up with the model the user picked when the lead cannot take the turn", () => {
+    const limited = entries.map((entry) =>
+      entry.instanceId === claudeInstanceId ? { ...entry, status: "error" as const } : entry,
+    );
+    const resolution = resolveAgentTeamSend({
+      ...aloneSend,
+      isExistingTeam: true,
+      persistedTeamSelections: selections,
+      composerSelection: selections[1]!,
+      providerInstanceEntries: limited,
+    });
+    expect(resolution.kind).toBe("team");
+    if (resolution.kind !== "team") return;
+    expect(resolution.plan.selection.instanceId).toBe(codexInstanceId);
+    expect(resolution.plan.leadPrompt).toContain("User follow-up request:");
+  });
+
+  it("follows a model switch even when the original lead is still ready", () => {
+    const resolution = resolveAgentTeamSend({
+      ...aloneSend,
+      isExistingTeam: true,
+      persistedTeamSelections: selections,
+      composerSelection: selections[1]!,
+    });
+    expect(resolution.kind).toBe("team");
+    if (resolution.kind !== "team") return;
+    expect(resolution.plan.selection.model).toBe("gpt-4o");
+  });
+
+  it("does not swallow an opted-in send when the orchestrator is unavailable", () => {
+    const limited = entries.map((entry) =>
+      entry.instanceId === claudeInstanceId ? { ...entry, status: "error" as const } : entry,
+    );
+    expect(
+      resolveAgentTeamSend({
+        ...aloneSend,
+        sendToTeam: true,
+        providerInstanceEntries: limited,
+        composerSelection: selections[1]!,
+      }).kind,
+    ).toBe("team");
+    expect(
+      resolveAgentTeamSend({
+        ...aloneSend,
+        sendToTeam: true,
+        providerInstanceEntries: limited.map((entry) => ({ ...entry, status: "error" as const })),
+      }).kind,
+    ).toBe("none");
+  });
+
   it("lets send without the team opt out of a team send", () => {
     expect(
       resolveAgentTeamSend({ ...aloneSend, sendToTeam: true, sendWithoutTeam: true }).kind,

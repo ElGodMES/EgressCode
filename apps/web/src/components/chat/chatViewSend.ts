@@ -36,6 +36,12 @@ import {
   DraftId,
 } from "../../composerDraftStore";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@egresscode/shared/composerContextReferences";
+import {
+  resolveTeamSelectionsFromRoleAssignments,
+  TEAM_LEAD_FOLLOWUP_INSTRUCTIONS,
+  TEAM_LEAD_INSTRUCTIONS,
+  TEAM_PLANNER_INSTRUCTIONS,
+} from "@egresscode/shared/agentTeamSend";
 import { createModelSelection } from "@egresscode/shared/model";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { getComposerPromptInjectionState, getComposerProviderState } from "./composerProviderState";
@@ -356,33 +362,10 @@ export const teamThreadSelectionsAtom = Atom.family((_threadId: string) =>
   Atom.make<ReadonlyArray<ModelSelection> | null>(null).pipe(Atom.keepAlive),
 );
 
-export function isAgentTeamThread(
-  messages: ReadonlyArray<{ readonly text: string }> | undefined,
-): boolean {
-  if (!messages || messages.length === 0) return false;
-  const first = messages[0];
-  return Boolean(
-    first?.text &&
-    (first.text.includes("You are leading an agent team") ||
-      first.text.includes("You are leading this agent team")),
-  );
-}
-
-export function resolveTeamSelectionsFromRoleAssignments(
-  roleAssignments: AgentRoleAssignments | undefined,
-): ReadonlyArray<ModelSelection> {
-  if (!roleAssignments) return [];
-  const selections: ModelSelection[] = [];
-  for (const selection of Object.values(roleAssignments)) {
-    if (
-      selection &&
-      !selections.some((s) => s.instanceId === selection.instanceId && s.model === selection.model)
-    ) {
-      selections.push(selection);
-    }
-  }
-  return selections;
-}
+export {
+  isAgentTeamThread,
+  resolveTeamSelectionsFromRoleAssignments,
+} from "@egresscode/shared/agentTeamSend";
 
 export interface AgentTeamSendPlan {
   /** Hydrated selection the orchestrator's normal send dispatches with. */
@@ -404,7 +387,7 @@ const FLASH_INSPECTOR_CANDIDATES: ReadonlyArray<{
   { slugPattern: /^composer-2$/i, lowEffortOption: { id: "reasoning_effort", value: "low" } },
 ];
 
-function resolveDefaultInspectorSelection(
+export function resolveDefaultInspectorSelection(
   providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>,
 ): ModelSelection | null {
   const readyEntries = providerInstanceEntries.filter(
@@ -425,36 +408,21 @@ function resolveDefaultInspectorSelection(
   return null;
 }
 
-const TEAM_LEAD_INSTRUCTIONS = `You are leading an agent team. Orchestrate end-to-end execution across your teammates until every part is implemented and verified.
-Rules:
-1. Tools & Init: Read \`ec_scratchpad\` and \`ec_checklist\` first. Teammates below are pre-resolved: pass their \`providerInstanceId\` and \`model\` directly to \`delegate_task\` without calling \`orchestrator_capabilities\` (and do not call \`task_status\` after \`mode: "wait"\`).
-2. Read-Only Probes: Route read-only probes and codebase exploration (surveys, symbol lookup, bounded file reads) to Inspector in a single \`delegate_task\` (\`mode: "wait"\`) instructing it to use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\` for bounded reads. Never whole files, never LSP, never writes through those tools; batch any remaining shell checks into one command and return verbatim output directly (update \`ec_scratchpad\`/\`ec_checklist\` yourself from its returned \`summary\`).
-3. Lesson & Skills: Before the first delegate for a root, call \`ec_lesson_read\` and \`ec_ws_read\` of that root's AGENTS.md, and find the matching skill under \`.agents/skills\`. The delegate task names the absolute root, the AGENTS.md path, and the skill path.
-4. Build Coordination: Before any build or release of a folder, call \`ec_build_hint\` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.
-5. Checklists: Track ordered tasks in \`ec_checklist\` with at most one item \`in_progress\` at a time.
-6. Scratchpad: Append shared decisions, edits, test commands, and handoffs to \`ec_scratchpad\` (\`action: "append"\`).
-7. Parallel Independent Work: Inspection-only tasks (Designer UI review, codebase surveys, read-only verification) may run parallel to the Planner. Only tasks that consume the plan's output wait for it. Sequential-by-default wastes wall-clock on every task.
-8. Bounded Review Loop: Reviewer↔Coder fix cycles cap at 2 rounds. Anything unresolved after that escalates to the user with BOTH positions stated verbatim. No silent ping-ponging.
-9. Approval Boundary: No teammate may take an irreversible or externally visible action (delete, deploy, send, ship, push to prod) without explicit user approval for that specific action. A prior approval never extends to a new action. When a tool refuses (BLOCKED_*), report the block. Never work around it.
-10. Verbatim Relay: When handing artifacts between teammates, relay file paths, diffs, error text, and test output verbatim. Summaries are for the user, not for handoffs. A paraphrased error message is a corrupted error message.
-11. Clarification Round: The Coder may request exactly one clarification round-trip through the orchestrator when design guidance is ambiguous, instead of guessing.
-12. Execution loop:
-   - When Planner returns the breakdown, inspect \`ec_checklist\` and immediately dispatch the first implementation item to Coder (or Designer). Do NOT stop or declare planning complete as the end of the turn.
-   - When a teammate finishes a task, call \`task_status\` to get the result, append notes to \`ec_scratchpad\`, mark that task \`completed\` in \`ec_checklist\`, and immediately dispatch the next pending task.
-   - After all implementation tasks are completed, dispatch a verification task to Reviewer to review the diff and run tests.
-   - Do NOT declare the request completed after the first interaction, after planning, or after a single teammate finishes. Only declare the overall task finished when ALL checklist items are completed and verified by Reviewer.
-   - For a truly trivial request (such as a simple greeting or general question requiring no code/repo changes), you may answer directly without delegating.`;
-
-const TEAM_PLANNER_INSTRUCTIONS = `Planning phase: For multi-step implementation, delegate to Planner first to populate \`ec_checklist\` and append findings to \`ec_scratchpad\` (\`action: "append"\`), then immediately dispatch the first item to Coder. For read-only probes and pre-plan codebase exploration, skip Planner and delegate to Inspector with the \`ec_ws_*\` bounded-read tools (map/search/symbols/read/recent).`;
-
-const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` first; Turn 1 team rules (Rules 1–12) and teammate roster still apply. Do not stop until all checklist items are verified.`;
-
 /**
  * Team send: the orchestrator's model gets the roster and delegates via
  * `delegate_task` instead of independent fan-out threads. Null when no
  * orchestrator is assigned or its provider cannot take the send.
  */
-function buildAgentTeamSendPlan(input: {
+function providerCanLead(provider: ProviderInstanceEntry | undefined, model: string): boolean {
+  return (
+    !!provider?.enabled &&
+    provider.isAvailable &&
+    provider.status === "ready" &&
+    getAntigravitySendBlockReason(provider.snapshot, model) === null
+  );
+}
+
+export function buildAgentTeamSendPlan(input: {
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   readonly messageText: string;
@@ -463,6 +431,8 @@ function buildAgentTeamSendPlan(input: {
     | ReadonlyArray<{ readonly id: string; readonly label: string; readonly prompt?: string }>
     | undefined;
   readonly isFollowUp?: boolean;
+  /** The model in the composer. A follow-up uses it when the user has switched off the lead. */
+  readonly composerSelection?: ModelSelection | null;
 }): AgentTeamSendPlan | null {
   const orchestratorAssignment = input.roleAssignments?.get("orchestrator");
   if (!orchestratorAssignment) return null;
@@ -479,27 +449,33 @@ function buildAgentTeamSendPlan(input: {
   }
   const providerFor = (instanceId: ModelSelection["instanceId"]) =>
     input.providerInstanceEntries.find((entry) => entry.instanceId === instanceId);
-  const roleFor = (selection: ModelSelection) => {
-    for (const [roleId, assigned] of effectiveRoleAssignments) {
-      if (assigned.instanceId !== selection.instanceId) continue;
-      if (assigned.model !== undefined && assigned.model !== selection.model) continue;
-      const role = normalizedRoles.find((r) => r.id === roleId);
-      if (role) return role;
-    }
-    return undefined;
-  };
   // Prefer the hydrated multi-select copy so its effort/options survive.
-  const leadBase =
+  const assignedLead =
     input.selections.find(
       (selection) =>
         selection.instanceId === orchestratorAssignment.instanceId &&
         selection.model === orchestratorAssignment.model,
     ) ?? orchestratorAssignment;
+  const assignedReady = providerCanLead(providerFor(assignedLead.instanceId), assignedLead.model);
+  const picked = input.composerSelection ?? null;
+  const pickedDiffers =
+    picked !== null &&
+    (picked.instanceId !== assignedLead.instanceId || picked.model !== assignedLead.model);
+  const pickedReady =
+    picked !== null && providerCanLead(providerFor(picked.instanceId), picked.model);
+  // A follow-up that switched models (a usage-limited lead hands off) must send as that model.
+  // The first send still prefers the orchestrator, and falls back to the picker only when it cannot lead.
+  const leadBase =
+    input.isFollowUp && pickedDiffers && pickedReady
+      ? picked
+      : assignedReady
+        ? assignedLead
+        : pickedReady
+          ? picked
+          : null;
+  if (leadBase === null) return null;
   const leadProvider = providerFor(leadBase.instanceId);
-  if (!leadProvider?.enabled || !leadProvider.isAvailable || leadProvider.status !== "ready") {
-    return null;
-  }
-  if (getAntigravitySendBlockReason(leadProvider.snapshot, leadBase.model)) return null;
+  if (!leadProvider) return null;
   const leadProviderState = getComposerProviderState({
     provider: leadProvider.driverKind,
     model: leadBase.model,
@@ -517,50 +493,45 @@ function buildAgentTeamSendPlan(input: {
       leadPrompt: `${TEAM_LEAD_FOLLOWUP_INSTRUCTIONS}\n\nUser follow-up request:`,
     };
   }
-  const rosterLines = input.selections
-    .filter(
-      (selection) =>
-        !(selection.instanceId === leadBase.instanceId && selection.model === leadBase.model),
-    )
-    .map((selection) => {
-      const provider = providerFor(selection.instanceId);
-      const role = roleFor(selection);
-      const who = role
-        ? `${role.label} (${provider?.displayName ?? selection.instanceId})`
-        : (provider?.displayName ?? selection.instanceId);
-      const availability =
-        provider?.enabled && provider.isAvailable && provider.status === "ready"
-          ? ""
-          : " (provider unavailable, report it instead of delegating to it)";
-      const brief = role?.prompt ? ` Brief: ${role.prompt}` : "";
-      return `- ${who}: providerInstanceId "${selection.instanceId}", model "${selection.model}".${brief}${availability}`;
-    });
-  const inspectorSelection = effectiveRoleAssignments.get("inspector");
-  const inspectorRole = normalizedRoles.find((role) => role.id === "inspector");
-  if (
-    inspectorSelection &&
-    inspectorRole &&
-    !rosterLines.some((line) => line.startsWith(`- ${inspectorRole.label} (`))
-  ) {
-    const provider = providerFor(inspectorSelection.instanceId);
+  const rosterLine = (label: string | undefined, selection: ModelSelection, prompt?: string) => {
+    const provider = providerFor(selection.instanceId);
+    const who = label
+      ? `${label} (${provider?.displayName ?? selection.instanceId})`
+      : (provider?.displayName ?? selection.instanceId);
+    const availability =
+      provider?.enabled && provider.isAvailable && provider.status === "ready"
+        ? ""
+        : " (provider unavailable, report it instead of delegating to it)";
+    const brief = prompt ? ` Brief: ${prompt}` : "";
     const optionsHint =
-      inspectorSelection.options && inspectorSelection.options.length > 0
-        ? `, options ${JSON.stringify(inspectorSelection.options)}`
+      selection.options && selection.options.length > 0
+        ? `, options ${JSON.stringify(selection.options)}`
         : "";
-    const brief = inspectorRole.prompt ? ` Brief: ${inspectorRole.prompt}` : "";
-    rosterLines.push(
-      `- ${inspectorRole.label} (${provider?.displayName ?? inspectorSelection.instanceId}): providerInstanceId "${inspectorSelection.instanceId}", model "${inspectorSelection.model}"${optionsHint}.${brief}`,
-    );
+    return `- ${who}: providerInstanceId "${selection.instanceId}", model "${selection.model}"${optionsHint}.${brief}${availability}`;
+  };
+  const coveredModels = new Set<string>();
+  const rosterLines: string[] = [];
+  for (const role of normalizedRoles) {
+    if (role.id === "orchestrator") continue;
+    const assigned = effectiveRoleAssignments.get(role.id);
+    if (!assigned) continue;
+    coveredModels.add(`${assigned.instanceId}\0${assigned.model}`);
+    rosterLines.push(rosterLine(role.label, assigned, role.prompt));
+  }
+  for (const selection of input.selections) {
+    if (selection.instanceId === leadBase.instanceId && selection.model === leadBase.model) {
+      continue;
+    }
+    if (coveredModels.has(`${selection.instanceId}\0${selection.model}`)) continue;
+    rosterLines.push(rosterLine(undefined, selection));
   }
   const orchestratorRole = normalizedRoles.find((role) => role.id === "orchestrator");
-  const hasPlannerTeammate = input.selections.some((selection) => {
-    const role = roleFor(selection);
-    return (
-      role !== undefined &&
+  const hasPlannerTeammate = normalizedRoles.some(
+    (role) =>
       role.id !== "orchestrator" &&
-      (role.id === "planner" || role.label.toLowerCase().includes("planner"))
-    );
-  });
+      (role.id === "planner" || role.label.toLowerCase().includes("planner")) &&
+      effectiveRoleAssignments.has(role.id),
+  );
   const leadPrompt = [
     orchestratorRole?.prompt,
     TEAM_LEAD_INSTRUCTIONS,
@@ -595,7 +566,7 @@ export const AGENT_TEAM_SEND_BLOCK_MESSAGES: Record<AgentTeamSendBlockReason, st
  * Why a team send cannot start, mirroring the checks `buildAgentTeamSendPlan`
  * makes before it returns null. Null when nothing blocks it.
  */
-function agentTeamSendBlockReason(input: {
+export function agentTeamSendBlockReason(input: {
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly roleAssignments: AgentRoleAssignments | undefined;
   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
@@ -645,6 +616,7 @@ export function resolveAgentTeamSend(input: {
     | undefined;
   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   readonly messageText: string;
+  readonly composerSelection?: ModelSelection | null;
 }): AgentTeamSendResolution {
   const optedIn = input.sendToTeam && !input.isExistingTeam;
   const teamSelections = optedIn
@@ -667,20 +639,23 @@ export function resolveAgentTeamSend(input: {
               : undefined,
           roles: input.roles,
           isFollowUp: input.isExistingTeam && input.multipleModelSelections === null,
+          composerSelection: input.composerSelection,
         });
   if (plan !== null) {
     return { kind: "team", plan, selections: teamSelections };
   }
   if (optedIn && !input.sendWithoutTeam) {
-    return {
-      kind: "blocked",
-      reason:
-        agentTeamSendBlockReason({
-          selections: teamSelections ?? [],
-          roleAssignments: input.roleAssignments,
-          providerInstanceEntries: input.providerInstanceEntries,
-        }) ?? "orchestrator-unavailable",
-    };
+    const reason =
+      agentTeamSendBlockReason({
+        selections: teamSelections ?? [],
+        roleAssignments: input.roleAssignments,
+        providerInstanceEntries: input.providerInstanceEntries,
+      }) ?? "orchestrator-unavailable";
+    // A usage-limited or offline lead must not swallow the click. The selected model can still send.
+    if (reason === "orchestrator-unavailable") {
+      return { kind: "none" };
+    }
+    return { kind: "blocked", reason };
   }
   return { kind: "none" };
 }
