@@ -1,11 +1,12 @@
 import type {
+  OrchestrationProjectShell,
   OrchestrationV2ConversationMessage,
   OrchestrationV2PlanArtifact,
   OrchestrationV2Run,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 const BOT_ET_ZONE = "America/New_York" as const;
@@ -163,4 +164,22 @@ export function shellRowForThread(
     snapshot.threads.find((thread) => thread.id === threadId) ??
     snapshot.archivedThreads.find((thread) => thread.id === threadId)
   );
+}
+
+export function selectDefaultBotProjectShell(
+  shells: ReadonlyArray<OrchestrationProjectShell>,
+): OrchestrationProjectShell | undefined {
+  const active = shells.filter((shell) => shell.archivedAt == null);
+  if (active.length === 0) {
+    return undefined;
+  }
+  const pinned = active.filter((shell) => shell.pinnedAt != null);
+  const pool = pinned.length > 0 ? pinned : active;
+  const sorted = [...pool].sort((left, right) => {
+    if (pinned.length > 0) {
+      return DateTime.Order(right.pinnedAt!, left.pinnedAt!);
+    }
+    return DateTime.Order(right.updatedAt, left.updatedAt);
+  });
+  return sorted[0];
 }

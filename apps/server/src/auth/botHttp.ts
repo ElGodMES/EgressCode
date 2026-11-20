@@ -3,13 +3,17 @@ import {
   AuthOrchestrationReadScope,
   BOT_TOKEN_PREFIX,
   type BotMessagePostRequest,
+  type BotThreadCreateRequest,
   CommandId,
+  DEFAULT_PROVIDER_INTERACTION_MODE,
   EnvironmentBotAuthenticatedPrincipal,
   EnvironmentBotPeerRefusedError,
   EnvironmentHttpApi,
   EnvironmentScopeRequiredError,
   MessageId,
-} from "@t3tools/contracts";
+  ProjectId,
+  ThreadId,
+} from "@egresscode/contracts";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeCrypto from "node:crypto";
 import * as Effect from "effect/Effect";
@@ -34,6 +38,11 @@ import { acceptsPrivateNetworkConnection, isLoopbackHost } from "../startupAcces
 import { requestUrl } from "../requestUrl.ts";
 import { parseBearerToken } from "./EnvironmentAuth.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadMessageIntake from "../orchestration-v2/ThreadMessageIntake.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { waitForBotThreadReply } from "./botWait.ts";
 import {
   BOT_WAIT_MAX_TIMEOUT_MS,
@@ -41,11 +50,12 @@ import {
   botChecklistFromProjection,
   botSubagentsFromProjection,
   formatBotEtIso,
-  formatBotPrefixedMessageText,
   mapBotThreadShellSummary,
   pageBotThreadMessages,
+  selectDefaultBotProjectShell,
   shellRowForThread,
 } from "./botThreadApi.ts";
+import { resolveBotTeamDispatchPlan } from "./botTeamSend.ts";
 
 const isThreadNotFound = (error: unknown) =>
   Predicate.hasProperty(error, "cause") &&
@@ -134,12 +144,29 @@ const postBotThreadMessage = Effect.fn("environment.bot.postBotThreadMessage")(f
   const callerText = yield* validateBotPostText(args.payload);
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const shell = yield* Effect.flatten(threads.readShellSnapshot({ location: "active" }));
-  if (shellRowForThread(shell, args.params.threadId) === undefined) {
+  const shellRow = shellRowForThread(shell, args.params.threadId);
+  if (shellRow === undefined) {
     return yield* failEnvironmentNotFound("thread_not_found");
   }
+  const snapshot = yield* threads.getThreadSnapshot(args.params.threadId);
+  const projectService = yield* ProjectService.ProjectService;
+  const projectEntry = Option.getOrUndefined(
+    yield* projectService
+      .getById(shellRow.projectId)
+      .pipe(Effect.catch(() => Effect.succeed(Option.none()))),
+  );
+  const dispatchPlan = yield* resolveBotTeamDispatchPlan({
+    sendWithoutTeam: args.payload.sendWithoutTeam,
+    botName: principal.name,
+    callerText,
+    isNewThread: false,
+    threadMessages: snapshot.projection.messages,
+    projectId: shellRow.projectId,
+    projectEntry,
+  });
   const messageId = MessageId.make(NodeCrypto.randomUUID());
   const commandId = CommandId.make(`bot-post:${principal.credentialId}:${messageId}`);
-  const dispatchText = formatBotPrefixedMessageText(principal.name, callerText);
+  const dispatchText = dispatchPlan.dispatchText;
   yield* threads.dispatch({
     type: "message.dispatch",
     commandId,
@@ -147,6 +174,9 @@ const postBotThreadMessage = Effect.fn("environment.bot.postBotThreadMessage")(f
     messageId,
     text: dispatchText,
     attachments: [],
+    ...(dispatchPlan.orchestratorModel === undefined
+      ? {}
+      : { modelSelection: dispatchPlan.orchestratorModel }),
     dispatchMode: { type: "start_immediately" },
     createdBy: "user",
     creationSource: "web",
@@ -168,6 +198,19 @@ const listBotThreads = Effect.fn("environment.bot.listThreads")(function* () {
     (thread) => thread.deletedAt === null,
   );
   return { threads: rows.map(mapBotThreadShellSummary) };
+});
+
+const listBotProjects = Effect.fn("environment.bot.listProjects")(function* () {
+  const projectService = yield* ProjectService.ProjectService;
+  const shells = yield* projectService.listShells();
+  const projects = shells
+    .filter((shell) => shell.archivedAt == null)
+    .map((shell) => ({
+      id: `${shell.id}`,
+      title: shell.title,
+      workspaceRoot: shell.workspaceRoot,
+    }));
+  return { projects };
 });
 
 const readBotThread = Effect.fn("environment.bot.readThread")(function* (args: {
@@ -218,6 +261,157 @@ const parseWaitTimeoutMs = (payload: { readonly timeoutMs: number }) => {
   }
   return Effect.succeed(Math.min(timeoutMs, BOT_WAIT_MAX_TIMEOUT_MS));
 };
+
+const validateBotCreateText = (payload: BotThreadCreateRequest) => {
+  const { message } = payload;
+  if (typeof message !== "string" || message.trim().length === 0) {
+    return failEnvironmentInvalidRequest("invalid_command");
+  }
+  return Effect.succeed(message.trim());
+};
+
+const createBotThread = Effect.fn("environment.bot.createThread")(function* (args: {
+  readonly payload: BotThreadCreateRequest;
+}) {
+  const principal = yield* EnvironmentBotAuthenticatedPrincipal;
+  const callerText = yield* validateBotCreateText(args.payload);
+  const projectService = yield* ProjectService.ProjectService;
+
+  let targetProjectId: ProjectId;
+  let projectEntry: import("../project/ProjectService.ts").Project | undefined;
+
+  if (args.payload.projectId !== undefined) {
+    const maybeProject = yield* projectService
+      .getById(ProjectId.make(args.payload.projectId))
+      .pipe(Effect.catch(() => Effect.succeed(Option.none())));
+    if (Option.isNone(maybeProject) || maybeProject.value.deletedAt !== null) {
+      return yield* failEnvironmentNotFound("project_not_found");
+    }
+    targetProjectId = maybeProject.value.id;
+    projectEntry = maybeProject.value;
+  } else {
+    const shells = yield* projectService.listShells();
+    const defaultShell = selectDefaultBotProjectShell(shells);
+    if (defaultShell === undefined) {
+      return yield* failEnvironmentNotFound("project_not_found");
+    }
+    targetProjectId = defaultShell.id;
+    const maybeProject = yield* projectService
+      .getById(defaultShell.id)
+      .pipe(Effect.catch(() => Effect.succeed(Option.none())));
+    projectEntry = Option.getOrUndefined(maybeProject);
+  }
+
+  const serverSettingsService = Option.getOrNull(
+    yield* Effect.serviceOption(ServerSettings.ServerSettingsService),
+  );
+  const settings = serverSettingsService
+    ? yield* serverSettingsService.getSettings.pipe(Effect.orElseSucceed(() => null))
+    : null;
+  const effectiveSettings = settings
+    ? resolveProjectSettings(settings, targetProjectId, projectEntry).settings
+    : undefined;
+
+  let modelSelection = effectiveSettings?.defaultModelSelection ?? undefined;
+  if (modelSelection === undefined) {
+    const providerRegistry = Option.getOrNull(
+      yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry),
+    );
+    const providers = providerRegistry
+      ? yield* providerRegistry.getProviders.pipe(Effect.orElseSucceed(() => []))
+      : [];
+    if (providers.length > 0) {
+      const provider =
+        providers.find((p) => p.status === "ready" || p.auth?.status === "authenticated") ??
+        providers[0];
+      const model = provider.models[0]?.id ?? "default";
+      modelSelection = { instanceId: provider.instanceId, model };
+    }
+  }
+  if (modelSelection === undefined) {
+    modelSelection = { instanceId: "codex" as any, model: "gpt-5.4" };
+  }
+
+  const runtimeMode = effectiveSettings?.defaultRuntimeMode ?? "full-access";
+  const interactionMode = DEFAULT_PROVIDER_INTERACTION_MODE;
+
+  const randomId = NodeCrypto.randomUUID();
+  const commandId = args.payload.commandId
+    ? CommandId.make(args.payload.commandId)
+    : CommandId.make(`bot-create:${principal.credentialId}:${randomId}`);
+  const threadId = args.payload.commandId
+    ? ThreadId.make(args.payload.commandId)
+    : ThreadId.make(randomId);
+  const messageId = args.payload.commandId
+    ? MessageId.make(args.payload.commandId)
+    : MessageId.make(randomId);
+
+  const dispatchPlan = yield* resolveBotTeamDispatchPlan({
+    sendWithoutTeam: args.payload.sendWithoutTeam,
+    botName: principal.name,
+    callerText,
+    isNewThread: true,
+    projectId: targetProjectId,
+    projectEntry,
+  });
+  if (dispatchPlan.orchestratorModel !== undefined) {
+    modelSelection = dispatchPlan.orchestratorModel;
+  }
+  const title =
+    args.payload.title?.trim() ||
+    (callerText.length > 60 ? `${callerText.slice(0, 57)}...` : callerText);
+
+  const launchResult = yield* ThreadMessageIntake.launchThread({
+    commandId,
+    threadId,
+    projectId: targetProjectId,
+    title,
+    modelSelection,
+    runtimeMode,
+    interactionMode,
+    workspaceStrategy: { type: "root" },
+    initialMessage: {
+      messageId,
+      text: dispatchPlan.dispatchText,
+      attachments: [],
+    },
+    createdBy: "user",
+    creationSource: "web",
+  }).pipe(
+    Effect.catch((error) => {
+      if (
+        (Predicate.hasProperty(error, "_tag") &&
+          error._tag === "ThreadLaunchError" &&
+          Predicate.hasProperty(error, "operation") &&
+          error.operation === "resolve-project") ||
+        (Predicate.hasProperty(error, "message") &&
+          typeof error.message === "string" &&
+          error.message.includes("Project"))
+      ) {
+        return failEnvironmentNotFound("project_not_found");
+      }
+      return failEnvironmentInternal("internal_error", error);
+    }),
+  );
+
+  const audit = Option.getOrNull(yield* Effect.serviceOption(BotPostAudit.BotPostAudit));
+  if (audit !== null) {
+    yield* audit
+      .append({
+        botName: principal.name,
+        threadId: launchResult.threadId,
+        messageId,
+        textLength: callerText.length,
+      })
+      .pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Failed to append bot create audit line", { cause }),
+        ),
+      );
+  }
+
+  return { threadId: `${launchResult.threadId}` };
+});
 
 export const layerBotAdmin = HttpApiBuilder.group(
   EnvironmentHttpApi,
@@ -278,6 +472,13 @@ export const layerBotRoutes = HttpApiBuilder.group(
     yield* Effect.void;
     return handlers
       .handle(
+        "listProjects",
+        Effect.fn("environment.bot.listProjects")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.name);
+          return yield* withBotAuth(listBotProjects());
+        }),
+      )
+      .handle(
         "listThreads",
         Effect.fn("environment.bot.listThreads")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
@@ -302,6 +503,21 @@ export const layerBotRoutes = HttpApiBuilder.group(
                 return yield* failBotPostScope;
               }
               return yield* postBotThreadMessage(args);
+            }),
+          );
+        }),
+      )
+      .handle(
+        "createThread",
+        Effect.fn("environment.bot.createThread")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.name);
+          return yield* withBotAuth(
+            Effect.gen(function* () {
+              const principal = yield* EnvironmentBotAuthenticatedPrincipal;
+              if (principal.scope !== "post") {
+                return yield* failBotPostScope;
+              }
+              return yield* createBotThread(args);
             }),
           );
         }),

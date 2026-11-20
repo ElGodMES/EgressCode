@@ -92,6 +92,18 @@ export const BotThreadListResult = Schema.Struct({
 });
 export type BotThreadListResult = typeof BotThreadListResult.Type;
 
+export const BotProjectListEntry = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  title: Schema.String,
+  workspaceRoot: TrimmedNonEmptyString,
+});
+export type BotProjectListEntry = typeof BotProjectListEntry.Type;
+
+export const BotProjectListResult = Schema.Struct({
+  projects: Schema.Array(BotProjectListEntry),
+});
+export type BotProjectListResult = typeof BotProjectListResult.Type;
+
 export const BotThreadMessage = Schema.Struct({
   id: TrimmedNonEmptyString,
   role: Schema.Literals(["user", "assistant", "system"]),
@@ -190,6 +202,20 @@ export function isBotForbiddenDispatchCommandType(
   return (BOT_FORBIDDEN_DISPATCH_COMMAND_TYPES as ReadonlyArray<string>).includes(type);
 }
 
+export const BotThreadCreateRequest = Schema.Struct({
+  projectId: Schema.optional(TrimmedNonEmptyString),
+  title: Schema.optional(TrimmedNonEmptyString),
+  message: TrimmedNonEmptyString,
+  commandId: Schema.optional(TrimmedNonEmptyString),
+  sendWithoutTeam: Schema.optional(Schema.Boolean),
+});
+export type BotThreadCreateRequest = typeof BotThreadCreateRequest.Type;
+
+export const BotThreadCreateResult = Schema.Struct({
+  threadId: TrimmedNonEmptyString,
+});
+export type BotThreadCreateResult = typeof BotThreadCreateResult.Type;
+
 export interface EnvironmentBotPrincipalShape {
   readonly credentialId: BotCredentialId;
   readonly name: string;
@@ -199,4 +225,4 @@ export interface EnvironmentBotPrincipalShape {
 export class EnvironmentBotAuthenticatedPrincipal extends Context.Service<
   EnvironmentBotAuthenticatedPrincipal,
   EnvironmentBotPrincipalShape
->()("@t3tools/contracts/botApi/EnvironmentBotAuthenticatedPrincipal") {}
+>()("@egresscode/contracts/botApi/EnvironmentBotAuthenticatedPrincipal") {}

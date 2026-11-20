@@ -2,7 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as EffectNodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentHttpApi, type OrchestrationV2ServerCommand } from "@t3tools/contracts";
+import { EnvironmentHttpApi, type OrchestrationV2ServerCommand } from "@egresscode/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -32,7 +32,73 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as Stream from "effect/Stream";
-import { PlanId, RunId, ThreadId, type OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import * as Option from "effect/Option";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  PlanId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2ThreadProjection,
+} from "@egresscode/contracts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+
+const botOrchestratorId = ProviderInstanceId.make("orch-inst");
+const botCoderId = ProviderInstanceId.make("coder-inst");
+
+const botTeamTestState = {
+  roleAssignments: undefined as
+    | Record<string, { readonly instanceId: typeof botOrchestratorId.Type; readonly model: string }>
+    | undefined,
+};
+
+const readyTeamProvider = (
+  instanceId: typeof botOrchestratorId.Type,
+  displayName: string,
+  model: string,
+) => ({
+  instanceId,
+  driver: ProviderDriverKind.make("cursor"),
+  displayName,
+  enabled: true,
+  installed: true,
+  version: "1.0.0",
+  status: "ready" as const,
+  availability: "available" as const,
+  auth: { status: "authenticated" as const },
+  checkedAt: "2026-04-10T00:00:00.000Z",
+  models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+});
+
+const layerBotTeamSettings = Layer.mock(ServerSettings.ServerSettingsService)({
+  getSettings: Effect.sync(() => ({
+    ...DEFAULT_SERVER_SETTINGS,
+    agentRoleAssignments: botTeamTestState.roleAssignments,
+  })),
+});
+
+const layerBotTeamProviders = Layer.mock(ProviderRegistry.ProviderRegistry)({
+  getProviders: Effect.succeed([
+    readyTeamProvider(botOrchestratorId, "Orchestrator", "composer-lead"),
+    readyTeamProvider(botCoderId, "Coder Prov", "composer-coder"),
+  ]),
+});
+
+const enableBotTeamAssignments = () => {
+  botTeamTestState.roleAssignments = {
+    orchestrator: { instanceId: botOrchestratorId, model: "composer-lead" },
+    coder: { instanceId: botCoderId, model: "composer-coder" },
+  };
+};
+
+const disableBotTeamAssignments = () => {
+  botTeamTestState.roleAssignments = undefined;
+};
 
 const threadNow = DateTime.makeUnsafe("2026-01-15T15:00:00.000Z");
 const botThreadId = ThreadId.make("thread-bot-read");
@@ -227,6 +293,90 @@ const layerEnvironmentAuth = EnvironmentAuth.layer.pipe(
   Layer.provide(layerConfig),
 );
 
+const launchState = {
+  launches: [] as Array<ThreadLaunchService.ThreadLaunchInput>,
+  launchedThreads: new Map<string, ThreadLaunchService.ThreadLaunchResult>(),
+};
+
+const projectCatalogState = {
+  shells: [
+    {
+      id: ProjectId.make("project-bot"),
+      title: "Project Bot",
+      workspaceRoot: "/workspace/bot",
+      archivedAt: null,
+      pinnedAt: null,
+      scripts: [],
+      createdAt: threadNow,
+      updatedAt: threadNow,
+    },
+  ] as Array<{
+    id: typeof ProjectId.Type;
+    title: string;
+    workspaceRoot: string;
+    archivedAt: null;
+    pinnedAt: string | null;
+    scripts: [];
+    createdAt: typeof threadNow;
+    updatedAt: typeof threadNow;
+  }>,
+};
+
+const layerProjectServiceTest = Layer.succeed(
+  ProjectService.ProjectService,
+  ProjectService.ProjectService.of({
+    getById: (projectId) => {
+      const shell = projectCatalogState.shells.find((entry) => entry.id === projectId);
+      if (shell === undefined) {
+        return Effect.succeed(Option.none());
+      }
+      return Effect.succeed(
+        Option.some({
+          id: shell.id,
+          title: shell.title,
+          workspaceRoot: shell.workspaceRoot,
+          deletedAt: null,
+        } as never),
+      );
+    },
+    listShells: () => Effect.succeed(projectCatalogState.shells as never),
+  } as never),
+);
+
+const layerThreadLaunchTest = Layer.succeed(
+  ThreadLaunchService.ThreadLaunchService,
+  ThreadLaunchService.ThreadLaunchService.of({
+    launch: (input) =>
+      Effect.sync(() => {
+        launchState.launches.push(input);
+        const commandKey = `${input.commandId}`;
+        if (launchState.launchedThreads.has(commandKey)) {
+          return {
+            ...launchState.launchedThreads.get(commandKey)!,
+            resumed: true,
+          };
+        }
+        const threadId =
+          input.threadId ?? ThreadId.make(`thread-launched-${launchState.launches.length}`);
+        const result: ThreadLaunchService.ThreadLaunchResult = {
+          threadId,
+          projection: {
+            ...projectionFixture(),
+            thread: {
+              ...projectionFixture().thread,
+              id: threadId,
+              projectId: input.projectId,
+              title: input.title,
+            },
+          },
+          resumed: false,
+        };
+        launchState.launchedThreads.set(commandKey, result);
+        return result;
+      }),
+  } as never),
+);
+
 const layerRoutes = HttpApiBuilder.layer(BotTestApi).pipe(
   Layer.provide(botHttp.layerBotAdmin),
   Layer.provide(botHttp.layerBotRoutes),
@@ -251,6 +401,10 @@ const layerRoutes = HttpApiBuilder.layer(BotTestApi).pipe(
     ),
   ),
   Layer.provide(layerThreadManagement()),
+  Layer.provide(layerProjectServiceTest),
+  Layer.provide(layerThreadLaunchTest),
+  Layer.provide(layerBotTeamSettings),
+  Layer.provide(layerBotTeamProviders),
 );
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -265,7 +419,7 @@ const devCookie = (handler: (req: Request) => Promise<Response>) =>
   ).then((response) => {
     const cookie = response.headers
       .getSetCookie()
-      .find((entry) => entry.startsWith("t3_dev_session_"));
+      .find((entry) => entry.startsWith("ec_dev_session_"));
     return cookie?.split(";", 1)[0] ?? "";
   });
 
@@ -500,6 +654,7 @@ it.effect("posts bot messages with prefix, audit, and sendWithoutTeam modes", ()
   Effect.gen(function* () {
     postDispatchState.calls.length = 0;
     postDispatchState.failDispatch = false;
+    enableBotTeamAssignments();
     const handler = yield* Effect.sync(() =>
       HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
     );
@@ -512,6 +667,7 @@ it.effect("posts bot messages with prefix, audit, and sendWithoutTeam modes", ()
             mintPostBotToken((request) => env.handler(request)),
           );
           const callerText = "Status update: all tests passing.";
+          const botLabel = `[Bot: Procury] ${callerText}`;
           const post = (sendWithoutTeam?: boolean) =>
             Effect.promise(() => {
               postDispatchState.calls.length = 0;
@@ -536,18 +692,33 @@ it.effect("posts bot messages with prefix, audit, and sendWithoutTeam modes", ()
             messageId: string;
           };
           expect(postDispatchState.calls).toHaveLength(1);
-          expect(postDispatchState.calls[0]?.text).toBe(`[Bot: Procury] ${callerText}`);
+          expect(postDispatchState.calls[0]?.text).toContain("You are leading an agent team");
+          expect(postDispatchState.calls[0]?.text).toContain("Teammates:");
+          expect(postDispatchState.calls[0]?.text).toContain(botLabel);
           expect(postDispatchState.calls[0]?.messageId).toBe(omittedBody.messageId);
           expect(postDispatchState.calls[0]?.createdBy).toBe("user");
           expect(postDispatchState.calls[0]?.creationSource).toBe("web");
+          expect(postDispatchState.calls[0]?.modelSelection).toEqual({
+            instanceId: botOrchestratorId,
+            model: "composer-lead",
+          });
 
           const withoutTeam = yield* post(true);
           expect(withoutTeam.status).toBe(200);
           expect(postDispatchState.calls).toHaveLength(1);
+          expect(postDispatchState.calls[0]?.text).toBe(botLabel);
+          expect(postDispatchState.calls[0]?.text).not.toContain("You are leading an agent team");
+          expect(postDispatchState.calls[0]?.modelSelection).toBeUndefined();
 
           const withTeam = yield* post(false);
           expect(withTeam.status).toBe(200);
           expect(postDispatchState.calls).toHaveLength(1);
+          expect(postDispatchState.calls[0]?.text).toContain("You are leading an agent team");
+          expect(postDispatchState.calls[0]?.text).toContain(botLabel);
+          expect(postDispatchState.calls[0]?.modelSelection).toEqual({
+            instanceId: botOrchestratorId,
+            model: "composer-lead",
+          });
           const withTeamBody = (yield* Effect.promise(() => withTeam.json())) as {
             messageId: string;
           };
@@ -574,7 +745,10 @@ it.effect("posts bot messages with prefix, audit, and sendWithoutTeam modes", ()
         }),
       (env) => Effect.promise(() => env.dispose()),
     );
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(
+    Effect.ensuring(Effect.sync(() => disableBotTeamAssignments())),
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  ),
 );
 
 it.effect("rejects bot posts without writing audit lines", () =>
@@ -700,4 +874,299 @@ it.effect("reads threads with messages, subagents, checklist, and ET offsets", (
       (env) => Effect.promise(() => env.dispose()),
     );
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "rejects bot thread creation with read-only tokens, invalid projects, or empty messages",
+  () =>
+    Effect.gen(function* () {
+      launchState.launches.length = 0;
+      const handler = yield* Effect.sync(() =>
+        HttpRouter.toWebHandler(layerRoutes, { disableLogger: false }),
+      );
+      yield* Effect.acquireUseRelease(
+        Effect.succeed(handler),
+        (env) =>
+          Effect.promise(async () => {
+            const { token: readToken } = await mintReadBotToken((request) => env.handler(request));
+            const readOnly = await env.handler(
+              new Request("http://127.0.0.1/bot/v1/threads", {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${readToken}`,
+                  "content-type": "application/json",
+                },
+                body: encodeJson({ message: "hello" }),
+              }),
+            );
+            expect(readOnly.status).toBe(403);
+            expect(await readOnly.json()).toMatchObject({
+              code: "insufficient_scope",
+              requiredPermission: "bot:post",
+            });
+            expect(launchState.launches).toHaveLength(0);
+
+            const { token: postToken } = await mintPostBotToken((request) => env.handler(request));
+            const invalidProject = await env.handler(
+              new Request("http://127.0.0.1/bot/v1/threads", {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${postToken}`,
+                  "content-type": "application/json",
+                },
+                body: encodeJson({ projectId: "non-existent-proj", message: "hello" }),
+              }),
+            );
+            expect(invalidProject.status).toBe(404);
+            expect(await invalidProject.json()).toMatchObject({
+              code: "not_found",
+              reason: "project_not_found",
+            });
+            expect(launchState.launches).toHaveLength(0);
+
+            const emptyMessage = await env.handler(
+              new Request("http://127.0.0.1/bot/v1/threads", {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${postToken}`,
+                  "content-type": "application/json",
+                },
+                body: encodeJson({ message: "   " }),
+              }),
+            );
+            expect(emptyMessage.status).toBe(400);
+            expect(launchState.launches).toHaveLength(0);
+          }),
+        (env) => Effect.promise(() => env.dispose()),
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("lists bot projects and resolves default project selection on create", () =>
+  Effect.gen(function* () {
+    launchState.launches.length = 0;
+    projectCatalogState.shells = [
+      {
+        id: ProjectId.make("project-alpha"),
+        title: "Alpha",
+        workspaceRoot: "/workspace/alpha",
+        archivedAt: null,
+        pinnedAt: null,
+        scripts: [],
+        createdAt: threadNow,
+        updatedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+      },
+      {
+        id: ProjectId.make("project-pinned"),
+        title: "Pinned",
+        workspaceRoot: "/workspace/pinned",
+        archivedAt: null,
+        pinnedAt: "2026-02-01T00:00:00.000Z",
+        scripts: [],
+        createdAt: threadNow,
+        updatedAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      },
+    ];
+    const handler = yield* Effect.sync(() =>
+      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
+    );
+    yield* Effect.acquireUseRelease(
+      Effect.succeed(handler),
+      (env) =>
+        Effect.promise(async () => {
+          const unauthorized = await env.handler(new Request("http://127.0.0.1/bot/v1/projects"));
+          expect(unauthorized.status).toBe(401);
+
+          const { token: readToken } = await mintReadBotToken((request) => env.handler(request));
+          const list = await env.handler(
+            new Request("http://127.0.0.1/bot/v1/projects", {
+              headers: { authorization: `Bearer ${readToken}` },
+            }),
+          );
+          expect(list.status).toBe(200);
+          const catalog = (await list.json()) as {
+            projects: Array<{ id: string; title: string; workspaceRoot: string }>;
+          };
+          expect(catalog.projects).toEqual([
+            { id: "project-alpha", title: "Alpha", workspaceRoot: "/workspace/alpha" },
+            { id: "project-pinned", title: "Pinned", workspaceRoot: "/workspace/pinned" },
+          ]);
+
+          const { token: postToken } = await mintPostBotToken((request) => env.handler(request));
+          const createDefault = await env.handler(
+            new Request("http://127.0.0.1/bot/v1/threads", {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${postToken}`,
+                "content-type": "application/json",
+              },
+              body: encodeJson({ message: "hello default project" }),
+            }),
+          );
+          expect(createDefault.status).toBe(200);
+          expect(launchState.launches).toHaveLength(1);
+          expect(launchState.launches[0]?.projectId).toBe("project-pinned");
+        }),
+      (env) => Effect.promise(() => env.dispose()),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("returns project_not_found when the bot create catalog is empty", () =>
+  Effect.gen(function* () {
+    launchState.launches.length = 0;
+    projectCatalogState.shells = [];
+    const handler = yield* Effect.sync(() =>
+      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
+    );
+    yield* Effect.acquireUseRelease(
+      Effect.succeed(handler),
+      (env) =>
+        Effect.promise(async () => {
+          const { token: postToken } = await mintPostBotToken((request) => env.handler(request));
+          const create = await env.handler(
+            new Request("http://127.0.0.1/bot/v1/threads", {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${postToken}`,
+                "content-type": "application/json",
+              },
+              body: encodeJson({ message: "hello" }),
+            }),
+          );
+          expect(create.status).toBe(404);
+          expect(await create.json()).toMatchObject({
+            code: "not_found",
+            reason: "project_not_found",
+          });
+          expect(launchState.launches).toHaveLength(0);
+
+          const { token: readToken } = await mintReadBotToken((request) => env.handler(request));
+          const list = await env.handler(
+            new Request("http://127.0.0.1/bot/v1/projects", {
+              headers: { authorization: `Bearer ${readToken}` },
+            }),
+          );
+          expect(list.status).toBe(200);
+          expect(await list.json()).toEqual({ projects: [] });
+        }),
+      (env) => Effect.promise(() => env.dispose()),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("creates bot thread with formatted prefix, audit, and ensures idempotent retry", () =>
+  Effect.gen(function* () {
+    enableBotTeamAssignments();
+    launchState.launches.length = 0;
+    launchState.launchedThreads.clear();
+    auditLinesState.length = 0;
+    projectCatalogState.shells = [
+      {
+        id: ProjectId.make("project-bot"),
+        title: "Project Bot",
+        workspaceRoot: "/workspace/bot",
+        archivedAt: null,
+        pinnedAt: null,
+        scripts: [],
+        createdAt: threadNow,
+        updatedAt: threadNow,
+      },
+    ];
+    const handler = yield* Effect.sync(() =>
+      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
+    );
+    yield* Effect.acquireUseRelease(
+      Effect.succeed(handler),
+      (env) =>
+        Effect.promise(async () => {
+          const { token } = await mintPostBotToken((request) => env.handler(request), "Procury");
+          const createPayload = {
+            projectId: "project-bot",
+            title: "Procury Investigation",
+            message: "Investigate performance regression",
+            commandId: "bot-cmd-12345",
+          };
+
+          const createRes = await env.handler(
+            new Request("http://127.0.0.1/bot/v1/threads", {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${token}`,
+                "content-type": "application/json",
+              },
+              body: encodeJson(createPayload),
+            }),
+          );
+          expect(createRes.status).toBe(200);
+          const body = (await createRes.json()) as { threadId: string };
+          expect(body.threadId).toBe("bot-cmd-12345");
+          expect(launchState.launches).toHaveLength(1);
+          expect(launchState.launches[0]?.initialMessage?.text).toContain(
+            "You are leading an agent team",
+          );
+          expect(launchState.launches[0]?.initialMessage?.text).toContain(
+            "[Bot: Procury] Investigate performance regression",
+          );
+          expect(launchState.launches[0]?.modelSelection).toEqual({
+            instanceId: botOrchestratorId,
+            model: "composer-lead",
+          });
+          expect(launchState.launches[0]?.title).toBe("Procury Investigation");
+          expect(launchState.launches[0]?.projectId).toBe("project-bot");
+
+          launchState.launches.length = 0;
+          const plainCreate = await env.handler(
+            new Request("http://127.0.0.1/bot/v1/threads", {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${token}`,
+                "content-type": "application/json",
+              },
+              body: encodeJson({
+                ...createPayload,
+                commandId: "bot-cmd-plain-team",
+                sendWithoutTeam: true,
+              }),
+            }),
+          );
+          expect(plainCreate.status).toBe(200);
+          expect(launchState.launches[0]?.initialMessage?.text).toBe(
+            "[Bot: Procury] Investigate performance regression",
+          );
+          expect(launchState.launches[0]?.initialMessage?.text).not.toContain(
+            "You are leading an agent team",
+          );
+
+          expect(auditLinesState).toHaveLength(2);
+          expect(auditLinesState[0]).toMatchObject({
+            botName: "Procury",
+            threadId: "bot-cmd-12345",
+            textLength: createPayload.message.length,
+          });
+
+          // Retrying with the same commandId returns the same thread ID and creates exactly one thread
+          const retryRes = await env.handler(
+            new Request("http://127.0.0.1/bot/v1/threads", {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${token}`,
+                "content-type": "application/json",
+              },
+              body: encodeJson(createPayload),
+            }),
+          );
+          expect(retryRes.status).toBe(200);
+          const retryBody = (await retryRes.json()) as { threadId: string };
+          expect(retryBody.threadId).toBe(body.threadId);
+          expect(launchState.launchedThreads.size).toBe(2);
+          // And audit log has 3 records (team create, plain create, retry)
+          expect(auditLinesState).toHaveLength(3);
+        }),
+      (env) => Effect.promise(() => env.dispose()),
+    );
+  }).pipe(
+    Effect.ensuring(Effect.sync(() => disableBotTeamAssignments())),
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  ),
 );

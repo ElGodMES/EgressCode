@@ -2,7 +2,7 @@ import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2PlanArtifact,
   OrchestrationV2Run,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 
@@ -13,6 +13,7 @@ import {
   formatBotEtIso,
   formatBotPrefixedMessageText,
   pageBotThreadMessages,
+  selectDefaultBotProjectShell,
 } from "./botThreadApi.ts";
 
 const january = DateTime.makeUnsafe("2026-01-15T15:00:00.000Z");
@@ -60,6 +61,43 @@ it("prefixes bot posts for ordinary user bubbles", () => {
   });
   expect(presentation.attribution).toBeNull();
   expect(presentation.text).toBe(text);
+});
+
+it("prefers pinned projects, then the most recently updated active project", () => {
+  const makeShell = (
+    id: string,
+    options?: { pinnedAt?: string | null; updatedAt?: string; archivedAt?: string | null },
+  ) =>
+    ({
+      id,
+      title: id,
+      workspaceRoot: `/work/${id}`,
+      scripts: [],
+      createdAt: january,
+      updatedAt: DateTime.makeUnsafe(options?.updatedAt ?? "2026-01-01T00:00:00.000Z"),
+      archivedAt: options?.archivedAt ?? null,
+      pinnedAt: options?.pinnedAt ?? null,
+    }) as never;
+  expect(
+    selectDefaultBotProjectShell([
+      makeShell("older", { updatedAt: "2026-02-01T00:00:00.000Z" }),
+      makeShell("newer", { updatedAt: "2026-06-01T00:00:00.000Z" }),
+    ])?.id,
+  ).toBe("newer");
+  expect(
+    selectDefaultBotProjectShell([
+      makeShell("unpinned", { updatedAt: "2026-09-01T00:00:00.000Z" }),
+      makeShell("pinned", {
+        pinnedAt: "2026-01-02T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      }),
+    ])?.id,
+  ).toBe("pinned");
+  expect(
+    selectDefaultBotProjectShell([
+      makeShell("archived", { archivedAt: "2026-03-01T00:00:00.000Z" }),
+    ]),
+  ).toBeUndefined();
 });
 
 it("maps the latest todo_list plan to checklist items", () => {

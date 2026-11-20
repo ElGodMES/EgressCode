@@ -78,6 +78,9 @@ import {
   BotCredentialRevokeResult,
   BotMessagePostRequest,
   BotMessagePostResult,
+  BotProjectListResult,
+  BotThreadCreateRequest,
+  BotThreadCreateResult,
   BotThreadListResult,
   BotThreadReadQuery,
   BotThreadReadResult,
@@ -283,7 +286,10 @@ export class EnvironmentInternalError extends Schema.TaggedError<EnvironmentInte
   }
 }
 
-export const EnvironmentResourceNotFoundReason = Schema.Literals(["thread_not_found"]);
+export const EnvironmentResourceNotFoundReason = Schema.Literals([
+  "thread_not_found",
+  "project_not_found",
+]);
 export type EnvironmentResourceNotFoundReason = typeof EnvironmentResourceNotFoundReason.Type;
 
 export class EnvironmentResourceNotFoundError extends Schema.TaggedError<EnvironmentResourceNotFoundError>()(
@@ -1112,6 +1118,12 @@ class EnvironmentBotAdminHttpApi extends HttpApiGroup.make("botAdmin")
 
 class EnvironmentBotHttpApi extends HttpApiGroup.make("bot")
   .add(
+    HttpApiEndpoint.get("listProjects", "/bot/v1/projects", {
+      success: BotProjectListResult,
+      error: EnvironmentBotRouteErrors,
+    }),
+  )
+  .add(
     HttpApiEndpoint.get("listThreads", "/bot/v1/threads", {
       success: BotThreadListResult,
       error: EnvironmentBotRouteErrors,
@@ -1130,6 +1142,13 @@ class EnvironmentBotHttpApi extends HttpApiGroup.make("bot")
       params: Schema.Struct({ threadId: ThreadId }),
       payload: BotMessagePostRequest,
       success: BotMessagePostResult,
+      error: EnvironmentBotRouteErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("createThread", "/bot/v1/threads", {
+      payload: BotThreadCreateRequest,
+      success: BotThreadCreateResult,
       error: EnvironmentBotRouteErrors,
     }),
   )

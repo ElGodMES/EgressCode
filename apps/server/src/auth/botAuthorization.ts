@@ -8,7 +8,7 @@ import {
   isBotForbiddenDispatchCommandType,
   type AuthEnvironmentScope,
   type OrchestrationV2Command,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import * as Schema from "effect/Schema";
 
 const decodeGitStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);

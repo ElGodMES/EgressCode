@@ -6,7 +6,7 @@ import {
   type BotCredentialRecord,
   type BotCredentialScope,
   BotCredentialRecord as BotCredentialRecordSchema,
-} from "@t3tools/contracts";
+} from "@egresscode/contracts";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
