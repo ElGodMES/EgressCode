@@ -481,6 +481,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["beta folders project tree classic sidebar"],
   },
   {
+    id: "mcp-marketplace",
+    title: "MCP Marketplace",
+    to: "/settings/labs",
+    searchTerms: ["mcp server marketplace install tools stdio npx catalog"],
+  },
+  {
     id: "boring-sidebar-multiline",
     title: "Two-line folder rows",
     to: "/settings/labs",

@@ -1270,7 +1270,7 @@ const LEGACY_DEFAULT_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>>
   ]),
 };
 
-function normalizeAgentRoles(roles: ReadonlyArray<AgentRole>): ReadonlyArray<AgentRole> {
+export function normalizeAgentRoles(roles: ReadonlyArray<AgentRole>): ReadonlyArray<AgentRole> {
   const synced = roles.map((role) => {
     const legacySet = LEGACY_DEFAULT_ROLE_PROMPTS[role.id];
     if (role.prompt !== undefined && legacySet?.has(role.prompt)) {
@@ -1521,6 +1521,10 @@ export const ServerSettings = Schema.Struct({
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** macOS only, Labs beta: clone new worktrees from a cached checkout instead of writing every file. */
   fastWorktreeCheckout: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Stdio MCP servers started with Claude, Codex, Cursor, and ACP turns. */
+  enabledMcpMarketplaceIds: Schema.Array(Schema.String).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
   /** Server-maintained history keeps old worktrees eligible for cleanup and review diffs. */
   previousWorktreesDirectories: Schema.Array(TrimmedString).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
@@ -2255,6 +2259,7 @@ export const ClientSettingsPatch = Schema.Struct({
   proactivePanelsEnabled: Schema.optionalKey(Schema.Boolean),
   showSkillsInSlashMenu: Schema.optionalKey(Schema.Boolean),
   boringSidebarEnabled: Schema.optionalKey(Schema.Boolean),
+  enabledMcpMarketplaceIds: Schema.optionalKey(Schema.Array(Schema.String)),
   boringSidebarMultilineRows: Schema.optionalKey(Schema.Boolean),
   toolCallVisibility: Schema.optionalKey(ToolCallVisibility),
   screenReaderAnnouncements: Schema.optionalKey(ScreenReaderAnnouncements),

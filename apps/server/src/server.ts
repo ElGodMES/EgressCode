@@ -71,6 +71,7 @@ import * as ResetCreditCoordinator from "./provider/resetCreditCoordinator.ts";
 import * as EventNdjsonLogger from "./provider/EventNdjsonLogger.ts";
 import * as ProviderLatestVersions from "@egresscode/provider-core/server/ProviderLatestVersions";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import * as MarketplaceMcp from "./mcp/marketplaceMcp.ts";
 import * as OpenCodeRuntime from "@egresscode/provider-opencode/server/OpenCodeRuntime";
 import * as OpenCodeServerLedger from "@egresscode/provider-opencode/server/OpenCodeServerLedger";
 import * as ProviderHostLive from "./provider/ProviderHostLive.ts";
@@ -569,8 +570,8 @@ const layerAuth = EnvironmentAuth.layer.pipe(
   Layer.provideMerge(layerPersistence),
   Layer.provide(layerServerEnvironment),
   Layer.provide(ServerSecretStore.layer),
-  Layer.provide(BotCredentialStore.layer),
-  Layer.provide(BotPostAudit.layer),
+  Layer.provideMerge(BotCredentialStore.layer),
+  Layer.provideMerge(BotPostAudit.layer),
 );
 
 const layerCloudManagedEndpointRuntime = Layer.mergeAll(
@@ -743,6 +744,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   // Above the settings it writes when a theme is applied.
   Layer.provideMerge(EnvironmentTheme.layer),
   Layer.provideMerge(layerServerSettings),
+  Layer.provideMerge(MarketplaceMcp.layer.pipe(Layer.provide(layerServerSettings))),
   Layer.provideMerge(layerSourceControlProviderRegistry),
   Layer.provideMerge(layerGit),
   Layer.provideMerge(layerVcs),
@@ -848,6 +850,7 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(OrchestrationHttp.layer),
       Layer.provide(botHttp.layerBotAdmin),
       Layer.provide(botHttp.layerBotRoutes),
+      Layer.provide(RuntimeLayer.layerProjectService),
       Layer.provide(PullRequestHttp.layer),
       Layer.provide(ProjectHttp.layer),
       Layer.provide(speechHttpApiLayer),

@@ -71,6 +71,10 @@
       "types": "./src/server/McpProviderSessions.ts",
       "import": "./src/server/McpProviderSessions.ts"
     },
+    "./server/MarketplaceMcp": {
+      "types": "./src/server/MarketplaceMcp.ts",
+      "import": "./src/server/MarketplaceMcp.ts"
+    },
     "./server/mcpSession": {
       "types": "./src/server/mcpSession.ts",
       "import": "./src/server/mcpSession.ts"

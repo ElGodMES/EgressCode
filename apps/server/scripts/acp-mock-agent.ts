@@ -1933,9 +1933,20 @@ const program = Effect.gen(function* () {
 
   yield* agent.handleUnknownExtRequest((method, params) => {
     if (method === "_test/environment") {
+      const valueForCanonical = (canonical: string) => {
+        const target = canonical.toLowerCase();
+        for (const [key, value] of Object.entries(process.env)) {
+          if (key.toLowerCase() === target) return value;
+        }
+        return undefined;
+      };
       return Effect.succeed({
         inherited: process.env.EC_ACP_RUNTIME_AMBIENT === "sentinel",
         explicit: process.env.EC_ACP_RUNTIME_EXPLICIT === "kept",
+        windsurfExtHostPid: valueForCanonical("WINDSURF_EXT_HOST_PID"),
+        acpBackend: valueForCanonical("ACP_BACKEND"),
+        aiAgent: valueForCanonical("AI_AGENT"),
+        providerToken: process.env.EC_ACP_PROVIDER_TOKEN,
       });
     }
     if (method === "_test/finish-cancel") {

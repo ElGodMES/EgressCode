@@ -225,6 +225,8 @@ import {
 } from "@egresscode/provider-core/server/mcpToolPresentation";
 import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import { readMarketplaceStdioServers } from "@egresscode/provider-core/server/MarketplaceMcp";
+import { claudeMarketplaceMcpServers } from "@egresscode/shared/mcpMarketplace";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import {
   makeProviderFailure,
@@ -2493,13 +2495,16 @@ export function claudeMcpQueryOverrides(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly readOnlySandbox: boolean;
   readonly allowedTools?: ReadonlyArray<string>;
+  readonly extraMcpServers?: ReturnType<typeof claudeMarketplaceMcpServers>;
 }): {
   readonly allowedTools?: ReadonlyArray<string>;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
 } {
+  const extra = input.extraMcpServers ?? {};
   const session = input.mcpSession;
   if (session === undefined) {
-    return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
+    const base = input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
+    return Object.keys(extra).length === 0 ? base : { ...base, mcpServers: extra };
   }
   const mcpAllowedTools = input.readOnlySandbox
     ? CLAUDE_READ_ONLY_EC_MCP_ALLOWED_TOOLS
@@ -2515,6 +2520,7 @@ export function claudeMcpQueryOverrides(input: {
         },
         timeout: CLAUDE_EC_MCP_TOOL_TIMEOUT_MS,
       },
+      ...extra,
     },
   };
 }
@@ -12708,10 +12714,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return pendingWake !== undefined && (yield* pendingWake) ? { continue: false } : {};
               }),
             );
+          const marketplaceServers = claudeMarketplaceMcpServers(
+            yield* readMarketplaceStdioServers({
+              cwd: turnInput.runtimePolicy.cwd,
+              env: adapterOptions.environment,
+            }),
+          );
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
             readOnlySandbox:
               sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
+            ...(Object.keys(marketplaceServers).length === 0
+              ? {}
+              : { extraMcpServers: marketplaceServers }),
             ...(queryPolicy.allowedTools === undefined
               ? {}
               : { allowedTools: queryPolicy.allowedTools }),

@@ -431,6 +431,31 @@ describe("CodexAdapterV2 native protocol logging", () => {
 
       assert.equal(writes.length, 1);
       assert.equal(writes[0]?.threadId, threadId);
+      yield* protocolLogger({
+        direction: "outgoing",
+        stage: "decoded",
+        payload: {
+          method: "thread/start",
+          params: {
+            config: {
+              "mcp_servers.postgres": {
+                command: "npx",
+                args: [
+                  "-y",
+                  "@modelcontextprotocol/server-postgres",
+                  "postgres://user:secret@localhost/db",
+                ],
+              },
+            },
+          },
+        },
+      });
+      const postgresLog = JSON.stringify(writes.at(-1)?.event);
+      assert.equal(writes.length, 2);
+      assert.notInclude(postgresLog, "postgres://");
+      assert.notInclude(postgresLog, "secret");
+      assert.include(postgresLog, "[REDACTED]");
+      assert.equal(writes[0]?.threadId, threadId);
       assert.deepEqual(writes[0]?.event, {
         provider: "codex",
         protocol: "codex.app-server",

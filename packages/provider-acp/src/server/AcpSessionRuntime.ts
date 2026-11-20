@@ -28,6 +28,10 @@ import * as EffectAcpClient from "effect-acp/client";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpProtocol from "effect-acp/protocol";
+import {
+  acpMarketplaceStdioAdvertised,
+  acpSessionServersWithMarketplace,
+} from "@egresscode/shared/mcpMarketplace";
 import { resolveSpawnCommand } from "@egresscode/shared/shell";
 import {
   AgentScope,
@@ -89,14 +93,63 @@ const maxStartupMetadataUpdates = 32;
 // Antigravity can emit an accepted 16 KiB Google authorization URL on stderr.
 const maxStderrChunkLength = 32_768;
 
-// Agent CLIs inherit IDE/agent-host markers (e.g. Devin's ACP_BACKEND, which flips
-// its credential policy to host-only) when the server itself was launched inside
-// another agent. Clear them so spawned agents see a clean environment; an
-// explicit spawn.env value can still opt a key back in.
-const HOST_AGENT_ENV_KEYS = ["ACP_BACKEND", "AI_AGENT"] as const;
-const strippedHostAgentEnv = Object.fromEntries(
-  HOST_AGENT_ENV_KEYS.map((key) => [key, undefined]),
-) as NodeJS.ProcessEnv;
+// Agent CLIs inherit IDE/agent-host markers (Windsurf's WINDSURF_EXT_HOST_PID,
+// Devin's ACP_BACKEND, and similar) when the server was launched inside another
+// agent host. Strip them so spawned agents do not inherit a dead parent PID or
+// host-only credential policy.
+const HOST_AGENT_ENV_KEYS = ["ACP_BACKEND", "AI_AGENT", "WINDSURF_EXT_HOST_PID"] as const;
+
+const canonicalHostAgentEnvKey = (
+  key: string,
+): (typeof HOST_AGENT_ENV_KEYS)[number] | undefined => {
+  const lower = key.toLowerCase();
+  for (const canonical of HOST_AGENT_ENV_KEYS) {
+    if (canonical.toLowerCase() === lower) return canonical;
+  }
+  return undefined;
+};
+
+const collectHostAgentEnvKeys = (
+  ...sources: ReadonlyArray<NodeJS.ProcessEnv | undefined>
+): ReadonlyArray<string> => {
+  const keys = new Set<string>();
+  for (const source of sources) {
+    if (source === undefined) continue;
+    for (const key of Object.keys(source)) {
+      if (canonicalHostAgentEnvKey(key) !== undefined) keys.add(key);
+    }
+  }
+  for (const canonical of HOST_AGENT_ENV_KEYS) keys.add(canonical);
+  return [...keys];
+};
+
+const deleteHostAgentEnvKeys = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
+  const next = { ...env };
+  for (const key of Object.keys(next)) {
+    if (canonicalHostAgentEnvKey(key) !== undefined) delete next[key];
+  }
+  return next;
+};
+
+const mergedSpawnEnvWithoutHostAgent = (
+  hostEnv: NodeJS.ProcessEnv,
+  spawnEnv: NodeJS.ProcessEnv | undefined,
+  extendEnv: boolean,
+): NodeJS.ProcessEnv =>
+  deleteHostAgentEnvKeys(extendEnv ? { ...hostEnv, ...spawnEnv } : { ...spawnEnv });
+
+const spawnHostAgentStripping = (
+  hostEnv: NodeJS.ProcessEnv,
+  spawnEnv: NodeJS.ProcessEnv | undefined,
+  extendEnv: boolean,
+): NodeJS.ProcessEnv =>
+  Object.fromEntries(
+    collectHostAgentEnvKeys(
+      extendEnv ? process.env : undefined,
+      extendEnv ? hostEnv : undefined,
+      spawnEnv,
+    ).map((key) => [key, undefined]),
+  ) as NodeJS.ProcessEnv;
 
 export interface AcpSpawnInput {
   readonly command: string;
@@ -1278,6 +1331,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const random = yield* SecureRandom.SecureRandom;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const hostPlatform = yield* HostProcess.Platform;
+  const hostEnvironment = yield* HostProcess.Environment;
   const runtimeScope = yield* Scope.fork(yield* Scope.Scope);
   const eventQueue = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
   const modeStateRef = yield* Ref.make<AcpSessionModeState | undefined>(undefined);
@@ -1405,12 +1459,18 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ),
     );
 
+  const spawnExtendEnv = options.spawn.extendEnv ?? true;
+  const resolvedLookupEnv = mergedSpawnEnvWithoutHostAgent(
+    hostEnvironment,
+    options.spawn.env,
+    spawnExtendEnv,
+  );
   const spawnCommand =
     options.spawn.shell === false
       ? { command: options.spawn.command, args: options.spawn.args, shell: false }
       : yield* resolveSpawnCommand(options.spawn.command, options.spawn.args, {
-          ...(options.spawn.env ? { env: options.spawn.env } : {}),
-          extendEnv: options.spawn.extendEnv ?? true,
+          env: resolvedLookupEnv,
+          extendEnv: false,
         });
   const linuxCgroupLease =
     options.ownDescendantProcessGroups === true && options.processGroupPlatform === "linux"
@@ -1440,7 +1500,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           const resolved = resolveLinuxCgroupTargetCommand(
             spawnCommand.command,
             options.spawn.cwd ?? options.cwd,
-            { ...process.env, ...strippedHostAgentEnv, ...options.spawn.env },
+            resolvedLookupEnv,
           );
           if (resolved !== undefined) return resolved;
           return yield* new EffectAcpErrors.AcpSpawnError({
@@ -1457,7 +1517,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           args: spawnCommand.args,
           name: "acp",
           threadId: yield* AgentScopeThreadId,
-          env: { ...process.env, ...strippedHostAgentEnv, ...options.spawn.env },
+          env: resolvedLookupEnv,
         });
   const scopedSpawnCommand =
     scopedLaunch === undefined ? spawnCommand : { ...scopedLaunch, shell: false };
@@ -1473,12 +1533,17 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           ...wrapCommandForLinuxCgroup(linuxCgroupLease, containedTargetCommand, spawnCommand.args),
           shell: false,
         };
+  const hostAgentStripping = spawnHostAgentStripping(
+    hostEnvironment,
+    options.spawn.env,
+    spawnExtendEnv,
+  );
   const spawnEnvironment =
     linuxCgroupLease === undefined
-      ? { ...strippedHostAgentEnv, ...options.spawn.env }
+      ? { ...options.spawn.env, ...hostAgentStripping }
       : {
-          ...strippedHostAgentEnv,
           ...options.spawn.env,
+          ...hostAgentStripping,
           ELECTRON_RUN_AS_NODE: "1",
           EC_ACP_CGROUP_WRAPPER: "1",
         };
@@ -1487,7 +1552,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ChildProcess.make(containedSpawnCommand.command, containedSpawnCommand.args, {
         ...(options.spawn.cwd ? { cwd: options.spawn.cwd } : {}),
         env: spawnEnvironment,
-        extendEnv: options.spawn.extendEnv ?? true,
+        extendEnv: spawnExtendEnv,
         // Windows `detached` gives the child its own console, which breaks stdio pipes through
         // `.cmd` shims; taskkill /T cleans up the tree there without it.
         ...(options.ownDetachedProcessGroup === undefined
@@ -2187,14 +2252,22 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   ): ReadonlyArray<EffectAcpSchema.McpServer> => {
     const mcpCapabilities = initializeResult.agentCapabilities?.mcpCapabilities;
     const acpServers = activationOptions?.acpMcpServers ?? options.acpMcpServers ?? [];
-    if (mcpCapabilities?.acp === true && acpServers.length > 0) {
-      return acpServers;
-    }
     const httpServers = activationOptions?.httpMcpServers ?? options.httpMcpServers ?? [];
-    if (mcpCapabilities?.http === true && httpServers.length > 0) {
-      return httpServers;
-    }
-    return activationOptions?.mcpServers ?? options.mcpServers ?? [];
+    const stdioServers = activationOptions?.mcpServers ?? options.mcpServers ?? [];
+    const selected =
+      mcpCapabilities?.acp === true && acpServers.length > 0
+        ? acpServers
+        : mcpCapabilities?.http === true && httpServers.length > 0
+          ? httpServers
+          : stdioServers;
+    return acpSessionServersWithMarketplace({
+      selected,
+      stdioServers,
+      advertised: acpMarketplaceStdioAdvertised({
+        protocolVersion: initializeResult.protocolVersion,
+        stdio: mcpCapabilities?.stdio,
+      }),
+    });
   };
 
   const sessionSetupFields = (initializeResult: EffectAcpSchema.InitializeResponse) => {

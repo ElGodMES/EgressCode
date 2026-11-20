@@ -23,6 +23,7 @@ import { describe, expect } from "vite-plus/test";
 
 import * as AcpSessionRuntime from "@egresscode/provider-acp/server/AcpSessionRuntime";
 import { AgentScope } from "@egresscode/shared/AgentScope";
+import { SpawnExecutableResolution } from "@egresscode/shared/shell";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpProtocol from "effect-acp/protocol";
 
@@ -578,11 +579,132 @@ describe("AcpSessionRuntime", () => {
         },
       });
       yield* runtime.initialize();
-      expect(yield* runtime.request("_test/environment", {})).toEqual({
+      expect(yield* runtime.request("_test/environment", {})).toMatchObject({
         inherited: false,
         explicit: true,
       });
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "strips IDE host-agent environment from spawned ACP children even when reintroduced through spawn.env",
+    () =>
+      Effect.gen(function* () {
+        const restoreAmbient = yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            const restores = [
+              setProcessEnv("WINDSURF_EXT_HOST_PID", "92720"),
+              setProcessEnv("ACP_BACKEND", "windsurf"),
+              setProcessEnv("AI_AGENT", "cursor"),
+            ];
+            return () => restores.forEach((restore) => restore());
+          }),
+          (restore) => Effect.sync(restore),
+        );
+        void restoreAmbient;
+        const runtime = yield* AcpSessionRuntime.make({
+          ...mockRuntimeOptions,
+          spawn: {
+            command: process.execPath,
+            args: mockAgentArgs,
+            env: {
+              Windsurf_Ext_Host_Pid: "92720",
+              acp_backend: "windsurf",
+              AI_AGENT: "cursor",
+              EC_ACP_PROVIDER_TOKEN: "provider-secret",
+            },
+          },
+        });
+        yield* runtime.initialize();
+        expect(yield* runtime.request("_test/environment", {})).toEqual({
+          inherited: false,
+          explicit: false,
+          windsurfExtHostPid: undefined,
+          acpBackend: undefined,
+          aiAgent: undefined,
+          providerToken: "provider-secret",
+        });
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "passes a complete sanitized lookup environment to Windows command resolution across inheritance modes and omitted spawn.env",
+    () =>
+      Effect.gen(function* () {
+        const hostEnvironment: NodeJS.ProcessEnv = {
+          PATH: "C:\\host\\bin",
+          EC_ACP_AMBIENT: "ambient",
+          WINDSURF_EXT_HOST_PID: "92720",
+          acp_backend: "windsurf",
+          AI_AGENT: "cursor",
+        };
+
+        const captureResolverEnv = (spawn: Partial<AcpSessionRuntime.AcpSpawnInput>) =>
+          Effect.gen(function* () {
+            let capturedEnv: NodeJS.ProcessEnv | undefined;
+            const exit = yield* AcpSessionRuntime.make({
+              ...mockRuntimeOptions,
+              spawn: {
+                command: "devin",
+                args: ["acp"],
+                ...spawn,
+              },
+            }).pipe(
+              Effect.scoped,
+              Effect.provideService(HostProcess.Platform, "win32"),
+              Effect.provideService(HostProcess.Environment, hostEnvironment),
+              Effect.provideService(SpawnExecutableResolution, (_command, _platform, env) => {
+                capturedEnv = { ...env };
+                return "C:\\host\\bin\\devin.exe";
+              }),
+              Effect.provideService(
+                ChildProcessSpawner.ChildProcessSpawner,
+                ChildProcessSpawner.make(() => Effect.die("stop-after-resolve")),
+              ),
+              Effect.exit,
+            );
+            expect(Exit.isFailure(exit)).toBe(true);
+            return capturedEnv;
+          });
+
+        expect(
+          yield* captureResolverEnv({
+            env: {
+              Windsurf_Ext_Host_Pid: "92720",
+              ACP_BACKEND: "windsurf",
+              ai_agent: "cursor",
+              EC_ACP_PROVIDER_TOKEN: "kept",
+            },
+          }),
+        ).toEqual({
+          PATH: "C:\\host\\bin",
+          EC_ACP_AMBIENT: "ambient",
+          EC_ACP_PROVIDER_TOKEN: "kept",
+        });
+
+        expect(yield* captureResolverEnv({})).toEqual({
+          PATH: "C:\\host\\bin",
+          EC_ACP_AMBIENT: "ambient",
+        });
+
+        expect(
+          yield* captureResolverEnv({
+            extendEnv: false,
+            env: {
+              PATH: "C:\\explicit\\bin",
+              WINDSURF_EXT_HOST_PID: "92720",
+              acp_backend: "windsurf",
+              AI_AGENT: "cursor",
+              EC_ACP_PROVIDER_TOKEN: "kept",
+            },
+          }),
+        ).toEqual({
+          PATH: "C:\\explicit\\bin",
+          EC_ACP_PROVIDER_TOKEN: "kept",
+        });
+
+        expect(yield* captureResolverEnv({ extendEnv: false })).toEqual({});
+      }).pipe(Effect.provide(NodeCrypto.layer)),
   );
 
   it("selects explicit or agent-managed authentication without choosing terminal auth", () => {

@@ -46,6 +46,8 @@ import * as Stream from "effect/Stream";
 import * as ProviderHost from "@egresscode/provider-core/server/ProviderHost";
 import { mcpToolPresentation } from "@egresscode/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import { readMarketplaceStdioServers } from "@egresscode/provider-core/server/MarketplaceMcp";
+import { cursorMarketplaceMcpServers } from "@egresscode/shared/mcpMarketplace";
 import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession";
 import { CursorTransportFailure } from "./transportFailure.ts";
 import { cursorContextWindowTokens, cursorSdkModelSelection } from "./sdkModel.ts";
@@ -2547,7 +2549,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             yield* existing.session.close.pipe(Effect.ignore);
             yield* Ref.set(liveAgent, null);
           }
-          const options = makeCursorAgentOptions({
+          const marketplace = cursorMarketplaceMcpServers(
+            yield* readMarketplaceStdioServers({
+              cwd: openInput.runtimePolicy.cwd,
+              env: adapterOptions.environment,
+            }),
+          );
+          const created = makeCursorAgentOptions({
             ...(apiKey === undefined ? {} : { apiKey }),
             modelSelection: openInput.modelSelection,
             models: adapterOptions.getModels?.() ?? [],
@@ -2556,6 +2564,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             threadId: openInput.threadId,
             mcpSession: yield* mcpSessions.read(openInput.threadId),
           });
+          const options =
+            Object.keys(marketplace).length === 0
+              ? created
+              : {
+                  ...created,
+                  mcpServers: { ...created.mcpServers, ...marketplace },
+                };
           if (
             platform === "win32" &&
             openInput.runtimePolicy.sandboxPolicy === undefined &&
@@ -2768,6 +2783,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             const turnMcpServers = {
               ...(yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy.cwd)),
               ...mcpServers,
+              ...cursorMarketplaceMcpServers(
+                yield* readMarketplaceStdioServers({
+                  cwd: turnInput.runtimePolicy.cwd,
+                  env: adapterOptions.environment,
+                }),
+              ),
             };
             const sdkRun = yield* agent.session
               .send({

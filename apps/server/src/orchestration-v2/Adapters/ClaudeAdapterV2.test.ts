@@ -869,6 +869,30 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
     assert.notInclude(JSON.stringify(logged), "secret-claude-token");
   });
 
+  it("adds marketplace stdio servers beside the Egress Code server", () => {
+    const overrides = ClaudeAdapterV2.claudeMcpQueryOverrides({
+      mcpSession: {
+        environmentId: EnvironmentId.make("environment-claude-mcp"),
+        threadId: ThreadId.make("thread-claude-marketplace"),
+        providerSessionId: "mcp-session-claude",
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer secret-claude-token",
+        browserToolsAvailable: true,
+      },
+      readOnlySandbox: false,
+      extraMcpServers: {
+        memory: {
+          type: "stdio",
+          command: "npx",
+          args: ["-y", "@modelcontextprotocol/server-memory"],
+        },
+      },
+    });
+    assert.equal(overrides.mcpServers?.eccode?.type, "http");
+    assert.include(JSON.stringify(overrides.mcpServers), "server-memory");
+  });
+
   it("logs --settings key names without their values", () => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,

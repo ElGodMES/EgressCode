@@ -231,6 +231,14 @@
       "types": "./src/projectScripts.ts",
       "import": "./src/projectScripts.ts"
     },
+    "./agentTeamSend": {
+      "types": "./src/agentTeamSend.ts",
+      "import": "./src/agentTeamSend.ts"
+    },
+    "./mcpMarketplace": {
+      "types": "./src/mcpMarketplace.ts",
+      "import": "./src/mcpMarketplace.ts"
+    },
     "./projectSettings": {
       "types": "./src/projectSettings.ts",
       "import": "./src/projectSettings.ts"
