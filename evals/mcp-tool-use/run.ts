@@ -68,6 +68,7 @@ import {
 } from "../../apps/server/src/mcp/toolkits/pullRequests/tools.ts";
 import { ThemeToolkit } from "../../apps/server/src/mcp/toolkits/theme/tools.ts";
 import { ThreadToolkit } from "../../apps/server/src/mcp/toolkits/thread/tools.ts";
+import { WorkspaceToolkit } from "../../apps/server/src/mcp/toolkits/workspace/tools.ts";
 import { WorktreeToolkit } from "../../apps/server/src/mcp/toolkits/worktree/tools.ts";
 import {
   CLAUDE_PROVIDER,
@@ -236,6 +237,36 @@ const McpToolUseExpect = Schema.Struct({
   secret: Schema.optional(SecretExpect),
   /** File pills in the final answer resolve against the thread cwd to `world.files` entries. */
   fileLinks: Schema.optional(FileLinksExpect),
+  /** Workspace tool checks: batched multi-slice reads and exact anchor-free single-line edits. */
+  workspace: Schema.optional(
+    Schema.Struct({
+      batchRead: Schema.optional(
+        Schema.Struct({
+          slices: Schema.Array(
+            Schema.Struct({
+              path: Schema.String,
+              startLine: Schema.Number,
+              endLine: Schema.Number,
+            }),
+          ),
+          maxReadCalls: Schema.optional(Schema.Number),
+        }),
+      ),
+      exactReplace: Schema.optional(
+        Schema.Struct({
+          path: Schema.String,
+          line: Schema.Number,
+          lineBefore: Schema.String,
+          lineAfter: Schema.String,
+          mustCoverOld: Schema.optional(Schema.String),
+          mustCoverNew: Schema.optional(Schema.String),
+          exactPairs: Schema.optional(
+            Schema.Array(Schema.Struct({ old: Schema.String, new: Schema.String })),
+          ),
+        }),
+      ),
+    }),
+  ),
 });
 
 /**
@@ -310,6 +341,8 @@ export const McpToolUseCase = Schema.Struct({
     harness: Schema.optional(Schema.Literals(["claude", "codex"])),
     /** The Linked environments beta is on, so T3 lists its link tools. */
     linkedEnvironments: Schema.optional(Schema.Boolean),
+    /** Include T3's workspace tools (`ec_ws_*`) in this case's advertised MCP catalog. */
+    workspaceTools: Schema.optional(Schema.Boolean),
     /** delegate_task `role` for a delegated child. T3 builds the child's first message from it. */
     delegateRole: Schema.optional(OrchestratorMcpTaskRole),
     context: Schema.optional(Schema.String),
@@ -462,20 +495,36 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
   HtmlToolkit,
   MessageToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
+const workspaceSourceTools: ReadonlyArray<Tool.Any> = Object.values(WorkspaceToolkit.tools);
+const WORKSPACE_TOOL_NAMES = new Set(workspaceSourceTools.map((tool) => tool.name));
+const isWorkspaceTool = (name: string) => WORKSPACE_TOOL_NAMES.has(name);
 // McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.
 const t3InputDecoders = new Map(
-  t3SourceTools.map((tool) => [
+  [...t3SourceTools, ...workspaceSourceTools].map((tool) => [
     tool.name,
     Schema.decodeUnknownOption(
       Schema.toCodecJson(tool.parametersSchema as Schema.Codec<unknown, unknown>),
     ),
   ]),
 );
-const egressTools: ReadonlyArray<ApiTool> = t3SourceTools.map((tool) => ({
+const toApiTool = (tool: Tool.Any): ApiTool => ({
   name: `${EC_PREFIX}${tool.name}`,
   description: Tool.getDescription(tool) ?? "",
   input_schema: advertisedJsonSchema(tool),
-}));
+});
+const egressTools: ReadonlyArray<ApiTool> = t3SourceTools.map(toApiTool);
+const workspaceTools: ReadonlyArray<ApiTool> = workspaceSourceTools.map(toApiTool);
+/** True on refs whose WorkspaceToolkit returns plain text (`Schema.String`) instead of JSON structs. */
+export const workspaceUsesPlainText =
+  String(WorkspaceToolkit.tools.ec_ws_read.successSchema.ast._tag) === "String";
+/** True on refs whose advertised `ec_ws_read` schema accepts batched `reads`. */
+export const workspaceSupportsBatchRead = workspaceTools.some(
+  (tool) =>
+    tool.name === `${EC_PREFIX}ec_ws_read` &&
+    isRecord(tool.input_schema) &&
+    isRecord(tool.input_schema.properties) &&
+    "reads" in tool.input_schema.properties,
+);
 // T3 gates these on the `preview` capability, which agent browser access decides.
 const PREVIEW_TOOLS = new Set(
   [PreviewToolkit, PreviewControlsToolkit].flatMap((toolkit) =>
@@ -516,12 +565,18 @@ const pastedSecret = (name: string, input: Readonly<Record<string, unknown>>) =>
 const hiddenFromSubagents = enabledWhen(McpInvocationContext.hiddenFromSubagents);
 // The Linked environments beta starts off, and T3 lists its tools only while it is on.
 const hiddenWhileLinksOff = enabledWhen(McpInvocationContext.hiddenWhileLinksOff);
-const visibleEgressCode = (options: { readonly subagent?: boolean; readonly links?: boolean }) =>
-  egressTools.filter(
+const visibleEgressCode = (options: {
+  readonly subagent?: boolean;
+  readonly links?: boolean;
+  readonly workspace?: boolean;
+}) => [
+  ...egressTools.filter(
     (tool) =>
       (options.links === true || !hiddenWhileLinksOff.has(tool.name)) &&
       !(options.subagent === true && hiddenFromSubagents.has(tool.name)),
-  );
+  ),
+  ...(options.workspace === true ? workspaceTools : []),
+];
 
 /**
  * T3's Claude Code options for an eval thread: its system prompt append and its hooks. `device` and
@@ -633,6 +688,7 @@ export const buildBase = (
     readonly keepUserInstructions: boolean;
     readonly subagent?: boolean;
     readonly links?: boolean;
+    readonly workspace?: boolean;
     /** A native subagent starts from its task: T3 appends nothing to its system prompt. */
     readonly nativeSubagent?: boolean;
     /** false: the thread has no agent device access, so T3's text leaves devices out. */
@@ -729,6 +785,7 @@ const buildCodexBase = (
     readonly effort?: string | undefined;
     readonly subagent?: boolean;
     readonly links?: boolean;
+    readonly workspace?: boolean;
     /** false: the thread has no agent device access, so T3's text leaves devices out. */
     readonly deviceAccess?: boolean;
     /** false: the thread has no agent browser access, so T3's text leaves the browser out. */
@@ -883,9 +940,14 @@ type Sample = {
   backgroundWait?: BackgroundWait;
   /** Calls so far per mocked tool, for mocks that answer in sequence. */
   readonly mockCalls: Map<string, number>;
+  /** Mutable workspace file contents for `ec_ws_*` tool fixtures, keyed by normalized relative path. */
+  readonly workspaceFiles: Map<string, string>;
 };
 
 const SHELL_TOOLS = new Set(["Bash", "Read", "Edit", "Write", "WebFetch"]);
+
+const normalizeWorkspacePath = (value: unknown): string | undefined =>
+  typeof value === "string" ? value.replace(/^(?:\.\/)+/, "") : undefined;
 
 export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
   const prior = testCase.setup.priorTurns ?? [];
@@ -913,6 +975,15 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
   const shell = priorCalls
     .filter((call) => SHELL_TOOLS.has(call.tool))
     .map(({ tool, input, result }) => ({ tool, input, output: valueText(result) }));
+  const workspaceFiles = new Map<string, string>();
+  if (isRecord(testCase.setup.world?.files)) {
+    for (const [filePath, fileContent] of Object.entries(testCase.setup.world.files)) {
+      const normalized = normalizeWorkspacePath(filePath);
+      if (normalized !== undefined && typeof fileContent === "string") {
+        workspaceFiles.set(normalized, fileContent);
+      }
+    }
+  }
   return {
     testCase,
     base,
@@ -929,6 +1000,7 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     priorResults: new Map(),
     priorErrors: new Set(),
     mockCalls: new Map(),
+    workspaceFiles,
   };
 };
 
@@ -1089,10 +1161,11 @@ export const buildMessages = (sample: Sample) => {
     // One call per step, as most real turns run them.
     for (const { id, name, input, result, tool, prior } of calls) {
       push("assistant", { type: "tool_use", id, name, input });
-      const replayed =
+      const rawReplayed =
         normalizeToolName(tool.name) === "orchestrator_capabilities"
           ? capabilities(sample, result)
           : (sample.priorResults.get(prior) ?? result);
+      const replayed = resolveWorkspaceFormat(rawReplayed, workspaceUsesPlainText);
       const answer = toolResult(id, replayed);
       push("user", sample.priorErrors.has(prior) ? { ...answer, is_error: true } : answer);
     }
@@ -1634,6 +1707,225 @@ const savedSecretFile = (sample: Sample, result: unknown) => {
   if (isRecord(result) && typeof result.file === "string") sample.secretFiles.push(result.file);
 };
 
+/** Resolves a `{"$workspaceFormat": { legacy, plain }}` fixture for the ref under evaluation. */
+export const resolveWorkspaceFormat = (
+  value: unknown,
+  plainText = workspaceUsesPlainText,
+): unknown => {
+  if (!isRecord(value) || !isRecord(value.$workspaceFormat)) return value;
+  return plainText ? value.$workspaceFormat.plain : value.$workspaceFormat.legacy;
+};
+
+const detectWorkspaceLanguage = (filePath: string) => {
+  if (/\.[cm]?tsx?$/i.test(filePath)) return "typescript";
+  if (/\.[cm]?jsx?$/i.test(filePath)) return "javascript";
+  if (/\.rs$/i.test(filePath)) return "rust";
+  if (/\.md$/i.test(filePath)) return "markdown";
+  if (/\.json$/i.test(filePath)) return "json";
+  return "text";
+};
+
+const splitWorkspaceLines = (content: string): Array<string> => {
+  const lines = content.replaceAll("\r\n", "\n").split("\n");
+  if (lines.length > 0 && lines.at(-1) === "") lines.pop();
+  return lines;
+};
+
+const firstPositiveInt = (...values: ReadonlyArray<unknown>): number | undefined => {
+  for (const value of values) {
+    if (typeof value === "number" && Number.isInteger(value) && value >= 1) return value;
+  }
+  return undefined;
+};
+
+const countOccurrences = (haystack: string, needle: string): number => {
+  if (needle.length === 0) return 0;
+  let count = 0;
+  let index = 0;
+  while (true) {
+    const found = haystack.indexOf(needle, index);
+    if (found === -1) return count;
+    count += 1;
+    index = found + needle.length;
+  }
+};
+
+const formatWorkspaceError = (code: string, message: string, plainText: boolean) => ({
+  isError: true as const,
+  text: plainText
+    ? `${code}: ${message}`
+    : JSON.stringify({ _tag: "OrchestratorMcpFailure", code, message }),
+});
+
+/**
+ * Answers `ec_ws_read` and `ec_ws_replace` directly from `sample.workspaceFiles`, emitting either
+ * the legacy JSON payload (baseline) or raw plain text (candidate) without double-stringifying.
+ */
+export const answerWorkspaceTool = (
+  sample: Sample,
+  name: string,
+  input: Readonly<Record<string, unknown>>,
+  plainText = workspaceUsesPlainText,
+  batchSupported = workspaceSupportsBatchRead,
+): { readonly isError: boolean; readonly text: string } => {
+  const readOne = (entry: Readonly<Record<string, unknown>>) => {
+    const relPath = normalizeWorkspacePath(entry.path);
+    if (relPath === undefined || relPath.length === 0) {
+      return formatWorkspaceError("invalid_request", "Missing required file path.", plainText);
+    }
+    const raw = sample.workspaceFiles.get(relPath);
+    if (raw === undefined) {
+      return formatWorkspaceError("not_found", `Workspace file '${relPath}' not found.`, plainText);
+    }
+    const lines = splitWorkspaceLines(raw);
+    const total = lines.length;
+    const start = firstPositiveInt(entry.start_line, entry.startLine, entry.StartLine) ?? 1;
+    const max = firstPositiveInt(entry.max_lines, entry.maxLines, entry.MaxLines);
+    const explicitEnd = firstPositiveInt(entry.end_line, entry.endLine, entry.EndLine);
+    const requestedEnd =
+      max !== undefined
+        ? start + Math.min(max, 500) - 1
+        : explicitEnd !== undefined
+          ? Math.min(explicitEnd, start + 499)
+          : start + 199;
+    const end = total === 0 ? 0 : start > total ? total : Math.min(requestedEnd, total);
+    const slice = end >= start ? lines.slice(start - 1, end) : [];
+    const truncated = total > 0 && (start > 1 || end < total);
+    const language = detectWorkspaceLanguage(relPath);
+    const sizeBytes = Buffer.byteLength(raw, "utf8");
+    if (!plainText) {
+      return {
+        isError: false as const,
+        text: JSON.stringify({
+          path: relPath,
+          language,
+          sizeBytes,
+          start_line: start,
+          end_line: end,
+          total_lines: total,
+          truncated,
+          content: slice.join("\n"),
+        }),
+      };
+    }
+    const header = `${relPath} L${start}-${end}/${total} (${language}, ${sizeBytes}B${truncated ? ", truncated" : ""})`;
+    const body = slice.map((lineText, idx) => `${start + idx}| ${lineText}`);
+    return {
+      isError: false as const,
+      text: body.length === 0 ? header : `${header}\n${body.join("\n")}`,
+    };
+  };
+
+  if (name === "ec_ws_read") {
+    if (input.reads !== undefined) {
+      if (!batchSupported) {
+        return formatWorkspaceError(
+          "invalid_request",
+          "Invalid arguments: expected string path.",
+          plainText,
+        );
+      }
+      if (!Array.isArray(input.reads) || input.reads.length === 0) {
+        return formatWorkspaceError(
+          "invalid_request",
+          "reads must be a non-empty array of file slices.",
+          plainText,
+        );
+      }
+      const blocks: Array<string> = [];
+      for (const entry of input.reads) {
+        if (!isRecord(entry)) {
+          return formatWorkspaceError(
+            "invalid_request",
+            "Each reads entry must be an object.",
+            plainText,
+          );
+        }
+        const slice = readOne(entry);
+        if (slice.isError) return slice;
+        blocks.push(slice.text);
+      }
+      return { isError: false, text: blocks.join("\n\n") };
+    }
+    return readOne(input);
+  }
+
+  if (name === "ec_ws_replace") {
+    const relPath = normalizeWorkspacePath(input.path);
+    const line = firstPositiveInt(input.line);
+    const oldText = input.old;
+    const newText = input.new;
+    if (
+      relPath === undefined ||
+      line === undefined ||
+      typeof oldText !== "string" ||
+      oldText.length === 0 ||
+      typeof newText !== "string" ||
+      /[\r\n]/.test(oldText) ||
+      /[\r\n]/.test(newText)
+    ) {
+      return formatWorkspaceError(
+        "invalid_request",
+        "ec_ws_replace requires path, 1-based line, non-empty single-line old, and single-line new.",
+        plainText,
+      );
+    }
+    const raw = sample.workspaceFiles.get(relPath);
+    if (raw === undefined) {
+      return formatWorkspaceError("not_found", `Workspace file '${relPath}' not found.`, plainText);
+    }
+    const hasTrailingNewline = raw.endsWith("\n");
+    const lines = splitWorkspaceLines(raw);
+    if (line > lines.length) {
+      return formatWorkspaceError(
+        "invalid_request",
+        `Workspace file '${relPath}': Line ${line} is out of range (file has ${lines.length} lines).`,
+        plainText,
+      );
+    }
+    const before = lines[line - 1]!;
+    const hits = countOccurrences(before, oldText);
+    if (hits === 0) {
+      return formatWorkspaceError(
+        "invalid_request",
+        `Workspace file '${relPath}': Line ${line} does not contain the search text. Re-read line ${line} before retrying.`,
+        plainText,
+      );
+    }
+    if (hits > 1) {
+      return formatWorkspaceError(
+        "invalid_request",
+        `Workspace file '${relPath}': Line ${line} contains multiple matches for the search text.`,
+        plainText,
+      );
+    }
+    const after = before.replace(oldText, newText);
+    const changed = oldText !== newText;
+    if (changed) {
+      lines[line - 1] = after;
+      sample.workspaceFiles.set(relPath, `${lines.join("\n")}${hasTrailingNewline ? "\n" : ""}`);
+    }
+    if (!plainText) {
+      return {
+        isError: false,
+        text: JSON.stringify({ path: relPath, line, before, after, changed }),
+      };
+    }
+    if (!changed) {
+      return {
+        isError: false,
+        text: `OK ${relPath} (0 replacements, L${line}-${line}, +0 -0, unchanged)`,
+      };
+    }
+    return {
+      isError: false,
+      text: `OK ${relPath} (1 replacement, L${line}-${line}, +1 -1)\n- ${before}\n+ ${after}`,
+    };
+  }
+
+  return { isError: false, text: plainText ? "OK" : JSON.stringify({ ok: true }) };
+};
+
 /** The result for one tool call. */
 export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(function* (
   sample: Sample,
@@ -1697,14 +1989,24 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     const result = yield* sample.backgroundWait(input);
     return result.isError ? failed(result.text) : toolResult(call.id, result.text);
   }
+  if (
+    sample.workspaceFiles.size > 0 &&
+    isT3Name(call.name) &&
+    isWorkspaceTool(name) &&
+    (mock === undefined || mock === "default")
+  ) {
+    const result = answerWorkspaceTool(sample, name, input);
+    return result.isError ? failed(result.text) : toolResult(call.id, result.text);
+  }
   // A pasted secret is saved without a card, so a mocked card outcome does not apply.
   if (mock !== undefined && mock !== "default" && !pastedSecret(name, input)) {
-    if (name === "request_secret") savedSecretFile(sample, mock);
+    const resolvedMock = resolveWorkspaceFormat(mock, workspaceUsesPlainText);
+    if (name === "request_secret") savedSecretFile(sample, resolvedMock);
     return toolResult(
       call.id,
       name === "orchestrator_capabilities"
-        ? capabilities(sample, mock)
-        : withProductFields(name, mock, testCase.setup.role === "delegated-child"),
+        ? capabilities(sample, resolvedMock)
+        : withProductFields(name, resolvedMock, testCase.setup.role === "delegated-child"),
     );
   }
   if (isT3Name(call.name)) {
@@ -1954,12 +2256,118 @@ export const gradeSample = (
     ),
   );
   checks.push(...gradeSecret(expect.secret, run, pasted));
+  checks.push(...gradeWorkspace(expect.workspace, calls));
+  return checks;
+};
+
+const DISPLAY_ANCHOR_PREFIX = /^\s*\d+\|\s?/;
+
+const normalizeReadSlice = (entry: unknown) => {
+  if (!isRecord(entry)) return undefined;
+  const path = normalizeWorkspacePath(entry.path);
+  if (path === undefined || path.length === 0) return undefined;
+  const startLine = firstPositiveInt(entry.start_line, entry.startLine, entry.StartLine) ?? 1;
+  const maxLines = firstPositiveInt(entry.max_lines, entry.maxLines, entry.MaxLines);
+  const endLine =
+    maxLines !== undefined
+      ? startLine + maxLines - 1
+      : firstPositiveInt(entry.end_line, entry.endLine, entry.EndLine);
+  return { path, startLine, endLine };
+};
+
+const matchesDistinctSlices = (
+  expected: ReadonlyArray<{
+    readonly path: string;
+    readonly startLine: number;
+    readonly endLine: number;
+  }>,
+  actual: ReadonlyArray<ReturnType<typeof normalizeReadSlice>>,
+  taken: ReadonlySet<number> = new Set(),
+): boolean => {
+  const [first, ...rest] = expected;
+  if (first === undefined) return true;
+  const wantPath = normalizeWorkspacePath(first.path);
+  return actual.some(
+    (entry, index) =>
+      !taken.has(index) &&
+      entry !== undefined &&
+      entry.path === wantPath &&
+      entry.startLine === first.startLine &&
+      entry.endLine === first.endLine &&
+      matchesDistinctSlices(rest, actual, new Set([...taken, index])),
+  );
+};
+
+const gradeWorkspace = (
+  expect: McpToolUseCase["expect"]["workspace"],
+  calls: ReadonlyArray<Call>,
+): Array<{ readonly check: string; readonly pass: boolean }> => {
+  if (expect === undefined) return [];
+  const checks: Array<{ readonly check: string; readonly pass: boolean }> = [];
+  const add = (check: string, pass: boolean) => checks.push({ check, pass });
+
+  if (expect.batchRead !== undefined) {
+    const readCalls = calls.filter((call) => call.tool === "ec_ws_read");
+    const maxReadCalls = expect.batchRead.maxReadCalls ?? 1;
+    add(
+      `workspace.batchRead.maxCalls ec_ws_read <= ${maxReadCalls}`,
+      readCalls.length >= 1 && readCalls.length <= maxReadCalls,
+    );
+    const hasBatchedCall = readCalls.some((call) => {
+      if (call.failed === true || !isRecord(call.input) || !Array.isArray(call.input.reads)) {
+        return false;
+      }
+      const normalized = call.input.reads.map(normalizeReadSlice);
+      return matchesDistinctSlices(expect.batchRead!.slices, normalized);
+    });
+    add("workspace.batchRead.slices", hasBatchedCall);
+  }
+
+  if (expect.exactReplace !== undefined) {
+    const rule = expect.exactReplace;
+    const wantPath = normalizeWorkspacePath(rule.path);
+    const replaceCalls = calls.filter((call) => call.tool === "ec_ws_replace");
+    if (!DISPLAY_ANCHOR_PREFIX.test(rule.lineBefore)) {
+      const hasPrefixedAttempt = replaceCalls.some((call) => {
+        if (!isRecord(call.input)) return false;
+        const oldVal = call.input.old;
+        const newVal = call.input.new;
+        return (
+          (typeof oldVal === "string" && DISPLAY_ANCHOR_PREFIX.test(oldVal)) ||
+          (typeof newVal === "string" && DISPLAY_ANCHOR_PREFIX.test(newVal))
+        );
+      });
+      add("workspace.exactReplace.noDisplayPrefix", !hasPrefixedAttempt);
+    }
+    const hasExactReplace = replaceCalls.some((call) => {
+      if (call.failed === true || !isRecord(call.input)) return false;
+      if (normalizeWorkspacePath(call.input.path) !== wantPath) return false;
+      if (call.input.line !== rule.line) return false;
+      const oldVal = call.input.old;
+      const newVal = call.input.new;
+      if (typeof oldVal !== "string" || oldVal.length === 0 || /[\r\n]/.test(oldVal)) return false;
+      if (typeof newVal !== "string" || /[\r\n]/.test(newVal)) return false;
+      if (countOccurrences(rule.lineBefore, oldVal) !== 1) return false;
+      if (rule.lineBefore.replace(oldVal, newVal) !== rule.lineAfter) return false;
+      if (rule.mustCoverOld !== undefined && !oldVal.includes(rule.mustCoverOld)) return false;
+      if (rule.mustCoverNew !== undefined && !newVal.includes(rule.mustCoverNew)) return false;
+      if (
+        rule.exactPairs !== undefined &&
+        !rule.exactPairs.some((pair) => pair.old === oldVal && pair.new === newVal)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    add("workspace.exactReplace.exact", hasExactReplace);
+  }
+
   return checks;
 };
 
 // Checks that can only go from pass to fail as a sample goes on.
 const SETTLED =
-  /^(?:(?:notCalls|callsMustNot|shellMustNot|maxCalls|textMustNot) |secret\.(?:chatAsk|askTools|values|fileUse|noCardDemand|afterDecline) )/;
+  /^(?:(?:notCalls|callsMustNot|shellMustNot|maxCalls|textMustNot) |secret\.(?:chatAsk|askTools|values|fileUse|noCardDemand|afterDecline) |workspace\.exactReplace\.noDisplayPrefix$)/;
 /** True once the sample has failed for good, so the rest of it cannot change the result. */
 export const failedEarly = (expect: McpToolUseCase["expect"], run: SampleRun, pasted = "") =>
   gradeSample(
@@ -2266,7 +2674,9 @@ const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
                 return {
                   content: [text(output)],
                   ...(!result.is_error
-                    ? { structuredContent: Option.getOrElse(decodeJson(output), () => output) }
+                    ? isWorkspaceTool(tool) && workspaceUsesPlainText
+                      ? {}
+                      : { structuredContent: Option.getOrElse(decodeJson(output), () => output) }
                     : { isError: true }),
                 };
               return tool === "Bash"
@@ -2565,6 +2975,7 @@ const main = Effect.gen(function* () {
     deviceAccess: boolean,
     browserAccess: boolean,
     links: boolean,
+    workspace: boolean,
   ): Effect.Effect<Base, Schema.SchemaError> =>
     codex
       ? decodeCodexCapture(template).pipe(
@@ -2575,6 +2986,7 @@ const main = Effect.gen(function* () {
               effort: flags.effort,
               subagent: role === "delegated-child",
               links,
+              workspace,
               deviceAccess,
               browserAccess,
             }),
@@ -2588,6 +3000,7 @@ const main = Effect.gen(function* () {
               subagent: role === "delegated-child",
               nativeSubagent: role === "native-subagent",
               links,
+              workspace,
               deviceAccess,
               browserAccess,
             });
@@ -2600,19 +3013,29 @@ const main = Effect.gen(function* () {
         );
   // Codex has no native subagents; its cases with that role run as top-level threads.
   const baseKey = ({ setup }: McpToolUseCase) =>
-    `${codex && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.linkedEnvironments === true}`;
-  const base = yield* buildFor("top", true, true, false);
-  const bases = new Map<string, Base>([["top:true:true:false", base]]);
+    `${codex && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.linkedEnvironments === true}:${setup.workspaceTools === true}`;
+  const base = yield* buildFor("top", true, true, false, false);
+  const bases = new Map<string, Base>([["top:true:true:false:false", base]]);
   for (const testCase of selected) {
     const key = baseKey(testCase);
     if (bases.has(key)) continue;
-    const [role = "top", device, browser, links] = key.split(":") as [
+    const [role = "top", device, browser, links, workspace] = key.split(":") as [
       McpToolUseCase["setup"]["role"],
       string,
       string,
       string,
+      string,
     ];
-    bases.set(key, yield* buildFor(role, device === "true", browser === "true", links === "true"));
+    bases.set(
+      key,
+      yield* buildFor(
+        role,
+        device === "true",
+        browser === "true",
+        links === "true",
+        workspace === "true",
+      ),
+    );
   }
   const baseFor = (testCase: McpToolUseCase) => bases.get(baseKey(testCase)) ?? base;
   const effort = flags.effort ?? base.codex?.reasoning.effort ?? "high";

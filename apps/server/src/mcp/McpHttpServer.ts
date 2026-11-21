@@ -3,14 +3,19 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as ErrorReporter from "effect/ErrorReporter";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import type * as SchemaAST from "effect/SchemaAST";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import type * as Types from "effect/Types";
 import { AiError, McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
@@ -1358,7 +1363,164 @@ const layerLessonToolkit = toolkitRegistration(LessonToolkit, LessonHandlers.lay
 
 const layerBuildHintToolkit = toolkitRegistration(BuildHintToolkit, BuildHintHandlers.layer);
 
-const layerWorkspaceToolkit = toolkitRegistration(WorkspaceToolkit, WorkspaceHandlers.layer);
+const INTERNAL_TOOL_ERROR_MESSAGE = "Tool execution failed due to an internal server error.";
+
+const plainTextToolResult = (text: string, isError = false) =>
+  new McpSchema.CallToolResult({
+    isError,
+    content: [{ type: "text", text }],
+  });
+
+const internalToolError = (cause: Cause.Cause<unknown>) => {
+  const failure = Cause.findFail(cause);
+  return Result.isFailure(failure) && !Cause.hasDies(cause)
+    ? Effect.failCause(failure.failure)
+    : Effect.logError(cause).pipe(
+        Effect.andThen(ErrorReporter.report(cause)),
+        Effect.as(plainTextToolResult(INTERNAL_TOOL_ERROR_MESSAGE, true)),
+      );
+};
+
+const isInvalidParams = Schema.is(McpSchema.InvalidParams);
+
+const handlePlainTextToolCause = (cause: Cause.Cause<unknown>) => {
+  const failure = Cause.findFail(cause);
+  if (Result.isSuccess(failure) && !Cause.hasDies(cause)) {
+    const error = failure.success.error;
+    if (isInvalidParams(error)) {
+      return Effect.fail(error);
+    }
+    const origin = Context.get(Cause.reasonAnnotations(failure.success), Toolkit.FailureOrigin);
+    const validationMessage = parameterValidationMessage(error);
+    if (origin === "parameters" && validationMessage !== undefined) {
+      return Effect.fail(new McpSchema.InvalidParams({ message: validationMessage }));
+    }
+    if (origin === "handler" && isOrchestratorMcpFailure(error)) {
+      return Effect.succeed(plainTextToolResult(`${error.code}: ${error.message}`, true));
+    }
+  }
+  return internalToolError(cause);
+};
+
+/** `McpServer.registerToolkit` JSON-stringifies string successes; workspace tools return raw text. */
+const registerWorkspaceToolkit = Effect.fn("McpHttpServer.registerWorkspaceToolkit")(function* () {
+  type WorkspaceTools = typeof WorkspaceToolkit.tools;
+  type RegistrationServices = Exclude<
+    Tool.Requirements<WorkspaceTools[keyof WorkspaceTools]>,
+    McpInvocationContext.McpInvocationContext
+  >;
+  const server = yield* McpServer.McpServer;
+  const omitRequestScoped = Context.omit(
+    McpInvocationContext.McpInvocationContext,
+    Scope.Scope,
+    Tracer.ParentSpan,
+  );
+  const built = yield* decodeAsAdvertised(WorkspaceToolkit).pipe(
+    Effect.updateContext((context: Context.Context<Tool.HandlersFor<WorkspaceTools>>) => {
+      const next = new Map(context.mapUnsafe);
+      for (const tool of Object.values(WorkspaceToolkit.tools)) {
+        const handler = next.get(tool.id) as Tool.Handler<string> | undefined;
+        if (handler !== undefined) {
+          next.set(tool.id, { ...handler, context: omitRequestScoped(handler.context) });
+        }
+      }
+      return Context.makeUnsafe<Tool.HandlersFor<WorkspaceTools>>(next);
+    }),
+  );
+  const registrationServices = omitRequestScoped(yield* Effect.context<RegistrationServices>());
+  for (const tool of Object.values(WorkspaceToolkit.tools)) {
+    const decodeOptions: SchemaAST.ParseOptions = {
+      onExcessProperty: Tool.getStrictMode(tool) === true ? "error" : "ignore",
+      errors: "all",
+    };
+    const annotations = tool.annotations;
+    const toolMeta = Context.getOrUndefined(annotations, Tool.Meta);
+    const mcpTool = new McpSchema.Tool({
+      name: tool.name,
+      description: Tool.getDescription(tool),
+      inputSchema: advertisedJsonSchema(tool),
+      annotations: {
+        ...Context.getOption(annotations, Tool.Title).pipe(
+          Option.map((title) => ({ title })),
+          Option.getOrUndefined,
+        ),
+        readOnlyHint: Context.get(annotations, Tool.Readonly),
+        destructiveHint: Context.get(annotations, Tool.Destructive),
+        idempotentHint: Context.get(annotations, Tool.Idempotent),
+        openWorldHint: Context.get(annotations, Tool.OpenWorld),
+      },
+      ...(toolMeta === undefined ? {} : { _meta: toolMeta }),
+    });
+    yield* server.addTool({
+      tool: mcpTool,
+      annotations,
+      services: registrationServices,
+      handle: (payload) =>
+        Effect.withFiber((fiber) => {
+          const invocation = Context.getOption(
+            fiber.context,
+            McpInvocationContext.McpInvocationContext,
+          );
+          if (Option.isNone(invocation)) {
+            return Effect.die("Provide McpInvocationContext around the MCP call.");
+          }
+          const requestServices = Context.merge(registrationServices, fiber.context);
+          return built.handle(tool.name, payload ?? {}, undefined, decodeOptions).pipe(
+            Stream.unwrap,
+            Stream.filter((result) => !result.preliminary),
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.provide(requestServices),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation.value),
+            Effect.flatMap(
+              (result): Effect.Effect<McpSchema.CallToolResult, McpSchema.InvalidParams> => {
+                if (result.isFailure) {
+                  if (
+                    result.failureOrigin === "handler" &&
+                    isOrchestratorMcpFailure(result.result)
+                  ) {
+                    return Effect.succeed(
+                      plainTextToolResult(`${result.result.code}: ${result.result.message}`, true),
+                    );
+                  }
+                  const validationMessage = parameterValidationMessage(result.result);
+                  if (result.failureOrigin === "parameters" && validationMessage !== undefined) {
+                    return Effect.fail(new McpSchema.InvalidParams({ message: validationMessage }));
+                  }
+                  return internalToolError(
+                    Cause.annotate(
+                      Cause.fail(result.result),
+                      Context.make(Toolkit.FailureOrigin, result.failureOrigin ?? "result"),
+                    ),
+                  );
+                }
+                if (typeof result.result !== "string") {
+                  return Effect.die(new Error(`Expected string result from ${tool.name}.`));
+                }
+                return Effect.succeed(plainTextToolResult(result.result));
+              },
+            ),
+            Effect.catchCause(handlePlainTextToolCause),
+          );
+        }),
+    });
+  }
+});
+
+export const layerWorkspaceToolkit = Layer.effectDiscard(
+  withToolAnalytics(withToolSpans(registerWorkspaceToolkit())),
+).pipe(
+  Layer.provide(
+    provideRegistrationServices<
+      Exclude<
+        Tool.Requirements<(typeof WorkspaceToolkit.tools)[keyof typeof WorkspaceToolkit.tools]>,
+        McpInvocationContext.McpInvocationContext
+      >
+    >().layer,
+  ),
+  Layer.provide(McpServer.McpServer.layer),
+  Layer.provide(McpToolAccess.HandlersLayer.layer(WorkspaceHandlers.layer)),
+);
 
 /**
  * `McpServer` for in-process calls, which provide `McpInvocationContext`

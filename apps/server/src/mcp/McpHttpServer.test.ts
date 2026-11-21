@@ -12,23 +12,30 @@ import {
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   PreviewTabId,
+  ProjectId,
   ProviderInstanceId,
   ProviderInteractionMode,
   RuntimeMode,
   ThreadId,
 } from "@egresscode/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpBody, HttpClient, HttpClientRequest, HttpRouter, HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
+import { ChildProcessSpawner } from "effect/process";
 
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -36,7 +43,13 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as AssetSigner from "../assets/AssetSigner.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
+import * as WorkspaceEntries from "../workspace/WorkspaceEntries.ts";
+import * as WorkspaceFileSystem from "../workspace/WorkspaceFileSystem.ts";
+import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as McpOAuth from "../auth/McpOAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -64,6 +77,7 @@ import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
+import { WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
 
 const environmentId = EnvironmentId.make("environment-mcp-test");
 const threadId = ThreadId.make("thread-mcp-test");
@@ -2115,4 +2129,603 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const makeWorkspaceProjectRecord = (id: ProjectId, workspaceRoot: string) => ({
+  id,
+  title: `Project ${id}`,
+  workspaceRoot,
+  scripts: [],
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  deletedAt: null,
+  defaultModelSelection: null,
+  defaultThreadEnvMode: null,
+  faviconPath: null,
+  autoPull: false,
+  projectIcon: null,
+  pinnedAt: null,
+  archivedAt: null,
+});
+
+const makeWorkspaceSupportLayer = (input: {
+  readonly projects: Readonly<Record<string, string>>;
+  readonly threadProjects: Readonly<Record<string, ProjectId>>;
+  readonly getProjectById?: ProjectService.ProjectService["Service"]["getById"];
+}) => {
+  const layerWorkspaceEntries = Layer.mock(WorkspaceEntries.WorkspaceEntries)({
+    searchContents: (searchInput) =>
+      Effect.fail(
+        new WorkspaceEntries.WorkspaceEntriesReadDirectoryError({
+          cwd: searchInput.cwd,
+          partialPath: "",
+          parentPath: searchInput.cwd,
+          cause: "No indexed search backend in test",
+        }),
+      ),
+  });
+  const layerWorkspaceFileSystem = WorkspaceFileSystem.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        WorkspacePaths.layer,
+        layerWorkspaceEntries,
+        Layer.mock(KnownWorkspaces.KnownWorkspaces)({ assertContains: () => Effect.void }),
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-ws-test-" }),
+      ).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  );
+  return Layer.mergeAll(
+    layerWorkspaceEntries,
+    layerWorkspaceFileSystem,
+    Layer.succeed(
+      VcsProcess.VcsProcess,
+      VcsProcess.VcsProcess.of({
+        run: () =>
+          Effect.succeed({
+            exitCode: ChildProcessSpawner.ExitCode(128),
+            stdout: "",
+            stderr: "fatal: not a git repository",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          }),
+      }),
+    ),
+    Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadShell: (id) =>
+        Effect.succeed({
+          ...McpToolAccessTestkit.liveThreadShell(id),
+          projectId: input.threadProjects[id] ?? ProjectId.make("project-ws-default"),
+        }),
+      getProjectThreadRecords: () =>
+        Effect.succeed({
+          thread: null,
+          runs: [],
+          messages: [],
+          turnItems: [],
+          providerSessions: [],
+          providerThreads: [],
+          providerTurns: [],
+          checkpoints: [],
+          pendingRequests: [],
+          subagents: [],
+          transfers: [],
+        } as never),
+    }),
+    Layer.mock(ProjectService.ProjectService)({
+      getById:
+        input.getProjectById ??
+        ((id) => {
+          const workspaceRoot = input.projects[id];
+          return workspaceRoot === undefined
+            ? Effect.succeedNone
+            : Effect.succeedSome(makeWorkspaceProjectRecord(id, workspaceRoot));
+        }),
+    }),
+  ).pipe(Layer.provideMerge(NodeServices.layer));
+};
+
+it.effect(
+  "registers ec_ws_* as raw plain text over both MCP protocols without disturbing standard toolkits",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceA = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-ws-a-" });
+        const workspaceB = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-ws-b-" });
+        const regexSource = [
+          'const title = "hello \\"world\\"";',
+          'const pattern = /"([^"\\\\]|\\\\.)*"/g;',
+        ].join("\n");
+        yield* fs.writeFileString(path.join(workspaceA, "regex.ts"), `${regexSource}\n`);
+        yield* fs.writeFileString(path.join(workspaceA, "only-a.txt"), "caller A secret\n");
+        yield* fs.writeFileString(path.join(workspaceB, "only-b.txt"), "caller B secret\n");
+
+        const projectA = ProjectId.make("project-ws-a");
+        const projectB = ProjectId.make("project-ws-b");
+        const threadA = ThreadId.make("thread-ws-a");
+        const threadB = ThreadId.make("thread-ws-b");
+        const readOnlyThread = ThreadId.make("thread-ws-ro");
+
+        const scopeA: McpInvocationContext.McpThreadInvocationScope = {
+          environmentId,
+          requestNamespace: "ws-caller-a",
+          thread: {
+            threadId: threadA,
+            providerSessionId: "ws-caller-a",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const scopeB: McpInvocationContext.McpThreadInvocationScope = {
+          environmentId,
+          requestNamespace: "ws-caller-b",
+          thread: {
+            threadId: threadB,
+            providerSessionId: "ws-caller-b",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const readOnlyScope: McpInvocationContext.McpThreadInvocationScope = {
+          environmentId,
+          requestNamespace: "ws-caller-ro",
+          thread: {
+            threadId: readOnlyThread,
+            providerSessionId: "ws-caller-ro",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: { sessionId: "ro-session", label: "Read-only client", access: "read-only" },
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const outsideScope: McpInvocationContext.McpInvocationScope = {
+          environmentId,
+          requestNamespace: "client:outside-ro",
+          thread: undefined,
+          client: { sessionId: "outside-ro", label: "Outside client", access: "read-only" },
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        const providerScopes = new Map<string, McpInvocationContext.McpThreadInvocationScope>([
+          ["tokenA", scopeA],
+          ["tokenB", scopeB],
+          ["tokenReadOnly", readOnlyScope],
+        ]);
+        const outsideToken = "outside-payload.outside-sig";
+
+        const ControlToolkit = Toolkit.make(
+          Tool.make("control_probe", {
+            description: "Standard JSON control tool.",
+            success: Schema.Struct({ ok: Schema.Boolean, note: Schema.String }),
+            failure: OrchestratorMcpFailure,
+            failureMode: "return",
+          }),
+        );
+
+        const analyticsQueue = yield* Queue.unbounded<{
+          readonly event: string;
+          readonly properties: Readonly<Record<string, unknown>> | undefined;
+        }>();
+        const traced = recordSpans();
+
+        const serverLayer = McpHttpServer.layerMcpTransport(
+          Layer.mergeAll(
+            McpHttpServer.layerWorkspaceToolkit,
+            McpHttpServer.toolkitRegistration(
+              ControlToolkit,
+              McpToolAccess.toLayer(ControlToolkit, {
+                control_probe: McpToolAccess.reads(() =>
+                  Effect.succeed({ ok: true, note: "line1\nline2" }),
+                ),
+              }),
+            ),
+          ),
+        ).pipe(
+          Layer.provide(
+            makeWorkspaceSupportLayer({
+              projects: { [projectA]: workspaceA, [projectB]: workspaceB },
+              threadProjects: {
+                [threadA]: projectA,
+                [threadB]: projectB,
+                [readOnlyThread]: projectA,
+              },
+            }),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(
+            Layer.mock(AnalyticsService.AnalyticsService)({
+              record: (event, properties) =>
+                Queue.offer(analyticsQueue, { event, properties }).pipe(Effect.asVoid),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              resolve: (token) => Effect.succeed(providerScopes.get(token)),
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+              authenticate: (request) =>
+                Effect.succeed(
+                  request.headers.authorization === `Bearer ${outsideToken}`
+                    ? outsideScope
+                    : undefined,
+                ),
+            }),
+          ),
+        );
+
+        yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.build,
+          Effect.withTracer(traced.tracer),
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+
+        type JsonRpcEnvelope = {
+          readonly error?: { readonly code: number; readonly message: string };
+          readonly result?: {
+            readonly tools?: ReadonlyArray<{
+              readonly name: string;
+              readonly description?: string;
+              readonly inputSchema: unknown;
+              readonly outputSchema?: unknown;
+              readonly annotations?: Record<string, unknown>;
+            }>;
+            readonly isError?: boolean;
+            readonly content?: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+            readonly structuredContent?: unknown;
+          };
+        };
+
+        const rpcFor = (protocolVersion: "2025-06-18" | "2026-07-28", token: string) =>
+          Effect.gen(function* () {
+            const baseHeaders = {
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${token}`,
+            };
+            let sessionId: string | undefined;
+            if (protocolVersion === "2025-06-18") {
+              const init = yield* httpClient.post("/mcp", {
+                headers: baseHeaders,
+                body: HttpBody.text(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "initialize",
+                    params: {
+                      protocolVersion,
+                      capabilities: {},
+                      clientInfo: { name: "ws-mcp-test", version: "1.0.0" },
+                    },
+                  }),
+                  "application/json",
+                ),
+              });
+              expect(init.status).toBe(200);
+              sessionId = init.headers["mcp-session-id"];
+            }
+            let nextId = 2;
+            return (method: string, params: Record<string, unknown>) =>
+              Effect.gen(function* () {
+                const id = nextId++;
+                const response = yield* httpClient.post("/mcp", {
+                  headers: {
+                    ...baseHeaders,
+                    "mcp-protocol-version": protocolVersion,
+                    ...(sessionId === undefined ? {} : { "mcp-session-id": sessionId }),
+                    ...(protocolVersion === "2026-07-28"
+                      ? {
+                          "mcp-method": method,
+                          ...(method === "tools/call" && typeof params.name === "string"
+                            ? { "mcp-name": params.name }
+                            : {}),
+                        }
+                      : {}),
+                  },
+                  body: HttpBody.text(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id,
+                      method,
+                      params:
+                        protocolVersion === "2026-07-28"
+                          ? {
+                              ...params,
+                              _meta: {
+                                "io.modelcontextprotocol/protocolVersion": protocolVersion,
+                                "io.modelcontextprotocol/clientCapabilities": {},
+                                "io.modelcontextprotocol/clientInfo": {
+                                  name: "ws-mcp-test",
+                                  version: "1.0.0",
+                                },
+                              },
+                            }
+                          : params,
+                    }),
+                    "application/json",
+                  ),
+                });
+                return {
+                  status: response.status,
+                  body: (yield* response.json) as JsonRpcEnvelope,
+                };
+              });
+          });
+
+        const expectedWsNames = Object.keys(WorkspaceToolkit.tools).sort();
+        const expectedRegexOutput = [
+          `regex.ts L1-2/2 (typescript, ${Buffer.byteLength(`${regexSource}\n`, "utf8")}B)`,
+          '1| const title = "hello \\"world\\"";',
+          '2| const pattern = /"([^"\\\\]|\\\\.)*"/g;',
+        ].join("\n");
+
+        for (const protocolVersion of ["2025-06-18", "2026-07-28"] as const) {
+          const callA = yield* rpcFor(protocolVersion, "tokenA");
+
+          // tools/list: all 6 ec_ws_* with exact advertised inputSchema, no outputSchema, intact annotations.
+          const listedRes = yield* callA("tools/list", {});
+          expect(listedRes.status).toBe(200);
+          const listed = listedRes.body;
+          expect(listed.error).toBeUndefined();
+          const wsListed = (listed.result?.tools ?? []).filter((tool) =>
+            tool.name.startsWith("ec_ws_"),
+          );
+          expect(wsListed.map((tool) => tool.name).sort()).toEqual(expectedWsNames);
+          for (const descriptor of wsListed) {
+            const sourceTool =
+              WorkspaceToolkit.tools[descriptor.name as keyof typeof WorkspaceToolkit.tools];
+            expect(JSON.stringify(descriptor.inputSchema)).toBe(
+              JSON.stringify(advertisedJsonSchema(sourceTool)),
+            );
+            expect("outputSchema" in descriptor).toBe(false);
+            expect(descriptor.annotations).toEqual({
+              title: Context.getOrUndefined(sourceTool.annotations, Tool.Title),
+              readOnlyHint: Context.get(sourceTool.annotations, Tool.Readonly),
+              destructiveHint: Context.get(sourceTool.annotations, Tool.Destructive),
+              idempotentHint: Context.get(sourceTool.annotations, Tool.Idempotent),
+              openWorldHint: Context.get(sourceTool.annotations, Tool.OpenWorld),
+            });
+          }
+
+          // Raw multiline + regex + quotes + backslashes text, no outer quotes, no \n escapes, no structuredContent.
+          const readOkRes = yield* callA("tools/call", {
+            name: "ec_ws_read",
+            arguments: { path: "regex.ts" },
+          });
+          expect(readOkRes.status).toBe(200);
+          const readOk = readOkRes.body;
+          expect(readOk.error).toBeUndefined();
+          expect(readOk.result?.isError).toBe(false);
+          expect("structuredContent" in (readOk.result ?? {})).toBe(false);
+          expect(readOk.result?.content).toEqual([{ type: "text", text: expectedRegexOutput }]);
+          const rawText = readOk.result?.content?.[0]?.text ?? "";
+          expect(rawText.startsWith('"')).toBe(false);
+          expect(rawText.endsWith('"')).toBe(false);
+          expect(rawText).not.toContain("\\n");
+          expect(rawText).toContain('/"([^"\\\\]|\\\\.)*"/g');
+
+          // Declared OrchestratorMcpFailure: isError true, single plain block `<code>: <message>`, no JSON braces.
+          const declaredFailureRes = yield* callA("tools/call", {
+            name: "ec_ws_read",
+            arguments: { path: "missing.ts" },
+          });
+          expect(declaredFailureRes.status).toBe(200);
+          const declaredFailure = declaredFailureRes.body;
+          expect(declaredFailure.error).toBeUndefined();
+          expect(declaredFailure.result?.isError).toBe(true);
+          expect("structuredContent" in (declaredFailure.result ?? {})).toBe(false);
+          expect(declaredFailure.result?.content).toHaveLength(1);
+          const failureText = declaredFailure.result?.content?.[0]?.text ?? "";
+          expect(failureText).toMatch(/^invalid_request: /);
+          expect(failureText.startsWith("{")).toBe(false);
+
+          // Malformed input yields InvalidParams: JSON-RPC -32602 on 2025-06-18,
+          // and InvalidToolInput CallToolResult (isError: true) per MCP 2026-07-28.
+          const badArgsRes = yield* callA("tools/call", {
+            name: "ec_ws_replace",
+            arguments: { path: "regex.ts", line: "not-a-number", old: "title", new: "name" },
+          });
+          expect(badArgsRes.status).toBe(200);
+          if (protocolVersion === "2025-06-18") {
+            expect(badArgsRes.body.result).toBeUndefined();
+            expect(badArgsRes.body.error?.code).toBe(-32602);
+          } else {
+            expect(badArgsRes.body.error).toBeUndefined();
+            expect(badArgsRes.body.result?.isError).toBe(true);
+            expect(badArgsRes.body.result?.content?.[0]?.text).toMatch(
+              /^Invalid parameters for tool 'ec_ws_replace':/,
+            );
+          }
+
+          // Standard toolkit control still serializes JSON text + structuredContent.
+          const controlRes = yield* callA("tools/call", {
+            name: "control_probe",
+            arguments: {},
+          });
+          expect(controlRes.status).toBe(200);
+          const control = controlRes.body;
+          expect(control.error).toBeUndefined();
+          expect(control.result?.isError).toBe(false);
+          expect(control.result?.structuredContent).toEqual({ ok: true, note: "line1\nline2" });
+          expect(control.result?.content).toEqual([
+            { type: "text", text: JSON.stringify({ ok: true, note: "line1\nline2" }) },
+          ]);
+        }
+
+        // Two callers through one registry see their own workspaces.
+        const callA = yield* rpcFor("2025-06-18", "tokenA");
+        const callB = yield* rpcFor("2025-06-18", "tokenB");
+        expect(
+          (yield* callA("tools/call", { name: "ec_ws_read", arguments: { path: "only-a.txt" } }))
+            .body.result?.content,
+        ).toEqual([{ type: "text", text: "only-a.txt L1-1/1 (text, 16B)\n1| caller A secret" }]);
+        expect(
+          (yield* callB("tools/call", { name: "ec_ws_read", arguments: { path: "only-b.txt" } }))
+            .body.result?.content,
+        ).toEqual([{ type: "text", text: "only-b.txt L1-1/1 (text, 16B)\n1| caller B secret" }]);
+        const crossRead = (yield* callB("tools/call", {
+          name: "ec_ws_read",
+          arguments: { path: "only-a.txt" },
+        })).body;
+        expect(crossRead.result?.isError).toBe(true);
+        expect(crossRead.result?.content?.[0]?.text).toMatch(/^invalid_request: /);
+
+        // Read-only client cannot call ec_ws_replace; file remains untouched.
+        const callReadOnly = yield* rpcFor("2025-06-18", "tokenReadOnly");
+        const deniedReplace = (yield* callReadOnly("tools/call", {
+          name: "ec_ws_replace",
+          arguments: { path: "only-a.txt", line: 1, old: "caller A secret", new: "mutated" },
+        })).body;
+        expect(deniedReplace.result?.isError).toBe(true);
+        expect("structuredContent" in (deniedReplace.result ?? {})).toBe(false);
+        expect(deniedReplace.result?.content).toEqual([
+          {
+            type: "text",
+            text: "capability_denied: This tool changes the environment, and this MCP client was approved for read-only access.",
+          },
+        ]);
+        expect(yield* fs.readFileString(path.join(workspaceA, "only-a.txt"))).toBe(
+          "caller A secret\n",
+        );
+
+        // Outside client does not see ec_ws_* in tools/list (EnabledWhen: hiddenFromOutsideClients).
+        const callOutside = yield* rpcFor("2025-06-18", outsideToken);
+        const outsideList = (yield* callOutside("tools/list", {})).body;
+        expect((outsideList.result?.tools ?? []).map((tool) => tool.name)).toEqual([
+          "control_probe",
+        ]);
+
+        // Tool spans name each ec_ws_* call without raw arguments.
+        const wsSpans = traced.spans.filter((span) => span.name.startsWith("mcp.tool.ec_ws_"));
+        expect(wsSpans.length).toBeGreaterThan(0);
+        for (const span of wsSpans) {
+          const attrs = Object.fromEntries(span.attributes);
+          expect(attrs["rpc.system"]).toBe("mcp");
+          expect(attrs["rpc.method"]).toBe("tools/call");
+          expect(attrs["mcp.tool.name"]).toBe(span.name.slice("mcp.tool.".length));
+          expect(JSON.stringify(attrs)).not.toContain("regex.ts");
+        }
+
+        // Analytics records failed workspace calls (2 declared missing.ts + 2 badArgs + 1 crossRead + 1 deniedReplace = 6) and skips successes.
+        const recordedEvents = yield* Effect.forEach(Array.from({ length: 6 }), () =>
+          Queue.take(analyticsQueue),
+        );
+        expect(recordedEvents.every((entry) => entry.event === "mcp.tool.invoked")).toBe(true);
+        expect(recordedEvents.map((entry) => entry.properties?.tool).sort()).toEqual([
+          "ec_ws_read",
+          "ec_ws_read",
+          "ec_ws_read",
+          "ec_ws_replace",
+          "ec_ws_replace",
+          "ec_ws_replace",
+        ]);
+        expect(recordedEvents.every((entry) => entry.properties?.outcome === "error")).toBe(true);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer))),
+);
+
+it.effect(
+  "sanitizes defects, propagates interruption, and honors per-request service overrides on ec_ws_*",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceDefault = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-ws-def-" });
+        const workspaceOverride = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-ws-ovr-" });
+        yield* fs.writeFileString(path.join(workspaceDefault, "note.txt"), "from registration\n");
+        yield* fs.writeFileString(path.join(workspaceOverride, "note.txt"), "from override\n");
+
+        const projectId = ProjectId.make("project-ws-edge");
+        const edgeThread = ThreadId.make("thread-ws-edge");
+        const edgeInvocation: McpInvocationContext.McpThreadInvocationScope = {
+          environmentId,
+          requestNamespace: "ws-edge",
+          thread: {
+            threadId: edgeThread,
+            providerSessionId: "ws-edge",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        const started = yield* Deferred.make<void>();
+        let mode: "normal" | "die" | "hang" = "normal";
+
+        const edgeLayer = McpHttpServer.layerWorkspaceToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(
+            makeWorkspaceSupportLayer({
+              projects: { [projectId]: workspaceDefault },
+              threadProjects: { [edgeThread]: projectId },
+              getProjectById: (id) => {
+                if (mode === "die") {
+                  return Effect.die(new Error("secret internal workspace crash"));
+                }
+                if (mode === "hang") {
+                  return Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never));
+                }
+                return Effect.succeedSome(makeWorkspaceProjectRecord(id, workspaceDefault));
+              },
+            }),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+        );
+
+        const serverContext = yield* Layer.build(edgeLayer);
+        const server = Context.get(serverContext, McpServer.McpServer);
+
+        const invokeRead = (overrideLayer?: Layer.Layer<ProjectService.ProjectService>) =>
+          server
+            .callTool({ name: "ec_ws_read", arguments: { path: "note.txt" } })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, edgeInvocation),
+              Effect.provideService(McpSchema.McpServerClient, client),
+              overrideLayer === undefined ? (effect) => effect : Effect.provide(overrideLayer),
+            );
+
+        // Registration service works, and a per-request ProjectService override wins.
+        const fromReg = yield* invokeRead();
+        expect(fromReg.isError).toBe(false);
+        expect(fromReg.content).toEqual([
+          { type: "text", text: "note.txt L1-1/1 (text, 18B)\n1| from registration" },
+        ]);
+
+        const fromOverride = yield* invokeRead(
+          Layer.mock(ProjectService.ProjectService)({
+            getById: (id) => Effect.succeedSome(makeWorkspaceProjectRecord(id, workspaceOverride)),
+          }),
+        );
+        expect(fromOverride.isError).toBe(false);
+        expect(fromOverride.content).toEqual([
+          { type: "text", text: "note.txt L1-1/1 (text, 14B)\n1| from override" },
+        ]);
+
+        // Unhandled defect is sanitized and never leaks internal error details.
+        mode = "die";
+        const died = yield* invokeRead();
+        expect(died.isError).toBe(true);
+        expect(died.structuredContent).toBeUndefined();
+        expect(died.content).toEqual([
+          { type: "text", text: "Tool execution failed due to an internal server error." },
+        ]);
+        expect(JSON.stringify(died)).not.toContain("secret internal workspace crash");
+
+        // Interruption propagates cleanly instead of being turned into a tool error.
+        mode = "hang";
+        const fiber = yield* Effect.forkChild(invokeRead());
+        yield* Deferred.await(started);
+        yield* Fiber.interrupt(fiber);
+        const exit = yield* Fiber.await(fiber);
+        expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );

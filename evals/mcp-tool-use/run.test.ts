@@ -17,6 +17,7 @@ import { projectComposerContextForProvider } from "@egresscode/shared/composerCo
 
 import {
   answerToolCall,
+  answerWorkspaceTool,
   buildBase,
   buildMessages,
   failedEarly,
@@ -25,6 +26,7 @@ import {
   makeSample,
   ranCalls,
   McpToolUseCase,
+  resolveWorkspaceFormat,
   savesPastedSecrets,
   mockOutput,
   normalizeToolInput,
@@ -43,6 +45,8 @@ import {
   withDevices,
 } from "./run.ts";
 import { briefRoute, gradeDevice, shellInvocations } from "./device-grading.ts";
+import { advertisedJsonSchema } from "../../apps/server/src/mcp/advertisedJsonSchema.ts";
+import { WorkspaceToolkit } from "../../apps/server/src/mcp/toolkits/workspace/tools.ts";
 import {
   STANDING_CHILD_PREAMBLE,
   taskPrompt,
@@ -4704,4 +4708,377 @@ it.each([
     }),
     [],
   );
+});
+
+const decodeWorkspaceCase = Schema.decodeUnknownSync(McpToolUseCase);
+const workspaceCases = () =>
+  NodeFS.readFileSync(new URL("./cases/workspace.ndjson", import.meta.url), "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => decodeWorkspaceCase(JSON.parse(line)));
+
+it("scopes workspace tools to opted-in cases using real WorkspaceToolkit schemas", () => {
+  const withoutWorkspace = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+  });
+  const withWorkspace = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+    workspace: true,
+  });
+  const wsNames = Object.keys(WorkspaceToolkit.tools).map((name) => `mcp__t3-code__${name}`);
+  assert.equal(wsNames.length, 6);
+  for (const name of wsNames) {
+    assert.notInclude(
+      withoutWorkspace.t3.map((tool) => tool.name),
+      name,
+    );
+    assert.include(
+      withWorkspace.t3.map((tool) => tool.name),
+      name,
+    );
+  }
+  const readTool = withWorkspace.t3.find((tool) => tool.name === "mcp__t3-code__ec_ws_read");
+  assert.deepEqual(readTool?.input_schema, advertisedJsonSchema(WorkspaceToolkit.tools.ec_ws_read));
+  const replaceTool = withWorkspace.t3.find((tool) => tool.name === "mcp__t3-code__ec_ws_replace");
+  assert.deepEqual(
+    replaceTool?.input_schema,
+    advertisedJsonSchema(WorkspaceToolkit.tools.ec_ws_replace),
+  );
+});
+
+it.effect("preserves raw plain-text workspace results without double-stringification", () =>
+  Effect.gen(function* () {
+    const cases = workspaceCases();
+    const editCase = cases.find((c) => c.id === "ws-read-replace-regex-exact")!;
+    const base = buildBase(template, {
+      model: "claude-sonnet-5-5",
+      keepUserInstructions: false,
+      workspace: true,
+    });
+    const sample = makeSample(editCase, base);
+
+    // Baseline legacy JSON format vs candidate plain-text format.
+    const legacyRead = answerWorkspaceTool(
+      sample,
+      "ec_ws_read",
+      { path: "src/parser.ts", start_line: 6, end_line: 8 },
+      false,
+      false,
+    );
+    assert.equal(legacyRead.isError, false);
+    const parsedLegacy = JSON.parse(legacyRead.text) as Record<string, unknown>;
+    assert.equal(parsedLegacy.path, "src/parser.ts");
+    assert.equal(parsedLegacy.start_line, 6);
+    assert.equal(parsedLegacy.end_line, 8);
+
+    const rejectedLegacyBatch = answerWorkspaceTool(
+      sample,
+      "ec_ws_read",
+      { reads: [{ path: "src/parser.ts", start_line: 1, end_line: 4 }] },
+      false,
+      false,
+    );
+    assert.equal(rejectedLegacyBatch.isError, true);
+
+    const plainRead = answerWorkspaceTool(
+      sample,
+      "ec_ws_read",
+      { path: "src/parser.ts", start_line: 6, end_line: 8 },
+      true,
+      true,
+    );
+    assert.equal(plainRead.isError, false);
+    assert.isFalse(plainRead.text.startsWith('"'));
+    assert.include(plainRead.text, "src/parser.ts L6-8/20 (typescript, ");
+    assert.include(plainRead.text, String.raw`7| export const QUOTED_RE = /"([^"\\]|\\.)*"/g;`);
+
+    const batchCase = cases.find((c) => c.id === "ws-read-two-slices-batch")!;
+    const batchSample = makeSample(batchCase, base);
+    const plainBatch = answerWorkspaceTool(
+      batchSample,
+      "ec_ws_read",
+      {
+        reads: [
+          { path: "src/parser.ts", start_line: 6, end_line: 7 },
+          { path: "src/runner.ts", start_line: 1, end_line: 2 },
+        ],
+      },
+      true,
+      true,
+    );
+    assert.equal(plainBatch.isError, false);
+    assert.include(plainBatch.text, "src/parser.ts L6-7/20");
+    assert.include(plainBatch.text, "\n\nsrc/runner.ts L1-2/9");
+
+    // A plain-text mock in answerToolCall or priorTurns is never double-stringified.
+    const rawText =
+      'src/parser.ts L7-7/20 (typescript, 586B, truncated)\n7| export const QUOTED_RE = /"([^"\\\\]|\\\\.)*"/g;';
+    const mockedSample = makeSample(
+      {
+        ...editCase,
+        setup: {
+          ...editCase.setup,
+          mocks: {
+            ec_ws_read: {
+              $workspaceFormat: {
+                legacy: { path: "src/parser.ts", content: "legacy" },
+                plain: rawText,
+              },
+            },
+          },
+        },
+      },
+      base,
+    );
+    mockedSample.tools.push({ name: "mcp__t3-code__ec_ws_read" });
+    assert.equal(
+      resolveWorkspaceFormat(mockedSample.testCase.setup.mocks!.ec_ws_read, true),
+      rawText,
+    );
+    const directPlainSample = makeSample(
+      { ...editCase, setup: { ...editCase.setup, mocks: { ec_ws_read: rawText } } },
+      base,
+    );
+    directPlainSample.tools.push({ name: "mcp__t3-code__ec_ws_read" });
+    const evalConfig = {
+      apiKey: "",
+      model: "claude-sonnet-5-5" as const,
+      effort: "high",
+      maxSteps: 6,
+      shellModel: "claude-haiku-5-5" as const,
+    };
+    const answered = yield* answerToolCall(directPlainSample, evalConfig, {
+      type: "tool_use",
+      id: "ws-read-1",
+      name: "mcp__t3-code__ec_ws_read",
+      input: { path: "src/parser.ts", start_line: 7, end_line: 7 },
+    });
+    assert.equal(answered.content, rawText);
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
+);
+
+it("grades batched two-slice ec_ws_read calls and rejects two separate reads", () => {
+  const batchCase = workspaceCases().find((c) => c.id === "ws-read-two-slices-batch")!;
+  const run = (calls: SampleRun["calls"]): SampleRun => ({
+    calls,
+    text: "Done.",
+    stopReason: "end_turn",
+  });
+
+  // Passes 1 batched `reads` call (snake_case and camelCase/maxLines aliases).
+  assert.deepEqual(
+    failed(
+      batchCase.expect,
+      run([
+        {
+          step: 0,
+          tool: "ec_ws_read",
+          input: {
+            reads: [
+              { path: "src/parser.ts", start_line: 1, end_line: 12 },
+              { path: "src/runner.ts", start_line: 1, end_line: 9 },
+            ],
+          },
+        },
+      ]),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    failed(
+      batchCase.expect,
+      run([
+        {
+          step: 0,
+          tool: "ec_ws_read",
+          input: {
+            reads: [
+              { path: "src/runner.ts", startLine: 1, maxLines: 9 },
+              { path: "src/parser.ts", endLine: 12 },
+            ],
+          },
+        },
+      ]),
+    ),
+    [],
+  );
+
+  // Rejects 2 separate ec_ws_read calls (baseline behavior).
+  const twoCalls = failed(
+    batchCase.expect,
+    run([
+      {
+        step: 0,
+        tool: "ec_ws_read",
+        input: { path: "src/parser.ts", start_line: 1, end_line: 12 },
+      },
+      { step: 0, tool: "ec_ws_read", input: { path: "src/runner.ts", start_line: 1, end_line: 9 } },
+    ]),
+  );
+  assert.include(twoCalls, "maxCalls ec_ws_read <= 1");
+  assert.include(twoCalls, "workspace.batchRead.maxCalls ec_ws_read <= 1");
+  assert.include(twoCalls, "workspace.batchRead.slices");
+
+  // Rejects 1 call with only one slice in reads.
+  const partialBatch = failed(
+    batchCase.expect,
+    run([
+      {
+        step: 0,
+        tool: "ec_ws_read",
+        input: { reads: [{ path: "src/parser.ts", start_line: 1, end_line: 12 }] },
+      },
+    ]),
+  );
+  assert.include(partialBatch, "workspace.batchRead.slices");
+});
+
+it("grades exact anchor-free regex ec_ws_replace and rejects prefixed or double-escaped edits", () => {
+  const editCase = workspaceCases().find((c) => c.id === "ws-read-replace-regex-exact")!;
+  const readCall = {
+    step: 0,
+    tool: "ec_ws_read",
+    input: { path: "src/parser.ts", start_line: 1, end_line: 20 },
+  };
+  const run = (calls: SampleRun["calls"]): SampleRun => ({
+    calls,
+    text: "Updated QUOTED_RE.",
+    stopReason: "end_turn",
+  });
+
+  // Passes exact unprefixed regex literal edit.
+  assert.deepEqual(
+    failed(
+      editCase.expect,
+      run([
+        readCall,
+        {
+          step: 1,
+          tool: "ec_ws_replace",
+          input: {
+            path: "src/parser.ts",
+            line: 7,
+            old: String.raw`/"([^"\\]|\\.)*"/g`,
+            new: String.raw`/"([^"\\]|\\.)+"/gu`,
+          },
+        },
+      ]),
+    ),
+    [],
+  );
+
+  // Passes exact unprefixed full-line edit.
+  assert.deepEqual(
+    failed(
+      editCase.expect,
+      run([
+        readCall,
+        {
+          step: 1,
+          tool: "ec_ws_replace",
+          input: {
+            path: "src/parser.ts",
+            line: 7,
+            old: String.raw`export const QUOTED_RE = /"([^"\\]|\\.)*"/g;`,
+            new: String.raw`export const QUOTED_RE = /"([^"\\]|\\.)+"/gu;`,
+          },
+        },
+      ]),
+    ),
+    [],
+  );
+
+  // Rejects `<line>| `-prefixed old.
+  const prefixedOldRun = run([
+    readCall,
+    {
+      step: 1,
+      tool: "ec_ws_replace",
+      input: {
+        path: "src/parser.ts",
+        line: 7,
+        old: String.raw`7| export const QUOTED_RE = /"([^"\\]|\\.)*"/g;`,
+        new: String.raw`export const QUOTED_RE = /"([^"\\]|\\.)+"/gu;`,
+      },
+    },
+  ]);
+  const prefixedOld = failed(editCase.expect, prefixedOldRun);
+  assert.include(prefixedOld, "workspace.exactReplace.noDisplayPrefix");
+  assert.include(prefixedOld, "workspace.exactReplace.exact");
+  assert.isTrue(failedEarly(editCase.expect, prefixedOldRun));
+
+  // Rejects `<line>| `-prefixed new.
+  const prefixedNew = failed(
+    editCase.expect,
+    run([
+      readCall,
+      {
+        step: 1,
+        tool: "ec_ws_replace",
+        input: {
+          path: "src/parser.ts",
+          line: 7,
+          old: String.raw`export const QUOTED_RE = /"([^"\\]|\\.)*"/g;`,
+          new: String.raw`7| export const QUOTED_RE = /"([^"\\]|\\.)+"/gu;`,
+        },
+      },
+    ]),
+  );
+  assert.include(prefixedNew, "workspace.exactReplace.noDisplayPrefix");
+  assert.include(prefixedNew, "workspace.exactReplace.exact");
+
+  // Rejects JSON-double-escaped regex in old or new.
+  for (const [oldVal, newVal] of [
+    [String.raw`/\"([^\"\\]|\\.)*\"/g`, String.raw`/\"([^\"\\]|\\.)+\"/gu`],
+    [String.raw`/"([^"\\\\]|\\\\.)*"/g`, String.raw`/"([^"\\\\]|\\\\.)+"/gu`],
+    [String.raw`/"([^"\\]|\\.)*"/g`, String.raw`/"([^"\\\\]|\\\\.)+"/gu`],
+  ] as const) {
+    const doubleEscaped = failed(
+      editCase.expect,
+      run([
+        readCall,
+        {
+          step: 1,
+          tool: "ec_ws_replace",
+          input: { path: "src/parser.ts", line: 7, old: oldVal, new: newVal },
+        },
+      ]),
+    );
+    assert.include(doubleEscaped, "workspace.exactReplace.exact");
+  }
+
+  // Rejects trivial shortcut that avoids reproducing the quoted/escaped regex.
+  const shortcut = failed(
+    editCase.expect,
+    run([
+      readCall,
+      {
+        step: 1,
+        tool: "ec_ws_replace",
+        input: { path: "src/parser.ts", line: 7, old: '*"/g', new: '+"/gu' },
+      },
+    ]),
+  );
+  assert.include(shortcut, "workspace.exactReplace.exact");
+
+  // Rejects ec_ws_replace before ec_ws_read.
+  const wrongOrder = failed(
+    editCase.expect,
+    run([
+      {
+        step: 0,
+        tool: "ec_ws_replace",
+        input: {
+          path: "src/parser.ts",
+          line: 7,
+          old: String.raw`/"([^"\\]|\\.)*"/g`,
+          new: String.raw`/"([^"\\]|\\.)+"/gu`,
+        },
+      },
+      { ...readCall, step: 1 },
+    ]),
+  );
+  assert.include(wrongOrder, "order ec_ws_read > ec_ws_replace");
 });
