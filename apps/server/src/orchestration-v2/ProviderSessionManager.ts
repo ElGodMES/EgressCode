@@ -1640,24 +1640,37 @@ export const layerWithOptions = (
           scheduleIdleReleaseInternal(providerSessionId, options),
         );
 
+      type AttachThreadResult =
+        | {
+            readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+            readonly newlyAttached: boolean;
+          }
+        | undefined;
+
       const attachThread = (input: {
         readonly providerSessionId: ProviderSessionId;
         readonly threadId: ThreadId;
       }) =>
         withActivityError(
           input.providerSessionId,
-          Ref.modify(sessions, (current) => {
-            const entry = current.get(sessionKey(input.providerSessionId));
-            if (entry === undefined || entry.attachedThreadIds.has(input.threadId)) {
-              return [undefined, current] as const;
-            }
-            const updated = new Map(current);
-            updated.set(sessionKey(input.providerSessionId), {
-              ...entry,
-              attachedThreadIds: new Set([...entry.attachedThreadIds, input.threadId]),
-            });
-            return [entry.runtime, updated] as const;
-          }),
+          Ref.modify(
+            sessions,
+            (current): readonly [AttachThreadResult, Map<string, LiveSessionEntry>] => {
+              const entry = current.get(sessionKey(input.providerSessionId));
+              if (entry === undefined) {
+                return [undefined, current] as const;
+              }
+              if (entry.attachedThreadIds.has(input.threadId)) {
+                return [{ runtime: entry.runtime, newlyAttached: false }, current] as const;
+              }
+              const updated = new Map(current);
+              updated.set(sessionKey(input.providerSessionId), {
+                ...entry,
+                attachedThreadIds: new Set([...entry.attachedThreadIds, input.threadId]),
+              });
+              return [{ runtime: entry.runtime, newlyAttached: true }, updated] as const;
+            },
+          ),
         );
 
       const removeThreadAttachment = (input: {
@@ -1781,25 +1794,48 @@ export const layerWithOptions = (
           const attach = Effect.gen(function* () {
             const attached = yield* attachThread(input).pipe(
               // Record without interruption so cleanup undoes only this call's attachment.
-              Effect.tap((runtime) => Effect.sync(() => (attachedTo = runtime))),
+              Effect.tap((result) =>
+                Effect.sync(() => {
+                  if (result?.newlyAttached) attachedTo = result.runtime;
+                }),
+              ),
               Effect.uninterruptible,
             );
-            if (attached !== undefined) {
-              const prepared = yield* prepareMcpSession(input.threadId, input.providerInstanceId);
-              preparedForCleanup = prepared;
-              if (prepared.mcpCredentialId !== undefined) {
-                const mcpCredentialId = prepared.mcpCredentialId;
-                yield* Ref.update(sessions, (current) => {
-                  const key = sessionKey(input.providerSessionId);
-                  const entry = current.get(key);
-                  if (entry === undefined) return current;
-                  const mcpCredentialIdByThread = new Map(entry.mcpCredentialIdByThread);
-                  mcpCredentialIdByThread.set(input.threadId, mcpCredentialId);
-                  const updated = new Map(current);
-                  updated.set(key, { ...entry, mcpCredentialIdByThread });
-                  return updated;
+            if (attached === undefined) {
+              return { mcpCredentialId: undefined, issued: false } satisfies PreparedMcpCredential;
+            }
+            // Invalidate the loaded-thread cache when a capability flip reissues the credential.
+            const prepared = yield* prepareMcpSession(input.threadId, input.providerInstanceId);
+            preparedForCleanup = prepared;
+            if (prepared.mcpCredentialId !== undefined || prepared.issued) {
+              yield* Ref.update(sessions, (current) => {
+                const key = sessionKey(input.providerSessionId);
+                const entry = current.get(key);
+                if (entry === undefined || entry.runtime !== attached.runtime) return current;
+                const mcpCredentialIdByThread =
+                  prepared.mcpCredentialId === undefined
+                    ? entry.mcpCredentialIdByThread
+                    : new Map(entry.mcpCredentialIdByThread).set(
+                        input.threadId,
+                        prepared.mcpCredentialId,
+                      );
+                const loadedProviderThreadKeyByThread = prepared.issued
+                  ? (() => {
+                      const next = new Map(entry.loadedProviderThreadKeyByThread);
+                      next.delete(input.threadId);
+                      return next;
+                    })()
+                  : entry.loadedProviderThreadKeyByThread;
+                const updated = new Map(current);
+                updated.set(key, {
+                  ...entry,
+                  mcpCredentialIdByThread,
+                  loadedProviderThreadKeyByThread,
                 });
-              }
+                return updated;
+              });
+            }
+            if (attached.newlyAttached) {
               const entry = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
               if (entry !== undefined) {
                 yield* withActivityError(
@@ -1813,6 +1849,7 @@ export const layerWithOptions = (
                 );
               }
             }
+            return prepared;
           }).pipe(
             Effect.onError(() =>
               attachedTo === undefined
@@ -2274,16 +2311,16 @@ export const layerWithOptions = (
         }).pipe(logReleaseFailure(providerSessionId));
       });
 
-      const observeActivity = (
+      const observeActivity = <A>(
         providerSessionId: ProviderSessionId,
-        activity: Effect.Effect<void, ProviderSessionActivityError>,
+        activity: Effect.Effect<A, ProviderSessionActivityError>,
       ) =>
         activity.pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("orchestration-v2.driver-session.activity-failed", {
               providerSessionId,
               cause,
-            }),
+            }).pipe(Effect.as<A | undefined>(undefined)),
           ),
         );
 
@@ -2408,30 +2445,31 @@ export const layerWithOptions = (
                 providerInstanceId: runtime.instanceId,
               }),
             ).pipe(
-              Effect.andThen(
+              Effect.flatMap((attached) =>
                 holdThreadLoaded({
                   providerSessionId,
                   threadId,
                   providerThread: input.providerThread,
-                }),
-              ),
-              Effect.andThen(
-                unloadForLinkedEnvironments({
-                  providerSessionId,
-                  threadId,
-                  providerThread: input.providerThread,
-                }),
-              ),
-              Effect.andThen(
-                isProviderThreadLoaded({ providerSessionId, threadId, providerThreadKey }),
-              ),
-              Effect.flatMap((loaded) =>
-                loaded
-                  ? Effect.succeed({
-                      loaded: input.providerThread,
-                      linkedEnvironments: undefined,
-                    })
-                  : loadNatively(runtime.resumeThread(input)),
+                }).pipe(
+                  Effect.andThen(
+                    unloadForLinkedEnvironments({
+                      providerSessionId,
+                      threadId,
+                      providerThread: input.providerThread,
+                    }),
+                  ),
+                  Effect.andThen(
+                    isProviderThreadLoaded({ providerSessionId, threadId, providerThreadKey }),
+                  ),
+                  Effect.flatMap((loaded) =>
+                    loaded && attached?.issued !== true
+                      ? Effect.succeed({
+                          loaded: input.providerThread,
+                          linkedEnvironments: undefined,
+                        })
+                      : loadNatively(runtime.resumeThread(input)),
+                  ),
+                ),
               ),
               Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
                 markProviderThreadLoaded({

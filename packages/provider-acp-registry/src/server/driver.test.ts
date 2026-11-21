@@ -2,8 +2,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AcpRegistryOperationError,
+  EnvironmentId,
   ProviderInstanceId,
+  ProviderSessionId,
   type ServerProvider,
+  ThreadId,
+  TrimmedNonEmptyString,
 } from "@egresscode/contracts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
@@ -1187,5 +1191,429 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
         "model-a:effort,model-b:effort",
       );
     }),
+  );
+
+  const fakeDevinMcpAgentSource = `
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const [recordsPath, mode] = process.argv.slice(2);
+const threadId = process.env.ECCODE_THREAD_ID ?? "unknown";
+const authEnv = process.env.EC_ACP_MCP_AUTHORIZATION ?? null;
+const record = (entry) =>
+  appendFileSync(recordsPath, JSON.stringify({ threadId, authEnv, ...entry }) + "\\n");
+const send = (message) =>
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === "initialize") {
+    if (mode === "v2-no-http") {
+      send({
+        id,
+        result: {
+          protocolVersion: 2,
+          info: { name: "devin", version: "1.0.0" },
+          capabilities: { session: {} },
+          authMethods: [],
+        },
+      });
+    } else if (mode === "v1-stdio-load-fail") {
+      send({
+        id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true },
+          authMethods: [],
+          agentInfo: { name: "devin", version: "1.0.0" },
+        },
+      });
+    } else {
+      send({
+        id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: { mcpCapabilities: { http: true } },
+          authMethods: [],
+          agentInfo: { name: "devin", version: "1.0.0" },
+        },
+      });
+    }
+  } else if (method === "session/load") {
+    record({ method, sessionId: params?.sessionId ?? null, mcpServers: params?.mcpServers ?? [] });
+    send({ id, error: { code: -32002, message: "Session not found" } });
+  } else if (method === "session/new") {
+    const sessionId = "devin-session-" + threadId;
+    record({ method, sessionId, mcpServers: params?.mcpServers ?? [] });
+    send({ id, result: { sessionId } });
+  } else {
+    send({ id, result: {} });
+  }
+});
+`;
+
+  const DevinSessionRecord = Schema.Struct({
+    threadId: Schema.String,
+    authEnv: Schema.NullOr(Schema.String),
+    method: Schema.String,
+    sessionId: Schema.NullOr(Schema.String),
+    mcpServers: Schema.Array(Schema.Unknown),
+  });
+  const decodeDevinSessionRecord = Schema.decodeUnknownSync(
+    Schema.fromJsonString(DevinSessionRecord),
+  );
+
+  const teamCapabilities: ReadonlySet<string> = new Set([
+    "orchestration",
+    "worktree",
+    "pull-requests",
+    "issues",
+    "resolved-roster",
+  ]);
+
+  it.effect(
+    "attaches the eccode HTTP MCP server to both root and concurrent subagent Devin session/new requests",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "acp-devin-http-" });
+        const agentPath = path.join(directory, "devin-agent.mjs");
+        const recordsPath = path.join(directory, "records.jsonl");
+        yield* fileSystem.writeFileString(agentPath, fakeDevinMcpAgentSource);
+
+        const devinInstanceId = ProviderInstanceId.make("acpRegistry_devin_http");
+        const environmentId = EnvironmentId.make("env-devin-test");
+        const endpoint = "http://127.0.0.1:43123/mcp";
+        const rootThreadId = ThreadId.make("thread-devin-root");
+        const rootProviderSessionId = ProviderSessionId.make("session-devin-root");
+        const subagentThreadId = ThreadId.make("thread-devin-subagent");
+        const subagentProviderSessionId = ProviderSessionId.make("session-devin-subagent");
+        const modelSelection = {
+          instanceId: devinInstanceId,
+          model: TrimmedNonEmptyString.make("default"),
+        };
+        const runtimePolicy = {
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          cwd: directory,
+        };
+
+        yield* mcpSessions.set({
+          environmentId,
+          threadId: rootThreadId,
+          providerSessionId: rootProviderSessionId,
+          providerInstanceId: devinInstanceId,
+          endpoint,
+          authorizationHeader: "Bearer devin-root-team-token",
+          browserToolsAvailable: false,
+          capabilities: teamCapabilities,
+        });
+        yield* mcpSessions.set({
+          environmentId,
+          threadId: subagentThreadId,
+          providerSessionId: subagentProviderSessionId,
+          providerInstanceId: devinInstanceId,
+          endpoint,
+          authorizationHeader: "Bearer devin-subagent-team-token",
+          browserToolsAvailable: false,
+          capabilities: teamCapabilities,
+          hasPendingWake: Effect.succeed(false),
+        });
+
+        const instance = yield* AcpRegistryDriver.create({
+          instanceId: devinInstanceId,
+          displayName: "Devin",
+          enabled: true,
+          environment: [],
+          config: decodeSettings({ agentId: "devin" }),
+        }).pipe(
+          Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+            ...catalogWithInspection({
+              status: "ready",
+              agentId: "devin",
+              version: "1.0.0",
+              distribution: "npx",
+            }),
+            resolve: () =>
+              Effect.succeed({
+                distribution: "npx" as const,
+                spawn: { command: process.execPath, args: [agentPath, recordsPath, "v1-http"] },
+              }),
+          }),
+        );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const rootRuntime = yield* instance.orchestrationAdapter.openSession({
+              threadId: rootThreadId,
+              providerSessionId: rootProviderSessionId,
+              modelSelection,
+              runtimePolicy,
+            });
+            const rootProviderThread = yield* rootRuntime.ensureThread({
+              threadId: rootThreadId,
+              modelSelection,
+              runtimePolicy,
+              providerSessionId: rootProviderSessionId,
+            });
+            expect(rootProviderThread.nativeThreadRef?.nativeId).toBe(
+              "devin-session-thread-devin-root",
+            );
+
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const subagentRuntime = yield* instance.orchestrationAdapter.openSession({
+                  threadId: subagentThreadId,
+                  providerSessionId: subagentProviderSessionId,
+                  modelSelection,
+                  runtimePolicy,
+                });
+                const subagentProviderThread = yield* subagentRuntime.ensureThread({
+                  threadId: subagentThreadId,
+                  modelSelection,
+                  runtimePolicy,
+                  providerSessionId: subagentProviderSessionId,
+                });
+                expect(subagentProviderThread.nativeThreadRef?.nativeId).toBe(
+                  "devin-session-thread-devin-subagent",
+                );
+              }),
+            );
+          }),
+        );
+
+        const records = (yield* fileSystem.readFileString(recordsPath))
+          .trim()
+          .split("\n")
+          .map((line) => decodeDevinSessionRecord(line));
+
+        expect(records).toEqual([
+          {
+            threadId: "thread-devin-root",
+            authEnv: "Bearer devin-root-team-token",
+            method: "session/new",
+            sessionId: "devin-session-thread-devin-root",
+            mcpServers: [
+              {
+                type: "http",
+                name: "eccode",
+                url: endpoint,
+                headers: [{ name: "Authorization", value: "Bearer devin-root-team-token" }],
+              },
+            ],
+          },
+          {
+            threadId: "thread-devin-subagent",
+            authEnv: "Bearer devin-subagent-team-token",
+            method: "session/new",
+            sessionId: "devin-session-thread-devin-subagent",
+            mcpServers: [
+              {
+                type: "http",
+                name: "eccode",
+                url: endpoint,
+                headers: [{ name: "Authorization", value: "Bearer devin-subagent-team-token" }],
+              },
+            ],
+          },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "keeps the eccode stdio MCP bridge on Devin session/new fallbacks across ACP v1 load failure and ACP v2",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const directory = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "acp-devin-fallback-",
+        });
+        const agentPath = path.join(directory, "devin-agent.mjs");
+        const v1RecordsPath = path.join(directory, "v1-records.jsonl");
+        const v2RecordsPath = path.join(directory, "v2-records.jsonl");
+        yield* fileSystem.writeFileString(agentPath, fakeDevinMcpAgentSource);
+
+        const v1InstanceId = ProviderInstanceId.make("acpRegistry_devin_v1");
+        const v2InstanceId = ProviderInstanceId.make("acpRegistry_devin_v2");
+        const environmentId = EnvironmentId.make("env-devin-fallback");
+        const endpoint = "http://127.0.0.1:43124/mcp";
+        const rootThreadId = ThreadId.make("thread-devin-load-fallback");
+        const rootProviderSessionId = ProviderSessionId.make("session-devin-load-fallback");
+        const subagentThreadId = ThreadId.make("thread-devin-v2-subagent");
+        const subagentProviderSessionId = ProviderSessionId.make("session-devin-v2-subagent");
+        const v1ModelSelection = {
+          instanceId: v1InstanceId,
+          model: TrimmedNonEmptyString.make("default"),
+        };
+        const runtimePolicy = {
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          cwd: directory,
+        };
+
+        yield* mcpSessions.set({
+          environmentId,
+          threadId: rootThreadId,
+          providerSessionId: rootProviderSessionId,
+          providerInstanceId: v1InstanceId,
+          endpoint,
+          authorizationHeader: "Bearer devin-fallback-root-token",
+          browserToolsAvailable: false,
+          capabilities: teamCapabilities,
+        });
+        yield* mcpSessions.set({
+          environmentId,
+          threadId: subagentThreadId,
+          providerSessionId: subagentProviderSessionId,
+          providerInstanceId: v2InstanceId,
+          endpoint,
+          authorizationHeader: "Bearer devin-v2-subagent-token",
+          browserToolsAvailable: false,
+          capabilities: teamCapabilities,
+          hasPendingWake: Effect.succeed(false),
+        });
+
+        const v1Instance = yield* AcpRegistryDriver.create({
+          instanceId: v1InstanceId,
+          displayName: "Devin",
+          enabled: true,
+          environment: [],
+          config: decodeSettings({ agentId: "devin" }),
+        }).pipe(
+          Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+            ...catalogWithInspection({
+              status: "ready",
+              agentId: "devin",
+              version: "1.0.0",
+              distribution: "npx",
+            }),
+            resolve: () =>
+              Effect.succeed({
+                distribution: "npx" as const,
+                spawn: {
+                  command: process.execPath,
+                  args: [agentPath, v1RecordsPath, "v1-stdio-load-fail"],
+                },
+              }),
+          }),
+        );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const rootRuntime = yield* v1Instance.orchestrationAdapter.openSession({
+              threadId: rootThreadId,
+              providerSessionId: rootProviderSessionId,
+              modelSelection: v1ModelSelection,
+              runtimePolicy,
+              initialNativeThreadId: "stale-native-session",
+            });
+            const rootProviderThread = yield* rootRuntime.ensureThread({
+              threadId: rootThreadId,
+              modelSelection: v1ModelSelection,
+              runtimePolicy,
+              providerSessionId: rootProviderSessionId,
+            });
+            expect(rootProviderThread.nativeThreadRef?.nativeId).toBe(
+              "devin-session-thread-devin-load-fallback",
+            );
+          }),
+        );
+
+        const v2Instance = yield* AcpRegistryDriver.create({
+          instanceId: v2InstanceId,
+          displayName: "Devin V2",
+          enabled: true,
+          environment: [],
+          config: decodeSettings({ agentId: "devin" }),
+        }).pipe(
+          Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+            ...catalogWithInspection({
+              status: "ready",
+              agentId: "devin",
+              version: "2.0.0",
+              distribution: "npx",
+            }),
+            resolve: () =>
+              Effect.succeed({
+                distribution: "npx" as const,
+                spawn: {
+                  command: process.execPath,
+                  args: [agentPath, v2RecordsPath, "v2-no-http"],
+                },
+              }),
+          }),
+        );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const v2ModelSelection = {
+              instanceId: v2InstanceId,
+              model: TrimmedNonEmptyString.make("default"),
+            };
+            const subagentRuntime = yield* v2Instance.orchestrationAdapter.openSession({
+              threadId: subagentThreadId,
+              providerSessionId: subagentProviderSessionId,
+              modelSelection: v2ModelSelection,
+              runtimePolicy,
+            });
+            const subagentProviderThread = yield* subagentRuntime.ensureThread({
+              threadId: subagentThreadId,
+              modelSelection: v2ModelSelection,
+              runtimePolicy,
+              providerSessionId: subagentProviderSessionId,
+            });
+            expect(subagentProviderThread.nativeThreadRef?.nativeId).toBe(
+              "devin-session-thread-devin-v2-subagent",
+            );
+          }),
+        );
+
+        const v1Records = (yield* fileSystem.readFileString(v1RecordsPath))
+          .trim()
+          .split("\n")
+          .map((line) => decodeDevinSessionRecord(line));
+        expect(v1Records.map((entry) => [entry.method, entry.sessionId, entry.threadId])).toEqual([
+          ["session/load", "stale-native-session", "thread-devin-load-fallback"],
+          ["session/new", "devin-session-thread-devin-load-fallback", "thread-devin-load-fallback"],
+        ]);
+        const v1NewServer = v1Records[1]?.mcpServers[0];
+        expect(v1NewServer).toMatchObject({
+          name: "eccode",
+          args: expect.arrayContaining(["acp-mcp-bridge"]),
+          env: expect.arrayContaining([
+            { name: "ELECTRON_RUN_AS_NODE", value: "1" },
+            { name: "EC_ACP_MCP_ENDPOINT", value: endpoint },
+            { name: "EC_ACP_MCP_AUTHORIZATION", value: "Bearer devin-fallback-root-token" },
+          ]),
+        });
+        expect(v1NewServer).not.toHaveProperty("type");
+
+        const v2Records = (yield* fileSystem.readFileString(v2RecordsPath))
+          .trim()
+          .split("\n")
+          .map((line) => decodeDevinSessionRecord(line));
+        expect(v2Records).toHaveLength(1);
+        expect(v2Records[0]).toMatchObject({
+          threadId: "thread-devin-v2-subagent",
+          authEnv: "Bearer devin-v2-subagent-token",
+          method: "session/new",
+          sessionId: "devin-session-thread-devin-v2-subagent",
+          mcpServers: [
+            {
+              type: "stdio",
+              name: "eccode",
+              args: expect.arrayContaining(["acp-mcp-bridge"]),
+              env: expect.arrayContaining([
+                { name: "ELECTRON_RUN_AS_NODE", value: "1" },
+                { name: "EC_ACP_MCP_ENDPOINT", value: endpoint },
+                { name: "EC_ACP_MCP_AUTHORIZATION", value: "Bearer devin-v2-subagent-token" },
+              ]),
+            },
+          ],
+        });
+      }),
   );
 });

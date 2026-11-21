@@ -4920,6 +4920,75 @@ it.effect.each([
 );
 
 it.effect(
+  "ProviderSessionManagerV2 reloads a loaded thread when a roster flip reissues its MCP credential",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(ServerSettings.layerTest()),
+      );
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-roster-flip");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const open = () =>
+          manager.open({
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy,
+          });
+        const runtime = yield* open();
+        const resume = () =>
+          runtime.resumeThread({ providerThread, threadId, modelSelection, runtimePolicy });
+        yield* resume();
+        const firstCredentialId = (yield* mcpSessions.read(threadId))?.providerSessionId;
+        assert.isDefined(firstCredentialId);
+        yield* open();
+        yield* resume();
+        assert.equal((yield* Ref.get(state)).resumeCount, 1);
+
+        yield* settings.updateSettings({
+          agentRoleAssignments: { orchestrator: modelSelection, teammate: modelSelection },
+        });
+        yield* open();
+        yield* resume();
+        assert.equal((yield* Ref.get(state)).resumeCount, 2);
+        const reissuedCredentialId = (yield* mcpSessions.read(threadId))?.providerSessionId;
+        assert.isDefined(reissuedCredentialId);
+        assert.notEqual(reissuedCredentialId, firstCredentialId);
+        yield* open();
+        yield* resume();
+        assert.equal((yield* Ref.get(state)).resumeCount, 2);
+      });
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1000,
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
   "ProviderSessionManagerV2 detaching a parent keeps an attached delegated child's thread loaded",
   () =>
     Effect.gen(function* () {

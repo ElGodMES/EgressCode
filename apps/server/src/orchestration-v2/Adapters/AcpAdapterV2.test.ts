@@ -4724,6 +4724,15 @@ describe("AcpAdapterV2", () => {
           cwd: process.cwd(),
         });
         const modelSelection = { instanceId, model: "default" } as const;
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("environment-acp-eager-resume"),
+          threadId,
+          providerSessionId: "mcp-credential-acp-eager-resume",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer eager-resume-token",
+          browserToolsAvailable: true,
+        });
         const runtime = yield* adapter.openSession({
           threadId,
           providerSessionId: ProviderSessionId.make("provider-session-acp-eager-resume"),
@@ -4749,7 +4758,9 @@ describe("AcpAdapterV2", () => {
         );
 
         yield* runtime.resumeThread({ providerThread, modelSelection, runtimePolicy });
-        assert.notInclude(yield* pollProtocolMethods(protocolEvents), "session/resume");
+        const resumedMethods = yield* pollProtocolMethods(protocolEvents);
+        assert.notInclude(resumedMethods, "session/resume");
+        assert.notInclude(resumedMethods, "session/new");
         const now = yield* DateTime.now;
         yield* runtime.startTurn(
           makeTurnInput({
@@ -4865,6 +4876,167 @@ describe("AcpAdapterV2", () => {
       const methods = yield* pollProtocolMethods(protocolEvents);
       assert.equal(methods.filter((method) => method === "session/new").length, 2);
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "rotates the live ACP session into a fresh session/new when its MCP credential is reissued",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+        const runtimeInputs: Array<AcpAdapterV2RuntimeInput> = [];
+        const instanceId = ProviderInstanceId.make("acp-test-mcp-rotation");
+        const baseMakeRuntime = makeMockRuntime({
+          childProcessSpawner,
+          mockAgentPath,
+          protocolEvents,
+          wrapRuntime: (runtime, ordinal) => ({
+            ...runtime,
+            start: () =>
+              runtime.start().pipe(
+                Effect.map((started) => ({
+                  ...started,
+                  sessionId: `mock-mcp-session-${ordinal}`,
+                })),
+              ),
+          }),
+        });
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: (runtimeInput) => {
+              runtimeInputs.push(runtimeInput);
+              return baseMakeRuntime(runtimeInput);
+            },
+          },
+          selfInvocation,
+        });
+        const threadId = ThreadId.make("thread-acp-mcp-rotation");
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const setCredential = (ordinal: number) =>
+          mcpSessions.set({
+            environmentId: EnvironmentId.make("environment-acp-mcp-rotation"),
+            threadId,
+            providerSessionId: `mcp-credential-acp-rotation-${ordinal}`,
+            providerInstanceId: instanceId,
+            endpoint: "http://127.0.0.1:43123/mcp",
+            authorizationHeader: `Bearer rotation-token-${ordinal}`,
+            browserToolsAvailable: true,
+          });
+        yield* setCredential(1);
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-mcp-rotation"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(providerThread.nativeThreadRef?.nativeId, "mock-mcp-session-1");
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 1,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+
+        yield* setCredential(2);
+        const rotated = yield* runtime.resumeThread({
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(rotated.id, providerThread.id);
+        assert.equal(rotated.nativeThreadRef?.nativeId, "mock-mcp-session-2");
+        assert.equal(rotated.nativeMetadata?.itemIdentityVersion, 2);
+        assert.equal(
+          runtimeInputs.at(-1)?.processEnvironment?.EC_ACP_MCP_AUTHORIZATION,
+          "Bearer rotation-token-2",
+        );
+
+        const rotationRequests = Array.from(
+          yield* Stream.fromQueue(protocolEvents).pipe(
+            Stream.filter(
+              (event) =>
+                event.direction === "outgoing" && rawProtocolMethod(event) === "session/new",
+            ),
+            Stream.take(2),
+            Stream.runCollect,
+          ),
+        );
+        assert.deepEqual(rawProtocolRequestParam(rotationRequests.at(-1)!, "mcpServers"), [
+          {
+            type: "stdio",
+            name: "eccode",
+            command: process.execPath,
+            args: [
+              process.argv[1] === undefined ? "t3" : NodePath.resolve(process.argv[1]),
+              "acp-mcp-bridge",
+            ],
+            env: [
+              { name: "ELECTRON_RUN_AS_NODE", value: "1" },
+              { name: "EC_ACP_MCP_ENDPOINT", value: "http://127.0.0.1:43123/mcp" },
+              { name: "EC_ACP_MCP_AUTHORIZATION", value: "Bearer rotation-token-2" },
+            ],
+          },
+        ]);
+        const methods = yield* pollProtocolMethods(protocolEvents);
+        assert.notInclude(methods, "session/load");
+        assert.notInclude(methods, "session/resume");
+
+        yield* runtime.resumeThread({
+          providerThread: rotated,
+          modelSelection,
+          runtimePolicy,
+        });
+        const stableMethods = yield* pollProtocolMethods(protocolEvents);
+        assert.notInclude(stableMethods, "session/new");
+        assert.notInclude(stableMethods, "session/load");
+        assert.notInclude(stableMethods, "session/resume");
+
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: rotated,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 2,
+          }),
+        );
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        assert.isTrue(
+          events.some((event) => event.type === "turn.terminal" && event.status === "completed"),
+        );
+        const turnMethods = yield* pollProtocolMethods(protocolEvents);
+        assert.notInclude(turnMethods, "session/new");
+        assert.notInclude(turnMethods, "session/load");
+        assert.notInclude(turnMethods, "session/resume");
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.live("preserves new-session fallback when an eager ACP session load is stale", () =>

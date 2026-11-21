@@ -1211,6 +1211,32 @@ export interface AcpSessionActivationOptions {
   readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
 }
 
+export function acpSessionMcpServers(input: {
+  readonly initializeResult: EffectAcpSchema.InitializeResponse;
+  readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer> | undefined;
+  readonly acpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer> | undefined;
+  readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer> | undefined;
+}): ReadonlyArray<EffectAcpSchema.McpServer> {
+  const mcpCapabilities = input.initializeResult.agentCapabilities?.mcpCapabilities;
+  const acpServers = input.acpMcpServers ?? [];
+  const httpServers = input.httpMcpServers ?? [];
+  const stdioServers = input.mcpServers ?? [];
+  const selected =
+    mcpCapabilities?.acp === true && acpServers.length > 0
+      ? acpServers
+      : mcpCapabilities?.http === true && httpServers.length > 0
+        ? httpServers
+        : stdioServers;
+  return acpSessionServersWithMarketplace({
+    selected,
+    stdioServers,
+    advertised: acpMarketplaceStdioAdvertised({
+      protocolVersion: input.initializeResult.protocolVersion,
+      stdio: mcpCapabilities?.stdio,
+    }),
+  });
+}
+
 export class AcpSessionRuntime extends Context.Service<
   AcpSessionRuntime,
   {
@@ -2309,26 +2335,13 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const sessionMcpServers = (
     initializeResult: EffectAcpSchema.InitializeResponse,
     activationOptions?: AcpSessionActivationOptions,
-  ): ReadonlyArray<EffectAcpSchema.McpServer> => {
-    const mcpCapabilities = initializeResult.agentCapabilities?.mcpCapabilities;
-    const acpServers = activationOptions?.acpMcpServers ?? options.acpMcpServers ?? [];
-    const httpServers = activationOptions?.httpMcpServers ?? options.httpMcpServers ?? [];
-    const stdioServers = activationOptions?.mcpServers ?? options.mcpServers ?? [];
-    const selected =
-      mcpCapabilities?.acp === true && acpServers.length > 0
-        ? acpServers
-        : mcpCapabilities?.http === true && httpServers.length > 0
-          ? httpServers
-          : stdioServers;
-    return acpSessionServersWithMarketplace({
-      selected,
-      stdioServers,
-      advertised: acpMarketplaceStdioAdvertised({
-        protocolVersion: initializeResult.protocolVersion,
-        stdio: mcpCapabilities?.stdio,
-      }),
+  ): ReadonlyArray<EffectAcpSchema.McpServer> =>
+    acpSessionMcpServers({
+      initializeResult,
+      mcpServers: activationOptions?.mcpServers ?? options.mcpServers,
+      acpMcpServers: activationOptions?.acpMcpServers ?? options.acpMcpServers,
+      httpMcpServers: activationOptions?.httpMcpServers ?? options.httpMcpServers,
     });
-  };
 
   const sessionSetupFields = (initializeResult: EffectAcpSchema.InitializeResponse) => {
     const meta = options.sessionMeta?.(initializeResult);
