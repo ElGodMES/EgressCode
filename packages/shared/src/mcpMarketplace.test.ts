@@ -71,9 +71,13 @@ describe("marketplaceStdioServers", () => {
   });
 
   it("drops marketplace stdio servers from the fallback list when stdio is not advertised", () => {
-    const bridge = { name: "eccode", command: "node" };
-    const marketplace = { type: "stdio" as const, name: "memory", command: "npx" };
-    const stdioServers = [bridge, marketplace];
+    type AcpServer =
+      | { readonly name: string; readonly command: string }
+      | { readonly type: "stdio"; readonly name: string; readonly command: string }
+      | { readonly type: "http"; readonly name: string };
+    const bridge: AcpServer = { name: "eccode", command: "node" };
+    const marketplace: AcpServer = { type: "stdio", name: "memory", command: "npx" };
+    const stdioServers: readonly AcpServer[] = [bridge, marketplace];
     expect(
       acpSessionServersWithMarketplace({
         selected: stdioServers,
@@ -83,7 +87,7 @@ describe("marketplaceStdioServers", () => {
     ).toEqual([bridge]);
     expect(
       acpSessionServersWithMarketplace({
-        selected: [{ type: "http" as const, name: "eccode" }],
+        selected: [{ type: "http", name: "eccode" }],
         stdioServers,
         advertised: true,
       }),

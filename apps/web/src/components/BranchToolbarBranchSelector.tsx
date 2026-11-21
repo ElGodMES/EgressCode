@@ -14,6 +14,7 @@ import {
   type VcsRef,
   type ThreadId,
 } from "@egresscode/contracts";
+import { msg } from "gt-react";
 import { GitBranchIcon } from "lucide-react";
 import {
   useEffect,
@@ -384,7 +385,11 @@ export function BranchToolbarBranchSelector({
         : null;
 
   const copyBranchName = (branchName: string) => {
-    void writeTextToClipboard(branchName, "branch name").then(undefined, (error: unknown) => {
+    void writeTextToClipboard(branchName, {
+      target: "branch name",
+      unavailableMessage: msg("Clipboard API is unavailable while copying branch name."),
+      failureMessage: msg("Failed to copy branch name to the clipboard."),
+    }).then(undefined, (error: unknown) => {
       toastManager.add(
         stackedThreadToast({
           type: "error",

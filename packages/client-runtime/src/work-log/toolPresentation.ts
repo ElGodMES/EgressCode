@@ -1,4 +1,8 @@
 import { isWorkspaceImagePreviewPath } from "@egresscode/shared/mediaPreview";
+import {
+  normalizeT3McpToolLabel,
+  parseMcpQualifiedToolName,
+} from "@egresscode/shared/t3McpToolPresentation";
 import { COMPUTER_USE_TOOL_SOURCE, dynamicToolSurface } from "@egresscode/shared/toolActivity";
 import type {
   ToolActivityIcon,
@@ -113,21 +117,33 @@ export function extractToolActivityPresentation(
 ): ExtractedToolActivityPresentation {
   const payload = asRecord(payloadValue);
   const retainedSource = activitySource(payload?.toolSource);
+  const dynamicToolName =
+    payload?.type === "dynamic_tool" ? trimmedString(payload.toolName, 512) : undefined;
   const toolSurface =
     payload?.toolSurface === "browser" || payload?.toolSurface === "computer"
       ? payload.toolSurface
       : retainedSource?.kind === "computer" || retainedSource?.kind === "browser"
         ? retainedSource.kind
-        : payload?.type === "dynamic_tool"
-          ? dynamicToolSurface(
-              typeof payload.toolName === "string" ? payload.toolName : undefined,
-              payload.input,
-            )
-          : undefined;
+        : dynamicToolSurface(dynamicToolName, payload?.input);
+  const dynamicToolTitle =
+    payload?.type === "dynamic_tool" ? trimmedString(payload.title, 512) : undefined;
+  const qualified = !retainedSource
+    ? ((dynamicToolName
+        ? parseMcpQualifiedToolName(normalizeT3McpToolLabel(dynamicToolName))
+        : null) ??
+      (!dynamicToolName?.includes(".") && dynamicToolTitle
+        ? parseMcpQualifiedToolName(normalizeT3McpToolLabel(dynamicToolTitle))
+        : null))
+    : null;
+  const server = qualified?.isEcServer ? "eccode" : qualified?.server;
+  const mcpName = server && trimmedString(server.replace(/[_-]+/g, " "), 160);
   const toolSource =
     toolSurface === "computer" && retainedSource?.kind !== "computer"
       ? COMPUTER_USE_TOOL_SOURCE
-      : retainedSource;
+      : (retainedSource ??
+        (mcpName && server
+          ? { key: `mcp:${server.toLowerCase()}`, name: mcpName, kind: "integration" as const }
+          : undefined));
   const toolIcon = activityIcon(payload?.toolIcon);
   const viewedImagePath = trimmedString(payload?.viewedImagePath, 4096);
   return {

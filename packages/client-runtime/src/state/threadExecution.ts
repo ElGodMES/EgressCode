@@ -5,6 +5,7 @@ import {
   threadErrorSummary,
   usageLimitRunPresentedAsLatest,
 } from "@egresscode/shared/orchestrationV2ThreadError";
+import { hasAgentTeamLeadPreamble } from "@egresscode/shared/agentTeamSend";
 import {
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
@@ -863,7 +864,7 @@ export interface TurnActorProjectionInput {
   readonly messages: ReadonlyArray<
     Pick<
       OrchestrationV2ThreadProjection["messages"][number],
-      "id" | "role" | "text" | "createdBy" | "creationSource"
+      "id" | "role" | "text" | "createdBy" | "creationSource" | "delegatedCompletion"
     >
   >;
 }
@@ -896,25 +897,10 @@ function deriveRoleFromDispatchMessage(
     return null;
   }
 
-  const followUpMarkerIndex = normalized.indexOf("\n\nUser follow-up request:");
-  if (followUpMarkerIndex > 0) {
-    const preamble = normalized.slice(0, followUpMarkerIndex);
-    if (preamble.startsWith("You are leading this agent team.")) return "Orchestrator";
-  }
-
-  const requestMarkerIndex = normalized.indexOf("\n\nUser request:");
-  if (requestMarkerIndex > 0) {
-    const preamble = normalized.slice(0, requestMarkerIndex);
-    if (
-      preamble
-        .split(/\r?\n\r?\n/)
-        .some((paragraph) => paragraph.trimStart().startsWith("You are leading an agent team."))
-    ) {
-      return "Orchestrator";
-    }
-  }
-
-  return null;
+  const requestMarkerIndex = normalized.search(/\r?\n\r?\nUser (?:follow-up )?request:/);
+  return requestMarkerIndex > 0 && hasAgentTeamLeadPreamble(normalized.slice(0, requestMarkerIndex))
+    ? "Orchestrator"
+    : null;
 }
 
 function resolveRunRoleLabel(
@@ -934,7 +920,8 @@ function resolveRunRoleLabel(
     const parentRunId: RunId | null | undefined =
       current.manualContinuationOfRunId ??
       current.usageLimitContinuationOfRunId ??
-      current.restartContinuationOfRunId;
+      current.restartContinuationOfRunId ??
+      sourceMessage?.delegatedCompletion?.parentRunId;
     current = parentRunId == null ? undefined : runsById.get(parentRunId);
   }
   return null;

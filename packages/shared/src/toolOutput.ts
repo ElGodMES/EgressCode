@@ -28,6 +28,7 @@ const MAX_THREADS = 100;
 const MAX_CONTENT_BLOCKS = 32;
 const MAX_ENVELOPE_DEPTH = 4;
 const MAX_ENVELOPE_NODES = 128;
+const MAX_ACP_TEXT_DEPTH = 8;
 const encoder = new TextEncoder();
 
 interface ResultReadBudget {
@@ -55,6 +56,34 @@ interface CompactToolOutput {
   linkedCount?: number;
   unlinkedCount?: number;
   sentMessage?: string;
+}
+
+export function unwrapAcpToolContentText(value: unknown): string | null {
+  function unwrap(value: unknown, depth: number): string | null {
+    if (depth > MAX_ACP_TEXT_DEPTH) return null;
+    if (typeof value === "string") {
+      if (!/^\s*[[{]/.test(value)) return null;
+      try {
+        return unwrap(JSON.parse(value), depth + 1);
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(value)) {
+      const parts = value.flatMap((block) => {
+        const text = unwrap(block, depth + 1);
+        return text === null ? [] : [text];
+      });
+      return parts.length === 0 ? null : parts.filter((part) => part.trim() !== "").join("\n");
+    }
+    if (!Predicate.isObject(value)) return null;
+    if (value.type === "content") return unwrap(value.content, depth + 1);
+    if (value.type === "text" && typeof value.text === "string") {
+      return unwrap(value.text, depth + 1) ?? value.text;
+    }
+    return null;
+  }
+  return unwrap(value, 0);
 }
 
 function readResult(value: unknown, budget: ResultReadBudget, depth = 0): ResultEnvelope {
@@ -87,12 +116,15 @@ function readResult(value: unknown, budget: ResultReadBudget, depth = 0): Result
     let data: ResultEnvelope["data"];
     let failed = false;
     for (const block of value) {
-      const text = Predicate.isObject(block) ? block.text : undefined;
-      const result = readResult(
-        Predicate.isObject(text) ? (text.text ?? text) : text,
-        budget,
-        depth + 1,
-      );
+      if (!Predicate.isObject(block)) continue;
+      const text = block.text;
+      const payload =
+        block.type === "content" || block.type === "text"
+          ? block
+          : Predicate.isObject(text)
+            ? (text.text ?? text)
+            : text;
+      const result = readResult(payload, budget, depth + 1);
       data ??= result.data;
       failed ||= result.failed;
       if (budget.exceeded) break;
@@ -107,7 +139,12 @@ function readResult(value: unknown, budget: ResultReadBudget, depth = 0): Result
     value.error != null;
   const content = value.structuredContent ?? value.content;
   if (content !== undefined) {
-    const nested = readResult(content, budget, depth + 1);
+    const nested = readResult(content, budget, value.type === "content" ? depth : depth + 1);
+    return { ...nested, failed: failed || nested.failed };
+  }
+  if (value.type === "text") {
+    const text = value.text;
+    const nested = readResult(Predicate.isObject(text) ? (text.text ?? text) : text, budget, depth);
     return { ...nested, failed: failed || nested.failed };
   }
   return { data: value, failed };

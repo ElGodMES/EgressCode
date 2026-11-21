@@ -1049,6 +1049,91 @@ it.effect("a read-only client reads threads and is refused every write before it
 );
 const dispatched: Array<string> = [];
 
+it.effect("MCP role edits preserve the existing fallback by id", () =>
+  Effect.gen(function* () {
+    const fallbackModelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5.5",
+    };
+    const commands: Array<OrchestrationV2ServerCommand> = [];
+    const configuredThread = {
+      id: threadId,
+      projectId: ProjectId.make("project:mcp-core"),
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      agentRoles: [
+        { id: "coder", label: "Coder", fallbackModelSelection },
+        { id: "reviewer", label: "Reviewer", fallbackModelSelection: null },
+        { id: "inspector", label: "Inspector", fallbackModelSelection },
+      ],
+      deletedAt: null,
+    };
+    const layer = layerThreadToolkit.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provide(NodeCrypto.layer),
+      Layer.provide(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: () => Effect.succeed(configuredThread as never),
+          getProjectThreadRecords: () => Effect.succeed({ thread: configuredThread } as never),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              commands.push(command);
+              return { sequence: 7, storedEvents: [] };
+            }),
+        }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const call = (args: Record<string, unknown>) =>
+        server
+          .callTool({ name: "ec_thread_configure", arguments: { threadId, ...args } })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("full-access"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      const current = yield* call({});
+      expect(current.structuredContent).toMatchObject({ agentRoles: configuredThread.agentRoles });
+      const update = yield* call({
+        agentRoles: [
+          { id: "reviewer", label: "Reviewer" },
+          { id: "coder", label: "Implementation" },
+        ],
+      });
+      expect(update.isError).toBe(false);
+      expect(commands).toMatchObject([
+        {
+          type: "thread.metadata.update",
+          agentRoles: [
+            { id: "reviewer", label: "Reviewer", fallbackModelSelection: null },
+            { id: "coder", label: "Implementation", fallbackModelSelection },
+          ],
+        },
+      ]);
+      yield* call({
+        agentRoles: ["orchestrator", "planner", "coder", "designer", "reviewer"].map((id) => ({
+          id,
+          label: id,
+        })),
+      });
+      expect(commands.at(-1)).toMatchObject({
+        agentRoles: expect.arrayContaining([
+          {
+            id: "inspector",
+            label: "Inspector",
+            prompt: expect.any(String),
+            fallbackModelSelection,
+          },
+        ]),
+      });
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
 it.effect("hides act-as-caller tools from a client caller", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;

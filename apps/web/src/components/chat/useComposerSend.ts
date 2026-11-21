@@ -45,6 +45,7 @@ import {
   scopeThreadRef,
 } from "@egresscode/client-runtime/environment";
 import { createModelSelection } from "@egresscode/shared/model";
+import { msg } from "gt-react";
 import { type SetStateAction, useLayoutEffect, useRef } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -116,6 +117,7 @@ import {
   startAttachmentUpload,
 } from "../../lib/attachmentUploadQueue";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { environmentThreadDetails } from "../../state/threads";
 import { fileAttachmentCapabilityBlockReason } from "./composerAttachmentFiles";
 import { useLinkedEnvironments } from "../../state/peerLinks";
 import { readEnvironmentScope } from "../../state/session";
@@ -186,7 +188,7 @@ interface ComposerSendInput {
   readonly agentRoles: ReadonlyArray<AgentRole>;
   readonly agentRoleAssignments: AgentRoleAssignments;
   readonly sendWithoutTeamRef?: { readonly current: boolean };
-  readonly sendToTeamRef?: { readonly current: boolean };
+  readonly sendToTeamRef?: { current: boolean };
   readonly clearSendToTeamRef?: { readonly current: (() => void) | null };
   readonly threadMessages?: ReadonlyArray<{ readonly text: string }> | undefined;
   readonly activeMessageCount: number;
@@ -565,10 +567,20 @@ export function useComposerSend(input: ComposerSendInput) {
     // With an Orchestrator role assigned, a multi-model send becomes one
     // orchestrated team: the orchestrator's model gets the roster and
     // delegates via `delegate_task`, instead of independent fan-out threads.
+    const teamThread =
+      !isLocalDraftThread && activeThread !== undefined
+        ? appAtomRegistry.get(
+            environmentThreadDetails.quietThreadAtom(
+              scopeThreadRef(activeThread.environmentId, activeThread.id),
+            ),
+          )?.projection.thread
+        : undefined;
     const isExistingTeam =
       !isLocalDraftThread &&
       activeThread !== undefined &&
-      (appAtomRegistry.get(teamThreadSelectionsAtom(activeThread.id)) !== null ||
+      (teamThread?.agentRoles != null ||
+        teamThread?.agentRoleAssignments != null ||
+        appAtomRegistry.get(teamThreadSelectionsAtom(activeThread.id)) === true ||
         isAgentTeamThread(threadMessages));
 
     const teamSendResolution = resolveAgentTeamSend({
@@ -576,11 +588,8 @@ export function useComposerSend(input: ComposerSendInput) {
       sendWithoutTeam: sendWithoutTeamRef?.current === true,
       isExistingTeam,
       multipleModelSelections: sendCtx.multipleModelSelections,
-      persistedTeamSelections: isExistingTeam
-        ? appAtomRegistry.get(teamThreadSelectionsAtom(activeThread.id))
-        : null,
-      roleAssignments: agentRoleAssignments,
-      roles: agentRoles,
+      roleAssignments: teamThread?.agentRoleAssignments ?? agentRoleAssignments,
+      roles: teamThread?.agentRoles ?? agentRoles,
       providerInstanceEntries,
       messageText: sendCtx.prompt,
       composerSelection: sendCtx.selectedModelSelection,
@@ -596,8 +605,6 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const agentTeamPlan = teamSendResolution.kind === "team" ? teamSendResolution.plan : null;
-    const teamSelections =
-      teamSendResolution.kind === "team" ? teamSendResolution.selections : null;
     const multipleModelSelections = agentTeamPlan ? null : sendCtx.multipleModelSelections;
     const approvalFeedbackTarget = pendingApprovalsRef.current.find(
       (approval) =>
@@ -835,9 +842,6 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const threadIdForSend = activeThread.id;
-    if (agentTeamPlan && teamSelections && teamSelections.length > 0) {
-      appAtomRegistry.set(teamThreadSelectionsAtom(threadIdForSend), teamSelections);
-    }
     const sendSnapshot = snapshotComposerSend({
       prompt: promptForSend,
       images: composerImages,
@@ -909,11 +913,16 @@ export function useComposerSend(input: ComposerSendInput) {
     );
     const messageIdForSend = newMessageId();
     const messageCreatedAt = new Date().toISOString();
+    const leadEntry = agentTeamPlan
+      ? providerInstanceEntries.find(
+          (entry) => entry.instanceId === agentTeamPlan.selection.instanceId,
+        )
+      : undefined;
     const outgoingMessageText = formatOutgoingPrompt({
-      provider: ctxSelectedProvider,
-      model: ctxSelectedModel,
-      models: ctxSelectedProviderModels,
-      effort: ctxSelectedPromptEffort,
+      provider: leadEntry?.driverKind ?? ctxSelectedProvider,
+      model: agentTeamPlan?.selection.model ?? ctxSelectedModel,
+      models: leadEntry?.models ?? ctxSelectedProviderModels,
+      effort: agentTeamPlan ? (agentTeamPlan.promptEffort ?? null) : ctxSelectedPromptEffort,
       text: messageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
     });
     if (composerRef.current?.validateProviderInput(outgoingMessageText) === false) {
@@ -1307,7 +1316,8 @@ export function useComposerSend(input: ComposerSendInput) {
     });
     const threadCreateModelSelection = createModelSelection(
       selectedModelSelectionForSend.instanceId,
-      ctxSelectedModel || activeProjectDefaultModelSelection?.model || DEFAULT_MODEL,
+      agentTeamPlan?.selection.model ??
+        (ctxSelectedModel || activeProjectDefaultModelSelection?.model || DEFAULT_MODEL),
       selectedModelSelectionForSend.options,
     );
 
@@ -1464,6 +1474,7 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
+        if (agentTeamPlan) appAtomRegistry.set(teamThreadSelectionsAtom(threadIdForSend), true);
         if (checkoutPullRequestUrl) {
           linkCheckoutPullRequest(
             scopeThreadRef(environmentId, threadIdForSend),
@@ -1556,9 +1567,13 @@ export function useComposerSend(input: ComposerSendInput) {
                   actionProps: {
                     children: "Copy message",
                     onClick: () => {
-                      void writeTextToClipboard(failedText, "failed message").catch(
-                        () => undefined,
-                      );
+                      void writeTextToClipboard(failedText, {
+                        target: "failed message",
+                        unavailableMessage: msg(
+                          "Clipboard API is unavailable while copying failed message.",
+                        ),
+                        failureMessage: msg("Failed to copy failed message to the clipboard."),
+                      }).catch(() => undefined);
                     },
                   },
                 }

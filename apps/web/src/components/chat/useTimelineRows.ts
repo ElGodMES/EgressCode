@@ -3,7 +3,7 @@ import {
   type TurnActor,
 } from "@egresscode/client-runtime/state/thread-execution";
 import type { RunId } from "@egresscode/contracts";
-import { useLocale, useMessages } from "gt-react";
+import { useLocale } from "gt-react";
 import { useState } from "react";
 import {
   computeStableMessagesTimelineRows,
@@ -62,24 +62,18 @@ export function useIncrementalTimelineRows(
   identity: string,
   input: MessagesTimelineRowsInput,
 ): MessagesTimelineRow[] {
-  // Keyed on the locale: without a GTProvider, useMessages() returns a new function every render.
   const locale = useLocale();
-  const resolve = useMessages();
   const [state, setState] = useState(() => ({
     identity,
     input,
     locale,
-    projection: deriveMessagesTimelineRowsWithState(input, null, resolve),
+    projection: deriveMessagesTimelineRowsWithState(input, null),
   }));
   const reusable = state.identity === identity && state.locale === locale;
   if (reusable && sameRowsInput(state.input, input)) {
     return state.projection.rows;
   }
-  const projection = deriveMessagesTimelineRowsWithState(
-    input,
-    reusable ? state.projection : null,
-    resolve,
-  );
+  const projection = deriveMessagesTimelineRowsWithState(input, reusable ? state.projection : null);
   setState({ identity, input, locale, projection });
   return projection.rows;
 }

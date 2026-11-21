@@ -2,10 +2,59 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   EC_MCP_TOOL_NAMES,
+  isEcMcpServerName,
+  parseMcpQualifiedToolName,
   resolveT3McpSummaryAction,
   resolveT3McpToolDefinition,
   resolveT3McpToolPresentation,
 } from "./t3McpToolPresentation.ts";
+
+describe("parseMcpQualifiedToolName", () => {
+  it("recognizes every EC MCP server alias and Hermes hash variant", () => {
+    for (const alias of [
+      "eccode",
+      "ec_code",
+      "eccode-direct",
+      "ec_code_direct",
+      "egress-code",
+      "egress_code",
+      "egresscode",
+      "t3-code",
+      "t3_code",
+      "t3code",
+      "t3-code-direct",
+      "t3_code_direct",
+      "editor_ec_code_1234abcd",
+      "editor_eccode_1234abcd",
+    ]) {
+      expect(isEcMcpServerName(alias), alias).toBe(true);
+      expect(parseMcpQualifiedToolName(`mcp__${alias}__ec_ws_search`), alias).toEqual({
+        server: alias,
+        tool: "ec_ws_search",
+        isEcServer: true,
+      });
+    }
+    expect(isEcMcpServerName("other")).toBe(false);
+  });
+
+  it.each([
+    ["mcp__eccode__ec_ws_search", "eccode", "ec_ws_search", true],
+    ["mcp::Egress_Code::ec_ws_map", "Egress_Code", "ec_ws_map", true],
+    ["mcp__editor_eccode_1234abcd__ec_checklist", "editor_eccode_1234abcd", "ec_checklist", true],
+    ["mcp::other::get_weather", "other", "get_weather", false],
+  ])("parses %s", (name, server, tool, isEcServer) => {
+    expect(parseMcpQualifiedToolName(name)).toEqual({ server, tool, isEcServer });
+  });
+
+  it.each([
+    "mcp__eccode__",
+    "mcp__   __ec_ws_search",
+    "mcp::eccode::ec_ws_search()",
+    "mcp__eccode__-ec_ws_map",
+  ])("rejects an invalid server or tool identifier in %s", (name) => {
+    expect(parseMcpQualifiedToolName(name)).toBeNull();
+  });
+});
 
 describe("resolveT3McpToolPresentation", () => {
   it("recognizes every T3 tool across provider prefixes and completion suffixes", () => {
@@ -15,7 +64,8 @@ describe("resolveT3McpToolPresentation", () => {
         "mcp__t3-code__",
         "mcp__ec_code__",
         "mcp__eccode__",
-        "eccode.",
+        "mcp::eccode::",
+        "t3-code.",
         "eccode.",
         "eccode-direct.",
         "mcp__ec_code_direct__",
@@ -71,5 +121,43 @@ describe("resolveT3McpSummaryAction", () => {
       "schedule-update",
     );
     expect(resolveT3McpSummaryAction("delegate_task", { task: "x" })).toBe("delegate");
+  });
+
+  it("maps every PR and CI MCP tool to its pull-request icon, summary action, and localized copy", async () => {
+    const { mFallback } = await import("gt-i18n");
+    const { resolveT3McpToolPresentation: resolveCopy } =
+      await import("./t3McpToolPresentationCopy.ts");
+    const expected = [
+      ["pull_request_read", "read-pr", "Read a pull request"],
+      ["pull_request_list", "list-repo-prs", "List pull requests"],
+      ["pull_request_create", "create-pr", "Open a pull request"],
+      ["pull_request_update", "update-pr", "Update a pull request"],
+      ["pull_request_respond", "respond-pr", "Respond on a pull request"],
+      ["pull_request_review", "review-pr", "Review a pull request"],
+      ["pull_request_merge", "merge-pr", "Merge a pull request"],
+      ["ci_logs", "ci-logs", "Read CI logs"],
+      ["ci_rerun", "ci-rerun", "Re-run CI"],
+    ] as const;
+
+    for (const [toolName, summaryAction, displayName] of expected) {
+      const definition = resolveT3McpToolDefinition(`mcp__eccode__${toolName}`);
+      expect(definition?.icon, toolName).toBe("pull-request");
+      expect(definition?.summaryAction, toolName).toBe(summaryAction);
+      expect(definition?.displayName, toolName).toBe(displayName);
+      let resolvedCalls = 0;
+      const trackM = (<T extends string | null | undefined>(
+        encodedMsg: T,
+        options?: Parameters<typeof mFallback>[1],
+      ) => {
+        resolvedCalls += 1;
+        return mFallback(encodedMsg, options);
+      }) satisfies typeof mFallback;
+      const copy = resolveCopy(`eccode.${toolName}`, undefined, trackM);
+      expect(resolvedCalls, toolName).toBe(1);
+      expect(copy, toolName).toEqual({
+        displayName,
+        logo: "eccode",
+      });
+    }
   });
 });

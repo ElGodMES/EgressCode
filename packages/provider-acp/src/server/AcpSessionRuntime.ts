@@ -62,6 +62,8 @@ import {
 } from "./runtimeModel.ts";
 
 const MAX_SHOWN_TOOL_CALL_IDS = 256;
+const MAX_VALIDATION_LINE_LENGTH = 240;
+const MAX_CONFIG_OPTION_CHOICES = 5;
 
 interface AcpToolCallTrackedState {
   readonly state: AcpToolCallState;
@@ -69,8 +71,53 @@ interface AcpToolCallTrackedState {
   readonly skippedSinceEmit: number;
 }
 
-function formatConfigOptionValue(value: string | boolean): string {
-  return JSON.stringify(value);
+function truncateValidationText(text: string, limit: number): string {
+  return text.length <= limit ? text : text.slice(0, limit - 1).trimEnd() + "…";
+}
+
+function formatConfigOptionValue(value: string | boolean, limit = 48): string {
+  return truncateValidationText(JSON.stringify(value), limit);
+}
+
+export function summarizeAcpInvalidParams(message: string): string {
+  const lines = message
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const treeIssues = new Set<string>();
+  let path: string | undefined;
+  let discriminantIssue: string | undefined;
+  for (const line of lines) {
+    const node = /^[│\s]*[├└]─\s*(.*)$/.exec(line)?.[1];
+    if (node === undefined) continue;
+    const property = /^\["([^"]+)"\]$/.exec(node)?.[1];
+    if (property !== undefined) {
+      path = property;
+      continue;
+    }
+    if (!/^(?:Expected\b(?!\s*[[{])|Missing\b|Unexpected\b)/i.test(node)) continue;
+    const issue = path === undefined ? node : path + ": " + node;
+    if (
+      path !== undefined &&
+      /^(?:action|kind|mode|type)$/.test(path) &&
+      /^Expected "/.test(node)
+    ) {
+      discriminantIssue ??= issue;
+    } else {
+      treeIssues.add(issue);
+    }
+    path = undefined;
+    if (treeIssues.size === 2) break;
+  }
+  const summary =
+    treeIssues.size > 0
+      ? [...treeIssues]
+      : discriminantIssue !== undefined
+        ? [discriminantIssue]
+        : lines.filter((line) => !/^[[{│├└]/.test(line)).slice(0, 2);
+  return (summary.length === 0 ? ["Invalid params"] : summary)
+    .map((line) => truncateValidationText(line, MAX_VALIDATION_LINE_LENGTH))
+    .join("\n");
 }
 
 export interface AcpSessionEventStreamBarrier {
@@ -1436,9 +1483,15 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     logRequest({ method, payload, status: "started" }).pipe(
       Effect.flatMap(() =>
         (options.onStderr ? Effect.raceFirst(effect, Deferred.await(stderrFailure)) : effect).pipe(
-          Effect.catch((error) =>
-            enrichProcessExitWithStderr(error).pipe(Effect.flatMap(Effect.fail)),
-          ),
+          Effect.catch((error) => {
+            if (error._tag === "AcpRequestError" && error.code === -32602) {
+              const errorMessage = summarizeAcpInvalidParams(error.errorMessage);
+              if (errorMessage !== error.errorMessage) {
+                return Effect.fail(new EffectAcpErrors.AcpRequestError({ ...error, errorMessage }));
+              }
+            }
+            return enrichProcessExitWithStderr(error).pipe(Effect.flatMap(Effect.fail));
+          }),
           Effect.tap((result) =>
             logRequest({
               method,
@@ -1927,13 +1980,14 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       if (!configOption) {
         return;
       }
+      const optionLabel = formatConfigOptionValue(configOption.id);
       if (configOption.type === "boolean") {
         if (typeof value === "boolean") {
           return;
         }
         return yield* new EffectAcpErrors.AcpRequestError({
           code: -32602,
-          errorMessage: `Invalid value ${formatConfigOptionValue(value)} for session config option "${configOption.id}": expected boolean`,
+          errorMessage: `Invalid value ${formatConfigOptionValue(value)} for session config option ${optionLabel}: expected boolean`,
           data: {
             configId: configOption.id,
             expectedType: "boolean",
@@ -1944,7 +1998,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       if (typeof value !== "string") {
         return yield* new EffectAcpErrors.AcpRequestError({
           code: -32602,
-          errorMessage: `Invalid value ${formatConfigOptionValue(value)} for session config option "${configOption.id}": expected string`,
+          errorMessage: `Invalid value ${formatConfigOptionValue(value)} for session config option ${optionLabel}: expected string`,
           data: {
             configId: configOption.id,
             expectedType: "string",
@@ -1962,12 +2016,18 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ) {
         return;
       }
+      const choicePreview = allowedValues.slice(0, MAX_CONFIG_OPTION_CHOICES);
+      const remaining = allowedValues.length - choicePreview.length;
+      const choices = choicePreview.map((choice) => formatConfigOptionValue(choice, 24)).join(", ");
+      const expected = choices === "" ? "an advertised value" : `one of ${choices}`;
+      const omitted = remaining > 0 ? ` (${remaining} more)` : "";
       return yield* new EffectAcpErrors.AcpRequestError({
         code: -32602,
-        errorMessage: `Invalid value ${formatConfigOptionValue(value)} for session config option "${configOption.id}": expected one of ${allowedValues.join(", ")}`,
+        errorMessage: `Invalid value ${formatConfigOptionValue(value)} for session config option ${optionLabel}:\nExpected ${expected}${omitted}`,
         data: {
           configId: configOption.id,
-          allowedValues,
+          allowedValues: choicePreview,
+          allowedValueCount: allowedValues.length,
           receivedValue: value,
         },
       });

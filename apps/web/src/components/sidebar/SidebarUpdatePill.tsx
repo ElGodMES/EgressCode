@@ -122,10 +122,8 @@ export function SidebarUpdateArchitectureWarning() {
 
 function SidebarUpdateArchitectureWarningContent() {
   const state = useDesktopUpdateState();
-  const messages = useMessages();
   const visible = shouldShowArm64IntelBuildWarning(state);
-  const description =
-    state && visible ? getArm64IntelBuildWarningDescription(state, messages) : null;
+  const description = state && visible ? getArm64IntelBuildWarningDescription(state) : null;
 
   if (!visible || !description) return null;
 
@@ -256,14 +254,12 @@ function SidebarUpdateControl() {
     showCheckIcon,
   });
   const idleTooltip =
-    !showUpdateDetails && !showCheckIcon
-      ? getDesktopUpdateIdleTooltip(state, updatesDenial, messages)
-      : null;
+    !showUpdateDetails && !showCheckIcon ? getDesktopUpdateIdleTooltip(state, updatesDenial) : null;
   const tooltip = runsEverything
     ? everything.summary
     : showUpdateDetails
       ? state
-        ? getDesktopUpdateButtonTooltip(state, messages)
+        ? getDesktopUpdateButtonTooltip(state)
         : gt("Update available")
       : showCheckIcon
         ? gt("Checking for updates…")

@@ -10,7 +10,6 @@ import {
   ModelSelection,
   AgentRole,
   AgentRoleAssignments,
-  AgentRolesSetting,
   RuntimeMode,
   ProviderInteractionMode,
   RuntimeRequestId,
@@ -26,6 +25,7 @@ import {
 } from "@egresscode/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import { Tool, Toolkit } from "effect/ai";
 
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
@@ -169,7 +169,9 @@ const ThreadConfigureTool = Tool.make("ec_thread_configure", {
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
     modelSelection: Schema.optional(ModelSelection),
-    agentRoles: Schema.optional(Schema.NullOr(AgentRolesSetting)),
+    agentRoles: Schema.optional(
+      Schema.NullOr(Schema.Array(AgentRole.mapFields(Struct.omit(["fallbackModelSelection"])))),
+    ),
     agentRoleAssignments: Schema.optional(Schema.NullOr(AgentRoleAssignments)),
   }),
   success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),

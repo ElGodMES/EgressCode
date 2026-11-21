@@ -1,3 +1,5 @@
+import { scopeProjectRef } from "@egresscode/client-runtime/environment";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { thrownErrorMessage } from "@egresscode/client-runtime/errors";
 import {
   isAtomCommandInterrupted,
@@ -16,7 +18,7 @@ import { RotateCcwIcon } from "lucide-react";
 
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { providerInstanceEntriesFor } from "../../providerInstances";
-import { useQuietThreadProjection } from "../../state/entities";
+import { useProject, useQuietThreadProjection } from "../../state/entities";
 import { useEnvironmentProviders } from "../../state/environments";
 import { useEnvironmentScope } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
@@ -38,6 +40,14 @@ export function ThreadDetailsAgentTeamPanel(props: {
   const threadRef = { environmentId: props.environmentId, threadId: props.threadId };
   const thread = useQuietThreadProjection(threadRef)?.projection.thread ?? null;
   const settings = useEnvironmentSettings(props.environmentId);
+  const project = useProject(
+    thread ? scopeProjectRef(props.environmentId, thread.projectId) : null,
+  );
+  const projectSettings = resolveProjectSettings(
+    settings,
+    thread?.projectId ?? null,
+    project ?? undefined,
+  ).settings;
   const providersByEnvironment = useEnvironmentProviders();
   const providers = providersByEnvironment.get(props.environmentId) ?? EMPTY_PROVIDERS;
   const entries = providerInstanceEntriesFor(providers, settings, thread?.projectId ?? null);
@@ -49,8 +59,8 @@ export function ThreadDetailsAgentTeamPanel(props: {
   if (thread === null) return null;
 
   const overridden = thread.agentRoles != null || thread.agentRoleAssignments != null;
-  const roles = thread.agentRoles ?? settings.agentRoles;
-  const assignments = thread.agentRoleAssignments ?? settings.agentRoleAssignments;
+  const roles = thread.agentRoles ?? projectSettings.agentRoles;
+  const assignments = thread.agentRoleAssignments ?? projectSettings.agentRoleAssignments;
 
   const reportFailure = (error: unknown) => {
     toastManager.add(

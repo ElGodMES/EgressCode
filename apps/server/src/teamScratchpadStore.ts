@@ -1,6 +1,8 @@
 import {
   OrchestratorMcpFailure,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2GetThreadScratchpadInput,
+  type OrchestrationV2ThreadScratchpad,
   type ThreadId,
 } from "@egresscode/contracts";
 import { isWindowsRenameLock } from "@egresscode/shared/atomicWrite";
@@ -10,6 +12,11 @@ import {
   appendScratchpadNote,
   DEFAULT_SCRATCHPAD_READ_LIMIT,
   DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+  DEFAULT_THREAD_SCRATCHPAD_WS_LIMIT,
+  DEFAULT_THREAD_SCRATCHPAD_WS_MAX_BYTES,
+  MAX_TEAM_SCRATCHPAD_FILE_BYTES,
+  MAX_THREAD_SCRATCHPAD_WS_LIMIT,
+  MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES,
   generateChecklistItemId,
   isValidChecklistItemId,
   parseScratchpad,
@@ -20,6 +27,8 @@ import {
   SCRATCHPAD_FILE_NAME,
   serializeScratchpad,
   updateChecklistItem,
+  utf8ByteLength,
+  utf8TailSlice,
   validateChecklistItemOwner,
   validateChecklistItems,
   validateChecklistItemText,
@@ -462,13 +471,6 @@ export interface TeamScratchpadChecklistItem {
   readonly owner?: string;
 }
 
-export interface TeamScratchpadContents {
-  readonly teamThreadId: ThreadId;
-  readonly exists: boolean;
-  readonly notes: string;
-  readonly checklist: ReadonlyArray<TeamScratchpadChecklistItem>;
-}
-
 export interface TeamChecklistResult {
   readonly path: string;
   readonly revision: string;
@@ -878,6 +880,38 @@ export interface TeamScratchpadMutationInput {
   readonly expectedRevision?: string | undefined;
 }
 
+const scratchpadTooLarge = () =>
+  new OrchestratorMcpFailure({
+    code: "invalid_request",
+    message: "Scratchpad notes and checklist must fit within 1 MiB of UTF-8.",
+  });
+
+function pruneOldScratchpadNotes(updated: ReturnType<typeof appendScratchpadNote>) {
+  const overage = utf8ByteLength(updated.content) - MAX_TEAM_SCRATCHPAD_FILE_BYTES;
+  if (overage <= 0) return updated.content;
+  let start = 0;
+  let removedBytes = 0;
+  for (const [index, entry] of updated.entries.entries()) {
+    if (removedBytes >= overage) {
+      return serializeScratchpad({
+        checklist: updated.checklist,
+        notes: updated.rawNotes.slice(start),
+      });
+    }
+    if (index === updated.entries.length - 1) break;
+    const entryStart =
+      entry.structured && updated.rawNotes.startsWith("<!-- ec-note:v1 ", start)
+        ? updated.rawNotes.indexOf("\n", start) + 1
+        : updated.rawNotes.indexOf(entry.text, start);
+    if (entryStart < 0) break;
+    let next = entryStart + entry.text.length;
+    while (updated.rawNotes[next] === "\n" || updated.rawNotes[next] === " ") next += 1;
+    removedBytes += utf8ByteLength(updated.rawNotes.slice(start, next));
+    start = next;
+  }
+  return null;
+}
+
 export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScratchpad")(
   function* (scope: TeamScratchpadScope, input: TeamScratchpadMutationInput) {
     return yield* withTeamFileMutation(scope.dir, scope.scratchpadPath, (current) =>
@@ -899,6 +933,9 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
           };
         }
 
+        if (utf8ByteLength(input.note ?? "") > MAX_TEAM_SCRATCHPAD_FILE_BYTES) {
+          return yield* scratchpadTooLarge();
+        }
         if (input.action === "append") {
           const note = input.note?.trim() ?? "";
           if (note.length === 0) {
@@ -914,9 +951,13 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
             heading: input.heading,
             timestamp,
           });
+          const content = pruneOldScratchpadNotes(updated);
+          if (content === null || utf8ByteLength(content) > MAX_TEAM_SCRATCHPAD_FILE_BYTES) {
+            return yield* scratchpadTooLarge();
+          }
           return {
-            nextContent: updated.content,
-            result: scratchpadMetadata(scope.scratchpadPath, updated.content),
+            nextContent: content,
+            result: scratchpadMetadata(scope.scratchpadPath, content),
           };
         }
 
@@ -926,6 +967,9 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
           checklist: existing.checklist,
           notes: nextNotes,
         });
+        if (utf8ByteLength(content) > MAX_TEAM_SCRATCHPAD_FILE_BYTES) {
+          return yield* scratchpadTooLarge();
+        }
         return {
           nextContent: content,
           result: scratchpadMetadata(scope.scratchpadPath, content),
@@ -935,13 +979,88 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
   },
 );
 
-/**
- * The panel's scoped read: the resolved team's complete visible notes (with
- * internal storage markers stripped) plus its checklist rows. An unknown or
- * deleted thread reports an empty pair rather than a failure.
- */
+function scratchpadPage(
+  raw: string,
+  input: Omit<OrchestrationV2GetThreadScratchpadInput, "threadId">,
+) {
+  const { entries, notes } = parseScratchpad(raw);
+  const revision = scratchpadRevision(raw);
+  const requestedBytes = input.maxBytes ?? DEFAULT_THREAD_SCRATCHPAD_WS_MAX_BYTES;
+  const requestedLimit = input.limit ?? DEFAULT_THREAD_SCRATCHPAD_WS_LIMIT;
+  const maxBytes = Math.min(
+    MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES,
+    Math.max(
+      1,
+      Math.trunc(
+        Number.isNaN(requestedBytes) ? DEFAULT_THREAD_SCRATCHPAD_WS_MAX_BYTES : requestedBytes,
+      ),
+    ),
+  );
+  const limit = Math.min(
+    MAX_THREAD_SCRATCHPAD_WS_LIMIT,
+    Math.max(
+      1,
+      Math.trunc(
+        Number.isNaN(requestedLimit) ? DEFAULT_THREAD_SCRATCHPAD_WS_LIMIT : requestedLimit,
+      ),
+    ),
+  );
+  let end = entries.length;
+  let remaining = 0;
+  if (input.cursor !== undefined) {
+    const [cursorRevision, entryCount, offset, ...extra] = input.cursor.split(":");
+    end = Number(entryCount);
+    remaining = Number(offset);
+    if (
+      cursorRevision !== revision ||
+      extra.length !== 0 ||
+      !Number.isSafeInteger(end) ||
+      end < 1 ||
+      end > entries.length ||
+      !Number.isSafeInteger(remaining) ||
+      remaining < 0 ||
+      remaining >= utf8ByteLength(entries[end - 1]!.text) ||
+      (remaining > 0 && (Buffer.from(entries[end - 1]!.text)[remaining]! & 0xc0) === 0x80)
+    ) {
+      return {
+        error: "The scratchpad cursor is invalid or the notes changed. Read the first page again.",
+      };
+    }
+  }
+  const page: Array<string> = [];
+  let available = maxBytes;
+  while (end > 0 && page.length < limit) {
+    const entry = entries[end - 1]!.text;
+    const text =
+      remaining === 0 ? entry : Buffer.from(entry).subarray(0, remaining).toString("utf8");
+    const bytes = utf8ByteLength(text);
+    if (bytes > available) {
+      if (page.length === 0) {
+        const tail = utf8TailSlice(text, available);
+        if (tail === "") {
+          return { error: "Increase maxBytes to fit the next UTF-8 character." };
+        }
+        page.push(tail);
+        remaining = bytes - utf8ByteLength(tail);
+      }
+      break;
+    }
+    page.push(text);
+    end -= 1;
+    remaining = 0;
+    available -= bytes + 2;
+  }
+  return {
+    notes: page.reverse().join("\n\n"),
+    truncated: end > 0,
+    totalBytes: utf8ByteLength(notes),
+    nextCursor: end > 0 ? `${revision}:${end}:${remaining}` : null,
+  };
+}
+
 export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratchpad")(function* (
   threadId: ThreadId,
+  input: Omit<OrchestrationV2GetThreadScratchpadInput, "threadId"> = {},
 ) {
   const teamThreadId = yield* resolveTeamThreadId(threadId);
   if (teamThreadId === null) {
@@ -950,17 +1069,26 @@ export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratch
       exists: false,
       notes: "",
       checklist: [],
-    } satisfies TeamScratchpadContents;
+      truncated: false,
+      totalBytes: 0,
+      nextCursor: null,
+    } satisfies OrchestrationV2ThreadScratchpad;
   }
   const scope = yield* teamScratchpadScope(teamThreadId);
   const scratchpad = yield* readScratchpadFile(scope.scratchpadPath);
   const checklistFile = yield* readScratchpadFile(scope.checklistPath);
-  const notes = parseScratchpad(scratchpad.raw).notes;
+  const page = scratchpadPage(scratchpad.raw, input);
+  if ("error" in page && page.error !== undefined) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: page.error,
+    });
+  }
   const checklist = parseScratchpad(checklistFile.raw).checklist;
   return {
     teamThreadId,
-    exists: notes.length > 0 || checklist.length > 0,
-    notes,
+    exists: page.totalBytes > 0 || checklist.length > 0,
+    ...page,
     checklist: formatChecklistItems(checklist),
-  } satisfies TeamScratchpadContents;
+  } satisfies OrchestrationV2ThreadScratchpad;
 });

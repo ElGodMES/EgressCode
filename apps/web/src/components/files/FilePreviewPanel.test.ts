@@ -13,6 +13,7 @@ import {
   shouldShowFileExplorer,
   workspaceAssetResource,
 } from "./filePreviewMode";
+import { previewErrorText } from "./previewFailureMessages";
 
 const decodeReadError = Schema.decodeSync(ProjectReadFileError);
 
@@ -174,6 +175,22 @@ describe("workspaceAssetResource", () => {
 
 describe("document preview contents", () => {
   const bytes = (text: string) => new TextEncoder().encode(text).buffer;
+  const previewThrowMessage = (run: () => unknown): string => {
+    try {
+      run();
+    } catch (cause) {
+      return previewErrorText(cause, "");
+    }
+    throw new Error("Expected preview failure");
+  };
+  const previewRejectMessage = async (run: Promise<unknown>): Promise<string> => {
+    try {
+      await run;
+    } catch (cause) {
+      return previewErrorText(cause, "");
+    }
+    throw new Error("Expected preview failure");
+  };
 
   it.each([
     ["control symbols", String.raw`{\rtf1 Jean\_Luc\-X\~Y}`, "Jean\u2011Luc\u00adX\u00a0Y"],
@@ -211,7 +228,7 @@ describe("document preview contents", () => {
           "</spine></package>",
       )
       .file("chapter.xhtml", "<html><body>" + "<figcaption/>".repeat(30_000) + "</body></html>");
-    await expect(openEpub(archive)).rejects.toThrow("too large");
+    await expect(previewRejectMessage(openEpub(archive))).resolves.toContain("too large");
   });
 
   it("decodes rich text formatting and Unicode without showing hidden destinations", () => {
@@ -257,9 +274,11 @@ Third}`;
       "<p><strong>Second</strong></p>",
       "<p>Third</p>",
     ]);
-    expect(() => openRtf(bytes(String.raw`{\rtf1 ` + String.raw`\page`.repeat(501) + "}"))).toThrow(
-      "500 pages",
-    );
+    expect(
+      previewThrowMessage(() =>
+        openRtf(bytes(String.raw`{\rtf1 ` + String.raw`\page`.repeat(501) + "}")),
+      ),
+    ).toContain("500 pages");
   });
 
   it("decodes declared rich text code pages for raw bytes and escaped byte runs", () => {
@@ -270,7 +289,9 @@ Third}`;
     const result = openRtf(input.buffer);
     if (result.type !== "document") throw new Error("Expected document");
     expect(result.pages[0]!.html).toBe("<p>А А<br>あ</p>");
-    expect(() => openRtf(bytes(String.raw`{\rtf1\ansicpg99999 text}`))).toThrow("code page");
+    expect(
+      previewThrowMessage(() => openRtf(bytes(String.raw`{\rtf1\ansicpg99999 text}`))),
+    ).toContain("code page");
   });
 
   it("resolves scoped ODF namespaces and explicit spreadsheet whitespace", async () => {
@@ -302,7 +323,9 @@ Third}`;
       .file("picture.png", pixels);
     const image = archive.file("picture.png")!;
     const read = vi.spyOn(image, "async");
-    await expect(openDocument(archive, "odp")).rejects.toThrow("too large");
+    await expect(previewRejectMessage(openDocument(archive, "odp"))).resolves.toContain(
+      "too large",
+    );
     expect(read.mock.calls.filter(([type]) => type === "base64")).toHaveLength(2);
     expect(read).toHaveBeenCalledTimes(5);
   });
@@ -409,12 +432,16 @@ Third}`;
         text: "Traceback (most recent call last):\nCell In[3], line 1\n----> 1 fail()\nValueError: preview proof\nfinal entry",
       },
     ]);
-    expect(() => openNotebook(bytes('{"nbformat":3,"cells":[]}'))).toThrow("version 4");
-    expect(() =>
-      openNotebook(
-        bytes(JSON.stringify({ nbformat: 4, cells: Array.from({ length: 501 }, () => ({})) })),
+    expect(previewThrowMessage(() => openNotebook(bytes('{"nbformat":3,"cells":[]}')))).toContain(
+      "version 4",
+    );
+    expect(
+      previewThrowMessage(() =>
+        openNotebook(
+          bytes(JSON.stringify({ nbformat: 4, cells: Array.from({ length: 501 }, () => ({})) })),
+        ),
       ),
-    ).toThrow("500 cells");
+    ).toContain("500 cells");
   });
 
   it("bounds repeated OpenDocument spreadsheet cells and keeps sheet names and values", async () => {
@@ -516,7 +543,9 @@ Third}`;
       "<html><body>" + "<![CDATA[".repeat(80_000) + "</body></html>",
     ]) {
       archive.file("content.xml", source);
-      await expect(openDocument(archive, kind)).rejects.toThrow("unsupported XML");
+      await expect(previewRejectMessage(openDocument(archive, kind))).resolves.toContain(
+        "unsupported XML",
+      );
     }
   });
 

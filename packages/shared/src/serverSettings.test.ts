@@ -77,6 +77,23 @@ describe("fallbackTextGenerationModelSelection", () => {
       applyServerSettingsPatch(settings, { fallbackModelSelection: null }).fallbackModelSelection,
     ).toBeNull();
   });
+  it("replaces agent role assignments so cleared roles and resets stick", () => {
+    const lead = { instanceId: ProviderInstanceId.make("codex"), model: "lead" };
+    const coder = { instanceId: ProviderInstanceId.make("codex"), model: "coder" };
+    const assigned = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      agentRoleAssignments: { orchestrator: lead, coder },
+    });
+    const cleared = applyServerSettingsPatch(assigned, {
+      agentRoleAssignments: { orchestrator: lead },
+    });
+    expect(cleared.agentRoleAssignments).toEqual({ orchestrator: lead });
+    expect(
+      applyServerSettingsPatch(cleared, { agentRoleAssignments: {} }).agentRoleAssignments,
+    ).toEqual({});
+    expect(applyServerSettingsPatch(cleared, {}).agentRoleAssignments).toEqual({
+      orchestrator: lead,
+    });
+  });
   it("falls back to a configured non-default instance", () => {
     const configured = ProviderInstanceId.make("codex_work");
     const providerInstances = {

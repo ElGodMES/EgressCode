@@ -66,7 +66,7 @@ import { getTriggerDisplayModelName } from "./providerIconUtils";
 import { ProviderInstanceIcon, providerTextColor } from "./ProviderInstanceIcon";
 import { cn } from "~/lib/utils";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
-import { subagentResumedSince } from "./V2LifecycleRow.logic";
+import { subagentNotificationEvent } from "./V2LifecycleRow.logic";
 import { Button, InlineButton } from "../ui/button";
 import { T3Wordmark } from "../T3Wordmark";
 
@@ -351,30 +351,12 @@ export function EnvironmentSubagentAvatar({
   );
 }
 
-const NOTIFICATION_OUTCOME_STATUS: Record<
-  OrchestrationV2Notification["outcome"],
-  OrchestrationV2TurnItem["status"] | null
-> = {
-  completed: "completed",
-  failed: "failed",
-  cancelled: "cancelled",
-  updated: null,
-  unknown: null,
-};
-
-const NOTIFICATION_OUTCOME_LABEL: Record<OrchestrationV2Notification["outcome"], string> = {
-  completed: msg("Finished", { $context: "subagent task outcome" }),
-  failed: msg("Failed", { $context: "subagent task outcome" }),
-  cancelled: msg("Stopped", { $context: "subagent task outcome" }),
-  updated: msg("Updated", { $context: "subagent task outcome" }),
-  unknown: msg("Finished", { $context: "subagent task outcome" }),
-};
-
 export function SubagentNotificationLink(props: {
   readonly parentRef: ScopedThreadRef;
   readonly childThreadId: ThreadId;
   readonly taskIds?: ReadonlyArray<NodeId> | undefined;
   readonly outcome: OrchestrationV2Notification["outcome"];
+  readonly historicalDetail: string | null;
   readonly createdAt: string;
   readonly timestampFormat: TimestampFormat;
   readonly onOpenThread: (threadId: ThreadId) => void;
@@ -393,9 +375,8 @@ export function SubagentNotificationLink(props: {
       ) ?? null,
   );
   if (agent === null) return props.fallback;
-  const resumed =
-    NOTIFICATION_OUTCOME_STATUS[props.outcome] !== null &&
-    subagentResumedSince(agent, props.createdAt);
+  const event = subagentNotificationEvent(agent, props);
+  const timestamp = formatShortTimestamp(event.createdAt, props.timestampFormat);
   return (
     <SubagentTimelineLink
       parentRef={props.parentRef}
@@ -411,15 +392,12 @@ export function SubagentNotificationLink(props: {
       completedAt={agent.completedAt}
       threadId={props.childThreadId}
       onOpenThread={props.onOpenThread}
-      {...(resumed
-        ? {}
-        : {
-            event: {
-              status: NOTIFICATION_OUTCOME_STATUS[props.outcome],
-              label: m(NOTIFICATION_OUTCOME_LABEL[props.outcome]),
-              timestamp: formatShortTimestamp(props.createdAt, props.timestampFormat),
-            },
-          })}
+      event={{
+        status: event.status,
+        label: m(event.label),
+        timestamp,
+        detail: event.detail,
+      }}
     />
   );
 }
@@ -444,6 +422,7 @@ function SubagentTimelineLink(props: {
     readonly status: OrchestrationV2TurnItem["status"] | null;
     readonly label: string;
     readonly timestamp: string;
+    readonly detail?: string | null | undefined;
   };
 }) {
   const agent = useAtomValue(
@@ -474,7 +453,9 @@ function SubagentTimelineLink(props: {
   const progress = (agent?.progress ?? props.progress)?.trim();
   const settled = SETTLED_SUBAGENT_STATUSES.has(status ?? liveStatus);
   const rawDetail = settled ? result || progress : progress || result;
-  const detail = subagentCardDetail(rawDetail);
+  const detail = subagentCardDetail(
+    props.event?.detail === undefined ? rawDetail : props.event.detail,
+  );
   const failed = status === "failed";
   const timing = {
     status: liveStatus,

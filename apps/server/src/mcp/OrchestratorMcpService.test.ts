@@ -1604,6 +1604,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         id: parentThreadId,
         projectId,
         title: "MCP parent",
+        lineage: { rootThreadId: parentThreadId, parentThreadId: null, relationshipToParent: null },
         createdBy: "user",
         creationSource: "web",
         modelSelection,
@@ -1621,7 +1622,9 @@ describe("OrchestratorMcpService provider resolution", () => {
         },
       ],
       contextTransfers: [],
-      subagents,
+      subagents: (
+        subagents as ReadonlyArray<Partial<OrchestrationV2ThreadProjection["subagents"][number]>>
+      ).map((task) => ({ prompt: "", ...task })),
     }) as unknown as OrchestrationV2ThreadProjection;
 
   const childProjection = {
@@ -2016,14 +2019,17 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   it.effect.each([
-    { name: "default", timeoutMs: undefined, budgetMs: 30_000 },
-    { name: "capped", timeoutMs: 3_600_000, budgetMs: 45_000 },
-    { name: "shorter requested", timeoutMs: 500, budgetMs: 500 },
-  ])("returns task and thread handles at the $name wait budget", (scenario) =>
+    { name: "default", timeoutMs: undefined, budgetMs: 30_000, wakeFailures: 0 },
+    { name: "capped", timeoutMs: 3_600_000, budgetMs: 45_000, wakeFailures: 2 },
+    { name: "shorter requested", timeoutMs: 500, budgetMs: 500, wakeFailures: 3 },
+    { name: "already upgraded", timeoutMs: 500, budgetMs: 500, wakeFailures: 1 },
+    { name: "wake dispatch defect", timeoutMs: 500, budgetMs: 500, wakeFailures: 1 },
+  ])("handles the $name wait budget and completion wake", (scenario) =>
     Effect.gen(function* () {
       const subscribed = yield* Deferred.make<void>();
       const returned = yield* Deferred.make<void>();
-      const dispatched = yield* Ref.make<ReadonlyArray<unknown>>([]);
+      const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+      const wakeAttempts = yield* Ref.make(0);
       const threadWaitBudgets = yield* Ref.make<ReadonlyArray<number | undefined>>([]);
       const task = {
         id: taskId,
@@ -2046,8 +2052,19 @@ describe("OrchestratorMcpService provider resolution", () => {
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           getThreadRecords: (threadId) =>
-            Effect.succeed(
-              threadId === parentThreadId ? parentProjection([task]) : childProjection,
+            Ref.get(wakeAttempts).pipe(
+              Effect.map((attempts) =>
+                threadId === parentThreadId
+                  ? parentProjection([
+                      {
+                        ...task,
+                        ...(attempts > 0 && scenario.name === "already upgraded"
+                          ? { completionWake: "always" }
+                          : {}),
+                      },
+                    ])
+                  : childProjection,
+              ),
             ),
           getThreadEventSequence: () => Effect.succeed(0),
           delegatedTaskResultPending: () => Effect.succeed(false),
@@ -2062,10 +2079,30 @@ describe("OrchestratorMcpService provider resolution", () => {
             ),
           dispatch: (command) =>
             Ref.update(dispatched, (commands) => [...commands, command]).pipe(
-              Effect.as({
-                sequence: 1,
-                storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
-              } as never),
+              Effect.flatMap(() =>
+                command.type !== "delegated_task.wake-policy"
+                  ? Effect.succeed(false)
+                  : Ref.updateAndGet(wakeAttempts, (attempts) => attempts + 1).pipe(
+                      Effect.map((attempts) => attempts <= scenario.wakeFailures),
+                    ),
+              ),
+              Effect.flatMap((fails) => {
+                if (fails && scenario.name === "wake dispatch defect") {
+                  return Effect.die(new Error("Wake dispatch defect"));
+                }
+                return fails
+                  ? Effect.fail(
+                      new OrchestratorDispatchError({
+                        commandId: command.commandId,
+                        commandType: command.type,
+                        cause: "Temporary projection failure",
+                      }),
+                    )
+                  : Effect.succeed({
+                      sequence: 1,
+                      storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                    } as never);
+              }),
             ),
         }),
         ServerSettings.layerTest(),
@@ -2088,6 +2125,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const waiting = yield* service
           .delegateTask(scope, { task: "Review the change.", mode: "wait", ...budget })
           .pipe(
+            Effect.result,
             Effect.tap(() => Deferred.succeed(returned, undefined)),
             Effect.forkChild,
           );
@@ -2096,8 +2134,31 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.isFalse(yield* Deferred.isDone(returned));
         yield* TestClock.adjust(Duration.millis(1));
         const result = yield* Fiber.join(waiting);
-        assert.include(result, { taskId, childThreadId, status: "running", waitTimedOut: true });
-        assert.include((yield* Ref.get(dispatched)).at(-1), {
+        if (scenario.wakeFailures === 3 || scenario.name === "wake dispatch defect") {
+          assert(Result.isFailure(result));
+          assert.equal(result.failure.code, "orchestration_error");
+          assert.include(result.failure.message, "Could not upgrade the completion wake");
+        } else {
+          assert(Result.isSuccess(result));
+          assert.include(result.success, {
+            taskId,
+            childThreadId,
+            status: "running",
+            waitTimedOut: true,
+          });
+        }
+        const wakeCommands = (yield* Ref.get(dispatched)).filter(
+          (command) => command.type === "delegated_task.wake-policy",
+        );
+        assert.lengthOf(
+          wakeCommands,
+          scenario.wakeFailures === 1 ? 1 : Math.min(3, scenario.wakeFailures + 1),
+        );
+        assert.equal(
+          new Set(wakeCommands.map((command) => command.commandId)).size,
+          wakeCommands.length,
+        );
+        assert.include(wakeCommands.at(-1), {
           type: "delegated_task.wake-policy",
           completionWake: "always",
         });
@@ -4683,6 +4744,16 @@ describe("OrchestratorMcpService provider resolution", () => {
               ],
             },
           },
+          ...(["implementation", "inspector"] as const).map((role) => ({
+            name: `saved ${role} drops unsupported model options`,
+            role,
+            target: {},
+            expected: {
+              instanceId: codexInstanceId,
+              model: "ultracode-model",
+              options: [{ id: "effort", value: "high" }],
+            },
+          })),
         ] as const;
         for (const testCase of cases) {
           const commands: Array<unknown> = [];
@@ -4720,7 +4791,20 @@ describe("OrchestratorMcpService provider resolution", () => {
                   } as never;
                 }),
             }),
-            ServerSettings.layerTest(),
+            ServerSettings.layerTest({
+              agentRoleAssignments: {
+                coder: {
+                  ...inherited,
+                  model: "ultracode-model",
+                  options: [...inherited.options, { id: "effort", value: "high" }],
+                },
+                inspector: {
+                  ...inherited,
+                  model: "ultracode-model",
+                  options: [...inherited.options, { id: "effort", value: "high" }],
+                },
+              },
+            }),
             providerRegistryLayer([
               {
                 ...providerSnapshot({
@@ -4772,6 +4856,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             yield* service.delegateTask(scope, {
               task: "Review the change.",
               target: yield* decodeTarget(testCase.target),
+              ...("role" in testCase ? { role: testCase.role } : {}),
               mode: "async",
               clientRequestId: testCase.name,
             });

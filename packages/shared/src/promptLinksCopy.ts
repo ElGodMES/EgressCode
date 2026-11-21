@@ -31,6 +31,8 @@ function promptLinkErrorMessage(error: PromptLinkError, resolve: MFunctionType):
       return resolve(msg("This link has no prompt."));
     case "unreadable-repository":
       return resolve(msg("This link names a repository Egress Code cannot read."));
+    case "invalid-root":
+      return "This link names a workspace root that is not a full path.";
   }
 }
 

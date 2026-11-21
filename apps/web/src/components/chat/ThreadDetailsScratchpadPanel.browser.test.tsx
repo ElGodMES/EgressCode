@@ -32,10 +32,11 @@ const state = vi.hoisted(() => {
     `C:\\Github\\eccode\\apps\\web\\src\\components\\chat\\ThreadDetailsScratchpadPanel.tsx — ` +
     "x".repeat(280);
   return {
+    olderCursor: null as string | null,
     threadId: "thread-a",
     longTask,
     data: {
-      teamThreadId: "thread-a",
+      teamThreadId: "thread-a" as ThreadId,
       exists: true,
       notes: "",
       checklist: [
@@ -64,9 +65,25 @@ vi.mock(import("~/state/entities"), async (importOriginal) => ({
   useQuietThreadShells: () => [],
 }));
 
+vi.mock(import("~/state/orchestration"), async (importOriginal) => {
+  const original = await importOriginal();
+  return {
+    ...original,
+    orchestrationEnvironment: {
+      ...original.orchestrationEnvironment,
+      threadScratchpad: (
+        args: Parameters<typeof original.orchestrationEnvironment.threadScratchpad>[0],
+      ) => {
+        if (args.input.cursor) state.olderCursor = args.input.cursor;
+        return original.orchestrationEnvironment.threadScratchpad(args);
+      },
+    },
+  };
+});
+
 vi.mock(import("~/state/query"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useEnvironmentQuery: () => ({
+  useEnvironmentQuery: (() => ({
     data: state.data,
     dataUpdatedAt: 0,
     error: state.error,
@@ -74,7 +91,7 @@ vi.mock(import("~/state/query"), async (importOriginal) => ({
     isPending: state.isPending,
     isSuccess: state.data !== null && state.error === null,
     refresh: state.refresh,
-  }),
+  })) as never,
 }));
 
 function narrowContainer() {
@@ -101,6 +118,14 @@ it("loads thread scratchpad via RPC with owners, wrapping, and thread switches",
   state.error = null;
   state.projectFileReads = 0;
   state.refresh.mockClear();
+  state.olderCursor = null;
+  state.data = {
+    ...state.data,
+    notes: "Newest note",
+    truncated: true,
+    totalBytes: 256,
+    nextCursor: "older",
+  };
 
   const composerDraftTarget: ComposerThreadTarget = {
     environmentId,
@@ -135,6 +160,20 @@ it("loads thread scratchpad via RPC with owners, wrapping, and thread switches",
   const longText = rows[3]?.querySelector("span.break-all");
   expect(longText?.className).toContain("break-all");
   expect(longText?.className).not.toMatch(/truncate|line-clamp|ellipsis/);
+
+  await page.getByRole("button", { name: "Scratchpad Show" }).click();
+  await expect.element(page.getByText("Newest note")).toBeVisible();
+  await expect.element(page.getByText("Older notes are available. 256 bytes total.")).toBeVisible();
+  state.data = {
+    ...state.data,
+    notes: "Previous note",
+    truncated: false,
+    nextCursor: null,
+  };
+  await page.getByRole("button", { name: "Load older notes" }).click();
+  expect(state.olderCursor).toBe("older");
+  await expect.element(page.getByText("Previous note")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Show latest notes" })).toBeVisible();
 
   state.threadId = "thread-b";
   state.isPending = true;
@@ -172,5 +211,6 @@ it("loads thread scratchpad via RPC with owners, wrapping, and thread switches",
   expect(mount.container.textContent).toContain("Beta thread only row");
   expect(mount.container.textContent).not.toContain(state.longTask);
   expect(state.projectFileReads).toBe(0);
-  expect(state.refresh).toHaveBeenCalledTimes(1);
+  expect(state.refresh).toHaveBeenCalledTimes(2);
+  expect(mount.container.textContent).not.toContain("Previous note");
 });

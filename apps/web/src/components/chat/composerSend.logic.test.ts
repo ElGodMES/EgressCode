@@ -181,7 +181,6 @@ describe("resolveAgentTeamSend", () => {
     sendWithoutTeam: false,
     isExistingTeam: false,
     multipleModelSelections: null,
-    persistedTeamSelections: null,
     roleAssignments: assignments,
     providerInstanceEntries: entries,
     messageText: "hello",
@@ -236,7 +235,6 @@ describe("resolveAgentTeamSend", () => {
     const resolution = resolveAgentTeamSend({
       ...aloneSend,
       isExistingTeam: true,
-      persistedTeamSelections: selections,
       composerSelection: selections[1]!,
       providerInstanceEntries: limited,
     });
@@ -246,16 +244,15 @@ describe("resolveAgentTeamSend", () => {
     expect(resolution.plan.leadPrompt).toContain("User follow-up request:");
   });
 
-  it("follows a model switch even when the original lead is still ready", () => {
+  it("keeps the configured lead when it can take the turn", () => {
     const resolution = resolveAgentTeamSend({
       ...aloneSend,
       isExistingTeam: true,
-      persistedTeamSelections: selections,
       composerSelection: selections[1]!,
     });
     expect(resolution.kind).toBe("team");
     if (resolution.kind !== "team") return;
-    expect(resolution.plan.selection.model).toBe("gpt-4o");
+    expect(resolution.plan.selection).toEqual(selections[0]);
   });
 
   it("does not swallow an opted-in send when the orchestrator is unavailable", () => {

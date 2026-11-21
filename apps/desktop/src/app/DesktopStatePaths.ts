@@ -1,3 +1,4 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Runs synchronously during pre-ready startup before Effect FileSystem is available.
 import * as NodeFS from "node:fs";
 import * as Option from "effect/Option";
 

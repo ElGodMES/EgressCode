@@ -3,6 +3,45 @@ import { describe, expect, it } from "@effect/vitest";
 import { extractToolActivityPresentation } from "./toolPresentation.ts";
 
 describe("extractToolActivityPresentation", () => {
+  it.each(["mcp__eccode__ec_ws_search", "mcp::eccode::ec_ws_map", "mcp__eccode__ec_checklist"])(
+    "recovers the MCP source from %s and preserves an explicit source",
+    (toolName) => {
+      const item = { type: "dynamic_tool", toolName };
+      expect(extractToolActivityPresentation(item)).toEqual({
+        toolSource: { key: "mcp:eccode", name: "eccode", kind: "integration" },
+      });
+      expect(
+        extractToolActivityPresentation({
+          type: "dynamic_tool",
+          toolName: "Tool",
+          title: toolName,
+        }),
+      ).toEqual({
+        toolSource: { key: "mcp:eccode", name: "eccode", kind: "integration" },
+      });
+      const toolSource = { key: "custom", name: "Custom integration", kind: "integration" };
+      expect(extractToolActivityPresentation({ ...item, toolSource })).toEqual({ toolSource });
+    },
+  );
+
+  it("synthesizes external MCP sources and keeps dotted foreign tool names authoritative", () => {
+    expect(
+      extractToolActivityPresentation({
+        type: "dynamic_tool",
+        toolName: "mcp::weather_api::forecast",
+      }),
+    ).toEqual({
+      toolSource: { key: "mcp:weather_api", name: "weather api", kind: "integration" },
+    });
+    expect(
+      extractToolActivityPresentation({
+        type: "dynamic_tool",
+        toolName: "weather.forecast",
+        title: "mcp__eccode__ec_ws_search",
+      }),
+    ).toEqual({});
+  });
+
   it("recovers computer-use presentation for retained calls without result metadata", () => {
     const item = {
       type: "dynamic_tool",

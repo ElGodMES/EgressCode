@@ -54,16 +54,26 @@ export function resolveTeamSelectionsFromRoleAssignments(
   return selections;
 }
 
+export function hasAgentTeamLeadPreamble(text: string): boolean {
+  return /^[\t ]*You are leading (?:an|this) agent team\./m.test(text);
+}
+
 export function isAgentTeamThread(
   messages: ReadonlyArray<{ readonly text: string }> | undefined,
 ): boolean {
-  if (!messages || messages.length === 0) return false;
-  const first = messages[0];
-  return Boolean(
-    first?.text &&
-    (first.text.includes("You are leading an agent team") ||
-      first.text.includes("You are leading this agent team")),
-  );
+  return hasAgentTeamLeadPreamble(messages?.[0]?.text ?? "");
+}
+
+export function sanitizeModelSelectionOptions(
+  selection: ModelSelection,
+  supportedOptionIds: Iterable<string> | null | undefined,
+): ModelSelection {
+  if (supportedOptionIds == null || selection.options === undefined) return selection;
+  const supported = new Set(supportedOptionIds);
+  const { options, ...target } = selection;
+  const filtered = options.filter((option) => supported.has(option.id));
+  if (filtered.length === 0) return target;
+  return filtered.length === options.length ? selection : { ...target, options: filtered };
 }
 
 export function buildAgentTeamLeadPrompt(input: {

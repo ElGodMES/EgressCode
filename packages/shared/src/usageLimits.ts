@@ -23,23 +23,31 @@ import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
 
+export function parseUsageLimitResetAtMs(resetAt: string | null | undefined): number | null {
+  if (typeof resetAt !== "string" || resetAt === "") return null;
+  const resetAtMs = Date.parse(resetAt);
+  return Number.isFinite(resetAtMs) ? resetAtMs : null;
+}
+
 export function exhaustedUsageWindow(
   provider: ServerProvider | undefined,
   now: number,
   model?: string,
 ) {
   const windows = provider?.usageLimits?.windows ?? [];
-  const exhausted = windows.filter(
-    (window) =>
-      (window.usedPercent ?? 0) >= 100 &&
-      (model === undefined || window.modelIds === undefined || window.modelIds.includes(model)) &&
-      (model === undefined ||
-        window.providerIds === undefined ||
-        window.providerIds.includes(model.split("/")[0] ?? "")) &&
-      (!window.resetsAt ||
-        !Number.isFinite(Date.parse(window.resetsAt)) ||
-        Date.parse(window.resetsAt) > now),
-  );
+  const exhausted = windows.filter((window) => {
+    if (!((window.usedPercent ?? 0) >= 100)) return false;
+    if (model !== undefined && window.modelIds && !window.modelIds.includes(model)) return false;
+    if (
+      model !== undefined &&
+      window.providerIds &&
+      !window.providerIds.includes(model.split("/")[0] ?? "")
+    ) {
+      return false;
+    }
+    const resetsAtMs = parseUsageLimitResetAtMs(window.resetsAt);
+    return resetsAtMs === null || resetsAtMs > now;
+  });
   if (model === undefined) return exhausted[0];
   switch (provider?.driver) {
     case "cursor": {
@@ -124,43 +132,60 @@ const USAGE_LIMIT_ALTERNATE_LIMIT = 6;
 /** Same-account alternates keep the provider session, so they outrank other providers' defaults. */
 const USAGE_LIMIT_SAME_PROVIDER_ALTERNATE_LIMIT = 3;
 
+export function isUsageLimitAlternateEligible(
+  provider: ServerProvider | undefined,
+  model: string,
+  nowMs: number,
+  settings?: ServerSettings,
+  projectId?: ProjectId | null,
+): boolean {
+  return (
+    provider !== undefined &&
+    provider.enabled &&
+    provider.installed &&
+    provider.status !== "disabled" &&
+    isProviderAvailable(provider) &&
+    provider.auth.status === "authenticated" &&
+    (settings === undefined ||
+      resolveProjectProviderInstanceEnabled(settings, projectId ?? null, provider.instanceId)) &&
+    !provider.updateRequiredModels?.some((entry) => entry.slug === model) &&
+    exhaustedUsageWindow(provider, nowMs, model) === undefined
+  );
+}
+
 /**
- * Models a usage-limited run could continue on right now: the configured fallback first, then
- * other unexhausted models on the limited instance, then each other provider's default.
+ * Configured role and global fallbacks outrank other models on the limited instance and other
+ * providers' defaults.
  */
 export function usageLimitAlternateSelections(input: {
   readonly limitedSelection: ModelSelection;
+  readonly roleFallbackSelection?: ModelSelection | null;
   readonly fallbackSelection: ModelSelection | null;
   readonly providers: readonly ServerProvider[];
   readonly now: number;
   readonly settings?: ServerSettings;
   readonly projectId?: ProjectId | null;
 }): readonly UsageLimitAlternateOption[] {
-  const eligible = (provider: ServerProvider | undefined): provider is ServerProvider =>
-    provider !== undefined &&
-    provider.enabled &&
-    provider.installed &&
-    isProviderAvailable(provider) &&
-    provider.auth.status !== "unauthenticated" &&
-    (input.settings === undefined ||
-      resolveProjectProviderInstanceEnabled(
-        input.settings,
-        input.projectId ?? null,
-        provider.instanceId,
-      ));
-  const usableModel = (provider: ServerProvider, slug: string): boolean =>
-    !provider.updateRequiredModels?.some((model) => model.slug === slug) &&
-    exhaustedUsageWindow(provider, input.now, slug) === undefined;
   const alternates: UsageLimitAlternateOption[] = [];
   const seen = new Set([`${input.limitedSelection.instanceId}\0${input.limitedSelection.model}`]);
   const offer = (
     provider: ServerProvider,
     model: ServerProvider["models"][number],
     options?: ModelSelection["options"],
-  ) => {
+  ): boolean => {
     const key = `${provider.instanceId}\0${model.slug}`;
-    if (seen.has(key) || alternates.length >= USAGE_LIMIT_ALTERNATE_LIMIT) return;
-    if (!usableModel(provider, model.slug)) return;
+    if (seen.has(key) || alternates.length >= USAGE_LIMIT_ALTERNATE_LIMIT) return false;
+    if (
+      !isUsageLimitAlternateEligible(
+        provider,
+        model.slug,
+        input.now,
+        input.settings,
+        input.projectId,
+      )
+    ) {
+      return false;
+    }
     seen.add(key);
     const providerName =
       provider.displayName?.trim() || PROVIDER_DISPLAY_NAMES[provider.driver] || provider.driver;
@@ -177,25 +202,26 @@ export function usageLimitAlternateSelections(input: {
         ? `Continue now on ${modelName}.`
         : `Continue now on ${providerName} with ${modelName}.`,
     });
+    return true;
   };
 
-  const fallback = input.providers.find(
-    (entry) => entry.instanceId === input.fallbackSelection?.instanceId,
-  );
-  if (input.fallbackSelection !== null && eligible(fallback)) {
-    const slug = input.fallbackSelection.model;
+  for (const selection of [input.roleFallbackSelection, input.fallbackSelection]) {
+    if (selection == null) continue;
+    const fallback = input.providers.find((entry) => entry.instanceId === selection.instanceId);
+    if (fallback === undefined) continue;
+    const slug = selection.model;
     const catalogModel = fallback.models.find((entry) => entry.slug === slug);
     offer(
       fallback,
       catalogModel ?? { slug, name: slug, isCustom: false, capabilities: null },
-      input.fallbackSelection.options,
+      selection.options,
     );
   }
 
   const limited = input.providers.find(
     (entry) => entry.instanceId === input.limitedSelection.instanceId,
   );
-  if (limited !== undefined && eligible(limited)) {
+  if (limited !== undefined) {
     const catalog = limited.models.filter((model) => !model.isCustom);
     const ordered = [
       ...catalog.filter((model) => model.isDefault === true),
@@ -204,16 +230,13 @@ export function usageLimitAlternateSelections(input: {
     let offered = 0;
     for (const model of ordered) {
       if (offered >= USAGE_LIMIT_SAME_PROVIDER_ALTERNATE_LIMIT) break;
-      const key = `${limited.instanceId}\0${model.slug}`;
-      if (seen.has(key) || !usableModel(limited, model.slug)) continue;
-      offer(limited, model);
-      offered += 1;
+      if (offer(limited, model)) offered += 1;
     }
   }
 
   for (const provider of input.providers) {
     if (alternates.length >= USAGE_LIMIT_ALTERNATE_LIMIT) break;
-    if (provider.instanceId === input.limitedSelection.instanceId || !eligible(provider)) continue;
+    if (provider.instanceId === input.limitedSelection.instanceId) continue;
     const model =
       provider.models.find((entry) => entry.isDefault === true && !entry.isCustom) ??
       provider.models.find((entry) => !entry.isCustom) ??

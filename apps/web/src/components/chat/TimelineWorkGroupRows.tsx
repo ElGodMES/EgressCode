@@ -571,6 +571,7 @@ function LiveActivityRow({
   failed = false,
   active = false,
   shimmer = false,
+  actor,
 }: {
   label: ReactNode;
   iconName?: WorkEntryIconName;
@@ -578,6 +579,7 @@ function LiveActivityRow({
   failed?: boolean;
   active?: boolean;
   shimmer?: boolean;
+  actor?: TurnActor | undefined;
 }) {
   const animated = active && !failed;
   const showShimmer = animated && shimmer;
@@ -593,6 +595,7 @@ function LiveActivityRow({
         failed={failed}
         announceFailure={failed}
         active={animated && !shimmer}
+        actor={actor}
       />
       {showShimmer ? (
         <ActivityShimmerOverlay>
@@ -611,6 +614,7 @@ function LiveActivityContent({
   announceFailure = false,
   active = false,
   highlighted = false,
+  actor,
 }: {
   label: ReactNode;
   iconName: WorkEntryIconName | undefined;
@@ -619,8 +623,10 @@ function LiveActivityContent({
   announceFailure?: boolean;
   active?: boolean;
   highlighted?: boolean;
+  actor?: TurnActor | undefined;
 }) {
   const gt = useGT();
+  const hasActorText = turnActorHasText(actor, { includeEffort: false });
   const showTrailingFailureMark =
     failed && iconName !== undefined && !toolIconAcceptsTint(toolIcon);
 
@@ -647,17 +653,36 @@ function LiveActivityContent({
               muted={!highlighted}
             />
           </span>
+        ) : actor && actor.driverKind !== null ? (
+          <TurnActorIcon actor={actor} />
         ) : null
       }
       label={
-        <span
-          className={cn(
-            "block truncate",
-            highlighted && "text-foreground",
-            active && "live-tool-shine",
-          )}
-        >
-          {label}
+        <span className="flex min-w-0 items-baseline gap-1">
+          {actor && hasActorText ? (
+            <>
+              <TurnActorBadge
+                actor={actor}
+                className="max-w-[45%] shrink"
+                showIcon={false}
+                showEffort={false}
+                includeTooltip={false}
+                tone="active"
+              />
+              <span aria-hidden className="shrink-0 text-muted-foreground">
+                ·
+              </span>
+            </>
+          ) : null}
+          <span
+            className={cn(
+              "block min-w-0 truncate",
+              highlighted && "text-foreground",
+              active && "live-tool-shine",
+            )}
+          >
+            {label}
+          </span>
         </span>
       }
       trailing={
@@ -678,7 +703,7 @@ export function LiveWorkEntryTimelineRow({
   const gt = useGT();
   const m = useMessages();
   const threadTarget = useThreadReadTarget(row.entry, ctx.activeThreadEnvironmentId);
-  const label = liveWorkEntryLabel(row.entry, ctx.workspaceRoot, row.active, m);
+  const label = liveWorkEntryLabel(row.entry, ctx.workspaceRoot, row.active);
   const threadLabel = threadReadLabel(label, row.entry, threadTarget, m);
 
   const item = row.entry.projectedItem?.item;
@@ -687,6 +712,7 @@ export function LiveWorkEntryTimelineRow({
   if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
 
   const failed = workEntryDisplayIndicatesToolFailure(row.entry);
+  const actor = row.active && !row.hideActor ? row.actor : undefined;
   const thoughtLine =
     row.thought && !row.expanded
       ? liveThoughtLine((row.thought.detail ?? "").slice(0, THOUGHT_PREVIEW_SOURCE_MAX_LENGTH))
@@ -695,7 +721,7 @@ export function LiveWorkEntryTimelineRow({
   const activeReasoningStatus =
     row.active &&
     !failed &&
-    row.actor !== undefined &&
+    actor !== undefined &&
     (thoughtIsStatus ||
       (row.entry.itemType === "reasoning" && (row.entry.detail ?? "").trim() === ""));
 
@@ -742,8 +768,8 @@ export function LiveWorkEntryTimelineRow({
           wrapLabel
         />
       ) : null}
-      {activeReasoningStatus && row.actor ? (
-        <LiveActorThinkingRow actor={row.actor} label={gt("Thinking")} active={row.active} />
+      {activeReasoningStatus && actor ? (
+        <LiveActorThinkingRow actor={actor} label={gt("Thinking")} active={row.active} />
       ) : (
         <LiveActivityRow
           label={
@@ -779,6 +805,7 @@ export function LiveWorkEntryTimelineRow({
           toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon}
           failed={failed}
           active={row.active}
+          actor={actor}
         />
       )}
     </button>

@@ -224,7 +224,7 @@ it.effect(
         yield* pinClock;
         yield* Effect.gen(function* () {
           const result = yield* call("ec_lesson_read", {});
-          expect(result).toEqual({ root: realRoot, lessons: [], truncated: false });
+          expect(result).toEqual({ lessons: [], truncated: false });
           expect(yield* fs.exists(path.join(realRoot, ".agents"))).toBe(false);
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
       }),
@@ -258,8 +258,13 @@ it.effect("ec_lesson_add appends under today's UTC date and a read returns it", 
 
         const read = yield* call("ec_lesson_read", {});
         expect(read).toEqual({
-          root: realRoot,
-          lessons: [added!.lesson],
+          lessons: [
+            {
+              id: lessonIdForText(normalized),
+              date: "2026-11-18",
+              text: normalized,
+            },
+          ],
           truncated: false,
         });
 
@@ -305,7 +310,11 @@ it.effect(
           });
 
           const read = yield* call("ec_lesson_read", {});
-          expect(read?.lessons).toEqual([second!.lesson]);
+          const { id, date, text: lessonText } = second!.lesson as LessonEntry;
+          expect(read).toEqual({
+            lessons: [{ id, date, text: lessonText }],
+            truncated: false,
+          });
 
           const onDisk = yield* fs.readFileString(path.join(realRoot, ".agents", "lessons.md"));
           const bullets = onDisk.split("\n").filter((line) => line.startsWith("- "));
@@ -350,8 +359,6 @@ it.effect("ec_lesson_add validates live caller even on an exact duplicate hit", 
             id: lessonIdForText(text),
             date: "2026-11-18",
             text,
-            updatedAt: PINNED_ISO,
-            occurrences: 1,
           },
         ]);
       }).pipe(
@@ -527,15 +534,12 @@ it.effect(
         yield* Effect.gen(function* () {
           const initial = yield* call("ec_lesson_read", {});
           expect(initial).toEqual({
-            root: realRoot,
             truncated: false,
             lessons: [
               {
                 id: "a1b2c3d4",
                 date: "2026-11-10",
                 text: "Legacy lesson without metadata comment",
-                updatedAt: "2026-11-10T00:00:00.000Z",
-                occurrences: 1,
               },
             ],
           });
@@ -583,6 +587,7 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-bounds-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
+        const asReadEntry = ({ id, date, text }: LessonEntry) => ({ id, date, text });
 
         yield* pinClock;
         yield* Effect.gen(function* () {
@@ -603,20 +608,25 @@ it.effect(
             text: first.text,
           }))!.lesson as LessonEntry;
 
+          const slimSecond = asReadEntry(second);
+          const slimThird = asReadEntry(third);
+          const slimFirstBumped = asReadEntry(firstBumped);
+
           // limit=2 selects [third, firstBumped] (newest two by updatedAt), returned oldest-first.
           const limited = yield* call("ec_lesson_read", { limit: 2 });
           expect(limited).toEqual({
-            root: realRoot,
-            lessons: [third, firstBumped],
+            lessons: [slimThird, slimFirstBumped],
             truncated: true,
           });
 
           // Exact UTF-8 JSON byte budget fitting only the two newest entries (including escaping & UTF-8 bytes).
-          const twoNewestBytes = Buffer.byteLength(JSON.stringify([third, firstBumped]), "utf8");
+          const twoNewestBytes = Buffer.byteLength(
+            JSON.stringify([slimThird, slimFirstBumped]),
+            "utf8",
+          );
           const exactFit = yield* call("ec_lesson_read", { maxBytes: twoNewestBytes });
           expect(exactFit).toEqual({
-            root: realRoot,
-            lessons: [third, firstBumped],
+            lessons: [slimThird, slimFirstBumped],
             truncated: true,
           });
           expect(Buffer.byteLength(JSON.stringify(exactFit!.lessons), "utf8")).toBeLessThanOrEqual(
@@ -626,8 +636,7 @@ it.effect(
           // One byte less must drop the older of the two and keep only the single newest complete entry.
           const oneLess = yield* call("ec_lesson_read", { maxBytes: twoNewestBytes - 1 });
           expect(oneLess).toEqual({
-            root: realRoot,
-            lessons: [firstBumped],
+            lessons: [slimFirstBumped],
             truncated: true,
           });
           expect(Buffer.byteLength(JSON.stringify(oneLess!.lessons), "utf8")).toBeLessThanOrEqual(
@@ -636,13 +645,12 @@ it.effect(
 
           // Minimum budget (2 bytes = "[]") returns empty array with truncated: true.
           const minBudget = yield* call("ec_lesson_read", { maxBytes: 2 });
-          expect(minBudget).toEqual({ root: realRoot, lessons: [], truncated: true });
+          expect(minBudget).toEqual({ lessons: [], truncated: true });
 
           // Full read with ample budget returns all 3 in oldest-first updatedAt order with truncated: false.
           const full = yield* call("ec_lesson_read", {});
           expect(full).toEqual({
-            root: realRoot,
-            lessons: [second, third, firstBumped],
+            lessons: [slimSecond, slimThird, slimFirstBumped],
             truncated: false,
           });
 
@@ -658,8 +666,7 @@ it.effect(
           expect(tiedB.updatedAt).toBe(tiedC.updatedAt);
           const tiedPage = yield* call("ec_lesson_read", { limit: 2 });
           expect(tiedPage).toEqual({
-            root: realRoot,
-            lessons: [tiedB, tiedC],
+            lessons: [asReadEntry(tiedB), asReadEntry(tiedC)],
             truncated: true,
           });
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));

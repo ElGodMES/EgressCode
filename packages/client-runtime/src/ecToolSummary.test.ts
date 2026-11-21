@@ -15,6 +15,7 @@ describe("summarizeEcToolCalls", () => {
       { structuredContent: result },
       [{ type: "text", text: json }],
       { content: [{ text: { text: json } }], isError: false },
+      JSON.stringify([{ type: "content", content: { type: "text", text: json } }]),
       json,
     ];
     const calls = outputs.map((output) =>
@@ -52,6 +53,74 @@ describe("summarizeEcToolCalls", () => {
     expect(summarizeEcToolCalls("unlink-pr", [uncounted]).label).toBe("Unlinked pull requests");
   });
 
+  it("tells opened and merged pull requests from found ones and auto-merges", () => {
+    const create = (created: boolean) => completed({ title: "t" }, { number: 1, created });
+    expect(summarizeEcToolCalls("create-pr", [create(true)]).label).toBe("Opened 1 pull request");
+    expect(summarizeEcToolCalls("create-pr", [create(false)]).label).toBe(
+      "Found 1 open pull request",
+    );
+    expect(summarizeEcToolCalls("create-pr", [create(true), create(false)]).label).toBe(
+      "Opened 1 pull request, found 1 open",
+    );
+    const merge = (auto: boolean, state?: string) =>
+      completed({ auto }, state === undefined ? { number: 1 } : { number: 1, state });
+    expect(summarizeEcToolCalls("merge-pr", [merge(false, "merged")]).label).toBe(
+      "Merged 1 pull request",
+    );
+    expect(summarizeEcToolCalls("merge-pr", [merge(false, "open")]).label).toBe(
+      "Queued 1 pull request to merge",
+    );
+    expect(summarizeEcToolCalls("merge-pr", [merge(true, "open")]).label).toBe(
+      "Queued 1 pull request to merge",
+    );
+    expect(summarizeEcToolCalls("merge-pr", [merge(true)]).label).toBe(
+      "Queued 1 pull request to merge",
+    );
+    expect(
+      summarizeEcToolCalls("merge-pr", [merge(true, "merged"), merge(true, "open")]).label,
+    ).toBe("Merged 1 pull request, queued 1");
+    expect(summarizeEcToolCalls("review-pr", [completed({ verdict: "approve" }, {})]).label).toBe(
+      "Reviewed 1 pull request",
+    );
+    expect(summarizeEcToolCalls("read-pr", [completed({ number: 1 }, {})]).label).toBe(
+      "Read 1 pull request",
+    );
+    expect(
+      summarizeEcToolCalls("list-repo-prs", [completed({}, {}), completed({}, {})]).label,
+    ).toBe("Listed pull requests 2 times");
+    expect(summarizeEcToolCalls("update-pr", [completed({ number: 1 }, {})]).label).toBe(
+      "Updated 1 pull request",
+    );
+    expect(summarizeEcToolCalls("respond-pr", [completed({ number: 1 }, {})]).label).toBe(
+      "Responded on pull requests 1 time",
+    );
+  });
+
+  it("counts the checks a CI rerun restarted, and the ones the host refused", () => {
+    const rerun = (...outcomes: boolean[]) =>
+      completed(
+        {},
+        { checks: outcomes.map((outcome, index) => ({ name: `c${index}`, rerun: outcome })) },
+      );
+    expect(summarizeEcToolCalls("ci-rerun", [rerun(true, true)])).toEqual({
+      label: "Re-ran 2 checks",
+      failedCount: 0,
+    });
+    expect(summarizeEcToolCalls("ci-rerun", [rerun(true, false)])).toEqual({
+      label: "Re-ran 1 check, 1 refused",
+      failedCount: 1,
+    });
+    expect(summarizeEcToolCalls("ci-rerun", [rerun(false)])).toEqual({
+      label: "Could not re-run 1 check",
+      failedCount: 1,
+    });
+    expect(summarizeEcToolCalls("ci-rerun", [rerun()]).label).toBe(
+      "Found no failed checks to re-run",
+    );
+    expect(summarizeEcToolCalls("ci-rerun", [completed({}, {})]).label).toBe("Re-ran CI 1 time");
+    expect(summarizeEcToolCalls("ci-logs", [completed({}, {})]).label).toBe("Read CI logs 1 time");
+  });
+
   it("excludes failed and unfinished sends even if the provider reports completed", () => {
     const calls: EcToolSummaryCall[] = [
       completed({ threadId: "success" }, { messageId: "ok", threadId: "success" }),
@@ -60,7 +129,10 @@ describe("summarizeEcToolCalls", () => {
         { isError: true, structuredContent: { threadId: "failed" } },
       ),
       completed({ threadId: "failed" }, [
-        { type: "text", text: JSON.stringify({ _tag: "OrchestratorMcpFailure" }) },
+        {
+          type: "content",
+          content: { type: "text", text: JSON.stringify({ _tag: "OrchestratorMcpFailure" }) },
+        },
       ]),
       { input: { threadId: "cancelled" }, output: undefined, outcome: "unfinished" },
     ];

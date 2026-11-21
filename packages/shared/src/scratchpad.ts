@@ -5,6 +5,12 @@ export const MAX_SCRATCHPAD_READ_LIMIT = 100;
 export const DEFAULT_SCRATCHPAD_READ_MAX_BYTES = 8_192;
 export const MAX_SCRATCHPAD_READ_MAX_BYTES = 32_768;
 
+export const MAX_TEAM_SCRATCHPAD_FILE_BYTES = 1_048_576;
+export const DEFAULT_THREAD_SCRATCHPAD_WS_MAX_BYTES = 32_768;
+export const MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES = 131_072;
+export const DEFAULT_THREAD_SCRATCHPAD_WS_LIMIT = 50;
+export const MAX_THREAD_SCRATCHPAD_WS_LIMIT = 200;
+
 export type ChecklistItemStatus = "pending" | "in_progress" | "completed";
 
 export interface ChecklistItem {

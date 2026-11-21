@@ -59,6 +59,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 
 import * as DeviceService from "../device/DeviceService.ts";
+import * as GitManager from "../git/GitManager.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerConfig from "../config.ts";
@@ -122,6 +123,7 @@ const layerPullRequestsTest = McpHttpServer.layerPullRequestsToolkit.pipe(
       Layer.mock(ProjectService.ProjectService)({}),
       Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
       Layer.mock(PullRequestService.PullRequestService)({}),
+      Layer.mock(GitManager.GitManager)({}),
       Layer.mock(Orchestrator.OrchestratorV2)({}),
       Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
       NodeServices.layer,
@@ -316,6 +318,7 @@ const layerRecordingTools = (calls: Array<unknown>) => {
     ProjectToolkit.tools.ec_project_list,
     ProjectToolkit.tools.ec_project_update,
     ThreadToolkit.tools.ec_queue,
+    ThreadToolkit.tools.ec_thread_transfer,
     PreviewControlsToolkit.tools.ec_preview_list,
     ProjectToolkit.tools.ec_thread_launch,
   );
@@ -336,6 +339,7 @@ const layerRecordingTools = (calls: Array<unknown>) => {
       ec_project_list: record,
       ec_project_update: record,
       ec_queue: record,
+      ec_thread_transfer: record,
       ec_preview_list: record,
       ec_thread_launch: record,
     }),
@@ -709,6 +713,8 @@ it.effect("decodes a JSON-stringified delegate target as the same object", () =>
     for (const invalidTarget of ["{model:", '{"model":42}']) {
       const error = yield* Effect.flip(callTool("delegate_task", { task, target: invalidTarget }));
       expect(error).toBeInstanceOf(McpSchema.InvalidParams);
+      expect(error.message.split("\n").length).toBeLessThanOrEqual(2);
+      expect(error.message).toContain("target");
     }
     expect(calls).toHaveLength(2);
     expect(calls[0]).toEqual({
@@ -721,6 +727,22 @@ it.effect("decodes a JSON-stringified delegate target as the same object", () =>
     expect(calls[1]).toEqual(calls[0]);
   }).pipe(Effect.provide(layerRecordingTools(calls)));
 });
+
+it.effect("reports the field required by the selected thread fork branch", () =>
+  Effect.gen(function* () {
+    const invalid = yield* Effect.flip(
+      callTool("ec_thread_transfer", {
+        action: "fork",
+        sourcePoint: { type: "run", runId: 42 },
+      }),
+    );
+    expect(invalid).toBeInstanceOf(McpSchema.InvalidParams);
+    expect(invalid.message).toContain("sourcePoint.runId:");
+    expect(invalid.message).toContain("got number");
+    expect(invalid.message).not.toContain("checkpointId");
+    expect(invalid.message.split("\n").length).toBeLessThanOrEqual(2);
+  }).pipe(Effect.provide(layerRecordingTools([]))),
+);
 
 it.effect("rejects arguments a tool does not declare instead of dropping them", () => {
   const calls: Array<unknown> = [];
@@ -1246,6 +1268,54 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
       expect((yield* rootsChanged(httpClient, {}, { origin: "https://example.com" })).status).toBe(
         403,
       );
+      expect((yield* rootsChanged(httpClient, {}, { "mcp-method": "tools/list" })).status).toBe(
+        400,
+      );
+      expect(
+        (yield* rootsChanged(
+          httpClient,
+          {
+            method: "notifications/cancelled",
+            params: {
+              _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+              requestId: 9,
+            },
+          },
+          { "mcp-method": "notifications/cancelled" },
+        )).status,
+      ).toBe(202);
+      expect(
+        (yield* rootsChanged(
+          httpClient,
+          {
+            method: "notifications/cancelled",
+            params: {
+              _meta: { "io.modelcontextprotocol/protocolVersion": "2025-06-18" },
+              requestId: 9,
+            },
+          },
+          { "mcp-method": "notifications/cancelled" },
+        )).status,
+      ).toBe(400);
+      expect(
+        (yield* httpClient.post("/mcp", {
+          headers: {
+            accept: "application/json, text/event-stream",
+            "mcp-method": "notifications/roots/list_changed",
+            "mcp-protocol-version": "2026-07-28",
+          },
+          body: HttpBody.text(
+            JSON.stringify([
+              {
+                jsonrpc: "2.0",
+                method: "notifications/roots/list_changed",
+                params: {},
+              },
+            ]),
+            "application/json",
+          ),
+        })).status,
+      ).toBe(400);
 
       const initializeResponse = yield* httpClient.post("/mcp", {
         headers: { accept: "application/json, text/event-stream" },
@@ -1769,95 +1839,126 @@ it.effect("hides tools for links and refuses another environment while the beta 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("lists pull request watch tools only to threads that are not delegated children", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const scopeFor = (
-        token: string,
-        subagent: boolean,
-      ): McpInvocationContext.McpThreadInvocationScope => ({
-        environmentId,
-        requestNamespace: token,
-        thread: {
-          threadId: ThreadId.make(`thread-${token}`),
-          providerSessionId: token,
-          providerInstanceId: ProviderInstanceId.make("codex"),
-          subagent,
-        },
-        client: undefined,
-        capabilities: new Set(["pull-requests"]),
-        issuedAt: 1,
-      });
-      const scopes = new Map([
-        ["parentToken", scopeFor("parentToken", false)],
-        ["childToken", scopeFor("childToken", true)],
-      ]);
-      const serverLayer = McpHttpServer.layerMcpTransport(
-        McpHttpServer.layerPullRequestsToolkit,
-      ).pipe(
-        Layer.provide(ServerSettings.layerTest()),
-        Layer.provide(
-          Layer.mock(McpSessionRegistry.McpSessionRegistry)({
-            resolve: (token) => Effect.succeed(scopes.get(token)),
-          }),
-        ),
-        Layer.provide(
-          Layer.mergeAll(
-            McpToolAccessTestkit.liveThreadsLayer,
-            Layer.mock(ProjectService.ProjectService)({}),
-            Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
-            Layer.mock(PullRequestService.PullRequestService)({}),
-            Layer.mock(Orchestrator.OrchestratorV2)({}),
-            Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
-            NodeServices.layer,
-            NodeCrypto.layer,
-          ),
-        ),
-      );
-      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
-        Layer.build,
-      );
-      const httpClient = yield* HttpClient.HttpClient;
-      const listedTools = (token: string) =>
-        Effect.gen(function* () {
-          const headers = {
-            accept: "application/json, text/event-stream",
-            authorization: `Bearer ${token}`,
-          };
-          const initialize = yield* httpClient.post("/mcp", {
-            headers,
-            body: HttpBody.text(
-              `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
-              "application/json",
-            ),
-          });
-          const listed = yield* httpClient.post("/mcp", {
-            headers: {
-              ...headers,
-              "mcp-session-id": initialize.headers["mcp-session-id"]!,
-              "mcp-protocol-version": "2025-06-18",
-            },
-            body: HttpBody.text(
-              `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
-              "application/json",
-            ),
-          });
-          const body = (yield* listed.json) as {
-            readonly result: { readonly tools: ReadonlyArray<{ readonly name: string }> };
-          };
-          return body.result.tools.map((tool) => tool.name);
+it.effect(
+  "lists watch tools only to threads that are not delegated children, and forge tools only where the project has a forge",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scopeFor = (
+          token: string,
+          subagent: boolean,
+        ): McpInvocationContext.McpThreadInvocationScope => ({
+          environmentId,
+          requestNamespace: token,
+          thread: {
+            threadId: ThreadId.make(`thread-${token}`),
+            providerSessionId: token,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            subagent,
+          },
+          client: undefined,
+          capabilities: new Set(["pull-requests"]),
+          issuedAt: 1,
         });
+        const scopes = new Map([
+          ["parentToken", scopeFor("parentToken", false)],
+          ["childToken", scopeFor("childToken", true)],
+          ["noForgeToken", scopeFor("noForgeToken", false)],
+        ]);
+        const serverLayer = McpHttpServer.layerMcpTransport(
+          McpHttpServer.layerPullRequestsToolkit,
+        ).pipe(
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              resolve: (token) => Effect.succeed(scopes.get(token)),
+            }),
+          ),
+          Layer.provide(
+            Layer.mergeAll(
+              McpToolAccessTestkit.liveThreadsLayer,
+              Layer.mock(ProjectService.ProjectService)({}),
+              Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
+              Layer.mock(PullRequestService.PullRequestService)({
+                servesProject: (projectId) => Effect.succeed(projectId !== "project-noForgeToken"),
+              }),
+              Layer.mock(GitManager.GitManager)({}),
+              Layer.mock(Orchestrator.OrchestratorV2)({}),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadShell: (threadId) =>
+                  Effect.succeed({
+                    projectId: ProjectId.make(threadId.replace("thread-", "project-")),
+                  } as never),
+              }),
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+        yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.build,
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+        const listedTools = (token: string) =>
+          Effect.gen(function* () {
+            const headers = {
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${token}`,
+            };
+            const initialize = yield* httpClient.post("/mcp", {
+              headers,
+              body: HttpBody.text(
+                `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
+                "application/json",
+              ),
+            });
+            const listed = yield* httpClient.post("/mcp", {
+              headers: {
+                ...headers,
+                "mcp-session-id": initialize.headers["mcp-session-id"]!,
+                "mcp-protocol-version": "2025-06-18",
+              },
+              body: HttpBody.text(
+                `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
+                "application/json",
+              ),
+            });
+            const body = (yield* listed.json) as {
+              readonly result: { readonly tools: ReadonlyArray<{ readonly name: string }> };
+            };
+            return body.result.tools.map((tool) => tool.name);
+          });
 
-      const parentTools = yield* listedTools("parentToken");
-      const childTools = yield* listedTools("childToken");
-      expect(parentTools).toEqual(
-        expect.arrayContaining(["link_pull_request", "watch_pull_request", "unwatch_pull_request"]),
-      );
-      expect(childTools).toContain("link_pull_request");
-      expect(childTools).not.toContain("watch_pull_request");
-      expect(childTools).not.toContain("unwatch_pull_request");
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+        const parentTools = yield* listedTools("parentToken");
+        const childTools = yield* listedTools("childToken");
+        expect(parentTools).toEqual(
+          expect.arrayContaining([
+            "link_pull_request",
+            "watch_pull_request",
+            "unwatch_pull_request",
+          ]),
+        );
+        expect(childTools).toContain("link_pull_request");
+        expect(childTools).not.toContain("watch_pull_request");
+        expect(childTools).not.toContain("unwatch_pull_request");
+        expect(parentTools).toEqual(
+          expect.arrayContaining([
+            "pull_request_read",
+            "pull_request_review",
+            "pull_request_merge",
+            "ci_logs",
+            "ci_rerun",
+          ]),
+        );
+        const noForgeTools = yield* listedTools("noForgeToken");
+        expect(noForgeTools).toEqual(
+          expect.arrayContaining(["link_pull_request", "watch_pull_request"]),
+        );
+        expect(
+          noForgeTools.filter((name) => name.startsWith("pull_request_") || name.startsWith("ci_")),
+        ).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect(
@@ -2510,6 +2611,33 @@ it.effect(
           expect(rawText).not.toContain("\\n");
           expect(rawText).toContain('/"([^"\\\\]|\\\\.)*"/g');
 
+          // Unadvertised camelCase/PascalCase aliases remain accepted at runtime (top-level and reads.items)
+          // while unknown-argument errors list only canonical advertised keys.
+          for (const args of [
+            { path: "regex.ts", startLine: 1, endLine: 1, maxLines: 1 },
+            { path: "regex.ts", StartLine: 1, EndLine: 1, MaxLines: 1 },
+            { reads: [{ path: "regex.ts", startLine: 1, EndLine: 1, maxLines: 1 }] },
+          ]) {
+            const aliasRes = yield* callA("tools/call", { name: "ec_ws_read", arguments: args });
+            expect(aliasRes.status).toBe(200);
+            expect(aliasRes.body.error).toBeUndefined();
+            expect(aliasRes.body.result?.isError).toBe(false);
+            expect(aliasRes.body.result?.content?.[0]?.text).toContain("1| ");
+          }
+          const unknownArgRes = yield* callA("tools/call", {
+            name: "ec_ws_read",
+            arguments: { path: "regex.ts", bogusArg: 1 },
+          });
+          expect(unknownArgRes.status).toBe(200);
+          const unknownArgMsg =
+            protocolVersion === "2025-06-18"
+              ? (unknownArgRes.body.error?.message ?? "")
+              : (unknownArgRes.body.result?.content?.[0]?.text ?? "");
+          expect(unknownArgMsg).toContain('Unknown argument "bogusArg"');
+          expect(unknownArgMsg).toContain("start_line");
+          expect(unknownArgMsg).not.toContain("startLine");
+          expect(unknownArgMsg).not.toContain("StartLine");
+
           // Declared OrchestratorMcpFailure: isError true, single plain block `<code>: <message>`, no JSON braces.
           const declaredFailureRes = yield* callA("tools/call", {
             name: "ec_ws_read",
@@ -2612,12 +2740,14 @@ it.effect(
           expect(JSON.stringify(attrs)).not.toContain("regex.ts");
         }
 
-        // Analytics records failed workspace calls (2 declared missing.ts + 2 badArgs + 1 crossRead + 1 deniedReplace = 6) and skips successes.
-        const recordedEvents = yield* Effect.forEach(Array.from({ length: 6 }), () =>
+        // Analytics records failed workspace calls (2 declared missing.ts + 2 unknownArg + 2 badArgs + 1 crossRead + 1 deniedReplace = 8) and skips successes.
+        const recordedEvents = yield* Effect.forEach(Array.from({ length: 8 }), () =>
           Queue.take(analyticsQueue),
         );
         expect(recordedEvents.every((entry) => entry.event === "mcp.tool.invoked")).toBe(true);
         expect(recordedEvents.map((entry) => entry.properties?.tool).sort()).toEqual([
+          "ec_ws_read",
+          "ec_ws_read",
           "ec_ws_read",
           "ec_ws_read",
           "ec_ws_read",

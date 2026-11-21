@@ -1607,7 +1607,7 @@ describe("retained v2 feed presentation", () => {
     { envelope: "structured", output: { structuredContent: { taskId: "a" } } },
     { envelope: "text", output: { content: [{ type: "text", text: '{"taskId":"a"}' }] } },
   ])(
-    "folds matched $envelope delegations without hiding pending, failed or unmatched calls",
+    "folds $envelope and in-flight matches while retaining failed and unmatched calls",
     ({ output }) => {
       const agent = (
         id: string,
@@ -1648,7 +1648,7 @@ describe("retained v2 feed presentation", () => {
         agent("a", 1),
         delegation("matched", 2),
         agent("b", 3),
-        delegation("pending", 4, { status: "running", output: null }),
+        delegation("in-flight", 4, { status: "running", output: null }),
         delegation("unmatched", 5, { output: { taskId: "missing" } }),
         delegation("failed", 6, { status: "failed" }),
         delegation("error-output", 7, { output: { taskId: "a", isError: true } }),
@@ -1665,7 +1665,6 @@ describe("retained v2 feed presentation", () => {
       expect(groups.flat()).toEqual([
         "a",
         "b",
-        "pending",
         "unmatched",
         "failed",
         "error-output",
@@ -2031,7 +2030,8 @@ describe("streamed feed updates", () => {
     type: "dynamic_tool",
     toolName: "eccode.delegate_task",
     input: { task: "Check" },
-    output: { taskId: "child" },
+    status: "running",
+    completedAt: null,
   };
   const lateChild: OrchestrationV2TurnItem = {
     ...item("late-child", 30, runs[0]),

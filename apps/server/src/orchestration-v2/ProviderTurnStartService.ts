@@ -564,7 +564,9 @@ export const layer: Layer.Layer<
         });
       }
       const manualResume =
-        run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
+        run.manualContinuationOfRunId !== undefined &&
+        message.text === "" &&
+        attempt.reason !== "steering_restart";
       const resumeSource = manualResume
         ? unsentManualContinuationSource(run, projection)
         : undefined;

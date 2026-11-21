@@ -1064,7 +1064,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                     if (event.key === " " || event.key === "Enter") {
                       event.preventDefault();
                       event.stopPropagation();
-                      if (!props.teamSendHeader?.disabled) {
+                      if (props.teamSendHeader && !props.teamSendHeader.disabled) {
                         props.teamSendHeader.onToggle();
                       }
                     }

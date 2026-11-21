@@ -1071,6 +1071,16 @@ function appendToolContentText(content: unknown, text: string): unknown[] {
   return next;
 }
 
+function acpMcpToolCallInput(
+  identity: NonNullable<ReturnType<typeof extractMcpToolCallIdentity>>,
+  rawInput: unknown,
+) {
+  if (identity.input !== undefined) return identity.input;
+  if (identity.viaShellFallback) return {};
+  const record = unknownRecord(rawInput);
+  return unknownRecord(record?.arguments) ?? record ?? {};
+}
+
 function acpMcpToolCallOutput(rawOutput: unknown): unknown {
   const record = unknownRecord(rawOutput);
   if (record === undefined) return rawOutput;
@@ -1079,7 +1089,9 @@ function acpMcpToolCallOutput(rawOutput: unknown): unknown {
   const resultOutput = result === undefined ? undefined : mcpToolResultOutput(result);
   const errorMessage = unknownRecord(record.error)?.message;
   if (typeof errorMessage !== "string") {
-    return resultOutput ?? rawOutput;
+    return result?.isError === true || result?.is_error === true
+      ? { isError: true, content: resultOutput }
+      : (resultOutput ?? rawOutput);
   }
   return resultOutput === undefined
     ? { error: errorMessage }
@@ -3344,7 +3356,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               parentItemId: null,
               ordinal,
               status,
-              title: merged.title ?? merged.kind ?? "Tool",
+              title: mcpIdentity === undefined ? (merged.title ?? merged.kind ?? "Tool") : null,
               startedAt,
               completedAt: completedAtForStatus(status, now),
               updatedAt: now,
@@ -3365,8 +3377,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 mcpIdentity === undefined
                   ? (merged.title ?? merged.kind ?? "Tool")
                   : `${mcpIdentity.server}.${mcpIdentity.tool}`,
-              input: merged.data.rawInput ?? null,
-              output: merged.data.rawOutput ?? merged.data.content ?? null,
+              input:
+                mcpIdentity === undefined
+                  ? (merged.data.rawInput ?? null)
+                  : acpMcpToolCallInput(mcpIdentity, merged.data.rawInput),
+              output:
+                mcpIdentity === undefined
+                  ? (merged.data.rawOutput ?? merged.data.content ?? null)
+                  : acpMcpToolCallOutput(merged.data.rawOutput ?? merged.data.content ?? null),
             },
           });
         });
@@ -4406,8 +4424,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
           } else if (mcpIdentity !== undefined) {
             const toolName = `${mcpIdentity.server}.${mcpIdentity.tool}`;
-            const input =
-              mcpIdentity.input ?? unknownRecord(rawInputRecord?.arguments) ?? rawInputRecord ?? {};
+            const input = acpMcpToolCallInput(mcpIdentity, rawInputRecord);
             let output = rawOutput === undefined ? undefined : acpMcpToolCallOutput(rawOutput);
             const isHtmlRender = resolveT3McpToolId(toolName) === HTML_RENDER_TOOL_NAME;
             const isError =

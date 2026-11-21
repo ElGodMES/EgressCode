@@ -1175,6 +1175,7 @@ export const AgentRole = Schema.Struct({
   id: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
   label: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
   prompt: Schema.optionalKey(TrimmedString.check(Schema.isMaxLength(2000))),
+  fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
 });
 export type AgentRole = typeof AgentRole.Type;
 

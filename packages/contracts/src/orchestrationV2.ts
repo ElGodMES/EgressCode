@@ -1299,9 +1299,9 @@ export type OrchestrationV2UsageLimitAlternate = typeof OrchestrationV2UsageLimi
 /** The server asks which model to continue a usage-limited run on, or to wait for its reset. */
 export const OrchestrationV2UsageLimitChoice = Schema.Struct({
   runId: RunId,
-  resetAt: IsoDateTime,
+  resetAt: Schema.NullOr(IsoDateTime),
   limitedModelSelection: ModelSelection,
-  alternates: Schema.NonEmptyArray(OrchestrationV2UsageLimitAlternate),
+  alternates: Schema.Array(OrchestrationV2UsageLimitAlternate),
 });
 export type OrchestrationV2UsageLimitChoice = typeof OrchestrationV2UsageLimitChoice.Type;
 
@@ -3637,7 +3637,7 @@ export const OrchestrationV2Command = Schema.Union([
 export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
-const OrchestrationV2InternalCommand = Schema.Union([
+export const OrchestrationV2InternalCommand = Schema.Union([
   // Guest share commands the server issues after checking T3 Connect and the guest token.
   Schema.Struct({
     type: Schema.Literal("thread.guest-share.open"),
@@ -3875,8 +3875,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     requestId: RuntimeRequestId,
     runId: RunId,
-    resetAt: IsoDateTime,
-    alternates: Schema.NonEmptyArray(OrchestrationV2UsageLimitAlternate),
+    resetAt: Schema.NullOr(IsoDateTime),
+    alternates: Schema.Array(OrchestrationV2UsageLimitAlternate),
   }),
 ]);
 export type OrchestrationV2InternalCommand = typeof OrchestrationV2InternalCommand.Type;
@@ -4042,6 +4042,9 @@ export type OrchestrationV2ThreadFamily = typeof OrchestrationV2ThreadFamily.Typ
 
 export const OrchestrationV2GetThreadScratchpadInput = Schema.Struct({
   threadId: ThreadId,
+  maxBytes: Schema.optionalKey(Schema.Number),
+  limit: Schema.optionalKey(Schema.Number),
+  cursor: Schema.optionalKey(Schema.String),
 });
 export type OrchestrationV2GetThreadScratchpadInput =
   typeof OrchestrationV2GetThreadScratchpadInput.Type;
@@ -4064,6 +4067,9 @@ export const OrchestrationV2ThreadScratchpad = Schema.Struct({
   exists: Schema.Boolean,
   notes: Schema.String,
   checklist: Schema.Array(OrchestrationV2ThreadScratchpadItem),
+  truncated: Schema.optionalKey(Schema.Boolean),
+  totalBytes: Schema.optionalKey(Schema.Number),
+  nextCursor: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type OrchestrationV2ThreadScratchpad = typeof OrchestrationV2ThreadScratchpad.Type;
 

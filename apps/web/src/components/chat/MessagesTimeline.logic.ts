@@ -66,12 +66,13 @@ import {
   type RuntimeRequestId,
   RunId,
   type ThreadId,
+  type OrchestrationV2TurnItem,
   type TurnItemId,
 } from "@egresscode/contracts";
 import type { ThreadRunSummary } from "@egresscode/client-runtime/state/shell";
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
 import { resolveT3McpToolDefinition } from "@egresscode/shared/t3McpToolPresentation";
-import { compactDynamicToolOutput } from "@egresscode/shared/toolOutput";
+import { duplicateDelegateTaskItemIds } from "@egresscode/client-runtime/state/subagent-display";
 import { htmlRenderReferencesEqual, type HtmlRenderReference } from "@egresscode/shared/htmlRender";
 import { mcpAppReferencesEqual, type McpAppReference } from "@egresscode/shared/mcpApp";
 import { dynamicToolTitle } from "@egresscode/shared/toolActivity";
@@ -526,6 +527,7 @@ type MessagesTimelineRowContent =
       active: boolean;
       thought?: WorkLogEntry;
       actor?: TurnActor;
+      hideActor?: true;
     }
   | {
       kind: "working";
@@ -1366,33 +1368,25 @@ function attachTrailingToolGroupsToAssistant(
   return result;
 }
 
-// Hide delegation rows only when task ids identify durable child cards; prompts can repeat.
 function withoutSubagentDelegationRows(entries: ReadonlyArray<TimelineEntry>) {
-  const childrenByRun = new Map<RunId, Set<string>>();
-  for (const entry of entries) {
-    if (entry.kind !== "event" || entry.projectedItem.item.type !== "subagent") continue;
-    const item = entry.projectedItem.item;
-    if (item.origin !== "app_owned" || item.runId === null) continue;
-    const children = childrenByRun.get(item.runId) ?? new Set<string>();
-    children.add(item.subagentId);
-    childrenByRun.set(item.runId, children);
-  }
+  const duplicates = duplicateDelegateTaskItemIds(
+    entries.flatMap<OrchestrationV2TurnItem>((entry) => {
+      if (entry.kind === "event" && entry.projectedItem.item.type === "subagent") {
+        return [entry.projectedItem.item];
+      }
+      if (entry.kind === "work") {
+        const item = entry.entry.projectedItem?.item ?? entry.entry.structuredPayload;
+        if (item?.type === "dynamic_tool" && !workEntryDisplayIndicatesToolFailure(entry.entry))
+          return [item];
+      }
+      return [];
+    }),
+  );
+  if (duplicates.size === 0) return entries;
   return entries.filter((entry) => {
-    if (entry.kind !== "work" || workEntryDisplayIndicatesToolFailure(entry.entry)) return true;
+    if (entry.kind !== "work") return true;
     const item = entry.entry.projectedItem?.item ?? entry.entry.structuredPayload;
-    if (
-      item?.type !== "dynamic_tool" ||
-      item.runId === null ||
-      (item.status !== "running" && item.status !== "completed") ||
-      resolveT3McpToolDefinition(item.toolName)?.summaryAction !== "delegate"
-    )
-      return true;
-    const output = compactDynamicToolOutput(item.output);
-    if (output?.isError) return true;
-    if (output?.taskId !== undefined) {
-      return !childrenByRun.get(item.runId)?.has(output.taskId);
-    }
-    return true;
+    return item === undefined || !duplicates.has(item.id);
   });
 }
 
@@ -2077,6 +2071,8 @@ export function deriveMessagesTimelineRows(input: {
           const groupId = workGroupId(timelineEntry.id);
           const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
           const latestActiveToolEntry = activeInProgressToolEntries.at(-1)!;
+          const liveRunId = latestActiveToolEntry.runId ?? unsettledRunId;
+          const actor = liveRunId === null ? undefined : input.turnActorsByRunId?.get(liveRunId);
           nextRows.push({
             kind: "work-live",
             id: `work-live:${timelineEntry.id}`,
@@ -2086,6 +2082,7 @@ export function deriveMessagesTimelineRows(input: {
             groupId,
             expanded,
             active: true,
+            ...(actor ? { actor } : {}),
           });
           hasActivityRow = true;
           if (expanded) {
@@ -2388,8 +2385,15 @@ export function deriveMessagesTimelineRows(input: {
   const result = attachTrailingToolGroupsToAssistant(
     attachCreatedThreadSummaries(nextRows, timelineEntries, collapsedFoldMemberIds),
   );
+  const liveActorIndex = result.findLastIndex(
+    (row) => row.kind === "work-live" && row.active && row.actor !== undefined,
+  );
   return result.map((row, index) => {
-    if (timelineRowIsWorkLog(row) && timelineRowIsWorkLog(result[index + 1])) {
+    const continuesWorkLog = timelineRowIsWorkLog(row) && timelineRowIsWorkLog(result[index + 1]);
+    if (row.kind === "work-live" && row.actor && index !== liveActorIndex) {
+      return { ...row, hideActor: true, ...(continuesWorkLog ? { continuesWorkLog: true } : {}) };
+    }
+    if (continuesWorkLog) {
       return { ...row, continuesWorkLog: true };
     }
     if (!timelineRowIsOwnUserMessage(row)) return row;
@@ -2864,6 +2868,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.groupId === bw.groupId &&
         a.expanded === bw.expanded &&
         a.active === bw.active &&
+        a.hideActor === bw.hideActor &&
         turnActorsEqual(a.actor, bw.actor) &&
         Equal.equals(a.entry, bw.entry) &&
         Equal.equals(a.groupedEntries, bw.groupedEntries)

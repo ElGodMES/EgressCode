@@ -4095,8 +4095,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     hideCompactToggle={dictationTakesFooter}
                     keepFullHistory={props.keepFullHistory}
                     onToggleKeepFullHistory={props.onToggleKeepFullHistory}
-                    submitLabelOverride={sendToTeamSubmitLabel}
-                    submitTooltipOverride={sendToTeamSubmitLabel}
+                    {...(sendToTeamSubmitLabel !== undefined
+                      ? {
+                          submitLabelOverride: sendToTeamSubmitLabel,
+                          submitTooltipOverride: sendToTeamSubmitLabel,
+                        }
+                      : {})}
                   >
                     {speechInput.available ? (
                       <>

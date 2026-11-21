@@ -606,6 +606,10 @@ export function applyServerSettingsPatch(
     ...(patch.fallbackModelSelection !== undefined
       ? { fallbackModelSelection: patch.fallbackModelSelection }
       : {}),
+    // Clients send the whole map; deepMerge would keep roles they cleared.
+    ...(patch.agentRoleAssignments !== undefined
+      ? { agentRoleAssignments: patch.agentRoleAssignments }
+      : {}),
     ...(patch.speechPostProcessingModelSelection !== undefined
       ? { speechPostProcessingModelSelection: patch.speechPostProcessingModelSelection }
       : {}),

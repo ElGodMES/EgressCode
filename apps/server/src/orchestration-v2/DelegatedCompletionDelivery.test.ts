@@ -937,6 +937,14 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         taskId,
         completionWake: "always",
       });
+      const repeated = yield* orchestrator.dispatch({
+        type: "delegated_task.wake-policy",
+        commandId: CommandId.make("command:delegated-delivery-a1:wake-policy-repeat"),
+        parentThreadId: threadId,
+        taskId,
+        completionWake: "always",
+      });
+      assert.deepEqual(repeated.storedEvents, []);
 
       const projection = yield* orchestrator.getThreadProjection(threadId);
       const task = projection.subagents.find((candidate) => candidate.id === taskId);

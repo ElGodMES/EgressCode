@@ -240,6 +240,7 @@ export const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEn
       childThreadId={childThreadId}
       taskIds={item.source.kind === "delegated_task" ? item.source.taskIds : undefined}
       outcome={item.outcome}
+      historicalDetail={item.detail ?? item.summary ?? null}
       createdAt={props.workEntry.createdAt}
       timestampFormat={ctx.timestampFormat}
       onOpenThread={ctx.onOpenThread}
@@ -409,7 +410,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       ? workEntry.toolLifecycleStatus === "inProgress"
         ? gt("Thinking")
         : gt("Thought")
-      : questionHeading || (displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot, m));
+      : questionHeading || (displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot));
   const answerPreview =
     workEntry.questionAnswer && hasQuestionAnswer(workEntry.questionAnswer)
       ? getQuestionAnswerPreview(workEntry.questionAnswer)
@@ -522,7 +523,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
 
   const activeReasoningActor =
     isReasoning &&
-    expanded &&
+    groupView === null &&
     workEntry.toolLifecycleStatus === "inProgress" &&
     workEntry.runId != null
       ? ctx.turnActorsByRunId?.get(workEntry.runId)
@@ -564,7 +565,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
                   showEffort={false}
                   tone="active"
                   includeTooltip={false}
-                  className="min-w-0 shrink"
+                  className="max-w-[45%] shrink"
                 />
                 <span aria-hidden="true" className="shrink-0 text-muted-foreground/60">
                   ·

@@ -113,3 +113,53 @@ it.each<{ focus: string; control: ReactNode; toggles: boolean }>([
     expect(onToggleOption.mock.calls).toEqual(toggles ? [["question", "Incremental"]] : []);
   },
 );
+
+it("uses contiguous shortcuts and allows dismissal for alternates without a reset", async () => {
+  const onToggleOption = vi.fn();
+  const onDismiss = vi.fn();
+  const usageLimit = {
+    ...prompt,
+    responseCapability: "message",
+    responseMode: "message",
+    dismissible: true,
+    questions: [
+      {
+        id: "usage-limit",
+        header: "Usage limit",
+        question: "Sonnet hit its usage limit. Choose a model to continue:",
+        multiSelect: false,
+        options: [
+          { label: "Haiku", description: "Role fallback", value: "0" },
+          { label: "Luna", description: "Environment fallback", value: "1" },
+        ],
+      },
+    ],
+  } satisfies PendingUserInput;
+  await using screen = await render(
+    <ComposerPendingUserInputPanel
+      pendingUserInputs={[usageLimit]}
+      cwd={undefined}
+      threadRef={threadRef}
+      respondingRequestIds={[]}
+      answers={{}}
+      questionIndex={0}
+      onToggleOption={onToggleOption}
+      onAdvance={vi.fn()}
+      onDismiss={onDismiss}
+    />,
+  );
+
+  await expect.element(screen.getByText("Haiku", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("Luna", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("Wait for reset")).not.toBeInTheDocument();
+  await userEvent.keyboard("3");
+  expect(onToggleOption).not.toHaveBeenCalled();
+  await userEvent.keyboard("1");
+  await userEvent.keyboard("2");
+  expect(onToggleOption.mock.calls).toEqual([
+    ["usage-limit", "0"],
+    ["usage-limit", "1"],
+  ]);
+  await screen.getByLabelText("Dismiss question without answering").click();
+  expect(onDismiss).toHaveBeenCalledWith(usageLimit.requestId);
+});

@@ -48,7 +48,7 @@ describe("parseNewThreadLink", () => {
       value: {
         kind: "new",
         prompt: { text: "Rate me", hiddenCharacters: 0 },
-        repository: { owner: "pingdotgg", name: "eccode" },
+        repository: { owner: "ElGodMES", name: "EgressCode" },
         provider: "codex",
         model: "gpt-5",
         root: null,
@@ -81,7 +81,7 @@ describe("parseNewThreadLink", () => {
         ok: true,
         value: {
           kind: "pull-request",
-          pullRequest: { owner: "pingdotgg", name: "eccode", number: 42 },
+          pullRequest: { owner: "ElGodMES", name: "EgressCode", number: 42 },
           prompt: null,
         },
       });

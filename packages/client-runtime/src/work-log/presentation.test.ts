@@ -2,9 +2,13 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
+import { mFallback } from "gt-i18n";
 
 import {
+  normalizeCompactToolLabel,
   resolveWorkEntryToolPresentation,
+  summarizeToolGroup,
+  toolGroupSummaryKind,
   toolItemForDisplay,
   type WorkLogPresentationEntry,
   workEntryIndicatesToolFailure,
@@ -109,6 +113,54 @@ describe("workEntryIndicatesToolFailure", () => {
 });
 
 describe("resolveWorkEntryToolPresentation", () => {
+  it.each([
+    ["mcp__eccode__ec_ws_search", "ec ws search"],
+    ["mcp::eccode::ec_ws_map complete", "ec ws map"],
+  ])("removes the MCP namespace from the compact label %s", (label, expected) => {
+    expect(normalizeCompactToolLabel(label)).toBe(expected);
+  });
+
+  it("recognizes a persisted checklist name in the tool identity, title, or label", () => {
+    const name = "mcp__eccode__ec_checklist";
+    const item: Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }> = {
+      id: TurnItemId.make("checklist"),
+      threadId: ThreadId.make("thread"),
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: name,
+      startedAt: null,
+      completedAt: null,
+      updatedAt: DateTime.makeUnsafe("2026-09-08T00:00:00.000Z"),
+      type: "dynamic_tool",
+      toolName: "Tool",
+      input: null,
+    };
+    const entries: Array<Parameters<typeof resolveWorkEntryToolPresentation>[0]> = [
+      { label: name },
+      { label: "Tool call", toolTitle: name },
+      { label: "Tool call", toolData: { toolName: name } },
+      { label: "Tool call", structuredPayload: { ...item, toolName: name, title: null } },
+      { label: "Tool call", structuredPayload: item },
+    ];
+    for (const entry of entries) {
+      expect(resolveWorkEntryToolPresentation(entry, "completed")?.displayName).toBe(
+        "Updated the checklist",
+      );
+    }
+    expect(
+      resolveWorkEntryToolPresentation({
+        label: name,
+        structuredPayload: { ...item, toolName: "weather.ec_checklist" },
+      }),
+    ).toBeNull();
+  });
+
   it("shows returned MCP errors as failures even in the live activity row", () => {
     const entry: WorkLogPresentationEntry = {
       id: "clone",
@@ -202,5 +254,189 @@ describe("resolveWorkEntryToolPresentation", () => {
         toolData: { server: "another-server", tool: "preview_click" },
       }),
     ).toBeNull();
+  });
+
+  it("localizes every PR and CI MCP tool row across lifecycle states and host-specific targets", () => {
+    const tools = [
+      [
+        "pull_request_read",
+        "Reading a pull request",
+        "Read a pull request",
+        "Failed to read a pull request",
+      ],
+      [
+        "pull_request_list",
+        "Listing pull requests",
+        "Listed pull requests",
+        "Failed to list pull requests",
+      ],
+      [
+        "pull_request_create",
+        "Opening a pull request",
+        "Opened a pull request",
+        "Failed to open a pull request",
+      ],
+      [
+        "pull_request_update",
+        "Updating a pull request",
+        "Updated a pull request",
+        "Failed to update a pull request",
+      ],
+      [
+        "pull_request_respond",
+        "Responding on a pull request",
+        "Responded on a pull request",
+        "Failed to respond on a pull request",
+      ],
+      [
+        "pull_request_review",
+        "Reviewing a pull request",
+        "Reviewed a pull request",
+        "Failed to review a pull request",
+      ],
+      [
+        "pull_request_merge",
+        "Merging a pull request",
+        "Merged a pull request",
+        "Failed to merge a pull request",
+      ],
+      ["ci_logs", "Reading CI logs", "Read CI logs", "Failed to read CI logs"],
+      ["ci_rerun", "Re-running CI", "Re-ran CI", "Failed to re-run CI"],
+    ] as const;
+
+    for (const [toolName, running, completed, failed] of tools) {
+      let resolvedCalls = 0;
+      const countResolve = (<T extends string | null | undefined>(
+        encodedMsg: T,
+        options?: Parameters<typeof mFallback>[1],
+      ) => {
+        resolvedCalls += 1;
+        return mFallback(encodedMsg, options);
+      }) satisfies typeof mFallback;
+      expect(
+        resolveWorkEntryToolPresentation(
+          { label: `mcp__eccode__${toolName}`, toolLifecycleStatus: "inProgress" },
+          undefined,
+          countResolve,
+        ),
+        toolName,
+      ).toEqual({ displayName: running, icon: "pull-request" });
+      expect(
+        resolveWorkEntryToolPresentation(
+          { label: `eccode.${toolName}`, toolLifecycleStatus: "completed" },
+          undefined,
+          countResolve,
+        )?.displayName,
+        toolName,
+      ).toBe(completed);
+      expect(
+        resolveWorkEntryToolPresentation(
+          { label: `eccode.${toolName}`, toolLifecycleStatus: "failed" },
+          undefined,
+          countResolve,
+        )?.displayName,
+        toolName,
+      ).toBe(failed);
+      expect(resolvedCalls, toolName).toBe(3);
+    }
+
+    const baseDynamicItem: Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }> = {
+      id: TurnItemId.make("pr-item"),
+      threadId: ThreadId.make("thread"),
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: null,
+      startedAt: null,
+      completedAt: null,
+      updatedAt: DateTime.makeUnsafe("2026-09-08T00:00:00.000Z"),
+      type: "dynamic_tool",
+      toolName: "mcp__eccode__pull_request_respond",
+      input: { url: "https://github.com/acme/web/pull/42" },
+    };
+
+    expect(
+      resolveWorkEntryToolPresentation({
+        label: "Tool call",
+        toolLifecycleStatus: "completed",
+        structuredPayload: baseDynamicItem,
+      })?.displayName,
+    ).toBe("Responded on PR #42");
+
+    expect(
+      resolveWorkEntryToolPresentation({
+        label: "eccode.pull_request_merge",
+        toolLifecycleStatus: "completed",
+        toolData: {
+          arguments: { url: "https://gitlab.com/acme/web/-/merge_requests/7", stack: true },
+        },
+      })?.displayName,
+    ).toBe("Merged MR #7");
+
+    expect(
+      resolveWorkEntryToolPresentation({
+        label: "eccode.pull_request_read",
+        toolLifecycleStatus: "inProgress",
+        toolData: { arguments: { number: 19 } },
+      })?.displayName,
+    ).toBe("Reading PR #19");
+
+    // CI tools intentionally keep CI domain prominence rather than collapsing to PR #N.
+    expect(
+      resolveWorkEntryToolPresentation({
+        label: "eccode.ci_logs",
+        toolLifecycleStatus: "inProgress",
+        toolData: { arguments: { number: 42 } },
+      })?.displayName,
+    ).toBe("Reading CI logs");
+    expect(
+      resolveWorkEntryToolPresentation({
+        label: "eccode.ci_rerun",
+        toolLifecycleStatus: "completed",
+        toolData: { arguments: { url: "https://github.com/acme/web/pull/42" } },
+      })?.displayName,
+    ).toBe("Re-ran CI");
+  });
+
+  it("summarizes PR and CI work groups with the pull-request icon and partial-refusal failure state", () => {
+    const entries: WorkLogPresentationEntry[] = [
+      {
+        id: "pr-1",
+        createdAt: "2026-09-19T00:00:00.000Z",
+        tone: "tool",
+        label: "mcp__eccode__pull_request_create",
+        itemType: "dynamic_tool",
+        toolLifecycleStatus: "completed",
+        toolData: { input: { title: "feat: add PR tools" }, output: { number: 12, created: true } },
+      },
+      {
+        id: "ci-1",
+        createdAt: "2026-09-19T00:00:01.000Z",
+        tone: "tool",
+        label: "mcp__eccode__ci_rerun",
+        itemType: "dynamic_tool",
+        toolLifecycleStatus: "completed",
+        toolData: {
+          input: { number: 12 },
+          output: {
+            checks: [
+              { name: "unit", rerun: true },
+              { name: "external", rerun: false },
+            ],
+          },
+        },
+      },
+    ];
+
+    expect(toolGroupSummaryKind(entries)).toBe("pull-request");
+    expect(summarizeToolGroup(entries)).toEqual({
+      summary: "Opened 1 pull request and re-ran 1 check, 1 refused",
+      hasFailure: true,
+    });
   });
 });

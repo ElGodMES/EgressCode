@@ -39,34 +39,49 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* resolveCallerTeamScope();
       if (input.action === "read") {
-        return yield* readTeamScratchpadNotes(scope, {
+        const result = yield* readTeamScratchpadNotes(scope, {
           limit: input.limit,
           tail: input.tail,
           since: input.since,
           author: input.author,
           maxBytes: input.maxBytes,
         });
+        return {
+          byteLength: result.byteLength,
+          revision: result.revision,
+          exists: result.exists,
+          notes: result.notes,
+          truncated: result.truncated,
+        };
       }
 
       yield* requireActiveCaller;
-      return yield* mutateTeamScratchpad(scope, {
+      const result = yield* mutateTeamScratchpad(scope, {
         action: input.action,
         note: input.note,
         author: input.author,
         heading: input.heading,
         expectedRevision: input.expectedRevision,
       });
+      return {
+        byteLength: result.byteLength,
+        revision: result.revision,
+      };
     }),
   ),
   ec_checklist: McpToolAccess.readsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* resolveCallerTeamScope();
       if (input.action === "read") {
-        return yield* readTeamChecklist(scope);
+        const result = yield* readTeamChecklist(scope);
+        return {
+          revision: result.revision,
+          items: result.items,
+        };
       }
 
       yield* requireActiveCaller;
-      return yield* mutateTeamChecklist(scope, {
+      const result = yield* mutateTeamChecklist(scope, {
         action: input.action,
         items: input.items,
         id: input.id,
@@ -76,6 +91,10 @@ const handlers = {
         onlyCompleted: input.onlyCompleted,
         expectedRevision: input.expectedRevision,
       });
+      return {
+        revision: result.revision,
+        items: result.items,
+      };
     }),
   ),
 } satisfies McpToolAccess.Handlers<typeof ScratchpadToolkit.tools>;

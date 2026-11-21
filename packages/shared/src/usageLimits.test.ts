@@ -21,6 +21,8 @@ import {
   collectLimitPools,
   elapsedShare,
   exhaustedUsageWindow,
+  isUsageLimitAlternateEligible,
+  parseUsageLimitResetAtMs,
   paceOf,
   paceRemainingPercent,
   usesChatGptSharing,
@@ -221,6 +223,41 @@ describe("usageLimitAlternateSelections", () => {
     capabilities: null,
   });
 
+  it("rechecks provider and model eligibility against the current snapshot and reset time", () => {
+    const modelId = "gpt-5.4";
+    const candidate = provider({ models: [model(modelId)] });
+    for (const override of [
+      { enabled: false },
+      { installed: false },
+      { status: "disabled" },
+      { auth: { status: "unauthenticated" } },
+      { auth: { status: "unknown" } },
+      { availability: "unavailable" },
+      { updateRequiredModels: [{ slug: modelId, name: modelId, minVersion: "2.0.0" }] },
+    ] satisfies ReadonlyArray<Partial<ServerProvider>>) {
+      expect(isUsageLimitAlternateEligible({ ...candidate, ...override }, modelId, now)).toBe(
+        false,
+      );
+    }
+    expect(isUsageLimitAlternateEligible(undefined, modelId, now)).toBe(false);
+
+    for (const resetAt of [undefined, null, "", " ", "not-a-date"]) {
+      expect(parseUsageLimitResetAtMs(resetAt)).toBeNull();
+    }
+    const resetAt = "2026-09-03T14:00:00.000Z";
+    const resetMs = Date.UTC(2026, 8, 3, 14);
+    expect(parseUsageLimitResetAtMs(resetAt)).toBe(resetMs);
+    const limited = provider({
+      ...candidate,
+      usageLimits: {
+        checkedAt: candidate.checkedAt,
+        windows: [{ ...window, usedPercent: 100, resetsAt: resetAt }],
+      },
+    });
+    expect(isUsageLimitAlternateEligible(limited, modelId, now)).toBe(false);
+    expect(isUsageLimitAlternateEligible(limited, modelId, resetMs)).toBe(true);
+  });
+
   it("prioritizes fallback with preserved options, caps same-instance models at 3, and caps total at 6", () => {
     const projectId = ProjectId.make("project:alt");
     const limitedInstance = ProviderInstanceId.make("opencode");
@@ -289,8 +326,9 @@ describe("usageLimitAlternateSelections", () => {
       }),
     ];
 
-    const alternates = usageLimitAlternateSelections({
-      limitedSelection: { instanceId: limitedInstance, model: "opencode/limited" },
+    const limitedSelection = { instanceId: limitedInstance, model: "opencode/limited" };
+    const alternateInput = {
+      limitedSelection,
       fallbackSelection: {
         instanceId: claudeInstance,
         model: "claude-opus-4-6",
@@ -317,7 +355,8 @@ describe("usageLimitAlternateSelections", () => {
         },
       },
       projectId,
-    });
+    };
+    const alternates = usageLimitAlternateSelections(alternateInput);
 
     expect(alternates).toHaveLength(6);
     expect(alternates[0]).toEqual({
@@ -339,6 +378,38 @@ describe("usageLimitAlternateSelections", () => {
       codexInstance,
     ]);
     expect(alternates.some((alt) => alt.selection.instanceId === disabledInstance)).toBe(false);
+
+    const roleFallbackSelection = {
+      ...alternateInput.fallbackSelection,
+      options: [{ id: "effort", value: "low" }],
+    };
+    const deduplicated = usageLimitAlternateSelections({
+      ...alternateInput,
+      roleFallbackSelection,
+    });
+    expect(deduplicated.map((alternate) => alternate.selection)).toEqual([
+      roleFallbackSelection,
+      ...alternates.slice(1).map((alternate) => alternate.selection),
+    ]);
+    const distinctRoleFallback = { instanceId: codexInstance, model: "gpt-5.4" };
+    expect(
+      usageLimitAlternateSelections({
+        ...alternateInput,
+        roleFallbackSelection: distinctRoleFallback,
+      })
+        .slice(0, 2)
+        .map((alternate) => alternate.selection),
+    ).toEqual([distinctRoleFallback, alternateInput.fallbackSelection]);
+
+    for (const ineligible of [
+      null,
+      limitedSelection,
+      { instanceId: disabledInstance, model: "grok-4" },
+    ]) {
+      expect(
+        usageLimitAlternateSelections({ ...alternateInput, roleFallbackSelection: ineligible }),
+      ).toEqual(alternates);
+    }
   });
 
   it("returns empty when all other providers are exhausted, unauthenticated, unavailable, or update-required", () => {

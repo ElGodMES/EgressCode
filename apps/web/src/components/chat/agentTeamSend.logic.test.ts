@@ -16,6 +16,21 @@ const claudeInstanceId = ProviderInstanceId.make("claude-inst");
 const codexInstanceId = ProviderInstanceId.make("codex-inst");
 const reviewerInstanceId = ProviderInstanceId.make("reviewer-inst");
 
+const reasoningCapabilities = {
+  optionDescriptors: [
+    {
+      id: "reasoningEffort",
+      label: "Reasoning effort",
+      type: "select" as const,
+      options: [
+        { id: "low", label: "Low" },
+        { id: "medium", label: "Medium" },
+        { id: "high", label: "High" },
+      ],
+    },
+  ],
+};
+
 const mockEntries: ReadonlyArray<ProviderInstanceEntry> = [
   {
     instanceId: claudeInstanceId,
@@ -27,7 +42,12 @@ const mockEntries: ReadonlyArray<ProviderInstanceEntry> = [
     isDefault: false,
     status: "ready",
     models: [
-      { slug: "claude-3-7-sonnet", name: "Sonnet 3.7", isCustom: false, capabilities: null },
+      {
+        slug: "claude-3-7-sonnet",
+        name: "Sonnet 3.7",
+        isCustom: false,
+        capabilities: reasoningCapabilities,
+      },
     ],
     snapshot: null as never,
   },
@@ -40,7 +60,9 @@ const mockEntries: ReadonlyArray<ProviderInstanceEntry> = [
     installed: true,
     isDefault: false,
     status: "ready",
-    models: [{ slug: "gpt-4o", name: "GPT-4o", isCustom: false, capabilities: null }],
+    models: [
+      { slug: "gpt-4o", name: "GPT-4o", isCustom: false, capabilities: reasoningCapabilities },
+    ],
     snapshot: null as never,
   },
   {
@@ -52,7 +74,9 @@ const mockEntries: ReadonlyArray<ProviderInstanceEntry> = [
     installed: true,
     isDefault: false,
     status: "ready",
-    models: [{ slug: "o3-mini", name: "o3 Mini", isCustom: false, capabilities: null }],
+    models: [
+      { slug: "o3-mini", name: "o3 Mini", isCustom: false, capabilities: reasoningCapabilities },
+    ],
     snapshot: null as never,
   },
 ];
@@ -141,7 +165,7 @@ describe("Agent Team Send Plan", () => {
     expect(plan?.leadPrompt).toContain("ec_build_hint");
   });
 
-  it("builds compact follow-up delta reminder without re-sending preamble or roster", () => {
+  it("includes the current roster without repeating the initial rules on follow-ups", () => {
     const plan = buildAgentTeamSendPlan({
       selections: mockSelections,
       providerInstanceEntries: mockEntries,
@@ -159,15 +183,13 @@ describe("Agent Team Send Plan", () => {
       "Turn 1 team rules (Rules 1–12) and teammate roster still apply",
     );
     expect(plan?.leadPrompt).toContain("User follow-up request:");
-    expect(plan?.leadPrompt).not.toContain("Teammates:");
-    expect(plan?.leadPrompt).not.toContain("Orchestrator brief");
-    // The Turn 1 preamble (rules + roster) must not be resent.
+    expect(plan?.leadPrompt).toContain("Teammates:");
+    expect(plan?.leadPrompt).toContain("Orchestrator brief");
     expect(plan?.leadPrompt).not.toContain("You are leading an agent team.");
     expect(plan?.leadPrompt).not.toContain("1. Tools & Init");
     expect(plan?.leadPrompt).not.toContain("Execution loop");
     expect(plan?.leadPrompt).not.toContain("Lesson & Skills:");
     expect(plan?.leadPrompt).not.toContain("Build Coordination:");
-    expect(Buffer.byteLength(plan!.leadPrompt, "utf8")).toBeLessThanOrEqual(240);
   });
 
   it("verifies Coder and Inspector default roles and resolves Flash-tier Inspector with low effort", () => {
@@ -421,7 +443,6 @@ describe("Agent Team Send Plan", () => {
       sendWithoutTeam: false,
       isExistingTeam: false,
       multipleModelSelections: null,
-      persistedTeamSelections: null,
       roleAssignments: mockAssignmentRecord,
       roles: mockRoles,
       providerInstanceEntries: mockEntries,
@@ -437,24 +458,46 @@ describe("Agent Team Send Plan", () => {
     expect(resolution.selections).toHaveLength(3);
   });
 
-  it("keeps existing team follow-ups on the compact follow-up plan", () => {
-    const resolution = resolveAgentTeamSend({
+  it("uses the current settings for the dispatched lead and roster on an existing team thread", () => {
+    const input = {
       sendToTeam: false,
       sendWithoutTeam: false,
       isExistingTeam: true,
       multipleModelSelections: null,
-      persistedTeamSelections: mockSelections,
       roleAssignments: mockAssignmentRecord,
       roles: mockRoles,
       providerInstanceEntries: mockEntries,
       messageText: "Now add unit tests for login",
+    };
+    const previous = resolveAgentTeamSend(input);
+    const next = resolveAgentTeamSend({
+      ...input,
+      composerSelection: mockSelections[0]!,
+      roleAssignments: {
+        orchestrator: createModelSelection(codexInstanceId, "gpt-4o", [
+          { id: "reasoningEffort", value: "high" },
+          { id: "unsupported_opt", value: "stale" },
+        ]),
+        coder: createModelSelection(reviewerInstanceId, "o3-mini", [
+          { id: "foreign", value: true },
+        ]),
+      },
+      roles: [{ id: "coder", label: "Implementer", prompt: "Updated brief" }],
     });
 
-    expect(resolution.kind).toBe("team");
-    if (resolution.kind !== "team") return;
-    expect(resolution.plan.leadPrompt).toContain("You are leading this agent team.");
-    expect(resolution.plan.leadPrompt).toContain("User follow-up request:");
-    expect(resolution.selections).toEqual(mockSelections);
+    expect(previous.kind).toBe("team");
+    expect(next.kind).toBe("team");
+    if (previous.kind !== "team" || next.kind !== "team") return;
+    expect(previous.plan.selection).toEqual(mockSelections[0]);
+    expect(next.plan.selection).toEqual(
+      createModelSelection(codexInstanceId, "gpt-4o", [{ id: "reasoningEffort", value: "high" }]),
+    );
+    expect(next.plan.leadPrompt).toContain("User follow-up request:");
+    expect(next.plan.leadPrompt).toContain(
+      'Implementer (Reviewer Prov): providerInstanceId "reviewer-inst", model "o3-mini". Brief: Updated brief',
+    );
+    expect(next.plan.leadPrompt).not.toContain("foreign");
+    expect(next.plan.leadPrompt).not.toContain("unsupported_opt");
   });
 
   it("treats sendToTeam on an existing team thread as an ordinary follow-up", () => {
@@ -463,7 +506,6 @@ describe("Agent Team Send Plan", () => {
       sendWithoutTeam: false,
       isExistingTeam: true,
       multipleModelSelections: null,
-      persistedTeamSelections: mockSelections,
       roleAssignments: mockAssignmentRecord,
       roles: mockRoles,
       providerInstanceEntries: mockEntries,

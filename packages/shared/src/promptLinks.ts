@@ -34,9 +34,34 @@ export type NewThreadLink =
       readonly prompt: LinkedPrompt | null;
     };
 
+export type PromptLinkError =
+  | "missing-prompt"
+  | "prompt-too-long"
+  | "prompt-only-hidden"
+  | "unreadable-repository"
+  | "unreadable-pull-request"
+  | "invalid-root";
+
 export type PromptLinkResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: string };
+
+function defaultPromptLinkError(error: PromptLinkError): string {
+  switch (error) {
+    case "prompt-too-long":
+      return `This prompt is longer than ${PROMPT_LINK_MAX_PROMPT_LENGTH.toLocaleString("en-US")} characters, so Egress Code did not open it.`;
+    case "prompt-only-hidden":
+      return "This prompt had only hidden characters, so it may be malicious. Egress Code did not open it.";
+    case "unreadable-pull-request":
+      return "This link names a pull request Egress Code cannot read.";
+    case "missing-prompt":
+      return "This link has no prompt.";
+    case "unreadable-repository":
+      return "This link names a repository Egress Code cannot read.";
+    case "invalid-root":
+      return "This link names a workspace root that is not a full path.";
+  }
+}
 
 // Hidden characters let models read instructions invisible to the person reviewing the prompt.
 const HIDDEN_CHARACTERS =
@@ -105,21 +130,23 @@ export function promptLinkPullRequestUrl(pullRequest: PromptLinkPullRequest): st
   return `https://github.com/${pullRequest.owner}/${pullRequest.name}/pull/${pullRequest.number}`;
 }
 
-function readPrompt(params: URLSearchParams): PromptLinkResult<LinkedPrompt | null> {
+function readPrompt(
+  params: URLSearchParams,
+  formatError: (error: PromptLinkError) => string = defaultPromptLinkError,
+): PromptLinkResult<LinkedPrompt | null> {
   const raw = params.get("prompt");
   if (raw === null) return { ok: true, value: null };
   if (raw.length > PROMPT_LINK_MAX_PROMPT_LENGTH) {
     return {
       ok: false,
-      error: `This prompt is longer than ${PROMPT_LINK_MAX_PROMPT_LENGTH.toLocaleString("en-US")} characters, so Egress Code did not open it.`,
+      error: formatError("prompt-too-long"),
     };
   }
   const prompt = sanitizeLinkedPrompt(raw);
   if (prompt.text.length === 0 && prompt.hiddenCharacters > 0) {
     return {
       ok: false,
-      error:
-        "This prompt had only hidden characters, so it may be malicious. Egress Code did not open it.",
+      error: formatError("prompt-only-hidden"),
     };
   }
   return { ok: true, value: prompt.text.length > 0 ? prompt : null };
@@ -127,27 +154,30 @@ function readPrompt(params: URLSearchParams): PromptLinkResult<LinkedPrompt | nu
 
 const optionalParam = (params: URLSearchParams, key: string) => params.get(key)?.trim() || null;
 
-export function parseNewThreadLink(search: string): PromptLinkResult<NewThreadLink> {
+export function parseNewThreadLink(
+  search: string,
+  formatError: (error: PromptLinkError) => string = defaultPromptLinkError,
+): PromptLinkResult<NewThreadLink> {
   const params = new URLSearchParams(search);
-  const prompt = readPrompt(params);
+  const prompt = readPrompt(params, formatError);
   if (!prompt.ok) return prompt;
   const pr = params.get("pr");
   if (pr !== null) {
     const pullRequest = parsePromptLinkPullRequest(pr);
     if (pullRequest === null) {
-      return { ok: false, error: "This link names a pull request Egress Code cannot read." };
+      return { ok: false, error: formatError("unreadable-pull-request") };
     }
     return { ok: true, value: { kind: "pull-request", pullRequest, prompt: prompt.value } };
   }
-  if (prompt.value === null) return { ok: false, error: "This link has no prompt." };
+  if (prompt.value === null) return { ok: false, error: formatError("missing-prompt") };
   const repo = params.get("repo");
   const repository = repo === null ? null : parsePromptLinkRepository(repo);
   if (repo !== null && repository === null) {
-    return { ok: false, error: "This link names a repository Egress Code cannot read." };
+    return { ok: false, error: formatError("unreadable-repository") };
   }
   const root = optionalParam(params, "root");
   if (root !== null && !isAbsolutePath(root)) {
-    return { ok: false, error: "This link names a workspace root that is not a full path." };
+    return { ok: false, error: formatError("invalid-root") };
   }
   return {
     ok: true,
@@ -162,8 +192,11 @@ export function parseNewThreadLink(search: string): PromptLinkResult<NewThreadLi
   };
 }
 
-export function parseThreadLinkPrompt(search: string): PromptLinkResult<LinkedPrompt | null> {
-  return readPrompt(new URLSearchParams(search));
+export function parseThreadLinkPrompt(
+  search: string,
+  formatError: (error: PromptLinkError) => string = defaultPromptLinkError,
+): PromptLinkResult<LinkedPrompt | null> {
+  return readPrompt(new URLSearchParams(search), formatError);
 }
 
 export function withoutPromptLinkParams(search: string): string {
@@ -208,13 +241,19 @@ export function promptLinkAppPath(
     const thread = url.host === "threads" ? THREAD_PATH.exec(url.pathname) : null;
     return thread ? `/${thread[1]}/${thread[2]}${url.search}` : null;
   }
-  if (url.origin !== parseUrl(hostedAppUrl)?.origin) return null;
-  if (url.pathname === "/new") return `/new${url.search}`;
+  const hosted = parseUrl(hostedAppUrl);
+  if (!hosted || url.origin !== hosted.origin) return null;
+  const basePath = hosted.pathname.replace(/\/+$/, "");
+  const pathname =
+    basePath && (url.pathname === basePath || url.pathname.startsWith(`${basePath}/`))
+      ? url.pathname.slice(basePath.length) || "/"
+      : url.pathname;
+  if (pathname === "/new") return `/new${url.search}`;
   // The web app's own thread route is a link only with a prompt, so reloading a tab never asks.
-  const thread = url.pathname.startsWith("/threads/")
-    ? THREAD_PATH.exec(url.pathname.slice("/threads".length))
+  const thread = pathname.startsWith("/threads/")
+    ? THREAD_PATH.exec(pathname.slice("/threads".length))
     : url.searchParams.has("prompt")
-      ? THREAD_PATH.exec(url.pathname)
+      ? THREAD_PATH.exec(pathname)
       : null;
   return thread ? `/${thread[1]}/${thread[2]}${url.search}` : null;
 }

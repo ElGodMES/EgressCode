@@ -255,6 +255,9 @@ export function ComposerControlsBar(props: {
   const showTeamFooterChip =
     sendToTeamVisibility === "footer-and-picker" && sendToTeamFooterToggle !== undefined;
   const teamFooterIconOnly = iconOnlyBlockCount > 0;
+  const triggerAriaLabel = sendToTeam
+    ? (sendToTeamFooterToggle?.label ?? teamTriggerLabel)
+    : undefined;
   const composerModelPicker = (
     <ComposerModelPicker
       environmentId={environmentId}
@@ -337,9 +340,7 @@ export function ComposerControlsBar(props: {
       {...(teamTriggerLabel ? { triggerLabel: teamTriggerLabel } : {})}
       {...(teamTriggerTooltip ? { triggerTooltip: teamTriggerTooltip } : {})}
       {...(teamRosterModels ? { rosterModels: teamRosterModels } : {})}
-      {...(sendToTeam
-        ? { triggerAriaLabel: sendToTeamFooterToggle?.label ?? teamTriggerLabel }
-        : {})}
+      {...(triggerAriaLabel !== undefined ? { triggerAriaLabel } : {})}
     />
   );
   return showProviderUnavailable ? (

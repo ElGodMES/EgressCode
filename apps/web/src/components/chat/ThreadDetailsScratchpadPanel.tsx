@@ -1,3 +1,4 @@
+import { msg, T, useGT, useMessages } from "gt-react";
 import type { EnvironmentId, ThreadId } from "@egresscode/contracts";
 import { CheckCircle2Icon, CircleDotIcon, CircleIcon, NotebookTextIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -9,18 +10,14 @@ import { SelectionAddToChatOffer } from "../selection/SelectionAddToChatOffer";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useQuietThreadShells } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
+import { Button } from "../ui/button";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 
-function checklistStatusLabel(status: "pending" | "in_progress" | "completed"): string {
-  switch (status) {
-    case "completed":
-      return "Completed";
-    case "in_progress":
-      return "In progress";
-    default:
-      return "Pending";
-  }
-}
+const CHECKLIST_STATUS_LABEL = {
+  completed: msg("Completed"),
+  in_progress: msg("In progress"),
+  pending: msg("Pending"),
+};
 
 function ThreadDetailsScratchpadPanelContent({
   environmentId,
@@ -31,17 +28,19 @@ function ThreadDetailsScratchpadPanelContent({
   readonly threadId: ThreadId;
   readonly composerDraftTarget: ComposerThreadTarget;
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const panelRef = useRef<HTMLDivElement>(null);
-  const [notesUi, setNotesUi] = useState<{
-    readonly threadId: ThreadId;
-    readonly expanded: boolean;
-  } | null>(null);
-  const notesExpanded = notesUi?.threadId === threadId && notesUi.expanded;
-  const queryAtom = orchestrationEnvironment.threadScratchpad({
-    environmentId,
-    input: { threadId },
-  });
-  const query = useEnvironmentQuery(queryAtom);
+  const [notesExpanded, setNotesExpanded] = useState(false);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const query = useEnvironmentQuery(
+    orchestrationEnvironment.threadScratchpad({ environmentId, input: { threadId } }),
+  );
+  const olderNotesQuery = useEnvironmentQuery(
+    cursor === null
+      ? null
+      : orchestrationEnvironment.threadScratchpad({ environmentId, input: { threadId, cursor } }),
+  );
   const refreshQuery = query.refresh;
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- refetch scratchpad when remounted after workspace/delegate signature change
   useEffect(() => {
@@ -52,10 +51,12 @@ function ThreadDetailsScratchpadPanelContent({
     return (
       <ThreadDetailsSection
         headingId="thread-details-scratchpad-heading"
-        title="Checklist & Scratchpad"
+        title={gt("Checklist & Scratchpad")}
         showHeading={false}
       >
-        <p className="px-2.5 py-1 text-xs text-muted-foreground">Loading checklist…</p>
+        <p className="px-2.5 py-1 text-xs text-muted-foreground">
+          <T>Loading checklist…</T>
+        </p>
       </ThreadDetailsSection>
     );
   }
@@ -64,7 +65,7 @@ function ThreadDetailsScratchpadPanelContent({
     return (
       <ThreadDetailsSection
         headingId="thread-details-scratchpad-heading"
-        title="Checklist & Scratchpad"
+        title={gt("Checklist & Scratchpad")}
         showHeading={false}
       >
         <p className="px-2.5 py-1 text-xs text-destructive">{query.error}</p>
@@ -76,7 +77,11 @@ function ThreadDetailsScratchpadPanelContent({
   if (scratchpad === null) return null;
 
   const checklist = scratchpad.checklist;
-  const notes = scratchpad.notes.trim();
+  const notesPage = cursor === null ? scratchpad : olderNotesQuery.data;
+  const notes = notesPage?.notes.trim() ?? "";
+  const nextCursor = notesPage?.nextCursor ?? null;
+  const totalBytes = notesPage?.totalBytes;
+  const hasMoreNotes = notesPage?.truncated === true || nextCursor !== null;
   const completedCount = checklist.filter((item) => item.status === "completed").length;
   const isEmpty = !scratchpad.exists && checklist.length === 0 && notes.length === 0;
 
@@ -85,7 +90,7 @@ function ThreadDetailsScratchpadPanelContent({
   return (
     <ThreadDetailsSection
       headingId="thread-details-scratchpad-heading"
-      title="Checklist & Scratchpad"
+      title={gt("Checklist & Scratchpad")}
       showHeading={false}
     >
       <div
@@ -112,19 +117,19 @@ function ThreadDetailsScratchpadPanelContent({
         />
         {isEmpty ? (
           <p className="px-2.5 text-xs text-muted-foreground">
-            No checklist or notes for this thread.
+            <T>No checklist or notes for this thread.</T>
           </p>
         ) : null}
 
         {checklist.length > 0 ? (
           <div className="space-y-1">
             <div className="flex items-center justify-between text-xs font-medium text-foreground/90">
-              <span>Checklist</span>
+              <T>Checklist</T>
               <span className="tabular-nums text-muted-foreground">
                 {completedCount}/{checklist.length}
               </span>
             </div>
-            <ul className="space-y-1" aria-label="Thread checklist">
+            <ul className="space-y-1" aria-label={gt("Thread checklist")}>
               {checklist.map((item) => (
                 <li key={item.id} className="flex items-start gap-1.5 text-xs leading-snug">
                   {item.status === "completed" ? (
@@ -147,7 +152,7 @@ function ThreadDetailsScratchpadPanelContent({
                       item.status === "in_progress" && "font-medium text-foreground",
                     )}
                   >
-                    <span className="sr-only">{checklistStatusLabel(item.status)}: </span>
+                    <span className="sr-only">{m(CHECKLIST_STATUS_LABEL[item.status])}: </span>
                     {item.owner ? (
                       <span className="mr-1 inline-block rounded bg-muted px-1 py-0.5 text-3xs font-medium text-muted-foreground">
                         {item.owner}
@@ -161,35 +166,63 @@ function ThreadDetailsScratchpadPanelContent({
           </div>
         ) : null}
 
-        {notes.length > 0 ? (
+        {notes.length > 0 || hasMoreNotes || cursor !== null ? (
           <div className="space-y-1">
             <button
               type="button"
-              onClick={() =>
-                setNotesUi((prev) =>
-                  prev?.threadId === threadId && prev.expanded
-                    ? null
-                    : { threadId, expanded: true },
-                )
-              }
+              onClick={() => setNotesExpanded(!notesExpanded)}
               className="flex w-full items-center justify-between text-left text-xs font-medium text-foreground/90 hover:text-foreground"
               aria-expanded={notesExpanded}
             >
               <span className="flex items-center gap-1">
                 <NotebookTextIcon className="size-3.5 text-muted-foreground" aria-hidden />
-                <span>Scratchpad</span>
+                <T>Scratchpad</T>
               </span>
               <span className="text-2xs text-muted-foreground">
-                {notesExpanded ? "Hide" : "Show"}
+                {notesExpanded ? gt("Hide") : gt("Show")}
               </span>
             </button>
             {notesExpanded ? (
-              <pre
-                data-thread-scratchpad-notes
-                className="max-h-44 overflow-y-auto rounded border border-border/60 bg-muted/30 p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-muted-foreground"
-              >
-                {notes}
-              </pre>
+              <>
+                {cursor !== null && olderNotesQuery.isPending ? (
+                  <p className="text-xs text-muted-foreground" role="status">
+                    <T>Loading notes…</T>
+                  </p>
+                ) : cursor !== null && olderNotesQuery.error ? (
+                  <p className="text-xs text-destructive" role="alert">
+                    {olderNotesQuery.error}
+                  </p>
+                ) : (
+                  <pre
+                    key={cursor}
+                    data-thread-scratchpad-notes
+                    className="max-h-44 overflow-y-auto rounded border border-border/60 bg-muted/30 p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-muted-foreground"
+                  >
+                    {notes}
+                  </pre>
+                )}
+                {hasMoreNotes ? (
+                  <p className="text-xs text-muted-foreground">
+                    {totalBytes === undefined
+                      ? gt("Older notes are available.")
+                      : gt("Older notes are available. {bytes} bytes total.", {
+                          bytes: String(totalBytes),
+                        })}
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap gap-1">
+                  {nextCursor !== null ? (
+                    <Button variant="ghost-muted" size="xs" onClick={() => setCursor(nextCursor)}>
+                      <T>Load older notes</T>
+                    </Button>
+                  ) : null}
+                  {cursor !== null ? (
+                    <Button variant="ghost-muted" size="xs" onClick={() => setCursor(null)}>
+                      <T>Show latest notes</T>
+                    </Button>
+                  ) : null}
+                </div>
+              </>
             ) : null}
           </div>
         ) : null}
@@ -225,7 +258,7 @@ export function ThreadDetailsScratchpadPanel({
     .map((shell) => `${shell.id}:${shell.updatedAt}`)
     .join("|");
 
-  const refreshRevision = `${workspaceMutationId ?? ""}:${childSignature}`;
+  const refreshRevision = `${environmentId}:${threadId}:${workspaceMutationId ?? ""}:${childSignature}`;
 
   return (
     <ThreadDetailsScratchpadPanelContent

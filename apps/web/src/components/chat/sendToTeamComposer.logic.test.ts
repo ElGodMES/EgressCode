@@ -1,6 +1,6 @@
 import { createModelSelection } from "@egresscode/shared/model";
-import { ProviderInstanceId } from "@egresscode/contracts";
-import { describe, expect, it } from "vitest";
+import { ProviderDriverKind, ProviderInstanceId } from "@egresscode/contracts";
+import { describe, expect, it } from "vite-plus/test";
 import {
   formatSendingToTeamStatus,
   formatSendToTeamChipTooltip,
@@ -101,12 +101,14 @@ describe("resolveSendToTeamBlockReason", () => {
   const readyEntry = {
     instanceId: ProviderInstanceId.make("orch"),
     enabled: true,
+    installed: true,
     isAvailable: true,
+    isDefault: true,
     status: "ready" as const,
     models: [{ slug: "m", name: "M", isCustom: false, capabilities: {} }],
-    driverKind: "cursor" as const,
+    driverKind: ProviderDriverKind.make("cursor"),
     displayName: "Cursor",
-    snapshot: null,
+    snapshot: null as never,
   };
 
   it("reports missing orchestrator", () => {

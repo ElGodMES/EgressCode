@@ -1,12 +1,18 @@
 import type {
   ModelSelection,
+  OrchestrationV2TurnItem,
   OrchestrationV2TurnItemStatus,
   OrchestrationV2ThreadShell,
   OrchestrationProjectShell,
   ServerProvider,
+  RunId,
+  TurnItemId,
 } from "@egresscode/contracts";
 import { formatModelSlugName, resolveSelectableModel } from "@egresscode/shared/model";
 import { fileBasename } from "@egresscode/shared/path";
+import { resolveT3McpToolDefinition } from "@egresscode/shared/t3McpToolPresentation";
+import { compactDynamicToolOutput } from "@egresscode/shared/toolOutput";
+import { ecToolResultIndicatesFailure } from "../ecToolSummary.ts";
 import { resolveModelShortName } from "../providerClients.ts";
 import { isTerminalSubagentStatus } from "./subagentRuntime.ts";
 import { mFallback, msg } from "gt-i18n";
@@ -184,10 +190,118 @@ export function subagentCardDetail(detail: string | null | undefined): string | 
   if (!detail || /^Child task ended with status\b/i.test(detail)) return null;
   return (
     detail
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/^[ \t]*(?:>[ \t]*)+/gm, "")
+      .replace(/^[ \t]*(?:`{3,}|~{3,})[^\r\n]*/gm, "")
+      .replace(/^[ \t]*(?:([*_-])[ \t]*)\1(?:[ \t]*\1)+[ \t]*$/gm, "")
+      .replace(/^[ \t]*#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/gm, "$1")
+      .replace(/^[ \t]*(?:(?:[-*+]|\d+[.)]|\[[ xX]\])[ \t]+)+/gm, "")
       .replace(/!?\[([^\]]+)\]\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\)/g, "$1")
-      .replace(/`/g, "")
-      .replace(/^[ \t]*[-*][ \t]+/gm, "")
+      .replace(/!?\[([^\]]+)\]\[[^\]]*\]/g, "$1")
+      .replace(/<(https?:\/\/[^<>\s]+)>/g, "$1")
+      .replace(/<br\s*\/?>/gi, " ")
+      .replace(/<\/?[A-Za-z][\w:-]*(?:\s+[^<>]*?)?\s*\/?>/g, "")
+      .replace(/`+/g, "")
+      .replace(/(\*{1,3}|~~)(?=\S)([^\r\n]*?\S)\1/g, "$2")
+      .replace(/(?<![\p{L}\p{N}_])(_{1,2})(?![\s_])([^\r\n]*?[^_\s])\1(?![\p{L}\p{N}_])/gu, "$2")
       .replace(/\s+/g, " ")
       .trim() || null
   );
+}
+
+type SubagentItem = Extract<OrchestrationV2TurnItem, { readonly type: "subagent" }>;
+const LEAF_INSPECTOR_PREFIX = /^\[\[egresscode:leaf-inspector:v1\]\]\s*/;
+const DELEGATED_PROMPT_PREAMBLE =
+  /^(?:Act as the [^\r\n]+ sub-agent for this task\.|Before editing, call ec_lesson_read\b)/;
+
+function normalizeDelegationText(value: unknown): string {
+  return typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
+}
+
+function matchesDelegationPrompt(prompt: string | null, task: string): boolean {
+  if (prompt === null || task === "") return false;
+  const text = prompt.trim().replace(LEAF_INSPECTOR_PREFIX, "");
+  if (normalizeDelegationText(text) === task) return true;
+  if (!DELEGATED_PROMPT_PREAMBLE.test(text)) return false;
+  let end = task.length;
+  for (const paragraph of text.split(/(?:\r?\n[ \t]*){2,}/).reverse()) {
+    const part = normalizeDelegationText(paragraph);
+    const start = end - part.length;
+    if (start < 0 || !task.startsWith(part, start)) return false;
+    if (start === 0) return true;
+    if (task[start - 1] !== " ") return false;
+    end = start - 1;
+  }
+  return false;
+}
+
+function delegationRequestSuffix(id: unknown): string | null {
+  if (typeof id !== "string" || id === "") return null;
+  return ":delegate-task:" + encodeURIComponent(id.replace(/[\uD800-\uDFFF]/gu, "\uFFFD"));
+}
+
+export function duplicateDelegateTaskItemIds(
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+): ReadonlySet<TurnItemId> {
+  const childrenByRun = new Map<RunId, Map<string, SubagentItem>>();
+  for (const item of items) {
+    if (item.type !== "subagent" || item.origin !== "app_owned" || item.runId === null) continue;
+    let siblings = childrenByRun.get(item.runId);
+    if (siblings === undefined) childrenByRun.set(item.runId, (siblings = new Map()));
+    siblings.set(item.subagentId, item);
+  }
+
+  const duplicates = new Set<TurnItemId>();
+  const inFlight: Array<{
+    id: TurnItemId;
+    input: Record<string, unknown> | undefined;
+    children: Map<string, SubagentItem>;
+  }> = [];
+  for (const item of items) {
+    if (
+      item.type !== "dynamic_tool" ||
+      item.runId === null ||
+      (item.status !== "running" && item.status !== "completed") ||
+      resolveT3McpToolDefinition(item.toolName)?.summaryAction !== "delegate"
+    )
+      continue;
+    const children = childrenByRun.get(item.runId);
+    if (children === undefined) continue;
+    const output = compactDynamicToolOutput(item.output);
+    if (output?.isError || ecToolResultIndicatesFailure(item.output)) continue;
+    if (output?.taskId !== undefined) {
+      if (children.delete(output.taskId)) duplicates.add(item.id);
+    } else if (item.status === "running") {
+      inFlight.push({ id: item.id, input: delegationArguments(item.input), children });
+    }
+  }
+
+  const textMatches = inFlight.filter(({ id, input, children }) => {
+    const suffix = delegationRequestSuffix(input?.clientRequestId);
+    if (suffix === null) return true;
+    const child = Array.from(children.keys()).find((childId) => childId.endsWith(suffix));
+    if (child !== undefined && children.delete(child)) duplicates.add(id);
+    return false;
+  });
+  for (const { id, input, children } of textMatches) {
+    const task = normalizeDelegationText(input?.task);
+    const title = normalizeDelegationText(input?.title);
+    const candidates = Array.from(children.values());
+    const child =
+      candidates.find((child) => matchesDelegationPrompt(child.prompt, task)) ??
+      (title === ""
+        ? undefined
+        : candidates.find((child) => normalizeDelegationText(child.title) === title));
+    if (child !== undefined && children.delete(child.subagentId)) duplicates.add(id);
+  }
+  return duplicates;
+}
+
+function delegationArguments(input: unknown): Record<string, unknown> | undefined {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
+  const record = input as Record<string, unknown>;
+  if (typeof record.toolName !== "string" || !("args" in record)) return record;
+  return typeof record.args === "object" && record.args !== null && !Array.isArray(record.args)
+    ? (record.args as Record<string, unknown>)
+    : undefined;
 }

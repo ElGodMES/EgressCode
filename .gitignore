@@ -54,3 +54,7 @@ node_modules/
 .pnpm-store/
 
 /packages/ssh/.ssh-launcher-test-*/
+lint-web-full.txt
+staged-web.txt
+staged-i18n-errors*.json
+checklist-*.md

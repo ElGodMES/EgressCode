@@ -1315,7 +1315,36 @@ describe("extractMcpToolCallIdentity", () => {
     });
   });
 
-  it("recovers T3 identity from acp-mcp-call fallback commands", () => {
+  it.each([
+    ['/usr/bin/node /srv/t3/bin.ts acp-mcp-call delegate_task {"task":"x"}', { task: "x" }],
+    [
+      'ELECTRON_RUN_AS_NODE=1 node bin.js acp-mcp-call delegate_task \'{\n"task":"x"\n}\'',
+      { task: "x" },
+    ],
+    [
+      'set ELECTRON_RUN_AS_NODE=1 && node bin.js acp-mcp-call delegate_task "{\\"task\\":\\"x\\"}"',
+      { task: "x" },
+    ],
+    [
+      'set ELECTRON_RUN_AS_NODE=1 && node bin.js acp-mcp-call delegate_task "{""task"":""x""}"',
+      { task: "x" },
+    ],
+    [
+      'echo \'{"task":"x"}\' | ELECTRON_RUN_AS_NODE=1 node bin.js acp-mcp-call delegate_task -',
+      { task: "x" },
+    ],
+    [
+      '\'{"task":"x"}\' | & $env:EC_ACP_MCP_NODE bin.js acp-mcp-call delegate_task -',
+      { task: "x" },
+    ],
+    ['node bin.js acp-mcp-call delegate_task - <<\'JSON\'\n{"task":"x"}\nJSON', { task: "x" }],
+    [
+      'cat <<\'JSON\' | node bin.js acp-mcp-call delegate_task -\n{"task":"x"}\nJSON',
+      { task: "x" },
+    ],
+    ['@\'\n{"task":"x"}\n\'@ | & node bin.js acp-mcp-call delegate_task -', { task: "x" }],
+    ["node bin.js acp-mcp-call delegate_task @args.json", undefined],
+  ])("recovers T3 identity from fallback command %s", (command, input) => {
     const toolCall = toolCallFromUpdate({
       sessionUpdate: "tool_call",
       toolCallId: "exec-1",
@@ -1326,11 +1355,14 @@ describe("extractMcpToolCallIdentity", () => {
 
     expect(
       extractMcpToolCallIdentity(toolCall, {
-        embeddedTerminalCommands: [
-          '/usr/bin/node /srv/t3/bin.ts acp-mcp-call delegate_task {"task":"x"}',
-        ],
+        embeddedTerminalCommands: [command],
       }),
-    ).toEqual({ server: "eccode", tool: "delegate_task", input: { task: "x" } });
+    ).toEqual({
+      server: "eccode",
+      tool: "delegate_task",
+      viaShellFallback: true,
+      ...(input === undefined ? {} : { input }),
+    });
   });
 
   it("recovers T3 identity from pi-acp title-only fallback execs", () => {
@@ -1355,6 +1387,7 @@ describe("extractMcpToolCallIdentity", () => {
       server: "eccode",
       tool: "orchestrator_capabilities",
       input: {},
+      viaShellFallback: true,
     });
   });
 
@@ -1522,40 +1555,66 @@ describe("extractMcpToolCallIdentity", () => {
 
   it("recovers T3 identity from goose _meta despite LLM-rewritten titles", () => {
     // goose titles change asynchronously; only _meta.goose.toolCall is stable.
-    const toolCall = toolCallFromUpdate({
-      sessionUpdate: "tool_call",
-      toolCallId: "goose-1",
-      title: "Checking on the delegated task",
-      status: "in_progress",
-      _meta: {
-        goose: {
-          toolCall: { toolName: "t3-code__task_status", extensionName: "eccode" },
-          messageId: "message-1",
+    for (const [toolName, tool] of [
+      ["t3-code__task_status", "task_status"],
+      ["eccode__ec_ws_search", "ec_ws_search"],
+    ] as const) {
+      const toolCall = toolCallFromUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "goose-1",
+        title: "Checking on the delegated task",
+        status: "in_progress",
+        _meta: {
+          goose: {
+            toolCall: { toolName, extensionName: "eccode" },
+            messageId: "message-1",
+          },
         },
-      },
-    });
+      });
 
-    expect(extractMcpToolCallIdentity(toolCall)).toEqual({
-      server: "eccode",
-      tool: "task_status",
-    });
+      expect(extractMcpToolCallIdentity(toolCall), toolName).toEqual({
+        server: "eccode",
+        tool,
+      });
+    }
   });
 
   it("recovers T3 identity from qwen serverId meta regardless of prefix format", () => {
     // qwen-code 0.21.12 serverId asserts MCP origin even when tool prefixes change.
+    for (const [serverId, toolName, tool] of [
+      ["eccode", "mcp::eccode::ec_thread_send", "ec_thread_send"],
+      ["eccode", "mcp__eccode__ec_ws_search", "ec_ws_search"],
+      ["egress_code", "ec_ws_map", "ec_ws_map"],
+      ["eccode", "custom_ec_checklist", "ec_checklist"],
+    ] as const) {
+      const toolCall = toolCallFromUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "qwen-meta-1",
+        kind: "other",
+        title: "unrelated display title",
+        status: "pending",
+        _meta: { toolName, serverId, provenance: "mcp" },
+      });
+
+      expect(extractMcpToolCallIdentity(toolCall), toolName).toEqual({ server: "eccode", tool });
+    }
+  });
+
+  it.each([
+    ["mcp__eccode__ec_ws_search", "eccode", "ec_ws_search"],
+    ['mcp__eccode__ec_ws_search: {"query":"foo"}', "eccode", "ec_ws_search"],
+    ["mcp__eccode__ec_ws_map completed", "eccode", "ec_ws_map"],
+    ["mcp__eccode__ec_checklist complete", "eccode", "ec_checklist"],
+    ["mcp::editor_ec_code_1234abcd::ec_ws_map", "eccode", "ec_ws_map"],
+    ["mcp::weather::get_weather", "weather", "get_weather"],
+  ])("recovers qualified MCP identity from the title %s", (title, server, tool) => {
     const toolCall = toolCallFromUpdate({
       sessionUpdate: "tool_call",
-      toolCallId: "qwen-meta-1",
-      kind: "other",
-      title: "unrelated display title",
-      status: "pending",
-      _meta: { toolName: "mcp::eccode::ec_thread_send", serverId: "eccode", provenance: "mcp" },
+      toolCallId: "qualified-mcp",
+      title,
+      status: "completed",
     });
-
-    expect(extractMcpToolCallIdentity(toolCall)).toEqual({
-      server: "eccode",
-      tool: "ec_thread_send",
-    });
+    expect(extractMcpToolCallIdentity(toolCall)).toEqual({ server, tool });
   });
 
   it.each([

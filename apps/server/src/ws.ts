@@ -2106,7 +2106,7 @@ export const layerWsRpc = (
         [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input) =>
           readOmittableShellRows({ familyOf: input.threadId }, "Failed to load the thread family"),
         [ORCHESTRATION_V2_WS_METHODS.getThreadScratchpad]: (input) =>
-          TeamScratchpadStore.readTeamScratchpad(input.threadId).pipe(
+          TeamScratchpadStore.readTeamScratchpad(input.threadId, input).pipe(
             Effect.mapError(
               (cause) =>
                 new OrchestrationV2GetShellSnapshotError({

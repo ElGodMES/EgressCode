@@ -75,6 +75,15 @@ export type T3McpToolSummaryAction =
   | "link-issue"
   | "unlink-issue"
   | "list-thread-issues"
+  | "read-pr"
+  | "list-repo-prs"
+  | "create-pr"
+  | "update-pr"
+  | "respond-pr"
+  | "merge-pr"
+  | "review-pr"
+  | "ci-logs"
+  | "ci-rerun"
   | "browser"
   | "device"
   | "html-preview"
@@ -100,7 +109,9 @@ function tool(
 // Codex registers "eccode-direct" for T3 tools kept out of Code Mode.
 const EC_MCP_SERVER_ALIASES = new Set([
   "eccode",
+  "ec-code",
   "ec_code",
+  "ec code",
   "eccode-direct",
   "ec_code_direct",
   "egress-code",
@@ -109,10 +120,35 @@ const EC_MCP_SERVER_ALIASES = new Set([
   "egress code",
   "t3-code",
   "t3_code",
+  "t3 code",
   "t3code",
   "t3-code-direct",
   "t3_code_direct",
 ]);
+
+export function isEcMcpServerName(server: string): boolean {
+  return (
+    EC_MCP_SERVER_ALIASES.has(server.toLowerCase()) || /^editor_ec_?code_[0-9a-f]{8}$/i.test(server)
+  );
+}
+
+export function isMcpToolIdentifier(tool: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(tool);
+}
+
+export function parseMcpQualifiedToolName(
+  value: string,
+): { readonly server: string; readonly tool: string; readonly isEcServer: boolean } | null {
+  const prefix = /^mcp(?<separator>__|::)/i.exec(value);
+  const separator = prefix?.groups?.separator;
+  if (!separator) return null;
+  const serverEnd = value.indexOf(separator, 5);
+  if (serverEnd <= 5) return null;
+  const server = value.slice(5, serverEnd);
+  if (!server.trim()) return null;
+  const tool = value.slice(serverEnd + separator.length);
+  return isMcpToolIdentifier(tool) ? { server, tool, isEcServer: isEcMcpServerName(server) } : null;
+}
 
 const EC_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   link_pull_request: tool(
@@ -171,6 +207,39 @@ const EC_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   link_issue: tool(["Link", "Linking", "Linked", "an issue"], "link-issue"),
   unlink_issue: tool(["Unlink", "Unlinking", "Unlinked", "an issue"], "unlink-issue"),
   list_thread_issues: tool(["Check", "Checking", "Checked", "linked issues"], "list-thread-issues"),
+  pull_request_read: tool(["Read", "Reading", "Read", "a pull request"], "read-pr", "pull-request"),
+  pull_request_list: tool(
+    ["List", "Listing", "Listed", "pull requests"],
+    "list-repo-prs",
+    "pull-request",
+  ),
+  pull_request_create: tool(
+    ["Open", "Opening", "Opened", "a pull request"],
+    "create-pr",
+    "pull-request",
+  ),
+  pull_request_update: tool(
+    ["Update", "Updating", "Updated", "a pull request"],
+    "update-pr",
+    "pull-request",
+  ),
+  pull_request_respond: tool(
+    ["Respond", "Responding", "Responded", "on a pull request"],
+    "respond-pr",
+    "pull-request",
+  ),
+  pull_request_review: tool(
+    ["Review", "Reviewing", "Reviewed", "a pull request"],
+    "review-pr",
+    "pull-request",
+  ),
+  ci_logs: tool(["Read", "Reading", "Read", "CI logs"], "ci-logs", "pull-request"),
+  ci_rerun: tool(["Re-run", "Re-running", "Re-ran", "CI"], "ci-rerun", "pull-request"),
+  pull_request_merge: tool(
+    ["Merge", "Merging", "Merged", "a pull request"],
+    "merge-pr",
+    "pull-request",
+  ),
   orchestrator_capabilities: tool(
     ["Get", "Getting", "Got", "orchestration capabilities"],
     "capabilities",
@@ -419,7 +488,7 @@ const EC_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
 
 export const EC_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(EC_MCP_TOOLS));
 
-function normalizeT3McpToolLabel(value: string): string {
+export function normalizeT3McpToolLabel(value: string): string {
   return value.replace(/\s+(?:complete|completed)\s*$/i, "").trim();
 }
 
@@ -442,14 +511,12 @@ function resolveT3McpToolName(value: string): string | null {
 // ACP tool prefixes vary; match loosely but require a known display-name entry.
 function parseT3McpToolName(value: string): string | null {
   const label = normalizeT3McpToolLabel(value);
-  const mcpMatch = /^mcp__(?<server>.+?)__(?<tool>.+)$/i.exec(label);
-  if (mcpMatch?.groups) {
-    const { server, tool } = mcpMatch.groups;
-    return server !== undefined &&
-      tool !== undefined &&
-      EC_MCP_SERVER_ALIASES.has(server.toLowerCase())
-      ? tool
-      : null;
+  const qualified = parseMcpQualifiedToolName(label);
+  if (qualified) return qualified.isEcServer ? qualified.tool : null;
+
+  const dot = label.indexOf(".");
+  if (dot !== -1 && isEcMcpServerName(label.slice(0, dot))) {
+    return label.slice(dot + 1);
   }
 
   const namespaceMatch =

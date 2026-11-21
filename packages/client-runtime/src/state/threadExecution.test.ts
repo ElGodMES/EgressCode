@@ -939,10 +939,15 @@ describe("deriveTurnActorsByRunId", () => {
       providerInstanceId: claudeInstanceId,
       modelSelection: createModelSelection(claudeInstanceId, "claude-opus-4-6"),
     };
+    const wakeupRun = {
+      ...run("run-wakeup", 5, "running"),
+      providerInstanceId: claudeInstanceId,
+      modelSelection: createModelSelection(claudeInstanceId, "claude-opus-4-6"),
+    };
 
     const actors = deriveTurnActorsByRunId(
       {
-        runs: [teamRun, followUpTeamRun, soloRun, quotedRun],
+        runs: [teamRun, followUpTeamRun, soloRun, quotedRun, wakeupRun],
         attempts: [],
         providerTurns: [],
         providerThreads: [],
@@ -975,6 +980,14 @@ describe("deriveTurnActorsByRunId", () => {
             createdBy: "user",
             creationSource: "web",
           },
+          {
+            id: wakeupRun.userMessageId,
+            role: "user",
+            text: "The delegated task finished.",
+            createdBy: "system",
+            creationSource: "server",
+            delegatedCompletion: { parentRunId: followUpTeamRun.id, generation: 1, taskIds: [] },
+          },
         ],
       },
       providers,
@@ -984,6 +997,7 @@ describe("deriveTurnActorsByRunId", () => {
     expect(actors.get(followUpTeamRun.id)?.roleLabel).toBe("Orchestrator");
     expect(actors.get(soloRun.id)?.roleLabel).toBeNull();
     expect(actors.get(quotedRun.id)?.roleLabel).toBeNull();
+    expect(actors.get(wakeupRun.id)?.roleLabel).toBe("Orchestrator");
   });
 
   it("distinguishes delegated child roles even when sharing the same provider and model, and ignores user-authored spoofs", () => {

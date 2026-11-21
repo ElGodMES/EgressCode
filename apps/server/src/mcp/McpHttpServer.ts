@@ -1,6 +1,8 @@
+import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as ErrorReporter from "effect/ErrorReporter";
@@ -12,6 +14,7 @@ import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as SchemaAST from "effect/SchemaAST";
+import * as SchemaIssue from "effect/SchemaIssue";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -38,6 +41,8 @@ import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
@@ -48,7 +53,7 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
-import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { advertisedJsonSchema, UnadvertisedAliases } from "./advertisedJsonSchema.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
@@ -186,6 +191,44 @@ const normalizeMcpHttpResponse = (
     : response;
 };
 
+// The first protocol is the fallback for clients that offer an unknown version.
+const mcpProtocols = [McpProtocol.v2025_06_18, McpProtocol.v2026_07_28] as const;
+
+// Stateless 2026-07-28 rejects undefined client notifications without _meta; acknowledge them per JSON-RPC.
+// Untraced: runs per MCP HTTP request inside the HTTP server span.
+const isUndefinedNotification = Effect.fnUntraced(function* (
+  request: HttpServerRequest.HttpServerRequest,
+) {
+  if (request.method !== "POST") return false;
+  if (request.headers["mcp-session-id"] !== undefined) return false;
+  const contentType = request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+  if (contentType !== "application/json") return false;
+  const version = request.headers["mcp-protocol-version"];
+  const protocol = mcpProtocols.find((candidate) => candidate.protocolVersion === version);
+  if (protocol?.runtime._tag !== "Stateless") return false;
+  const headerMethod = request.headers["mcp-method"];
+  if (
+    headerMethod !== undefined &&
+    (!headerMethod.startsWith("notifications/") ||
+      protocol.clientRpcs.requests.has(headerMethod) ||
+      protocol.clientNotificationRpcs.requests.has(headerMethod))
+  ) {
+    return false;
+  }
+  const body = yield* request.json.pipe(Effect.orElseSucceed(() => undefined));
+  if (!Predicate.isReadonlyObject(body)) return false;
+  const method = body["method"];
+  return (
+    body["jsonrpc"] === "2.0" &&
+    typeof method === "string" &&
+    method.startsWith("notifications/") &&
+    !("id" in body) &&
+    (headerMethod === undefined || headerMethod === method) &&
+    !protocol.clientRpcs.requests.has(method) &&
+    !protocol.clientNotificationRpcs.requests.has(method)
+  );
+});
+
 // Session tokens are `<payload>.<signature>`; registry tokens are a bare base64url secret.
 const looksLikeProviderToken = (token: string) => token.length > 0 && !token.includes(".");
 
@@ -264,6 +307,24 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     Effect.map((settings) => settings.linkedEnvironmentsEnabled),
     Effect.orElseSucceed(() => false),
   );
+  const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
+  const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  // Every request reads it, and a remote added mid-thread shows the tools within a minute.
+  const forgeOfThread = yield* Cache.make({
+    capacity: 1_000,
+    timeToLive: Duration.minutes(1),
+    lookup: (threadId: ThreadId): Effect.Effect<boolean | undefined> =>
+      Option.isNone(pullRequests) || Option.isNone(projections)
+        ? Effect.undefined
+        : projections.value.getThreadShell(threadId).pipe(
+            Effect.flatMap((thread) =>
+              thread === null
+                ? Effect.undefined
+                : pullRequests.value.servesProject(thread.projectId),
+            ),
+            Effect.orElseSucceed(() => undefined),
+          ),
+  });
   const authenticateRequest = Effect.fn("McpHttpServer.authenticateRequest")(function* (
     request: HttpServerRequest.HttpServerRequest,
   ) {
@@ -297,7 +358,11 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const linkedEnvironments = yield* linksEnabled;
     if (limited.client?.linked === true && !linkedEnvironments) return linkedEnvironmentsOff;
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
-    return { ...limited, linkedEnvironments, origin };
+    const forge =
+      limited.thread === undefined
+        ? undefined
+        : yield* Cache.get(forgeOfThread, limited.thread.threadId);
+    return { ...limited, linkedEnvironments, origin, ...(forge === undefined ? {} : { forge }) };
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
   return Effect.fnUntraced(function* (httpEffect) {
@@ -306,6 +371,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+    if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
       Effect.map(normalizeMcpHttpResponse),
@@ -544,8 +610,12 @@ const MAX_ARGUMENT_NAME_CHARS = 64;
  */
 const advertisedArgumentsOnly = (tool: Tool.Any) => {
   const { properties } = advertisedJsonSchema(tool);
-  const accepted = new Set(Predicate.isObject(properties) ? Object.keys(properties) : []);
-  const acceptedText = [...accepted].join(", ") || "none";
+  const advertised = Predicate.isObject(properties) ? Object.keys(properties) : [];
+  const accepted = new Set([
+    ...advertised,
+    ...(Context.getOrUndefined(tool.annotations, UnadvertisedAliases) ?? []),
+  ]);
+  const acceptedText = advertised.join(", ") || "none";
   return Schema.Record(Schema.String, Schema.Unknown).check(
     Schema.makeFilter((input) => {
       const unknown = Object.keys(input).filter((key) => !accepted.has(key));
@@ -560,23 +630,103 @@ const advertisedArgumentsOnly = (tool: Tool.Any) => {
   );
 };
 
+const advertisedParameterCodec = (tool: Tool.Any) =>
+  advertisedArgumentsOnly(tool).pipe(Schema.decodeTo(Schema.toCodecJson(tool.parametersSchema)));
+
 /** Decode with the advertised JSON codec, which permits null for optional fields that the raw schema rejects. */
 const decodeAsAdvertised = <Tools extends Record<string, Tool.Any>>(
   toolkit: Toolkit.Toolkit<Tools>,
 ): Toolkit.Toolkit<Tools> =>
   Toolkit.make(
     ...Object.values(toolkit.tools).map((tool) =>
-      tool.setParameters(
-        advertisedArgumentsOnly(tool).pipe(
-          Schema.decodeTo(Schema.toCodecJson(tool.parametersSchema)),
-        ),
-      ),
+      tool.setParameters(advertisedParameterCodec(tool)),
     ),
   ) as unknown as Toolkit.Toolkit<Tools>;
 
-const parameterValidationMessage = (error: unknown) =>
+const formatParameterIssues = SchemaIssue.makeFormatterStandardSchemaV1();
+const discriminantKeys = new Set(["action", "kind", "mode", "type"]);
+
+function conciseParameterIssues(
+  issue: SchemaIssue.Issue,
+  input: unknown,
+  path: ReadonlyArray<PropertyKey> = [],
+): ReadonlyArray<string> {
+  if (issue._tag === "Encoding") return conciseParameterIssues(issue.issue, input, path);
+  if (issue._tag === "AnyOf" && issue.issues.length > 0) {
+    const branch = issue.issues.find((candidate) =>
+      formatParameterIssues(candidate).issues.every(({ path }) => {
+        const key = path?.[0];
+        return (
+          typeof key !== "string" ||
+          !discriminantKeys.has(key) ||
+          !Predicate.isObject(input) ||
+          !(key in input)
+        );
+      }),
+    );
+    return conciseParameterIssues(branch ?? issue.issues[0]!, input, path);
+  }
+  if (issue._tag === "Composite") {
+    return issue.issues.flatMap((child) => conciseParameterIssues(child, input, path)).slice(0, 2);
+  }
+  if (issue._tag === "Pointer") {
+    let value = input;
+    for (const key of issue.path) {
+      value =
+        Predicate.isObject(value) && Object.hasOwn(value, key)
+          ? Reflect.get(value, key)
+          : undefined;
+    }
+    return conciseParameterIssues(issue.issue, value, [...path, ...issue.path]);
+  }
+  const message =
+    issue._tag === "InvalidType" && issue.ast._tag === "Objects"
+      ? "Expected an object"
+      : issue._tag === "InvalidType" && issue.ast._tag === "Arrays"
+        ? "Expected an array"
+        : (formatParameterIssues(issue).issues[0]?.message ?? "Invalid value");
+  const received = input === null ? "null" : Array.isArray(input) ? "array" : typeof input;
+  const location =
+    path.length === 0
+      ? ""
+      : `${cutText(
+          path
+            .map(String)
+            .join(".")
+            .replace(/[\r\n]+/g, " "),
+          128,
+        )}: `;
+  return [
+    location +
+      cutText(message.replace(/\s*\r?\n\s*/g, " "), 240) +
+      (issue._tag === "InvalidType" ? `, got ${received}` : ""),
+  ];
+}
+
+const conciseInvalidParams = (tool: Tool.Any, payload: unknown, fallback: string) => {
+  const codec = advertisedParameterCodec(tool);
+  const result = Schema.decodeResult(codec as unknown as Schema.ConstraintDecoder<unknown>)(
+    payload ?? {},
+    {
+      errors: "all",
+    },
+  );
+  if (Result.isSuccess(result)) {
+    return new McpSchema.InvalidParams({
+      message: cutText(fallback.split(/\r?\n/, 2).join("\n"), 320),
+    });
+  }
+  const details = conciseParameterIssues(result.failure.issue, payload ?? {}).join("\n");
+  return new McpSchema.InvalidParams({
+    message: `Invalid parameters for tool '${tool.name}': ${details}`,
+  });
+};
+
+const parameterValidationMessage = (error: unknown, tool?: Tool.Any, payload?: unknown) =>
   AiError.isAiError(error) && error.reason._tag === "ToolParameterValidationError"
-    ? error.reason.message
+    ? tool === undefined
+      ? cutText(error.reason.message.split(/\r?\n/, 2).join("\n"), 320)
+      : conciseInvalidParams(tool, payload, error.reason.message).message
     : undefined;
 
 const isPreviewAutomationError = Schema.is(PreviewAutomationError);
@@ -1223,6 +1373,16 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
                 ...options.tool,
                 inputSchema: advertisedJsonSchema(tool),
               }),
+              handle: (payload) =>
+                options
+                  .handle(payload)
+                  .pipe(
+                    Effect.mapError((error) =>
+                      isInvalidParams(error)
+                        ? conciseInvalidParams(tool, payload, error.message)
+                        : error,
+                    ),
+                  ),
             },
       );
     }),
@@ -1383,7 +1543,11 @@ const internalToolError = (cause: Cause.Cause<unknown>) => {
 
 const isInvalidParams = Schema.is(McpSchema.InvalidParams);
 
-const handlePlainTextToolCause = (cause: Cause.Cause<unknown>) => {
+const handlePlainTextToolCause = (
+  cause: Cause.Cause<unknown>,
+  tool: Tool.Any,
+  payload: unknown,
+) => {
   const failure = Cause.findFail(cause);
   if (Result.isSuccess(failure) && !Cause.hasDies(cause)) {
     const error = failure.success.error;
@@ -1391,7 +1555,7 @@ const handlePlainTextToolCause = (cause: Cause.Cause<unknown>) => {
       return Effect.fail(error);
     }
     const origin = Context.get(Cause.reasonAnnotations(failure.success), Toolkit.FailureOrigin);
-    const validationMessage = parameterValidationMessage(error);
+    const validationMessage = parameterValidationMessage(error, tool, payload);
     if (origin === "parameters" && validationMessage !== undefined) {
       return Effect.fail(new McpSchema.InvalidParams({ message: validationMessage }));
     }
@@ -1483,7 +1647,11 @@ const registerWorkspaceToolkit = Effect.fn("McpHttpServer.registerWorkspaceToolk
                       plainTextToolResult(`${result.result.code}: ${result.result.message}`, true),
                     );
                   }
-                  const validationMessage = parameterValidationMessage(result.result);
+                  const validationMessage = parameterValidationMessage(
+                    result.result,
+                    tool,
+                    payload,
+                  );
                   if (result.failureOrigin === "parameters" && validationMessage !== undefined) {
                     return Effect.fail(new McpSchema.InvalidParams({ message: validationMessage }));
                   }
@@ -1500,7 +1668,7 @@ const registerWorkspaceToolkit = Effect.fn("McpHttpServer.registerWorkspaceToolk
                 return Effect.succeed(plainTextToolResult(result.result));
               },
             ),
-            Effect.catchCause(handlePlainTextToolCause),
+            Effect.catchCause((cause) => handlePlainTextToolCause(cause, tool, payload)),
           );
         }),
     });
@@ -1546,8 +1714,7 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
     name: "Egress Code",
     version: packageJson.version,
     path: MCP_HTTP_PATH,
-    // The first protocol is the fallback for clients that offer an unknown version.
-    protocols: [McpProtocol.v2025_06_18, McpProtocol.v2026_07_28],
+    protocols: mcpProtocols,
     allowSessionTermination: true,
     registrations,
   }).pipe(Layer.provide(layerMcpAuthMiddleware));

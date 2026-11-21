@@ -5,6 +5,7 @@ import {
   mcpToolResultOutput,
   toolOutputImageBlocks,
   toolOutputImages,
+  unwrapAcpToolContentText,
 } from "@egresscode/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 
@@ -24,7 +25,7 @@ function textFromBlocks(
   imageBlocks: ReadonlyArray<unknown>,
 ): string | null {
   if (depth > MAX_TEXT_BLOCK_DEPTH) return null;
-  if (typeof value === "string") return value;
+  if (typeof value === "string") return unwrapAcpToolContentText(value) ?? value;
   if (Array.isArray(value)) {
     const parts = value.map((block) => textFromBlocks(block, depth + 1, imageBlocks));
     return parts.every((part) => part !== null)
@@ -32,7 +33,10 @@ function textFromBlocks(
       : null;
   }
   if (!isRecord(value)) return null;
-  if (value.type === "text" && typeof value.text === "string") return value.text;
+  if (value.type === "content") return textFromBlocks(value.content, depth + 1, imageBlocks);
+  if (value.type === "text" && typeof value.text === "string") {
+    return unwrapAcpToolContentText(value.text) ?? value.text;
+  }
   if (value.type === "image") return imageBlocks.includes(value) ? "" : "[image]";
   if (value.type === "resource_link" && typeof value.uri === "string") return value.uri;
   if (value.type === "resource" && isRecord(value.resource)) {
@@ -275,7 +279,11 @@ export function turnItemHasDetail(item: OrchestrationV2TurnItem): boolean {
     case "web_search":
       return (item.results?.length ?? 0) > 0 || (item.patterns?.length ?? 0) > 0;
     case "dynamic_tool":
-      return item.outputOmitted === true || toolCallHasLines(toolCallLines({ args: item.input }));
+      return (
+        item.outputOmitted === true ||
+        toolCallHasLines(toolCallLines({ args: item.input })) ||
+        dynamicToolOutputText(item) !== null
+      );
     case "approval_request":
       return Boolean(item.prompt?.trim());
     case "user_input_request":

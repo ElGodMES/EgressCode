@@ -6,11 +6,13 @@ import {
   type RunId,
   OrchestratorMcpFailure,
   type OrchestrationV2Command,
+  normalizeAgentRoles,
 } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { modelSelectionCommandType } from "@egresscode/shared/model";
 import { topOfPinnedRunOrderKey } from "@egresscode/shared/pinOrderKey";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -229,9 +231,13 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         const settingsService = Option.getOrNull(
           yield* Effect.serviceOption(ServerSettings.ServerSettingsService),
         );
-        const settings = settingsService
+        const serverSettings = settingsService
           ? yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null))
           : null;
+        const settings =
+          serverSettings === null
+            ? null
+            : resolveProjectSettings(serverSettings, thread.projectId).settings;
         const agentRoles = thread.agentRoles ?? null;
         const agentRoleAssignments = thread.agentRoleAssignments ?? null;
         return {
@@ -255,12 +261,33 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         } = yield* readThread(input.threadId);
         let sequence = 0;
         if (input.agentRoles !== undefined || input.agentRoleAssignments !== undefined) {
+          let agentRoles = input.agentRoles;
+          if (agentRoles != null) {
+            const settingsService = Option.getOrNull(
+              yield* Effect.serviceOption(ServerSettings.ServerSettingsService),
+            );
+            const settings = settingsService
+              ? yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null))
+              : null;
+            const existing =
+              thread.agentRoles ??
+              (settings === null
+                ? []
+                : resolveProjectSettings(settings, thread.projectId).settings.agentRoles);
+            const byId = new Map(existing?.map((role) => [role.id, role.fallbackModelSelection]));
+            agentRoles = normalizeAgentRoles(agentRoles).map((role) => {
+              const fallbackModelSelection = byId.get(role.id);
+              return fallbackModelSelection === undefined
+                ? role
+                : { ...role, fallbackModelSelection };
+            });
+          }
           const result = yield* threads
             .dispatch({
               type: "thread.metadata.update",
               threadId: thread.id,
               commandId: yield* newCommandId(),
-              ...(input.agentRoles === undefined ? {} : { agentRoles: input.agentRoles }),
+              ...(agentRoles === undefined ? {} : { agentRoles }),
               ...(input.agentRoleAssignments === undefined
                 ? {}
                 : { agentRoleAssignments: input.agentRoleAssignments }),

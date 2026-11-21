@@ -106,6 +106,93 @@ const EC_TOOL_SENTENCES: ReadonlyMap<string, EcToolSentence> = new Map<string, E
     },
   ],
   [
+    "Read\nReading\nRead\na pull request",
+    {
+      detail: msg(
+        "{status, select, inProgress {Reading a pull request} completed {Read a pull request} failed {Failed to read a pull request} declined {Declined to read a pull request} stopped {Stopped reading a pull request} other {Reading a pull request}}",
+      ),
+      changeRequest: msg(
+        "{status, select, inProgress {Reading {changeRequest} #{number}} completed {Read {changeRequest} #{number}} failed {Failed to read {changeRequest} #{number}} declined {Declined to read {changeRequest} #{number}} stopped {Stopped reading {changeRequest} #{number}} other {Reading {changeRequest} #{number}}}",
+      ),
+    },
+  ],
+  [
+    "List\nListing\nListed\npull requests",
+    {
+      detail: msg(
+        "{status, select, inProgress {Listing pull requests} completed {Listed pull requests} failed {Failed to list pull requests} declined {Declined to list pull requests} stopped {Stopped listing pull requests} other {Listing pull requests}}",
+      ),
+    },
+  ],
+  [
+    "Open\nOpening\nOpened\na pull request",
+    {
+      detail: msg(
+        "{status, select, inProgress {Opening a pull request} completed {Opened a pull request} failed {Failed to open a pull request} declined {Declined to open a pull request} stopped {Stopped opening a pull request} other {Opening a pull request}}",
+      ),
+    },
+  ],
+  [
+    "Update\nUpdating\nUpdated\na pull request",
+    {
+      detail: msg(
+        "{status, select, inProgress {Updating a pull request} completed {Updated a pull request} failed {Failed to update a pull request} declined {Declined to update a pull request} stopped {Stopped updating a pull request} other {Updating a pull request}}",
+      ),
+      changeRequest: msg(
+        "{status, select, inProgress {Updating {changeRequest} #{number}} completed {Updated {changeRequest} #{number}} failed {Failed to update {changeRequest} #{number}} declined {Declined to update {changeRequest} #{number}} stopped {Stopped updating {changeRequest} #{number}} other {Updating {changeRequest} #{number}}}",
+      ),
+    },
+  ],
+  [
+    "Respond\nResponding\nResponded\non a pull request",
+    {
+      detail: msg(
+        "{status, select, inProgress {Responding on a pull request} completed {Responded on a pull request} failed {Failed to respond on a pull request} declined {Declined to respond on a pull request} stopped {Stopped responding on a pull request} other {Responding on a pull request}}",
+      ),
+      changeRequest: msg(
+        "{status, select, inProgress {Responding on {changeRequest} #{number}} completed {Responded on {changeRequest} #{number}} failed {Failed to respond on {changeRequest} #{number}} declined {Declined to respond on {changeRequest} #{number}} stopped {Stopped responding on {changeRequest} #{number}} other {Responding on {changeRequest} #{number}}}",
+      ),
+    },
+  ],
+  [
+    "Review\nReviewing\nReviewed\na pull request",
+    {
+      detail: msg(
+        "{status, select, inProgress {Reviewing a pull request} completed {Reviewed a pull request} failed {Failed to review a pull request} declined {Declined to review a pull request} stopped {Stopped reviewing a pull request} other {Reviewing a pull request}}",
+      ),
+      changeRequest: msg(
+        "{status, select, inProgress {Reviewing {changeRequest} #{number}} completed {Reviewed {changeRequest} #{number}} failed {Failed to review {changeRequest} #{number}} declined {Declined to review {changeRequest} #{number}} stopped {Stopped reviewing {changeRequest} #{number}} other {Reviewing {changeRequest} #{number}}}",
+      ),
+    },
+  ],
+  [
+    "Merge\nMerging\nMerged\na pull request",
+    {
+      detail: msg(
+        "{status, select, inProgress {Merging a pull request} completed {Merged a pull request} failed {Failed to merge a pull request} declined {Declined to merge a pull request} stopped {Stopped merging a pull request} other {Merging a pull request}}",
+      ),
+      changeRequest: msg(
+        "{status, select, inProgress {Merging {changeRequest} #{number}} completed {Merged {changeRequest} #{number}} failed {Failed to merge {changeRequest} #{number}} declined {Declined to merge {changeRequest} #{number}} stopped {Stopped merging {changeRequest} #{number}} other {Merging {changeRequest} #{number}}}",
+      ),
+    },
+  ],
+  [
+    "Read\nReading\nRead\nCI logs",
+    {
+      detail: msg(
+        "{status, select, inProgress {Reading CI logs} completed {Read CI logs} failed {Failed to read CI logs} declined {Declined to read CI logs} stopped {Stopped reading CI logs} other {Reading CI logs}}",
+      ),
+    },
+  ],
+  [
+    "Re-run\nRe-running\nRe-ran\nCI",
+    {
+      detail: msg(
+        "{status, select, inProgress {Re-running CI} completed {Re-ran CI} failed {Failed to re-run CI} declined {Declined to re-run CI} stopped {Stopped re-running CI} other {Re-running CI}}",
+      ),
+    },
+  ],
+  [
     "List\nListing\nListed\nissues",
     {
       detail: msg(

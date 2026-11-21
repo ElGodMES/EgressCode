@@ -1,5 +1,13 @@
 import type { ToolLifecycleItemType } from "@egresscode/contracts";
 
+import {
+  isEcMcpServerName,
+  isMcpToolIdentifier,
+  normalizeT3McpToolLabel,
+  parseMcpQualifiedToolName,
+  resolveT3McpToolDefinition,
+} from "./t3McpToolPresentation.ts";
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -50,6 +58,17 @@ export type DynamicToolTitle =
   | { readonly kind: "run-javascript" }
   | { readonly kind: "skill"; readonly name: string };
 
+function mcpToolNameForTitle(value: string | null | undefined): string | undefined {
+  if (!value) return undefined;
+  const label = normalizeT3McpToolLabel(value);
+  const qualified = parseMcpQualifiedToolName(label);
+  if (qualified) return qualified.tool;
+  const dot = label.indexOf(".");
+  if (dot === -1 || !isEcMcpServerName(label.slice(0, dot))) return undefined;
+  const tool = label.slice(dot + 1);
+  return isMcpToolIdentifier(tool) ? tool : undefined;
+}
+
 export function describeDynamicToolTitle(
   toolName: string | null | undefined,
   input: unknown,
@@ -68,7 +87,32 @@ export function describeDynamicToolTitle(
       : { kind: "run-javascript" };
   }
   const skill = claudeSkillInvocation(toolName, input);
-  return skill === undefined ? undefined : { kind: "skill", name: skill.name };
+  if (skill) return { kind: "skill", name: skill.name };
+
+  const trimmedName = asTrimmedString(toolName);
+  const title = asTrimmedString(retainedTitle);
+  const titleTool = mcpToolNameForTitle(title);
+  const tool =
+    mcpToolNameForTitle(trimmedName) ?? (trimmedName?.includes(".") ? undefined : titleTool);
+  if (
+    !tool ||
+    resolveT3McpToolDefinition(trimmedName, input) ||
+    (!trimmedName?.includes(".") && titleTool && resolveT3McpToolDefinition(title, input))
+  ) {
+    return undefined;
+  }
+  const humanized = tool.replace(/[_-]+/g, " ").trimEnd();
+  const normalizedTitle = title ? normalizeT3McpToolLabel(title).toLowerCase() : undefined;
+  if (
+    title &&
+    !titleTool &&
+    normalizedTitle !== normalizeT3McpToolLabel(trimmedName ?? "").toLowerCase() &&
+    normalizedTitle !== tool.toLowerCase() &&
+    title !== humanized
+  ) {
+    return { kind: "title", title };
+  }
+  return { kind: "title", title: humanized.charAt(0).toUpperCase() + humanized.slice(1) };
 }
 
 export function dynamicToolTitle(

@@ -40,6 +40,23 @@ import {
 } from "./MessagesTimeline.logic";
 import { workEntryIconName } from "./TimelineWorkEntryRow.logic";
 
+const makeActor = (runId: RunId, overrides: Partial<TurnActor> = {}): TurnActor => ({
+  runId,
+  providerInstanceId: ProviderInstanceId.make("claude-primary"),
+  driverKind: ProviderDriverKind.make("claudeAgent"),
+  providerDisplayName: "Claude",
+  accentColor: undefined,
+  acpRegistryAgentId: undefined,
+  acpRegistryIconUrl: undefined,
+  showInstanceBadge: false,
+  modelSlug: "claude-sonnet-4-6",
+  modelLabel: "Sonnet 4.6",
+  fullModelLabel: "Claude Sonnet 4.6",
+  effortLabel: "High",
+  roleLabel: null,
+  ...overrides,
+});
+
 describe("resolveAssistantMessageCopyState", () => {
   it("copies the rendered representation of Codex directives", () => {
     expect(
@@ -2545,7 +2562,10 @@ describe("deriveMessagesTimelineRows", () => {
   });
 
   it("keeps separated in-progress tool runs visible", () => {
+    const runId = RunId.make("turn-1");
+    const actor = makeActor(runId, { roleLabel: "Orchestrator" });
     const rows = deriveMessagesTimelineRows({
+      turnActorsByRunId: new Map([[runId, actor]]),
       timelineEntries: [
         {
           id: "first-running-entry",
@@ -2605,10 +2625,12 @@ describe("deriveMessagesTimelineRows", () => {
     });
 
     expect(rows.map((row) => row.kind)).toEqual(["working", "work-live", "message", "work-live"]);
-    expect(rows.filter((row) => row.kind === "work-live").map((row) => row.entry.id)).toEqual([
-      "first-running",
-      "second-running",
+    const liveRows = rows.filter((row) => row.kind === "work-live");
+    expect(liveRows).toMatchObject([
+      { entry: { id: "first-running" }, actor, hideActor: true },
+      { entry: { id: "second-running" }, actor },
     ]);
+    expect(liveRows[1]?.hideActor).toBeUndefined();
   });
 
   it("does not revive stale in-progress tools before a fresh send has a turn id", () => {
@@ -4288,7 +4310,7 @@ describe("linked timeline resources", () => {
       );
       expect(visibleTools).toContain("unmatched");
       expect(visibleTools).toContain("failed");
-      expect(visibleTools.includes("delegate-a")).toBe(status === "running");
+      expect(visibleTools).not.toContain("delegate-a");
       expect(visibleTools.includes("delegate-b")).toBe(status === "running");
     },
   );
@@ -5181,22 +5203,6 @@ describe("turn actor timeline rows", () => {
     startedAt: at(second),
     completedAt: at(second),
     updatedAt: at(second),
-  });
-  const makeActor = (runId: RunId, overrides: Partial<TurnActor> = {}): TurnActor => ({
-    runId,
-    providerInstanceId: ProviderInstanceId.make("claude-primary"),
-    driverKind: ProviderDriverKind.make("claudeAgent"),
-    providerDisplayName: "Claude",
-    accentColor: undefined,
-    acpRegistryAgentId: undefined,
-    acpRegistryIconUrl: undefined,
-    showInstanceBadge: false,
-    modelSlug: "claude-sonnet-4-6",
-    modelLabel: "Sonnet 4.6",
-    fullModelLabel: "Claude Sonnet 4.6",
-    effortLabel: "High",
-    roleLabel: null,
-    ...overrides,
   });
 
   it("propagates actor to working, thinking, and live work-live rows on active turns", () => {

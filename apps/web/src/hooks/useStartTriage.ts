@@ -6,6 +6,7 @@ import {
 } from "@egresscode/client-runtime/state/runtime";
 import type { EnvironmentId } from "@egresscode/contracts";
 import { useRouter } from "@tanstack/react-router";
+import { msg } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { currentClientMetadata } from "~/connection/platform";
@@ -19,7 +20,11 @@ import { useScratchProject } from "./useScratchProject";
 export const TRIAGE_CLI_COMMAND = "npx t3 triage";
 
 const copyTriageCliCommand = () =>
-  writeTextToClipboard(TRIAGE_CLI_COMMAND, "command").catch(() =>
+  writeTextToClipboard(TRIAGE_CLI_COMMAND, {
+    target: "command",
+    unavailableMessage: msg("Clipboard API is unavailable while copying command."),
+    failureMessage: msg("Failed to copy command to the clipboard."),
+  }).catch(() =>
     toastManager.add({
       type: "error",
       title: `Could not copy. Type ${TRIAGE_CLI_COMMAND} instead.`,

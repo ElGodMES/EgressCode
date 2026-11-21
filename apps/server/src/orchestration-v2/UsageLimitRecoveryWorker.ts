@@ -2,6 +2,8 @@ import {
   CommandId,
   MessageId,
   RuntimeRequestId,
+  type AgentRole,
+  type AgentRoleAssignments,
   type OrchestrationV2Command,
   type OrchestrationV2InternalCommand,
   type OrchestrationV2UsageLimitAlternate,
@@ -10,10 +12,16 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import type { OrchestrationV2DomainEvent } from "@egresscode/contracts";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
-import { usageLimitAlternateSelections } from "@egresscode/shared/usageLimits";
+import { hasAgentTeamLeadPreamble } from "@egresscode/shared/agentTeamSend";
+import {
+  parseUsageLimitResetAtMs,
+  usageLimitAlternateSelections,
+} from "@egresscode/shared/usageLimits";
+import { LEAF_INSPECTOR_PROMPT_MARKER } from "../mcp/delegatedTaskModes.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -42,10 +50,10 @@ export function limitRecoveryCommand(
       thread.pendingRuntimeRequest.kind !== "usage_limit_choice")
   )
     return null;
-  const resetMs = Date.parse(thread.usageLimitResetAt);
+  const resetMs = parseUsageLimitResetAtMs(thread.usageLimitResetAt);
   // An already-expired window reported with a fresh failure cannot start a retry loop.
   if (
-    !Number.isFinite(resetMs) ||
+    resetMs === null ||
     resetMs <= DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt)
   )
     return null;
@@ -90,10 +98,6 @@ export function limitRecoveryCommand(
   };
 }
 
-/**
- * The ask-user card offers alternates only on a fresh, not-yet-armed failure whose reset is still
- * ahead. Its deterministic command id makes a repeated offer commit nothing.
- */
 export function usageLimitChoiceCommand(
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
   alternates: ReadonlyArray<OrchestrationV2UsageLimitAlternate>,
@@ -106,33 +110,72 @@ export function usageLimitChoiceCommand(
     thread.status !== "failed" ||
     thread.lastErrorClass !== "usage_limit" ||
     !thread.latestRunId ||
-    !thread.usageLimitResetAt ||
     thread.archivedAt !== null ||
     thread.settledOverride === "settled" ||
-    thread.pendingRuntimeRequest !== null ||
-    alternates.length === 0
-  )
-    return null;
-  const resetMs = Date.parse(thread.usageLimitResetAt);
-  if (
-    !Number.isFinite(resetMs) ||
-    resetMs <= DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt) ||
-    resetMs <= nowMs
+    thread.pendingRuntimeRequest !== null
   )
     return null;
   const recovery = thread.limitRecovery;
   if (recovery?.runId === thread.latestRunId && recovery.resetAt === thread.usageLimitResetAt)
     return null;
-  const identity = `${thread.id}:${thread.latestRunId}:${resetMs}`;
+  const resetMs = parseUsageLimitResetAtMs(thread.usageLimitResetAt);
+  const resetAt = resetMs !== null && resetMs > nowMs ? (thread.usageLimitResetAt ?? null) : null;
+  if (resetAt === null && alternates.length === 0) return null;
+  const identity = `${thread.id}:${thread.latestRunId}:${resetAt === null ? "unknown" : resetMs}`;
   return {
     type: "thread.usage-limit-choice.offer",
     commandId: CommandId.make(`limit-ask:${identity}`),
     threadId: thread.id,
     requestId: RuntimeRequestId.make(`limit-choice:${identity}`),
     runId: thread.latestRunId,
-    resetAt: thread.usageLimitResetAt,
-    alternates: [alternates[0]!, ...alternates.slice(1)],
+    resetAt,
+    alternates,
   };
+}
+
+const DELEGATED_ROLE_PREFIX = /^Act as the (.+?) sub-agent for this task\.\r?\n\r?\n/i;
+const delegatedRole = (message: string | null | undefined) => {
+  const prompt = message
+    ?.trimStart()
+    .replace(/^Ultrathink:\r?\n/, "")
+    .trimStart();
+  return prompt?.startsWith(LEAF_INSPECTOR_PROMPT_MARKER)
+    ? "inspector"
+    : DELEGATED_ROLE_PREFIX.exec(prompt ?? "")?.[1]?.toLowerCase();
+};
+
+export function recoveryRole(
+  thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
+  roles: ReadonlyArray<AgentRole>,
+  assignments: AgentRoleAssignments | null | undefined,
+  parentTaskPrompt?: string,
+) {
+  if (thread.delegatedTaskId == null) {
+    return hasAgentTeamLeadPreamble(thread.firstUserPrompt ?? "")
+      ? roles.find((role) => role.id === "orchestrator")
+      : undefined;
+  }
+  const explicit = delegatedRole(thread.firstUserPrompt) ?? delegatedRole(parentTaskPrompt);
+  if (explicit !== undefined) {
+    const role =
+      roles.find((candidate) => candidate.id.toLowerCase() === explicit) ??
+      roles.find((candidate) => candidate.label.toLowerCase() === explicit) ??
+      roles.find(
+        (candidate) =>
+          (candidate.id === "coder" && explicit === "implementation") ||
+          (candidate.id === "designer" && explicit === "design") ||
+          (candidate.id === "reviewer" && explicit === "review"),
+      );
+    if (role !== undefined) return role;
+  }
+  const matches = roles.filter((role) => {
+    const selection = assignments?.[role.id];
+    return (
+      selection?.instanceId === thread.modelSelection.instanceId &&
+      selection.model === thread.modelSelection.model
+    );
+  });
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 // Events that can make a thread a candidate or change its command; streaming items cannot.
@@ -157,6 +200,27 @@ const makeSweep = Effect.gen(function* () {
     ),
   );
   yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));
+  const reportStaleContinuation = Effect.fn("UsageLimitRecoveryWorker.reportStaleContinuation")(
+    function* (
+      thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
+      staleReason: NonNullable<Orchestrator.OrchestratorDispatchError["staleReason"]>,
+    ) {
+      yield* Effect.logWarning("orchestration-v2.limit-recovery.stale-continuation", {
+        threadId: thread.id,
+        runId: thread.latestRunId,
+        staleReason,
+      });
+      if (
+        thread.limitRecovery != null &&
+        staleReason !== "snoozed" &&
+        staleReason !== "pending_request" &&
+        staleReason !== "reset_not_elapsed"
+      ) {
+        yield* orchestrator.disarmStaleLimitRecovery(thread.id, thread.limitRecovery);
+      }
+      return null;
+    },
+  );
   return Effect.fn("UsageLimitRecoveryWorker.sweep")(function* () {
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
@@ -170,15 +234,36 @@ const makeSweep = Effect.gen(function* () {
     });
     let acted = false;
     let providers: ReadonlyArray<ServerProvider> | null = null;
-    const alternatesFor = Effect.fnUntraced(function* (
+    const alternatesFor = Effect.fn("UsageLimitRecoveryWorker.alternatesFor")(function* (
       thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
     ) {
-      providers ??= yield* providerRegistry.getProviders.pipe(Effect.orElseSucceed(() => []));
-      if (providers.length === 0) return [];
+      providers ??= yield* providerRegistry.getProviders;
+      const projectSettings = resolveProjectSettings(preferences, thread.projectId).settings;
+      const roles = thread.agentRoles ?? projectSettings.agentRoles ?? [];
+      const assignments = thread.agentRoleAssignments ?? projectSettings.agentRoleAssignments;
+      let parentTaskPrompt: string | undefined;
+      if (
+        roles.some((role) => role.fallbackModelSelection != null) &&
+        thread.delegatedTaskId != null &&
+        thread.parentThreadId != null &&
+        delegatedRole(thread.firstUserPrompt) === undefined
+      ) {
+        const taskId = thread.delegatedTaskId;
+        const parent = yield* projections
+          .getThreadRecords(thread.parentThreadId, ["subagents"], {
+            omitSettledSubagents: { except: [taskId] },
+          })
+          .pipe(Effect.option);
+        if (Option.isSome(parent)) {
+          parentTaskPrompt = parent.value.subagents.find((task) => task.id === taskId)?.prompt;
+        }
+      }
       return usageLimitAlternateSelections({
         limitedSelection: thread.modelSelection,
-        fallbackSelection: resolveProjectSettings(preferences, thread.projectId).settings
-          .fallbackModelSelection,
+        roleFallbackSelection:
+          recoveryRole(thread, roles, assignments, parentTaskPrompt)?.fallbackModelSelection ??
+          null,
+        fallbackSelection: projectSettings.fallbackModelSelection,
         providers,
         now: nowMs,
         settings: preferences,
@@ -196,9 +281,7 @@ const makeSweep = Effect.gen(function* () {
         command?.type === "message.dispatch" ||
         thread.pendingRuntimeRequest !== null ||
         (thread.limitRecovery?.runId === thread.latestRunId &&
-          thread.limitRecovery.resetAt === thread.usageLimitResetAt) ||
-        thread.usageLimitResetAt == null ||
-        !(Date.parse(thread.usageLimitResetAt) > nowMs)
+          thread.limitRecovery.resetAt === thread.usageLimitResetAt)
           ? null
           : usageLimitChoiceCommand(thread, yield* alternatesFor(thread), nowMs);
       if (command === null && offer === null) continue;
@@ -216,8 +299,17 @@ const makeSweep = Effect.gen(function* () {
             limitRecovery: command.limitRecovery,
           });
         } else {
-          const result = yield* threads.dispatch(command);
-          if (result?.replayed !== true) acted = true;
+          const result = yield* threads.dispatch(command).pipe(
+            Effect.catchTags({
+              OrchestratorDispatchError: (error) =>
+                error.staleReason === undefined
+                  ? Effect.fail(error)
+                  : reportStaleContinuation(thread, error.staleReason),
+              ThreadManagementProviderInstanceDisabledError: () =>
+                reportStaleContinuation(thread, "provider_changed"),
+            }),
+          );
+          if (result !== null && result?.replayed !== true) acted = true;
         }
       }).pipe(
         Effect.catchCause((cause) => {

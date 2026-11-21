@@ -26,6 +26,12 @@ const WorkspaceRoot = Schema.optional(
   }),
 );
 
+const LessonReadSchema = Schema.Struct({
+  id: Schema.String,
+  date: Schema.String,
+  text: Schema.String,
+});
+
 const LessonSchema = Schema.Struct({
   id: Schema.String,
   date: Schema.String,
@@ -56,8 +62,7 @@ export const LessonToolkit = Toolkit.make(
       ),
     }),
     success: Schema.Struct({
-      root: Schema.String,
-      lessons: Schema.Array(LessonSchema),
+      lessons: Schema.Array(LessonReadSchema),
       truncated: Schema.Boolean,
     }),
     failure: OrchestratorMcpFailure,

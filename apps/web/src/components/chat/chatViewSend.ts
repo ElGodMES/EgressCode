@@ -38,6 +38,7 @@ import {
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@egresscode/shared/composerContextReferences";
 import {
   resolveTeamSelectionsFromRoleAssignments,
+  sanitizeModelSelectionOptions,
   TEAM_LEAD_FOLLOWUP_INSTRUCTIONS,
   TEAM_LEAD_INSTRUCTIONS,
   TEAM_PLANNER_INSTRUCTIONS,
@@ -359,7 +360,7 @@ export function resolveMultipleModelTargets(input: {
 }
 
 export const teamThreadSelectionsAtom = Atom.family((_threadId: string) =>
-  Atom.make<ReadonlyArray<ModelSelection> | null>(null).pipe(Atom.keepAlive),
+  Atom.make<true | null>(null).pipe(Atom.keepAlive),
 );
 
 export {
@@ -372,6 +373,8 @@ export interface AgentTeamSendPlan {
   readonly selection: ModelSelection;
   /** Orchestrator brief + delegation instructions + teammate roster. */
   readonly leadPrompt: string;
+  /** Prompt-injected effort for the resolved lead model, when applicable. */
+  readonly promptEffort?: string | null;
 }
 
 const FLASH_INSPECTOR_CANDIDATES: ReadonlyArray<{
@@ -431,48 +434,38 @@ export function buildAgentTeamSendPlan(input: {
     | ReadonlyArray<{ readonly id: string; readonly label: string; readonly prompt?: string }>
     | undefined;
   readonly isFollowUp?: boolean;
-  /** The model in the composer. A follow-up uses it when the user has switched off the lead. */
-  readonly composerSelection?: ModelSelection | null;
+  /** The model in the composer, used when the assigned lead is unavailable. */
+  readonly composerSelection?: ModelSelection | null | undefined;
 }): AgentTeamSendPlan | null {
   const orchestratorAssignment = input.roleAssignments?.get("orchestrator");
   if (!orchestratorAssignment) return null;
   const normalizedRoles = input.roles ? normalizeAgentRoles(input.roles) : DEFAULT_AGENT_ROLES;
+  const providerFor = (instanceId: ModelSelection["instanceId"]) =>
+    input.providerInstanceEntries.find((entry) => entry.instanceId === instanceId);
+  const sanitizeSelection = (selection: ModelSelection) => {
+    const model = providerFor(selection.instanceId)?.models.find(
+      (candidate) => candidate.slug === selection.model,
+    );
+    return sanitizeModelSelectionOptions(
+      selection,
+      model && (model.capabilities?.optionDescriptors ?? []).map((option) => option.id),
+    );
+  };
   const effectiveRoleAssignments = new Map(input.roleAssignments);
   if (
     !effectiveRoleAssignments.has("inspector") &&
     normalizedRoles.some((role) => role.id === "inspector")
   ) {
     const defaultInspector = resolveDefaultInspectorSelection(input.providerInstanceEntries);
-    if (defaultInspector) {
-      effectiveRoleAssignments.set("inspector", defaultInspector);
-    }
+    if (defaultInspector) effectiveRoleAssignments.set("inspector", defaultInspector);
   }
-  const providerFor = (instanceId: ModelSelection["instanceId"]) =>
-    input.providerInstanceEntries.find((entry) => entry.instanceId === instanceId);
-  // Prefer the hydrated multi-select copy so its effort/options survive.
-  const assignedLead =
-    input.selections.find(
-      (selection) =>
-        selection.instanceId === orchestratorAssignment.instanceId &&
-        selection.model === orchestratorAssignment.model,
-    ) ?? orchestratorAssignment;
-  const assignedReady = providerCanLead(providerFor(assignedLead.instanceId), assignedLead.model);
+  const assignedLead = sanitizeSelection(orchestratorAssignment);
   const picked = input.composerSelection ?? null;
-  const pickedDiffers =
-    picked !== null &&
-    (picked.instanceId !== assignedLead.instanceId || picked.model !== assignedLead.model);
-  const pickedReady =
-    picked !== null && providerCanLead(providerFor(picked.instanceId), picked.model);
-  // A follow-up that switched models (a usage-limited lead hands off) must send as that model.
-  // The first send still prefers the orchestrator, and falls back to the picker only when it cannot lead.
-  const leadBase =
-    input.isFollowUp && pickedDiffers && pickedReady
-      ? picked
-      : assignedReady
-        ? assignedLead
-        : pickedReady
-          ? picked
-          : null;
+  const leadBase = providerCanLead(providerFor(assignedLead.instanceId), assignedLead.model)
+    ? assignedLead
+    : picked !== null && providerCanLead(providerFor(picked.instanceId), picked.model)
+      ? sanitizeSelection(picked)
+      : null;
   if (leadBase === null) return null;
   const leadProvider = providerFor(leadBase.instanceId);
   if (!leadProvider) return null;
@@ -483,16 +476,6 @@ export function buildAgentTeamSendPlan(input: {
     modelOptions: leadBase.options,
     promptInjectionState: getComposerPromptInjectionState(input.messageText),
   });
-  if (input.isFollowUp) {
-    return {
-      selection: createModelSelection(
-        leadBase.instanceId,
-        leadBase.model,
-        leadProviderState.modelOptionsForDispatch,
-      ),
-      leadPrompt: `${TEAM_LEAD_FOLLOWUP_INSTRUCTIONS}\n\nUser follow-up request:`,
-    };
-  }
   const rosterLine = (label: string | undefined, selection: ModelSelection, prompt?: string) => {
     const provider = providerFor(selection.instanceId);
     const who = label
@@ -516,14 +499,14 @@ export function buildAgentTeamSendPlan(input: {
     const assigned = effectiveRoleAssignments.get(role.id);
     if (!assigned) continue;
     coveredModels.add(`${assigned.instanceId}\0${assigned.model}`);
-    rosterLines.push(rosterLine(role.label, assigned, role.prompt));
+    rosterLines.push(rosterLine(role.label, sanitizeSelection(assigned), role.prompt));
   }
   for (const selection of input.selections) {
     if (selection.instanceId === leadBase.instanceId && selection.model === leadBase.model) {
       continue;
     }
     if (coveredModels.has(`${selection.instanceId}\0${selection.model}`)) continue;
-    rosterLines.push(rosterLine(undefined, selection));
+    rosterLines.push(rosterLine(undefined, sanitizeSelection(selection)));
   }
   const orchestratorRole = normalizedRoles.find((role) => role.id === "orchestrator");
   const hasPlannerTeammate = normalizedRoles.some(
@@ -534,10 +517,10 @@ export function buildAgentTeamSendPlan(input: {
   );
   const leadPrompt = [
     orchestratorRole?.prompt,
-    TEAM_LEAD_INSTRUCTIONS,
-    hasPlannerTeammate ? TEAM_PLANNER_INSTRUCTIONS : null,
+    input.isFollowUp ? TEAM_LEAD_FOLLOWUP_INSTRUCTIONS : TEAM_LEAD_INSTRUCTIONS,
+    !input.isFollowUp && hasPlannerTeammate ? TEAM_PLANNER_INSTRUCTIONS : null,
     rosterLines.length > 0 ? `Teammates:\n${rosterLines.join("\n")}` : null,
-    "User request:",
+    input.isFollowUp ? "User follow-up request:" : "User request:",
   ]
     .filter((part) => part !== undefined && part !== null)
     .join("\n\n");
@@ -548,6 +531,7 @@ export function buildAgentTeamSendPlan(input: {
       leadProviderState.modelOptionsForDispatch,
     ),
     leadPrompt,
+    ...(leadProviderState.promptEffort ? { promptEffort: leadProviderState.promptEffort } : {}),
   };
 }
 
@@ -609,25 +593,23 @@ export function resolveAgentTeamSend(input: {
   readonly sendWithoutTeam: boolean;
   readonly isExistingTeam: boolean;
   readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null;
-  readonly persistedTeamSelections: ReadonlyArray<ModelSelection> | null;
   readonly roleAssignments: AgentRoleAssignments | undefined;
   readonly roles?:
     | ReadonlyArray<{ readonly id: string; readonly label: string; readonly prompt?: string }>
     | undefined;
   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   readonly messageText: string;
-  readonly composerSelection?: ModelSelection | null;
+  readonly composerSelection?: ModelSelection | null | undefined;
 }): AgentTeamSendResolution {
   const optedIn = input.sendToTeam && !input.isExistingTeam;
-  const teamSelections = optedIn
-    ? resolveTeamSelectionsFromRoleAssignments(input.roleAssignments)
-    : (input.multipleModelSelections ??
-      (input.isExistingTeam
-        ? (input.persistedTeamSelections ??
-          resolveTeamSelectionsFromRoleAssignments(input.roleAssignments))
-        : null));
+  const teamSelections =
+    optedIn || input.isExistingTeam
+      ? resolveTeamSelectionsFromRoleAssignments(input.roleAssignments)
+      : input.multipleModelSelections;
   const plan =
-    input.sendWithoutTeam || teamSelections === null || teamSelections.length < 2
+    input.sendWithoutTeam ||
+    teamSelections === null ||
+    (!input.isExistingTeam && teamSelections.length < 2)
       ? null
       : buildAgentTeamSendPlan({
           selections: teamSelections,
@@ -638,10 +620,10 @@ export function resolveAgentTeamSend(input: {
               ? new Map(Object.entries(input.roleAssignments))
               : undefined,
           roles: input.roles,
-          isFollowUp: input.isExistingTeam && input.multipleModelSelections === null,
+          isFollowUp: input.isExistingTeam,
           composerSelection: input.composerSelection,
         });
-  if (plan !== null) {
+  if (plan !== null && teamSelections !== null) {
     return { kind: "team", plan, selections: teamSelections };
   }
   if (optedIn && !input.sendWithoutTeam) {

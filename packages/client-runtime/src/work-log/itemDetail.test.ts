@@ -2,7 +2,12 @@ import { describe, expect, it } from "vite-plus/test";
 import { ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { isJsonToolText, turnItemOutputImages, turnItemOutputText } from "./itemDetail.ts";
+import {
+  isJsonToolText,
+  turnItemHasDetail,
+  turnItemOutputImages,
+  turnItemOutputText,
+} from "./itemDetail.ts";
 
 describe("isJsonToolText", () => {
   it.each([
@@ -115,6 +120,20 @@ describe("tool image output parsing", () => {
 });
 
 describe("tool text output formatting", () => {
+  it.each([false, true])("shows expandable ACP output (serialized: %s)", (serialized) => {
+    const content = [
+      {
+        type: "content",
+        content: { type: "text", text: '{"status":"ok"}' },
+      },
+    ];
+    const item = toolItem(serialized ? JSON.stringify(content) : content);
+    expect(turnItemOutputText(item)).toBe('{\n  "status": "ok"\n}');
+    expect(turnItemHasDetail(item)).toBe(true);
+    expect(
+      turnItemHasDetail(toolItem([{ type: "content", content: { type: "text", text: "" } }])),
+    ).toBe(false);
+  });
   it.each([
     '{"id":1234567890123456789,"name":"x"}',
     '{"id":1}\n{"id":-9007199254740993}',

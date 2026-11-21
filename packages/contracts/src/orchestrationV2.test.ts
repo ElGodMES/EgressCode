@@ -6,6 +6,7 @@ import { NodeId, RunAttemptId, TrimmedNonEmptyString } from "./index.ts";
 import {
   latestProviderTurnForAttempt,
   OrchestrationV2CheckpointFileSummary,
+  OrchestrationV2InternalCommand,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
@@ -16,6 +17,7 @@ import {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
+  OrchestrationV2UsageLimitChoice,
 } from "./orchestrationV2.ts";
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
@@ -35,8 +37,62 @@ const decodeOrchestrationV2ProviderThread = Schema.decodeUnknownSync(Orchestrati
 const decodeOrchestrationV2ProviderCapabilities = Schema.decodeUnknownSync(
   OrchestrationV2ProviderCapabilities,
 );
+const decodeOrchestrationV2UsageLimitChoice = Schema.decodeSync(OrchestrationV2UsageLimitChoice);
+const decodeOrchestrationV2InternalCommand = Schema.decodeSync(OrchestrationV2InternalCommand);
 
 describe("orchestration V2 contracts", () => {
+  it.each([
+    {
+      name: "an alternate with no reset time",
+      resetAt: null,
+      alternates: [
+        {
+          selection: { instanceId: "codex", model: "alternate-model" },
+          label: "Alternate model",
+          description: "Continue on the alternate model",
+        },
+      ],
+    },
+    {
+      name: "a reset time with no alternates",
+      resetAt: "2026-04-21T00:00:00.000Z",
+      alternates: [],
+    },
+  ])("decodes usage-limit choices and offers with $name", ({ resetAt, alternates }) => {
+    const usageLimit = { runId: "run-1", resetAt, alternates };
+    const choice = {
+      ...usageLimit,
+      limitedModelSelection: { instanceId: "codex", model: "limited-model" },
+    };
+    const offer = {
+      ...usageLimit,
+      type: "thread.usage-limit-choice.offer" as const,
+      commandId: "command-1",
+      threadId: "thread-1",
+      requestId: "request-1",
+    };
+
+    expect(decodeOrchestrationV2UsageLimitChoice(choice)).toEqual(choice);
+    expect(decodeOrchestrationV2InternalCommand(offer)).toEqual(offer);
+  });
+
+  it("decodes scratchpad pagination fields while accepting requests and responses without them", () => {
+    const { input, output } = OrchestrationV2RpcSchemas.getThreadScratchpad;
+    const decodeInput = Schema.decodeUnknownSync(input);
+    const decodeOutput = Schema.decodeUnknownSync(output);
+    const request = { threadId: "thread-1" };
+    const response = { teamThreadId: "thread-1", exists: true, notes: "notes", checklist: [] };
+    expect(decodeInput(request)).toEqual(request);
+    expect(decodeOutput(response)).toEqual(response);
+
+    const pageRequest = { ...request, maxBytes: 32_768, limit: 50, cursor: "older" };
+    expect(decodeInput(pageRequest)).toEqual(pageRequest);
+    for (const nextCursor of ["older", null]) {
+      const page = { ...response, truncated: true, totalBytes: 65_536, nextCursor };
+      expect(decodeOutput(page)).toEqual(page);
+    }
+  });
+
   it("decodes thread event types from a newer server as skippable items", () => {
     const decodeWireItems = Schema.decodeUnknownSync(
       Schema.toCodecJson(Schema.Array(OrchestrationV2RpcSchemas.subscribeThread.output)),

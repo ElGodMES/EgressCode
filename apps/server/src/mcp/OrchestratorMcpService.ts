@@ -70,6 +70,7 @@ import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@egres
 import { backgroundWorkHoldsCompletion } from "@egresscode/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@egresscode/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
+import { sanitizeModelSelectionOptions } from "@egresscode/shared/agentTeamSend";
 import { formatThreadLink } from "@egresscode/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@egresscode/shared/threadPullRequests";
 import {
@@ -86,6 +87,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
@@ -1437,7 +1439,7 @@ const make = Effect.gen(function* () {
   const resolveProjectTarget = (
     parent: Pick<OrchestrationV2ThreadProjection, "thread"> | undefined,
     projectId: ProjectId | undefined,
-    missingMessage = "Pass projectId: this MCP client is not running inside a T3 thread.",
+    missingMessage = "Pass projectId: this MCP client is not running inside an Egress Code thread.",
   ) =>
     projectId !== undefined
       ? Effect.succeed(projectId)
@@ -1618,6 +1620,7 @@ const make = Effect.gen(function* () {
     readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
+    readonly defaultRoleSelection?: ModelSelection | undefined;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
     readonly skipProjectEnablementFilter?: boolean;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
@@ -1711,7 +1714,17 @@ const make = Effect.gen(function* () {
     if (requestedModel !== undefined) yield* requireAdvertisedModel(provider, requestedModel);
     const advertised = advertisedModel(provider, model);
     const descriptors = advertised?.capabilities?.optionDescriptors;
-    const requestedOptions = withLegacyUltracodeEffort(descriptors, input.target?.options);
+    const defaultRoleOptions =
+      input.defaultRoleSelection === undefined
+        ? undefined
+        : sanitizeModelSelectionOptions(
+            input.defaultRoleSelection,
+            descriptors?.map((descriptor) => descriptor.id),
+          ).options;
+    const requestedOptions = withLegacyUltracodeEffort(
+      descriptors,
+      input.target?.options ?? defaultRoleOptions,
+    );
     if (requestedOptions !== undefined) {
       const invalid = invalidOptionSelections(requestedOptions, descriptors);
       if (invalid.length > 0) {
@@ -2034,39 +2047,55 @@ const make = Effect.gen(function* () {
       MAX_WAIT_TIMEOUT_MS,
       Math.max(1, requestedTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
     );
-    const upgradeWake = threadManagement
-      .dispatch({
-        type: "delegated_task.wake-policy",
-        commandId: stableCommandId({
-          scope,
-          requestKey: wakePolicyRequestKey,
-          operation: "delegate-task-wake-policy",
-        }),
-        parentThreadId: scope.thread.threadId,
-        taskId,
-        completionWake: "always",
-      })
-      .pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("orchestrator-mcp.delegate-task.wake-policy-failed", {
-            taskId,
-            outcome:
-              error._tag === "OrchestratorCommandPreviouslyRejectedError"
-                ? "previously_rejected"
-                : "dispatch_failed",
-            error,
-          }),
-        ),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("orchestrator-mcp.delegate-task.wake-policy-failed", {
-            taskId,
-            outcome: "defect",
-            cause,
-          }),
-        ),
-      );
     const delivered = (waited: Option.Option<OrchestratorMcpDelegateTaskResult>) =>
       Option.isSome(waited) && isTerminalTaskStatus(waited.value.status);
+    const upgradeWake = Effect.gen(function* () {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const result = yield* Effect.result(
+          threadManagement.dispatch({
+            type: "delegated_task.wake-policy",
+            commandId: stableCommandId({
+              scope,
+              requestKey: attempt === 0 ? wakePolicyRequestKey : yield* random.uuidV4(),
+              operation: "delegate-task-wake-policy",
+            }),
+            parentThreadId: scope.thread.threadId,
+            taskId,
+            completionWake: "always",
+          }),
+        );
+        if (Result.isSuccess(result)) return;
+        const tasks = yield* loadTasks(scope.thread.threadId, [taskId]).pipe(Effect.option);
+        const task = Option.getOrUndefined(tasks)?.find((candidate) => candidate.id === taskId);
+        if (task?.completionWake === "always") return;
+        const settled = yield* readTask(scope, taskId).pipe(Effect.option);
+        if (Option.isSome(settled) && settled.value.workState === "result_available") return;
+        if (
+          attempt === 2 ||
+          (Option.isSome(tasks) && task === undefined) ||
+          (result.failure._tag !== "OrchestratorDispatchError" &&
+            result.failure._tag !== "OrchestratorProjectionError" &&
+            result.failure._tag !== "OrchestratorCommandPreviouslyRejectedError" &&
+            result.failure._tag !== "OrchestratorCommandRejectedError")
+        ) {
+          return yield* result.failure;
+        }
+      }
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logError("orchestrator-mcp.delegate-task.wake-policy-failed", {
+          taskId,
+          cause,
+        }).pipe(
+          Effect.andThen(
+            failure(
+              "orchestration_error",
+              `Could not upgrade the completion wake for delegated task ${taskId}.`,
+            ),
+          ),
+        ),
+      ),
+    );
     // The finalizer runs uninterruptibly, so a cancel right after the wait returns still upgrades.
     const waited = yield* waitForTask(scope, taskId, timeoutMs).pipe(
       Effect.onExit((exit) =>
@@ -2370,7 +2399,7 @@ const make = Effect.gen(function* () {
         return yield* failure(
           "invalid_request",
           parent === undefined
-            ? "bindToCurrentThread needs an agent running inside a T3 thread."
+            ? "bindToCurrentThread needs an agent running inside an Egress Code thread."
             : "bindToCurrentThread binds to this thread, which belongs to a different project.",
         );
       }
@@ -2454,7 +2483,7 @@ const make = Effect.gen(function* () {
           return yield* failure(
             "invalid_request",
             parent === undefined
-              ? "bindToCurrentThread needs an agent running inside a T3 thread."
+              ? "bindToCurrentThread needs an agent running inside an Egress Code thread."
               : "bindToCurrentThread binds to this thread, which belongs to a different project.",
           );
         }
@@ -2701,7 +2730,10 @@ const make = Effect.gen(function* () {
         parent === undefined
           ? undefined
           : settings.projectSettingsOverrides?.[parent.thread.projectId];
-      const roleAssignments = parent?.thread.agentRoleAssignments ?? settings.agentRoleAssignments;
+      const roleAssignments =
+        parent?.thread.agentRoleAssignments ??
+        resolveProjectSettings(settings, parent?.thread.projectId ?? null).settings
+          .agentRoleAssignments;
       const teamSelections =
         roleAssignments?.orchestrator !== undefined && Object.keys(roleAssignments).length > 1
           ? Object.values(roleAssignments)
@@ -2961,44 +2993,57 @@ const make = Effect.gen(function* () {
       if (leafInspectorRefusal !== undefined) {
         return yield* failure("invalid_request", leafInspectorRefusal);
       }
+      const providers = yield* loadProviders;
       let delegateInput = input;
-      if (input.role === "inspector") {
+      let defaultRoleSelection: ModelSelection | undefined;
+      if (input.role !== undefined && input.role !== "general") {
         const settings = yield* serverSettings.getSettings.pipe(
           Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
         );
-        const inspectorSelection =
-          parent.thread.agentRoleAssignments?.inspector ?? settings.agentRoleAssignments?.inspector;
-        if (inspectorSelection === undefined) {
+        const assignments =
+          parent.thread.agentRoleAssignments ??
+          resolveProjectSettings(settings, parent.thread.projectId).settings.agentRoleAssignments;
+        const roleAliases = { implementation: "coder", design: "designer", review: "reviewer" };
+        const role = input.role;
+        const alias =
+          role === "implementation" || role === "design" || role === "review"
+            ? roleAliases[role]
+            : role;
+        const selection = assignments?.[role] ?? assignments?.[alias];
+        if (role === "inspector" && selection === undefined) {
           return yield* failure(
             "invalid_request",
             "No Inspector teammate is configured. Assign Inspector in agent team settings or pass target with the Inspector provider and model.",
           );
         }
-        if (
-          input.target?.providerInstanceId !== undefined &&
-          (input.target.providerInstanceId !== inspectorSelection.instanceId ||
-            (input.target.model !== undefined && input.target.model !== inspectorSelection.model))
-        ) {
+        const provider = providers.find(
+          (candidate) => candidate.instanceId === selection?.instanceId,
+        );
+        const matchesTarget =
+          selection !== undefined &&
+          (input.target?.providerInstanceId === undefined ||
+            input.target.providerInstanceId === selection.instanceId) &&
+          (input.target?.driverKind === undefined ||
+            input.target.driverKind === provider?.driver) &&
+          (input.target?.model === undefined || input.target.model === selection.model);
+        if (role === "inspector" && !matchesTarget) {
           return yield* failure(
             "invalid_request",
             'role "inspector" must target the configured Inspector teammate. Omit target or pass its providerInstanceId and model.',
           );
         }
-        const inspectorOptions = input.target?.options ?? inspectorSelection.options;
-        const forcedModes = leafInspectorDelegationModes();
-        delegateInput = {
-          ...input,
-          target: {
-            ...input.target,
-            providerInstanceId: inspectorSelection.instanceId,
-            ...(inspectorSelection.model === undefined ? {} : { model: inspectorSelection.model }),
-            ...(inspectorOptions === undefined || inspectorOptions.length === 0
-              ? {}
-              : { options: inspectorOptions }),
-          },
-          runtimeMode: forcedModes.runtimeMode,
-          interactionMode: forcedModes.interactionMode,
-        };
+        if (matchesTarget) {
+          defaultRoleSelection = selection;
+          delegateInput = {
+            ...input,
+            ...(role === "inspector" ? leafInspectorDelegationModes() : {}),
+            target: {
+              ...input.target,
+              providerInstanceId: selection.instanceId,
+              model: selection.model,
+            },
+          };
+        }
       }
       if (
         delegateInput.target?.projectId !== undefined &&
@@ -3022,7 +3067,7 @@ const make = Effect.gen(function* () {
           "Delegated tasks require an active run owned by this MCP provider session.",
         );
       }
-      const providers = yield* loadProviders;
+      const parentNodeId = parentRun.rootNodeId;
       const key = yield* requestKey(input.clientRequestId);
       const commandId = stableCommandId({
         scope,
@@ -3047,6 +3092,7 @@ const make = Effect.gen(function* () {
           parent,
           target: delegateInput.target,
           providers,
+          defaultRoleSelection,
           skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         });
         const runtimeMode = yield* resolveRuntimeMode(
@@ -3099,7 +3145,7 @@ const make = Effect.gen(function* () {
             commandId,
             parentThreadId: scope.thread.threadId,
             parentRunId: parentRun.id,
-            parentNodeId: parentRun.rootNodeId,
+            parentNodeId,
             task: taskPrompt(delegateInput),
             ...(delegateInput.title === undefined ? {} : { title: delegateInput.title }),
             modelSelection: target.modelSelection,
@@ -3593,7 +3639,7 @@ const make = Effect.gen(function* () {
         : yield* resolveProjectTarget(
             parent,
             input.projectId,
-            "Pass projectId, or allProjects: true for every project. This MCP client is not running inside a T3 thread.",
+            "Pass projectId, or allProjects: true for every project. This MCP client is not running inside an Egress Code thread.",
           );
       if (!input.allProjects && input.projectId !== undefined) {
         yield* requireProject(input.projectId);

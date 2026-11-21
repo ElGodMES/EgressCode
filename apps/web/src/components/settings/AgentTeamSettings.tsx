@@ -1,4 +1,5 @@
 import { useRef } from "react";
+import { T, useGT } from "gt-react";
 import {
   DEFAULT_AGENT_ROLES,
   type AgentRole,
@@ -9,6 +10,7 @@ import {
   type ServerProvider,
   type UnifiedSettings,
 } from "@egresscode/contracts";
+import { sanitizeModelSelectionOptions } from "@egresscode/shared/agentTeamSend";
 import { createModelSelection, pickModelSelection } from "@egresscode/shared/model";
 import { useNavigate } from "@tanstack/react-router";
 import { PlusIcon, XIcon } from "lucide-react";
@@ -72,6 +74,7 @@ export function AgentTeamEditor({
   modelDisabledReason,
   update,
 }: AgentTeamEditorProps) {
+  const gt = useGT();
   const navigate = useNavigate();
   const labelEdited = useRef(false);
 
@@ -81,7 +84,12 @@ export function AgentTeamEditor({
     for (const [roleId, selection] of Object.entries(assignments)) {
       if (nextIds.has(roleId)) nextAssignments[roleId] = selection;
     }
-    update({ agentRoles: next, agentRoleAssignments: nextAssignments });
+    update({
+      agentRoles: next,
+      ...(Object.keys(nextAssignments).length < Object.keys(assignments).length
+        ? { agentRoleAssignments: nextAssignments }
+        : {}),
+    });
   };
 
   const setAssignment = (roleId: string, selection: ModelSelection | null) => {
@@ -91,112 +99,159 @@ export function AgentTeamEditor({
     update({ agentRoleAssignments: next });
   };
 
-  const assignModel = (role: AgentRole, instanceId: ProviderInstanceId, model: string) => {
-    const reason = modelDisabledReason(instanceId, model);
-    if (reason) {
-      toastManager.add({
-        type: "error",
-        title: `${role.label} model not saved`,
-        description: reason,
-      });
-      return;
-    }
-    setAssignment(role.id, pickModelSelection(assignments[role.id] ?? null, instanceId, model));
+  const setFallback = (roleId: string, selection: ModelSelection | null) =>
+    update({
+      agentRoles: roles.map((role) =>
+        role.id === roleId ? { ...role, fallbackModelSelection: selection } : role,
+      ),
+    });
+
+  const renderModelPicker = (
+    role: AgentRole,
+    selection: ModelSelection | null,
+    fallback: boolean,
+  ) => {
+    const selectedEntry = entries.find((entry) => entry.instanceId === selection?.instanceId);
+    const anchorEntry = selectedEntry ?? entries[0];
+    if (!anchorEntry) return null;
+
+    const setSelection = (next: ModelSelection) =>
+      fallback ? setFallback(role.id, next) : setAssignment(role.id, next);
+    const effortTraits: TraitsSelectionInput | null =
+      selection && selectedEntry
+        ? {
+            provider: selectedEntry.driverKind,
+            instanceId: selection.instanceId,
+            models: selectedEntry.models,
+            model: selection.model,
+            modelOptions: selection.options,
+            onModelOptionsChange: (options) =>
+              setSelection(createModelSelection(selection.instanceId, selection.model, options)),
+          }
+        : null;
+    const effort = describeComposerEffort(effortTraits, settings.effortDisplay, "sm");
+    return (
+      <ProviderModelPicker
+        environmentId={environmentId}
+        activeInstanceId={anchorEntry.instanceId}
+        model={selection?.model ?? ""}
+        lockedProvider={null}
+        instanceEntries={entries}
+        modelOptionsByInstance={getCustomModelOptionsByInstance(
+          settings,
+          providers,
+          selection?.instanceId,
+          selection?.model,
+        )}
+        triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+        triggerAriaLabel={
+          fallback
+            ? gt("{role} fallback model", { role: role.label })
+            : gt("{role} model", { role: role.label })
+        }
+        {...(selection ? {} : { triggerLabel: fallback ? gt("None") : gt("Unassigned") })}
+        getModelDisabledReason={modelDisabledReason}
+        onOpenProviderSetup={(instanceId) => {
+          if (environmentId)
+            void navigate({
+              to: "/settings/providers",
+              search: { environmentId, instanceId },
+            });
+        }}
+        onInstanceModelChange={(instanceId, model) => {
+          const reason = modelDisabledReason(instanceId, model);
+          if (reason) {
+            toastManager.add({
+              type: "error",
+              title: fallback
+                ? gt("{role} fallback model not saved", { role: role.label })
+                : gt("{role} model not saved", { role: role.label }),
+              description: reason,
+            });
+            return;
+          }
+          const target = entries
+            .find((entry) => entry.instanceId === instanceId)
+            ?.models.find((candidate) => candidate.slug === model);
+          setSelection(
+            sanitizeModelSelectionOptions(
+              pickModelSelection(selection, instanceId, model),
+              target && (target.capabilities?.optionDescriptors ?? []).map((option) => option.id),
+            ),
+          );
+        }}
+        {...(effortTraits
+          ? {
+              triggerSuffix: effort.suffix,
+              triggerDetail: effort.detail,
+              effortColumn: <ComposerEffortColumn traits={effortTraits} />,
+            }
+          : {})}
+      />
+    );
   };
 
   return (
     <div className="mt-3 max-w-2xl space-y-3 pb-3.5" key={`${scopeKey}:${mixed}`}>
       {(mixed ? [] : roles).map((role, index) => {
         const assigned = assignments[role.id] ?? null;
-        const anchorEntry = assigned
-          ? entries.find((entry) => entry.instanceId === assigned.instanceId)
-          : entries[0];
-        const roleEntry = anchorEntry;
-        const effortTraits: TraitsSelectionInput | null =
-          assigned && assigned.model.length > 0 && roleEntry
-            ? {
-                provider: roleEntry.driverKind,
-                instanceId: roleEntry.instanceId,
-                models: roleEntry.models,
-                model: assigned.model,
-                modelOptions: assigned.options,
-                onModelOptionsChange: (nextOptions) => {
-                  setAssignment(
-                    role.id,
-                    createModelSelection(roleEntry.instanceId, assigned.model, nextOptions),
-                  );
-                },
-              }
-            : null;
-        const effort = describeComposerEffort(effortTraits, settings.effortDisplay, "sm");
+        const fallback = role.fallbackModelSelection ?? null;
         return (
           <div key={role.id} className="space-y-1.5 rounded-md border border-border/60 px-3 py-2.5">
-            <div className="flex items-center gap-2">
-              <Input
-                aria-label={`${role.label} role name`}
-                className="h-7 w-36"
-                defaultValue={role.label}
-                onChange={() => {
-                  labelEdited.current = true;
-                }}
-                onBlur={(event) => {
-                  const label = event.target.value.trim();
-                  if (labelEdited.current && label.length > 0 && label !== role.label) {
-                    const next = roles.slice();
-                    next[index] = { ...role, label };
-                    setRoles(next);
-                  }
-                  labelEdited.current = false;
-                }}
-              />
-              {entries.length > 0 && anchorEntry ? (
-                <ProviderModelPicker
-                  environmentId={environmentId}
-                  activeInstanceId={assigned?.instanceId ?? anchorEntry.instanceId}
-                  model={assigned?.model ?? ""}
-                  lockedProvider={null}
-                  instanceEntries={entries}
-                  modelOptionsByInstance={getCustomModelOptionsByInstance(
-                    settings,
-                    providers,
-                    assigned?.instanceId,
-                    assigned?.model,
-                  )}
-                  triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                  triggerAriaLabel={`${role.label} model`}
-                  {...(assigned ? {} : { triggerLabel: "Unassigned" })}
-                  getModelDisabledReason={modelDisabledReason}
-                  onOpenProviderSetup={(instanceId) => {
-                    if (environmentId)
-                      void navigate({
-                        to: "/settings/providers",
-                        search: { environmentId, instanceId },
-                      });
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="w-36 shrink-0">
+                <Input
+                  aria-label={gt("{role} role name", { role: role.label })}
+                  size="compact"
+                  key={role.label}
+                  defaultValue={role.label}
+                  onChange={() => {
+                    labelEdited.current = true;
                   }}
-                  onInstanceModelChange={(instanceId, model) =>
-                    assignModel(role, instanceId, model)
-                  }
-                  {...(effortTraits
-                    ? {
-                        triggerSuffix: effort.suffix,
-                        triggerDetail: effort.detail,
-                        effortColumn: <ComposerEffortColumn traits={effortTraits} />,
-                      }
-                    : {})}
+                  onBlur={(event) => {
+                    const label = event.target.value.trim();
+                    if (labelEdited.current && label.length > 0 && label !== role.label) {
+                      const next = roles.slice();
+                      next[index] = { ...role, label };
+                      setRoles(next);
+                    }
+                    labelEdited.current = false;
+                  }}
                 />
-              ) : (
-                <span className="text-sm text-muted-foreground">No providers available</span>
+              </div>
+              {renderModelPicker(role, assigned, false) ?? (
+                <span className="text-sm text-muted-foreground">
+                  <T>No providers available</T>
+                </span>
               )}
-              <div className="ml-auto flex items-center gap-1">
+              {entries.length > 0 || fallback !== null ? (
+                <div className="flex min-w-0 flex-wrap items-center gap-1">
+                  <span className="shrink-0 pl-0.5 text-xs text-muted-foreground">
+                    <T>Fallback</T>
+                  </span>
+                  {renderModelPicker(role, fallback, true)}
+                  {fallback !== null ? (
+                    <Button
+                      variant="ghost-muted"
+                      size="icon-xs"
+                      aria-label={gt("Clear {role} fallback model", { role: role.label })}
+                      onClick={() => setFallback(role.id, null)}
+                    >
+                      <XIcon />
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+              <div className="ml-auto flex shrink-0 items-center gap-1">
                 {assigned ? (
                   <Button variant="ghost" size="xs" onClick={() => setAssignment(role.id, null)}>
-                    Clear
+                    <T>Clear</T>
                   </Button>
                 ) : null}
                 <Button
                   variant="ghost"
                   size="icon-xs"
-                  aria-label={`Remove ${role.label}`}
+                  aria-label={gt("Remove {role}", { role: role.label })}
                   onClick={() => setRoles(roles.filter((r) => r.id !== role.id))}
                 >
                   <XIcon className="size-3.5" />
@@ -204,20 +259,18 @@ export function AgentTeamEditor({
               </div>
             </div>
             <Textarea
-              aria-label={`${role.label} instructions`}
-              className="min-h-0"
+              aria-label={gt("{role} instructions", { role: role.label })}
+              key={role.prompt ?? ""}
               rows={1}
               spellCheck={false}
-              placeholder="Instructions prepended to this role's prompt"
+              placeholder={gt("Instructions prepended to this role's prompt")}
               defaultValue={role.prompt ?? ""}
               onBlur={(event) => {
                 const prompt = event.target.value.trim();
                 if (prompt !== (role.prompt ?? "")) {
                   const next = roles.slice();
-                  next[index] = {
-                    ...role,
-                    ...(prompt.length > 0 ? { prompt } : {}),
-                  };
+                  const { prompt: _previousPrompt, ...roleWithoutPrompt } = role;
+                  next[index] = prompt ? { ...role, prompt } : roleWithoutPrompt;
                   setRoles(next);
                 }
               }}
@@ -227,7 +280,7 @@ export function AgentTeamEditor({
       })}
       {mixed ? (
         <span className="text-sm text-muted-foreground">
-          Agent teams differ across targets. Reset to edit a shared team.
+          <T>Agent teams differ across targets. Reset to edit a shared team.</T>
         </span>
       ) : null}
       {!mixed ? (
@@ -240,13 +293,13 @@ export function AgentTeamEditor({
                 ...roles,
                 {
                   id: `role-${Date.now().toString(36)}`,
-                  label: "New role",
+                  label: gt("New role"),
                 },
               ])
             }
           >
             <PlusIcon className="size-3.5" />
-            Add role
+            <T>Add role</T>
           </Button>
           {DEFAULT_AGENT_ROLES.filter((preset) => roles.every((role) => role.id !== preset.id)).map(
             (preset) => (
@@ -279,7 +332,7 @@ export function AgentTeamEditor({
                 )
               }
             >
-              Use default role prompts
+              <T>Use default role prompts</T>
             </Button>
           ) : null}
         </div>
@@ -303,6 +356,7 @@ export function AgentTeamSettings({
   mixed,
   modelDisabledReason,
 }: AgentTeamSettingsProps) {
+  const gt = useGT();
   const updateSettings = useUpdateScopedSettings();
   const roles = settings.agentRoles;
   const assignments = settings.agentRoleAssignments;
@@ -310,7 +364,15 @@ export function AgentTeamSettings({
     mixed ||
     Object.keys(assignments).length > 0 ||
     roles.length !== DEFAULT_AGENT_ROLES.length ||
-    roles.some((role, i) => DEFAULT_AGENT_ROLES[i]?.id !== role.id);
+    roles.some((role, i) => {
+      const preset = DEFAULT_AGENT_ROLES[i];
+      return (
+        role.id !== preset?.id ||
+        role.label !== preset.label ||
+        role.prompt !== preset.prompt ||
+        role.fallbackModelSelection != null
+      );
+    });
 
   return (
     <SettingsRow
@@ -318,11 +380,11 @@ export function AgentTeamSettings({
       settingKeys={["agentRoles", "agentRoleAssignments"]}
       mixed={mixed}
       {...searchableSetting("agent-team")}
-      description="Named agent-team roles. Threads can override them."
+      description={gt("Named agent-team roles. Threads can override them.")}
       resetAction={
         dirty ? (
           <SettingResetButton
-            label="agent team"
+            ariaLabel={gt("agent team")}
             onClick={() =>
               updateSettings({
                 agentRoles: [...DEFAULT_AGENT_ROLES],

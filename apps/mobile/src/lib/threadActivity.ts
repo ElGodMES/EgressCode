@@ -1,3 +1,4 @@
+import { duplicateDelegateTaskItemIds } from "@egresscode/client-runtime/state/subagent-display";
 import type {
   ThreadPendingApproval,
   ThreadPendingUserInput,
@@ -86,7 +87,6 @@ import { truncate } from "@egresscode/shared/String";
 import type { HtmlRenderReference } from "@egresscode/shared/htmlRender";
 import type { McpAppReference } from "@egresscode/shared/mcpApp";
 import {
-  compactDynamicToolOutput,
   htmlRenderFromToolItem,
   sentMessageFromToolItem,
   mcpAppFromToolItem,
@@ -980,7 +980,7 @@ function isEmptyMessage(entry: RawThreadFeedEntry): boolean {
  */
 function groupAdjacentActivities(
   entries: ReadonlyArray<RawThreadFeedEntry>,
-  childrenByRun: ReadonlyMap<RunId, ReadonlySet<string>>,
+  duplicateDelegations: ReadonlySet<TurnItemId>,
   onRestart?: (entryIndex: number, groupedLength: number) => void,
 ): ThreadFeedEntry[] {
   const grouped: ThreadFeedEntry[] = [];
@@ -1012,23 +1012,11 @@ function groupAdjacentActivities(
 
   for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
     const entry = entries[entryIndex]!;
-    if (entry.type === "activity") {
-      const item = entry.activity.projectedItem.item;
-      if (
-        item.type === "dynamic_tool" &&
-        item.runId !== null &&
-        (item.status === "running" || item.status === "completed") &&
-        resolveT3McpToolDefinition(item.toolName)?.summaryAction === "delegate" &&
-        !workEntryDisplayIndicatesToolFailure(entry.activity.workEntry)
-      ) {
-        const output = compactDynamicToolOutput(item.output);
-        if (
-          !output?.isError &&
-          output?.taskId !== undefined &&
-          childrenByRun.get(item.runId)?.has(output.taskId)
-        )
-          continue;
-      }
+    if (
+      entry.type === "activity" &&
+      duplicateDelegations.has(entry.activity.projectedItem.item.id)
+    ) {
+      continue;
     }
     if (isEmptyMessage(entry)) {
       continue;
@@ -2482,7 +2470,7 @@ interface ThreadFeedBuild {
   readonly nodes: ReadonlyArray<OrchestrationV2ExecutionNode> | undefined;
   readonly checkpointSummaries: ReadonlyArray<ThreadCheckpointSummary> | undefined;
   readonly foldedAnswerRunIdByMessageId: ReadonlyMap<string, RunId | null>;
-  readonly delegatedChildrenByRun: ReadonlyMap<RunId, ReadonlySet<string>>;
+  readonly duplicateDelegations: ReadonlySet<TurnItemId>;
   readonly feed: ReadonlyArray<ThreadFeedEntry>;
   /** Grouping is empty before `row`: the rows before it produced `feed.slice(0, feedLength)`. */
   readonly restarts: ReadonlyArray<{ readonly row: number; readonly feedLength: number }>;
@@ -2539,18 +2527,6 @@ function mapsEqual<K, V>(left: ReadonlyMap<K, V>, right: ReadonlyMap<K, V>): boo
   return true;
 }
 
-function setMapsEqual<K, V>(
-  left: ReadonlyMap<K, ReadonlySet<V>>,
-  right: ReadonlyMap<K, ReadonlySet<V>>,
-): boolean {
-  if (left.size !== right.size) return false;
-  for (const [key, values] of left) {
-    const other = right.get(key);
-    if (other === undefined || !setsEqual(values, other)) return false;
-  }
-  return true;
-}
-
 /** Index of the first entry that differs, or the shorter length when one extends the other. */
 function firstChangedIndex<T>(previous: ReadonlyArray<T>, next: ReadonlyArray<T>): number {
   const limit = Math.min(previous.length, next.length);
@@ -2599,16 +2575,28 @@ export function buildThreadFeed(
   // is reused only while these match the build that produced it.
   // An answer that started a later run stays a normal message at that run's position.
   const foldedAnswerRunIdByMessageId = new Map<string, RunId | null>();
-  const delegatedChildrenByRun = new Map<RunId, Set<string>>();
+  const delegationCandidates: OrchestrationV2TurnItem[] = [];
   for (const { item } of visibleTurnItems) {
     if (item.type === "user_input_request" && item.questionAnswer) {
       foldedAnswerRunIdByMessageId.set(`async-answer:${item.questionAnswer.requestId}`, item.runId);
-    } else if (item.type === "subagent" && item.origin === "app_owned" && item.runId !== null) {
-      const children = delegatedChildrenByRun.get(item.runId) ?? new Set<string>();
-      children.add(item.subagentId);
-      delegatedChildrenByRun.set(item.runId, children);
+    } else if (
+      item.type === "subagent" ||
+      (item.type === "dynamic_tool" &&
+        resolveT3McpToolDefinition(item.toolName)?.summaryAction === "delegate" &&
+        !workEntryDisplayIndicatesToolFailure({
+          id: item.id,
+          createdAt: "",
+          label: "",
+          itemType: item.type,
+          tone: itemWorkLogTone(item),
+          toolLifecycleStatus: itemLifecycleStatus(item),
+          structuredPayload: item,
+        }))
+    ) {
+      delegationCandidates.push(item);
     }
   }
+  const duplicateDelegations = duplicateDelegateTaskItemIds(delegationCandidates);
 
   const cache = options?.cache;
   const previous = cache?.feedBuild ?? null;
@@ -2621,7 +2609,7 @@ export function buildThreadFeed(
     previous.nodes === options?.nodes &&
     checkpointSummariesEqual(previous.checkpointSummaries, options?.checkpointSummaries) &&
     mapsEqual(previous.foldedAnswerRunIdByMessageId, foldedAnswerRunIdByMessageId) &&
-    setMapsEqual(previous.delegatedChildrenByRun, delegatedChildrenByRun)
+    setsEqual(previous.duplicateDelegations, duplicateDelegations)
   ) {
     const firstChanged = firstChangedIndex(previous.rows, visibleTurnItems);
     restartIndex = previous.restarts.length - 1;
@@ -2827,7 +2815,7 @@ export function buildThreadFeed(
       if (!checkpointSummary || checkpointSummary.runId !== entry.message.runId) return entry;
       return { ...entry, message: { ...entry.message, checkpointSummary } };
     }),
-    delegatedChildrenByRun,
+    duplicateDelegations,
     // Anchored messages shift entries away from their rows; such a build is not reused.
     anchoredMessages.length > 0
       ? undefined
@@ -2849,7 +2837,7 @@ export function buildThreadFeed(
             nodes: options?.nodes,
             checkpointSummaries: options?.checkpointSummaries,
             foldedAnswerRunIdByMessageId,
-            delegatedChildrenByRun,
+            duplicateDelegations,
             feed,
             restarts,
           };

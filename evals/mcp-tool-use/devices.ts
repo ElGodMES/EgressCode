@@ -7,6 +7,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as EffectNodePath from "@effect/platform-node/NodePath";
 import {
   DeviceError,
   type DeviceHostId,
@@ -183,7 +184,7 @@ export const AGENT_DEVICE_SHELL = [
   HELP,
 ].join("\n");
 
-const FLAGS = new Set(HELP.match(/--[a-z][a-z\d-]*/g));
+const FLAGS = new Set([...(HELP.match(/--[a-z][a-z\d-]*/g) ?? []), ...TARGET_FLAGS]);
 /** Flags agent-device's help shows taking a value, such as `--scope <app|device|system>`. */
 const VALUE_FLAGS = new Set(
   [...HELP.matchAll(/(--[a-z][a-z\d-]*)(?: <| [a-z]+\|)/g)].map((match) => match[1]),
@@ -681,6 +682,8 @@ export const makeDeviceTools = Effect.fn("evaluateMcpToolUse.makeDeviceTools")(f
     const session = yield* agentDeviceSession(threadId, device.hostId, deviceId);
     owners.push({ deviceId, threadId, session });
   }
+  const guestPath =
+    environment.platform === "win32" ? EffectNodePath.layerWin32 : EffectNodePath.layerPosix;
   const config = ServerConfig.layerTest(environment.cwd, `${home}/.ec`);
   const files = FileSystem.layerNoop({
     makeDirectory: () => Effect.void,
@@ -787,6 +790,7 @@ export const makeDeviceTools = Effect.fn("evaluateMcpToolUse.makeDeviceTools")(f
       ),
       Layer.provideMerge(config),
       Layer.provideMerge(files),
+      Layer.provideMerge(guestPath),
     ),
   );
   type Entry = Parameters<McpServer.McpServer["Service"]["addTool"]>[0];
@@ -827,6 +831,7 @@ export const makeDeviceTools = Effect.fn("evaluateMcpToolUse.makeDeviceTools")(f
       Effect.provideService(McpSchema.McpRequestContext, request),
       Effect.provideService(HostProcess.ExecutablePath, NODE),
       Effect.provideService(HostProcess.Platform, environment.platform as NodeJS.Platform),
+      Effect.provide(guestPath),
       Effect.provideService(Injected, failure),
       // T3 logs each failed screenshot; the result already says so.
       Effect.provideService(References.MinimumLogLevel, "Error"),

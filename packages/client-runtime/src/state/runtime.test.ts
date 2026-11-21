@@ -8,6 +8,7 @@ import {
   type FilesystemBrowseEntry,
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2ArchivedShellSnapshot,
+  type OrchestrationV2GetThreadScratchpadInput,
   ThreadId,
   ProjectId,
   type ReviewDiffPreviewInput,
@@ -1342,6 +1343,55 @@ describe("environment query lifecycle", () => {
       const registry = yield* mountEnvironmentQuery(atom);
       expect(yield* readEnvironmentQuery(registry, atom)).toEqual({
         fork: { title: "Fork", projectId: supported ? projectId : null },
+      });
+    }),
+  );
+
+  it.effect("loads the default scratchpad and a separate bounded older page", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("scratchpad");
+      const harness = yield* makeEnvironmentQueryHarness(Effect.void, {
+        rpcSession: {
+          client: {
+            [ORCHESTRATION_V2_WS_METHODS.getThreadScratchpad]: (
+              input: OrchestrationV2GetThreadScratchpadInput,
+            ) =>
+              Effect.succeed({
+                teamThreadId: input.threadId,
+                exists: true,
+                notes: input.cursor ?? "latest notes",
+                checklist: [],
+                ...(input.limit === undefined
+                  ? {}
+                  : {
+                      truncated: true,
+                      totalBytes: (input.maxBytes ?? 0) + input.limit,
+                      nextCursor: "earlier notes",
+                    }),
+              }),
+          },
+        } as unknown as RpcSession.RpcSession,
+      });
+      const runtime = harness.runtime as unknown as Atom.AtomRuntime<
+        EnvironmentRegistry.EnvironmentRegistry | HttpClient.HttpClient
+      >;
+      const { threadScratchpad } = createOrchestrationEnvironmentAtoms(runtime);
+      const environmentId = QUERY_ENVIRONMENT.environmentId;
+      const latest = threadScratchpad({ environmentId, input: { threadId } });
+      const older = threadScratchpad({
+        environmentId,
+        input: { threadId, maxBytes: 1024, limit: 10, cursor: "older notes" },
+      });
+      const latestRegistry = yield* mountEnvironmentQuery(latest);
+      const olderRegistry = yield* mountEnvironmentQuery(older);
+      expect(yield* readEnvironmentQuery(latestRegistry, latest)).toMatchObject({
+        notes: "latest notes",
+      });
+      expect(yield* readEnvironmentQuery(olderRegistry, older)).toMatchObject({
+        notes: "older notes",
+        truncated: true,
+        totalBytes: 1034,
+        nextCursor: "earlier notes",
       });
     }),
   );

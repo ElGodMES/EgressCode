@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
+  NodeId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -29,7 +30,11 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
-import { limitRecoveryCommand, usageLimitChoiceCommand } from "./UsageLimitRecoveryWorker.ts";
+import {
+  limitRecoveryCommand,
+  recoveryRole,
+  usageLimitChoiceCommand,
+} from "./UsageLimitRecoveryWorker.ts";
 
 it.effect("idle sweeps skip SQL until the next wake time or a relevant event", () =>
   Effect.gen(function* () {
@@ -194,7 +199,7 @@ describe("limitRecoveryCommand arming", () => {
 });
 
 describe("usageLimitChoiceCommand", () => {
-  it("offers alternates only for a fresh, unarmed, future-reset failure with no pending request", () => {
+  it("offers a model or a future reset for an unarmed usage-limit failure", () => {
     const fresh = failedThread(5 * 60_000, -HOUR_MS);
     const offer = usageLimitChoiceCommand(fresh, [sampleAlternate], nowMs);
     assert.isNotNull(offer);
@@ -203,10 +208,21 @@ describe("usageLimitChoiceCommand", () => {
     assert.equal(offer?.resetAt, fresh.usageLimitResetAt);
     assert.deepEqual(offer?.alternates, [sampleAlternate]);
 
-    // Empty alternates, overdue reset, already armed, settled, archived, or pending request are skipped.
-    assert.isNull(usageLimitChoiceCommand(fresh, [], nowMs));
+    assert.deepEqual(usageLimitChoiceCommand(fresh, [], nowMs)?.alternates, []);
+    for (const usageLimitResetAt of [
+      null,
+      "not-a-date",
+      DateTime.formatIso(DateTime.makeUnsafe(nowMs - 1)),
+    ]) {
+      const noReset = { ...fresh, usageLimitResetAt };
+      assert.isNull(usageLimitChoiceCommand(noReset, [], nowMs));
+      assert.deepInclude(usageLimitChoiceCommand(noReset, [sampleAlternate], nowMs), {
+        resetAt: null,
+        alternates: [sampleAlternate],
+      });
+    }
     assert.isNull(
-      usageLimitChoiceCommand(failedThread(2 * HOUR_MS, 1000), [sampleAlternate], nowMs),
+      usageLimitChoiceCommand(failedThread(2 * HOUR_MS, 1000), [sampleAlternate], nowMs)?.resetAt,
     );
     assert.isNull(
       usageLimitChoiceCommand(
@@ -246,6 +262,61 @@ describe("usageLimitChoiceCommand", () => {
   });
 });
 
+it("resolves the team lead and delegated roles before matching provider and model", () => {
+  const thread = failedThread(5 * 60_000, -HOUR_MS);
+  const roles = [
+    { id: "orchestrator", label: "Orchestrator" },
+    { id: "coder", label: "Coder", fallbackModelSelection: sampleAlternate.selection },
+    { id: "inspector", label: "Inspector" },
+  ];
+  const assignments = {
+    orchestrator: thread.modelSelection,
+    coder: thread.modelSelection,
+    inspector: thread.modelSelection,
+  };
+  assert.equal(
+    recoveryRole(
+      {
+        ...thread,
+        firstUserPrompt: "You are leading an agent team.",
+      },
+      roles,
+      assignments,
+    )?.id,
+    "orchestrator",
+  );
+  const child = { ...thread, delegatedTaskId: NodeId.make("node:recovery-task") };
+  assert.equal(
+    recoveryRole(
+      {
+        ...child,
+        firstUserPrompt: "Act as the implementation sub-agent for this task.\n\nFix it.",
+      },
+      roles,
+      assignments,
+    )?.id,
+    "coder",
+  );
+  assert.equal(
+    recoveryRole(
+      {
+        ...child,
+        firstUserPrompt: "[[egresscode:leaf-inspector:v1]]\n\nInspect it.",
+      },
+      roles,
+      assignments,
+    )?.id,
+    "inspector",
+  );
+  assert.equal(
+    recoveryRole(child, roles, assignments, "Act as the coder sub-agent for this task.\n\nFix it.")
+      ?.id,
+    "coder",
+  );
+  assert.isUndefined(recoveryRole(child, roles, assignments));
+  assert.equal(recoveryRole(child, roles, { coder: thread.modelSelection })?.id, "coder");
+});
+
 describe("UsageLimitRecoveryWorker choice sweep", () => {
   const alternateProvider: ServerProvider = {
     instanceId: ProviderInstanceId.make("claudeAgent"),
@@ -271,13 +342,21 @@ describe("UsageLimitRecoveryWorker choice sweep", () => {
   };
 
   it.effect(
-    "offers a usage-limit choice card once under default settings and parks on replayed offers",
+    "offers the team lead fallback without a reset and parks when the offer is recorded",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(nowMs);
         const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
         const sweeps = yield* Ref.make(0);
-        const candidate = failedThread(5 * 60_000, -HOUR_MS);
+        const fallbackModelSelection = {
+          instanceId: alternateProvider.instanceId,
+          model: "claude-configured-fallback",
+        };
+        const candidate = failedThread(5 * 60_000, -HOUR_MS, {
+          usageLimitResetAt: null,
+          firstUserPrompt: "You are leading an agent team.",
+          agentRoles: [{ id: "orchestrator", label: "Orchestrator", fallbackModelSelection }],
+        });
         const layer = UsageLimitRecoveryWorker.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
@@ -317,11 +396,73 @@ describe("UsageLimitRecoveryWorker choice sweep", () => {
           yield* TestClock.adjust("30 seconds");
           const sent = yield* Ref.get(dispatched);
           assert.equal(sent.length, 1);
-          assert.equal(sent[0]?.type, "thread.usage-limit-choice.offer");
+          const offer = sent[0];
+          assert(offer?.type === "thread.usage-limit-choice.offer");
+          assert.isNull(offer.resetAt);
+          assert.deepEqual(offer.alternates[0]?.selection, fallbackModelSelection);
           // One sweep acted, the next observed empty candidates and parked the DueHint.
           assert.equal(yield* Ref.get(sweeps), 2);
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect("disarms a stale usage-limit continuation and parks its sweep", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const attempts = yield* Ref.make(0);
+      const disarmed = yield* Ref.make(false);
+      const initial = failedThread(HOUR_MS, 60_000);
+      const limitRecovery = {
+        runId: initial.latestRunId!,
+        resetAt: initial.usageLimitResetAt!,
+        autoResume: true,
+      };
+      const candidate = { ...initial, limitRecovery };
+      const layer = UsageLimitRecoveryWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Scheduler.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getLimitRecoveryCandidates: () =>
+                Ref.get(disarmed).pipe(Effect.map((done) => (done ? [] : [candidate]))),
+              getLimitRecoveryWakeAt: () => Effect.succeed(null),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command) =>
+                Ref.update(attempts, (count) => count + 1).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new Orchestrator.OrchestratorDispatchError({
+                        commandId: command.commandId,
+                        commandType: command.type,
+                        staleReason: "provider_changed",
+                      }),
+                    ),
+                  ),
+                ),
+            }),
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.never,
+              disarmStaleLimitRecovery: (threadId, expected) =>
+                Effect.sync(() => {
+                  assert.equal(threadId, candidate.id);
+                  assert.deepEqual(expected, limitRecovery);
+                }).pipe(Effect.andThen(Ref.set(disarmed, true))),
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+              streamChanges: Stream.never,
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("30 seconds");
+        assert.isTrue(yield* Ref.get(disarmed));
+        assert.equal(yield* Ref.get(attempts), 1);
+      }).pipe(Effect.provide(layer));
+    }),
   );
 
   it.effect(

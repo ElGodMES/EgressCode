@@ -11,6 +11,8 @@ import {
 } from "@egresscode/contracts";
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
 import {
+  normalizeT3McpToolLabel,
+  parseMcpQualifiedToolName,
   resolveT3McpSummaryAction,
   resolveT3McpToolDefinition,
   type T3McpToolDefinition,
@@ -135,19 +137,40 @@ export type ToolGroupSummaryKind =
   | "mixed";
 
 export function normalizeCompactToolLabel(value: string): string {
-  return value.replace(/\s+(?:complete|completed)\s*$/i, "").trim();
+  const label = normalizeT3McpToolLabel(value);
+  const qualified = parseMcpQualifiedToolName(label);
+  return qualified ? qualified.tool.replace(/[_-]+/g, " ").trimEnd() : label;
 }
 
 function workEntryToolName(
   entry: Pick<WorkLogPresentationEntry, "label" | "toolTitle" | "toolData" | "structuredPayload">,
 ): string | undefined {
   const item = entry.structuredPayload;
-  if (item?.type === "dynamic_tool" && item.toolName) return item.toolName;
-  const data = asRecord(entry.toolData);
+  const itemToolName = item?.type === "dynamic_tool" ? item.toolName : undefined;
+  const data = itemToolName ? null : asRecord(entry.toolData);
   if (typeof data?.server === "string" && typeof data.tool === "string") {
     return `${data.server}.${data.tool}`;
   }
-  if (typeof data?.toolName === "string") return data.toolName;
+  const name = itemToolName || (typeof data?.toolName === "string" ? data.toolName : undefined);
+  if (name) {
+    if (
+      name.includes(".") ||
+      parseMcpQualifiedToolName(normalizeT3McpToolLabel(name)) ||
+      resolveT3McpToolDefinition(name)
+    ) {
+      return name;
+    }
+    for (const title of [item?.title, entry.toolTitle, entry.label]) {
+      if (
+        title &&
+        parseMcpQualifiedToolName(normalizeT3McpToolLabel(title))?.isEcServer &&
+        resolveT3McpToolDefinition(title)
+      ) {
+        return title;
+      }
+    }
+    return name;
+  }
   return resolveT3McpToolDefinition(entry.toolTitle) ? entry.toolTitle : entry.label;
 }
 
@@ -181,6 +204,19 @@ function ecToolStatusKey(status: string | undefined) {
     : "other";
 }
 
+function parseToolInputRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value === "string") {
+    try {
+      return parseToolInputRecord(JSON.parse(value));
+    } catch {
+      return null;
+    }
+  }
+  const record = asRecord(value);
+  if (!record) return null;
+  return typeof record.toolName === "string" ? asRecord(record.args) : record;
+}
+
 function resolveT3McpToolPresentation(
   definition: T3McpToolDefinition | null,
   status: string | undefined,
@@ -198,20 +234,26 @@ function resolveT3McpToolPresentation(
     definition.summaryAction === "unwatch-pr"
       ? definition.summaryAction
       : undefined;
-  const payload = asRecord(data);
+  const targetsChangeRequest =
+    (actionKind !== undefined && actionKind !== "list-prs") ||
+    definition.summaryAction === "read-pr" ||
+    definition.summaryAction === "update-pr" ||
+    definition.summaryAction === "respond-pr" ||
+    definition.summaryAction === "review-pr" ||
+    definition.summaryAction === "merge-pr";
+  const payload = parseToolInputRecord(data);
   const input =
-    asRecord(payload?.arguments) ?? asRecord(payload?.input) ?? asRecord(payload?.rawInput);
+    parseToolInputRecord(payload?.arguments) ??
+    parseToolInputRecord(payload?.input) ??
+    parseToolInputRecord(payload?.rawInput) ??
+    payload;
   const urlTarget =
     typeof input?.url === "string" ? sourceControlClients.parseChangeRequestUrl(input.url) : null;
   const number = urlTarget?.link.number ?? input?.number;
   const { shortLabel } = (urlTarget?.definition ?? sourceControlClients.get(undefined))
     .changeRequest;
   const pullRequestNumber =
-    actionKind !== undefined &&
-    actionKind !== "list-prs" &&
-    typeof number === "number" &&
-    Number.isSafeInteger(number) &&
-    number > 0
+    targetsChangeRequest && typeof number === "number" && Number.isSafeInteger(number) && number > 0
       ? number
       : null;
   const sentence = ecToolSentence(definition.labels);
@@ -263,15 +305,14 @@ export function resolveWorkEntryToolPresentation(
   fallbackStatus?: "inProgress" | "completed",
   resolve: MFunctionType = mFallback,
 ) {
-  const definition = resolveT3McpToolDefinition(
-    workEntryToolName(entry),
-    workEntryToolInput(entry),
-  );
+  const rawInput = workEntryToolInput(entry);
+  const parsedInput = parseToolInputRecord(rawInput);
+  const definition = resolveT3McpToolDefinition(workEntryToolName(entry), parsedInput ?? rawInput);
   const status = entry.toolLifecycleStatus ?? fallbackStatus;
   return resolveT3McpToolPresentation(
     definition,
     definition && ecToolResultIndicatesFailure(workEntryToolOutput(entry)) ? "failed" : status,
-    entry.toolData,
+    parsedInput ?? entry.toolData,
     resolve,
   );
 }
@@ -373,7 +414,7 @@ function workLogEntryIsLocalCodeSearch(entry: WorkLogPresentationEntry): boolean
   return (
     entry.itemType === "file_search" ||
     (entry.itemType === "web_search" &&
-      /\bgrep\b/i.test(normalizeCompactToolLabel(entry.toolTitle ?? entry.label)))
+      /\bgrep\b/i.test(normalizeT3McpToolLabel(entry.toolTitle ?? entry.label)))
   );
 }
 
@@ -661,6 +702,12 @@ function summaryActionPriority(action: ToolGroupAction | T3McpToolSummaryAction)
     case "attachment-prepare":
     case "attachment-discard":
     case "attachment-send":
+    case "create-pr":
+    case "update-pr":
+    case "respond-pr":
+    case "merge-pr":
+    case "review-pr":
+    case "ci-rerun":
       return 0;
     case "other":
     case "update":

@@ -8,7 +8,23 @@ import {
   sentMessageFromToolItem,
   toolOutputImages,
   toolOutputIndicatesFailure,
+  unwrapAcpToolContentText,
 } from "./toolOutput.ts";
+
+describe("unwrapAcpToolContentText", () => {
+  it("joins text from nested ACP envelopes and preserves ordinary JSON inside a text block", () => {
+    const block = (text: string) => ({ type: "content", content: { type: "text", text } });
+    const json = '{"answer":42}';
+    const blocks = [block("hello"), block(" "), { type: "image" }, block(json)];
+
+    expect(unwrapAcpToolContentText(blocks)).toBe(`hello\n${json}`);
+    expect(unwrapAcpToolContentText(JSON.stringify(blocks))).toBe(`hello\n${json}`);
+    expect(unwrapAcpToolContentText(block(JSON.stringify(blocks)))).toBe(`hello\n${json}`);
+    expect(unwrapAcpToolContentText(block(""))).toBe("");
+    expect(unwrapAcpToolContentText(json)).toBeNull();
+    expect(unwrapAcpToolContentText('[{"type":"image"}]')).toBeNull();
+  });
+});
 
 describe("compactDynamicToolOutput", () => {
   it("extracts IDs through the MCP result envelopes used by T3 summaries", () => {
@@ -19,6 +35,15 @@ describe("compactDynamicToolOutput", () => {
       { structuredContent: JSON.parse(json), content: "Ignored alternative body" },
       [{ type: "text", text: json }],
       { content: [{ text: { text: json } }], isError: false },
+      { type: "content", content: { type: "text", text: json } },
+      [{ type: "content", content: { type: "text", text: json } }],
+      JSON.stringify([{ type: "content", content: { type: "text", text: json } }]),
+      [
+        {
+          type: "text",
+          text: JSON.stringify([{ type: "content", content: { type: "text", text: json } }]),
+        },
+      ],
       json,
     ]) {
       expect(compactDynamicToolOutput(value)).toEqual(metadata);
@@ -80,7 +105,13 @@ describe("compactDynamicToolOutput", () => {
     expect(
       compactDynamicToolOutput([
         { text: JSON.stringify({ threadId: "first" }) },
-        { text: JSON.stringify({ threadId: "second", isError: true, error: "Private error" }) },
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: JSON.stringify({ threadId: "second", isError: true, error: "Private error" }),
+          },
+        },
       ]),
     ).toEqual({ threadId: "first", isError: true });
     expect(

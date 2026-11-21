@@ -86,8 +86,14 @@ it.effect("answers device calls with T3's handlers over the case's world", () =>
       ["This machine", "build-mac"],
     );
     const opened = json((yield* tools.call("device_open", { hostId: MAC, deviceId: IPHONE })).text);
-    const { command } = opened.agentDevice;
-    assert.match(command, /^\/home\/user\/\.t3\/userdata\/device\/.+\/agent-device$/);
+    const { command, targetArgs } = opened.agentDevice;
+    assert.match(command, /^\/home\/user\/\.ec\/userdata\/device\/.+\/agent-device$/);
+    const configFlag = targetArgs.indexOf("--config");
+    assert.isAtLeast(configFlag, 0);
+    assert.match(
+      targetArgs[configFlag + 1],
+      /^\/home\/user\/\.ec\/userdata\/device\/hosts\/.+\.json$/,
+    );
     assert.include(opened.quickStart, command);
     assert.deepEqual(tools.launchers, [command]);
     // The image never reaches the model; T3's text result has the rest.

@@ -9,6 +9,7 @@ import {
 } from "@egresscode/contracts";
 import {
   DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+  MAX_TEAM_SCRATCHPAD_FILE_BYTES,
   serializeScratchpad,
   type ChecklistItem,
 } from "@egresscode/shared/scratchpad";
@@ -30,12 +31,14 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import {
+  mutateTeamScratchpad,
   readTeamScratchpad,
   TEAM_CHECKLIST_FILE_NAME,
   TEAM_SCRATCHPAD_ROOT_DIR,
   TeamScratchpadMutationGate,
   TeamScratchpadMutationQueue,
   teamScratchpadDirName,
+  teamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -95,14 +98,6 @@ const expectMcpFailure = <A, E, R>(
       return squashed;
     }),
   );
-
-const resultPath = (result: unknown): string =>
-  typeof result === "object" &&
-  result !== null &&
-  "path" in result &&
-  typeof result.path === "string"
-    ? result.path
-    : "";
 
 interface CallerLayerOptions {
   readonly fileSystem?: FileSystem.FileSystem;
@@ -218,17 +213,17 @@ it.effect(
             }),
           );
           expect(setChecklist).toMatchObject({
-            path: checklistPath,
             revision: expect.stringMatching(/^[0-9a-f]{12}$/),
-            completedCount: 1,
-            totalCount: 3,
           });
+          expect(setChecklist).not.toHaveProperty("path");
+          expect(setChecklist).not.toHaveProperty("inProgressId");
+          expect(setChecklist).not.toHaveProperty("completedCount");
+          expect(setChecklist).not.toHaveProperty("totalCount");
           initialItems = setChecklist!.items;
           expect(initialItems).toHaveLength(3);
           expect(initialItems[0]!.id).toMatch(/^chk_[0-9a-f]{12}$/);
           expect(initialItems[1]!.id).toMatch(/^chk_[0-9a-f]{12}$/);
           expect(initialItems[2]!.id).toMatch(/^chk_[0-9a-f]{12}$/);
-          expect(setChecklist!.inProgressId).toBe(initialItems[1]!.id);
 
           const appended = yield* lastResult(
             toolkit.handle("ec_scratchpad", {
@@ -239,10 +234,10 @@ it.effect(
             }),
           );
           expect(appended).toEqual({
-            path: scratchpadPath,
             byteLength: expect.any(Number),
             revision: expect.stringMatching(/^[0-9a-f]{12}$/),
           });
+          expect(appended).not.toHaveProperty("path");
           expect(appended).not.toHaveProperty("content");
           expect(appended).not.toHaveProperty("notes");
           expect(appended).not.toHaveProperty("checklist");
@@ -252,6 +247,8 @@ it.effect(
         expect(scratchpadPath.startsWith(config.stateDir)).toBe(true);
         expect(scratchpadPath.startsWith(workspaceRoot)).toBe(false);
         expect(checklistPath.startsWith(workspaceRoot)).toBe(false);
+        expect(yield* fs.exists(scratchpadPath)).toBe(true);
+        expect(yield* fs.exists(checklistPath)).toBe(true);
         expect(yield* fs.exists(path.join(workspaceRoot, "scratchpad.md"))).toBe(false);
 
         // 2. The parent reads the same files and updates checklist progress.
@@ -260,19 +257,21 @@ it.effect(
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
           const readResult = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
-          expect(readResult).toMatchObject({
-            path: scratchpadPath,
+          expect(readResult).toEqual({
+            byteLength: expect.any(Number),
             revision: scratchpadRev,
             exists: true,
             notes: "### [Planner] Context\nTarget file is handlers.ts.",
             truncated: false,
-            checklist: [],
           });
+          expect(readResult).not.toHaveProperty("path");
+          expect(readResult).not.toHaveProperty("checklist");
 
           const checklistRead = yield* lastResult(
             toolkit.handle("ec_checklist", { action: "read" }),
           );
-          expect(checklistRead).toMatchObject({ path: checklistPath, totalCount: 3 });
+          expect(checklistRead?.items).toHaveLength(3);
+          expect(checklistRead).not.toHaveProperty("path");
 
           const updated = yield* lastResult(
             toolkit.handle("ec_checklist", {
@@ -281,9 +280,8 @@ it.effect(
               status: "in_progress",
             }),
           );
-          expect(updated).toMatchObject({
-            path: checklistPath,
-            inProgressId: initialItems[1]!.id,
+          expect(updated).toEqual({
+            revision: expect.stringMatching(/^[0-9a-f]{12}$/),
             items: [
               {
                 id: initialItems[0]!.id,
@@ -319,26 +317,23 @@ it.effect(
             }),
           );
           expect(written).toEqual({
-            path: scratchpadPath,
             byteLength: expect.any(Number),
             revision: expect.stringMatching(/^[0-9a-f]{12}$/),
           });
+          expect(written).not.toHaveProperty("path");
           expect(written).not.toHaveProperty("content");
           expect(written).not.toHaveProperty("notes");
           expect(written).not.toHaveProperty("checklist");
 
           const readBack = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(readBack).toMatchObject({
-            path: scratchpadPath,
             exists: true,
             notes: "Rewritten notes body.",
             truncated: false,
-            checklist: [],
           });
 
           const teamRead = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
-          expect(teamRead).toMatchObject({
-            path: checklistPath,
+          expect(teamRead).toEqual({
             revision: checklistRev,
             items: [
               {
@@ -370,7 +365,6 @@ it.effect(
             }),
           );
           expect(emptiedNotes).toEqual({
-            path: scratchpadPath,
             byteLength: 0,
             revision: "0",
           });
@@ -381,30 +375,24 @@ it.effect(
               expectedRevision: checklistRev,
             }),
           );
-          expect(cleared).toMatchObject({
-            path: checklistPath,
+          expect(cleared).toEqual({
             revision: "0",
             items: [],
-            totalCount: 0,
           });
 
           const afterClear = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(afterClear).toMatchObject({
-            path: scratchpadPath,
             exists: false,
             notes: "",
             truncated: false,
-            checklist: [],
           });
 
           const emptyChecklist = yield* lastResult(
             toolkit.handle("ec_checklist", { action: "read" }),
           );
-          expect(emptyChecklist).toMatchObject({
-            path: checklistPath,
+          expect(emptyChecklist).toEqual({
             revision: "0",
             items: [],
-            totalCount: 0,
           });
 
           // Default read caps at 8 KiB preserving tail; maxBytes override returns up to 32 KiB.
@@ -511,23 +499,17 @@ it.effect(
           const toolkit = yield* ScratchpadToolkit;
           const notesRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(notesRead).toMatchObject({
-            path: scratchpadPathB,
             exists: false,
             notes: "",
             truncated: false,
-            checklist: [],
           });
 
           const emptyRead = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
           expect(emptyRead).toEqual({
-            path: checklistPathB,
             revision: "0",
             items: [],
-            inProgressId: null,
-            completedCount: 0,
-            totalCount: 0,
           });
-          expect(resultPath(emptyRead)).not.toBe(checklistPathA);
+          expect(checklistPathB).not.toBe(checklistPathA);
 
           yield* lastResult(
             toolkit.handle("ec_checklist", {
@@ -548,17 +530,14 @@ it.effect(
           const toolkit = yield* ScratchpadToolkit;
           const notesRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(notesRead).toMatchObject({
-            path: scratchpadPathA,
             exists: true,
             notes: "### [Planner]\nteam a notes",
-            checklist: [],
           });
           expect(notesRead?.notes).not.toContain("team b notes");
           expect(notesRead?.notes).not.toContain("pre-existing notes");
 
           const readA = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
           expect(readA).toMatchObject({
-            path: checklistPathA,
             items: [
               { id: teamAItemId, text: "Team A plan", status: "in_progress", owner: "Coder" },
             ],
@@ -568,13 +547,19 @@ it.effect(
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
           const childRead = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
-          expect(childRead).toMatchObject({ path: checklistPathA, totalCount: 1 });
-          expect(resultPath(childRead).startsWith(config.stateDir)).toBe(true);
-          expect(resultPath(childRead).startsWith(childWorktreeRoot)).toBe(false);
+          expect(childRead?.items).toHaveLength(1);
+          expect(checklistPathA.startsWith(config.stateDir)).toBe(true);
+          expect(checklistPathA.startsWith(childWorktreeRoot)).toBe(false);
+          expect(yield* fs.exists(checklistPathA)).toBe(true);
+          expect(yield* fs.exists(scratchpadPathA)).toBe(true);
+          expect(yield* fs.exists(checklistPathB)).toBe(true);
+          expect(yield* fs.exists(scratchpadPathB)).toBe(true);
+          expect(yield* fs.exists(path.join(childWorktreeRoot, TEAM_CHECKLIST_FILE_NAME))).toBe(
+            false,
+          );
 
           const notesRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(notesRead).toMatchObject({
-            path: scratchpadPathA,
             notes: "### [Planner]\nteam a notes",
           });
         }).pipe(Effect.provide(makeLayer(childAThreadId, true)));
@@ -608,7 +593,6 @@ it.effect("ec_checklist add uses non-empty items, falls back to text, and never 
           }),
         );
         expect(single).toMatchObject({
-          totalCount: 1,
           items: [
             {
               id: expect.stringMatching(/^chk_[0-9a-f]{12}$/),
@@ -622,7 +606,7 @@ it.effect("ec_checklist add uses non-empty items, falls back to text, and never 
         const textOnly = yield* lastResult(
           toolkit.handle("ec_checklist", { action: "add", text: "Second row" }),
         );
-        expect(textOnly).toMatchObject({ totalCount: 2 });
+        expect(textOnly?.items).toHaveLength(2);
 
         const multi = yield* lastResult(
           toolkit.handle("ec_checklist", {
@@ -631,7 +615,7 @@ it.effect("ec_checklist add uses non-empty items, falls back to text, and never 
             text: "Ignored text",
           }),
         );
-        expect(multi).toMatchObject({ totalCount: 4 });
+        expect(multi?.items).toHaveLength(4);
         const read = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
         expect(read!.items.map((item) => item.text)).toEqual([
           "Implement handler",
@@ -1309,7 +1293,7 @@ it.effect(
             toolkit.handle("ec_checklist", { action: "add_item", text: "Team B unblocked" }),
           );
         }).pipe(Effect.provide(makeLayer(teamB, false)));
-        expect(teamBRes!.totalCount).toBe(1);
+        expect(teamBRes!.items).toHaveLength(1);
 
         // Team A's scratchpad file also does not block on Team A's checklist lock.
         const teamAScratchpadRes = yield* Effect.gen(function* () {
@@ -1480,7 +1464,6 @@ it.effect(
           expect(tailOne).toMatchObject({
             notes: "### [Reviewer]\nFinal verdict 日本語🚀 with multibyte tail!",
             truncated: true,
-            checklist: [],
           });
 
           // Identical limit and tail succeeds; conflicting limit and tail fails.
@@ -1551,13 +1534,28 @@ it.effect(
           expect(tinyRead!.notes!.endsWith("with multibyte tail!")).toBe(true);
           expect(tinyRead!.notes!).not.toContain("\uFFFD");
 
-          // Panel read returns full un-truncated visible notes with storage markers stripped.
           const panel = yield* readTeamScratchpad(threadId);
           expect(panel.exists).toBe(true);
           expect(panel.notes).toContain("Entry zero from planner.");
           expect(panel.notes).toContain(trickyBody);
           expect(panel.notes).toContain("Final verdict 日本語🚀 with multibyte tail!");
           expect(panel.notes).not.toContain(`<!-- ec-note:v1 ts=${t0}`);
+          const latest = yield* readTeamScratchpad(threadId, { limit: 1 });
+          expect(latest.notes).toBe("### [Reviewer]\nFinal verdict 日本語🚀 with multibyte tail!");
+          expect(latest.truncated).toBe(true);
+          expect(latest.totalBytes).toBe(Buffer.byteLength(panel.notes));
+          const earlier = yield* readTeamScratchpad(threadId, { cursor: latest.nextCursor! });
+          expect(earlier.notes).toContain(trickyBody);
+          expect(earlier.notes).not.toContain("Final verdict");
+          expect(earlier.nextCursor).toBeNull();
+          const bytesPage = yield* readTeamScratchpad(threadId, { maxBytes: 22 });
+          expect(Buffer.byteLength(bytesPage.notes)).toBeLessThanOrEqual(22);
+          expect(bytesPage.notes).not.toContain("\uFFFD");
+          const remainder = yield* readTeamScratchpad(threadId, {
+            cursor: bytesPage.nextCursor!,
+            limit: 1,
+          });
+          expect(remainder.notes + bytesPage.notes).toBe(latest.notes);
         }).pipe(Effect.provide(makeLayer(threadId, false)));
 
         // Legacy un-delimited scratchpad.md reads cleanly with author/limit/maxBytes filters
@@ -1609,6 +1607,36 @@ it.effect(
             toolkit.handle("ec_scratchpad", { action: "read", since: t0 }),
           );
           expect(legacySince!.notes).toBe("");
+
+          const scope = yield* teamScratchpadScope(threadId);
+          const checklist = [{ id: "keep", text: "Keep this item", status: "pending" }] as const;
+          yield* fs.writeFileString(
+            scratchpadPath,
+            serializeScratchpad({
+              checklist,
+              notes: `### [Old]\n${"🚀".repeat(180_000)}\n\n### [Retained]\nKeep this note`,
+            }),
+          );
+          const append = yield* mutateTeamScratchpad(scope, {
+            action: "append",
+            author: "Newest",
+            note: "日".repeat(150_000),
+          });
+          const pruned = yield* fs.readFileString(scratchpadPath);
+          expect(Buffer.byteLength(pruned)).toBeLessThanOrEqual(MAX_TEAM_SCRATCHPAD_FILE_BYTES);
+          expect(pruned).not.toContain("### [Old]");
+          expect(pruned).toContain("### [Retained]");
+          expect(pruned).toContain("### [Newest]");
+          expect(pruned).toContain("Keep this item");
+          for (const action of ["write", "append"] as const) {
+            const error = yield* mutateTeamScratchpad(scope, {
+              action,
+              expectedRevision: append.revision,
+              note: "🚀".repeat(262_145),
+            }).pipe(Effect.flip);
+            expect(error.message).toContain("1 MiB of UTF-8");
+          }
+          expect(yield* fs.readFileString(scratchpadPath)).toBe(pruned);
         }).pipe(Effect.provide(makeLayer(threadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),

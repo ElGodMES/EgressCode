@@ -1,5 +1,15 @@
+import * as Context from "effect/Context";
 import * as Predicate from "effect/Predicate";
 import { Tool } from "effect/ai";
+
+/**
+ * Parameter keys accepted at runtime as compatibility aliases (for example camelCase / PascalCase
+ * spellings) that should be omitted from the JSON Schema advertised to models.
+ */
+export class UnadvertisedAliases extends Context.Service<
+  UnadvertisedAliases,
+  ReadonlySet<string>
+>()("ec/mcp/advertisedJsonSchema/UnadvertisedAliases") {}
 
 type Json = unknown;
 type JsonObject = { [key: string]: Json };
@@ -71,8 +81,12 @@ const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefin
   return { type: "object", properties, required: [tag, ...requiredByAll] };
 };
 
-const compact = (schema: Json, optional: boolean): Json => {
-  if (Array.isArray(schema)) return schema.map((item) => compact(item, false));
+const compact = (
+  schema: Json,
+  optional: boolean,
+  unadvertisedAliases: ReadonlySet<string> | undefined,
+): Json => {
+  if (Array.isArray(schema)) return schema.map((item) => compact(item, false, unadvertisedAliases));
   if (!Predicate.isObject(schema)) return schema;
   const required = new Set(Array.isArray(schema.required) ? schema.required : []);
   let result: JsonObject = {};
@@ -80,15 +94,25 @@ const compact = (schema: Json, optional: boolean): Json => {
     if (key === "additionalProperties" && value === true) continue;
     if (SAFE_INTEGER_BOUNDS[key] === value) continue;
     if (isNonStringEnum(key, value)) continue;
-    result[key] =
-      key === "properties" && Predicate.isObject(value)
-        ? Object.fromEntries(
-            Object.entries(value).map(([name, property]) => [
-              name,
-              compact(property, !required.has(name)),
-            ]),
-          )
-        : compact(value, false);
+    if (key === "properties" && Predicate.isObject(value)) {
+      result[key] = Object.fromEntries(
+        Object.entries(value)
+          .filter(([name]) => !unadvertisedAliases?.has(name))
+          .map(([name, property]) => [
+            name,
+            compact(property, !required.has(name), unadvertisedAliases),
+          ]),
+      );
+      continue;
+    }
+    if (key === "required" && Array.isArray(value) && unadvertisedAliases !== undefined) {
+      const filtered = value.filter(
+        (name) => typeof name !== "string" || !unadvertisedAliases.has(name),
+      );
+      if (filtered.length > 0) result[key] = filtered;
+      continue;
+    }
+    result[key] = compact(value, false, unadvertisedAliases);
   }
   if (Array.isArray(result.anyOf)) {
     const branches = result.anyOf
@@ -102,10 +126,13 @@ const compact = (schema: Json, optional: boolean): Json => {
 };
 
 /**
- * The input schema T3 advertises for a tool. Drops JSON noise that every thread pays for:
- * `additionalProperties: true`, safe-integer bounds, nested `anyOf`, JSON-string fallbacks, and
- * the `null` branch of optional properties. A tagged union of objects becomes one object.
- * Decoding still uses the full schema, so each tag's own required fields still apply.
+ * The input schema Egress Code advertises for a tool. Drops JSON noise (`additionalProperties: true`,
+ * safe-integer bounds, nested `anyOf`, JSON-string fallbacks, optional `null` branches, and
+ * `UnadvertisedAliases`) and merges tagged object unions. Decoding still uses the full schema.
  */
 export const advertisedJsonSchema = (tool: Tool.Any) =>
-  compact(Tool.getJsonSchema(tool), false) as ReturnType<typeof Tool.getJsonSchema>;
+  compact(
+    Tool.getJsonSchema(tool),
+    false,
+    Context.getOrUndefined(tool.annotations, UnadvertisedAliases),
+  ) as ReturnType<typeof Tool.getJsonSchema>;

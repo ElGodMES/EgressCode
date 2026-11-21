@@ -10,6 +10,7 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
+import { UnadvertisedAliases } from "../../advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const dependencies = [
@@ -197,7 +198,10 @@ export const WorkspaceToolkit = Toolkit.make(
       ),
     },
     success: Schema.String,
-  }),
+  }).annotate(
+    UnadvertisedAliases,
+    new Set(["startLine", "StartLine", "endLine", "EndLine", "maxLines", "MaxLines"]),
+  ),
   workspaceTool("ec_ws_replace", {
     title: "Replace text on one line of a workspace file",
     mutation: true,

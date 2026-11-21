@@ -1,8 +1,33 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { classifyToolActivity, dynamicToolSurface, mergeToolActivityData } from "./toolActivity.ts";
+import {
+  classifyToolActivity,
+  describeDynamicToolTitle,
+  dynamicToolSurface,
+  mergeToolActivityData,
+} from "./toolActivity.ts";
 
 describe("toolActivity", () => {
+  it.each([
+    ["mcp__eccode__ec_ws_search", undefined, "Ec ws search"],
+    ["mcp__eccode__ec_ws_map", "mcp__eccode__ec_ws_map completed", "Ec ws map"],
+    ["eccode.ec_ws_search", null, "Ec ws search"],
+    ["eccode.ec_ws_search", "ec ws search", "Ec ws search"],
+    ["Tool", "mcp__eccode__ec_ws_search", "Ec ws search"],
+    ["mcp::eccode::ec_ws_map", "Map the workspace", "Map the workspace"],
+    [undefined, "mcp::eccode::ec_ws_map", "Ec ws map"],
+  ])("uses a readable MCP tool title for %s (%s)", (name, retainedTitle, title) => {
+    expect(describeDynamicToolTitle(name, {}, retainedTitle)).toEqual({ kind: "title", title });
+  });
+
+  it("leaves known checklist and explicit foreign dotted MCP tools to their presenters", () => {
+    expect(describeDynamicToolTitle("mcp__eccode__ec_checklist", {})).toBeUndefined();
+    expect(describeDynamicToolTitle("Tool", {}, "mcp__eccode__ec_checklist")).toBeUndefined();
+    expect(
+      describeDynamicToolTitle("weather.get_weather", {}, "mcp__eccode__ec_ws_search"),
+    ).toBeUndefined();
+  });
+
   it("classifies from kind and toolName without sniffing titles", () => {
     expect(classifyToolActivity({ data: { kind: "read" } })).toBe("read");
     expect(classifyToolActivity({ data: { toolName: "Grep" } })).toBe("search");

@@ -17,8 +17,14 @@ vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
   View: ({ children }: Children) => <div>{children}</div>,
   ScrollView: ({ children }: Children) => <div>{children}</div>,
-  Pressable: ({ children, onPress }: Children & { onPress?: () => void }) => (
-    <div onClick={onPress}>{children}</div>
+  Pressable: ({
+    children,
+    onPress,
+    accessibilityRole,
+  }: Children & { onPress?: () => void; accessibilityRole?: string }) => (
+    <div role={accessibilityRole} onClick={onPress}>
+      {children}
+    </div>
   ),
 }));
 vi.mock("react-native-reanimated", () => {
@@ -37,7 +43,21 @@ vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: Children) => <span>{children}</span>,
 }));
 vi.mock("../../components/ui/ControlPill", () => ({ ControlPill: () => null }));
-vi.mock("../../components/ui/Button", () => ({ Button: () => null }));
+vi.mock("../../components/ui/Button", () => ({
+  Button: ({
+    label,
+    disabled,
+    onPress,
+  }: {
+    label: string;
+    disabled?: boolean;
+    onPress?: () => void;
+  }) => (
+    <button type="button" disabled={disabled} onClick={onPress}>
+      {label}
+    </button>
+  ),
+}));
 vi.mock("./QuestionAttachments", () => ({ QuestionAttachments: () => null }));
 vi.mock("../files/FileMarkdownPreview", () => ({
   useMarkdownPreviewStyles: () => ({ nativeTextStyle: {} }),
@@ -45,6 +65,7 @@ vi.mock("../files/FileMarkdownPreview", () => ({
 vi.mock("../../native/SelectableMarkdownText", () => ({
   SelectableMarkdownText: (props: { markdown: string; onLinkPress?: (href: string) => void }) => (
     <p>
+      {props.markdown}
       {[...props.markdown.matchAll(/\[([^\]]+)\]\(([^)]+)\)/g)].map(([, label, href]) => (
         <button key={href} type="button" onClick={() => props.onLinkPress?.(href!)}>
           {label}
@@ -70,7 +91,18 @@ vi.mock("@react-navigation/native", () => ({
 
 import { PendingUserInputCard } from "./PendingUserInputCard";
 
-function setup(questionMarkdown: string) {
+function setup(
+  questionMarkdown: string,
+  overrides?: {
+    pendingUserInput?: Partial<PendingUserInput>;
+    onSelectOption?: (
+      requestId: RuntimeRequestId,
+      question: PendingUserInput["questions"][number],
+      optionValue: string,
+    ) => void;
+    onDismiss?: () => Promise<void>;
+  },
+) {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   harness.navigate = [];
   harness.openedUrls = [];
@@ -87,6 +119,7 @@ function setup(questionMarkdown: string) {
         allowCustomAnswer: false,
       },
     ],
+    ...overrides?.pendingUserInput,
   } as unknown as PendingUserInput;
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -106,14 +139,15 @@ function setup(questionMarkdown: string) {
         drafts={{}}
         answers={null}
         respondingUserInputId={null}
-        onSelectOption={() => {}}
+        onSelectOption={overrides?.onSelectOption ?? (() => {})}
         onChangeCustomAnswer={() => {}}
         onSubmit={async () => {}}
-        onDismiss={async () => {}}
+        onDismiss={overrides?.onDismiss ?? (async () => {})}
       />,
     ),
   );
   return {
+    container,
     async pressLink(label: string) {
       const link = [...container.querySelectorAll("button")].find(
         (button) => button.textContent === label,
@@ -139,4 +173,51 @@ it("opens a workspace file link in a question in the thread's file viewer", asyn
       { environmentId: "env-1", threadId: "thread-1", path: ["docs", "probe.md"], line: "12" },
     ],
   ]);
+});
+
+it("renders usage_limit_choice alternates without Wait for reset and supports dismissal", async () => {
+  const onSelectOption = vi.fn();
+  const onDismiss = vi.fn(async () => {});
+  using screen = setup("", {
+    onSelectOption,
+    onDismiss,
+    pendingUserInput: {
+      requestId: "usage-limit-1" as RuntimeRequestId,
+      responseCapability: "message",
+      dismissible: true,
+      questions: [
+        {
+          id: "usage-limit",
+          header: "Usage limit",
+          question: "Sonnet hit its usage limit. Choose a model to continue:",
+          multiSelect: false,
+          allowCustomAnswer: false,
+          options: [
+            { label: "Haiku", description: "Role fallback", value: "0" },
+            { label: "Luna", description: "Environment fallback", value: "1" },
+          ],
+        },
+      ],
+    },
+  });
+
+  expect(screen.container.textContent).toContain(
+    "Sonnet hit its usage limit. Choose a model to continue:",
+  );
+  expect(screen.container.textContent).not.toContain("Wait for reset");
+  expect(screen.container.textContent).not.toContain("null");
+
+  const radioOptions = [...screen.container.querySelectorAll<HTMLElement>('[role="radio"]')];
+  expect(radioOptions).toHaveLength(2);
+  await act(async () => {
+    radioOptions[0]?.click();
+  });
+  expect(onSelectOption).toHaveBeenCalledWith(
+    "usage-limit-1",
+    expect.objectContaining({ id: "usage-limit" }),
+    "0",
+  );
+
+  await screen.pressLink("Dismiss without answering");
+  expect(onDismiss).toHaveBeenCalledTimes(1);
 });

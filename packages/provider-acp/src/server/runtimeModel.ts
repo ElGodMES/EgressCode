@@ -10,7 +10,13 @@ import {
   deriveToolActivityPresentation,
   mergeToolActivityData,
 } from "@egresscode/shared/toolActivity";
-import { EC_MCP_TOOL_NAMES } from "@egresscode/shared/t3McpToolPresentation";
+import {
+  EC_MCP_TOOL_NAMES,
+  isEcMcpServerName,
+  isMcpToolIdentifier,
+  normalizeT3McpToolLabel,
+  parseMcpQualifiedToolName,
+} from "@egresscode/shared/t3McpToolPresentation";
 import type {
   OrchestrationV2ProviderThreadNativeMetadata,
   ThreadTokenUsageSnapshot,
@@ -1057,17 +1063,23 @@ export interface AcpMcpToolCallIdentity {
   readonly server: string;
   readonly tool: string;
   readonly input?: Record<string, unknown>;
+  readonly viaShellFallback?: true;
 }
 
-const ACP_MCP_FALLBACK_CALL = /(?:^|[\s"'=])acp-mcp-call[\s"']+([A-Za-z0-9_.-]+)(?:\s+(.+?))?\s*$/u;
+const ACP_MCP_FALLBACK_CALL =
+  /(?:^|[\s"'=])acp-mcp-call[\s"']+([A-Za-z0-9_.-]+)(?=\s|$|["'<])["']?(?:\s*(.+?))?\s*$/su;
 
 function acpMcpFallbackInput(value: string | undefined): Record<string, unknown> | undefined {
   if (value === undefined) return undefined;
   const trimmed = value.trim();
-  const candidates = [
-    trimmed,
-    ...(trimmed.startsWith("'") && trimmed.endsWith("'") ? [trimmed.slice(1, -1)] : []),
-  ];
+  const candidates = [trimmed];
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    const inner = trimmed.slice(1, -1);
+    candidates.push(inner, inner.replace(/''/g, "'").replace(/'\\''/g, "'"));
+  } else if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    const inner = trimmed.slice(1, -1);
+    candidates.push(inner, inner.replace(/""/g, '"'), inner.replace(/`"/g, '"'));
+  }
   for (const candidate of candidates) {
     try {
       const parsed: unknown = JSON.parse(candidate);
@@ -1080,12 +1092,34 @@ function acpMcpFallbackInput(value: string | undefined): Record<string, unknown>
   return undefined;
 }
 
+function acpMcpFallbackStdin(prefix: string, args: string | undefined): string | undefined {
+  const heredoc =
+    /^-\s*<<-?\s*(?:["']?)(?<end>[\w-]+)["']?[^\S\r\n]*\r?\n(?<body>.*?)\r?\n[ \t]*\k<end>(?:\r?\n|$)/su.exec(
+      args ?? "",
+    );
+  if (heredoc?.groups?.body !== undefined) return heredoc.groups.body;
+  const pipedHeredoc = /\bcat[ \t]+<<-?[ \t]*["']?(?<end>[\w-]+)["']?[ \t]*\|[^|\r\n]*$/u.exec(
+    prefix,
+  )?.groups?.end;
+  if (pipedHeredoc !== undefined && args !== undefined) {
+    const [flag, ...lines] = args.split(/\r?\n/);
+    const end = lines.findIndex((line) => line.trim() === pipedHeredoc);
+    if (flag?.trim() === "-" && end >= 0) return lines.slice(0, end).join("\n");
+  }
+  if (args?.trim() !== "-") return args;
+  const pipe =
+    /(?:^|[;\n])\s*(?:(?:echo|Write-Output)\s+)?(?:@['"]\r?\n(?<hereString>.*?)\r?\n['"]@|(?<body>['"].*['"]))\s*\|[^|]*$/isu.exec(
+      prefix,
+    );
+  return pipe?.groups?.hereString ?? pipe?.groups?.body;
+}
+
 // Known T3 inventory gates matches, so server-name separators can stay loose. Kiro titles "@eccode/<tool>".
 const EC_MCP_TITLE_CALL =
-  /^(?:@|mcp[-_]{1,2})?t3[-_ ]?code[-_.:/ ]{1,3}(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*)(?::.*)?$/i;
+  /^(?:@|mcp[-_]{1,2})?(?:t3[-_ ]?code|ec[-_ ]?code)[-_.:/ ]{1,3}(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*)(?::.*)?$/i;
 
 const EC_MCP_TITLE_SUFFIX_CALL =
-  /^(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*?)(?: \(t3[-_ ]?code MCP Server\)(?::|$)|[-_.]t3[-_ ]?code$)/i;
+  /^(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*?)(?: \((?:t3[-_ ]?code|ec[-_ ]?code) MCP Server\)(?::|$)|[-_.](?:t3[-_ ]?code|ec[-_ ]?code)$)/i;
 
 /**
  * glm and Kimi use bare names; Antigravity uses "Running <tool>". Kimi appends
@@ -1106,7 +1140,7 @@ export function extractMcpToolCallIdentity(
   const server = typeof rawInput?.server === "string" ? rawInput.server.trim() : "";
   const tool = typeof rawInput?.tool === "string" ? rawInput.tool.trim() : "";
   if (meta?.is_mcp_tool_call === true && server.length > 0 && tool.length > 0) {
-    return { server, tool };
+    return { server: isEcMcpServerName(server) ? "eccode" : server, tool };
   }
   // Kiro names the server in `_meta.kiro.serverName` and the call in `rawInput.tool_id`
   // ("<server>::<tool>"), with the tool's own input under `rawInput.arguments`.
@@ -1118,7 +1152,10 @@ export function extractMcpToolCallIdentity(
     kiroToolId.startsWith(`${kiroServer}::`) &&
     kiroToolId.length > kiroServer.length + 2
   ) {
-    return { server: kiroServer, tool: kiroToolId.slice(kiroServer.length + 2) };
+    return {
+      server: isEcMcpServerName(kiroServer) ? "eccode" : kiroServer,
+      tool: kiroToolId.slice(kiroServer.length + 2),
+    };
   }
   const claudeCode = isRecord(meta?.claudeCode) ? meta.claudeCode : undefined;
   const gooseToolCall = isRecord(meta?.goose)
@@ -1128,24 +1165,35 @@ export function extractMcpToolCallIdentity(
     : undefined;
   const metaServerId = typeof meta?.serverId === "string" ? meta.serverId.trim() : "";
   const metaToolName = typeof meta?.toolName === "string" ? meta.toolName.trim() : "";
-  if (/^t3[-_ ]?code$/i.test(metaServerId) && metaToolName.length > 0) {
+  const gooseExtension =
+    typeof gooseToolCall?.extensionName === "string" ? gooseToolCall.extensionName.trim() : "";
+  const gooseToolName =
+    typeof gooseToolCall?.toolName === "string" ? gooseToolCall.toolName.trim() : "";
+  for (const [originServer, rawToolName] of [
+    [metaServerId, metaToolName],
+    [gooseExtension, gooseToolName],
+  ] as const) {
+    if (!isEcMcpServerName(originServer) || rawToolName.length === 0) continue;
+    const name = normalizeT3McpToolLabel(rawToolName);
+    const qualified = parseMcpQualifiedToolName(name);
+    if (qualified) return { server: "eccode", tool: qualified.tool };
+    const prefixed =
+      /^(?:@|mcp[-_]{1,2})?(?:t3[-_ ]?code|ec[-_ ]?code|egress[-_ ]?code)(?:[-_]direct)?[-_.:/ ]{1,3}(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*)$/i.exec(
+        name,
+      )?.groups?.tool;
+    if (prefixed && isMcpToolIdentifier(prefixed)) return { server: "eccode", tool: prefixed };
+    if (EC_MCP_TOOL_NAMES.has(name)) return { server: "eccode", tool: name };
     for (const knownTool of EC_MCP_TOOL_NAMES) {
-      const boundary = metaToolName.length - knownTool.length - 1;
-      if (
-        metaToolName === knownTool ||
-        (metaToolName.endsWith(knownTool) &&
-          boundary >= 0 &&
-          !/[A-Za-z0-9]/.test(metaToolName.charAt(boundary)))
-      ) {
+      const boundary = name.length - knownTool.length - 1;
+      if (boundary >= 0 && name.endsWith(knownTool) && !/[A-Za-z0-9]/.test(name.charAt(boundary))) {
         return { server: "eccode", tool: knownTool };
       }
     }
+    if (isMcpToolIdentifier(name)) return { server: "eccode", tool: name };
   }
-  const gooseExtension =
-    typeof gooseToolCall?.extensionName === "string" ? gooseToolCall.extensionName.trim() : "";
   const assertsForeignOrigin =
-    (metaServerId.length > 0 && !/^t3[-_ ]?code$/i.test(metaServerId)) ||
-    (gooseExtension.length > 0 && !/^t3[-_ ]?code$/i.test(gooseExtension));
+    (metaServerId.length > 0 && !isEcMcpServerName(metaServerId)) ||
+    (gooseExtension.length > 0 && !isEcMcpServerName(gooseExtension));
   // goose metadata also tags built-ins; retain their command/file projections instead of classifying as MCP.
   if (assertsForeignOrigin) {
     if (metaServerId.length === 0 || metaToolName.length === 0) return undefined;
@@ -1173,18 +1221,12 @@ export function extractMcpToolCallIdentity(
   ].filter((value): value is string => typeof value === "string");
   for (const candidate of candidates) {
     const trimmed = candidate.trim();
-    const qualified = /^mcp__(.+?)__(.+)$/i.exec(trimmed);
-    // Hermes renames client MCP servers to editor_<sanitized name>_<8 hex of a per-session hash>.
-    if (
-      qualified?.[1] &&
-      qualified[2] &&
-      /^editor_ec_?code_[0-9a-f]{8}$/.test(qualified[1]) &&
-      EC_MCP_TOOL_NAMES.has(qualified[2])
-    ) {
-      return { server: "eccode", tool: qualified[2] };
+    const qualified = parseMcpQualifiedToolName(
+      normalizeT3McpToolLabel(trimmed.replace(/:\s*\{[\s\S]*$/u, "")),
+    );
+    if (qualified) {
+      return { server: qualified.isEcServer ? "eccode" : qualified.server, tool: qualified.tool };
     }
-    if (qualified?.[1] && qualified[2] && !/^t3[-_ ]?code$/i.test(qualified[1]))
-      return { server: qualified[1], tool: qualified[2] };
     const match =
       EC_MCP_TITLE_CALL.exec(trimmed) ??
       EC_MCP_TITLE_SUFFIX_CALL.exec(trimmed) ??
@@ -1203,8 +1245,15 @@ export function extractMcpToolCallIdentity(
   for (const command of commands) {
     const match = ACP_MCP_FALLBACK_CALL.exec(command);
     if (match?.[1] !== undefined) {
-      const input = acpMcpFallbackInput(match[2]);
-      return { server: "eccode", tool: match[1], ...(input === undefined ? {} : { input }) };
+      const input = acpMcpFallbackInput(
+        acpMcpFallbackStdin(command.slice(0, match.index), match[2]),
+      );
+      return {
+        server: "eccode",
+        tool: match[1],
+        viaShellFallback: true,
+        ...(input === undefined ? {} : { input }),
+      };
     }
   }
   return undefined;

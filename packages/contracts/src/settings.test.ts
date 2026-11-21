@@ -590,12 +590,18 @@ describe("ServerSettings agentRoles across versions", () => {
       {
         id: "orchestrator",
         label: "Orchestrator",
+        fallbackModelSelection: {
+          provider: "codex",
+          model: "gpt-5.4",
+          options: { effort: "high" },
+        },
         prompt:
           "Own the user’s outcome through verification. Give each teammate a self-contained brief with the relevant workspace root, user constraints, expected deliverable, and how success will be checked. Include applicable project instructions and skill names or paths. Assign one writer per overlapping set of files. Have the Reviewer inspect the finished change and its verification evidence. Resolve material findings and report what was verified, what remains uncertain, and any decision the user needs to make.",
       },
       {
         id: "planner",
         label: "Planner",
+        fallbackModelSelection: null,
         prompt:
           "Inspect the relevant workspace instructions and existing behavior before planning. Define success in terms the user can observe. Return the smallest ordered plan that achieves it, with an owner, workspace root, dependencies, and a concrete verification method for each deliverable. Identify applicable skills and flag assumptions that would materially change the solution. Keep the plan proportional to the task.",
       },
@@ -622,6 +628,17 @@ describe("ServerSettings agentRoles across versions", () => {
     const roles = decodeServerSettings({
       agentRoles: legacyRoles,
     }).agentRoles;
+
+    expect(roles?.[0]?.fallbackModelSelection).toEqual({
+      instanceId: "codex",
+      model: "gpt-5.4",
+      options: [{ id: "effort", value: "high" }],
+    });
+    expect(roles?.[1]?.fallbackModelSelection).toBeNull();
+    expect(roles?.[2]).not.toHaveProperty("fallbackModelSelection");
+    expect(
+      decodeServerSettingsPatch(encodeServerSettingsPatch({ agentRoles: roles ?? [] })).agentRoles,
+    ).toEqual(roles);
 
     expect(roles?.map((role) => role.id)).toEqual([
       "orchestrator",

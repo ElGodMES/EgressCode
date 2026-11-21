@@ -161,7 +161,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
       }
       resetAction={
         settings.defaultModelSelection !== null ? (
-          <SettingResetButton label="default model" onClick={() => setModel(null)} />
+          <SettingResetButton ariaLabel="default model" onClick={() => setModel(null)} />
         ) : null
       }
       control={
@@ -227,7 +227,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
       resetAction={
         !isProjectScope && settings.defaultThreadEnvMode !== null ? (
           <SettingResetButton
-            label="default workspace"
+            ariaLabel="default workspace"
             onClick={() => updateSettings({ defaultThreadEnvMode: null })}
           />
         ) : null
@@ -274,7 +274,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
       resetAction={
         rootsMixed || settings.additionalWorkspaceRoots.length > 0 ? (
           <SettingResetButton
-            label="additional workspace folders"
+            ariaLabel="additional workspace folders"
             onClick={() => updateSettings({ additionalWorkspaceRoots: [] })}
           />
         ) : null
@@ -349,7 +349,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
       resetAction={
         mixedFallback || settings.fallbackModelSelection !== null ? (
           <SettingResetButton
-            label="fallback model"
+            ariaLabel="fallback model"
             onClick={() => updateSettings({ fallbackModelSelection: null })}
           />
         ) : null
@@ -448,7 +448,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
             resetAction={
               settings.defaultRuntimeMode !== DEFAULT_SERVER_SETTINGS.defaultRuntimeMode ? (
                 <SettingResetButton
-                  label="default permissions"
+                  ariaLabel="default permissions"
                   onClick={() =>
                     updateSettings({
                       defaultRuntimeMode: DEFAULT_SERVER_SETTINGS.defaultRuntimeMode,
@@ -527,7 +527,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
             resetAction={
               settings.defaultAutoPull ? (
                 <SettingResetButton
-                  label="default automatic pull"
+                  ariaLabel="default automatic pull"
                   tooltip="Reset automatic pull to off"
                   onClick={() => updateSettings({ defaultAutoPull: false })}
                 />
@@ -551,7 +551,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
             resetAction={
               settings.removeAgentCreditsOnMerge ? (
                 <SettingResetButton
-                  label="agent credit removal"
+                  ariaLabel="agent credit removal"
                   tooltip="Keep agent credits"
                   onClick={() => updateSettings({ removeAgentCreditsOnMerge: false })}
                 />
@@ -581,7 +581,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
             resetAction={
               settings.pullRequestMergeMethod !== null ? (
                 <SettingResetButton
-                  label="default merge method"
+                  ariaLabel="default merge method"
                   tooltip="Reset to last selected"
                   onClick={() => updateSettings({ pullRequestMergeMethod: null })}
                 />
@@ -647,7 +647,7 @@ export function WorktreeSubmodulesRow() {
       resetAction={
         !isProjectScope && settings.worktreeSubmodules !== null ? (
           <SettingResetButton
-            label="worktree submodules"
+            ariaLabel="worktree submodules"
             onClick={() => updateSettings({ worktreeSubmodules: null })}
           />
         ) : null

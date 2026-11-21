@@ -1,32 +1,57 @@
+import { msg } from "gt-react";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { subagentResumedSince } from "./V2LifecycleRow.logic";
+import { subagentNotificationEvent } from "./V2LifecycleRow.logic";
 
 const failedAt = "2026-10-09T12:21:00.000Z";
 const beforeFailure = DateTime.makeUnsafe("2026-10-09T12:05:00.000Z");
 const afterFailure = DateTime.makeUnsafe("2026-10-09T12:48:00.000Z");
 
-describe("subagentResumedSince", () => {
-  it("is true while it runs even when the notification was delivered after the resume", () => {
-    expect(
-      subagentResumedSince(
+describe("subagentNotificationEvent", () => {
+  const notification = {
+    outcome: "failed",
+    createdAt: failedAt,
+    historicalDetail: "Original failure",
+  } as const;
+
+  it.each([
+    { outcome: "failed", status: "failed", label: "Failed" },
+    { outcome: "completed", status: "completed", label: "Finished" },
+    { outcome: "cancelled", status: "cancelled", label: "Stopped" },
+  ] as const)(
+    "preserves the $label outcome and its original detail after resumption",
+    ({ outcome, status, label }) => {
+      const current = subagentNotificationEvent(
         { status: "running", startedAt: afterFailure },
-        "2026-10-09T12:50:00.000Z",
-      ),
-    ).toBe(true);
+        { ...notification, outcome },
+      );
+      expect(current).toMatchObject({
+        status,
+        label: msg(label, { $context: "subagent task outcome" }),
+        createdAt: failedAt,
+        detail: "Original failure",
+      });
+    },
+  );
+
+  it("keeps historical detail even when the notification was delivered after the resume", () => {
+    expect(
+      subagentNotificationEvent(
+        { status: "running", startedAt: afterFailure },
+        { ...notification, createdAt: "2026-10-09T12:50:00.000Z" },
+      ).detail,
+    ).toBe("Original failure");
   });
 
-  // regression: #18099 a resumed subagent's old failure notification row showed failed instead of resumed
-  it("is true once a run started after the notification has settled", () => {
-    expect(subagentResumedSince({ status: "completed", startedAt: afterFailure }, failedAt)).toBe(
-      true,
-    );
-  });
-
-  it("is false for the run the notification reported on", () => {
-    expect(subagentResumedSince({ status: "failed", startedAt: beforeFailure }, failedAt)).toBe(
-      false,
-    );
+  it("only substitutes historical detail after the run reported on has settled", () => {
+    expect(
+      subagentNotificationEvent({ status: "completed", startedAt: afterFailure }, notification)
+        .detail,
+    ).toBe("Original failure");
+    expect(
+      subagentNotificationEvent({ status: "failed", startedAt: beforeFailure }, notification)
+        .detail,
+    ).toBeUndefined();
   });
 });

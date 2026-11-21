@@ -989,9 +989,9 @@ function reviewThreadContext(
 
 // A task added to an existing thread's composer has no checkout prepared for it.
 function checkoutInstruction(inThisThread: boolean | undefined): string {
-  return inThisThread;
-  ("Work on its branch, switching to it or checking it out first if this workspace is not on it");
-  ("Work in the prepared checkout");
+  return inThisThread
+    ? "Work on its branch, switching to it or checking it out first if this workspace is not on it"
+    : "Work in the prepared checkout";
 }
 
 // The attached pull request chip names the title, URL and branches.

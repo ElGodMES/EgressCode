@@ -503,11 +503,17 @@ const agentsContainsLesson = Effect.fn("LessonHandlers.agentsContainsLesson")(fu
   return agents.toLowerCase().includes(normalized.toLowerCase());
 });
 
+interface LessonReadEntry {
+  readonly id: string;
+  readonly date: string;
+  readonly text: string;
+}
+
 const selectLessonsPage = (
   lessons: ReadonlyArray<LessonEntry>,
   limit: number,
   maxBytes: number,
-): { readonly lessons: Array<LessonEntry>; readonly truncated: boolean } => {
+): { readonly lessons: Array<LessonReadEntry>; readonly truncated: boolean } => {
   const ranked = lessons
     .map((entry, index) => ({
       entry,
@@ -521,15 +527,20 @@ const selectLessonsPage = (
       return b.index - a.index;
     });
 
-  const selectedNewestFirst: Array<LessonEntry> = [];
+  const selectedNewestFirst: Array<LessonReadEntry> = [];
   let usedBytes = 2;
   for (const item of ranked) {
     if (selectedNewestFirst.length >= limit) break;
-    const entryBytes = Buffer.byteLength(JSON.stringify(item.entry), "utf8");
+    const readEntry: LessonReadEntry = {
+      id: item.entry.id,
+      date: item.entry.date,
+      text: item.entry.text,
+    };
+    const entryBytes = Buffer.byteLength(JSON.stringify(readEntry), "utf8");
     const nextBytes =
       selectedNewestFirst.length === 0 ? 2 + entryBytes : usedBytes + 1 + entryBytes;
     if (nextBytes > maxBytes) break;
-    selectedNewestFirst.push(item.entry);
+    selectedNewestFirst.push(readEntry);
     usedBytes = nextBytes;
   }
 
@@ -631,7 +642,7 @@ const handlers = {
         }
         const { lessons } = yield* readLessonsAtRoot(root);
         const page = selectLessonsPage(lessons, limit, maxBytes);
-        return { root, lessons: page.lessons, truncated: page.truncated };
+        return { lessons: page.lessons, truncated: page.truncated };
       }),
   ),
   ec_lesson_search: McpToolAccess.readsAsCaller(
