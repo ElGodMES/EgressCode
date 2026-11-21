@@ -15,6 +15,8 @@ import {
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ProviderGoal,
   type OrchestrationV2ProviderSession,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderModel,
   type OrchestrationV2ExecutionNode,
@@ -29,6 +31,7 @@ import {
   derivePendingBackgroundWork,
 } from "@egresscode/shared/orchestrationV2PendingBackgroundWork";
 import {
+  formatModelSlugName,
   getModelSelectionStringOptionValue,
   getProviderOptionCurrentLabel,
   getProviderOptionStatedValue,
@@ -38,6 +41,12 @@ import {
 import { formatDuration } from "@egresscode/shared/orchestrationTiming";
 import * as DateTime from "effect/DateTime";
 
+import { resolveModelShortName } from "../providerClients.ts";
+import {
+  normalizeProviderAccentColor,
+  resolveProviderInstanceDisplayName,
+  shouldShowInstanceBadge,
+} from "./providerInstanceDisplay.ts";
 import {
   threadRuntimeIsActive,
   type ThreadRunSummary,
@@ -775,4 +784,475 @@ export function notificationChildThreadId(
       source satisfies never;
       return undefined;
   }
+}
+
+export interface TurnActorProvider {
+  readonly instanceId: ProviderInstanceId;
+  readonly driver: ProviderDriverKind;
+  readonly displayName?: string | undefined;
+  readonly enabled: boolean;
+  readonly accentColor?: string | undefined;
+  readonly acpRegistryAgentId?: string | undefined;
+  readonly acpRegistryIconUrl?: string | undefined;
+  readonly iconUrl?: string | undefined;
+  readonly models: ReadonlyArray<ServerProviderModel>;
+}
+
+export interface TurnActor {
+  readonly runId: RunId;
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly driverKind: ProviderDriverKind | null;
+  readonly providerDisplayName: string | null;
+  readonly accentColor: string | undefined;
+  readonly acpRegistryAgentId: string | undefined;
+  readonly acpRegistryIconUrl: string | undefined;
+  readonly showInstanceBadge: boolean;
+  readonly modelSlug: string | null;
+  readonly modelLabel: string | null;
+  readonly fullModelLabel: string | null;
+  readonly effortLabel: string | null;
+  readonly roleLabel: string | null;
+}
+
+export interface TurnActorProjectionInput {
+  readonly runs: ReadonlyArray<
+    Pick<
+      OrchestrationV2ThreadProjection["runs"][number],
+      | "id"
+      | "ordinal"
+      | "providerInstanceId"
+      | "modelSelection"
+      | "providerThreadId"
+      | "userMessageId"
+      | "rootNodeId"
+      | "activeAttemptId"
+      | "status"
+      | "manualContinuationOfRunId"
+      | "usageLimitContinuationOfRunId"
+      | "restartContinuationOfRunId"
+    >
+  >;
+  readonly attempts: ReadonlyArray<
+    Pick<
+      OrchestrationV2ThreadProjection["attempts"][number],
+      | "id"
+      | "runId"
+      | "attemptOrdinal"
+      | "rootNodeId"
+      | "providerInstanceId"
+      | "providerThreadId"
+      | "providerTurnId"
+      | "status"
+    >
+  >;
+  readonly providerTurns: ReadonlyArray<
+    Pick<
+      OrchestrationV2ThreadProjection["providerTurns"][number],
+      "id" | "runAttemptId" | "nodeId" | "ordinal" | "model"
+    >
+  >;
+  readonly providerThreads: ReadonlyArray<
+    Pick<
+      OrchestrationV2ThreadProjection["providerThreads"][number],
+      "id" | "driver" | "providerInstanceId" | "status" | "lastRunOrdinal" | "nativeMetadata"
+    >
+  >;
+  readonly providerSessions?: ReadonlyArray<
+    Pick<OrchestrationV2ProviderSession, "providerInstanceId" | "driver">
+  >;
+  readonly messages: ReadonlyArray<
+    Pick<
+      OrchestrationV2ThreadProjection["messages"][number],
+      "id" | "role" | "text" | "createdBy" | "creationSource"
+    >
+  >;
+}
+
+const LEAF_INSPECTOR_MARKER = "[[egresscode:leaf-inspector:v1]]";
+const DELEGATED_ROLE_PREFIX =
+  /^Act as the (implementation|research|review|design|test|inspector) sub-agent for this task\.\r?\n\r?\n/;
+const CLAUDE_ULTRATHINK_PREFIX = /^Ultrathink:\r?\n/;
+
+function stripLeadingQualifier(value: string, qualifier: string | null | undefined): string {
+  const trimmedQualifier = qualifier?.trim();
+  if (!trimmedQualifier) return value;
+  const escaped = trimmedQualifier.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return value.replace(new RegExp(`^${escaped}(?:\\s*[·.:/-]\\s*|\\s+)`, "iu"), "").trim() || value;
+}
+
+function deriveRoleFromDispatchMessage(
+  message: TurnActorProjectionInput["messages"][number],
+): string | null {
+  if (message.role !== "user") return null;
+  const normalized = message.text.trimStart().replace(CLAUDE_ULTRATHINK_PREFIX, "").trimStart();
+  if (normalized.length === 0) return null;
+
+  if (message.createdBy === "agent") {
+    if (normalized.startsWith(LEAF_INSPECTOR_MARKER)) return "Inspector";
+    const match = DELEGATED_ROLE_PREFIX.exec(normalized);
+    if (match?.[1]) {
+      return `${match[1].charAt(0).toUpperCase()}${match[1].slice(1)}`;
+    }
+    return null;
+  }
+
+  const followUpMarkerIndex = normalized.indexOf("\n\nUser follow-up request:");
+  if (followUpMarkerIndex > 0) {
+    const preamble = normalized.slice(0, followUpMarkerIndex);
+    if (preamble.startsWith("You are leading this agent team.")) return "Orchestrator";
+  }
+
+  const requestMarkerIndex = normalized.indexOf("\n\nUser request:");
+  if (requestMarkerIndex > 0) {
+    const preamble = normalized.slice(0, requestMarkerIndex);
+    if (
+      preamble
+        .split(/\r?\n\r?\n/)
+        .some((paragraph) => paragraph.trimStart().startsWith("You are leading an agent team."))
+    ) {
+      return "Orchestrator";
+    }
+  }
+
+  return null;
+}
+
+function resolveRunRoleLabel(
+  run: TurnActorProjectionInput["runs"][number],
+  runsById: ReadonlyMap<RunId, TurnActorProjectionInput["runs"][number]>,
+  messagesById: ReadonlyMap<string, TurnActorProjectionInput["messages"][number]>,
+): string | null {
+  const visited = new Set<RunId>();
+  let current: TurnActorProjectionInput["runs"][number] | undefined = run;
+  while (current !== undefined && !visited.has(current.id)) {
+    visited.add(current.id);
+    const sourceMessage = messagesById.get(current.userMessageId);
+    if (sourceMessage !== undefined) {
+      const role = deriveRoleFromDispatchMessage(sourceMessage);
+      if (role !== null) return role;
+    }
+    const parentRunId: RunId | null | undefined =
+      current.manualContinuationOfRunId ??
+      current.usageLimitContinuationOfRunId ??
+      current.restartContinuationOfRunId;
+    current = parentRunId == null ? undefined : runsById.get(parentRunId);
+  }
+  return null;
+}
+
+function selectExecutedAttempt(
+  run: TurnActorProjectionInput["runs"][number],
+  attemptsByRunId: ReadonlyMap<RunId, ReadonlyArray<TurnActorProjectionInput["attempts"][number]>>,
+): TurnActorProjectionInput["attempts"][number] | undefined {
+  const runAttempts = attemptsByRunId.get(run.id);
+  if (!runAttempts || runAttempts.length === 0) return undefined;
+  if (run.activeAttemptId !== null) {
+    const active = runAttempts.find((candidate) => candidate.id === run.activeAttemptId);
+    if (active !== undefined) return active;
+  }
+  let latestActive: TurnActorProjectionInput["attempts"][number] | undefined;
+  let latestAny: TurnActorProjectionInput["attempts"][number] | undefined;
+  for (const attempt of runAttempts) {
+    if (latestAny === undefined || attempt.attemptOrdinal > latestAny.attemptOrdinal) {
+      latestAny = attempt;
+    }
+    if (
+      attempt.status !== "superseded" &&
+      (latestActive === undefined || attempt.attemptOrdinal > latestActive.attemptOrdinal)
+    ) {
+      latestActive = attempt;
+    }
+  }
+  return latestActive ?? latestAny;
+}
+
+function resolveAttemptReportedModel(
+  attempt: TurnActorProjectionInput["attempts"][number],
+  run: TurnActorProjectionInput["runs"][number],
+  providerTurns: TurnActorProjectionInput["providerTurns"],
+): string | null {
+  const rootNodeId = attempt.rootNodeId ?? run.rootNodeId;
+  const matchingRootTurns = providerTurns.filter(
+    (turn) =>
+      turn.runAttemptId === attempt.id && (rootNodeId === null || turn.nodeId === rootNodeId),
+  );
+  const candidateTurns =
+    matchingRootTurns.length > 0
+      ? matchingRootTurns
+      : providerTurns.filter((turn) => turn.runAttemptId === attempt.id);
+  const latestTurn = latestProviderTurnForAttempt(candidateTurns, attempt.id);
+  const latestModel = latestTurn?.model?.trim();
+  if (latestModel) return latestModel;
+  let latestWithModel: TurnActorProjectionInput["providerTurns"][number] | undefined;
+  for (const turn of candidateTurns) {
+    if (!turn.model?.trim()) continue;
+    if (latestWithModel === undefined || turn.ordinal > latestWithModel.ordinal) {
+      latestWithModel = turn;
+    }
+  }
+  if (latestWithModel?.model?.trim()) return latestWithModel.model.trim();
+  if (attempt.providerTurnId !== null) {
+    const linked = providerTurns.find((turn) => turn.id === attempt.providerTurnId)?.model?.trim();
+    if (linked) return linked;
+  }
+  return null;
+}
+
+function formatStatedTurnActorEffort(input: {
+  readonly executedSlug: string;
+  readonly provider: TurnActorProvider | undefined;
+  readonly runSelection: ModelSelection | null;
+  readonly liveReportedSelection: ModelSelection | null;
+}): string | null {
+  const { executedSlug, provider, runSelection, liveReportedSelection } = input;
+  const canonicalize = (model: string) => {
+    const trimmed = model.trim();
+    if (!trimmed) return "";
+    return provider
+      ? (resolveSelectableModel(provider.driver, trimmed, provider.models) ?? trimmed)
+      : trimmed;
+  };
+  const matchingRunSelection =
+    runSelection !== null && canonicalize(runSelection.model) === executedSlug
+      ? { ...runSelection, model: executedSlug }
+      : null;
+  const matchingReportedSelection =
+    liveReportedSelection !== null && canonicalize(liveReportedSelection.model) === executedSlug
+      ? { ...liveReportedSelection, model: executedSlug }
+      : null;
+  if (matchingRunSelection === null && matchingReportedSelection === null) return null;
+
+  const primarySelection = matchingRunSelection ?? matchingReportedSelection!;
+  const reportedSelection = matchingRunSelection !== null ? matchingReportedSelection : null;
+  const caps = provider?.models.find((model) => model.slug === executedSlug)?.capabilities;
+  if (caps) {
+    const options = withLegacyUltracodeEffort(caps.optionDescriptors, primarySelection.options);
+    const current = options ? { ...primarySelection, options } : primarySelection;
+    for (const id of REASONING_EFFORT_OPTION_IDS) {
+      const descriptor = caps.optionDescriptors?.find((candidate) => candidate.id === id);
+      if (descriptor?.type !== "select") continue;
+      const value = getProviderOptionStatedValue(id, current, reportedSelection);
+      if (value === undefined || typeof value === "boolean") continue;
+      const label = getProviderOptionCurrentLabel(
+        { ...descriptor, currentValue: value },
+        current,
+        reportedSelection,
+      );
+      if (label) return label;
+    }
+  }
+
+  for (const id of REASONING_EFFORT_OPTION_IDS) {
+    const reported = getModelSelectionStringOptionValue(matchingReportedSelection, id);
+    if (reported) return reported;
+    const requested = getModelSelectionStringOptionValue(matchingRunSelection, id);
+    if (requested) return requested;
+  }
+  return null;
+}
+
+export function deriveTurnActorsByRunId(
+  projection: TurnActorProjectionInput,
+  providers: ReadonlyArray<TurnActorProvider> = [],
+): ReadonlyMap<RunId, TurnActor> {
+  const actors = new Map<RunId, TurnActor>();
+  if (projection.runs.length === 0) return actors;
+
+  const providersByInstanceId = new Map<ProviderInstanceId, TurnActorProvider>();
+  const badgeEntries: Array<{
+    readonly driverKind: ProviderDriverKind;
+    readonly accentColor?: string | undefined;
+    readonly acpRegistryAgentId?: string | undefined;
+    readonly enabled: boolean;
+  }> = [];
+  for (const provider of providers) {
+    providersByInstanceId.set(provider.instanceId, provider);
+    badgeEntries.push({
+      driverKind: provider.driver,
+      accentColor: provider.accentColor,
+      acpRegistryAgentId: provider.acpRegistryAgentId,
+      enabled: provider.enabled,
+    });
+  }
+
+  const runsById = new Map<RunId, TurnActorProjectionInput["runs"][number]>();
+  for (const run of projection.runs) runsById.set(run.id, run);
+
+  const attemptsByRunId = new Map<RunId, Array<TurnActorProjectionInput["attempts"][number]>>();
+  for (const attempt of projection.attempts) {
+    const list = attemptsByRunId.get(attempt.runId);
+    if (list) list.push(attempt);
+    else attemptsByRunId.set(attempt.runId, [attempt]);
+  }
+
+  const providerThreadsById = new Map<
+    TurnActorProjectionInput["providerThreads"][number]["id"],
+    TurnActorProjectionInput["providerThreads"][number]
+  >();
+  for (const providerThread of projection.providerThreads) {
+    providerThreadsById.set(providerThread.id, providerThread);
+  }
+
+  const messagesById = new Map<string, TurnActorProjectionInput["messages"][number]>();
+  for (const message of projection.messages) messagesById.set(message.id, message);
+
+  for (const run of projection.runs) {
+    const attempt = selectExecutedAttempt(run, attemptsByRunId);
+    const providerInstanceId = attempt?.providerInstanceId ?? run.providerInstanceId;
+    const provider = providersByInstanceId.get(providerInstanceId);
+    const providerThreadId = attempt?.providerThreadId ?? run.providerThreadId;
+    const providerThread =
+      providerThreadId === null ? undefined : providerThreadsById.get(providerThreadId);
+    const sessionDriver = projection.providerSessions?.findLast(
+      (session) => session.providerInstanceId === providerInstanceId,
+    )?.driver;
+    const driverKind =
+      provider?.driver ??
+      (providerThread?.providerInstanceId === providerInstanceId ? providerThread.driver : null) ??
+      sessionDriver ??
+      null;
+
+    // Provider-thread metadata is mutable across later runs, so only a live run on that thread reads it.
+    const liveReportedSelection =
+      ACTIVITY_RUN_STATUSES.has(run.status) &&
+      providerThread !== undefined &&
+      providerThread.providerInstanceId === providerInstanceId &&
+      (providerThread.lastRunOrdinal === null || providerThread.lastRunOrdinal === run.ordinal) &&
+      providerThread.nativeMetadata?.modelSelection?.instanceId === providerInstanceId
+        ? providerThread.nativeMetadata.modelSelection
+        : null;
+
+    const runSelectionForInstance =
+      run.modelSelection.instanceId === providerInstanceId ? run.modelSelection : null;
+    const providerTurnModel =
+      attempt === undefined
+        ? null
+        : resolveAttemptReportedModel(attempt, run, projection.providerTurns);
+    const rawModelSlug =
+      providerTurnModel ??
+      (liveReportedSelection?.model.trim() || null) ??
+      (runSelectionForInstance?.model.trim() || null);
+
+    const executedSlug =
+      rawModelSlug === null
+        ? null
+        : provider
+          ? (resolveSelectableModel(provider.driver, rawModelSlug, provider.models) ?? rawModelSlug)
+          : rawModelSlug;
+    const catalogModel =
+      executedSlug === null
+        ? undefined
+        : provider?.models.find((candidate) => candidate.slug === executedSlug);
+    const fullModelLabel =
+      catalogModel !== undefined
+        ? stripLeadingQualifier(catalogModel.name, catalogModel.subProvider)
+        : rawModelSlug;
+    const modelLabel =
+      catalogModel !== undefined
+        ? (resolveModelShortName(
+            { name: fullModelLabel ?? catalogModel.name, shortName: catalogModel.shortName },
+            driverKind,
+          ) ??
+          fullModelLabel ??
+          catalogModel.name)
+        : rawModelSlug !== null
+          ? formatModelSlugName(rawModelSlug) || rawModelSlug
+          : null;
+    const effortLabel =
+      executedSlug === null
+        ? null
+        : formatStatedTurnActorEffort({
+            executedSlug,
+            provider,
+            runSelection: runSelectionForInstance,
+            liveReportedSelection,
+          });
+    const roleLabel = resolveRunRoleLabel(run, runsById, messagesById);
+    if (driverKind === null && modelLabel === null && roleLabel === null) continue;
+
+    const providerDisplayName =
+      provider !== undefined
+        ? resolveProviderInstanceDisplayName(provider)
+        : driverKind !== null
+          ? (PROVIDER_DISPLAY_NAMES[driverKind] ?? null)
+          : null;
+    const showInstanceBadge =
+      provider !== undefined &&
+      shouldShowInstanceBadge(
+        {
+          driverKind: provider.driver,
+          accentColor: provider.accentColor,
+          acpRegistryAgentId: provider.acpRegistryAgentId,
+          enabled: provider.enabled,
+        },
+        badgeEntries,
+      );
+    const acpRegistryIconUrl =
+      provider?.acpRegistryIconUrl ??
+      (provider?.driver === "acpRegistry" ? provider.iconUrl : undefined);
+
+    actors.set(run.id, {
+      runId: run.id,
+      providerInstanceId,
+      driverKind,
+      providerDisplayName,
+      accentColor: normalizeProviderAccentColor(provider?.accentColor),
+      acpRegistryAgentId: provider?.acpRegistryAgentId,
+      acpRegistryIconUrl,
+      showInstanceBadge,
+      modelSlug: executedSlug,
+      modelLabel,
+      fullModelLabel,
+      effortLabel,
+      roleLabel,
+    });
+  }
+
+  return actors;
+}
+
+export function turnActorsEqual(
+  left: TurnActor | undefined,
+  right: TurnActor | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  return (
+    left.runId === right.runId &&
+    left.providerInstanceId === right.providerInstanceId &&
+    left.driverKind === right.driverKind &&
+    left.providerDisplayName === right.providerDisplayName &&
+    left.accentColor === right.accentColor &&
+    left.acpRegistryAgentId === right.acpRegistryAgentId &&
+    left.acpRegistryIconUrl === right.acpRegistryIconUrl &&
+    left.showInstanceBadge === right.showInstanceBadge &&
+    left.modelSlug === right.modelSlug &&
+    left.modelLabel === right.modelLabel &&
+    left.fullModelLabel === right.fullModelLabel &&
+    left.effortLabel === right.effortLabel &&
+    left.roleLabel === right.roleLabel
+  );
+}
+
+export function turnActorsMapEqual(
+  left: ReadonlyMap<RunId, TurnActor> | undefined,
+  right: ReadonlyMap<RunId, TurnActor> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return (left?.size ?? 0) === (right?.size ?? 0);
+  if (left.size !== right.size) return false;
+  for (const [runId, actor] of left) {
+    if (!turnActorsEqual(actor, right.get(runId))) return false;
+  }
+  return true;
+}
+
+export function formatTurnActorTooltip(actor: TurnActor): string | undefined {
+  const parts: string[] = [];
+  if (actor.roleLabel) parts.push(actor.roleLabel);
+  if (actor.providerDisplayName) parts.push(actor.providerDisplayName);
+  const model = actor.fullModelLabel ?? actor.modelLabel;
+  if (model) parts.push(model);
+  if (actor.effortLabel) parts.push(actor.effortLabel);
+  return parts.length > 0 ? parts.join(" · ") : undefined;
 }

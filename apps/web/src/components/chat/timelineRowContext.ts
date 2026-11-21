@@ -19,6 +19,7 @@ import {
 import type { AsyncResult, Atom } from "effect/reactivity";
 import type { CommandOutputView } from "@egresscode/client-runtime/state/command-output";
 import type { WorkflowOpening } from "@egresscode/client-runtime/state/subagentRuntime";
+import type { TurnActor } from "@egresscode/client-runtime/state/thread-execution";
 import { useEffect, useRef, createContext, type MouseEvent, type ReactNode } from "react";
 import { type LegendListRef } from "@legendapp/list/react";
 import type { CodexArtifactTemplate } from "@egresscode/shared/codexArtifactTemplates";
@@ -62,6 +63,7 @@ export interface TimelineRowSharedState {
   workspaceRoot: string | undefined;
   skills: ReadonlyArray<ServerProviderSkill>;
   runs: ReadonlyArray<HandoffTimelineRun>;
+  turnActorsByRunId?: ReadonlyMap<RunId, TurnActor> | undefined;
   activeThreadEnvironmentId: EnvironmentId;
   onRevertToTurnCount: (targetTurnCount: number, messageId: MessageId) => void;
   onUseArtifactTemplate: (template: CodexArtifactTemplate) => void;

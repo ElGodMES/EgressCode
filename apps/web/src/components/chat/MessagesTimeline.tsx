@@ -99,7 +99,7 @@ import {
 } from "./MessagesTimeline.logic";
 import { type ThreadFindMatch } from "./threadFind";
 import { useThreadFindNavigation } from "./useThreadFindNavigation";
-import { TooltipScrollDismissArea } from "../ui/tooltip";
+import { Tooltip, TooltipPopup, TooltipScrollDismissArea, TooltipTrigger } from "../ui/tooltip";
 import { WorktreeSetupCard } from "./WorktreeSetupCard";
 import { useOpenPrLink } from "~/lib/openPullRequestLink";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
@@ -144,9 +144,19 @@ import {
   type TimelineListOpening,
   type TimelineViewport,
 } from "./timelineViewport";
+import {
+  formatTurnActorTooltip,
+  type TurnActor,
+} from "@egresscode/client-runtime/state/thread-execution";
 import { useThreadFindPositionReader } from "./useThreadFindPositionReader";
 import { ThreadActivityAnnouncer } from "./ThreadActivityAnnouncer";
-import { useStableHandoffRuns, useIncrementalTimelineRows, useStableRows } from "./useTimelineRows";
+import {
+  useStableHandoffRuns,
+  useStableTurnActors,
+  useIncrementalTimelineRows,
+  useStableRows,
+} from "./useTimelineRows";
+import { TurnActorBadge, turnActorHasText } from "./TurnActorBadge";
 import { useClientSettings } from "../../hooks/useSettings";
 
 function timelineListStateFor(identity: string): {
@@ -314,6 +324,7 @@ interface MessagesTimelineProps {
   workspaceRoot: string | undefined;
   skills?: ReadonlyArray<ServerProviderSkill>;
   runs: ReadonlyArray<HandoffTimelineRun>;
+  turnActorsByRunId?: ReadonlyMap<RunId, TurnActor> | undefined;
   anchorMessageId: MessageId | null;
   onAnchorReady: (messageId: MessageId, anchorIndex: number) => void;
   onAnchorSizeChanged: (messageId: MessageId, size: number) => void;
@@ -418,6 +429,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   workspaceRoot,
   skills = EMPTY_TIMELINE_SKILLS,
   runs: runsProp,
+  turnActorsByRunId: turnActorsByRunIdProp,
   anchorMessageId,
   onAnchorReady,
   onAnchorSizeChanged,
@@ -749,6 +761,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     pendingApprovals.filter(isVisiblePendingApproval).map((approval) => approval.requestId),
   );
   const turnUsageByRunId = formatTurnUsageByRunId(runAttempts, providerTurns);
+  const turnActorsByRunId = useStableTurnActors(turnActorsByRunIdProp);
   const rawRows = useIncrementalTimelineRows(`${listIdentityKey}\0${workspaceRoot ?? ""}`, {
     timelineEntries,
     pendingApprovalRequestIds,
@@ -762,6 +775,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     activeTurnStartedAt,
     turnDiffSummaries,
     turnUsageByRunId,
+    ...(turnActorsByRunId ? { turnActorsByRunId } : {}),
     supportsConversationRollback,
     threadStartCheckpointAvailable,
     availableRevertTurnCounts,
@@ -1131,6 +1145,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     workspaceRoot,
     skills,
     runs,
+    turnActorsByRunId,
     activeThreadEnvironmentId,
     onRevertToTurnCount,
     onRunShellCommand,
@@ -1857,32 +1872,52 @@ function TurnFoldTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "turn-
   const { loading, error, toggle } = useDeferredWorkLoading(row, () =>
     ctx.onToggleTurnFold(row.runId),
   );
+  const hasActorText = turnActorHasText(row.actor);
+  const tooltip = row.actor ? formatTurnActorTooltip(row.actor) : undefined;
+  const foldButton = (
+    <button
+      type="button"
+      aria-expanded={row.expanded}
+      data-scroll-anchor-ignore
+      onClick={toggle}
+      aria-busy={loading}
+      className="group/fold-btn flex min-h-6 min-w-0 max-w-full cursor-pointer select-none items-center gap-1.5 rounded-md px-1 text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+    >
+      {row.actor ? (
+        <TurnActorBadge actor={row.actor} tone="completed" includeTooltip={false} />
+      ) : null}
+      {hasActorText ? (
+        <span aria-hidden="true" className="shrink-0 text-muted-foreground/60">
+          ·
+        </span>
+      ) : null}
+      <span className="shrink-0 whitespace-nowrap">
+        {row.label}
+        {error ? ` · ${error}` : ""}
+      </span>
+      {row.expanded ? (
+        <ChevronDownIcon className="size-3.5 shrink-0" />
+      ) : (
+        <ChevronRightIcon className="size-3.5 shrink-0" />
+      )}
+    </button>
+  );
 
   return (
-    <div className="group/timeline-row border-b border-border/60 pb-2 pe-0.5 pt-1">
-      <div className="relative flex items-center gap-1">
-        <button
-          type="button"
-          aria-expanded={row.expanded}
-          data-scroll-anchor-ignore
-          onClick={toggle}
-          aria-busy={loading}
-          className="flex cursor-pointer select-none items-center gap-1 rounded-md px-1 text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
-        >
-          <span>
-            {row.label}
-            {error ? ` · ${error}` : ""}
-          </span>
-          {row.expanded ? (
-            <ChevronDownIcon className="size-3.5" />
-          ) : (
-            <ChevronRightIcon className="size-3.5" />
-          )}
-        </button>
+    <div className="group/timeline-row @container border-b border-border/60 pb-2 pe-0.5 pt-1">
+      <div className="relative flex min-w-0 items-center gap-1.5">
+        {tooltip ? (
+          <Tooltip>
+            <TooltipTrigger render={foldButton} />
+            <TooltipPopup side="top">{tooltip}</TooltipPopup>
+          </Tooltip>
+        ) : (
+          foldButton
+        )}
         <TimelineRowTimestamp
           createdAt={row.createdAt}
           timestampFormat={ctx.timestampFormat}
-          className="ms-auto"
+          className="ms-auto shrink-0"
         />
       </div>
       {loading ? <WorkHistorySkeleton /> : null}

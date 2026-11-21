@@ -55,6 +55,8 @@ import {
   ReasoningTraceContent,
   SimpleWorkEntryRow,
 } from "./TimelineWorkEntryRow";
+import type { TurnActor } from "@egresscode/client-runtime/state/thread-execution";
+import { TurnActorBadge, TurnActorIcon, turnActorHasText } from "./TurnActorBadge";
 import {
   thoughtPreviewPlugins,
   THOUGHT_PREVIEW_SOURCE_MAX_LENGTH,
@@ -353,6 +355,8 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
     use(TimelineRowActivityCtx);
   const compacting = row.compacting === true || isCompacting;
   const shimmer = isPreparingWorktree || compacting;
+  const actor = isPreparingWorktree ? undefined : row.actor;
+  const hasActorText = turnActorHasText(actor);
   const label = isPreparingWorktree ? (
     <T>Setting up worktree…</T>
   ) : compacting ? (
@@ -365,8 +369,14 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
     <T>Working...</T>
   );
   return (
-    <div className="border-b border-border/60 pb-2 pt-1">
-      <div className="flex h-6 min-w-0 items-baseline gap-2 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
+    <div className="@container border-b border-border/60 pb-2 pt-1">
+      <div className="flex min-h-6 min-w-0 items-center gap-1.5 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
+        {actor ? <TurnActorBadge actor={actor} tone="active" /> : null}
+        {hasActorText ? (
+          <span aria-hidden="true" className="shrink-0 text-muted-foreground/60">
+            ·
+          </span>
+        ) : null}
         <span
           ref={shimmer ? observeVisibleAnimation : undefined}
           className="relative shrink-0 overflow-hidden whitespace-nowrap"
@@ -439,6 +449,80 @@ function CompactingLabel({ createdAt }: { createdAt: string | null }) {
   );
 }
 
+function LiveActorThinkingRow({
+  actor,
+  label,
+  active,
+  shimmer = false,
+  constrainActorPrefix = false,
+}: {
+  readonly actor: TurnActor;
+  readonly label: ReactNode;
+  readonly active: boolean;
+  readonly shimmer?: boolean;
+  readonly constrainActorPrefix?: boolean;
+}) {
+  const hasActorText = turnActorHasText(actor, { includeEffort: false });
+  const icon =
+    actor.driverKind !== null ? (
+      <TurnActorIcon actor={actor} />
+    ) : (
+      <span className="flex size-4 items-center justify-center text-icon-muted">
+        <ToolActivityIconView
+          icon={undefined}
+          fallbackName="brain"
+          className="block size-4 shrink-0 stroke-2"
+          muted
+        />
+      </span>
+    );
+
+  return (
+    <div
+      ref={active ? observeVisibleAnimation : undefined}
+      className="min-h-6 w-fit max-w-full min-w-0 overflow-hidden rounded-md text-sm leading-relaxed"
+    >
+      <WorkLogRow
+        icon={icon}
+        label={
+          <span className="flex min-w-0 max-w-full items-center gap-1.5">
+            {hasActorText ? (
+              <>
+                <TurnActorBadge
+                  actor={actor}
+                  showIcon={false}
+                  showEffort={false}
+                  tone="active"
+                  includeTooltip={false}
+                  className={constrainActorPrefix ? "max-w-[45%] shrink" : "min-w-0"}
+                />
+                <span aria-hidden="true" className="shrink-0 text-muted-foreground/60">
+                  ·
+                </span>
+              </>
+            ) : null}
+            <span
+              className={cn(
+                "relative overflow-hidden whitespace-nowrap",
+                constrainActorPrefix ? "min-w-0 flex-1" : "min-w-0 truncate",
+              )}
+            >
+              <span className={cn("block truncate", active && !shimmer && "live-tool-shine")}>
+                {label}
+              </span>
+              {active && shimmer ? (
+                <ActivityShimmerOverlay>
+                  <span className="block truncate text-foreground">{label}</span>
+                </ActivityShimmerOverlay>
+              ) : null}
+            </span>
+          </span>
+        }
+      />
+    </div>
+  );
+}
+
 export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "thinking" }> }) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
@@ -448,18 +532,23 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
   if (isPreparingWorktree || isCompacting) return <WorkLogRow label="" />;
   // A failed group keeps this disclosure while an approval waits, but nothing is thinking then.
   const live = ctx.pendingApprovals.size === 0;
-  const activity = (
-    <LiveActivityRow
-      label={
-        (providerStartingLabel === null ? null : m(providerStartingLabel)) ??
-        row.label ??
-        liveAnswerPreview ??
-        gt("Thinking")
-      }
-      iconName="brain"
+  const statusLabel =
+    (providerStartingLabel === null ? null : m(providerStartingLabel)) ??
+    row.label ??
+    liveAnswerPreview ??
+    gt("Thinking");
+  const isLiveAnswerPreview =
+    providerStartingLabel === null && row.label === undefined && liveAnswerPreview !== null;
+  const activity = row.actor ? (
+    <LiveActorThinkingRow
+      actor={row.actor}
+      label={statusLabel}
       active={live}
       shimmer={live}
+      constrainActorPrefix={isLiveAnswerPreview}
     />
+  ) : (
+    <LiveActivityRow label={statusLabel} iconName="brain" active={live} shimmer={live} />
   );
   const { groupId } = row;
   if (groupId === undefined) return activity;
@@ -603,6 +692,12 @@ export function LiveWorkEntryTimelineRow({
       ? liveThoughtLine((row.thought.detail ?? "").slice(0, THOUGHT_PREVIEW_SOURCE_MAX_LENGTH))
       : "";
   const thoughtIsStatus = thoughtLine !== "" && row.entry === row.thought;
+  const activeReasoningStatus =
+    row.active &&
+    !failed &&
+    row.actor !== undefined &&
+    (thoughtIsStatus ||
+      (row.entry.itemType === "reasoning" && (row.entry.detail ?? "").trim() === ""));
 
   return (
     <button
@@ -647,41 +742,45 @@ export function LiveWorkEntryTimelineRow({
           wrapLabel
         />
       ) : null}
-      <LiveActivityRow
-        label={
-          thoughtIsStatus ? (
-            row.active ? (
-              gt("Thinking")
+      {activeReasoningStatus && row.actor ? (
+        <LiveActorThinkingRow actor={row.actor} label={gt("Thinking")} active={row.active} />
+      ) : (
+        <LiveActivityRow
+          label={
+            thoughtIsStatus ? (
+              row.active ? (
+                gt("Thinking")
+              ) : (
+                gt("Thought")
+              )
+            ) : row.entry.itemType === "reasoning" ? (
+              <ChatMarkdown
+                inline
+                text={(row.entry.detail ?? label).slice(0, THOUGHT_PREVIEW_SOURCE_MAX_LENGTH)}
+                cwd={ctx.markdownCwd}
+                parseRawHtml={false}
+                extraRemarkPlugins={
+                  row.active
+                    ? thoughtPreviewPlugins(gt("Thinking"))
+                    : thoughtPreviewPlugins(gt("Thought"))
+                }
+              />
+            ) : threadLabel ? (
+              <ThreadReadLabel
+                label={threadLabel}
+                environmentId={ctx.activeThreadEnvironmentId}
+                linked={false}
+              />
             ) : (
-              gt("Thought")
+              label
             )
-          ) : row.entry.itemType === "reasoning" ? (
-            <ChatMarkdown
-              inline
-              text={(row.entry.detail ?? label).slice(0, THOUGHT_PREVIEW_SOURCE_MAX_LENGTH)}
-              cwd={ctx.markdownCwd}
-              parseRawHtml={false}
-              extraRemarkPlugins={
-                row.active
-                  ? thoughtPreviewPlugins(gt("Thinking"))
-                  : thoughtPreviewPlugins(gt("Thought"))
-              }
-            />
-          ) : threadLabel ? (
-            <ThreadReadLabel
-              label={threadLabel}
-              environmentId={ctx.activeThreadEnvironmentId}
-              linked={false}
-            />
-          ) : (
-            label
-          )
-        }
-        iconName={workEntryIconName(row.entry)}
-        toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon}
-        failed={failed}
-        active={row.active}
-      />
+          }
+          iconName={workEntryIconName(row.entry)}
+          toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon}
+          failed={failed}
+          active={row.active}
+        />
+      )}
     </button>
   );
 }

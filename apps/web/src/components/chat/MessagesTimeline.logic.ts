@@ -5,6 +5,11 @@ import {
   isLiveSubagentTurnItem,
   waitingOnSubagentsLabel,
 } from "@egresscode/client-runtime/state/subagentRuntime";
+import {
+  turnActorsEqual,
+  turnActorsMapEqual,
+  type TurnActor,
+} from "@egresscode/client-runtime/state/thread-execution";
 import * as Equal from "effect/Equal";
 import { shallow } from "zustand/vanilla/shallow";
 import { claudeResumeCompactionAge } from "@egresscode/shared/claudeCompaction";
@@ -520,6 +525,7 @@ type MessagesTimelineRowContent =
       expanded: boolean;
       active: boolean;
       thought?: WorkLogEntry;
+      actor?: TurnActor;
     }
   | {
       kind: "working";
@@ -527,6 +533,7 @@ type MessagesTimelineRowContent =
       createdAt: string | null;
       /** A running compaction owns the working row, so its divider appears only once it ends. */
       compacting?: true;
+      actor?: TurnActor;
     }
   | {
       kind: "thinking";
@@ -536,6 +543,7 @@ type MessagesTimelineRowContent =
       label?: string;
       groupId?: string;
       expanded?: boolean;
+      actor?: TurnActor;
     }
   | {
       kind: "work-toggle";
@@ -564,8 +572,10 @@ type MessagesTimelineRowContent =
       id: string;
       createdAt: string;
       runId: RunId;
+      sourceRunId?: RunId;
       label: string;
       expanded: boolean;
+      actor?: TurnActor;
     }
   | {
       kind: "attempt-fold";
@@ -733,6 +743,8 @@ function deriveTerminalAssistantMessageIds(timelineEntries: ReadonlyArray<Timeli
 
 interface TurnFold {
   runId: RunId;
+  sourceRunId: RunId;
+  isSteerSegment: boolean;
   anchorEntryId: string;
   createdAt: string;
   hiddenEntryIds: ReadonlySet<string>;
@@ -1229,6 +1241,8 @@ function deriveTurnFolds(input: {
     const firstSegment = group.entries.slice(0, group.steerSegments[0]?.startIndex);
     foldsByAnchorEntryId.set(group.anchorEntryId, {
       runId,
+      sourceRunId: runId,
+      isSteerSegment: false,
       anchorEntryId: group.anchorEntryId,
       createdAt: group.startBoundary ?? firstEntry.createdAt,
       hiddenEntryIds: segmentHiddenIds(firstSegment),
@@ -1246,6 +1260,8 @@ function deriveTurnFolds(input: {
       );
       foldsByAnchorEntryId.set(anchorEntry.id, {
         runId: RunId.make(`${runId}:steer:${steer.id}`),
+        sourceRunId: runId,
+        isSteerSegment: true,
         anchorEntryId: anchorEntry.id,
         createdAt: steer.createdAt,
         hiddenEntryIds: segmentHiddenIds(entries),
@@ -1566,6 +1582,8 @@ export function deriveMessagesTimelineRows(input: {
   turnDiffSummaries: ReadonlyArray<TurnDiffSummary>;
   /** Formatted token usage for a run, joined through its attempts. */
   turnUsageByRunId?: ReadonlyMap<RunId, string>;
+  /** Executing actor metadata for each run, derived from server execution state. */
+  turnActorsByRunId?: ReadonlyMap<RunId, TurnActor>;
   supportsConversationRollback: boolean;
   threadStartCheckpointAvailable?: boolean;
   availableRevertTurnCounts?: ReadonlySet<number> | undefined;
@@ -1594,6 +1612,8 @@ export function deriveMessagesTimelineRows(input: {
     }
   }
   const unsettledRunId = deriveUnsettledRunId(input.latestRun ?? null, input.runningRunId ?? null);
+  const activeTurnActor =
+    unsettledRunId !== null ? input.turnActorsByRunId?.get(unsettledRunId) : undefined;
   const revertTurnCountByUserMessageId = input.supportsConversationRollback
     ? deriveRevertTurnCountByUserMessageId({
         timelineEntries: input.timelineEntries,
@@ -1736,18 +1756,23 @@ export function deriveMessagesTimelineRows(input: {
     activeWorkAnchor && latestVisibleToolEntry && !latestToolFailed
       ? (() => {
           const groupId = workGroupId(activeWorkAnchor.id);
+          const displayEntry = (latestRunningToolEntry ?? latestVisibleToolEntry).entry;
+          const workLiveRunId = displayEntry.runId ?? unsettledRunId;
+          const workLiveActor =
+            workLiveRunId !== null ? input.turnActorsByRunId?.get(workLiveRunId) : undefined;
           return {
             kind: "work-live" as const,
             id: latestToolKeepsActivityLive
               ? LIVE_ACTIVITY_ROW_ID
               : `work-live:${activeWorkAnchor.id}`,
             createdAt: activeWorkAnchor.createdAt,
-            entry: (latestRunningToolEntry ?? latestVisibleToolEntry).entry,
+            entry: displayEntry,
             groupedEntries: visibleActiveToolEntries.map((entry) => entry.entry),
             groupId,
             expanded: input.expandedWorkGroupIds?.has(groupId) ?? false,
             active: latestToolKeepsActivityLive,
             ...(latestThoughtEntry ? { thought: latestThoughtEntry.entry } : {}),
+            ...(workLiveActor ? { actor: workLiveActor } : {}),
           };
         })()
       : null;
@@ -1843,6 +1868,7 @@ export function deriveMessagesTimelineRows(input: {
         input.activeTurnStartedAt ??
         null,
       ...(activeCompactionRunId !== null ? { compacting: true as const } : {}),
+      ...(activeTurnActor ? { actor: activeTurnActor } : {}),
     });
   };
   let hasActivityRow = false;
@@ -1906,14 +1932,19 @@ export function deriveMessagesTimelineRows(input: {
           ? [String(entry.entry.projectedItem.sourceItemId)]
           : [];
       });
+      const turnFoldActor = turnFold.isSteerSegment
+        ? undefined
+        : input.turnActorsByRunId?.get(turnFold.sourceRunId);
       nextRows.push({
         kind: "turn-fold",
         id: `turn-fold:${turnFold.runId}`,
         ...(deferredWorkItemIds.length > 0 ? { deferredWorkItemIds } : {}),
         createdAt: turnFold.createdAt,
         runId: turnFold.runId,
+        sourceRunId: turnFold.sourceRunId,
         label: turnFold.label,
         expanded: input.expandedRunIds?.has(turnFold.runId) ?? false,
+        ...(turnFoldActor ? { actor: turnFoldActor } : {}),
       });
     }
 
@@ -2333,6 +2364,7 @@ export function deriveMessagesTimelineRows(input: {
         createdAt: input.activeTurnStartedAt ?? null,
         groupId,
         expanded,
+        ...(activeTurnActor ? { actor: activeTurnActor } : {}),
       });
       if (expanded) {
         nextRows.push(expandedWorkGroupRow(groupId, failedGroupAnchor.createdAt, groupedEntries));
@@ -2348,6 +2380,7 @@ export function deriveMessagesTimelineRows(input: {
         id: LIVE_ACTIVITY_ROW_ID,
         createdAt: input.activeTurnStartedAt ?? null,
         ...(waitingOn > 0 ? { label: waitingOnSubagentsLabel(waitingOn) } : {}),
+        ...(activeTurnActor ? { actor: activeTurnActor } : {}),
       });
     }
   }
@@ -2496,6 +2529,7 @@ function replaceStreamingMessageRows(
     timelineEntries: previousEntries,
     latestRun: previousRun,
     turnDiffSummaries: previousCheckpoints,
+    turnActorsByRunId: previousTurnActorsByRunId,
     expandedRunIds: previousExpandedRuns,
     expandedAttemptIds: previousExpandedAttempts,
     expandedWorkGroupIds: previousExpandedGroups,
@@ -2507,6 +2541,7 @@ function replaceStreamingMessageRows(
     timelineEntries,
     latestRun,
     turnDiffSummaries,
+    turnActorsByRunId,
     expandedRunIds,
     expandedAttemptIds,
     expandedWorkGroupIds,
@@ -2519,6 +2554,7 @@ function replaceStreamingMessageRows(
     timelineEntries.length !== previousEntries.length ||
     !shallow(previousContext, context) ||
     !shallow(previousRun, latestRun) ||
+    !turnActorsMapEqual(previousTurnActorsByRunId, turnActorsByRunId) ||
     !shallow(previousExpandedRuns, expandedRunIds) ||
     !shallow(previousExpandedAttempts, expandedAttemptIds) ||
     !shallow(previousExpandedGroups, expandedWorkGroupIds) ||
@@ -2701,17 +2737,22 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
   if (a.kind !== b.kind || a.id !== b.id) return false;
 
   switch (a.kind) {
-    case "working":
+    case "working": {
+      const bw = b as typeof a;
       return (
-        a.createdAt === (b as typeof a).createdAt && a.compacting === (b as typeof a).compacting
+        a.createdAt === bw.createdAt &&
+        a.compacting === bw.compacting &&
+        turnActorsEqual(a.actor, bw.actor)
       );
+    }
     case "thinking": {
       const bt = b as typeof a;
       return (
         a.createdAt === bt.createdAt &&
         a.groupId === bt.groupId &&
         a.expanded === bt.expanded &&
-        a.label === bt.label
+        a.label === bt.label &&
+        turnActorsEqual(a.actor, bt.actor)
       );
     }
     case "worktree-setup":
@@ -2728,8 +2769,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       );
     }
 
-    case "attempt-fold":
-    case "turn-fold": {
+    case "attempt-fold": {
       const bf = b as typeof a;
       const anchors = a.deferredWorkItemIds ?? [];
       const nextAnchors = bf.deferredWorkItemIds ?? [];
@@ -2737,6 +2777,21 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.createdAt === bf.createdAt &&
         a.label === bf.label &&
         a.expanded === bf.expanded &&
+        anchors.length === nextAnchors.length &&
+        anchors.every((id, index) => id === nextAnchors[index])
+      );
+    }
+
+    case "turn-fold": {
+      const bf = b as typeof a;
+      const anchors = a.deferredWorkItemIds ?? [];
+      const nextAnchors = bf.deferredWorkItemIds ?? [];
+      return (
+        a.createdAt === bf.createdAt &&
+        a.sourceRunId === bf.sourceRunId &&
+        a.label === bf.label &&
+        a.expanded === bf.expanded &&
+        turnActorsEqual(a.actor, bf.actor) &&
         anchors.length === nextAnchors.length &&
         anchors.every((id, index) => id === nextAnchors[index])
       );
@@ -2809,6 +2864,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.groupId === bw.groupId &&
         a.expanded === bw.expanded &&
         a.active === bw.active &&
+        turnActorsEqual(a.actor, bw.actor) &&
         Equal.equals(a.entry, bw.entry) &&
         Equal.equals(a.groupedEntries, bw.groupedEntries)
       );
@@ -2869,6 +2925,12 @@ export function sameRowsInput(
     const next = right[key];
     if (Object.is(previous, next)) continue;
     if (previous instanceof Set && next instanceof Set && shallow(previous, next)) continue;
+    if (
+      key === "turnActorsByRunId" &&
+      turnActorsMapEqual(left.turnActorsByRunId, right.turnActorsByRunId)
+    ) {
+      continue;
+    }
     return false;
   }
   return Object.keys(left).length === Object.keys(right).length;

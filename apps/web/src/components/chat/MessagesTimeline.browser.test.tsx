@@ -39,6 +39,7 @@ import { ChangedFilesCard } from "./ChangedFilesTree";
 import { MessagesTimeline } from "./MessagesTimeline";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../../lib/workspaceFocus";
 import { resolveTimelineIsAtEnd } from "./MessagesTimeline.logic";
+import type { TurnActor } from "@egresscode/client-runtime/state/thread-execution";
 import { makeStreamingTimelineFixture } from "../../test-fixtures";
 import {
   type PendingApproval,
@@ -2366,4 +2367,268 @@ it("keeps concurrent approvals actionable outside collapsed work and restores se
   await expect
     .element(screen.getByRole("button", { name: "Open the current tab", exact: true }))
     .toBeVisible();
+});
+
+describe("turn active actor indicators", () => {
+  const run1 = RunId.make("actor-run-1");
+  const run2 = RunId.make("actor-run-2");
+
+  function makeActor(runId: RunId, overrides: Partial<TurnActor> = {}): TurnActor {
+    return {
+      runId,
+      providerInstanceId: ProviderInstanceId.make("claude-primary"),
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      providerDisplayName: "Claude",
+      accentColor: undefined,
+      acpRegistryAgentId: undefined,
+      acpRegistryIconUrl: undefined,
+      showInstanceBadge: false,
+      modelSlug: "claude-sonnet-4-6",
+      modelLabel: "Sonnet 4.6",
+      fullModelLabel: "Claude Sonnet 4.6",
+      effortLabel: "High",
+      roleLabel: null,
+      ...overrides,
+    };
+  }
+
+  it("renders actor on active working header and Thinking row, omits effort on Thinking, and updates on late model report or fallback", async () => {
+    const props = baseProps();
+    const initialActor = makeActor(run1, { roleLabel: "Orchestrator" });
+    const entries: Entry[] = [message("Coordinate the plan", { runId: run1 }, "u1")];
+    const latestRun = {
+      runId: run1,
+      status: "running" as const,
+      startedAt: CREATED_AT,
+      completedAt: null,
+    };
+
+    await using screen = await renderElement(
+      <MessagesTimeline
+        {...props}
+        timelineEntries={entries}
+        latestRun={latestRun}
+        isWorking
+        activeTurnStartedAt={CREATED_AT}
+        turnActorsByRunId={new Map([[run1, initialActor]])}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const text = screen.text();
+      expect(text).toContain("Orchestrator");
+      expect(text).toContain("Sonnet 4.6");
+      expect(text).toContain("High");
+      expect(text).toContain("Working");
+      expect(text).toContain("Thinking");
+    });
+
+    const badges = [...screen.container.querySelectorAll<HTMLElement>("[data-turn-actor='true']")];
+    const activeHeaderBadge = badges.find((badge) => badge.textContent?.includes("High"));
+    const thinkingBadge = badges.find((badge) => !badge.textContent?.includes("High"));
+    expect(activeHeaderBadge?.textContent).toContain("Orchestrator");
+    expect(activeHeaderBadge?.textContent).toContain("Sonnet 4.6");
+    expect(activeHeaderBadge?.getAttribute("data-slot")).toBe("tooltip-trigger");
+    expect(thinkingBadge?.textContent).toContain("Orchestrator");
+    expect(thinkingBadge?.textContent).toContain("Sonnet 4.6");
+    expect(thinkingBadge?.textContent).not.toContain("High");
+    expect(thinkingBadge?.getAttribute("data-slot")).toBeNull();
+    expect(getComputedStyle(activeHeaderBadge!).fontSize).toBe(
+      getComputedStyle(activeHeaderBadge!.parentElement!).fontSize,
+    );
+    expect(getComputedStyle(thinkingBadge!).fontSize).toBe(
+      getComputedStyle(thinkingBadge!.parentElement!).fontSize,
+    );
+
+    const fallbackActor = makeActor(run1, {
+      providerInstanceId: ProviderInstanceId.make("codex-fallback"),
+      driverKind: ProviderDriverKind.make("codex"),
+      providerDisplayName: "Codex",
+      modelSlug: "gpt-5.4",
+      modelLabel: "GPT-5.4",
+      fullModelLabel: "GPT-5.4",
+      effortLabel: "Max",
+      roleLabel: "Orchestrator",
+    });
+    await screen.rerender(
+      <MessagesTimeline
+        {...props}
+        timelineEntries={entries}
+        latestRun={latestRun}
+        isWorking
+        activeTurnStartedAt={CREATED_AT}
+        turnActorsByRunId={new Map([[run1, fallbackActor]])}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const text = screen.text();
+      expect(text).toContain("GPT-5.4");
+      expect(text).toContain("Max");
+      expect(text).not.toContain("Sonnet 4.6");
+    });
+  });
+
+  it("renders actor on active live reasoning work rows (LiveWorkEntryTimelineRow path)", async () => {
+    const props = baseProps();
+    const actor = makeActor(run1, {
+      providerInstanceId: ProviderInstanceId.make("claude-primary"),
+      roleLabel: "Inspector",
+      modelLabel: "Opus 4.6",
+      effortLabel: "High",
+    });
+    const entries: Entry[] = [
+      message("Audit the files", { runId: run1 }, "u-live"),
+      work("reasoning-live", {
+        runId: run1,
+        tone: "thinking",
+        itemType: "reasoning",
+        label: "Checking timeline components",
+        detail: "Checking timeline components",
+        toolLifecycleStatus: "inProgress",
+      }),
+    ];
+
+    await using screen = await renderElement(
+      <MessagesTimeline
+        {...props}
+        timelineEntries={entries}
+        latestRun={{
+          runId: run1,
+          status: "running",
+          startedAt: CREATED_AT,
+          completedAt: null,
+        }}
+        isWorking
+        activeTurnStartedAt={CREATED_AT}
+        turnActorsByRunId={new Map([[run1, actor]])}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const badges = [
+        ...screen.container.querySelectorAll<HTMLElement>("[data-turn-actor='true']"),
+      ];
+      expect(badges.length).toBeGreaterThanOrEqual(2);
+      const thinkingBadges = badges.filter((badge) => !badge.textContent?.includes("High"));
+      expect(thinkingBadges.some((badge) => badge.textContent?.includes("Inspector"))).toBe(true);
+      expect(thinkingBadges.some((badge) => badge.textContent?.includes("Opus 4.6"))).toBe(true);
+      expect(thinkingBadges.every((badge) => badge.getAttribute("data-slot") === null)).toBe(true);
+    });
+  });
+
+  it("renders distinct actors and tooltips on completed turn folds across handoffs, and falls back cleanly without orphan middots", async () => {
+    const props = baseProps();
+    const actor1 = makeActor(run1, {
+      providerInstanceId: ProviderInstanceId.make("claude-primary"),
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      providerDisplayName: "Claude",
+      modelSlug: "claude-sonnet-4-6",
+      modelLabel: "Sonnet 4.6",
+      fullModelLabel: "Claude Sonnet 4.6",
+      effortLabel: "High",
+    });
+    const actor2 = makeActor(run2, {
+      providerInstanceId: ProviderInstanceId.make("codex-primary"),
+      driverKind: ProviderDriverKind.make("codex"),
+      providerDisplayName: "Codex",
+      modelSlug: "gpt-5.4",
+      modelLabel: "GPT-5.4",
+      fullModelLabel: "GPT-5.4",
+      effortLabel: "Medium",
+    });
+    const entries: Entry[] = [
+      message("First prompt", { runId: run1 }, "u1"),
+      work("cmd-1", { runId: run1, tone: "tool", label: "Ran ls", command: "ls" }),
+      message("First answer", { role: "assistant", runId: run1 }, "a1"),
+      message("Second prompt", { runId: run2 }, "u2"),
+      work("cmd-2", { runId: run2, tone: "tool", label: "Ran tests", command: "vp test" }),
+      message("Second answer", { role: "assistant", runId: run2 }, "a2"),
+    ];
+
+    await using screen = await renderElement(
+      <MessagesTimeline
+        {...props}
+        timelineEntries={entries}
+        latestRun={{
+          runId: run2,
+          status: "completed",
+          startedAt: CREATED_AT,
+          completedAt: CREATED_AT,
+        }}
+        turnActorsByRunId={
+          new Map([
+            [run1, actor1],
+            [run2, actor2],
+          ])
+        }
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const folds = screen.buttons(/Worked|Sonnet 4\.6|GPT-5\.4/);
+      expect(folds.some((btn) => btn.textContent?.includes("Sonnet 4.6"))).toBe(true);
+      expect(folds.some((btn) => btn.textContent?.includes("GPT-5.4"))).toBe(true);
+    });
+
+    const claudeFold = screen.buttons(/Sonnet 4\.6/)[0]!;
+    const codexFold = screen.buttons(/GPT-5\.4/)[0]!;
+    expect(claudeFold.textContent).toContain("High");
+    expect(codexFold.textContent).toContain("Medium");
+    expect(claudeFold.getBoundingClientRect().height).toBeGreaterThanOrEqual(24);
+    const claudeBadge = claudeFold.querySelector<HTMLElement>("[data-turn-actor='true']")!;
+    expect(getComputedStyle(claudeBadge).fontSize).toBe(getComputedStyle(claudeFold).fontSize);
+    await userEvent.hover(claudeFold);
+    await expect.element(page.getByText("Claude · Claude Sonnet 4.6 · High")).toBeVisible();
+    await userEvent.hover(codexFold);
+    await expect.element(page.getByText("Codex · GPT-5.4 · Medium")).toBeVisible();
+
+    const emptyActor = makeActor(run1, {
+      driverKind: null,
+      providerDisplayName: null,
+      modelSlug: null,
+      modelLabel: null,
+      fullModelLabel: null,
+      effortLabel: null,
+      roleLabel: null,
+    });
+    await screen.rerender(
+      <MessagesTimeline
+        {...props}
+        timelineEntries={entries.slice(0, 3)}
+        latestRun={{
+          runId: run1,
+          status: "completed",
+          startedAt: CREATED_AT,
+          completedAt: CREATED_AT,
+        }}
+        turnActorsByRunId={new Map([[run1, emptyActor]])}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const fold = screen.buttons(/Worked/)[0]!;
+      expect(fold.textContent?.trim().startsWith("·")).toBe(false);
+      expect(fold.querySelector("[data-turn-actor='true']")).toBeNull();
+    });
+
+    await screen.rerender(
+      <MessagesTimeline
+        {...props}
+        timelineEntries={entries.slice(0, 3)}
+        latestRun={{
+          runId: run1,
+          status: "completed",
+          startedAt: CREATED_AT,
+          completedAt: CREATED_AT,
+        }}
+      />,
+    );
+
+    await vi.waitFor(() => {
+      const fold = screen.buttons(/Worked/)[0]!;
+      expect(fold.textContent).toContain("Worked");
+      expect(fold.querySelector("[data-turn-actor='true']")).toBeNull();
+    });
+  });
 });

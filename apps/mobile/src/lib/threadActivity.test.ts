@@ -18,6 +18,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@egresscode/contracts";
 import { deriveThreadCheckpointSummaries } from "@egresscode/client-runtime/state/thread-checkpoints";
+import type { TurnActor } from "@egresscode/client-runtime/state/thread-execution";
 import { summarizeToolGroup } from "@egresscode/client-runtime/work-log/presentation";
 import { getReviewSectionIdForCheckpoint } from "../features/review/reviewModel";
 import * as DateTime from "effect/DateTime";
@@ -2285,4 +2286,183 @@ it("caps live thought previews while preserving reasoning detail", () => {
   expect(activity.detail).toBe(text);
   expect(JSON.parse(activity.getFullDetail()!).item).toMatchObject({ text });
   expect(activity.getCopyText()).toContain(text);
+});
+
+describe("turn actor presentation", () => {
+  function makeActor(overrides: Partial<TurnActor> = {}): TurnActor {
+    return {
+      runId,
+      providerInstanceId: ProviderInstanceId.make("claude-primary"),
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      providerDisplayName: "Claude",
+      accentColor: undefined,
+      acpRegistryAgentId: undefined,
+      acpRegistryIconUrl: undefined,
+      showInstanceBadge: false,
+      modelSlug: "claude-sonnet-4-6",
+      modelLabel: "Sonnet 4.6",
+      fullModelLabel: "Claude Sonnet 4.6",
+      effortLabel: "High",
+      roleLabel: null,
+      ...overrides,
+    };
+  }
+
+  it("attaches actor to active working run-fold and thinking rows, and omits actor when map is absent", () => {
+    const startedAt = "2026-06-20T00:00:01.000Z";
+    const feed = buildThreadFeed([projected(userMessage(startedAt), 0)]);
+    const latestRun: ThreadFeedLatestRun = {
+      runId,
+      status: "running",
+      startedAt,
+      completedAt: null,
+    };
+    const actor = makeActor({ roleLabel: "Orchestrator" });
+    const withActor = deriveThreadFeedPresentation(
+      feed,
+      latestRun,
+      new Set(),
+      new Set(),
+      startedAt,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      new Map([[runId, actor]]),
+    );
+    const workingFold = withActor.find((entry) => entry.type === "run-fold");
+    const thinking = withActor.find((entry) => entry.type === "thinking");
+    expect(workingFold).toMatchObject({ type: "run-fold", workingSince: startedAt, actor });
+    expect(thinking).toMatchObject({ type: "thinking", actor });
+
+    const withoutActor = deriveThreadFeedPresentation(
+      feed,
+      latestRun,
+      new Set(),
+      new Set(),
+      startedAt,
+    );
+    expect(withoutActor.find((entry) => entry.type === "run-fold")?.actor).toBeUndefined();
+    expect(withoutActor.find((entry) => entry.type === "thinking")?.actor).toBeUndefined();
+  });
+
+  it("attaches actor to completed run-fold and omits actor on mid-turn steer sub-folds", () => {
+    const steerUser: OrchestrationV2TurnItem = {
+      ...base("item-steer", "2026-06-20T00:00:02.500Z", 2),
+      type: "user_message",
+      messageId: MessageId.make("message-steer"),
+      createdBy: "user",
+      creationSource: "mobile",
+      inputIntent: "steer",
+      text: "Check edge cases too",
+      attachments: [],
+    };
+    const afterSteerCommand: OrchestrationV2TurnItem = {
+      ...command("2026-06-20T00:00:03.000Z"),
+      id: TurnItemId.make("item-command-2"),
+      ordinal: 3,
+    };
+    const finalAssistant: OrchestrationV2TurnItem = {
+      ...assistantMessage("2026-06-20T00:00:04.000Z"),
+      ordinal: 4,
+    };
+    const feed = buildThreadFeed([
+      projected(userMessage("2026-06-20T00:00:01.000Z"), 0),
+      projected(command("2026-06-20T00:00:02.000Z"), 1),
+      projected(steerUser, 2),
+      projected(afterSteerCommand, 3),
+      projected(finalAssistant, 4),
+    ]);
+    const actor = makeActor({ modelLabel: "Opus 4.6", effortLabel: "Max" });
+    const rows = deriveThreadFeedPresentation(
+      feed,
+      {
+        runId,
+        status: "completed",
+        startedAt: "2026-06-20T00:00:01.000Z",
+        completedAt: "2026-06-20T00:00:04.000Z",
+      },
+      new Set(),
+      new Set(),
+      null,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      new Map([[runId, actor]]),
+    );
+    const folds = rows.filter((entry) => entry.type === "run-fold");
+    expect(folds).toHaveLength(2);
+    expect(folds[0]?.actor).toEqual(actor);
+    expect(folds[1]?.actor).toBeUndefined();
+  });
+
+  it("invalidates cached live and completed folds when the actor changes, and reuses cached entries when equal", () => {
+    const cache = createThreadFeedCache();
+    const startedAt = "2026-06-20T00:00:01.000Z";
+    const feed = buildThreadFeed([projected(userMessage(startedAt), 0)]);
+    const latestRun: ThreadFeedLatestRun = {
+      runId,
+      status: "running",
+      startedAt,
+      completedAt: null,
+    };
+    const initialActor = makeActor({ modelLabel: "Sonnet 4.6" });
+    const first = deriveThreadFeedPresentation(
+      feed,
+      latestRun,
+      new Set(),
+      new Set(),
+      startedAt,
+      false,
+      cache,
+      undefined,
+      undefined,
+      undefined,
+      new Map([[runId, initialActor]]),
+    );
+    const sameValue = deriveThreadFeedPresentation(
+      feed,
+      latestRun,
+      new Set(),
+      new Set(),
+      startedAt,
+      false,
+      cache,
+      undefined,
+      undefined,
+      undefined,
+      new Map([[runId, makeActor({ modelLabel: "Sonnet 4.6" })]]),
+    );
+    expect(sameValue.find((entry) => entry.type === "run-fold")).toBe(
+      first.find((entry) => entry.type === "run-fold"),
+    );
+
+    const updatedActor = makeActor({
+      providerInstanceId: ProviderInstanceId.make("codex-fallback"),
+      driverKind: ProviderDriverKind.make("codex"),
+      providerDisplayName: "Codex",
+      modelSlug: "gpt-5.4",
+      modelLabel: "GPT-5.4",
+      fullModelLabel: "GPT-5.4",
+      effortLabel: "High",
+    });
+    const updated = deriveThreadFeedPresentation(
+      feed,
+      latestRun,
+      new Set(),
+      new Set(),
+      startedAt,
+      false,
+      cache,
+      undefined,
+      undefined,
+      undefined,
+      new Map([[runId, updatedActor]]),
+    );
+    expect(updated.find((entry) => entry.type === "run-fold")?.actor).toEqual(updatedActor);
+    expect(updated.find((entry) => entry.type === "thinking")?.actor).toEqual(updatedActor);
+  });
 });

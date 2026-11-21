@@ -60,6 +60,7 @@ import {
   type TimelineWorkEntry,
 } from "./timelineRowContext";
 import { MESSAGE_HEADING_LEVEL, TimelineRowTimestamp } from "./TimelineRowParts";
+import { TurnActorBadge, TurnActorIcon, turnActorHasText } from "./TurnActorBadge";
 import {
   failedToolIconClassName,
   toolIconAcceptsTint,
@@ -519,6 +520,15 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       }
     : {};
 
+  const activeReasoningActor =
+    isReasoning &&
+    expanded &&
+    workEntry.toolLifecycleStatus === "inProgress" &&
+    workEntry.runId != null
+      ? ctx.turnActorsByRunId?.get(workEntry.runId)
+      : undefined;
+  const activeReasoningHasText = turnActorHasText(activeReasoningActor, { includeEffort: false });
+
   return (
     <WorkLogRow
       data-work-entry-id={workEntry.id}
@@ -526,22 +536,41 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       data-v2-item-visibility={workEntry.projectedItem?.visibility}
       {...rowToggleProps}
       icon={
-        <span
-          className={iconWrapperClass}
-          role={showFailedIndicator ? "img" : undefined}
-          aria-label={showFailedIndicator ? gt("Tool call failed") : undefined}
-        >
-          <ToolActivityIconView
-            icon={entryToolIcon}
-            fallbackName={entryIconName}
-            className="block size-4 shrink-0 stroke-2"
-            muted
-          />
-        </span>
+        activeReasoningActor && activeReasoningActor.driverKind !== null ? (
+          <TurnActorIcon actor={activeReasoningActor} />
+        ) : (
+          <span
+            className={iconWrapperClass}
+            role={showFailedIndicator ? "img" : undefined}
+            aria-label={showFailedIndicator ? gt("Tool call failed") : undefined}
+          >
+            <ToolActivityIconView
+              icon={entryToolIcon}
+              fallbackName={entryIconName}
+              className="block size-4 shrink-0 stroke-2"
+              muted
+            />
+          </span>
+        )
       }
       label={
         <div className="min-w-0 flex-1 overflow-hidden">
-          <p className="flex min-w-0 w-full items-baseline gap-1.5 text-sm leading-relaxed">
+          <p className="flex min-w-0 w-full items-center gap-1.5 text-sm leading-relaxed">
+            {activeReasoningActor && activeReasoningHasText ? (
+              <>
+                <TurnActorBadge
+                  actor={activeReasoningActor}
+                  showIcon={false}
+                  showEffort={false}
+                  tone="active"
+                  includeTooltip={false}
+                  className="min-w-0 shrink"
+                />
+                <span aria-hidden="true" className="shrink-0 text-muted-foreground/60">
+                  ·
+                </span>
+              </>
+            ) : null}
             <span
               className={cn(answerPreview ? "min-w-0" : "min-w-0 flex-1", "truncate", headingClass)}
             >

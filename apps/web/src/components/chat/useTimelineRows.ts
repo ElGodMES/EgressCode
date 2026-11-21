@@ -1,3 +1,8 @@
+import {
+  turnActorsMapEqual,
+  type TurnActor,
+} from "@egresscode/client-runtime/state/thread-execution";
+import type { RunId } from "@egresscode/contracts";
 import { useLocale, useMessages } from "gt-react";
 import { useState } from "react";
 import {
@@ -12,6 +17,19 @@ import {
 import { type HandoffTimelineRun } from "./V2LifecycleRow";
 
 const EMPTY_TIMELINE_RUNS: ReadonlyArray<HandoffTimelineRun> = [];
+
+export function useStableTurnActors(
+  actors: ReadonlyMap<RunId, TurnActor> | undefined,
+): ReadonlyMap<RunId, TurnActor> | undefined {
+  const [state, setState] = useState<{
+    readonly source: ReadonlyMap<RunId, TurnActor> | undefined;
+    readonly value: ReadonlyMap<RunId, TurnActor> | undefined;
+  }>({ source: actors, value: actors });
+  if (state.source === actors) return state.value;
+  const value = turnActorsMapEqual(state.value, actors) ? state.value : actors;
+  setState({ source: actors, value });
+  return value;
+}
 
 export function useStableHandoffRuns(
   runs: ReadonlyArray<HandoffTimelineRun>,

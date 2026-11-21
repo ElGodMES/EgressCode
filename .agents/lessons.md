@@ -36,3 +36,8 @@
 - 1af6f07e Forking two file edits and asserting their final bytes does not prove a mutation semaphore guards the stale-read window. Use a controlled I/O milestone to make the second caller contend while the first is inside the mutation, and confirm the regression fails when the semaphore is bypassed.
 - 6165c98b Effect's NodeFileSystem.makeTempFile creates a temp directory (mkdtemp of prefix) and puts the file inside it. Releasing with remove(tmpFile) after a rename leaks an empty `<prefix>XXXXXX` directory per write. Use makeTempFileScoped, which removes the containing directory, and test cleanup by listing the target directory, not by filtering names ending in .tmp.
   <!-- ec_lesson: {"updatedAt":"2026-11-20T21:49:53.080Z","occurrences":1} -->
+
+## 2026-11-21
+
+- a271aebf Only manualContinuationOfRunId dispatches empty text; usageLimitContinuationOfRunId and restartContinuationOfRunId persist non-empty synthetic prompts ("Continue where you left off." or restart notes). When walking run continuation ancestry for dispatch metadata, do not stop early just because sourceMessage.text is non-empty — fall back to the continuation parent whenever the current message carries no dispatch marker.
+  <!-- ec_lesson: {"updatedAt":"2026-11-21T00:07:06.145Z","occurrences":1} -->

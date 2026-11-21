@@ -24,6 +24,7 @@ import {
   withStreamedText,
 } from "../../test-fixtures";
 import type { TurnDiffSummary } from "../../types";
+import type { TurnActor } from "@egresscode/client-runtime/state/thread-execution";
 import { describe, expect, it } from "vite-plus/test";
 import { MessageId, RunId } from "@egresscode/contracts";
 import {
@@ -5156,5 +5157,340 @@ describe("isTimelineMinimapTurnVisible", () => {
     expect(isTimelineMinimapTurnVisible(500, undefined, 200, 210)).toBe(false);
     expect(isTimelineMinimapTurnVisible(10, 500, 500, 510)).toBe(false);
     expect(isTimelineMinimapTurnVisible(10, 500, null, null)).toBe(false);
+  });
+});
+
+describe("turn actor timeline rows", () => {
+  const threadId = ThreadId.make("actor-thread");
+  const run1 = RunId.make("run-1");
+  const run2 = RunId.make("run-2");
+  const at = (second: number) =>
+    DateTime.makeUnsafe(`2026-10-10T10:00:${String(second).padStart(2, "0")}Z`);
+  const base = (id: string, runId: RunId, ordinal: number, second: number) => ({
+    id: TurnItemId.make(id),
+    threadId,
+    runId,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal,
+    status: "completed" as const,
+    title: null,
+    startedAt: at(second),
+    completedAt: at(second),
+    updatedAt: at(second),
+  });
+  const makeActor = (runId: RunId, overrides: Partial<TurnActor> = {}): TurnActor => ({
+    runId,
+    providerInstanceId: ProviderInstanceId.make("claude-primary"),
+    driverKind: ProviderDriverKind.make("claudeAgent"),
+    providerDisplayName: "Claude",
+    accentColor: undefined,
+    acpRegistryAgentId: undefined,
+    acpRegistryIconUrl: undefined,
+    showInstanceBadge: false,
+    modelSlug: "claude-sonnet-4-6",
+    modelLabel: "Sonnet 4.6",
+    fullModelLabel: "Claude Sonnet 4.6",
+    effortLabel: "High",
+    roleLabel: null,
+    ...overrides,
+  });
+
+  it("propagates actor to working, thinking, and live work-live rows on active turns", () => {
+    const actor = makeActor(run1, { roleLabel: "Orchestrator" });
+    const turnActorsByRunId = new Map([[run1, actor]]);
+
+    const thinkingEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        {
+          position: 1,
+          visibility: "local",
+          sourceThreadId: threadId,
+          sourceItemId: TurnItemId.make("user-1"),
+          item: {
+            ...base("user-1", run1, 1, 0),
+            type: "user_message",
+            messageId: MessageId.make("user-1"),
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            text: "Plan the change",
+            attachments: [],
+          },
+        },
+      ],
+      optimisticMessages: [],
+    });
+    const thinkingRows = deriveMessagesTimelineRows({
+      timelineEntries: thinkingEntries,
+      latestRun: {
+        runId: run1,
+        status: "running",
+        startedAt: DateTime.formatIso(at(0)),
+        completedAt: null,
+      },
+      isWorking: true,
+      activeTurnStartedAt: DateTime.formatIso(at(0)),
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      turnActorsByRunId,
+    });
+    expect(thinkingRows.find((row) => row.kind === "working")).toMatchObject({ actor });
+    expect(thinkingRows.find((row) => row.kind === "thinking")).toMatchObject({ actor });
+
+    const liveWorkEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        {
+          position: 1,
+          visibility: "local",
+          sourceThreadId: threadId,
+          sourceItemId: TurnItemId.make("user-1"),
+          item: {
+            ...base("user-1", run1, 1, 0),
+            type: "user_message",
+            messageId: MessageId.make("user-1"),
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            text: "Inspect the repo",
+            attachments: [],
+          },
+        },
+        {
+          position: 2,
+          visibility: "local",
+          sourceThreadId: threadId,
+          sourceItemId: TurnItemId.make("reasoning-1"),
+          item: {
+            ...base("reasoning-1", run1, 2, 1),
+            status: "running",
+            completedAt: null,
+            type: "reasoning",
+            text: "Checking timeline components",
+            streaming: true,
+          },
+        },
+      ],
+      optimisticMessages: [],
+    });
+    const liveWorkRows = deriveMessagesTimelineRows({
+      timelineEntries: liveWorkEntries,
+      latestRun: {
+        runId: run1,
+        status: "running",
+        startedAt: DateTime.formatIso(at(0)),
+        completedAt: null,
+      },
+      isWorking: true,
+      activeTurnStartedAt: DateTime.formatIso(at(0)),
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      turnActorsByRunId,
+    });
+    expect(liveWorkRows.find((row) => row.kind === "working")).toMatchObject({ actor });
+    expect(liveWorkRows.find((row) => row.kind === "work-live")).toMatchObject({ actor });
+  });
+
+  it("attaches distinct actors per completed turn-fold and omits actor on mid-turn steer sub-folds", () => {
+    const actor1 = makeActor(run1, {
+      providerInstanceId: ProviderInstanceId.make("claude-primary"),
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      modelLabel: "Sonnet 4.6",
+    });
+    const actor2 = makeActor(run2, {
+      providerInstanceId: ProviderInstanceId.make("codex-primary"),
+      driverKind: ProviderDriverKind.make("codex"),
+      providerDisplayName: "Codex",
+      modelSlug: "gpt-5.4",
+      modelLabel: "GPT-5.4",
+      fullModelLabel: "GPT-5.4",
+      effortLabel: "High",
+    });
+    const items: OrchestrationV2TurnItem[] = [
+      {
+        ...base("u1", run1, 1, 0),
+        type: "user_message",
+        messageId: MessageId.make("u1"),
+        createdBy: "user",
+        creationSource: "web",
+        inputIntent: "turn_start",
+        text: "First prompt",
+        attachments: [],
+      },
+      {
+        ...base("cmd1", run1, 2, 1),
+        type: "command_execution",
+        input: "ls",
+        output: "ok",
+        exitCode: 0,
+      },
+      {
+        ...base("steer1", run1, 3, 2),
+        type: "user_message",
+        messageId: MessageId.make("steer1"),
+        createdBy: "user",
+        creationSource: "web",
+        inputIntent: "steer",
+        text: "Also check tests",
+        attachments: [],
+      },
+      {
+        ...base("cmd2", run1, 4, 3),
+        type: "command_execution",
+        input: "vp test",
+        output: "pass",
+        exitCode: 0,
+      },
+      {
+        ...base("a1", run1, 5, 4),
+        type: "assistant_message",
+        messageId: MessageId.make("a1"),
+        text: "First answer",
+        streaming: false,
+      },
+      {
+        ...base("u2", run2, 6, 10),
+        type: "user_message",
+        messageId: MessageId.make("u2"),
+        createdBy: "user",
+        creationSource: "web",
+        inputIntent: "turn_start",
+        text: "Second prompt",
+        attachments: [],
+      },
+      {
+        ...base("cmd3", run2, 7, 11),
+        type: "command_execution",
+        input: "git status",
+        output: "clean",
+        exitCode: 0,
+      },
+      {
+        ...base("a2", run2, 8, 12),
+        type: "assistant_message",
+        messageId: MessageId.make("a2"),
+        text: "Second answer",
+        streaming: false,
+      },
+    ];
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: items.map((item) => ({
+          position: item.ordinal,
+          visibility: "local" as const,
+          sourceThreadId: threadId,
+          sourceItemId: item.id,
+          item,
+        })),
+        optimisticMessages: [],
+      }),
+      latestRun: {
+        runId: run2,
+        status: "completed",
+        startedAt: DateTime.formatIso(at(10)),
+        completedAt: DateTime.formatIso(at(12)),
+      },
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      turnActorsByRunId: new Map([
+        [run1, actor1],
+        [run2, actor2],
+      ]),
+    });
+    const folds = rows.filter(
+      (row): row is Extract<MessagesTimelineRow, { kind: "turn-fold" }> => row.kind === "turn-fold",
+    );
+    expect(folds).toHaveLength(3);
+    expect(folds[0]?.actor).toEqual(actor1);
+    expect(folds[1]?.actor).toBeUndefined();
+    expect(folds[2]?.actor).toEqual(actor2);
+  });
+
+  it("keeps streaming fast-path for unchanged actor values and refreshes when actor changes mid-stream", () => {
+    const fixture = makeStreamingTimelineFixture("Initial output");
+    const activeRunId = fixture.runId;
+    const initialEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: fixture.visibleTurnItems,
+      optimisticMessages: [],
+    });
+    const withUpdatedAssistantText = (
+      entries: ReadonlyArray<TimelineEntry>,
+      text: string,
+    ): TimelineEntry[] =>
+      entries.map((entry, index) =>
+        index === entries.length - 1 && entry.kind === "message"
+          ? { ...entry, message: { ...entry.message, text } }
+          : entry,
+      );
+    const initialActor = makeActor(activeRunId, { modelLabel: "Sonnet 4.6" });
+    const startedAt = fixture.time(5);
+    const latestRun = {
+      runId: activeRunId,
+      status: "running" as const,
+      startedAt,
+      completedAt: null,
+    };
+
+    const state1 = deriveMessagesTimelineRowsWithState(
+      {
+        timelineEntries: initialEntries,
+        latestRun,
+        isWorking: true,
+        activeTurnStartedAt: startedAt,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+        turnActorsByRunId: new Map([[activeRunId, initialActor]]),
+      },
+      null,
+    );
+    const working1 = state1.rows.find((row) => row.kind === "working");
+    expect(working1).toMatchObject({ actor: initialActor });
+
+    const streamedEntries = withUpdatedAssistantText(
+      initialEntries,
+      "Initial output + more streamed text",
+    );
+    const state2 = deriveMessagesTimelineRowsWithState(
+      {
+        timelineEntries: streamedEntries,
+        latestRun,
+        isWorking: true,
+        activeTurnStartedAt: startedAt,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+        turnActorsByRunId: new Map([
+          [activeRunId, makeActor(activeRunId, { modelLabel: "Sonnet 4.6" })],
+        ]),
+      },
+      state1,
+    );
+    expect(state2.rows.find((row) => row.kind === "working")).toBe(working1);
+
+    const lateActor = makeActor(activeRunId, {
+      modelSlug: "claude-opus-4-6",
+      modelLabel: "Opus 4.6",
+      fullModelLabel: "Claude Opus 4.6",
+      effortLabel: "Max",
+    });
+    const state3 = deriveMessagesTimelineRowsWithState(
+      {
+        timelineEntries: withUpdatedAssistantText(
+          streamedEntries,
+          "Initial output + more streamed text + even more",
+        ),
+        latestRun,
+        isWorking: true,
+        activeTurnStartedAt: startedAt,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+        turnActorsByRunId: new Map([[activeRunId, lateActor]]),
+      },
+      state2,
+    );
+    expect(state3.rows.find((row) => row.kind === "working")).toMatchObject({ actor: lateActor });
   });
 });

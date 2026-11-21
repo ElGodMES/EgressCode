@@ -31,12 +31,17 @@ import {
   deriveRunlessWorkStartedAt,
   deriveThreadActivityRun,
   deriveThreadRuntime,
+  deriveTurnActorsByRunId,
   formatModelSelectionEffort,
+  formatTurnActorTooltip,
   isBackgroundWorkStopPending,
   presentPendingBackgroundWork,
   presentProviderGoal,
   presentRunStop,
   threadRuntimeHasInterruptibleRun,
+  turnActorsEqual,
+  turnActorsMapEqual,
+  type TurnActorProvider,
 } from "./threadExecution.ts";
 
 const now = DateTime.makeUnsafe("2026-07-28T10:00:00.000Z");
@@ -755,5 +760,611 @@ describe("presentPendingBackgroundWork", () => {
       },
     ]);
     expect(presentation?.items[0]?.label).toBe("mv a.ts b.ts\ncat > b.ts <<'EOF'\nexport {};\nEOF");
+  });
+});
+
+describe("deriveTurnActorsByRunId", () => {
+  const codexInstanceId = ProviderInstanceId.make("codex");
+  const codexSecondaryId = ProviderInstanceId.make("codex-secondary");
+  const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+  const opencodeInstanceId = ProviderInstanceId.make("opencode");
+
+  const providers: ReadonlyArray<TurnActorProvider> = [
+    {
+      instanceId: codexInstanceId,
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Codex",
+      enabled: true,
+      models: [
+        {
+          slug: "gpt-5.4",
+          name: "GPT-5.4",
+          isCustom: false,
+          capabilities: createModelCapabilities({
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning effort",
+                type: "select",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "medium", label: "Medium", isDefault: true },
+                  { id: "high", label: "High" },
+                ],
+              },
+            ],
+          }),
+        },
+        {
+          slug: "gpt-5.4-mini",
+          name: "GPT-5.4 Mini",
+          isCustom: false,
+          capabilities: createModelCapabilities({
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning effort",
+                type: "select",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "high", label: "High" },
+                ],
+              },
+            ],
+          }),
+        },
+      ],
+    },
+    {
+      instanceId: claudeInstanceId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      displayName: "Claude",
+      enabled: true,
+      accentColor: "#d97757",
+      models: [
+        {
+          slug: "claude-opus-4-6",
+          name: "Claude Opus 4.6",
+          isCustom: false,
+          capabilities: createModelCapabilities({
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select",
+                options: [
+                  { id: "medium", label: "Medium", isDefault: true },
+                  { id: "max", label: "Max" },
+                ],
+              },
+            ],
+          }),
+        },
+      ],
+    },
+    {
+      instanceId: opencodeInstanceId,
+      driver: ProviderDriverKind.make("opencode"),
+      displayName: "OpenCode",
+      enabled: true,
+      models: [
+        {
+          slug: "anthropic/claude-sonnet-4-6",
+          name: "Anthropic · Claude Sonnet 4.6",
+          subProvider: "Anthropic",
+          isCustom: false,
+          capabilities: createModelCapabilities({
+            optionDescriptors: [
+              {
+                id: "variant",
+                label: "Variant",
+                type: "select",
+                options: [{ id: "high", label: "High" }],
+              },
+            ],
+          }),
+        },
+      ],
+    },
+  ];
+
+  it("derives provider, short model, stated effort, and tooltip for a single-agent run while ignoring composer selection", () => {
+    const activeRun = {
+      ...run("run-1", 1, "running"),
+      providerInstanceId: codexInstanceId,
+      modelSelection: createModelSelection(codexInstanceId, "gpt-5.4", [
+        { id: "reasoningEffort", value: "high" },
+      ]),
+    };
+
+    const actors = deriveTurnActorsByRunId(
+      {
+        runs: [activeRun],
+        attempts: [],
+        providerTurns: [],
+        providerThreads: [],
+        messages: [
+          {
+            id: activeRun.userMessageId,
+            role: "user",
+            text: "Fix the race condition.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+        ],
+      },
+      providers,
+    );
+
+    const actor = actors.get(activeRun.id);
+    expect(actor).toMatchObject({
+      runId: activeRun.id,
+      providerInstanceId: codexInstanceId,
+      driverKind: "codex",
+      providerDisplayName: "Codex",
+      modelSlug: "gpt-5.4",
+      modelLabel: "GPT-5.4",
+      fullModelLabel: "GPT-5.4",
+      effortLabel: "High",
+      roleLabel: null,
+      showInstanceBadge: false,
+    });
+    expect(formatTurnActorTooltip(actor!)).toBe("Codex · GPT-5.4 · High");
+  });
+
+  it("attributes Orchestrator only to team-dispatched turns, avoids leakage to solo turns, and rejects quoted team text", () => {
+    const teamRun = {
+      ...run("run-team", 1, "completed"),
+      providerInstanceId: claudeInstanceId,
+      modelSelection: createModelSelection(claudeInstanceId, "claude-opus-4-6", [
+        { id: "effort", value: "max" },
+      ]),
+    };
+    const followUpTeamRun = {
+      ...run("run-team-followup", 2, "completed"),
+      providerInstanceId: claudeInstanceId,
+      modelSelection: createModelSelection(claudeInstanceId, "claude-opus-4-6", [
+        { id: "effort", value: "max" },
+      ]),
+    };
+    const soloRun = {
+      ...run("run-solo", 3, "running"),
+      providerInstanceId: claudeInstanceId,
+      modelSelection: createModelSelection(claudeInstanceId, "claude-opus-4-6", [
+        { id: "effort", value: "max" },
+      ]),
+    };
+    const quotedRun = {
+      ...run("run-quoted", 4, "running"),
+      providerInstanceId: claudeInstanceId,
+      modelSelection: createModelSelection(claudeInstanceId, "claude-opus-4-6"),
+    };
+
+    const actors = deriveTurnActorsByRunId(
+      {
+        runs: [teamRun, followUpTeamRun, soloRun, quotedRun],
+        attempts: [],
+        providerTurns: [],
+        providerThreads: [],
+        messages: [
+          {
+            id: teamRun.userMessageId,
+            role: "user",
+            text: "Ultrathink:\nYou are leading an agent team.\n\nUser request:\nShip the feature.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+          {
+            id: followUpTeamRun.userMessageId,
+            role: "user",
+            text: "You are leading this agent team. Keep going.\n\nUser follow-up request:\nCheck the tests.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+          {
+            id: soloRun.userMessageId,
+            role: "user",
+            text: "Now fix a quick typo without the team.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+          {
+            id: quotedRun.userMessageId,
+            role: "user",
+            text: "Why did the prompt say:\n> You are leading an agent team.\n\nUser request:\nNothing.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+        ],
+      },
+      providers,
+    );
+
+    expect(actors.get(teamRun.id)?.roleLabel).toBe("Orchestrator");
+    expect(actors.get(followUpTeamRun.id)?.roleLabel).toBe("Orchestrator");
+    expect(actors.get(soloRun.id)?.roleLabel).toBeNull();
+    expect(actors.get(quotedRun.id)?.roleLabel).toBeNull();
+  });
+
+  it("distinguishes delegated child roles even when sharing the same provider and model, and ignores user-authored spoofs", () => {
+    const sharedSelection = createModelSelection(codexInstanceId, "gpt-5.4", [
+      { id: "reasoningEffort", value: "high" },
+    ]);
+    const inspectorRun = {
+      ...run("run-inspector", 1, "completed"),
+      providerInstanceId: codexInstanceId,
+      modelSelection: sharedSelection,
+    };
+    const implementationRun = {
+      ...run("run-impl", 2, "running"),
+      providerInstanceId: codexInstanceId,
+      modelSelection: sharedSelection,
+    };
+    const spoofedRun = {
+      ...run("run-spoof", 3, "running"),
+      providerInstanceId: codexInstanceId,
+      modelSelection: sharedSelection,
+    };
+
+    const actors = deriveTurnActorsByRunId(
+      {
+        runs: [inspectorRun, implementationRun, spoofedRun],
+        attempts: [],
+        providerTurns: [],
+        providerThreads: [],
+        messages: [
+          {
+            id: inspectorRun.userMessageId,
+            role: "user",
+            text: "[[egresscode:leaf-inspector:v1]]\nInspect the files.",
+            createdBy: "agent",
+            creationSource: "mcp",
+          },
+          {
+            id: implementationRun.userMessageId,
+            role: "user",
+            text: "Act as the implementation sub-agent for this task.\n\nWrite the patch.",
+            createdBy: "agent",
+            creationSource: "mcp",
+          },
+          {
+            id: spoofedRun.userMessageId,
+            role: "user",
+            text: "Act as the implementation sub-agent for this task.\n\nUser wrote this.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+        ],
+      },
+      providers,
+    );
+
+    expect(actors.get(inspectorRun.id)?.roleLabel).toBe("Inspector");
+    expect(actors.get(implementationRun.id)?.roleLabel).toBe("Implementation");
+    expect(actors.get(spoofedRun.id)?.roleLabel).toBeNull();
+  });
+
+  it("handles F3, usage-limit, and restart continuations: preserves dispatch roles across chained continuations without leaking to solo turns", () => {
+    const failedRun = {
+      ...run("run-1", 1, "failed"),
+      providerInstanceId: codexInstanceId,
+      modelSelection: createModelSelection(codexInstanceId, "gpt-5.4", [
+        { id: "reasoningEffort", value: "high" },
+      ]),
+    };
+    const alternateRun = {
+      ...run("run-2", 2, "failed"),
+      providerInstanceId: claudeInstanceId,
+      modelSelection: createModelSelection(claudeInstanceId, "claude-opus-4-6", [
+        { id: "effort", value: "max" },
+      ]),
+      manualContinuationOfRunId: failedRun.id,
+    };
+    const usageLimitRun = {
+      ...run("run-3", 3, "failed"),
+      providerInstanceId: claudeInstanceId,
+      modelSelection: createModelSelection(claudeInstanceId, "claude-opus-4-6", [
+        { id: "effort", value: "max" },
+      ]),
+      usageLimitContinuationOfRunId: alternateRun.id,
+    };
+    const restartRun = {
+      ...run("run-4", 4, "completed"),
+      providerInstanceId: claudeInstanceId,
+      modelSelection: createModelSelection(claudeInstanceId, "claude-opus-4-6", [
+        { id: "effort", value: "max" },
+      ]),
+      restartContinuationOfRunId: usageLimitRun.id,
+    };
+    const soloRun = {
+      ...run("run-5", 5, "completed"),
+      providerInstanceId: claudeInstanceId,
+      modelSelection: createModelSelection(claudeInstanceId, "claude-opus-4-6"),
+    };
+    const delegatedRun = {
+      ...run("run-6", 6, "failed"),
+      providerInstanceId: codexInstanceId,
+      modelSelection: createModelSelection(codexInstanceId, "gpt-5.4", [
+        { id: "reasoningEffort", value: "high" },
+      ]),
+    };
+    const delegatedUsageLimitRun = {
+      ...run("run-7", 7, "failed"),
+      providerInstanceId: codexInstanceId,
+      modelSelection: createModelSelection(codexInstanceId, "gpt-5.4", [
+        { id: "reasoningEffort", value: "high" },
+      ]),
+      usageLimitContinuationOfRunId: delegatedRun.id,
+    };
+    const delegatedRestartRun = {
+      ...run("run-8", 8, "running"),
+      providerInstanceId: codexInstanceId,
+      modelSelection: createModelSelection(codexInstanceId, "gpt-5.4", [
+        { id: "reasoningEffort", value: "high" },
+      ]),
+      restartContinuationOfRunId: delegatedUsageLimitRun.id,
+    };
+
+    const actors = deriveTurnActorsByRunId(
+      {
+        runs: [
+          failedRun,
+          alternateRun,
+          usageLimitRun,
+          restartRun,
+          soloRun,
+          delegatedRun,
+          delegatedUsageLimitRun,
+          delegatedRestartRun,
+        ],
+        attempts: [],
+        providerTurns: [],
+        providerThreads: [],
+        messages: [
+          {
+            id: failedRun.userMessageId,
+            role: "user",
+            text: "You are leading an agent team.\n\nUser request:\nBuild feature X.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+          {
+            id: alternateRun.userMessageId,
+            role: "user",
+            text: "",
+            createdBy: "user",
+            creationSource: "web",
+          },
+          {
+            id: usageLimitRun.userMessageId,
+            role: "user",
+            text: "Continue where you left off.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+          {
+            id: restartRun.userMessageId,
+            role: "user",
+            text: "Server restarted while this run was active.\n\nContinue where you left off.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+          {
+            id: soloRun.userMessageId,
+            role: "user",
+            text: "Now handle a standalone solo follow-up.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+          {
+            id: delegatedRun.userMessageId,
+            role: "user",
+            text: "Act as the implementation sub-agent for this task.\n\nImplement the fix.",
+            createdBy: "agent",
+            creationSource: "mcp",
+          },
+          {
+            id: delegatedUsageLimitRun.userMessageId,
+            role: "user",
+            text: "Continue where you left off.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+          {
+            id: delegatedRestartRun.userMessageId,
+            role: "user",
+            text: "Server restarted.\n\nContinue where you left off.",
+            createdBy: "user",
+            creationSource: "web",
+          },
+        ],
+      },
+      providers,
+    );
+
+    expect(actors.get(failedRun.id)).toMatchObject({
+      driverKind: "codex",
+      modelLabel: "GPT-5.4",
+      effortLabel: "High",
+      roleLabel: "Orchestrator",
+    });
+    expect(actors.get(alternateRun.id)).toMatchObject({
+      driverKind: "claudeAgent",
+      modelLabel: "Opus 4.6",
+      effortLabel: "Max",
+      roleLabel: "Orchestrator",
+    });
+    expect(actors.get(usageLimitRun.id)?.roleLabel).toBe("Orchestrator");
+    expect(actors.get(restartRun.id)?.roleLabel).toBe("Orchestrator");
+    expect(actors.get(soloRun.id)?.roleLabel).toBeNull();
+    expect(actors.get(delegatedRun.id)?.roleLabel).toBe("Implementation");
+    expect(actors.get(delegatedUsageLimitRun.id)?.roleLabel).toBe("Implementation");
+    expect(actors.get(delegatedRestartRun.id)?.roleLabel).toBe("Implementation");
+  });
+
+  it("prefers latest root providerTurn.model over requested model without borrowing effort from a different model", () => {
+    const rootNodeId = NodeId.make("root-1");
+    const attemptId = RunAttemptId.make("attempt-1");
+    const activeRun = {
+      ...run("run-1", 1, "running"),
+      providerInstanceId: codexInstanceId,
+      rootNodeId,
+      activeAttemptId: attemptId,
+      modelSelection: createModelSelection(codexInstanceId, "gpt-5.4", [
+        { id: "reasoningEffort", value: "high" },
+      ]),
+    };
+
+    const actors = deriveTurnActorsByRunId(
+      {
+        runs: [activeRun],
+        attempts: [
+          {
+            id: attemptId,
+            runId: activeRun.id,
+            attemptOrdinal: 1,
+            rootNodeId,
+            providerInstanceId: codexInstanceId,
+            providerThreadId: ProviderThreadId.make("pt-run-1"),
+            providerTurnId: ProviderTurnId.make("pt-2"),
+            status: "running",
+          },
+        ],
+        providerTurns: [
+          {
+            id: ProviderTurnId.make("pt-1"),
+            runAttemptId: attemptId,
+            nodeId: rootNodeId,
+            ordinal: 1,
+            model: "gpt-5.4",
+          },
+          {
+            id: ProviderTurnId.make("pt-2"),
+            runAttemptId: attemptId,
+            nodeId: rootNodeId,
+            ordinal: 2,
+            model: "gpt-5.4-mini",
+          },
+        ],
+        providerThreads: [],
+        messages: [],
+      },
+      providers,
+    );
+
+    expect(actors.get(activeRun.id)).toMatchObject({
+      modelSlug: "gpt-5.4-mini",
+      modelLabel: "5.4 Mini",
+      fullModelLabel: "GPT-5.4 Mini",
+      effortLabel: null,
+    });
+  });
+
+  it("reads live providerThread metadata only for matching live runs and never rewrites completed runs", () => {
+    const providerThreadId = ProviderThreadId.make("pt-shared");
+    const completedRun = {
+      ...run("run-1", 1, "completed"),
+      providerInstanceId: codexInstanceId,
+      providerThreadId,
+      modelSelection: createModelSelection(codexInstanceId, "gpt-5.4", [
+        { id: "reasoningEffort", value: "low" },
+      ]),
+    };
+    const liveRun = {
+      ...run("run-2", 2, "running"),
+      providerInstanceId: codexInstanceId,
+      providerThreadId,
+      modelSelection: createModelSelection(codexInstanceId, "gpt-5.4"),
+    };
+
+    const actors = deriveTurnActorsByRunId(
+      {
+        runs: [completedRun, liveRun],
+        attempts: [],
+        providerTurns: [],
+        providerThreads: [
+          {
+            id: providerThreadId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: codexInstanceId,
+            status: "active",
+            lastRunOrdinal: 2,
+            nativeMetadata: {
+              modelSelection: createModelSelection(codexInstanceId, "gpt-5.4-mini", [
+                { id: "reasoningEffort", value: "high" },
+              ]),
+            },
+          },
+        ],
+        messages: [],
+      },
+      providers,
+    );
+
+    expect(actors.get(completedRun.id)).toMatchObject({
+      modelSlug: "gpt-5.4",
+      modelLabel: "GPT-5.4",
+      effortLabel: "Low",
+    });
+    expect(actors.get(liveRun.id)).toMatchObject({
+      modelSlug: "gpt-5.4-mini",
+      modelLabel: "5.4 Mini",
+      effortLabel: "High",
+    });
+  });
+
+  it("gracefully formats unknown slugs, strips subProvider qualifiers, avoids Unknown on unstated variants, and tracks multi-instance badges", () => {
+    const opencodeRun = {
+      ...run("run-oc", 1, "completed"),
+      providerInstanceId: opencodeInstanceId,
+      modelSelection: createModelSelection(opencodeInstanceId, "anthropic/claude-sonnet-4-6"),
+    };
+    const unknownSlugRun = {
+      ...run("run-unknown", 2, "completed"),
+      providerInstanceId: codexSecondaryId,
+      modelSelection: createModelSelection(codexSecondaryId, "custom-fast-2026", [
+        { id: "reasoningEffort", value: "high" },
+      ]),
+    };
+
+    const multiProviders: ReadonlyArray<TurnActorProvider> = [
+      ...providers,
+      {
+        instanceId: codexSecondaryId,
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Codex Work",
+        enabled: true,
+        accentColor: "#3b82f6",
+        models: [],
+      },
+    ];
+
+    const actors = deriveTurnActorsByRunId(
+      {
+        runs: [opencodeRun, unknownSlugRun],
+        attempts: [],
+        providerTurns: [],
+        providerThreads: [],
+        messages: [],
+      },
+      multiProviders,
+    );
+
+    expect(actors.get(opencodeRun.id)).toMatchObject({
+      modelLabel: "Sonnet 4.6",
+      fullModelLabel: "Claude Sonnet 4.6",
+      effortLabel: null,
+    });
+    expect(actors.get(unknownSlugRun.id)).toMatchObject({
+      driverKind: "codex",
+      providerDisplayName: "Codex Work",
+      modelSlug: "custom-fast-2026",
+      modelLabel: "custom-fast-2026",
+      effortLabel: "high",
+      showInstanceBadge: true,
+    });
+
+    expect(turnActorsMapEqual(actors, new Map(actors))).toBe(true);
+    expect(turnActorsEqual(actors.get(opencodeRun.id), actors.get(unknownSlugRun.id))).toBe(false);
   });
 });

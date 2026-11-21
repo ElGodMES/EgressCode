@@ -250,6 +250,7 @@ import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { type ThreadWorkGroupScrollPosition } from "./thread-feed-scroll-position";
 import {
   collapsedWorkLogHeight,
+  ShimmeringWorkContent,
   ThreadDisclosureChevron,
   THREAD_DISCLOSURE_TRANSITION_MS,
   ThreadWorkGroupToggle,
@@ -257,6 +258,14 @@ import {
   ThreadWorkLog,
   WORK_GROUP_TOGGLE_HEIGHT,
 } from "./thread-work-log";
+import { useAtomValue } from "@effect/atom-react";
+import { normalizeProviderAccentColor } from "@egresscode/client-runtime/state/provider-instance-display";
+import {
+  deriveTurnActorsByRunId,
+  type TurnActor,
+} from "@egresscode/client-runtime/state/thread-execution";
+import { ProviderIcon, ProviderInstanceIcon } from "../../components/ProviderIcon";
+import { useQuietThreadStructure } from "../../state/use-thread-detail";
 import {
   appendGuestPendingMessages,
   appendPendingThreadMessages,
@@ -1751,31 +1760,159 @@ function compactionLabel(
   return text.replace(/ (→|tokens)/g, "\u00A0$1").replace(/→ /g, "→\u00A0");
 }
 
+function formatMobileTurnActorPrefix(
+  actor: TurnActor | null | undefined,
+  includeEffort: boolean,
+): string | null {
+  if (!actor) return null;
+  const modelAndEffort = [actor.modelLabel, includeEffort ? actor.effortLabel : null]
+    .filter((part): part is string => part !== null && part.length > 0)
+    .join(" ");
+  const primary = [actor.roleLabel, modelAndEffort.length > 0 ? modelAndEffort : null]
+    .filter((part): part is string => part !== null && part.length > 0)
+    .join(" · ");
+  if (primary.length > 0) return primary;
+  if (actor.providerDisplayName && actor.providerDisplayName.length > 0) {
+    return actor.providerDisplayName;
+  }
+  return null;
+}
+
+function TurnActorIconView(props: { readonly actor: TurnActor; readonly surfaceColor: string }) {
+  if (props.actor.driverKind === null) return null;
+  if (props.actor.showInstanceBadge) {
+    return (
+      <View className="shrink-0">
+        <ProviderInstanceIcon
+          provider={props.actor.driverKind}
+          iconUrl={props.actor.acpRegistryIconUrl}
+          size={14}
+          displayName={props.actor.providerDisplayName ?? props.actor.providerInstanceId}
+          accentColor={props.actor.accentColor}
+          showBadge
+          surfaceColor={props.surfaceColor}
+        />
+      </View>
+    );
+  }
+  return (
+    <View className="shrink-0">
+      <ProviderIcon
+        provider={props.actor.driverKind}
+        iconUrl={props.actor.acpRegistryIconUrl}
+        size={14}
+      />
+    </View>
+  );
+}
+
+function ThreadActorThinkingRow(props: {
+  readonly actor: TurnActor;
+  readonly surfaceColor: string;
+  readonly rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
+  readonly iconSubtleColor: ColorValue;
+  readonly label?: string;
+  readonly providerStartingLabel?: string | undefined;
+}) {
+  const gt = useGT();
+  const statusLabel = props.providerStartingLabel ?? props.label ?? gt("Thinking");
+  const actorPrefix = formatMobileTurnActorPrefix(props.actor, false);
+  const hasActorIcon = props.actor.driverKind !== null;
+  const accessibilityLabel = actorPrefix ? `${actorPrefix} · ${statusLabel}` : statusLabel;
+
+  return (
+    <View
+      accessible
+      accessibilityLabel={accessibilityLabel}
+      className="-mx-1 min-h-8 flex-row items-center gap-1.5 px-1.5 py-0"
+      style={{ minHeight: props.rowSizing.estimatedRowHeight }}
+    >
+      <View className="h-6 w-6 shrink-0 items-center justify-center">
+        {hasActorIcon ? (
+          <TurnActorIconView actor={props.actor} surfaceColor={props.surfaceColor} />
+        ) : (
+          <SymbolView
+            name={{ ios: "brain", android: "psychology" }}
+            size={14}
+            tintColor={props.iconSubtleColor}
+          />
+        )}
+      </View>
+      {actorPrefix ? (
+        <>
+          <Text
+            numberOfLines={1}
+            className="max-w-[55%] min-w-0 shrink font-t3-medium text-sm text-foreground-secondary"
+          >
+            {actorPrefix}
+          </Text>
+          <Text accessible={false} className="shrink-0 text-sm text-foreground-muted">
+            ·
+          </Text>
+        </>
+      ) : null}
+      <ShimmeringWorkContent
+        icon="brain"
+        iconSubtleColor={props.iconSubtleColor}
+        label={statusLabel}
+        showIcon={false}
+      />
+    </View>
+  );
+}
+
 function RunFoldWorking(props: {
   environmentId: EnvironmentId;
   startedAt: string;
   rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
+  actor?: TurnActor | null | undefined;
+  surfaceColor: string;
 }) {
   const nowMs = toServerClock(props.environmentId, useVisibleSecondClock(true));
   const seconds = Math.floor((nowMs - Date.parse(props.startedAt)) / 1_000);
   const gt = useGT();
   const messages = useMessages();
+  const workingLabel = gt("Working for {duration}", {
+    duration:
+      seconds > 0 ? formatDuration(seconds * 1_000, messages) : gt("{seconds}s", { seconds: 0 }),
+  });
+  const actorPrefix = formatMobileTurnActorPrefix(props.actor, true);
+  const hasActorIcon = props.actor?.driverKind != null;
+  const hasActor = hasActorIcon || actorPrefix !== null;
   return (
     <View
-      className="min-h-11 min-w-0 flex-1 flex-row items-center"
+      className={cn("min-h-11 min-w-0 flex-1 flex-row items-center", hasActor && "gap-1.5")}
       style={{ minHeight: Math.max(TURN_FOLD_HEIGHT - 3.5, props.rowSizing.estimatedRowHeight) }}
     >
+      {props.actor && hasActorIcon ? (
+        <TurnActorIconView actor={props.actor} surfaceColor={props.surfaceColor} />
+      ) : null}
+      {actorPrefix ? (
+        <>
+          <Text
+            key={`${props.rowSizing.textSizeKey}:actor`}
+            numberOfLines={1}
+            className="min-w-0 shrink font-t3-medium text-sm text-foreground-secondary"
+          >
+            {actorPrefix}
+          </Text>
+          <Text
+            accessible={false}
+            className="shrink-0 font-t3-medium text-sm text-foreground-muted"
+          >
+            ·
+          </Text>
+        </>
+      ) : null}
       <Text
         key={props.rowSizing.textSizeKey}
         numberOfLines={1}
-        className="shrink font-t3-medium text-sm tabular-nums text-foreground-muted"
+        className={cn(
+          "font-t3-medium text-sm tabular-nums text-foreground-muted",
+          actorPrefix ? "shrink-0" : "shrink",
+        )}
       >
-        {gt("Working for {duration}", {
-          duration:
-            seconds > 0
-              ? formatDuration(seconds * 1_000, messages)
-              : gt("{seconds}s", { seconds: 0 }),
-        })}
+        {workingLabel}
       </Text>
     </View>
   );
@@ -1788,6 +1925,7 @@ function RunFoldButton({
   onToggle,
   rowSizing,
   iconColor,
+  surfaceColor,
 }: {
   entry: Extract<ThreadFeedEntry, { type: "run-fold" }>;
   environmentId: EnvironmentId;
@@ -1795,6 +1933,7 @@ function RunFoldButton({
   onToggle: (runId: RunId) => void;
   rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
   iconColor: ColorValue;
+  surfaceColor: string;
 }) {
   const gt = useGT();
   const loadWork = useAtomCommand(threadEnvironment.loadEarlierHistory, { reportFailure: false });
@@ -1824,6 +1963,9 @@ function RunFoldButton({
     if (error && entry.expanded) load();
     else onToggle(entry.runId);
   };
+  const actorPrefix = formatMobileTurnActorPrefix(entry.actor, true);
+  const hasActorIcon = entry.actor?.driverKind != null;
+  const hasActor = hasActorIcon || actorPrefix !== null;
 
   return (
     <View className="min-w-0 flex-1">
@@ -1832,13 +1974,39 @@ function RunFoldButton({
         accessibilityState={{ expanded: entry.expanded, busy: loading }}
         onPress={toggle}
         hitSlop={4}
-        className="min-h-11 min-w-0 flex-1 flex-row items-center gap-2"
+        className={cn(
+          "min-h-11 min-w-0 flex-1 flex-row items-center",
+          hasActor ? "gap-1.5" : "gap-2",
+        )}
         style={{ minHeight: Math.max(TURN_FOLD_HEIGHT - 3.5, rowSizing.estimatedRowHeight) }}
       >
+        {entry.actor && hasActorIcon ? (
+          <TurnActorIconView actor={entry.actor} surfaceColor={surfaceColor} />
+        ) : null}
+        {actorPrefix ? (
+          <>
+            <Text
+              key={`${rowSizing.textSizeKey}:actor`}
+              numberOfLines={1}
+              className="min-w-0 shrink font-t3-medium text-sm text-foreground-muted"
+            >
+              {actorPrefix}
+            </Text>
+            <Text
+              accessible={false}
+              className="shrink-0 font-t3-medium text-sm text-foreground-muted"
+            >
+              ·
+            </Text>
+          </>
+        ) : null}
         <Text
           key={rowSizing.textSizeKey}
           numberOfLines={1}
-          className="shrink font-t3-medium text-sm tabular-nums text-foreground-muted"
+          className={cn(
+            "font-t3-medium text-sm tabular-nums text-foreground-muted",
+            actorPrefix && !error ? "shrink-0" : "shrink",
+          )}
         >
           {entry.label}
           {error ? ` · ${error}` : ""}
@@ -1975,6 +2143,8 @@ function renderFeedEntry(
             environmentId={props.environmentId}
             startedAt={entry.workingSince}
             rowSizing={props.workRowSizing}
+            actor={entry.actor}
+            surfaceColor={props.screenColor}
           />
         ) : (
           <RunFoldButton
@@ -1985,6 +2155,7 @@ function renderFeedEntry(
             onToggle={props.onToggleTurnFold}
             rowSizing={props.workRowSizing}
             iconColor={iconSubtleColor}
+            surfaceColor={props.screenColor}
           />
         )}
         {props.worktreeSetup && entry.id === props.setupFoldRowId ? (
@@ -2005,6 +2176,21 @@ function renderFeedEntry(
   }
 
   if (entry.type === "thinking") {
+    if (
+      entry.actor &&
+      (entry.actor.driverKind !== null || formatMobileTurnActorPrefix(entry.actor, false) !== null)
+    ) {
+      return (
+        <ThreadActorThinkingRow
+          actor={entry.actor}
+          surfaceColor={props.screenColor}
+          rowSizing={props.workRowSizing}
+          iconSubtleColor={iconSubtleColor}
+          label={entry.label}
+          providerStartingLabel={entry.providerStartingLabel}
+        />
+      );
+    }
     return (
       <ThreadThinkingRow
         rowSizing={props.workRowSizing}
@@ -2904,6 +3090,27 @@ function useThreadFeedPresentation(
   const [feedCache] = useState(createThreadFeedCache);
   const messages = useMessages();
   const locale = useLocale();
+  const threadStructure = useQuietThreadStructure(props.detailRef);
+  const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
+  const turnActorsByRunId = threadStructure?.projection
+    ? deriveTurnActorsByRunId(
+        threadStructure.projection,
+        (config?.providers ?? []).map((provider) => {
+          const rawConfig = config?.settings.providerInstances[provider.instanceId]?.config;
+          const instanceConfig =
+            rawConfig !== null && typeof rawConfig === "object"
+              ? (rawConfig as Readonly<Record<string, unknown>>)
+              : null;
+          const agentId = instanceConfig?.source === "local" ? undefined : instanceConfig?.agentId;
+          return {
+            ...provider,
+            accentColor: normalizeProviderAccentColor(provider.accentColor),
+            acpRegistryAgentId:
+              typeof agentId === "string" ? agentId.trim() || undefined : undefined,
+          };
+        }),
+      )
+    : undefined;
   return appendPendingThreadMessages(
     deriveThreadFeedPresentation(
       props.feed,
@@ -2920,6 +3127,7 @@ function useThreadFeedPresentation(
       { toolCallVisibility: props.toolCallVisibility ?? "showAll", revealedMessageId },
       messages,
       locale,
+      turnActorsByRunId,
     ),
     props.feed,
     props.queuedMessages,

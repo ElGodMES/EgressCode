@@ -84,6 +84,7 @@ import {
   deriveProviderExtensionStatuses,
   deriveReportedModelSelection,
   deriveResumableRunId,
+  deriveTurnActorsByRunId,
   formatModelSelectionEffort,
   deriveRunlessWorkStartedAt,
   deriveThreadActivityRun,
@@ -1382,6 +1383,21 @@ export default function ChatView(props: ChatViewProps) {
     settings,
     activeProject?.id ?? null,
   );
+  const turnActorsByRunId = serverProjection
+    ? deriveTurnActorsByRunId(
+        serverProjection,
+        providerInstanceEntries.map((entry) => ({
+          instanceId: entry.instanceId,
+          driver: entry.driverKind,
+          displayName: entry.displayName,
+          enabled: entry.enabled,
+          accentColor: entry.accentColor,
+          acpRegistryAgentId: entry.acpRegistryAgentId,
+          acpRegistryIconUrl: entry.acpRegistryIconUrl,
+          models: entry.models,
+        })),
+      )
+    : undefined;
   const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
   const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({
     entries: providerInstanceEntries,
@@ -3530,6 +3546,7 @@ export default function ChatView(props: ChatViewProps) {
                   footer={timelineFooter}
                   listRef={legendListRef}
                   runs={serverProjection?.runs ?? []}
+                  turnActorsByRunId={turnActorsByRunId}
                   latestRun={activeActivityRun}
                   announcedRun={announcedRun(activeActivityRun, serverProjection?.runs ?? [])}
                   detailBehindShell={isDetailBehindShell(

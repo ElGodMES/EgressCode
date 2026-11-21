@@ -10,6 +10,11 @@ import {
   isLiveSubagentTurnItem,
   waitingOnSubagentsLabel,
 } from "@egresscode/client-runtime/state/subagentRuntime";
+import {
+  turnActorsEqual,
+  turnActorsMapEqual,
+  type TurnActor,
+} from "@egresscode/client-runtime/state/thread-execution";
 import { extractToolActivityPresentation } from "@egresscode/client-runtime/work-log/tool-presentation";
 import {
   turnItemDetailRevision,
@@ -262,8 +267,10 @@ type ThreadFeedEntryContent =
       readonly id: string;
       readonly createdAt: string;
       readonly runId: RunId;
+      readonly sourceRunId?: RunId;
       readonly label: string;
       readonly expanded: boolean;
+      readonly actor?: TurnActor;
     }
   | {
       readonly type: "thinking";
@@ -273,6 +280,7 @@ type ThreadFeedEntryContent =
       readonly label?: string;
       /** Shown instead of "Thinking" while the provider has not started a turn. */
       readonly providerStartingLabel?: string;
+      readonly actor?: TurnActor;
     };
 
 export interface ThreadFeedLatestRun {
@@ -1107,6 +1115,8 @@ function threadFeedActivityIsVisible(
 interface ThreadFeedRunFold {
   readonly deferredWorkItemIds?: ReadonlyArray<string>;
   readonly runId: RunId;
+  readonly sourceRunId?: RunId;
+  readonly isSteerSegment?: boolean;
   readonly createdAt: string;
   readonly hiddenEntryIds: ReadonlySet<string>;
   readonly label: string;
@@ -1355,6 +1365,8 @@ function deriveThreadFeedRunFolds(
     const segments = [
       {
         runId,
+        sourceRunId: runId,
+        isSteerSegment: false,
         entries: group.entries.slice(0, group.steerSegments[0]?.startIndex),
         label,
       },
@@ -1368,6 +1380,8 @@ function deriveThreadFeedRunFolds(
         );
         return {
           runId: steerFoldRunId(runId, steer.id),
+          sourceRunId: runId,
+          isSteerSegment: true,
           entries,
           label:
             segmentMs !== null
@@ -1393,6 +1407,8 @@ function deriveThreadFeedRunFolds(
       foldsByAnchorId.set(firstHiddenEntry.id, {
         ...(deferredWorkItemIds.length > 0 ? { deferredWorkItemIds } : {}),
         runId: segment.runId,
+        sourceRunId: segment.sourceRunId,
+        isSteerSegment: segment.isSteerSegment,
         createdAt: firstHiddenEntry.createdAt,
         hiddenEntryIds: new Set(
           segment.entries.flatMap((entry) => (hiddenEntryIds.has(entry.id) ? [entry.id] : [])),
@@ -1463,6 +1479,7 @@ interface ThreadFeedPresentationBuild {
   readonly runlessWorkActive: boolean;
   readonly display: ThreadFeedDisplay;
   readonly locale: string | undefined;
+  readonly turnActorsByRunId: ReadonlyMap<RunId, TurnActor> | undefined;
   readonly rows: ReadonlyArray<ThreadFeedEntry>;
   /** Feed entry `entry` is a user message whose rows start at `rowsLength`. */
   readonly restarts: ReadonlyArray<{ readonly entry: number; readonly rowsLength: number }>;
@@ -1529,6 +1546,7 @@ function presentationRestart(
   runlessWorkActive: boolean,
   display: ThreadFeedDisplay,
   locale: string | undefined,
+  turnActorsByRunId: ReadonlyMap<RunId, TurnActor> | undefined,
 ): { readonly entry: number; readonly rowsLength: number; readonly index: number } | null {
   if (
     previous === null ||
@@ -1538,6 +1556,7 @@ function presentationRestart(
     previous.runlessWorkActive !== runlessWorkActive ||
     previous.display.toolCallVisibility !== display.toolCallVisibility ||
     previous.display.revealedMessageId !== display.revealedMessageId ||
+    !turnActorsMapEqual(previous.turnActorsByRunId, turnActorsByRunId) ||
     !setsEqual(previous.expandedRunIds, expandedRunIds) ||
     !setsEqual(previous.expandedWorkGroupIds, expandedWorkGroupIds)
   ) {
@@ -1704,6 +1723,7 @@ export function deriveThreadFeedPresentation(
   display: ThreadFeedDisplay = DEFAULT_THREAD_FEED_DISPLAY,
   resolve: MessageResolver = m,
   locale?: string,
+  turnActorsByRunId?: ReadonlyMap<RunId, TurnActor>,
 ): ThreadFeedEntry[] {
   const previous = cache?.presentation ?? null;
   const restart = presentationRestart(
@@ -1716,6 +1736,7 @@ export function deriveThreadFeedPresentation(
     runlessWorkActive,
     display,
     locale,
+    turnActorsByRunId,
   );
   const start = restart?.entry ?? 0;
   const result: ThreadFeedEntry[] =
@@ -1824,13 +1845,14 @@ export function deriveThreadFeedPresentation(
       : undefined;
   const liveRunId =
     activeRunId ?? (runlessPrompt ? RunId.make(`runless:${runlessPrompt.id}`) : null);
+  const activeActor = activeRunId !== null ? turnActorsByRunId?.get(activeRunId) : undefined;
   const liveFold =
     !zen &&
     isWorking &&
     activeWorkStartedAt !== null &&
     liveRunId !== null &&
     !compactionCommandRunIds.has(liveRunId)
-      ? liveRunFoldRow(liveRunId, activeWorkStartedAt, resolve)
+      ? liveRunFoldRow(liveRunId, activeWorkStartedAt, resolve, activeActor)
       : null;
   let liveFoldPlaced = false;
   // Earlier turns can hold the run's own items (a subagent it continued), so wait for its prompt.
@@ -1866,13 +1888,19 @@ export function deriveThreadFeedPresentation(
     const fold = foldsByAnchorId.get(entry.id);
     if (fold) {
       const expanded = expandedRunIds.has(fold.runId);
+      const foldActor =
+        fold.isSteerSegment || fold.sourceRunId === undefined
+          ? undefined
+          : turnActorsByRunId?.get(fold.sourceRunId);
       let row = runFoldRowsCache.get(entry);
       if (
         !row ||
         row.runId !== fold.runId ||
+        row.sourceRunId !== fold.sourceRunId ||
         row.createdAt !== fold.createdAt ||
         row.label !== fold.label ||
         row.expanded !== expanded ||
+        !turnActorsEqual(row.actor, foldActor) ||
         row.deferredWorkItemIds?.join("|") !== fold.deferredWorkItemIds?.join("|")
       ) {
         row = {
@@ -1881,8 +1909,10 @@ export function deriveThreadFeedPresentation(
           ...(fold.deferredWorkItemIds ? { deferredWorkItemIds: fold.deferredWorkItemIds } : {}),
           createdAt: fold.createdAt,
           runId: fold.runId,
+          ...(fold.sourceRunId !== undefined ? { sourceRunId: fold.sourceRunId } : {}),
           label: fold.label,
           expanded,
+          ...(foldActor ? { actor: foldActor } : {}),
         };
         runFoldRowsCache.set(entry, row);
       }
@@ -1963,6 +1993,7 @@ export function deriveThreadFeedPresentation(
         latestRun?.providerStartingLabelMsg === undefined
           ? latestRun?.providerStartingLabel
           : resolve(latestRun.providerStartingLabelMsg),
+        activeActor,
       ),
     );
   }
@@ -2040,6 +2071,7 @@ export function deriveThreadFeedPresentation(
       runlessWorkActive,
       display,
       locale,
+      turnActorsByRunId,
       rows: result,
       restarts: cleanRestarts,
       firstEntryByRun,
@@ -2084,21 +2116,29 @@ function runningSubagentsAtRunTail(feed: ReadonlyArray<ThreadFeedEntry>, runId: 
 
 let cachedLiveRunFoldRow: Extract<ThreadFeedEntry, { readonly type: "run-fold" }> | null = null;
 
-function liveRunFoldRow(runId: RunId, startedAt: string, resolve: MessageResolver) {
+function liveRunFoldRow(
+  runId: RunId,
+  startedAt: string,
+  resolve: MessageResolver,
+  actor?: TurnActor,
+) {
   const label = resolve(msg("Working"));
   if (
     cachedLiveRunFoldRow?.runId !== runId ||
     cachedLiveRunFoldRow.workingSince !== startedAt ||
-    cachedLiveRunFoldRow.label !== label
+    cachedLiveRunFoldRow.label !== label ||
+    !turnActorsEqual(cachedLiveRunFoldRow.actor, actor)
   ) {
     cachedLiveRunFoldRow = {
       type: "run-fold",
       id: `run-fold:${runId}`,
       createdAt: startedAt,
       runId,
+      sourceRunId: runId,
       label,
       expanded: false,
       workingSince: startedAt,
+      ...(actor ? { actor } : {}),
     };
   }
   return cachedLiveRunFoldRow;
@@ -2109,12 +2149,14 @@ function thinkingRow(
   runId: RunId | null,
   label: string | null,
   providerStartingLabel: string | undefined,
+  actor?: TurnActor,
 ) {
   if (
     cachedThinkingRow?.createdAt !== createdAt ||
     cachedThinkingRow.runId !== runId ||
     (cachedThinkingRow.label ?? null) !== label ||
-    cachedThinkingRow.providerStartingLabel !== providerStartingLabel
+    cachedThinkingRow.providerStartingLabel !== providerStartingLabel ||
+    !turnActorsEqual(cachedThinkingRow.actor, actor)
   ) {
     cachedThinkingRow = {
       type: "thinking",
@@ -2123,6 +2165,7 @@ function thinkingRow(
       runId,
       ...(label === null ? {} : { label }),
       ...(providerStartingLabel === undefined ? {} : { providerStartingLabel }),
+      ...(actor ? { actor } : {}),
     };
   }
   return cachedThinkingRow;
