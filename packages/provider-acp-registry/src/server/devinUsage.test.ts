@@ -10,7 +10,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { AcpRegistrySettings } from "../settings.ts";
-import { devinUsageReader, readDevinUsage } from "./devinUsage.ts";
+import { devinUsageReader, normalizeDevinUsageUpdate, readDevinUsage } from "./devinUsage.ts";
 
 const hostPlatform = HostProcess.Platform.defaultValue();
 const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
@@ -362,4 +362,70 @@ describe("devinUsageReader.scan", () => {
         expect(scans[0]!.files?.flatMap((file) => file.records)).toHaveLength(2);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+});
+
+describe("normalizeDevinUsageUpdate", () => {
+  it("maps cognition.ai/* _meta counters where inputTokens already includes cached reads", () => {
+    expect(
+      normalizeDevinUsageUpdate({
+        used: 17223,
+        _meta: {
+          "cognition.ai/inputTokens": 17063,
+          "cognition.ai/outputTokens": 160,
+          "cognition.ai/cachedReadTokens": 10048,
+        },
+      }),
+    ).toEqual({
+      usageScope: "main_agent",
+      usageStatus: "complete",
+      hasSubagents: false,
+      inputTokens: 17063,
+      outputTokens: 160,
+      cachedInputTokens: 10048,
+    });
+  });
+
+  it("clamps cached reads to inputTokens, marks interrupted turns partial, and skips empty _meta", () => {
+    expect(
+      normalizeDevinUsageUpdate(
+        {
+          used: 110,
+          _meta: {
+            "cognition.ai/inputTokens": 100,
+            "cognition.ai/outputTokens": 10,
+            "cognition.ai/cachedReadTokens": 150,
+          },
+        },
+        { hasSubagents: true, terminalStatus: "interrupted" },
+      ),
+    ).toEqual({
+      usageScope: "main_agent",
+      usageStatus: "partial",
+      hasSubagents: true,
+      inputTokens: 100,
+      outputTokens: 10,
+      cachedInputTokens: 100,
+    });
+
+    expect(normalizeDevinUsageUpdate({ used: 2500 })).toEqual({
+      usageScope: "main_agent",
+      usageStatus: "unavailable",
+      hasSubagents: false,
+    });
+
+    expect(
+      normalizeDevinUsageUpdate({
+        used: 0,
+        _meta: {
+          "cognition.ai/inputTokens": 0,
+          "cognition.ai/outputTokens": 0,
+          "cognition.ai/cachedReadTokens": 0,
+        },
+      }),
+    ).toEqual({
+      usageScope: "main_agent",
+      usageStatus: "unavailable",
+      hasSubagents: false,
+    });
+  });
 });

@@ -13,6 +13,7 @@ import {
   ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpListScheduledTasksInput,
   type Project,
   OrchestratorMcpTarget,
@@ -27,13 +28,16 @@ import {
   ProviderTurnId,
   RunId,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
   type ServerProvider,
 } from "@egresscode/contracts";
+import { acpRegistryPromptFailure } from "@egresscode/provider-acp-registry/testing";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { checkpointWorkspace } from "@egresscode/provider-testing/replayWorkspace";
+import * as EffectAcpErrors from "effect-acp/errors";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -93,6 +97,13 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
+import {
+  ACP_CALLER_DRIVERS,
+  ACP_INLINE_CAP_BYTES,
+  ACP_WAIT_CAP_MS,
+  acpCallerWaitCapMs,
+  resolveCallerDriver,
+} from "./acpCallers.ts";
 import {
   isLeafInspectorPrompt,
   isPlannerPrompt,
@@ -1555,6 +1566,7 @@ describe("OrchestratorMcpService provider resolution", () => {
   const taskId = NodeId.make("node:mcp-providers-task");
   const projectId = ProjectId.make("project:mcp-providers");
   const codexInstanceId = ProviderInstanceId.make("codex");
+  const acpRegistryInstanceId = ProviderInstanceId.make("acpRegistry");
   const antigravityInstanceId = ProviderInstanceId.make("antigravity");
 
   const scope: McpInvocationScope = {
@@ -2298,13 +2310,65 @@ describe("OrchestratorMcpService provider resolution", () => {
       budgetMs: 500,
       wakeFailures: 1,
     },
-  ])("handles the $name wait budget and completion wake", (scenario) =>
+    {
+      name: "acpRegistry caller capped",
+      timeoutMs: 600_000,
+      envMaxWaitTimeoutMs: undefined,
+      budgetMs: ACP_WAIT_CAP_MS,
+      wakeFailures: 0,
+      caller: {
+        instanceId: ProviderInstanceId.make("devin-acp"),
+        driver: ProviderDriverKind.make("acpRegistry"),
+      },
+    },
+    {
+      name: "antigravity caller capped",
+      timeoutMs: 200_000,
+      envMaxWaitTimeoutMs: undefined,
+      budgetMs: ACP_WAIT_CAP_MS,
+      wakeFailures: 0,
+      caller: {
+        instanceId: antigravityInstanceId,
+        driver: ProviderDriverKind.make("antigravity"),
+      },
+    },
+    {
+      name: "acpRegistry caller under cap",
+      timeoutMs: 140_000,
+      envMaxWaitTimeoutMs: undefined,
+      budgetMs: 140_000,
+      wakeFailures: 0,
+      caller: {
+        instanceId: acpRegistryInstanceId,
+        driver: ProviderDriverKind.make("acpRegistry"),
+      },
+    },
+    {
+      name: "unregistered caller uncapped",
+      timeoutMs: 600_000,
+      envMaxWaitTimeoutMs: undefined,
+      budgetMs: ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
+      wakeFailures: 0,
+      caller: { instanceId: ProviderInstanceId.make("unregistered"), driver: undefined },
+    },
+  ] as ReadonlyArray<{
+    readonly name: string;
+    readonly timeoutMs: number | undefined;
+    readonly envMaxWaitTimeoutMs: string | undefined;
+    readonly budgetMs: number;
+    readonly wakeFailures: number;
+    readonly caller?: {
+      readonly instanceId: ProviderInstanceId;
+      readonly driver: ProviderDriverKind | undefined;
+    };
+  }>)("handles the $name wait budget and completion wake", (scenario) =>
     Effect.gen(function* () {
       const subscribed = yield* Deferred.make<void>();
       const returned = yield* Deferred.make<void>();
       const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
       const wakeAttempts = yield* Ref.make(0);
       const threadWaitBudgets = yield* Ref.make<ReadonlyArray<number | undefined>>([]);
+      const callerInstanceId = scenario.caller?.instanceId ?? codexInstanceId;
       const task = {
         id: taskId,
         threadId: parentThreadId,
@@ -2333,18 +2397,26 @@ describe("OrchestratorMcpService provider resolution", () => {
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           getThreadRecords: (threadId) =>
             Ref.get(wakeAttempts).pipe(
-              Effect.map((attempts) =>
-                threadId === parentThreadId
-                  ? parentProjection([
-                      {
-                        ...task,
-                        ...(attempts > 0 && scenario.name === "already upgraded"
-                          ? { completionWake: "always" }
-                          : {}),
-                      },
-                    ])
-                  : childProjection,
-              ),
+              Effect.map((attempts) => {
+                if (threadId !== parentThreadId) return childProjection;
+                const projection = parentProjection([
+                  {
+                    ...task,
+                    ...(attempts > 0 && scenario.name === "already upgraded"
+                      ? { completionWake: "always" }
+                      : {}),
+                  },
+                ]);
+                return callerInstanceId === codexInstanceId
+                  ? projection
+                  : {
+                      ...projection,
+                      runs: projection.runs.map((run) => ({
+                        ...run,
+                        providerInstanceId: callerInstanceId,
+                      })),
+                    };
+              }),
             ),
           getThreadEventSequence: () => Effect.succeed(0),
           delegatedTaskResultPending: () => Effect.succeed(false),
@@ -2392,6 +2464,14 @@ describe("OrchestratorMcpService provider resolution", () => {
             driver: ProviderDriverKind.make("codex"),
             model: "gpt-5.4",
           }),
+          ...(scenario.caller?.driver === undefined
+            ? []
+            : [
+                providerSnapshot({
+                  instanceId: scenario.caller.instanceId,
+                  driver: scenario.caller.driver,
+                }),
+              ]),
         ]),
         adapterRegistryLayer([codexInstanceId]),
         Layer.mock(ProjectService.ProjectService)({}),
@@ -2401,15 +2481,27 @@ describe("OrchestratorMcpService provider resolution", () => {
       );
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const callerScope: McpInvocationScope =
+          scenario.caller === undefined
+            ? scope
+            : {
+                ...scope,
+                thread: {
+                  threadId: parentThreadId,
+                  providerSessionId: "provider-session:mcp-providers",
+                  providerInstanceId: scenario.caller.instanceId,
+                },
+              };
         const budget = scenario.timeoutMs === undefined ? {} : { timeoutMs: scenario.timeoutMs };
         const waiting = yield* service
-          .delegateTask(scope, { task: "Review the change.", mode: "wait", ...budget })
+          .delegateTask(callerScope, { task: "Review the change.", mode: "wait", ...budget })
           .pipe(
             Effect.result,
             Effect.tap(() => Deferred.succeed(returned, undefined)),
             Effect.forkChild,
           );
-        yield* Deferred.await(subscribed);
+        yield* Effect.raceFirst(Deferred.await(subscribed), Deferred.await(returned));
+        assert.isFalse(yield* Deferred.isDone(returned));
         yield* TestClock.adjust(Duration.millis(scenario.budgetMs - 1));
         assert.isFalse(yield* Deferred.isDone(returned));
         yield* TestClock.adjust(Duration.millis(1));
@@ -2443,11 +2535,40 @@ describe("OrchestratorMcpService provider resolution", () => {
           completionWake: "always",
         });
 
-        yield* service.waitForThread(scope, { threadId: parentThreadId, ...budget });
+        yield* service.waitForThread(callerScope, { threadId: parentThreadId, ...budget });
         assert.deepEqual(yield* Ref.get(threadWaitBudgets), [scenario.budgetMs]);
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
     }),
   );
+
+  it("detects ACP-harnessed caller drivers and exposes wait and inline caps", () => {
+    const devinInstanceId = ProviderInstanceId.make("devin-acp");
+    const claudeInstanceId = ProviderInstanceId.make("claude-custom");
+    const providers = [
+      { instanceId: codexInstanceId, driver: ProviderDriverKind.make("codex") },
+      { instanceId: claudeInstanceId, driver: ProviderDriverKind.make("claude") },
+      { instanceId: antigravityInstanceId, driver: ProviderDriverKind.make("antigravity") },
+      { instanceId: devinInstanceId, driver: ProviderDriverKind.make("acpRegistry") },
+    ];
+
+    assert.equal(ACP_WAIT_CAP_MS, 150_000);
+    assert.equal(ACP_INLINE_CAP_BYTES, 10_240);
+    assert.deepEqual([...ACP_CALLER_DRIVERS].toSorted(), [
+      ProviderDriverKind.make("acpRegistry"),
+      ProviderDriverKind.make("antigravity"),
+    ]);
+    assert.equal(
+      resolveCallerDriver(providers, devinInstanceId),
+      ProviderDriverKind.make("acpRegistry"),
+    );
+    assert.isUndefined(resolveCallerDriver(providers, ProviderInstanceId.make("missing")));
+    assert.equal(acpCallerWaitCapMs(providers, antigravityInstanceId), ACP_WAIT_CAP_MS);
+    assert.equal(acpCallerWaitCapMs(providers, devinInstanceId), ACP_WAIT_CAP_MS);
+    assert.isUndefined(acpCallerWaitCapMs(providers, codexInstanceId));
+    assert.isUndefined(acpCallerWaitCapMs(providers, claudeInstanceId));
+    assert.isUndefined(acpCallerWaitCapMs(providers, ProviderInstanceId.make("missing")));
+    assert.isUndefined(acpCallerWaitCapMs(providers, undefined));
+  });
 
   it.effect(
     "pre-injects AGENTS.md, skills index, and path-filtered lessons into worker and leaf Inspector delegate_task prompts",
@@ -2640,7 +2761,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const inspectorPrompt = requests[1]!.task;
           assert.isTrue(inspectorPrompt.startsWith(LEAF_INSPECTOR_PROMPT_MARKER));
           assert.isTrue(isLeafInspectorPrompt(inspectorPrompt));
-          assert.include(inspectorPrompt, 'ec_scratchpad with action: "read" only');
+          assert.include(inspectorPrompt, 'ec_scratchpad or ec_checklist with action: "read" only');
           assert.include(inspectorPrompt, PREINJECTED_ROOT_CONTEXT_GUIDANCE);
           assert.include(inspectorPrompt, `<preinjected_workspace_context root="${primaryRoot}">`);
           assert.include(inspectorPrompt, "# Primary Workspace Instructions");
@@ -5681,6 +5802,682 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
   });
+
+  it.effect(
+    "routes routine and complex role tiers while honoring explicit target overrides and option sanitization",
+    () =>
+      Effect.gen(function* () {
+        const decodeDelegateInput = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskInput);
+        const decodedRoutine = yield* decodeDelegateInput({
+          task: "Run targeted check.",
+          role: "implementation",
+          tier: "routine",
+        });
+        assert.equal(decodedRoutine.tier, "routine");
+
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const inherited = { instanceId: codexInstanceId, model: "gpt-5.4-inherit" } as const;
+        const commands: Array<{ readonly modelSelection: unknown }> = [];
+        let latestSubagent: unknown = null;
+        const rolesWithRoutine = DEFAULT_AGENT_ROLES.map((role) =>
+          role.id === "coder"
+            ? {
+                ...role,
+                routineModelSelection: {
+                  instanceId: claudeInstanceId,
+                  model: "claude-haiku-4-5",
+                  options: [
+                    { id: "effort", value: "low" },
+                    { id: "unsupportedFlag", value: true },
+                  ],
+                },
+              }
+            : role,
+        );
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(latestSubagent === null ? [] : [latestSubagent], inherited)
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command as unknown as { readonly modelSelection: unknown });
+                const selection = (
+                  command as unknown as {
+                    readonly modelSelection: {
+                      readonly instanceId: ProviderInstanceId;
+                      readonly model: string;
+                    };
+                  }
+                ).modelSelection;
+                const nextTask = {
+                  id: NodeId.make(`node:tier-${commands.length}`),
+                  threadId: parentThreadId,
+                  origin: "app_owned",
+                  childThreadId,
+                  providerInstanceId: selection.instanceId,
+                  model: selection.model,
+                  status: "running",
+                  result: null,
+                };
+                latestSubagent = nextTask;
+                return {
+                  sequence: commands.length,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: nextTask } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            agentRoles: rolesWithRoutine,
+            agentRoleAssignments: {
+              coder: {
+                instanceId: codexInstanceId,
+                model: "gpt-5.4-pro",
+                options: [{ id: "effort", value: "high" }],
+              },
+              reviewer: {
+                instanceId: codexInstanceId,
+                model: "gpt-5.4-review",
+              },
+            },
+          }),
+          providerRegistryLayer([
+            {
+              ...providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                model: inherited.model,
+              }),
+              models: [
+                {
+                  slug: inherited.model,
+                  name: inherited.model,
+                  isCustom: false,
+                  capabilities: null,
+                },
+                {
+                  slug: "gpt-5.4-pro",
+                  name: "gpt-5.4-pro",
+                  isCustom: false,
+                  capabilities: {
+                    optionDescriptors: [
+                      {
+                        id: "effort",
+                        label: "Effort",
+                        type: "select",
+                        options: [
+                          { id: "low", label: "Low" },
+                          { id: "high", label: "High" },
+                        ],
+                      },
+                    ],
+                  },
+                },
+                {
+                  slug: "gpt-5.4-review",
+                  name: "gpt-5.4-review",
+                  isCustom: false,
+                  capabilities: null,
+                },
+                {
+                  slug: "gpt-5.4-explicit",
+                  name: "gpt-5.4-explicit",
+                  isCustom: false,
+                  capabilities: null,
+                },
+              ],
+            },
+            {
+              ...providerSnapshot({
+                instanceId: claudeInstanceId,
+                driver: ProviderDriverKind.make("claudeAgent"),
+                model: "claude-haiku-4-5",
+              }),
+              models: [
+                {
+                  slug: "claude-haiku-4-5",
+                  name: "claude-haiku-4-5",
+                  isCustom: false,
+                  capabilities: {
+                    optionDescriptors: [
+                      {
+                        id: "effort",
+                        label: "Effort",
+                        type: "select",
+                        options: [
+                          { id: "low", label: "Low" },
+                          { id: "high", label: "High" },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ]),
+          adapterRegistryLayer([codexInstanceId, claudeInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          // 1. tier: "routine" uses routineModelSelection with sanitized options.
+          yield* service.delegateTask(scope, {
+            task: "Format fixture.",
+            role: "implementation",
+            tier: "routine",
+            mode: "async",
+            clientRequestId: "tier-routine",
+          });
+          // 2. tier: "complex" uses primary agentRoleAssignments[role].
+          yield* service.delegateTask(scope, {
+            task: "Architect subsystem.",
+            role: "implementation",
+            tier: "complex",
+            mode: "async",
+            clientRequestId: "tier-complex",
+          });
+          // 3. tier: "routine" falls back to agentRoleAssignments[role] when routineModelSelection is unset.
+          yield* service.delegateTask(scope, {
+            task: "Quick diff check.",
+            role: "review",
+            tier: "routine",
+            mode: "async",
+            clientRequestId: "tier-routine-fallback-assigned",
+          });
+          // 4. tier: "routine" falls back to inherit when neither routine nor assignment is set.
+          yield* service.delegateTask(scope, {
+            task: "Lookup docs.",
+            role: "research",
+            tier: "routine",
+            mode: "async",
+            clientRequestId: "tier-routine-fallback-inherit",
+          });
+          // 5. Explicit target wins over tier: "routine".
+          yield* service.delegateTask(scope, {
+            task: "Explicit override.",
+            role: "implementation",
+            tier: "routine",
+            target: { providerInstanceId: codexInstanceId, model: "gpt-5.4-explicit" },
+            mode: "async",
+            clientRequestId: "tier-routine-explicit-override",
+          });
+
+          assert.deepEqual(
+            commands.map((entry) => entry.modelSelection),
+            [
+              {
+                instanceId: claudeInstanceId,
+                model: "claude-haiku-4-5",
+                options: [{ id: "effort", value: "low" }],
+              },
+              {
+                instanceId: codexInstanceId,
+                model: "gpt-5.4-pro",
+                options: [{ id: "effort", value: "high" }],
+              },
+              {
+                instanceId: codexInstanceId,
+                model: "gpt-5.4-review",
+              },
+              {
+                instanceId: codexInstanceId,
+                model: inherited.model,
+              },
+              {
+                instanceId: codexInstanceId,
+                model: "gpt-5.4-explicit",
+              },
+            ],
+          );
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect(
+    "proactively substitutes role.fallbackModelSelection when the resolved quota window is exhausted until resetsAt expires",
+    () =>
+      Effect.gen(function* () {
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const startNow = yield* DateTime.now;
+        const resetAtIso = DateTime.formatIso(DateTime.add(startNow, { minutes: 30 }));
+        let fallbackExhausted = false;
+        const commands: Array<{ readonly modelSelection: unknown }> = [];
+        let latestSubagent: unknown = null;
+        const rolesWithFallback = DEFAULT_AGENT_ROLES.map((role) =>
+          role.id === "coder"
+            ? {
+                ...role,
+                fallbackModelSelection: {
+                  instanceId: claudeInstanceId,
+                  model: "claude-sonnet-4-6",
+                },
+              }
+            : role,
+        );
+        const makeProviders = (): ReadonlyArray<ServerProvider> => [
+          {
+            ...providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: "gpt-5.4",
+            }),
+            usageLimits: {
+              checkedAt: DateTime.formatIso(startNow),
+              windows: [
+                {
+                  id: "primary",
+                  label: "5h window",
+                  kind: "session",
+                  usedPercent: 100,
+                  resetsAt: resetAtIso,
+                },
+              ],
+            },
+          },
+          {
+            ...providerSnapshot({
+              instanceId: claudeInstanceId,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              model: "claude-sonnet-4-6",
+            }),
+            ...(fallbackExhausted
+              ? {
+                  usageLimits: {
+                    checkedAt: DateTime.formatIso(startNow),
+                    windows: [
+                      {
+                        id: "five_hour",
+                        label: "5h window",
+                        kind: "session" as const,
+                        usedPercent: 100,
+                        resetsAt: resetAtIso,
+                      },
+                    ],
+                  },
+                }
+              : {}),
+          },
+        ];
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(latestSubagent === null ? [] : [latestSubagent])
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command as unknown as { readonly modelSelection: unknown });
+                const selection = (
+                  command as unknown as {
+                    readonly modelSelection: {
+                      readonly instanceId: ProviderInstanceId;
+                      readonly model: string;
+                    };
+                  }
+                ).modelSelection;
+                const nextTask = {
+                  id: NodeId.make(`node:quota-${commands.length}`),
+                  threadId: parentThreadId,
+                  origin: "app_owned",
+                  childThreadId,
+                  providerInstanceId: selection.instanceId,
+                  model: selection.model,
+                  status: "running",
+                  result: null,
+                };
+                latestSubagent = nextTask;
+                return {
+                  sequence: commands.length,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: nextTask } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            agentRoles: rolesWithFallback,
+            agentRoleAssignments: {
+              coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            },
+          }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.sync(makeProviders),
+            refreshInstance: () => Effect.sync(makeProviders),
+          }),
+          adapterRegistryLayer([codexInstanceId, claudeInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          // Exhausted primary window routes role delegation straight to fallback.
+          yield* service.delegateTask(scope, {
+            task: "Implement feature.",
+            role: "implementation",
+            mode: "async",
+            clientRequestId: "quota-skip-1",
+          });
+          // Pre-resolved teammate prompt + target also substitutes role fallback when exhausted.
+          yield* service.delegateTask(scope, {
+            task: "Team Coder: implement follow-up.",
+            target: { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
+            mode: "async",
+            clientRequestId: "quota-skip-2",
+          });
+          // Ineligible (exhausted) fallback is not substituted.
+          fallbackExhausted = true;
+          yield* service.delegateTask(scope, {
+            task: "Implement while fallback also exhausted.",
+            role: "implementation",
+            mode: "async",
+            clientRequestId: "quota-skip-3",
+          });
+          // Once window resetsAt expires, primary model resumes.
+          fallbackExhausted = false;
+          yield* TestClock.adjust(Duration.minutes(31));
+          yield* service.delegateTask(scope, {
+            task: "Implement after quota window reset.",
+            role: "implementation",
+            mode: "async",
+            clientRequestId: "quota-skip-4",
+          });
+
+          assert.deepEqual(
+            commands.map((entry) => entry.modelSelection),
+            [
+              { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+              { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ],
+          );
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it("classifies Devin ACP rate-limit errors as usage_limit with parsed UTC and relative resetAt", () => {
+    const observedTwentyOne = new EffectAcpErrors.AcpRequestError({
+      code: -32603,
+      errorMessage:
+        "Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 21 minutes (at 19:34 UTC).",
+    });
+    assert.deepEqual(
+      acpRegistryPromptFailure(
+        "devin",
+        observedTwentyOne,
+        DateTime.toEpochMillis(DateTime.makeUnsafe("2026-11-22T19:13:20.000Z")),
+      ),
+      {
+        class: "usage_limit",
+        message: observedTwentyOne.errorMessage,
+        code: "-32603",
+        retryable: null,
+        resetAt: "2026-11-22T19:34:00.000Z",
+      },
+    );
+
+    const observedTwo = new EffectAcpErrors.AcpRequestError({
+      code: -32603,
+      errorMessage:
+        "Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 2 minutes (at 19:42 UTC).",
+    });
+    assert.equal(
+      acpRegistryPromptFailure(
+        "devin",
+        observedTwo,
+        DateTime.toEpochMillis(DateTime.makeUnsafe("2026-11-22T19:40:15.000Z")),
+      ).resetAt,
+      "2026-11-22T19:42:00.000Z",
+    );
+
+    const midnightRollover = new EffectAcpErrors.AcpRequestError({
+      code: -32603,
+      errorMessage:
+        "Reached free model rate limit. Your limit will reset in 21 minutes (at 00:11 UTC).",
+    });
+    assert.equal(
+      acpRegistryPromptFailure(
+        "devin",
+        midnightRollover,
+        DateTime.toEpochMillis(DateTime.makeUnsafe("2026-11-22T23:50:10.000Z")),
+      ).resetAt,
+      "2026-11-23T00:11:00.000Z",
+    );
+
+    const nonLimit = new EffectAcpErrors.AcpRequestError({
+      code: -32603,
+      errorMessage: "Devin internal session failure.",
+    });
+    assert.equal(acpRegistryPromptFailure("devin", nonLimit).class, "provider_error");
+    assert.isUndefined(acpRegistryPromptFailure("devin", nonLimit).resetAt);
+    assert.equal(
+      acpRegistryPromptFailure("other-agent", observedTwentyOne).class,
+      "provider_error",
+    );
+  });
+
+  it.effect(
+    "trips the in-memory usage_limit circuit breaker on subagent failure so subsequent delegations route to role fallback until resetAt",
+    () =>
+      Effect.gen(function* () {
+        const startNow = yield* DateTime.now;
+        const startNowMs = DateTime.toEpochMillis(startNow);
+        const resetAtParts = DateTime.toPartsUtc(DateTime.add(startNow, { minutes: 21 }));
+        const resetUtcHours = String(resetAtParts.hour).padStart(2, "0");
+        const resetUtcMinutes = String(resetAtParts.minute).padStart(2, "0");
+        const devinFailure = acpRegistryPromptFailure(
+          "devin",
+          new EffectAcpErrors.AcpRequestError({
+            code: -32603,
+            errorMessage: `Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 21 minutes (at ${resetUtcHours}:${resetUtcMinutes} UTC).`,
+          }),
+          startNowMs,
+        );
+        assert.equal(devinFailure.class, "usage_limit");
+        assert.isDefined(devinFailure.resetAt);
+
+        const failedRunId = RunId.make("run:devin-failed-child");
+        const failedChildThreadId = ThreadId.make("thread:devin-failed-child");
+        const commands: Array<{ readonly modelSelection: unknown }> = [];
+        const subagents: Array<{
+          readonly id: NodeId;
+          readonly threadId: ThreadId;
+          readonly origin: "app_owned";
+          readonly childThreadId: ThreadId;
+          readonly providerInstanceId: ProviderInstanceId;
+          readonly model: string;
+          readonly status: "running" | "failed";
+          readonly result: null;
+        }> = [];
+        let firstTaskFailed = false;
+
+        const rolesWithFallback = DEFAULT_AGENT_ROLES.map((role) =>
+          role.id === "coder"
+            ? {
+                ...role,
+                fallbackModelSelection: {
+                  instanceId: codexInstanceId,
+                  model: "gpt-5.4",
+                },
+              }
+            : role,
+        );
+
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            getThreadRecords: (threadId, fields) =>
+              Effect.sync(() => {
+                if (threadId === parentThreadId) {
+                  return parentProjection(subagents);
+                }
+                if (threadId === failedChildThreadId && firstTaskFailed) {
+                  const failedRun = {
+                    id: failedRunId,
+                    threadId: failedChildThreadId,
+                    ordinal: 1,
+                    status: "failed" as const,
+                    rootNodeId: NodeId.make("node:devin-failed-root"),
+                    providerInstanceId: acpRegistryInstanceId,
+                    modelSelection: {
+                      instanceId: acpRegistryInstanceId,
+                      model: "devin-default",
+                    },
+                    startedAt: startNow,
+                    completedAt: startNow,
+                  };
+                  if ((fields as ReadonlyArray<string>).includes("turnItems")) {
+                    return {
+                      messages: [],
+                      turnItems: [
+                        {
+                          id: TurnItemId.make("turn-item:devin-rate-limit"),
+                          threadId: failedChildThreadId,
+                          runId: failedRunId,
+                          nodeId: NodeId.make("node:devin-failed-root"),
+                          ordinal: 1,
+                          type: "error",
+                          status: "failed",
+                          failure: devinFailure,
+                          createdAt: startNow,
+                          updatedAt: startNow,
+                        },
+                      ],
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }
+                  return {
+                    ...childProjection,
+                    thread: {
+                      id: failedChildThreadId,
+                      title: "Devin Child",
+                      modelSelection: {
+                        instanceId: acpRegistryInstanceId,
+                        model: "devin-default",
+                      },
+                    },
+                    runs: [failedRun],
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }
+                return childProjection;
+              }),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if (command.type !== "delegated_task.request") {
+                  return { sequence: 1, storedEvents: [] } as never;
+                }
+                commands.push(command as unknown as { readonly modelSelection: unknown });
+                const index = commands.length;
+                const assignedChildId =
+                  index === 1
+                    ? failedChildThreadId
+                    : ThreadId.make(`thread:breaker-child-${index}`);
+                const nextTask = {
+                  id: NodeId.make(`node:breaker-task-${index}`),
+                  threadId: parentThreadId,
+                  origin: "app_owned" as const,
+                  childThreadId: assignedChildId,
+                  providerInstanceId: command.modelSelection.instanceId,
+                  model: command.modelSelection.model,
+                  status: "running" as const,
+                  result: null,
+                };
+                subagents.push(nextTask);
+                return {
+                  sequence: index,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: nextTask } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            agentRoles: rolesWithFallback,
+            agentRoleAssignments: {
+              coder: { instanceId: acpRegistryInstanceId, model: "devin-default" },
+            },
+          }),
+          // Note: acpRegistry reports NO live usageLimits windows here.
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: acpRegistryInstanceId,
+              driver: ProviderDriverKind.make("acpRegistry"),
+              model: "devin-default",
+            }),
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: "gpt-5.4",
+            }),
+          ]),
+          adapterRegistryLayer([acpRegistryInstanceId, codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          // Subagent 1 dispatches onto primary Devin model (no windows reported).
+          const first = yield* service.delegateTask(scope, {
+            task: "Implement part 1.",
+            role: "implementation",
+            mode: "async",
+            clientRequestId: "breaker-1",
+          });
+          // Subagent 1 fails with Devin rate-limit error; reading status observes usage_limit + resetAt.
+          firstTaskFailed = true;
+          const firstStatus = yield* service.taskStatus(scope, first.taskId);
+          assert.equal(firstStatus.status, "failed");
+
+          // Subagent 2 skips the breaker-tripped Devin model and routes straight to fallback.
+          yield* service.delegateTask(scope, {
+            task: "Implement part 2.",
+            role: "implementation",
+            mode: "async",
+            clientRequestId: "breaker-2",
+          });
+
+          // After TTL expires past parsed resetAt, Subagent 3 routes back to primary Devin model.
+          yield* TestClock.adjust(Duration.minutes(23));
+          yield* service.delegateTask(scope, {
+            task: "Implement part 3.",
+            role: "implementation",
+            mode: "async",
+            clientRequestId: "breaker-3",
+          });
+
+          assert.deepEqual(
+            commands.map((entry) => entry.modelSelection),
+            [
+              { instanceId: acpRegistryInstanceId, model: "devin-default" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+              { instanceId: acpRegistryInstanceId, model: "devin-default" },
+            ],
+          );
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
 });
 
 describe("OrchestratorMcpService thread lookup", () => {

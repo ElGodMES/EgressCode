@@ -83,6 +83,93 @@ export function exhaustedUsageWindow(
   }
 }
 
+export interface UsageLimitBreakerEntry {
+  readonly instanceId: ProviderInstanceId;
+  readonly scopeKey: string;
+  readonly resetAt: string;
+  readonly expiresAtMs: number;
+}
+
+export interface UsageLimitCircuitBreaker {
+  recordFailure(input: {
+    readonly instanceId: ProviderInstanceId;
+    readonly model?: string | null | undefined;
+    readonly quotaBucket?: string | null | undefined;
+    readonly resetAt: string | null | undefined;
+    readonly nowMs: number;
+  }): boolean;
+  getActiveFailure(input: {
+    readonly instanceId: ProviderInstanceId;
+    readonly model?: string | null | undefined;
+    readonly quotaBucket?: string | null | undefined;
+    readonly provider?: ServerProvider | undefined;
+    readonly nowMs: number;
+  }): UsageLimitBreakerEntry | undefined;
+}
+
+function applicableProviderBucketIds(
+  provider: ServerProvider | undefined,
+  model: string | null | undefined,
+): readonly string[] {
+  if (!provider?.usageLimits?.windows.length) return [];
+  return provider.usageLimits.windows
+    .filter((window) => {
+      if (model && window.modelIds && !window.modelIds.includes(model)) return false;
+      if (model && window.providerIds && !window.providerIds.includes(model.split("/")[0] ?? "")) {
+        return false;
+      }
+      return true;
+    })
+    .map((window) => window.id);
+}
+
+export function createUsageLimitCircuitBreaker(): UsageLimitCircuitBreaker {
+  const entries = new Map<string, UsageLimitBreakerEntry>();
+  const pruneExpired = (nowMs: number) => {
+    for (const [key, entry] of entries) {
+      if (entry.expiresAtMs <= nowMs) entries.delete(key);
+    }
+  };
+  return {
+    recordFailure(input) {
+      pruneExpired(input.nowMs);
+      const expiresAtMs = parseUsageLimitResetAtMs(input.resetAt);
+      if (!input.resetAt || expiresAtMs === null || expiresAtMs <= input.nowMs) return false;
+      const scopeKeys: string[] = [];
+      if (input.model) scopeKeys.push(`model:${input.model}`);
+      if (input.quotaBucket) scopeKeys.push(`bucket:${input.quotaBucket}`);
+      if (scopeKeys.length === 0) return false;
+      for (const scopeKey of scopeKeys) {
+        const key = `${input.instanceId}\0${scopeKey}`;
+        const existing = entries.get(key);
+        if (existing === undefined || existing.expiresAtMs < expiresAtMs) {
+          entries.set(key, {
+            instanceId: input.instanceId,
+            scopeKey,
+            resetAt: input.resetAt,
+            expiresAtMs,
+          });
+        }
+      }
+      return true;
+    },
+    getActiveFailure(input) {
+      pruneExpired(input.nowMs);
+      const candidateScopes: string[] = [];
+      if (input.model) candidateScopes.push(`model:${input.model}`);
+      if (input.quotaBucket) candidateScopes.push(`bucket:${input.quotaBucket}`);
+      for (const bucketId of applicableProviderBucketIds(input.provider, input.model)) {
+        candidateScopes.push(`bucket:${bucketId}`);
+      }
+      for (const scopeKey of candidateScopes) {
+        const entry = entries.get(`${input.instanceId}\0${scopeKey}`);
+        if (entry !== undefined && entry.expiresAtMs > input.nowMs) return entry;
+      }
+      return undefined;
+    },
+  };
+}
+
 export function resolveNewThreadModelSelection(input: {
   readonly defaultSelection: ModelSelection | null;
   readonly explicitSelection?: ModelSelection | null;

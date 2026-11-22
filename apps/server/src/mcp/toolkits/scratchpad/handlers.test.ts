@@ -16,6 +16,7 @@ import {
   type ChecklistItem,
 } from "@egresscode/shared/scratchpad";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -28,6 +29,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { Tool } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../../../config.ts";
@@ -1871,10 +1873,17 @@ it.effect(
 );
 
 it.effect(
-  "allows leaf Inspector delegates across providers to read ec_scratchpad while rejecting scratchpad mutations and ec_checklist calls",
+  "allows leaf Inspector delegates across providers to read ec_scratchpad and ec_checklist while rejecting mutations",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        for (const tool of [
+          ScratchpadToolkit.tools.ec_scratchpad,
+          ScratchpadToolkit.tools.ec_checklist,
+        ]) {
+          expect(Context.getOrUndefined(tool.annotations, Tool.Readonly)).toBe(true);
+        }
+
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const configLayer = Layer.succeedContext(
@@ -2039,8 +2048,22 @@ it.effect(
               expect(failure.message).toContain("ec_scratchpad");
             }
 
+            const checklistRead = yield* lastResult(
+              toolkit.handle("ec_checklist", { action: "read" }),
+            );
+            expect(checklistRead).toEqual({
+              revision: seededChecklistRev,
+              items: [
+                {
+                  id: seededItemId,
+                  text: "Guard scratchpad",
+                  status: "in_progress",
+                  owner: "Coder",
+                },
+              ],
+            });
+
             for (const checklistCall of [
-              { action: "read" as const },
               { action: "add_item" as const, text: "Blocked add_item" },
               {
                 action: "update_item" as const,
@@ -2061,6 +2084,7 @@ it.effect(
                 lastResult(toolkit.handle("ec_checklist", checklistCall)),
               );
               expect(failure.code).toBe("capability_denied");
+              expect(failure.message).toContain("ec_checklist");
             }
           }).pipe(Effect.provide(makeLayer(inspectorCallerId, true)));
         }

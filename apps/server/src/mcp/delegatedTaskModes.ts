@@ -9,27 +9,22 @@ import {
   type ProviderInteractionMode,
   type RuntimeMode,
 } from "@egresscode/contracts";
+import {
+  delegatedRoleFromPrompt,
+  isLeafInspectorPrompt,
+  isPlannerPrompt,
+  LEAF_INSPECTOR_PROMPT_MARKER,
+  PLANNER_PROMPT_MARKER,
+} from "@egresscode/shared/delegatedPrompt";
 import * as Effect from "effect/Effect";
 
-const DELEGATED_ROLE_PREFIX = /^Act as the (.+?) sub-agent for this task\.(?:\r?\n|$)/i;
-
-function promptStart(message: string | null | undefined) {
-  return (
-    message
-      ?.trimStart()
-      .replace(/^Ultrathink:\r?\n/, "")
-      .trimStart() ?? ""
-  );
-}
-
-export function delegatedRoleFromPrompt(message: string | null | undefined) {
-  const prompt = promptStart(message);
-  return hasLeadingMarker(prompt, LEAF_INSPECTOR_PROMPT_MARKER)
-    ? "inspector"
-    : hasLeadingMarker(prompt, PLANNER_PROMPT_MARKER)
-      ? "planner"
-      : DELEGATED_ROLE_PREFIX.exec(prompt)?.[1]?.toLowerCase();
-}
+export {
+  delegatedRoleFromPrompt,
+  isLeafInspectorPrompt,
+  isPlannerPrompt,
+  LEAF_INSPECTOR_PROMPT_MARKER,
+  PLANNER_PROMPT_MARKER,
+};
 
 export function findDelegatedRole(roles: ReadonlyArray<AgentRole>, explicit: string | undefined) {
   if (explicit === undefined) return undefined;
@@ -125,17 +120,15 @@ export function resolveInteractionMode(
 
 export const STANDING_CHILD_PREAMBLE = `Before editing, call ec_lesson_read for the root named in the task, or the thread workspace when none is named. Read that root's AGENTS.md. Read the \`.agents/skills/<name>/SKILL.md\` whose description matches the task. Follow them. After a user correction, a failed approach, or a review finding that would recur, call ec_lesson_add on that root. A clean success writes no lesson. Before a cargo build, release.js, mini-release, or stage-deploy, call ec_build_hint on that folder with the files the build reads or writes. When clear is false, report the hint links to the user and wait. Do not build.`;
 
-/** Server marker persisted on leaf Inspector delegated-task prompts for lineage guardrails. */
-export const LEAF_INSPECTOR_PROMPT_MARKER = "[[egresscode:leaf-inspector:v1]]";
-
-export const PLANNER_PROMPT_MARKER = "[[egresscode:planner:v1]]";
 export const DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD = 3;
 
-const INSPECTOR_STANDING_PREAMBLE = `Call ec_lesson_read for the root named in the task, or the thread workspace when none is named, and read that root's AGENTS.md for context only; you may also call ec_scratchpad with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_checklist, or ec_scratchpad (append/write/clear). Do not edit files or start builds.`;
+const INSPECTOR_STANDING_PREAMBLE = `Call ec_lesson_read for the root named in the task, or the thread workspace when none is named, and read that root's AGENTS.md for context only; you may also call ec_scratchpad or ec_checklist with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_scratchpad (append/write/clear), or ec_checklist (add_item/update_item/remove_item/set/add/update/clear). Do not edit files or start builds.`;
 
-const INSPECTOR_PREINJECTED_STANDING_PREAMBLE = `You may call ec_scratchpad with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_checklist, or ec_scratchpad (append/write/clear). Do not edit files or start builds.`;
+const INSPECTOR_PREINJECTED_STANDING_PREAMBLE = `You may call ec_scratchpad or ec_checklist with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_scratchpad (append/write/clear), or ec_checklist (add_item/update_item/remove_item/set/add/update/clear). Do not edit files or start builds.`;
 
-const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only). Use ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, ec_lesson_read, ec_lesson_search, and ec_scratchpad (action: "read" only). You may run at most one bounded shell command when ec_ws_* cannot answer. Never call delegate_task, task_status, task_cancel, orchestrator_capabilities, ec_thread_launch, create_threads, ec_thread_send, ec_scratchpad (append/write/clear), ec_checklist, ec_lesson_add, ec_build_hint, preview_*, device_*, or any tool that writes. Do not delegate further.`;
+const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only); your MCP tool list is trimmed to your core read surface: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, ec_lesson_read, ec_lesson_search, ec_scratchpad (action: "read" only), and ec_checklist (action: "read" only). You may run at most one bounded shell command when ec_ws_* cannot answer. PR, issue, CI, preview, theme, and workbench MCP tools are omitted. Never call delegate_task, task_status, task_cancel, orchestrator_capabilities, ec_thread_launch, create_threads, ec_thread_send, ec_scratchpad (append/write/clear), ec_checklist (add_item/update_item/remove_item/set/add/update/clear), ec_lesson_add, ec_build_hint, pull_request_*, list_issues, read_issue, ci_logs, preview_*, ec_theme_*, component_workbench, device_*, or any tool that writes. Do not delegate further.`;
+
+const PLANNER_TOOL_SURFACE_GUARDRAIL = `Your initial MCP tool list is trimmed to core planning, bounded workspace, and team-state tools (ec_ws_*, ec_lesson_*, ec_scratchpad, ec_checklist, ec_build_hint, delegate_task, task_status); PR, issue, CI, preview, theme, and workbench tools are omitted up front and reachable via tool_search when deferred.`;
 
 const LEAF_INSPECTOR_HANDOFF = `Finish with a synthesized evidence brief for the parent (not raw search dumps): up to 5 findings, each with absolute path:line, a one-line evidence quote, and what was checked; then unresolved questions and coverage limits (roots/paths searched, truncation, index fallback). Keep verbose tool output in this child context only.`;
 
@@ -145,19 +138,6 @@ export interface DelegatedTaskPromptOptions {
   readonly preinjectedRootContext?: string | undefined;
   readonly handoffContext?: string | undefined;
   readonly roles?: ReadonlyArray<AgentRole> | undefined;
-}
-
-export function isLeafInspectorPrompt(prompt: string): boolean {
-  return hasLeadingMarker(promptStart(prompt), LEAF_INSPECTOR_PROMPT_MARKER);
-}
-
-export function isPlannerPrompt(prompt: string): boolean {
-  return hasLeadingMarker(promptStart(prompt), PLANNER_PROMPT_MARKER);
-}
-
-function hasLeadingMarker(prompt: string, marker: string): boolean {
-  const firstLine = prompt.split(/\r?\n/, 1)[0];
-  return firstLine === marker;
 }
 
 export function leafInspectorLimitMessage(maxActiveLeafInspectors: number): string {
@@ -299,6 +279,8 @@ function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): 
 Act as the planner sub-agent for this task.
 
 ${brief}
+
+${PLANNER_TOOL_SURFACE_GUARDRAIL}
 
 ${STANDING_CHILD_PREAMBLE}${formatDelegatedPromptContext(options)}
 

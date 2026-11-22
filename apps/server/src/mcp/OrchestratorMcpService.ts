@@ -41,6 +41,7 @@ import {
   type OrchestratorMcpTarget,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
+  type OrchestratorMcpTaskTier,
   type OrchestratorMcpUpdateScheduledTaskInput,
   type OrchestratorMcpListScheduledTasksInput,
   type ProjectId,
@@ -68,6 +69,7 @@ import {
   scheduledTaskThreadMode,
   type ServerProvider,
   type ServerProviderModel,
+  type ServerSettings as ServerSettingsData,
   ThreadId,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
@@ -77,10 +79,14 @@ import {
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@egresscode/shared/model";
 import { backgroundWorkHoldsCompletion } from "@egresscode/shared/orchestrationV2PendingBackgroundWork";
-import { runRanAfter } from "@egresscode/shared/orchestrationV2ThreadError";
+import {
+  latestRootProviderFailure,
+  runRanAfter,
+} from "@egresscode/shared/orchestrationV2ThreadError";
 import { normalizeProjectPathForDispatch } from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { sanitizeModelSelectionOptions } from "@egresscode/shared/agentTeamSend";
+import { exhaustedUsageWindow } from "@egresscode/shared/usageLimits";
 import { formatThreadLink } from "@egresscode/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@egresscode/shared/threadPullRequests";
 import {
@@ -105,6 +111,11 @@ import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import {
+  resolveDelegationFallbackRole,
+  resolveEligibleRoleFallbackSelection,
+  usageLimitBreakerFor,
+} from "../orchestration-v2/subagentUsageLimitFallback.ts";
 import {
   subagentResultForRun,
   delegatedTaskProgress,
@@ -144,6 +155,7 @@ import {
 } from "./McpInvocationContext.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
+import { acpCallerWaitCapMs } from "./acpCallers.ts";
 import {
   createDelegatedRootContextLoader,
   loadPreinjectedRootContext,
@@ -156,6 +168,7 @@ import {
 } from "../teamTaskLifecycle.ts";
 import {
   delegatedRoleFromPrompt,
+  findDelegatedRole,
   interactionModeRank,
   DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD,
   formatHandoffContext,
@@ -1567,6 +1580,8 @@ const make = Effect.gen(function* () {
   const layerPath = yield* Effect.serviceOption(Path.Path);
   const layerServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const rootContextLoader = createDelegatedRootContextLoader();
+  const usageLimitBreaker = usageLimitBreakerFor(providerRegistry);
+  const recentRunSelections = new Map<RunId, ModelSelection>();
   const leafInspectorDispatchReservations = yield* SynchronizedRef.make(
     new Map<ThreadId, number>(),
   );
@@ -2570,6 +2585,9 @@ const make = Effect.gen(function* () {
       !alreadyDelivered && task.result === null && taskResultRun !== undefined
         ? delegatedTaskReportRuns(childControls, taskResultRun)
         : [];
+    const failedChildRuns = alreadyDelivered
+      ? []
+      : childControls.runs.filter((run) => run.status === "failed");
     const resultRunIds = alreadyDelivered
       ? []
       : [
@@ -2579,16 +2597,34 @@ const make = Effect.gen(function* () {
             ),
           ),
         ];
+    const turnItemRunIds =
+      failedChildRuns.length === 0
+        ? resultRunIds
+        : [...new Set([...resultRunIds, ...failedChildRuns.map((run) => run.id)])];
     const resultRecords = alreadyDelivered
       ? { messages: [], turnItems: [] }
       : yield* threadManagement
           .getThreadRecords(task.childThreadId, ["messages", "turnItems"], {
             messageRoles: ["assistant"],
             messageRunIds: resultRunIds,
-            turnItemRunIds: resultRunIds,
+            turnItemRunIds,
             turnItemTypes: ["assistant_message", "error", "system_notice"],
           })
           .pipe(Effect.mapError(threadManagementFailure));
+    if (failedChildRuns.length > 0 && resultRecords.turnItems.length > 0) {
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      for (const failedRun of failedChildRuns) {
+        const rootFailure = latestRootProviderFailure(failedRun, resultRecords.turnItems);
+        if (rootFailure?.class === "usage_limit") {
+          usageLimitBreaker.recordFailure({
+            instanceId: failedRun.modelSelection.instanceId,
+            model: failedRun.modelSelection.model,
+            resetAt: rootFailure.resetAt,
+            nowMs,
+          });
+        }
+      }
+    }
     const childProjection = {
       ...childControls,
       messages: [...childControls.messages, ...resultRecords.messages],
@@ -2789,8 +2825,10 @@ const make = Effect.gen(function* () {
     wakePolicyRequestKey: string,
     requestedTimeoutMs: number | undefined,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
+    const acpWaitCapMs = acpCallerWaitCapMs(yield* loadProviders, scope.thread.providerInstanceId);
     const timeoutMs = Math.min(
       maxWaitTimeoutMs,
+      acpWaitCapMs ?? maxWaitTimeoutMs,
       Math.max(1, requestedTimeoutMs ?? ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS),
     );
     const delivered = (waited: Option.Option<OrchestratorMcpDelegateTaskResult>) =>
@@ -3198,20 +3236,60 @@ const make = Effect.gen(function* () {
   const domainEvents = threadManagement.streamDomainEvents;
   if (Stream.isStream(domainEvents)) {
     yield* domainEvents.pipe(
-      Stream.runForEach((event) =>
-        event.type === "subagent.updated" &&
-        event.payload.origin === "app_owned" &&
-        delegatedTaskTerminalStatus(event.payload.status) !== undefined
-          ? settleProjectedTask(event.payload).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("orchestrator-mcp.task-settlement-failed", {
-                  taskId: event.payload.id,
-                  cause,
-                }),
-              ),
-            )
-          : Effect.void,
-      ),
+      Stream.runForEach((event) => {
+        if (event.type === "run.created" || event.type === "run.updated") {
+          recentRunSelections.set(event.payload.id, event.payload.modelSelection);
+          if (recentRunSelections.size > 512) {
+            const oldest = recentRunSelections.keys().next().value;
+            if (oldest !== undefined) recentRunSelections.delete(oldest);
+          }
+          return Effect.void;
+        }
+        if (
+          event.type === "turn-item.updated" &&
+          event.payload.type === "error" &&
+          event.payload.status === "failed" &&
+          event.payload.failure?.class === "usage_limit"
+        ) {
+          const failure = event.payload.failure;
+          const runId = event.payload.runId;
+          if (runId === null) return Effect.void;
+          return Effect.gen(function* () {
+            const cachedSelection = recentRunSelections.get(runId);
+            const selection =
+              cachedSelection ??
+              (yield* threadManagement.getThreadRecords(event.threadId, ["runs"]).pipe(
+                Effect.map(
+                  (records) => records.runs.find((run) => run.id === runId)?.modelSelection,
+                ),
+                Effect.orElseSucceed(() => undefined),
+              ));
+            if (selection === undefined) return;
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            usageLimitBreaker.recordFailure({
+              instanceId: selection.instanceId,
+              model: selection.model,
+              resetAt: failure.resetAt,
+              nowMs,
+            });
+          });
+        }
+        if (
+          event.type === "subagent.updated" &&
+          event.payload.origin === "app_owned" &&
+          delegatedTaskTerminalStatus(event.payload.status) !== undefined
+        ) {
+          return settleProjectedTask(event.payload).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("orchestrator-mcp.task-settlement-failed", {
+                taskId: event.payload.id,
+                cause,
+              }),
+            ),
+          );
+        }
+        return Effect.void;
+      }),
       Effect.catchCause((cause) =>
         Effect.logWarning("orchestrator-mcp.task-settlement-stream-failed", { cause }),
       ),
@@ -3563,13 +3641,21 @@ const make = Effect.gen(function* () {
         parent === undefined
           ? undefined
           : settings.projectSettingsOverrides?.[parent.thread.projectId];
+      const resolvedProjectCapabilitiesSettings = resolveProjectSettings(
+        settings,
+        parent?.thread.projectId ?? null,
+      ).settings;
       const roleAssignments =
         parent?.thread.agentRoleAssignments ??
-        resolveProjectSettings(settings, parent?.thread.projectId ?? null).settings
-          .agentRoleAssignments;
+        resolvedProjectCapabilitiesSettings.agentRoleAssignments;
+      const routineSelections = normalizeAgentRoles(
+        parent?.thread.agentRoles ??
+          resolvedProjectCapabilitiesSettings.agentRoles ??
+          DEFAULT_AGENT_ROLES,
+      ).flatMap((role) => (role.routineModelSelection ? [role.routineModelSelection] : []));
       const teamSelections =
         roleAssignments?.orchestrator !== undefined && Object.keys(roleAssignments).length > 1
-          ? Object.values(roleAssignments)
+          ? [...Object.values(roleAssignments), ...routineSelections]
           : undefined;
       const isTeamMode = teamSelections !== undefined && searchTerms.length === 0;
       const cacheKey = serializeCapabilitiesCacheKey({
@@ -4081,18 +4167,33 @@ const make = Effect.gen(function* () {
       let delegateInput =
         input.role === "planner" ? { ...input, ...plannerDelegationModes(input) } : input;
       let defaultRoleSelection: ModelSelection | undefined;
+      let loadedSettings: ServerSettingsData | undefined;
       let effectiveRoles: ReadonlyArray<AgentRole> | undefined;
+      const ensureEffectiveRoles = Effect.gen(function* () {
+        if (loadedSettings === undefined) {
+          loadedSettings = yield* serverSettings.getSettings.pipe(
+            Effect.mapError(() =>
+              failure("orchestration_error", "Unable to read server settings."),
+            ),
+          );
+        }
+        if (effectiveRoles === undefined) {
+          const resolvedProjectSettings = resolveProjectSettings(
+            loadedSettings,
+            parent.thread.projectId,
+          ).settings;
+          effectiveRoles = normalizeAgentRoles(
+            parent.thread.agentRoles ?? resolvedProjectSettings.agentRoles ?? DEFAULT_AGENT_ROLES,
+          );
+        }
+        return { settings: loadedSettings, roles: effectiveRoles } as const;
+      });
       if (input.role !== undefined && input.role !== "general") {
-        const settings = yield* serverSettings.getSettings.pipe(
-          Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
-        );
+        const { settings, roles } = yield* ensureEffectiveRoles;
         const resolvedProjectSettings = resolveProjectSettings(
           settings,
           parent.thread.projectId,
         ).settings;
-        effectiveRoles = normalizeAgentRoles(
-          parent.thread.agentRoles ?? resolvedProjectSettings.agentRoles ?? DEFAULT_AGENT_ROLES,
-        );
         const assignments =
           parent.thread.agentRoleAssignments ?? resolvedProjectSettings.agentRoleAssignments;
         const roleAliases = { implementation: "coder", design: "designer", review: "reviewer" };
@@ -4101,40 +4202,67 @@ const make = Effect.gen(function* () {
           role === "implementation" || role === "design" || role === "review"
             ? roleAliases[role]
             : role;
-        const selection = assignments?.[role] ?? assignments?.[alias];
-        if (role === "inspector" && selection === undefined) {
+        const roleDefinition = findDelegatedRole(roles, role);
+        const assignedSelection = assignments?.[role] ?? assignments?.[alias];
+        const routineSelection = roleDefinition?.routineModelSelection ?? undefined;
+        const requestedTier: OrchestratorMcpTaskTier | undefined = input.tier;
+        const tierSelection =
+          requestedTier === "routine" ? (routineSelection ?? assignedSelection) : assignedSelection;
+        const matchesSelection = (
+          candidate: ModelSelection | undefined,
+        ): candidate is ModelSelection => {
+          if (candidate === undefined) return false;
+          const candidateProvider = providers.find(
+            (provider) => provider.instanceId === candidate.instanceId,
+          );
+          return (
+            (input.target?.providerInstanceId === undefined ||
+              input.target.providerInstanceId === candidate.instanceId) &&
+            (input.target?.driverKind === undefined ||
+              input.target.driverKind === candidateProvider?.driver) &&
+            (input.target?.model === undefined || input.target.model === candidate.model)
+          );
+        };
+        if (
+          role === "inspector" &&
+          assignedSelection === undefined &&
+          routineSelection === undefined
+        ) {
           return yield* failure(
             "invalid_request",
             "No Inspector teammate is configured. Assign Inspector in agent team settings or pass target with the Inspector provider and model.",
           );
         }
-        const provider = providers.find(
-          (candidate) => candidate.instanceId === selection?.instanceId,
-        );
-        const matchesTarget =
-          selection !== undefined &&
-          (input.target?.providerInstanceId === undefined ||
-            input.target.providerInstanceId === selection.instanceId) &&
-          (input.target?.driverKind === undefined ||
-            input.target.driverKind === provider?.driver) &&
-          (input.target?.model === undefined || input.target.model === selection.model);
-        if (role === "inspector" && !matchesTarget) {
+        const selectedRoleTarget = matchesSelection(tierSelection)
+          ? tierSelection
+          : role === "inspector"
+            ? matchesSelection(assignedSelection)
+              ? assignedSelection
+              : matchesSelection(routineSelection)
+                ? routineSelection
+                : matchesSelection(roleDefinition?.fallbackModelSelection ?? undefined)
+                  ? (roleDefinition?.fallbackModelSelection ?? undefined)
+                  : undefined
+            : undefined;
+        if (role === "inspector" && selectedRoleTarget === undefined) {
           return yield* failure(
             "invalid_request",
             'role "inspector" must target the configured Inspector teammate. Omit target or pass its providerInstanceId and model.',
           );
         }
-        if (matchesTarget) {
-          defaultRoleSelection = selection;
+        if (selectedRoleTarget !== undefined) {
+          defaultRoleSelection = selectedRoleTarget;
           delegateInput = {
             ...delegateInput,
             ...(role === "inspector" ? leafInspectorDelegationModes() : {}),
             target: {
               ...input.target,
-              providerInstanceId: selection.instanceId,
-              model: selection.model,
+              providerInstanceId: selectedRoleTarget.instanceId,
+              model: selectedRoleTarget.model,
             },
           };
+        } else if (matchesSelection(assignedSelection)) {
+          defaultRoleSelection = assignedSelection;
         }
       }
       const parentRun = parent.runs
@@ -4181,13 +4309,69 @@ const make = Effect.gen(function* () {
               )
             : undefined;
         if (!accepted) yield* validateChecklistItem(store, commandId);
-        const target = yield* resolveTargetRechecking({
+        let target = yield* resolveTargetRechecking({
           parent,
           target: delegateInput.target,
           providers,
           defaultRoleSelection,
           skipProjectEnablementFilter: accepted,
         });
+        if (!accepted) {
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const resolvedProvider = providers.find(
+            (provider) => provider.instanceId === target.modelSelection.instanceId,
+          );
+          const exhaustedWindow = exhaustedUsageWindow(
+            resolvedProvider,
+            nowMs,
+            target.modelSelection.model,
+          );
+          const activeFailure = usageLimitBreaker.getActiveFailure({
+            instanceId: target.modelSelection.instanceId,
+            model: target.modelSelection.model,
+            quotaBucket: exhaustedWindow?.id,
+            provider: resolvedProvider,
+            nowMs,
+          });
+          if (exhaustedWindow !== undefined || activeFailure !== undefined) {
+            const { settings, roles } = yield* ensureEffectiveRoles;
+            const delegationRole = resolveDelegationFallbackRole(roles, input.role, input.task);
+            const fallbackCandidate = resolveEligibleRoleFallbackSelection({
+              role: delegationRole,
+              limitedSelection: target.modelSelection,
+              providers,
+              settings,
+              projectId: parent.thread.projectId,
+              nowMs,
+              breaker: usageLimitBreaker,
+            });
+            if (fallbackCandidate !== null) {
+              const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
+              if (
+                orchestrationCapableInstanceIds.has(fallbackCandidate.provider.instanceId) &&
+                providerConstraints(fallbackCandidate.provider, true).length === 0
+              ) {
+                const advertisedFallback = advertisedModel(
+                  fallbackCandidate.provider,
+                  fallbackCandidate.selection.model,
+                );
+                const fallbackDescriptors = advertisedFallback?.capabilities?.optionDescriptors;
+                const fallbackOptions = withLegacyUltracodeEffort(
+                  fallbackDescriptors,
+                  fallbackCandidate.selection.options,
+                );
+                target = {
+                  modelSelection: {
+                    instanceId: fallbackCandidate.selection.instanceId,
+                    model: fallbackCandidate.selection.model,
+                    ...(fallbackOptions === undefined ? {} : { options: fallbackOptions }),
+                  },
+                  supportedRuntimeModes: fallbackCandidate.provider.supportedRuntimeModes,
+                };
+              }
+            }
+          }
+        }
         const runtimeMode = yield* resolveRuntimeMode(
           parent.thread.runtimeMode,
           delegateInput.runtimeMode,
@@ -5115,6 +5299,10 @@ const make = Effect.gen(function* () {
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
       const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
+      const acpWaitCapMs =
+        scope.thread === undefined
+          ? undefined
+          : acpCallerWaitCapMs(yield* loadProviders, scope.thread.providerInstanceId);
       const result = yield* threadManagement
         .waitForThread({
           projectId: target.thread.projectId,
@@ -5122,6 +5310,7 @@ const make = Effect.gen(function* () {
           ...(input.runId === undefined ? {} : { runId: input.runId }),
           timeoutMs: Math.min(
             maxWaitTimeoutMs,
+            acpWaitCapMs ?? maxWaitTimeoutMs,
             Math.max(1, input.timeoutMs ?? ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS),
           ),
           ...(input.untilDelegatedWorkSettled === true ? { untilDelegatedWorkSettled: true } : {}),

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import { ACP_SESSION_MODE_OPTION_ID, acpProviderOptionDescriptors } from "./sessionConfig.ts";
+
 import {
   decideToolCallUpdateEmission,
   applyAcpAgentTerminalUpdate,
@@ -1809,6 +1811,76 @@ describe("extractMcpToolCallIdentity", () => {
     });
 
     expect(extractMcpToolCallIdentity(toolCall)).toBeUndefined();
+  });
+});
+
+describe("acpProviderOptionDescriptors", () => {
+  const modeState = {
+    currentModeId: "accept-edits",
+    availableModes: [
+      { id: "accept-edits", name: "Code" },
+      { id: "smart", name: "Smart" },
+      { id: "ask", name: "Ask" },
+      { id: "plan", name: "Plan" },
+      { id: "bypass", name: "Bypass Permissions" },
+    ],
+  };
+
+  it("does not synthesize a mode control when a mode option offers every mode", () => {
+    // Devin advertises a "Session Mode" select whose choices mirror `modes`.
+    const descriptors = acpProviderOptionDescriptors({
+      modeState,
+      configOptions: [
+        {
+          id: "mode",
+          name: "Session Mode",
+          category: "mode",
+          type: "select",
+          currentValue: "accept-edits",
+          options: modeState.availableModes.map(({ id: value, name }) => ({ value, name })),
+        },
+      ],
+    });
+
+    expect(descriptors.map(({ id }) => id)).toEqual(["mode"]);
+  });
+
+  it("keeps the synthesized mode control when a mode option offers other choices", () => {
+    const descriptors = acpProviderOptionDescriptors({
+      modeState,
+      configOptions: [
+        {
+          id: "mode",
+          name: "Session Mode",
+          category: "mode",
+          type: "select",
+          currentValue: "fast",
+          options: [
+            { value: "fast", name: "Fast" },
+            { value: "slow", name: "Slow" },
+          ],
+        },
+      ],
+    });
+
+    expect(descriptors.map(({ id }) => id)).toEqual(["mode", ACP_SESSION_MODE_OPTION_ID]);
+  });
+
+  it("keeps the synthesized mode control beside a boolean mode option", () => {
+    const descriptors = acpProviderOptionDescriptors({
+      modeState,
+      configOptions: [
+        {
+          id: "planning",
+          name: "Planning",
+          category: "mode",
+          type: "boolean",
+          currentValue: false,
+        },
+      ],
+    });
+
+    expect(descriptors.map(({ id }) => id)).toEqual(["planning", ACP_SESSION_MODE_OPTION_ID]);
   });
 });
 

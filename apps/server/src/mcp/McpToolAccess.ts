@@ -27,6 +27,11 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import { assertNotLinked, assertSameLink, callerLinkOrigin } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import {
+  INSPECTOR_CORE_TOOLS,
+  PLANNER_CORE_TOOLS,
+  REVIEWER_CORE_TOOLS,
+} from "./McpToolExposure.ts";
 import { resolveCallerDelegatedRole, type DelegatedLineageRole } from "./delegatedRoleLineage.ts";
 import {
   isLeafInspectorPrompt,
@@ -454,16 +459,7 @@ const plannerTools = new Set([
   "ec_background_wait",
 ]);
 
-const leafInspectorListedTools = new Set([
-  "ec_ws_map",
-  "ec_ws_search",
-  "ec_ws_symbols",
-  "ec_ws_read",
-  "ec_ws_recent",
-  "ec_lesson_read",
-  "ec_lesson_search",
-  "ec_scratchpad",
-]);
+const leafInspectorListedTools = INSPECTOR_CORE_TOOLS;
 
 const plannerListedTools = new Set([
   ...inspectorTools,
@@ -481,6 +477,22 @@ export function isToolListedForDelegatedRole(
   if (role === "inspector") return leafInspectorListedTools.has(tool);
   if (role === "planner") return plannerListedTools.has(tool);
   return true;
+}
+
+export function isToolEagerlyListedForDelegatedRole(
+  role: DelegatedLineageRole | undefined,
+  tool: string,
+): boolean {
+  switch (role) {
+    case "inspector":
+      return INSPECTOR_CORE_TOOLS.has(tool);
+    case "planner":
+      return PLANNER_CORE_TOOLS.has(tool);
+    case "reviewer":
+      return REVIEWER_CORE_TOOLS.has(tool);
+    default:
+      return true;
+  }
 }
 
 type DelegatedToolParams = Parameters<typeof restrictedDelegateTaskDenial>[1] & {
@@ -529,7 +541,11 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
   if (Option.isNone(invocation) || invocation.value.thread === undefined) return;
   const scope = invocation.value;
   const threadId = invocation.value.thread.threadId;
-  if (inspectorTools.has(name) || (name === "ec_scratchpad" && params.action === "read")) return;
+  if (
+    inspectorTools.has(name) ||
+    ((name === "ec_scratchpad" || name === "ec_checklist") && params.action === "read")
+  )
+    return;
 
   const threadsAtCall = yield* Effect.serviceOption(
     ThreadManagementService.ThreadManagementService,

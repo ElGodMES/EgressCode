@@ -14,6 +14,7 @@ import type { Tool } from "effect/ai";
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
   findOverlappingTeamReservations,
@@ -24,21 +25,25 @@ import {
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
+import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
 import { unavailable } from "../../threadAccess.ts";
 import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
 import { type IgnoreFile, parseIgnoreFile } from "../../../workspace/IgnorePatterns.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
+  fitReadBlockToByteCap,
+  formatCappedReadBlocks,
+  formatCappedSearchResult,
   formatMapResult,
   formatReadBlock,
   formatRecentResult,
   formatReplaceResult,
-  formatSearchResult,
   formatSymbolsResult,
   splitSourceLines,
   stripTrailingCr,
   type FormatMapNode,
+  type FormatReadBlockInput,
   type FormatRecentEntry,
   type FormatSearchHit,
   type FormatSymbolHit,
@@ -73,6 +78,23 @@ const invalidRequest = (message: string) =>
 
 const ioFailure = (message: string) =>
   new OrchestratorMcpFailure({ code: "orchestration_error", message });
+
+const resolveCallerInlineCapBytes = Effect.fn("WorkspaceHandlers.resolveCallerInlineCapBytes")(
+  function* () {
+    const invocation = yield* McpInvocationContext.McpInvocationContext;
+    const providerInstanceId = invocation.thread?.providerInstanceId;
+    if (providerInstanceId === undefined) return undefined;
+    const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const providers = Option.isSome(registry) ? yield* registry.value.getProviders : undefined;
+    const settingsService = yield* ServerSettings.ServerSettingsService;
+    const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+    return acpCallerInlineCapBytes({
+      providerInstanceId,
+      providers,
+      providerInstances: settings?.providerInstances,
+    });
+  },
+);
 
 const fnv = (content: string): string => {
   const bytes = new TextEncoder().encode(content);
@@ -233,10 +255,15 @@ const loadAncestorIgnoreLayers = Effect.fn("WorkspaceHandlers.loadAncestorIgnore
   return layers;
 });
 
+interface PendingDirectory {
+  readonly absolute: string;
+  readonly relative: string;
+  readonly layers: ReadonlyArray<IgnoreLayer>;
+}
+
 /**
- * Directories first, then files, both alphabetical. Ignore rules apply to each
- * entry, and an ignored directory is never descended into (git semantics).
- * Symlinked directories are listed but not descended into.
+ * Breadth-first (files then dirs, alphabetical per dir) so shallow levels emit before deeper ones.
+ * Ignored and symlinked directories are never descended into.
  */
 const walkWorkspace = Effect.fn("WorkspaceHandlers.walkWorkspace")(function* (
   rootAbsolute: string,
@@ -245,22 +272,17 @@ const walkWorkspace = Effect.fn("WorkspaceHandlers.walkWorkspace")(function* (
   const path = yield* Path.Path;
   const entries: WalkedEntry[] = [];
   let truncated = false;
-  const deferVendorTrees = walkDefersVendorTrees(scopeRelative);
-  const fairTopLevelSiblings = scopeRelative === "" && deferVendorTrees;
 
-  const walk: (
+  const scan = Effect.fn("WorkspaceHandlers.walkWorkspace.dir")(function* (
     absoluteDirectory: string,
     relativeDirectory: string,
     layers: ReadonlyArray<IgnoreLayer>,
-    entryCeiling?: number,
-  ) => Effect.Effect<void, never, FileSystem.FileSystem | Path.Path> = Effect.fn(
-    "WorkspaceHandlers.walkWorkspace.dir",
-  )(function* (absoluteDirectory, relativeDirectory, layers, entryCeiling = MAX_WALK_ENTRIES) {
-    if (entries.length >= entryCeiling || entries.length >= MAX_WALK_ENTRIES || truncated) return;
+  ) {
+    const pending: PendingDirectory[] = [];
     const children = yield* Effect.promise(() =>
       NodeFS.promises.readdir(absoluteDirectory, { withFileTypes: true }).catch(() => null),
     );
-    if (children === null) return;
+    if (children === null) return pending;
     const layer =
       relativeDirectory === ""
         ? layers[0]!
@@ -301,63 +323,40 @@ const walkWorkspace = Effect.fn("WorkspaceHandlers.walkWorkspace")(function* (
     dirs.sort((a, b) => a.name.localeCompare(b.name));
     files.sort((a, b) => a.path.localeCompare(b.path));
     for (const file of files) {
-      if (entries.length >= entryCeiling || entries.length >= MAX_WALK_ENTRIES) {
+      if (entries.length >= MAX_WALK_ENTRIES) {
         truncated = true;
-        return;
+        return pending;
       }
       entries.push(file);
     }
-    const activeDirs: typeof dirs = [];
-    const deferredDirs: typeof dirs = [];
     for (const directory of dirs) {
-      if (isDeferredVendorDir(directory.name, relativeDirectory, deferVendorTrees)) {
-        deferredDirs.push(directory);
-      } else {
-        activeDirs.push(directory);
-      }
-    }
-    const dirsToVisit = [...activeDirs, ...deferredDirs];
-    const siblingBudget =
-      fairTopLevelSiblings && relativeDirectory === scopeRelative && activeDirs.length > 0
-        ? Math.max(
-            32,
-            Math.floor(
-              (Math.min(entryCeiling, MAX_WALK_ENTRIES) - entries.length) / activeDirs.length,
-            ),
-          )
-        : null;
-    let activeSiblingsVisited = 0;
-    for (const directory of dirsToVisit) {
-      if (entries.length >= entryCeiling || entries.length >= MAX_WALK_ENTRIES) {
+      if (entries.length >= MAX_WALK_ENTRIES) {
         truncated = true;
-        return;
+        return pending;
       }
       entries.push({ path: directory.relative, kind: "directory" });
       if (!directory.descend) continue;
-      let childCeiling = entryCeiling;
-      if (siblingBudget !== null && activeDirs.includes(directory)) {
-        activeSiblingsVisited += 1;
-        const remainingActive = activeDirs.length - activeSiblingsVisited + 1;
-        const remainingSlots = Math.min(entryCeiling, MAX_WALK_ENTRIES) - entries.length;
-        childCeiling = Math.min(
-          entryCeiling,
-          entries.length +
-            Math.max(siblingBudget, Math.floor(remainingSlots / Math.max(1, remainingActive))),
-        );
-      }
-      yield* walk(
-        path.join(absoluteDirectory, directory.name),
-        directory.relative,
-        nextLayers,
-        childCeiling,
-      );
+      pending.push({
+        absolute: path.join(absoluteDirectory, directory.name),
+        relative: directory.relative,
+        layers: nextLayers,
+      });
     }
+    return pending;
   });
 
   const scopeAbsolute = path.join(rootAbsolute, scopeRelative);
   // Stack intermediate ancestor ignore files so scoped views match root walks.
   const startLayers = yield* loadAncestorIgnoreLayers(rootAbsolute, scopeRelative);
-  yield* walk(scopeAbsolute, scopeRelative, startLayers);
+  const queue: PendingDirectory[] = [
+    { absolute: scopeAbsolute, relative: scopeRelative, layers: startLayers },
+  ];
+  for (let cursor = 0; cursor < queue.length; cursor += 1) {
+    if (truncated) break;
+    const current = queue[cursor]!;
+    const pending = yield* scan(current.absolute, current.relative, current.layers);
+    queue.push(...pending);
+  }
   return { entries, truncated };
 });
 
@@ -1320,20 +1319,24 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
   if (scopeInfo === null) {
     return yield* invalidRequest(`Path '${input.path ?? "."}' does not exist in the workspace.`);
   }
+  const inlineCapBytes = yield* resolveCallerInlineCapBytes();
 
   if (scopeInfo.type === "File") {
     if (
       !fileMatchesGlob(scope.relative, input.glob) ||
       !(yield* isSingleFileEligibleForSearch(scope.root, scope.relative))
     ) {
-      return formatSearchResult({
-        totalHits: 0,
-        totalMatches: 0,
-        offset,
-        truncated: false,
-        countComplete: true,
-        hits: [],
-      });
+      return formatCappedSearchResult(
+        {
+          totalHits: 0,
+          totalMatches: 0,
+          offset,
+          truncated: false,
+          countComplete: true,
+          hits: [],
+        },
+        inlineCapBytes,
+      );
     }
 
     const language = languageOf(scope.relative);
@@ -1341,27 +1344,33 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     if (!oversized) {
       const bytes = yield* fileSystem.readFile(scope.target).pipe(Effect.orElseSucceed(() => null));
       if (bytes === null) {
-        return formatSearchResult({
-          totalHits: 0,
-          totalMatches: 0,
-          offset,
-          truncated: false,
-          countComplete: false,
-          hits: [],
-        });
-      }
-      if (bytes.byteLength > MAX_SEARCH_FILE_BYTES) {
-        oversized = true;
-      } else {
-        if (isBinaryBytes(bytes)) {
-          return formatSearchResult({
+        return formatCappedSearchResult(
+          {
             totalHits: 0,
             totalMatches: 0,
             offset,
             truncated: false,
             countComplete: false,
             hits: [],
-          });
+          },
+          inlineCapBytes,
+        );
+      }
+      if (bytes.byteLength > MAX_SEARCH_FILE_BYTES) {
+        oversized = true;
+      } else {
+        if (isBinaryBytes(bytes)) {
+          return formatCappedSearchResult(
+            {
+              totalHits: 0,
+              totalMatches: 0,
+              offset,
+              truncated: false,
+              countComplete: false,
+              hits: [],
+            },
+            inlineCapBytes,
+          );
         }
         const text = Buffer.from(bytes).toString("utf8");
         const found = searchFileLinesWindowed(
@@ -1379,15 +1388,18 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
         }));
         const hasMore = offset + shownHits.length < found.fileMatches;
         const nextCursor = hasMore ? String(offset + shownHits.length) : undefined;
-        return formatSearchResult({
-          totalHits: found.fileMatches,
-          totalMatches: found.fileMatches,
-          offset,
-          nextCursor,
-          truncated: hasMore,
-          countComplete: true,
-          hits: shownHits,
-        });
+        return formatCappedSearchResult(
+          {
+            totalHits: found.fileMatches,
+            totalMatches: found.fileMatches,
+            offset,
+            nextCursor,
+            truncated: hasMore,
+            countComplete: true,
+            hits: shownHits,
+          },
+          inlineCapBytes,
+        );
       }
     }
 
@@ -1422,25 +1434,31 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
         const totalMatches = mapped.scopedMatchCount;
         const hasMore = offset + hits.length < totalMatches;
         const nextCursor = hasMore ? String(offset + hits.length) : undefined;
-        return formatSearchResult({
-          totalHits: totalMatches,
-          totalMatches,
-          offset,
-          nextCursor,
-          truncated: hasMore || !countComplete,
-          countComplete,
-          hits,
-        });
+        return formatCappedSearchResult(
+          {
+            totalHits: totalMatches,
+            totalMatches,
+            offset,
+            nextCursor,
+            truncated: hasMore || !countComplete,
+            countComplete,
+            hits,
+          },
+          inlineCapBytes,
+        );
       }
     }
-    return formatSearchResult({
-      totalHits: 0,
-      totalMatches: 0,
-      offset,
-      truncated: false,
-      countComplete: false,
-      hits: [],
-    });
+    return formatCappedSearchResult(
+      {
+        totalHits: 0,
+        totalMatches: 0,
+        offset,
+        truncated: false,
+        countComplete: false,
+        hits: [],
+      },
+      inlineCapBytes,
+    );
   }
 
   const indexedUnderRelative = scope.relative;
@@ -1486,15 +1504,18 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
       const totalMatches = mapped.scopedMatchCount;
       const hasMore = offset + hits.length < totalMatches;
       const nextCursor = hasMore ? String(offset + hits.length) : undefined;
-      return formatSearchResult({
-        totalHits: totalMatches,
-        totalMatches,
-        offset,
-        nextCursor,
-        truncated: hasMore,
-        countComplete: true,
-        hits,
-      });
+      return formatCappedSearchResult(
+        {
+          totalHits: totalMatches,
+          totalMatches,
+          offset,
+          nextCursor,
+          truncated: hasMore,
+          countComplete: true,
+          hits,
+        },
+        inlineCapBytes,
+      );
     }
   }
   const walked = yield* searchWorkspaceByWalk({
@@ -1505,7 +1526,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     offset,
     hitCap,
   });
-  return formatSearchResult(walked);
+  return formatCappedSearchResult(walked, inlineCapBytes);
 });
 
 const KEYWORDS_TS = new Set([
@@ -2073,7 +2094,7 @@ const handlers = {
             `Path '${input.path ?? "."}' is not a directory in the workspace.`,
           );
         }
-        // A root walk fair-shares its budget and stops before later directories.
+        // A root walk emits breadth-first but still stops at the entry budget.
         // A requested path walks that directory on its own budget.
         const walked =
           scope.relative === ""
@@ -2324,6 +2345,7 @@ const handlers = {
         if (!hasReads && !hasPath) {
           return yield* invalidRequest("Pass `path` or a non-empty `reads` array.");
         }
+        const inlineCapBytes = yield* resolveCallerInlineCapBytes();
 
         if (!hasReads) {
           const singlePath = input.path!;
@@ -2347,7 +2369,7 @@ const handlers = {
           }
           const lines = splitSourceLines(Buffer.from(bytes).toString("utf8"));
           const range = normalizeReadRange(input, lines.length);
-          return formatReadBlock({
+          const blockInput: FormatReadBlockInput = {
             path: scope.relative,
             language: languageOf(scope.relative),
             sizeBytes: bytes.byteLength,
@@ -2356,7 +2378,10 @@ const handlers = {
             totalLines: lines.length,
             truncated: range.truncated,
             lines: lines.slice(range.startIndex, range.endIndex),
-          });
+          };
+          return inlineCapBytes === undefined
+            ? formatReadBlock(blockInput)
+            : fitReadBlockToByteCap(blockInput, inlineCapBytes);
         }
 
         const slices = input.reads;
@@ -2375,6 +2400,7 @@ const handlers = {
         >();
         let aggregateSourceBytes = 0;
         let aggregateOutputBytes = 0;
+        const blockInputs: FormatReadBlockInput[] = [];
         const blocks: string[] = [];
 
         for (let index = 0; index < slices.length; index += 1) {
@@ -2425,7 +2451,7 @@ const handlers = {
           }
 
           const range = normalizeReadRange(slice, loaded.lines.length);
-          const block = formatReadBlock({
+          const blockInput: FormatReadBlockInput = {
             path: scope.relative,
             language: languageOf(scope.relative),
             sizeBytes: loaded.sizeBytes,
@@ -2434,7 +2460,12 @@ const handlers = {
             totalLines: loaded.lines.length,
             truncated: range.truncated,
             lines: loaded.lines.slice(range.startIndex, range.endIndex),
-          });
+          };
+          if (inlineCapBytes !== undefined) {
+            blockInputs.push(blockInput);
+            continue;
+          }
+          const block = formatReadBlock(blockInput);
           const addedBytes = Buffer.byteLength(block, "utf8") + (blocks.length > 0 ? 2 : 0);
           if (aggregateOutputBytes + addedBytes > MAX_BATCH_READ_OUTPUT_BYTES) {
             return yield* invalidRequest(
@@ -2445,7 +2476,9 @@ const handlers = {
           blocks.push(block);
         }
 
-        return blocks.join("\n\n");
+        return inlineCapBytes === undefined
+          ? blocks.join("\n\n")
+          : formatCappedReadBlocks(blockInputs, inlineCapBytes);
       }),
   ),
   ec_ws_replace: McpToolAccess.actsAsCaller(

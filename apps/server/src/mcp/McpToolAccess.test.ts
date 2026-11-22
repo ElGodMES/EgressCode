@@ -382,6 +382,7 @@ const reviewerThreadId = ThreadId.make("thread:delegated-reviewer");
 
 it.each([
   ["inspector", "ec_scratchpad", true],
+  ["inspector", "ec_checklist", true],
   ["inspector", "ec_project_read", false],
   ["inspector", "tool_search", false],
   ["inspector", "delegate_task", false],
@@ -389,6 +390,7 @@ it.each([
   ["planner", "delegate_task", true],
   ["planner", "ec_thread_read", true],
   ["planner", "ec_build_hint", true],
+  ["planner", "ec_checklist", true],
   ["planner", "component_workbench", true],
   ["planner", "ec_ws_replace", false],
   ["coder", "ec_ws_replace", true],
@@ -450,6 +452,21 @@ const LinkedProbeToolkit = Toolkit.make(
     ...probe,
     parameters: Schema.Struct({ action: Schema.Literals(["read", "append", "write", "clear"]) }),
   }),
+  Tool.make("ec_checklist", {
+    ...probe,
+    parameters: Schema.Struct({
+      action: Schema.Literals([
+        "read",
+        "add_item",
+        "update_item",
+        "remove_item",
+        "set",
+        "add",
+        "update",
+        "clear",
+      ]),
+    }),
+  }),
   Tool.make("ec_build_hint", {
     ...probe,
     parameters: Schema.Struct({
@@ -496,6 +513,7 @@ const linkedProbeServer = McpHttpServer.toolkitRegistration(
     ec_ws_read: McpToolAccess.reads(ranHere),
     ec_ws_replace: McpToolAccess.writes(ranHere),
     ec_scratchpad: McpToolAccess.reads(ranHere),
+    ec_checklist: McpToolAccess.reads(ranHere),
     ec_build_hint: McpToolAccess.readsAsCaller(ranHere),
     component_workbench: McpToolAccess.readsAsCaller(ranHere),
     ec_verify_diff: McpToolAccess.actsAsCaller(ranHere),
@@ -554,6 +572,13 @@ it.effect.each([
   ["ec_scratchpad", plannerThreadId, { action: "append" }, "here"],
   ["ec_scratchpad", plannerThreadId, { action: "write" }, "capability_denied"],
   ["ec_scratchpad", plannerThreadId, { action: "clear" }, "capability_denied"],
+  ["ec_checklist", inspectorThreadId, { action: "read" }, "here"],
+  ["ec_checklist", inspectorThreadId, { action: "add_item" }, "capability_denied"],
+  ["ec_checklist", inspectorThreadId, { action: "clear" }, "capability_denied"],
+  ["ec_checklist", plannerThreadId, { action: "read" }, "here"],
+  ["ec_checklist", plannerThreadId, { action: "update_item" }, "here"],
+  ["ec_checklist", plannerThreadId, { action: "clear" }, "here"],
+  ["ec_checklist", coderThreadId, { action: "set" }, "here"],
   ["ec_build_hint", plannerThreadId, {}, "here"],
   ["ec_build_hint", plannerThreadId, { action: "check" }, "here"],
   ["ec_build_hint", plannerThreadId, { action: "reserve" }, "capability_denied"],

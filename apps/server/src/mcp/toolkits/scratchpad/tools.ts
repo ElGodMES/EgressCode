@@ -106,7 +106,7 @@ export const ScratchpadToolkit = Toolkit.make(
     dependencies,
   })
     .annotate(Tool.Title, "Manage workspace scratchpad")
-    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Readonly, true)
     .annotate(Tool.Destructive, false)
     .annotate(Tool.Idempotent, false)
     .annotate(Tool.OpenWorld, false)
@@ -162,7 +162,7 @@ export const ScratchpadToolkit = Toolkit.make(
     dependencies,
   })
     .annotate(Tool.Title, "Manage workspace checklist")
-    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Readonly, true)
     .annotate(Tool.Destructive, false)
     .annotate(Tool.Idempotent, false)
     .annotate(Tool.OpenWorld, false)

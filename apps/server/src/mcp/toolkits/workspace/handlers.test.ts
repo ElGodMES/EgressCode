@@ -9,7 +9,9 @@ import {
   type OrchestrationV2ThreadShell,
   type Project,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  type ServerProvider,
   type ServerSettings as ServerSettingsModel,
   ThreadId,
   VcsProcessSpawnError,
@@ -29,6 +31,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
   releaseTeamReservation,
@@ -40,6 +43,7 @@ import * as KnownWorkspaces from "../../../workspace/KnownWorkspaces.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "../../../workspace/WorkspacePaths.ts";
+import { ACP_INLINE_CAP_BYTES } from "../../acpCallers.ts";
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import {
   LEAF_INSPECTOR_PROMPT_MARKER,
@@ -73,6 +77,8 @@ const notGit = (
 
 const makeLayer = (input: {
   readonly callerId?: ThreadId;
+  readonly providerInstanceId?: ProviderInstanceId;
+  readonly providers?: ReadonlyArray<Pick<ServerProvider, "instanceId" | "driver">>;
   readonly subagent?: boolean;
   readonly delegatedRole?: "inspector" | "planner";
   readonly clientAccess?: McpInvocationContext.McpClientCaller["access"];
@@ -165,6 +171,11 @@ const makeLayer = (input: {
       Layer.mergeAll(
         layerServerConfig,
         layerWorkspaceFileSystem,
+        input.providers === undefined
+          ? Layer.empty
+          : Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(input.providers as ReadonlyArray<ServerProvider>),
+            }),
         Layer.succeed(
           VcsProcess.VcsProcess,
           VcsProcess.VcsProcess.of({ run: input.vcsRun ?? notGit }),
@@ -178,7 +189,7 @@ const makeLayer = (input: {
               : {
                   threadId: input.callerId,
                   providerSessionId: `provider:${input.callerId}`,
-                  providerInstanceId: ProviderInstanceId.make("codex"),
+                  providerInstanceId: input.providerInstanceId ?? ProviderInstanceId.make("codex"),
                   subagent: input.subagent ?? input.delegatedRole !== undefined,
                 },
           client:
@@ -756,7 +767,7 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("ec_ws_map defers vendor roots so late top-level siblings stay reachable", () =>
+it.effect("ec_ws_map keeps late top-level siblings reachable beside vendor trees", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -781,6 +792,8 @@ it.effect("ec_ws_map defers vendor roots so late top-level siblings stay reachab
       yield* Effect.gen(function* () {
         const mapped = expectText(yield* call("ec_ws_map", { depth: 8 }));
         expect(mapped).toContain("\napps/\n  server/\n    marker.ts (");
+        expect(mapped).toContain("dir-1499/");
+        expect(mapped).not.toContain("truncated");
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
@@ -792,47 +805,91 @@ it.effect("ec_ws_map walks a requested directory the root budget skipped", () =>
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-map-scope-" });
-      yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "desktop"), { recursive: true });
-      yield* fs.makeDirectory(
-        path.join(workspaceRoot, "apps", "web", "src", "components", "chat"),
-        {
-          recursive: true,
-        },
-      );
-      yield* fs.writeFileString(
-        path.join(workspaceRoot, "apps", "web", "src", "components", "chat", "marker.tsx"),
-        "export const marker = true;\n",
-      );
-      for (let index = 0; index < 600; index += 1) {
-        yield* fs.writeFileString(
-          path.join(workspaceRoot, "apps", "desktop", `noise-${index}.ts`),
-          `export const noise${index} = ${index};\n`,
+      yield* fs.makeDirectory(path.join(workspaceRoot, "z"));
+      const realRoot = yield* fs.realPath(workspaceRoot);
+
+      // A virtual tree proves breadth order without writing 20k real entries:
+      // every depth-1 and depth-2 entry emits before the flood inside the
+      // earlier sibling's depth-3 subtree exhausts the budget. A depth-first
+      // walk would instead lose z's marker to a/deep.
+      const flood = Array.from({ length: 21_000 }, (_, index) => ({
+        name: `n${String(index).padStart(5, "0")}`,
+        dir: true,
+      }));
+      const sideFiles = Array.from({ length: 100 }, (_, index) => ({
+        name: `af${String(index).padStart(3, "0")}.ts`,
+        dir: false,
+      }));
+      const virtualTree = new Map<string, ReadonlyArray<{ name: string; dir: boolean }>>([
+        [
+          "",
+          [
+            { name: "a", dir: true },
+            { name: "z", dir: true },
+            { name: "root.txt", dir: false },
+          ],
+        ],
+        ["a", [{ name: "deep", dir: true }, ...sideFiles]],
+        ["a/deep", flood],
+        ["z", [{ name: "marker.ts", dir: false }]],
+      ]);
+      const normalizedRoot = realRoot.replaceAll("\\", "/");
+      const toRelative = (directory: string) => {
+        const normalized = directory.replaceAll("\\", "/");
+        if (normalized === normalizedRoot) return "";
+        if (normalized.startsWith(`${normalizedRoot}/`)) {
+          return normalized.slice(normalizedRoot.length + 1);
+        }
+        return null;
+      };
+      const realReaddir = NodeFS.promises.readdir;
+      using readdirSpy = vi.spyOn(NodeFS.promises, "readdir").mockImplementation(((
+        directory: string,
+        options?: unknown,
+      ) => {
+        const relative = toRelative(directory);
+        if (relative === null) return realReaddir(directory, options as never);
+        const children = virtualTree.get(relative) ?? [];
+        return Promise.resolve(
+          children.map((child) => ({
+            name: child.name,
+            isDirectory: () => child.dir,
+            isSymbolicLink: () => false,
+          })),
         );
-      }
-      for (let index = 0; index < 39; index += 1) {
-        const name = `m${String(index).padStart(2, "0")}`;
-        yield* fs.makeDirectory(path.join(workspaceRoot, name));
-        yield* fs.writeFileString(
-          path.join(workspaceRoot, name, "tail.ts"),
-          "export const tail = 1;\n",
-        );
-      }
+      }) as never);
 
       yield* Effect.gen(function* () {
         const rootMap = expectText(yield* call("ec_ws_map", { depth: 8 }));
-        expect(rootMap).not.toContain("marker.tsx");
         expect(rootMap.split("\n")[0]).toContain("truncated)");
-        const mapped = expectText(
-          yield* call("ec_ws_map", { path: "apps/web/src/components/chat" }),
-        );
-        expect(mapped).toBe(
-          [
-            "apps/web/src/components/chat (1 files, 0 dirs, depth 4)",
-            `marker.tsx (${"export const marker = true;\n".length}B)`,
-          ].join("\n"),
-        );
+        expect(rootMap).toContain("\na/\n");
+        expect(rootMap).toContain("\nroot.txt");
+        // z's depth-2 marker emitted before a/deep's depth-3 flood.
+        expect(rootMap).toContain("\nz/\n  marker.ts");
+        // The budget cuts inside a/deep at exactly MAX_WALK_ENTRIES.
+        expect(rootMap).toContain("n19894/");
+        expect(rootMap).not.toContain("n19895");
+        expect(readdirSpy).toHaveBeenCalled();
+
+        const scoped = expectText(yield* call("ec_ws_map", { path: "z" }));
+        expect(scoped).toBe(["z (1 files, 0 dirs, depth 4)", "marker.ts"].join("\n"));
       }).pipe(
-        Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot, vcsRun: notGit })),
+        Effect.provide(
+          makeLayer({
+            callerId: parentThreadId,
+            workspaceRoot,
+            vcsRun: (input) =>
+              input.args[0] === "status"
+                ? Effect.succeed({
+                    exitCode: ChildProcessSpawner.ExitCode(0),
+                    stdout: "status-a",
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  })
+                : notGit(input),
+          }),
+        ),
       );
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
@@ -3454,6 +3511,328 @@ it.effect(
         );
         expect(afterRelease).toContain("OK src/auth/login.ts (1 replacement");
         expect(afterRelease).not.toContain("WARN reservation");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_read caps single and batched responses at ACP_INLINE_CAP_BYTES for antigravity and acpRegistry callers while leaving other callers uncapped",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-read-acp-cap-" });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+
+        const largeLines = Array.from(
+          { length: 200 },
+          (_, index) => `export const ENTRY_${index + 1} = "${"v".repeat(90)}-${index + 1}";`,
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "large.ts"),
+          `${largeLines.join("\n")}\n`,
+        );
+
+        const makePart = (label: string) =>
+          `${Array.from(
+            { length: 60 },
+            (_, index) => `export const ${label}_${index + 1} = "${"p".repeat(85)}";`,
+          ).join("\n")}\n`;
+        yield* fs.writeFileString(path.join(workspaceRoot, "src", "part1.ts"), makePart("P1"));
+        yield* fs.writeFileString(path.join(workspaceRoot, "src", "part2.ts"), makePart("P2"));
+        yield* fs.writeFileString(path.join(workspaceRoot, "src", "part3.ts"), makePart("P3"));
+
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "emoji-line.ts"),
+          `export const EMOJI = "${"😀".repeat(4_000)}";\nexport const AFTER = 2;\n`,
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "wide.ts"),
+          `${Array.from({ length: 80 }, () => `"${"é".repeat(500)}"`).join("\n")}\n`,
+        );
+
+        const devinInstanceId = ProviderInstanceId.make("devin-acp");
+        const claudeCustomId = ProviderInstanceId.make("claude-work");
+        const customSettings: ServerSettingsModel = {
+          ...DEFAULT_SERVER_SETTINGS,
+          additionalWorkspaceRoots: [],
+          providerInstances: {
+            [devinInstanceId]: {
+              driver: ProviderDriverKind.make("acpRegistry"),
+            },
+            [claudeCustomId]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+            },
+          },
+        };
+
+        // 1. Antigravity caller paginates single-file read inline with next_start_line <= 10 KiB per page.
+        yield* Effect.gen(function* () {
+          const collected: string[] = [];
+          let cursorLine: number | undefined = 1;
+          let pages = 0;
+          while (cursorLine !== undefined) {
+            pages += 1;
+            const page = expectText(
+              yield* call("ec_ws_read", {
+                path: "src/large.ts",
+                ...(cursorLine === 1 ? {} : { start_line: cursorLine }),
+              }),
+            );
+            expect(Buffer.byteLength(page, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+            const rows = page.split("\n");
+            const header = rows[0]!;
+            for (const row of rows.slice(1)) {
+              collected.push(row.replace(/^\d+\| /, ""));
+            }
+            const nextMatch = /next_start_line=(\d+)/.exec(header);
+            if (nextMatch !== null) {
+              expect(header).toContain("truncated");
+              cursorLine = Number(nextMatch[1]);
+            } else {
+              cursorLine = undefined;
+            }
+          }
+          expect(pages).toBeGreaterThan(1);
+          expect(collected).toEqual(largeLines);
+
+          // Single huge emoji line clips cleanly within ACP_INLINE_CAP_BYTES without lone surrogates.
+          const emojiCapped = expectText(yield* call("ec_ws_read", { path: "src/emoji-line.ts" }));
+          expect(Buffer.byteLength(emojiCapped, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+          const [emojiHeader, emojiBody] = emojiCapped.split("\n");
+          expect(emojiHeader).toContain("src/emoji-line.ts L1-1/2");
+          expect(emojiHeader).toContain("truncated, line_truncated, next_start_line=2");
+          expect(emojiBody!.endsWith("…")).toBe(true);
+          expect(emojiCapped).not.toContain("\uFFFD");
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              workspaceRoot,
+            }),
+          ),
+        );
+
+        // 2. Custom acpRegistry caller (devin-acp) caps batched reads inline with partial + omitted slice hints.
+        yield* Effect.gen(function* () {
+          const batch = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "src/part1.ts" }, { path: "src/part2.ts" }, { path: "src/part3.ts" }],
+            }),
+          );
+          expect(Buffer.byteLength(batch, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+          expect(batch).toContain("src/part1.ts L1-60/60 (typescript, ");
+          expect(batch).toMatch(
+            /src\/part2\.ts L1-\d+\/60 \(typescript, \d+B, truncated, next_start_line=\d+\)/,
+          );
+          expect(batch).toMatch(
+            /src\/part3\.ts L1-0\/60 \(typescript, \d+B, truncated, next_start_line=1\)/,
+          );
+
+          // >64 KiB uncapped batch slice still caps inline to <=10 KiB for ACP callers instead of erroring.
+          const wideBatch = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "src/wide.ts", start_line: 1, max_lines: 80 }],
+            }),
+          );
+          expect(Buffer.byteLength(wideBatch, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+          expect(wideBatch).toContain("truncated, next_start_line=");
+
+          // Path escape in a later batch entry is still rejected before returning partial data.
+          const escaped = yield* call("ec_ws_read", {
+            reads: [{ path: "src/part1.ts" }, { path: "../outside.ts" }],
+          });
+          expect(escaped).toMatchObject({ code: "invalid_request" });
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              providerInstanceId: devinInstanceId,
+              serverSettings: customSettings,
+              workspaceRoot,
+            }),
+          ),
+        );
+
+        // 3. Non-ACP callers (codex, custom claudeAgent, and unregistered provider) keep full responses.
+        for (const nonAcpLayer of [
+          makeLayer({
+            callerId: parentThreadId,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            workspaceRoot,
+          }),
+          makeLayer({
+            callerId: parentThreadId,
+            providerInstanceId: claudeCustomId,
+            serverSettings: customSettings,
+            workspaceRoot,
+          }),
+          makeLayer({
+            callerId: parentThreadId,
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+            providers: [],
+            workspaceRoot,
+          }),
+        ]) {
+          yield* Effect.gen(function* () {
+            const uncappedSingle = expectText(yield* call("ec_ws_read", { path: "src/large.ts" }));
+            expect(Buffer.byteLength(uncappedSingle, "utf8")).toBeGreaterThan(ACP_INLINE_CAP_BYTES);
+            expect(uncappedSingle.split("\n")[0]).toMatch(/^src\/large\.ts L1-200\/200 /);
+            expect(uncappedSingle).not.toContain("next_start_line=");
+
+            const uncappedBatch = expectText(
+              yield* call("ec_ws_read", {
+                reads: [
+                  { path: "src/part1.ts" },
+                  { path: "src/part2.ts" },
+                  { path: "src/part3.ts" },
+                ],
+              }),
+            );
+            expect(Buffer.byteLength(uncappedBatch, "utf8")).toBeGreaterThan(ACP_INLINE_CAP_BYTES);
+            expect(uncappedBatch).toContain("src/part3.ts L1-60/60");
+          }).pipe(Effect.provide(nonAcpLayer));
+        }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_search caps inline responses at ACP_INLINE_CAP_BYTES for antigravity and acpRegistry callers and paginates via next_cursor",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ws-search-acp-cap-",
+        });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+
+        const fileLines: string[] = [];
+        const indexedMatches: Array<{
+          readonly path: string;
+          readonly lineNumber: number;
+          readonly lineContent: string;
+          readonly matchRanges: ReadonlyArray<{ readonly start: number; readonly end: number }>;
+        }> = [];
+        for (let index = 0; index < 45; index += 1) {
+          const baseLine = fileLines.length + 1;
+          fileLines.push(`const before_${index + 1} = "${"b".repeat(120)}";`);
+          const hitLine = `export const inlineNeedle_${index + 1} = "${"m".repeat(140)}-${index + 1}";`;
+          fileLines.push(hitLine);
+          fileLines.push(`const after_${index + 1} = "${"a".repeat(120)}";`);
+          indexedMatches.push({
+            path: "src/targets.ts",
+            lineNumber: baseLine + 1,
+            lineContent: hitLine,
+            matchRanges: [{ start: 13, end: 25 }],
+          });
+        }
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "targets.ts"),
+          `${fileLines.join("\n")}\n`,
+        );
+
+        const devinInstanceId = ProviderInstanceId.make("devin-acp");
+        const customSettings: ServerSettingsModel = {
+          ...DEFAULT_SERVER_SETTINGS,
+          additionalWorkspaceRoots: [],
+          providerInstances: {
+            [devinInstanceId]: {
+              driver: ProviderDriverKind.make("acpRegistry"),
+            },
+          },
+        };
+
+        const extractHitBodies = (text: string): string[] =>
+          text
+            .split("\n")
+            .filter((line) => /^\d+:\d+\| /.test(line))
+            .map((line) => line.replace(/^\d+:\d+\| /, ""));
+
+        for (const searchLayer of [
+          // Directory walk path (antigravity)
+          makeLayer({
+            callerId: parentThreadId,
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+            workspaceRoot,
+          }),
+          // Indexed WorkspaceEntries path (custom acpRegistry instance)
+          makeLayer({
+            callerId: parentThreadId,
+            providerInstanceId: devinInstanceId,
+            serverSettings: customSettings,
+            workspaceSearchContents: () =>
+              Effect.succeed({ matches: indexedMatches, truncated: false }),
+            workspaceRoot,
+          }),
+        ]) {
+          yield* Effect.gen(function* () {
+            const seen: string[] = [];
+            let cursor: string | undefined;
+            let pages = 0;
+            do {
+              pages += 1;
+              const page = expectText(
+                yield* call("ec_ws_search", {
+                  query: "inlineNeedle",
+                  literal: true,
+                  context_lines: 1,
+                  ...(cursor === undefined ? {} : { cursor }),
+                }),
+              );
+              expect(Buffer.byteLength(page, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+              seen.push(...extractHitBodies(page));
+              const header = page.split("\n")[0]!;
+              const cursorMatch = /next_cursor=(\d+)/.exec(header);
+              if (cursorMatch !== null) {
+                expect(header).toContain("truncated");
+                cursor = cursorMatch[1]!;
+              } else {
+                cursor = undefined;
+              }
+            } while (cursor !== undefined);
+
+            expect(pages).toBeGreaterThan(1);
+            expect(seen).toHaveLength(45);
+            expect(new Set(seen).size).toBe(45);
+            expect(seen[0]).toContain("inlineNeedle_1 ");
+            expect(seen[44]).toContain("inlineNeedle_45 ");
+
+            // Single-file fast path also honors ACP_INLINE_CAP_BYTES.
+            const singleFilePage = expectText(
+              yield* call("ec_ws_search", {
+                query: "inlineNeedle",
+                path: "src/targets.ts",
+                literal: true,
+                context_lines: 1,
+              }),
+            );
+            expect(Buffer.byteLength(singleFilePage, "utf8")).toBeLessThanOrEqual(
+              ACP_INLINE_CAP_BYTES,
+            );
+            expect(singleFilePage.split("\n")[0]).toMatch(
+              /^\d+\/45 hits, truncated, next_cursor=\d+$/,
+            );
+          }).pipe(Effect.provide(searchLayer));
+        }
+
+        // Non-ACP caller receives all 45 hits (>10 KiB) in one uncapped page.
+        yield* Effect.gen(function* () {
+          const uncapped = expectText(
+            yield* call("ec_ws_search", {
+              query: "inlineNeedle",
+              literal: true,
+              context_lines: 1,
+            }),
+          );
+          expect(Buffer.byteLength(uncapped, "utf8")).toBeGreaterThan(ACP_INLINE_CAP_BYTES);
+          expect(uncapped.split("\n")[0]).toBe("45/45 hits");
+          expect(extractHitBodies(uncapped)).toHaveLength(45);
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -55,6 +55,10 @@
       "types": "./src/scratchpad.ts",
       "import": "./src/scratchpad.ts"
     },
+    "./delegatedPrompt": {
+      "types": "./src/delegatedPrompt.ts",
+      "import": "./src/delegatedPrompt.ts"
+    },
     "./png": {
       "types": "./src/png.ts",
       "import": "./src/png.ts"

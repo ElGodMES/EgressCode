@@ -1,3 +1,12 @@
+import type {
+  OrchestrationV2ProviderTurn,
+  TurnTokenUsage,
+  UsageTokenTotals,
+} from "@egresscode/contracts";
+import {
+  acpPerTurnPromptUsage,
+  acpUsageFromUsageUpdate,
+} from "@egresscode/provider-acp/server/adapter";
 import { expandHomePath } from "@egresscode/provider-core/server/pathExpansion";
 import {
   parseTimestampMs,
@@ -32,6 +41,35 @@ function stepId(value: unknown): string {
   return text(value);
 }
 
+function normalizeDevinInputTotals(input: {
+  readonly inputTokens: number;
+  readonly cachedTokens: number;
+  readonly outputTokens: number;
+}): UsageTokenTotals {
+  return {
+    uncachedInputTokens: Math.max(0, input.inputTokens - input.cachedTokens),
+    cachedInputTokens: input.cachedTokens,
+    cacheCreationTokens: 0,
+    outputTokens: input.outputTokens,
+    reasoningTokens: 0,
+  };
+}
+
+/** Maps Devin's ACP `usage_update._meta` (`cognition.ai/*`, input includes cache reads) onto `TurnTokenUsage`. */
+export function normalizeDevinUsageUpdate(
+  update: Parameters<typeof acpUsageFromUsageUpdate>[0],
+  options?: {
+    readonly hasSubagents?: boolean;
+    readonly terminalStatus?: OrchestrationV2ProviderTurn["status"];
+  },
+): TurnTokenUsage {
+  return acpPerTurnPromptUsage(
+    acpUsageFromUsageUpdate(update),
+    options?.hasSubagents ?? false,
+    options?.terminalStatus ?? "completed",
+  );
+}
+
 // ATIF transcripts are whole-document JSON, one file per session; steps carrying
 // `metrics` are usage-bearing. Unknown fields are ignored so newer schema
 // versions still parse; a document without a session or steps is malformed.
@@ -52,15 +90,11 @@ const parseDevinTranscript = (source: string): readonly UsageRecord[] | null => 
     const step = object(entry);
     if (step.metrics === undefined) continue;
     const metrics = object(step.metrics);
-    const promptTokens = tokenCount(metrics.prompt_tokens);
-    const cachedTokens = tokenCount(metrics.cached_tokens);
-    const totals = {
-      uncachedInputTokens: Math.max(0, promptTokens - cachedTokens),
-      cachedInputTokens: cachedTokens,
-      cacheCreationTokens: 0,
+    const totals = normalizeDevinInputTotals({
+      inputTokens: tokenCount(metrics.prompt_tokens),
+      cachedTokens: tokenCount(metrics.cached_tokens),
       outputTokens: tokenCount(metrics.completion_tokens),
-      reasoningTokens: 0,
-    };
+    });
     if (totalTokens(totals) === 0) continue;
     const timestampMs = parseTimestampMs(step.timestamp);
     const model = text(step.model_name) || agentModel;

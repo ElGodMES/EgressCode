@@ -49,7 +49,10 @@ import { DocumentText } from "../provider/DocumentText.ts";
 import { EnvironmentThemeService } from "../environmentTheme.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 
+import { ACP_INLINE_CAP_BYTES } from "./acpCallers.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
+import * as McpToolAccess from "./McpToolAccess.ts";
+import * as McpToolExposure from "./McpToolExposure.ts";
 
 const toolHandlerServices = Layer.mergeAll(
   Layer.mock(AssetSigner)({}),
@@ -106,4 +109,109 @@ it.effect("has a presentation for every registered MCP tool", () =>
     const names = [...server.tools.map(({ tool }) => tool.name), "tool_search"];
     expect(names.filter((name) => !EC_MCP_TOOL_NAMES.has(name))).toEqual([]);
   }).pipe(Effect.provide(layerAdvertisedTools)),
+);
+
+const DEFERRED_NON_CORE_PREFIXES = ["pull_request_", "preview_", "ec_theme_"] as const;
+const DEFERRED_NON_CORE_EXACT = new Set([
+  "list_issues",
+  "read_issue",
+  "list_thread_issues",
+  "ci_logs",
+  "ci_rerun",
+  "ec_preview_list",
+  "ec_preview_close",
+  "component_workbench",
+]);
+
+const isDeferredNonCoreTool = (name: string) =>
+  DEFERRED_NON_CORE_EXACT.has(name) ||
+  DEFERRED_NON_CORE_PREFIXES.some((prefix) => name.startsWith(prefix));
+
+it.effect(
+  "trims eager tools/list for inspector, planner, and reviewer while keeping tool_search discovery",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const allTools = server.tools.map(({ tool }) => ({
+        name: tool.name,
+        description: tool.description ?? "",
+        inputSchema: tool.inputSchema,
+      }));
+
+      const eagerFor = (role: "inspector" | "planner" | "reviewer" | "coder" | undefined) =>
+        allTools.filter(
+          (tool) =>
+            McpToolAccess.isToolListedForDelegatedRole(role, tool.name) &&
+            McpToolAccess.isToolEagerlyListedForDelegatedRole(role, tool.name),
+        );
+
+      for (const role of ["inspector", "planner", "reviewer"] as const) {
+        const eagerNames = eagerFor(role).map((tool) => tool.name);
+        expect(eagerNames.filter(isDeferredNonCoreTool)).toEqual([]);
+      }
+
+      expect(
+        eagerFor("inspector")
+          .map((tool) => tool.name)
+          .sort(),
+      ).toEqual([...McpToolExposure.INSPECTOR_CORE_TOOLS].sort());
+      expect(
+        eagerFor("planner")
+          .map((tool) => tool.name)
+          .sort(),
+      ).toEqual([...McpToolExposure.PLANNER_CORE_TOOLS].sort());
+      expect(
+        eagerFor("reviewer")
+          .map((tool) => tool.name)
+          .sort(),
+      ).toEqual([...McpToolExposure.REVIEWER_CORE_TOOLS].sort());
+      expect(eagerFor("coder").length).toBe(allTools.length);
+      expect(eagerFor(undefined).length).toBe(allTools.length);
+
+      expect(Buffer.byteLength(JSON.stringify(eagerFor("inspector")), "utf8")).toBeLessThanOrEqual(
+        ACP_INLINE_CAP_BYTES,
+      );
+      expect(Buffer.byteLength(JSON.stringify(eagerFor("reviewer")), "utf8")).toBeLessThanOrEqual(
+        ACP_INLINE_CAP_BYTES,
+      );
+
+      let listChanges = 0;
+      const exposure = McpToolExposure.make(
+        () => allTools.map(({ name, description }) => ({ name, description })),
+        () =>
+          Effect.sync(() => {
+            listChanges += 1;
+          }),
+      );
+
+      expect(exposure.isListed("s-planner", "tool_search", "planner")).toBe(true);
+      expect(exposure.isListed("s-planner", "pull_request_read", "planner")).toBe(false);
+      expect(exposure.isListed("s-reviewer", "tool_search", "reviewer")).toBe(true);
+      expect(exposure.isListed("s-reviewer", "ec_verify_diff", "reviewer")).toBe(true);
+      expect(exposure.isListed("s-reviewer", "pull_request_read", "reviewer")).toBe(false);
+      expect(exposure.isListed("s-inspector", "tool_search", "inspector")).toBe(false);
+
+      yield* exposure.search("s-planner", "pull_request_read component_workbench preview_open");
+      expect(listChanges).toBe(1);
+      expect(
+        McpToolAccess.isToolListedForDelegatedRole("planner", "pull_request_read") &&
+          exposure.isListed("s-planner", "pull_request_read", "planner"),
+      ).toBe(true);
+      expect(
+        McpToolAccess.isToolListedForDelegatedRole("planner", "component_workbench") &&
+          exposure.isListed("s-planner", "component_workbench", "planner"),
+      ).toBe(true);
+      expect(
+        McpToolAccess.isToolListedForDelegatedRole("planner", "preview_open") &&
+          exposure.isListed("s-planner", "preview_open", "planner"),
+      ).toBe(false);
+
+      yield* exposure.search("s-reviewer", "pull_request_read ci_logs preview_open");
+      expect(exposure.isListed("s-reviewer", "pull_request_read", "reviewer")).toBe(true);
+      expect(exposure.isListed("s-reviewer", "ci_logs", "reviewer")).toBe(true);
+      expect(exposure.isListed("s-reviewer", "preview_open", "reviewer")).toBe(true);
+
+      yield* exposure.search("s-inspector", "pull_request_read");
+      expect(exposure.isListed("s-inspector", "pull_request_read", "inspector")).toBe(false);
+    }).pipe(Effect.provide(layerAdvertisedTools)),
 );

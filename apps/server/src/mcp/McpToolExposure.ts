@@ -1,7 +1,35 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 
+import type { DelegatedLineageRole } from "./delegatedRoleLineage.ts";
+
 export const TOOL_SEARCH = "tool_search";
+
+export const INSPECTOR_CORE_TOOLS: ReadonlySet<string> = new Set([
+  "ec_ws_map",
+  "ec_ws_search",
+  "ec_ws_symbols",
+  "ec_ws_read",
+  "ec_ws_recent",
+  "ec_lesson_read",
+  "ec_lesson_search",
+  "ec_scratchpad",
+  "ec_checklist",
+]);
+
+export const PLANNER_CORE_TOOLS: ReadonlySet<string> = new Set([
+  ...INSPECTOR_CORE_TOOLS,
+  "ec_lesson_add",
+  "ec_build_hint",
+  "delegate_task",
+  "task_status",
+]);
+
+export const REVIEWER_CORE_TOOLS: ReadonlySet<string> = new Set([
+  ...INSPECTOR_CORE_TOOLS,
+  "ec_lesson_add",
+  "ec_verify_diff",
+]);
 
 /** What a deferring client lists before it searches. Pi's extension declares the same three. */
 const DIRECT_TOOLS: ReadonlySet<string> = new Set([
@@ -23,6 +51,19 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   TOOL_SEARCH,
 ]);
 
+function isDirectToolForRole(role: DelegatedLineageRole | undefined, tool: string): boolean {
+  switch (role) {
+    case "inspector":
+      return INSPECTOR_CORE_TOOLS.has(tool);
+    case "planner":
+      return PLANNER_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
+    case "reviewer":
+      return REVIEWER_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
+    default:
+      return DIRECT_TOOLS.has(tool);
+  }
+}
+
 const MAX_RESULTS = 10;
 // Sessions that ended are never reported here, so keep only the newest.
 const MAX_SESSIONS = 256;
@@ -40,7 +81,11 @@ export class McpToolExposure extends Context.Service<
       providerSessionId: string,
       query: string,
     ) => Effect.Effect<ReadonlyArray<ListedTool>>;
-    readonly isListed: (providerSessionId: string, tool: string) => boolean;
+    readonly isListed: (
+      providerSessionId: string,
+      tool: string,
+      role?: DelegatedLineageRole,
+    ) => boolean;
   }
 >()("t3/mcp/McpToolExposure") {}
 
@@ -93,7 +138,8 @@ export const make = (
       }
       return found;
     }),
-    isListed: (providerSessionId, tool) =>
-      DIRECT_TOOLS.has(tool) || loaded.get(providerSessionId)?.has(tool) === true,
+    isListed: (providerSessionId, tool, role) =>
+      isDirectToolForRole(role, tool) ||
+      (role !== "inspector" && loaded.get(providerSessionId)?.has(tool) === true),
   });
 };

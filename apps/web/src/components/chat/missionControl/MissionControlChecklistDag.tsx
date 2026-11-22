@@ -190,7 +190,7 @@ function ChecklistDagItemRow({
 
           <span
             className={cn(
-              "block min-w-0 break-all",
+              "block min-w-0 break-words [overflow-wrap:anywhere]",
               item.status === "completed" && "text-foreground/80",
               item.status === "in_progress" && "font-medium text-foreground",
             )}
@@ -321,7 +321,7 @@ function ChecklistDagItemRow({
               {item.verifyCmd ? (
                 <div className="min-w-0 space-y-0.5">
                   <div className="font-medium text-muted-foreground">{gt("Verify command")}</div>
-                  <code className="block max-w-full font-mono text-2xs break-all whitespace-pre-wrap text-foreground">
+                  <code className="block max-w-full font-mono text-2xs break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-foreground">
                     {item.verifyCmd}
                   </code>
                 </div>

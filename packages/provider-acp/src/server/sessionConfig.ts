@@ -64,7 +64,18 @@ export function acpProviderOptionDescriptors(input: {
   const descriptors: Array<ProviderOptionDescriptor> = [];
   const seen = new Set<string>();
   const mirroredModeChoiceSets: Array<ReadonlySet<string>> = [];
-  let hasModeCategory = false;
+  const modeState = input.modeState;
+  const modeChoices = selectChoices(
+    (modeState?.availableModes ?? []).map((mode) => ({
+      value: mode.id,
+      name: mode.name,
+      description: mode.description,
+    })),
+  );
+  const modeChoiceIds = new Set(modeChoices.map((choice) => choice.id));
+  // A mode-category option replaces the synthesized descriptor only when it
+  // offers every advertised mode; a partial or unrelated one must not hide them.
+  let modeOptionCoversModes = false;
 
   for (const option of input.configOptions ?? []) {
     // Model and collaboration_mode choices use T3 model and interaction controls.
@@ -81,7 +92,6 @@ export function acpProviderOptionDescriptors(input: {
       ...(description ? { description } : {}),
     } as const;
     if (option.type === "boolean") {
-      if (option.category === "mode") hasModeCategory = true;
       descriptors.push({
         ...base,
         type: "boolean",
@@ -95,7 +105,11 @@ export function acpProviderOptionDescriptors(input: {
       seen.delete(id);
       continue;
     }
-    if (option.category === "mode") hasModeCategory = true;
+    if (option.category === "mode") {
+      const optionChoiceIds = new Set(choices.map((choice) => choice.id));
+      modeOptionCoversModes ||=
+        modeChoiceIds.size > 0 && modeChoices.every((choice) => optionChoiceIds.has(choice.id));
+    }
     const isThoughtLevel = isAcpThoughtLevelOption(option);
     if (isThoughtLevel) {
       mirroredModeChoiceSets.push(new Set(choices.map((choice) => choice.id)));
@@ -113,23 +127,16 @@ export function acpProviderOptionDescriptors(input: {
     if (descriptors.length === MAX_OPTION_DESCRIPTORS) return descriptors;
   }
 
-  const modeState = input.modeState;
-  if (modeState !== undefined && !hasModeCategory) {
-    const choices = selectChoices(
-      modeState.availableModes.map((mode) => ({
-        value: mode.id,
-        name: mode.name,
-        description: mode.description,
-      })),
-    );
+  if (modeState !== undefined && !modeOptionCoversModes) {
     const currentValue = choiceId(modeState.currentModeId);
     // Some agents duplicate modes in config options; show each control once.
     const duplicatesKnownModeDescriptor = mirroredModeChoiceSets.some(
       (choiceIds) =>
-        choiceIds.size === choices.length && choices.every((choice) => choiceIds.has(choice.id)),
+        choiceIds.size === modeChoices.length &&
+        modeChoices.every((choice) => choiceIds.has(choice.id)),
     );
     if (
-      choices.length > 1 &&
+      modeChoices.length > 1 &&
       !duplicatesKnownModeDescriptor &&
       !seen.has(ACP_SESSION_MODE_OPTION_ID)
     ) {
@@ -138,8 +145,8 @@ export function acpProviderOptionDescriptors(input: {
         label: "Mode",
         description: "Session mode advertised by the ACP agent.",
         type: "select",
-        options: choices,
-        ...(currentValue && choices.some((choice) => choice.id === currentValue)
+        options: modeChoices,
+        ...(currentValue && modeChoices.some((choice) => choice.id === currentValue)
           ? { currentValue }
           : {}),
       });

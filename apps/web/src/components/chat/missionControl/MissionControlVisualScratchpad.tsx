@@ -1,8 +1,10 @@
 import {
   filterScratchpadEntries,
   normalizeScratchpadEntries,
+  type ExtractedVisualSnapshot,
   type ParsedScratchpadDisplayEntry,
 } from "@egresscode/client-runtime/mission-control";
+import { scopeThreadRef } from "@egresscode/client-runtime/environment";
 import type {
   AssetResource,
   EnvironmentId,
@@ -23,6 +25,7 @@ import { useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { formatDayAwareTimestamp } from "~/timestampFormat";
+import ChatMarkdown from "../../ChatMarkdown";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
@@ -46,9 +49,37 @@ export interface MissionControlVisualScratchpadProps {
 }
 
 const SNAPSHOT_MARKER_STRIP_REGEX = /<!--\s*ec-snapshot:v1[^>]*-->/gu;
+const STANDALONE_MARKDOWN_IMAGE_LINE_REGEX =
+  /^[ \t]*!\[[^\]\r\n]*\]\(\s*(?:<(?<angled>[^>\r\n]+)>|(?<plain>[^)\r\n\s]+))[^)\r\n]*\)[ \t]*$/gmu;
 
-function stripSnapshotMarkers(text: string): string {
-  return text.replace(SNAPSHOT_MARKER_STRIP_REGEX, "").trim();
+function snapshotTargetSet(snapshots: ReadonlyArray<ExtractedVisualSnapshot>): Set<string> {
+  const targets = new Set<string>();
+  for (const snapshot of snapshots) {
+    if (snapshot.kind === "attachment") {
+      targets.add(`attachment:${snapshot.attachmentId}`.toLowerCase());
+    } else if (snapshot.kind === "workspace-file") {
+      targets.add(snapshot.path);
+    } else {
+      targets.add(snapshot.rawPath);
+    }
+  }
+  return targets;
+}
+
+function stripSnapshotMarkers(
+  text: string,
+  snapshots: ReadonlyArray<ExtractedVisualSnapshot>,
+): string {
+  const withoutMarkers = text.replace(SNAPSHOT_MARKER_STRIP_REGEX, "");
+  if (snapshots.length === 0) return withoutMarkers.trim();
+  const targets = snapshotTargetSet(snapshots);
+  return withoutMarkers
+    .replace(STANDALONE_MARKDOWN_IMAGE_LINE_REGEX, (line, angled?: string, plain?: string) => {
+      const raw = (angled ?? plain ?? "").trim();
+      if (raw.length === 0) return line;
+      return targets.has(raw) || targets.has(raw.toLowerCase()) ? "" : line;
+    })
+    .trim();
 }
 
 function ScratchpadEntryCard({
@@ -70,15 +101,17 @@ function ScratchpadEntryCard({
 }) {
   const gt = useGT();
   const [expanded, setExpanded] = useState(true);
-  const displayBody = stripSnapshotMarkers(entry.body || entry.text);
+  const displayBody = stripSnapshotMarkers(entry.body || entry.text, entry.snapshots);
   const formattedTime = entry.timestamp
     ? formatDayAwareTimestamp(entry.timestamp, timestampFormat)
     : "";
   const hasHeaderMeta = Boolean(entry.author || entry.heading || formattedTime);
+  const firstBodyLine = displayBody.split(/\r?\n/u)[0]?.trim().slice(0, 72);
   const previewTitle =
     entry.heading ??
-    displayBody.split(/\r?\n/u)[0]?.slice(0, 72) ??
-    gt("Note #{index}", { index: String(entry.index + 1) });
+    (firstBodyLine ||
+      entry.snapshots[0]?.title ||
+      gt("Note #{index}", { index: String(entry.index + 1) }));
 
   return (
     <article
@@ -128,9 +161,12 @@ function ScratchpadEntryCard({
       {expanded ? (
         <div className="mt-1.5 min-w-0 max-w-full space-y-2">
           {displayBody.length > 0 ? (
-            <div className="min-w-0 max-w-full text-2xs leading-relaxed whitespace-pre-wrap break-words text-muted-foreground">
-              {displayBody}
-            </div>
+            <ChatMarkdown
+              text={displayBody}
+              cwd={undefined}
+              threadRef={scopeThreadRef(environmentId, threadId)}
+              className="max-w-full text-xs leading-relaxed text-muted-foreground"
+            />
           ) : null}
 
           {entry.snapshots.length > 0 ? (
@@ -188,14 +224,21 @@ export function MissionControlVisualScratchpad({
   }
 
   const authors: Array<string> = [];
+  const seenAuthorKeys = new Set<string>();
   for (const entry of entries) {
-    if (entry.author && !authors.includes(entry.author)) {
+    if (!entry.author) continue;
+    const key = entry.author.toLowerCase();
+    if (!seenAuthorKeys.has(key)) {
+      seenAuthorKeys.add(key);
       authors.push(entry.author);
     }
   }
 
+  const selectedAuthorKey = selectedAuthor?.toLowerCase() ?? null;
   const activeAuthor =
-    selectedAuthor !== null && authors.includes(selectedAuthor) ? selectedAuthor : null;
+    selectedAuthorKey === null
+      ? null
+      : (authors.find((author) => author.toLowerCase() === selectedAuthorKey) ?? null);
   const hasActiveFilter = activeAuthor !== null || searchQuery.trim().length > 0;
   const filteredEntries = filterScratchpadEntries(entries, {
     author: activeAuthor,

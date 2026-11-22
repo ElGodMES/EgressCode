@@ -1853,9 +1853,12 @@ const layerDeferredListing = McpServer.visibility(
       if (!McpToolAccess.isToolListedForDelegatedRole(role, target)) return false;
       const providerSessionId = scope?.thread?.providerSessionId;
       if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
-        return target !== McpToolExposure.TOOL_SEARCH;
+        return (
+          target !== McpToolExposure.TOOL_SEARCH &&
+          McpToolAccess.isToolEagerlyListedForDelegatedRole(role, target)
+        );
       }
-      return exposure.isListed(providerSessionId, target);
+      return exposure.isListed(providerSessionId, target, role);
     });
   }),
   { global: true },

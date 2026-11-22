@@ -308,8 +308,8 @@ export function normalizeScratchpadEntries(
 }
 
 /**
- * Filters by exact author and a case-insensitive substring across entry text,
- * heading, and author. Empty filters return the input unchanged.
+ * Filters by author (case-insensitive) and a case-insensitive substring across entry
+ * text, heading, and author. Empty filters return the input unchanged.
  */
 export function filterScratchpadEntries(
   entries: ReadonlyArray<ParsedScratchpadDisplayEntry>,
@@ -318,11 +318,11 @@ export function filterScratchpadEntries(
     readonly query?: string | undefined;
   },
 ): ReadonlyArray<ParsedScratchpadDisplayEntry> {
-  const author = filter.author ?? null;
+  const author = filter.author?.toLowerCase() ?? null;
   const query = filter.query?.trim().toLowerCase() ?? "";
   if (author === null && query.length === 0) return entries;
   return entries.filter((entry) => {
-    if (author !== null && entry.author !== author) return false;
+    if (author !== null && entry.author?.toLowerCase() !== author) return false;
     if (query.length === 0) return true;
     const haystack = `${entry.text}\n${entry.heading ?? ""}\n${entry.author ?? ""}`.toLowerCase();
     return haystack.includes(query);

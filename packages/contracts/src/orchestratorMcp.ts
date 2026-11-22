@@ -148,6 +148,9 @@ export const OrchestratorMcpTaskRole = Schema.Literals([
 ]);
 export type OrchestratorMcpTaskRole = typeof OrchestratorMcpTaskRole.Type;
 
+export const OrchestratorMcpTaskTier = Schema.Literals(["routine", "complex"]);
+export type OrchestratorMcpTaskTier = typeof OrchestratorMcpTaskTier.Type;
+
 export const OrchestratorMcpDelegatedTaskStatus = Schema.Literals([
   "queued",
   "starting",
@@ -180,6 +183,9 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
+  tier: Schema.optional(OrchestratorMcpTaskTier).annotate({
+    description: "Role model tier ('routine' uses the role's routine model; explicit target wins).",
+  }),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
       description:

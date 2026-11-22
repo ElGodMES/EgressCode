@@ -165,6 +165,65 @@ describe("projectedSubagentsToRuntime workflow expansion", () => {
     ]);
     expect(untitled?.title).toBe(`${"a".repeat(76)}...`);
   });
+
+  it("infers delegated roles and strips leading [[egresscode:*]] markers from projected titles", () => {
+    const runtime = projectedSubagentsToRuntime([
+      subagent({
+        id: "inspector",
+        title: null,
+        status: "completed",
+        completedAt: at("2026-08-01T10:00:09.000Z"),
+        prompt:
+          "[[egresscode:leaf-inspector:v1]]\n\nAct as the Inspector leaf sub-agent for this task.\n\nFind MAX_WALK_ENTRIES",
+      }),
+      subagent({
+        id: "planner",
+        title: "[[egresscode:planner:v1]]\n\nPlan Mission Control sidebar polish",
+        status: "completed",
+        completedAt: at("2026-08-01T10:00:09.000Z"),
+        prompt:
+          "Ultrathink:\r\n[[egresscode:planner:v1]]\r\n\r\nAct as the planner sub-agent for this task.",
+      }),
+      subagent({
+        id: "coder",
+        title: "Coder run",
+        prompt: "Act as the implementation sub-agent for this task.\n\nShip fix.",
+      }),
+      subagent({
+        id: "reviewer",
+        title: "Reviewer run",
+        prompt: "Act as the review sub-agent for this task.\n\nAudit diff.",
+      }),
+      subagent({
+        id: "general",
+        title: "General run",
+        prompt: "Discuss [[egresscode:planner:v1]] in ordinary prose.",
+      }),
+      subagent({
+        id: "wf",
+        title: "Workflow run",
+        prompt: "Act as the planner sub-agent for this task.",
+        workflow: { phases: [], agents: [member()] },
+      }),
+    ]);
+
+    expect(runtime.find((entry) => entry.id === "inspector")).toMatchObject({
+      role: "inspector",
+      title: "Act as the Inspector leaf sub-agent for this task.\n\nFind MAX_WALK_ENTRIES",
+    });
+    expect(runtime.find((entry) => entry.id === "planner")).toMatchObject({
+      role: "planner",
+      title: "Plan Mission Control sidebar polish",
+    });
+    expect(runtime.find((entry) => entry.id === "coder")?.role).toBe("coder");
+    expect(runtime.find((entry) => entry.id === "reviewer")?.role).toBe("reviewer");
+    expect(runtime.find((entry) => entry.id === "general")).toMatchObject({
+      role: null,
+      title: "General run",
+    });
+    expect(runtime.find((entry) => entry.id === "wf")?.role).toBeNull();
+    expect(runtime.find((entry) => entry.id === "wf:agent:1")?.role).toBeNull();
+  });
 });
 
 describe("deriveWorkflowGroups over a dynamic workflow", () => {

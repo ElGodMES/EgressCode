@@ -14,6 +14,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderThreadNativeMetadata,
   type OrchestrationV2ProviderTurn,
+  type OrchestrationV2ProviderTurnTokenUsage,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
@@ -339,6 +340,85 @@ export function acpPerTurnPromptUsage(
     ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
     ...(cacheCreationTokens === undefined ? {} : { cacheCreationTokens }),
     ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+  };
+}
+
+function nonNegativeTokenCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : undefined;
+}
+
+function asMetadataRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** Reads per-turn token counters from `usage_update._meta`, including Devin's `cognition.ai/*` keys. */
+export function acpUsageFromUsageUpdate(update: {
+  readonly used: number;
+  readonly _meta?: unknown;
+}): EffectAcpSchema.Usage | undefined {
+  const meta = asMetadataRecord(update._meta);
+  if (meta === undefined) return undefined;
+  const nested = asMetadataRecord(meta.usage);
+  const pick = (key: string) =>
+    nonNegativeTokenCount(meta[`cognition.ai/${key}`]) ??
+    nonNegativeTokenCount(meta[key]) ??
+    nonNegativeTokenCount(nested?.[key]);
+  const inputTokens = pick("inputTokens");
+  const outputTokens = pick("outputTokens");
+  if (inputTokens === undefined || outputTokens === undefined) return undefined;
+  const cachedReadTokens = pick("cachedReadTokens");
+  const cachedWriteTokens = pick("cachedWriteTokens");
+  const thoughtTokens = pick("thoughtTokens");
+  if (
+    inputTokens === 0 &&
+    outputTokens === 0 &&
+    (cachedReadTokens ?? 0) === 0 &&
+    (cachedWriteTokens ?? 0) === 0 &&
+    (thoughtTokens ?? 0) === 0
+  ) {
+    return undefined;
+  }
+  const totalTokens =
+    pick("totalTokens") ?? (update.used > 0 ? update.used : inputTokens + outputTokens);
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    ...(cachedReadTokens === undefined ? {} : { cachedReadTokens }),
+    ...(cachedWriteTokens === undefined ? {} : { cachedWriteTokens }),
+    ...(thoughtTokens === undefined ? {} : { thoughtTokens }),
+  };
+}
+
+export function acpProviderTurnTokenUsage(
+  update: { readonly used: number; readonly size: number },
+  usage: EffectAcpSchema.Usage,
+  updatedAt: string,
+  geminiUsage = false,
+): OrchestrationV2ProviderTurnTokenUsage {
+  const inputTokens = geminiUsage
+    ? usage.inputTokens + (usage.cachedReadTokens ?? 0)
+    : usage.inputTokens;
+  const outputTokens = geminiUsage
+    ? usage.outputTokens + (usage.thoughtTokens ?? 0)
+    : usage.outputTokens;
+  const cachedInputTokens =
+    usage.cachedReadTokens == null ? undefined : Math.min(usage.cachedReadTokens, inputTokens);
+  const reasoningOutputTokens =
+    usage.thoughtTokens == null ? undefined : Math.min(usage.thoughtTokens, outputTokens);
+  const usedTokens = update.used > 0 ? update.used : inputTokens + outputTokens;
+  return {
+    usedTokens,
+    ...(update.size > 0 ? { maxTokens: update.size } : {}),
+    inputTokens,
+    ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+    outputTokens,
+    ...(reasoningOutputTokens === undefined ? {} : { reasoningOutputTokens }),
+    updatedAt,
   };
 }
 
@@ -1625,6 +1705,8 @@ interface ActiveAcpTurn {
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
   readonly promptStarted: Deferred.Deferred<void, never>;
   promptUsage: EffectAcpSchema.Usage | undefined;
+  readonly usageBySessionId: Map<string, EffectAcpSchema.Usage>;
+  tokenUsage: OrchestrationV2ProviderTurnTokenUsage | undefined;
   backgroundFinalizeGeneration: number;
   /** The agent's own id for this turn's prompt, from `forkFromTurn.nativeTurnId`. */
   nativePromptId: string | undefined;
@@ -5493,12 +5575,64 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               (event) => event._tag === "UsageUpdated" || event._tag === "SessionInfoUpdated",
             );
             if (stateEvent === undefined) return;
+            const now = yield* DateTime.now;
             if (stateEvent._tag === "UsageUpdated") {
+              const extractedUsage =
+                update.sessionUpdate === "usage_update"
+                  ? acpUsageFromUsageUpdate(update)
+                  : undefined;
+              const liveTurnUsage =
+                extractedUsage === undefined || update.sessionUpdate !== "usage_update"
+                  ? undefined
+                  : acpProviderTurnTokenUsage(
+                      update,
+                      extractedUsage,
+                      DateTime.formatIso(now),
+                      flavor.geminiPromptUsage,
+                    );
+              const snapshotUsage: ThreadTokenUsageSnapshot =
+                liveTurnUsage === undefined
+                  ? stateEvent.usage
+                  : {
+                      ...stateEvent.usage,
+                      usedTokens: liveTurnUsage.usedTokens,
+                      ...(liveTurnUsage.inputTokens === undefined
+                        ? {}
+                        : { inputTokens: liveTurnUsage.inputTokens }),
+                      ...(liveTurnUsage.cachedInputTokens === undefined
+                        ? {}
+                        : { cachedInputTokens: liveTurnUsage.cachedInputTokens }),
+                      ...(liveTurnUsage.outputTokens === undefined
+                        ? {}
+                        : { outputTokens: liveTurnUsage.outputTokens }),
+                      ...(liveTurnUsage.reasoningOutputTokens === undefined
+                        ? {}
+                        : { reasoningOutputTokens: liveTurnUsage.reasoningOutputTokens }),
+                    };
               yield* Ref.update(contextUsageBySessionId, (current) =>
-                new Map(current).set(notification.sessionId, stateEvent.usage),
+                new Map(current).set(notification.sessionId, snapshotUsage),
               );
               if (context?.nativeThreadId === notification.sessionId) {
-                context.contextUsage = stateEvent.usage;
+                context.contextUsage = snapshotUsage;
+              }
+              if (context !== null && !context.finalized && extractedUsage !== undefined) {
+                context.usageBySessionId.set(notification.sessionId, extractedUsage);
+                if (
+                  context.nativeThreadId === notification.sessionId &&
+                  liveTurnUsage !== undefined
+                ) {
+                  context.tokenUsage = liveTurnUsage;
+                  const runningTurn = providerTurnPayload(context, "running", null);
+                  yield* Ref.update(providerTurns, (current) =>
+                    new Map(current).set(String(runningTurn.id), runningTurn),
+                  );
+                  yield* emitProviderEvent({
+                    type: "provider_turn.updated",
+                    driver,
+                    threadId: context.input.threadId,
+                    providerTurn: runningTurn,
+                  });
+                }
               }
             } else {
               const metadata = yield* Ref.modify(nativeMetadataBySessionId, (current) => {
@@ -5516,7 +5650,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               notification.sessionId,
             );
             if (knownProviderThread !== undefined) {
-              const now = yield* DateTime.now;
               const providerThread: OrchestrationV2ProviderThread = {
                 ...knownProviderThread,
                 contextUsage:
@@ -8157,13 +8290,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           status,
           startedAt: context.startedAt,
           completedAt,
+          ...(context.tokenUsage === undefined ? {} : { tokenUsage: context.tokenUsage }),
           ...(status === "running" || status === "pending"
             ? {}
             : {
-                // The prompt tap only captures usage for flavors that declared
-                // per-turn counters, so undeclared agents stay unavailable here.
                 turnTokenUsage: acpPerTurnPromptUsage(
-                  context.promptUsage,
+                  context.promptUsage ?? context.usageBySessionId.get(context.nativeThreadId),
                   context.subagents.size > 0,
                   status,
                   flavor.geminiPromptUsage,
@@ -8345,6 +8477,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               },
             });
           }
+          context.promptUsage ??= context.usageBySessionId.get(context.nativeThreadId);
           const turn = providerTurnPayload(context, settledStatus, now);
           yield* Ref.update(providerTurns, (current) => {
             const updated = new Map(current);
@@ -8950,6 +9083,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
+              usageBySessionId: new Map(),
+              tokenUsage: undefined,
               backgroundFinalizeGeneration: 0,
               nativePromptId: undefined,
               lastProgressAt: 0,
@@ -9135,7 +9270,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               Effect.tap((result) =>
                 Effect.sync(() => {
                   if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
-                    context.promptUsage = result.usage ?? undefined;
+                    context.promptUsage = result.usage ?? context.promptUsage;
                   }
                 }).pipe(
                   Effect.andThen(

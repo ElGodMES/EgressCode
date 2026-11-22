@@ -58,7 +58,7 @@ it("infers a fallback role from the new task after skipping the sibling report",
 });
 
 describe("delegatedTaskModes leaf Inspector", () => {
-  it("marks leaf Inspector prompts and permits only read-only ec_scratchpad access", () => {
+  it("marks leaf Inspector prompts and permits only read-only ec_scratchpad and ec_checklist access", () => {
     const prompt = taskPrompt({ task: "Find MAX_WALK_ENTRIES", role: "inspector" });
     expect(prompt.startsWith(LEAF_INSPECTOR_PROMPT_MARKER)).toBe(true);
     expect(prompt).toBe(leafInspectorTaskPrompt("Find MAX_WALK_ENTRIES"));
@@ -66,9 +66,12 @@ describe("delegatedTaskModes leaf Inspector", () => {
     expect(prompt).toContain("delegate_task");
     expect(prompt).toContain("Do not delegate further");
     expect(prompt).toContain('ec_scratchpad (action: "read" only)');
-    expect(prompt).toContain('ec_scratchpad with action: "read" only');
+    expect(prompt).toContain('ec_checklist (action: "read" only)');
+    expect(prompt).toContain('ec_scratchpad or ec_checklist with action: "read" only');
     expect(prompt).toContain("ec_scratchpad (append/write/clear)");
-    expect(prompt).toContain("ec_checklist");
+    expect(prompt).toContain(
+      "ec_checklist (add_item/update_item/remove_item/set/add/update/clear)",
+    );
     expect(prompt).toContain("ec_lesson_add");
     expect(prompt).toContain("Do not edit files or start builds.");
     expect(prompt).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
@@ -198,6 +201,15 @@ it("marks Planner prompts and anchors both restricted role markers to the first 
   expect(isPlannerPrompt(planner)).toBe(true);
   expect(delegatedRoleFromPrompt(`Ultrathink:\r\n${planner}`)).toBe("planner");
   expect(planner).toContain('role: "inspector"');
+  expect(planner).toContain(
+    "PR, issue, CI, preview, theme, and workbench tools are omitted up front",
+  );
+  expect(planner).toContain("tool_search");
+  const inspector = taskPrompt({ task: "Find MAX_WALK_ENTRIES", role: "inspector" });
+  expect(inspector).toContain("your MCP tool list is trimmed to your core read surface");
+  expect(inspector).toContain(
+    "PR, issue, CI, preview, theme, and workbench MCP tools are omitted.",
+  );
   const worker = taskPrompt({
     task: `Discuss these markers:\n${PLANNER_PROMPT_MARKER}\n${LEAF_INSPECTOR_PROMPT_MARKER}`,
     role: "implementation",
@@ -210,6 +222,25 @@ it("marks Planner prompts and anchors both restricted role markers to the first 
     runtimeMode: "auto",
     interactionMode: "plan",
   });
+});
+
+it("shares delegated role normalization and leading marker stripping without touching mid-prompt prose", async () => {
+  const { normalizeDelegatedRole, promptStart, stripDelegatedPromptMarker } =
+    await import("@egresscode/shared/delegatedPrompt");
+  const inspector = taskPrompt({ task: "Find MAX_WALK_ENTRIES", role: "inspector" });
+  const planner = taskPrompt({ task: "Plan the work", role: "planner" });
+  expect(promptStart(`  Ultrathink:\r\n${planner}`)).toBe(planner);
+  expect(stripDelegatedPromptMarker(inspector).startsWith("Act as the Inspector")).toBe(true);
+  expect(
+    stripDelegatedPromptMarker(`Ultrathink:\n${planner}`).startsWith("Act as the planner"),
+  ).toBe(true);
+  const proseWithMarker = `Discuss ${PLANNER_PROMPT_MARKER} in prose`;
+  expect(stripDelegatedPromptMarker(proseWithMarker)).toBe(proseWithMarker);
+  expect(normalizeDelegatedRole(delegatedRoleFromPrompt(inspector))).toBe("inspector");
+  expect(normalizeDelegatedRole(delegatedRoleFromPrompt(planner))).toBe("planner");
+  expect(normalizeDelegatedRole("implementation")).toBe("coder");
+  expect(normalizeDelegatedRole("review")).toBe("reviewer");
+  expect(normalizeDelegatedRole("design")).toBe("designer");
 });
 
 it("injects configured or default operational briefs for implementation, review, design, planner, and custom inspector roles", () => {

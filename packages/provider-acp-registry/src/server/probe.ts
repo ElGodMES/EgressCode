@@ -8,6 +8,7 @@ import {
   type AcpRegistryProbeModel,
   type AcpRegistryUrlAuthAction,
   type ProviderInstanceId,
+  type ProviderOptionDescriptor,
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
 } from "@egresscode/contracts";
@@ -50,6 +51,8 @@ const COMMAND_ADVERTISEMENT_GRACE = "500 millis";
 // settle it in seconds, not milliseconds; commands arrive much sooner.
 const MODEL_ADVERTISEMENT_GRACE = "5 seconds";
 const PROBE_SESSION_DELETE_TIMEOUT = "5 seconds";
+// Bound per-model effort harvesting so the probe never starves normalization.
+const DEVIN_EFFORT_PROBE_BUDGET = "20 seconds";
 
 const boundedText = (value: string, maximumLength: number): string =>
   value.trim().slice(0, maximumLength);
@@ -211,10 +214,46 @@ export interface AcpRegistryLiveConfiguration {
   readonly modelsFromModelSelect?: boolean;
 }
 
+const sessionEffortOption = (
+  configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+): EffectAcpSchema.SessionConfigOption | undefined =>
+  configOptions.find((option) => option.category === "thought_level") ??
+  configOptions.find(isAcpThoughtLevelOption);
+
+const effortDescriptorFromOptions = (
+  configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+): ProviderOptionDescriptor | null => {
+  const option = sessionEffortOption(configOptions);
+  if (option === undefined) return null;
+  return acpProviderOptionDescriptors({ configOptions: [option], modeState: undefined })[0] ?? null;
+};
+
+// Devin scopes its effort option to the session's model and re-advertises each
+// model's own levels on a switch, so the probe walks the model select itself.
+// Models without a switch-time effort option record an explicit null.
+const harvestDevinModelReasoningEfforts = Effect.fn(
+  "AcpRegistryProbe.harvestDevinModelReasoningEfforts",
+)(function* (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+  configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+  harvested: Map<string, ProviderOptionDescriptor | null>,
+) {
+  const modelOption = findModelConfigOption(configOptions);
+  if (modelOption === undefined) return;
+  harvested.set(modelOption.currentValue, effortDescriptorFromOptions(configOptions));
+  for (const choice of flattenSelectChoices(modelOption.options)) {
+    if (harvested.has(choice.value)) continue;
+    const switched = yield* Effect.result(runtime.setConfigOption(modelOption.id, choice.value));
+    if (Result.isFailure(switched)) continue;
+    harvested.set(choice.value, effortDescriptorFromOptions(switched.success.configOptions));
+  }
+});
+
 export function normalizeAcpRegistryLiveConfiguration(
   configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
   modeState?: Parameters<typeof acpProviderOptionDescriptors>[0]["modeState"],
   modelState?: EffectAcpSchema.SessionModelState | null,
+  modelReasoningEfforts?: ReadonlyMap<string, ProviderOptionDescriptor | null>,
 ): AcpRegistryLiveConfiguration {
   const modelOption = findModelConfigOption(configOptions);
   const currentModelId =
@@ -235,14 +274,16 @@ export function normalizeAcpRegistryLiveConfiguration(
     currentModelId === undefined
       ? null
       : (boundedOpaqueValue(currentModelId, MAX_ID_LENGTH) ?? null);
-  const effortOption =
-    configOptions.find((option) => option.category === "thought_level") ??
-    configOptions.find(isAcpThoughtLevelOption);
+  const effortOption = sessionEffortOption(configOptions);
   const models = normalizeModels(candidates, boundedCurrentModelId).map((model) => {
-    const reasoningEffort = advertisedReasoningEffort(
-      effortOption,
-      modelState?.availableModels.find((info) => info.modelId === model.id)?._meta,
-    );
+    const harvested = modelReasoningEfforts?.get(model.id);
+    const reasoningEffort =
+      harvested !== undefined
+        ? harvested
+        : advertisedReasoningEffort(
+            effortOption,
+            modelState?.availableModels.find((info) => info.modelId === model.id)?._meta,
+          );
     return reasoningEffort === undefined ? model : { ...model, reasoningEffort };
   });
   const descriptors = acpProviderOptionDescriptors({ configOptions, modeState });
@@ -544,10 +585,21 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
       );
 
       // config_option_update replaces the full option set, so an empty notice is authoritative.
+      const settledConfigOptions =
+        (yield* Ref.get(configOptionsRef)) ?? (yield* runtime.getConfigOptions);
+      const harvestedEfforts = new Map<string, ProviderOptionDescriptor | null>();
+      if (input.settings.source !== "local" && input.settings.agentId === "devin") {
+        yield* harvestDevinModelReasoningEfforts(
+          runtime,
+          settledConfigOptions,
+          harvestedEfforts,
+        ).pipe(Effect.timeoutOption(DEVIN_EFFORT_PROBE_BUDGET));
+      }
       const liveConfiguration = normalizeAcpRegistryLiveConfiguration(
-        (yield* Ref.get(configOptionsRef)) ?? (yield* runtime.getConfigOptions),
+        settledConfigOptions,
         (yield* runtime.getModeState) ?? parseSessionModeState(started.sessionSetupResult),
         started.sessionSetupResult.models,
+        harvestedEfforts.size > 0 ? harvestedEfforts : undefined,
       );
 
       return {

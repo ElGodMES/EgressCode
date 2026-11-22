@@ -26,6 +26,7 @@ import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@egresscode/shared/nodeRuntime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -119,19 +120,87 @@ export function registerMistralVibeAcpExtensions(context: AcpAdapterV2ExtensionC
   );
 }
 
-export function acpRegistryPromptFailure(agentId: string, cause: unknown) {
+const DEVIN_USAGE_LIMIT_RE =
+  /\breached\b[\s\S]*?\b(?:rate|usage)\s+limit\b|\byour\s+limit\s+will\s+reset\s+in\b/i;
+const DEVIN_RESET_AT_UTC_RE = /\(at\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*UTC\)/i;
+const DEVIN_RESET_IN_RE = /\blimit\s+will\s+reset\s+in\s+(\d+)\s*(second|minute|hour|day)s?\b/i;
+
+function parseDevinUsageLimitResetAt(message: string, nowMs: number): string | undefined {
+  const relativeMatch = DEVIN_RESET_IN_RE.exec(message);
+  let relativeMs: number | undefined;
+  if (relativeMatch !== null) {
+    const amount = Number(relativeMatch[1]);
+    const unit = relativeMatch[2]!.toLowerCase();
+    const unitMs =
+      unit === "second"
+        ? 1_000
+        : unit === "minute"
+          ? 60_000
+          : unit === "hour"
+            ? 3_600_000
+            : 86_400_000;
+    if (Number.isFinite(amount) && amount > 0) {
+      relativeMs = nowMs + amount * unitMs;
+    }
+  }
+  const utcMatch = DEVIN_RESET_AT_UTC_RE.exec(message);
+  if (utcMatch !== null) {
+    const hours = Number(utcMatch[1]);
+    const minutes = Number(utcMatch[2]);
+    const seconds = utcMatch[3] === undefined ? 0 : Number(utcMatch[3]);
+    if (hours >= 0 && hours < 24 && minutes >= 0 && minutes < 60 && seconds >= 0 && seconds < 60) {
+      const nowUtc = DateTime.makeUnsafe(nowMs);
+      let atMs = DateTime.toEpochMillis(
+        DateTime.setPartsUtc(nowUtc, {
+          hour: hours,
+          minute: minutes,
+          second: seconds,
+          millisecond: 0,
+        }),
+      );
+      if (atMs + 5 * 60_000 < nowMs) {
+        atMs += 86_400_000;
+      }
+      // Minute-rounded "(at HH:MM UTC)" can land inside the current minute; keep resetAt > nowMs.
+      if (atMs <= nowMs) {
+        atMs = Math.max(atMs + 60_000, relativeMs ?? atMs + 60_000);
+      }
+      return DateTime.formatIso(DateTime.makeUnsafe(atMs));
+    }
+  }
+  return relativeMs === undefined ? undefined : DateTime.formatIso(DateTime.makeUnsafe(relativeMs));
+}
+
+export function acpRegistryPromptFailure(agentId: string, cause: unknown, nowMs?: number) {
+  if (isAcpRequestError(cause)) {
+    const detailText =
+      typeof cause.data === "string"
+        ? `${cause.errorMessage} ${cause.data}`
+        : typeof (cause.data as { readonly message?: unknown } | null)?.message === "string"
+          ? `${cause.errorMessage} ${(cause.data as { readonly message: string }).message}`
+          : cause.errorMessage;
+    const isDevinUsageLimit = agentId === "devin" && DEVIN_USAGE_LIMIT_RE.test(detailText);
+    const devinResetAt = isDevinUsageLimit
+      ? parseDevinUsageLimitResetAt(
+          detailText,
+          nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe()),
+        )
+      : undefined;
+    return makeProviderFailure({
+      cause,
+      message: cause.errorMessage,
+      code: String(cause.code),
+      class:
+        (agentId === "mistral-vibe" && cause.code === MISTRAL_VIBE_RATE_LIMITED) ||
+        isDevinUsageLimit
+          ? "usage_limit"
+          : "provider_error",
+      ...(devinResetAt === undefined ? {} : { resetAt: devinResetAt }),
+    });
+  }
   return makeProviderFailure({
     cause,
-    ...(isAcpRequestError(cause)
-      ? {
-          message: cause.errorMessage,
-          code: String(cause.code),
-          class:
-            agentId === "mistral-vibe" && cause.code === MISTRAL_VIBE_RATE_LIMITED
-              ? ("usage_limit" as const)
-              : ("provider_error" as const),
-        }
-      : { class: "provider_error" as const }),
+    class: "provider_error",
   });
 }
 
@@ -191,7 +260,12 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   const registryAgentId = options.settings.source === "local" ? "" : options.settings.agentId;
   const startupKey =
     options.settings.source === "local" ? `local:${options.instanceId}` : registryAgentId;
-  const isDevin = registryAgentId === "devin";
+  const isDevin =
+    registryAgentId === "devin" ||
+    (options.settings.source === "local" &&
+      /^devin(?:-cli)?(\.exe|\.cmd)?$/i.test(
+        options.settings.commandPath.split(/[\\/]/).pop() ?? "",
+      ));
   const isOmp =
     options.settings.source === "local" &&
     /^omp(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? "");
@@ -245,7 +319,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
       : AcpProviderCapabilitiesV2,
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
     compactViaAdvertisedCommand: true,
-    promptFailure: (cause) => acpRegistryPromptFailure(registryAgentId, cause),
+    promptFailure: (cause) => acpRegistryPromptFailure(isDevin ? "devin" : registryAgentId, cause),
     ...(registryAgentId === "factory-droid"
       ? { extractElicitationForm: extractDroidElicitationForm }
       : isOmp

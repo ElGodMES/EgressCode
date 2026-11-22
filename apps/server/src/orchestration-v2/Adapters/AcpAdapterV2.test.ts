@@ -77,16 +77,19 @@ import {
 } from "@egresscode/provider-grok/testing";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
+import { makeProviderReplayGate } from "@egresscode/provider-testing/replayGate";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 import type * as ProviderContinuationRequests from "@egresscode/provider-core/server/ProviderContinuationRequests";
 import {
   AcpProviderCapabilitiesV2,
   acpPerTurnPromptUsage,
+  acpProviderTurnTokenUsage,
   acpScopedNativeId,
   acpPostSettleContinuationOfferEvidence,
   acpPostSettleWakeEvidence,
   acpToolCallDiffPatch,
   acpToolCallSnippetEdit,
+  acpUsageFromUsageUpdate,
   makeAcpAdapterV2,
   type AcpAdapterV2ExtensionContext,
   type AcpAdapterV2Flavor,
@@ -316,6 +319,74 @@ describe("acpPerTurnPromptUsage", () => {
       usageStatus: "unavailable",
       hasSubagents: false,
     });
+  });
+
+  it("extracts usage_update _meta counters and normalizes live turn usage for standard and Gemini flavors", () => {
+    const devinSample = acpUsageFromUsageUpdate({
+      used: 1280,
+      _meta: {
+        "cognition.ai/inputTokens": 1200,
+        "cognition.ai/outputTokens": 80,
+        "cognition.ai/cachedReadTokens": 900,
+      },
+    });
+    assert.deepEqual(devinSample, {
+      inputTokens: 1200,
+      outputTokens: 80,
+      totalTokens: 1280,
+      cachedReadTokens: 900,
+    });
+    assert.deepEqual(
+      acpProviderTurnTokenUsage(
+        { used: 1280, size: 200_000 },
+        devinSample!,
+        "2026-11-22T00:00:00.000Z",
+      ),
+      {
+        usedTokens: 1280,
+        maxTokens: 200_000,
+        inputTokens: 1200,
+        cachedInputTokens: 900,
+        outputTokens: 80,
+        updatedAt: "2026-11-22T00:00:00.000Z",
+      },
+    );
+
+    const geminiSample = acpUsageFromUsageUpdate({
+      used: 0,
+      _meta: {
+        usage: {
+          inputTokens: 42,
+          outputTokens: 3,
+          cachedReadTokens: 24,
+          thoughtTokens: 9,
+        },
+      },
+    });
+    assert.deepEqual(geminiSample, {
+      inputTokens: 42,
+      outputTokens: 3,
+      totalTokens: 45,
+      cachedReadTokens: 24,
+      thoughtTokens: 9,
+    });
+    assert.deepEqual(
+      acpProviderTurnTokenUsage(
+        { used: 0, size: 0 },
+        geminiSample!,
+        "2026-11-22T00:00:01.000Z",
+        true,
+      ),
+      {
+        usedTokens: 78,
+        inputTokens: 66,
+        cachedInputTokens: 24,
+        outputTokens: 12,
+        reasoningOutputTokens: 9,
+        updatedAt: "2026-11-22T00:00:01.000Z",
+      },
+    );
+    assert.isUndefined(acpUsageFromUsageUpdate({ used: 100 }));
   });
 });
 
@@ -1713,6 +1784,246 @@ describe("AcpAdapterV2", () => {
         );
       }
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "streams mid-turn and final usage_update counters into live and final Antigravity turn usage without leaking across turns",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "acp-antigravity-usage-update-",
+        });
+        const sessionId = "antigravity-session-1";
+        const gate = makeProviderReplayGate(["final-usage"]);
+        yield* Effect.addFinalizer(() => Effect.sync(() => gate.releaseAll()));
+        const transcript = yield* decodeAcpReplayTranscript(
+          {
+            provider: ACP_TEST_DRIVER,
+            protocol: "acp.ndjson-jsonrpc",
+            version: "1",
+            scenario: "antigravity-usage-update",
+            entries: [
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "initialize", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "initialize",
+                  result: {
+                    protocolVersion: 1,
+                    agentCapabilities: { loadSession: true },
+                    authMethods: [],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/new", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: { kind: "response", method: "session/new", result: { sessionId } },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/prompt", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "notification",
+                  method: "session/update",
+                  params: {
+                    sessionId,
+                    update: {
+                      sessionUpdate: "usage_update",
+                      used: 78,
+                      size: 1_000_000,
+                      _meta: {
+                        inputTokens: 42,
+                        outputTokens: 3,
+                        cachedReadTokens: 24,
+                        thoughtTokens: 9,
+                      },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "final-usage",
+                frame: {
+                  kind: "notification",
+                  method: "session/update",
+                  params: {
+                    sessionId,
+                    update: {
+                      sessionUpdate: "usage_update",
+                      used: 175,
+                      size: 1_000_000,
+                      _meta: {
+                        inputTokens: 100,
+                        outputTokens: 20,
+                        cachedReadTokens: 40,
+                        thoughtTokens: 15,
+                      },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/prompt",
+                  result: { stopReason: "end_turn" },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/prompt", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/prompt",
+                  result: { stopReason: "end_turn" },
+                },
+              },
+            ],
+          },
+          ACP_TEST_DRIVER,
+        );
+        const instanceId = ProviderInstanceId.make("acp-antigravity-usage-update");
+        const threadId = ThreadId.make("thread-acp-antigravity-usage-update");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            reportsPerTurnPromptUsage: true,
+            geminiPromptUsage: true,
+            makeRuntime: makeAcpReplayRuntime({
+              transcript,
+              statusPath: path.join(directory, "status.json"),
+              fileSystem,
+              scriptPath: yield* bundledReplayAgentPath,
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              replayGate: gate,
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: directory,
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-antigravity-usage"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events, event)),
+          Effect.forkScoped,
+        );
+        const takeUntil = (predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean) =>
+          Effect.gen(function* () {
+            const seen: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+            while (true) {
+              const next = yield* Queue.take(events);
+              seen.push(next);
+              if (predicate(next)) return seen;
+            }
+          });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        yield* runtime.startTurn(
+          makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal: 1 }),
+        );
+        const midTurnEvents = yield* takeUntil(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            event.providerThread.contextUsage?.usedTokens === 78,
+        );
+        assert.isFalse(midTurnEvents.some((event) => event.type === "turn.terminal"));
+        const liveTurn = midTurnEvents.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.tokenUsage !== undefined,
+        );
+        if (liveTurn?.type !== "provider_turn.updated") {
+          return yield* Effect.die("Expected mid-turn provider_turn.updated with tokenUsage");
+        }
+        assert.equal(liveTurn.providerTurn.status, "running");
+        assert.isUndefined(liveTurn.providerTurn.turnTokenUsage);
+        const { updatedAt: _midUpdatedAt, ...liveUsage } = liveTurn.providerTurn.tokenUsage!;
+        assert.deepEqual(liveUsage, {
+          usedTokens: 78,
+          maxTokens: 1_000_000,
+          inputTokens: 66,
+          cachedInputTokens: 24,
+          outputTokens: 12,
+          reasoningOutputTokens: 9,
+        });
+
+        gate.release("final-usage");
+        const settledEvents = yield* takeUntil((event) => event.type === "turn.terminal");
+        const completed = settledEvents.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        if (completed?.type !== "provider_turn.updated") {
+          return yield* Effect.die("Expected completed provider_turn.updated");
+        }
+        const { updatedAt: _finalUpdatedAt, ...finalLiveUsage } =
+          completed.providerTurn.tokenUsage!;
+        assert.deepEqual(finalLiveUsage, {
+          usedTokens: 175,
+          maxTokens: 1_000_000,
+          inputTokens: 140,
+          cachedInputTokens: 40,
+          outputTokens: 35,
+          reasoningOutputTokens: 15,
+        });
+        assert.deepEqual(completed.providerTurn.turnTokenUsage, {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          inputTokens: 140,
+          outputTokens: 35,
+          cachedInputTokens: 40,
+          reasoningTokens: 15,
+        });
+
+        yield* runtime.startTurn(
+          makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal: 2 }),
+        );
+        const turnTwoEvents = yield* takeUntil((event) => event.type === "turn.terminal");
+        const completedTwo = turnTwoEvents.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        assert.deepEqual(
+          completedTwo?.type === "provider_turn.updated"
+            ? completedTwo.providerTurn.turnTokenUsage
+            : null,
+          { usageScope: "main_agent", usageStatus: "unavailable", hasSubagents: false },
+        );
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.live.each(["details", "none"] as const)(

@@ -234,13 +234,26 @@ describe("filterScratchpadEntries", () => {
     expect(filterScratchpadEntries(entries, { author: null, query: "  " })).toEqual(entries);
   });
 
-  it("filters by exact author and case-insensitive query", () => {
+  it("filters by case-insensitive author and query across mixed-case entries", () => {
     expect(filterScratchpadEntries(entries, { author: "Coder" })).toHaveLength(1);
-    expect(filterScratchpadEntries(entries, { author: "coder" })).toHaveLength(0);
+    expect(filterScratchpadEntries(entries, { author: "coder" })).toHaveLength(1);
+    expect(filterScratchpadEntries(entries, { author: "CODER" })).toHaveLength(1);
+    expect(filterScratchpadEntries(entries, { author: "Inspector" })).toHaveLength(0);
     expect(filterScratchpadEntries(entries, { query: "PHASE" })).toHaveLength(1);
     expect(filterScratchpadEntries(entries, { author: "Planner", query: "shipped" })).toHaveLength(
       0,
     );
+
+    const mixedCase = normalizeScratchpadEntries({
+      notes: "",
+      entries: [
+        { text: "First note", author: "Coder", structured: true },
+        { text: "Second note", author: "coder", structured: true },
+        { text: "Third note", author: "Reviewer", structured: true },
+      ],
+    });
+    expect(filterScratchpadEntries(mixedCase, { author: "Coder" })).toHaveLength(2);
+    expect(filterScratchpadEntries(mixedCase, { author: "coder" })).toHaveLength(2);
   });
 });
 

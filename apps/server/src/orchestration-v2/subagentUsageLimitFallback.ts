@@ -7,6 +7,7 @@ import type {
   OrchestrationV2RuntimeRequest,
   OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
+  ProjectId,
   ServerProvider,
   ServerSettings,
 } from "@egresscode/contracts";
@@ -16,7 +17,11 @@ import {
 } from "@egresscode/shared/agentTeamSend";
 import { latestRootProviderFailure } from "@egresscode/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
-import { isUsageLimitAlternateEligible } from "@egresscode/shared/usageLimits";
+import {
+  createUsageLimitCircuitBreaker,
+  isUsageLimitAlternateEligible,
+  type UsageLimitCircuitBreaker,
+} from "@egresscode/shared/usageLimits";
 
 import {
   delegatedRoleFromPrompt,
@@ -29,6 +34,17 @@ import type { ProjectionLimitRecoveryCandidate } from "./ProjectionStore.ts";
 const TEAM_ROLE_PATTERN = /^(?:Brief\s*:\s*)?Team\s+([A-Za-z0-9_-]+)\b/i;
 const LEADING_ROLE_HEADER_PATTERN =
   /^(?:Brief\s*:\s*)?(?:\[([A-Za-z0-9_-]+)\]|([A-Za-z0-9_-]+)\s*[:—-])/i;
+
+const usageLimitBreakers = new WeakMap<object, UsageLimitCircuitBreaker>();
+
+export function usageLimitBreakerFor(scopeKey: object): UsageLimitCircuitBreaker {
+  let breaker = usageLimitBreakers.get(scopeKey);
+  if (breaker === undefined) {
+    breaker = createUsageLimitCircuitBreaker();
+    usageLimitBreakers.set(scopeKey, breaker);
+  }
+  return breaker;
+}
 
 function stripDelegatedPromptBoilerplate(message: string | null | undefined): string {
   if (!message) return "";
@@ -96,6 +112,89 @@ function inferDelegatedSubagentRoleFromHint(
     : undefined;
 }
 
+export function resolveDelegationFallbackRole(
+  roles: ReadonlyArray<AgentRole>,
+  explicitRole: string | undefined,
+  taskPrompt: string,
+): AgentRole | undefined {
+  if (explicitRole !== undefined && explicitRole !== "general") {
+    const matched = findDelegatedRole(roles, explicitRole);
+    if (matched !== undefined) return matched;
+  }
+  const promptRole = delegatedRoleFromPrompt(taskPrompt);
+  if (promptRole !== undefined) {
+    const matched = findDelegatedRole(roles, promptRole);
+    if (matched !== undefined) return matched;
+  }
+  return inferDelegatedSubagentRoleFromHint(roles, taskPrompt);
+}
+
+export function resolveEligibleRoleFallbackSelection(input: {
+  readonly role: AgentRole | undefined;
+  readonly limitedSelection: Pick<ModelSelection, "instanceId" | "model">;
+  readonly attemptedSelections?: ReadonlyArray<Pick<ModelSelection, "instanceId" | "model">>;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly settings: ServerSettings;
+  readonly projectId: ProjectId | null;
+  readonly nowMs: number;
+  readonly breaker?: UsageLimitCircuitBreaker;
+}): {
+  readonly role: AgentRole;
+  readonly provider: ServerProvider;
+  readonly selection: ModelSelection;
+} | null {
+  const fallback = input.role?.fallbackModelSelection ?? null;
+  if (input.role === undefined || fallback === null) return null;
+  if (
+    fallback.instanceId === input.limitedSelection.instanceId &&
+    fallback.model === input.limitedSelection.model
+  ) {
+    return null;
+  }
+  if (
+    input.attemptedSelections?.some(
+      (selection) =>
+        selection.instanceId === fallback.instanceId && selection.model === fallback.model,
+    )
+  ) {
+    return null;
+  }
+  const targetProvider = input.providers.find(
+    (provider) => provider.instanceId === fallback.instanceId,
+  );
+  if (
+    targetProvider === undefined ||
+    !isUsageLimitAlternateEligible(
+      targetProvider,
+      fallback.model,
+      input.nowMs,
+      input.settings,
+      input.projectId,
+    ) ||
+    input.breaker?.getActiveFailure({
+      instanceId: fallback.instanceId,
+      model: fallback.model,
+      provider: targetProvider,
+      nowMs: input.nowMs,
+    }) !== undefined
+  ) {
+    return null;
+  }
+  const targetModel =
+    targetProvider.models.find((model) => model.slug === fallback.model) ??
+    targetProvider.models.find((model) =>
+      model.aliases?.some((alias) => alias.toLowerCase() === fallback.model.toLowerCase()),
+    );
+  return {
+    role: input.role,
+    provider: targetProvider,
+    selection: sanitizeModelSelectionOptions(
+      fallback,
+      targetModel?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id),
+    ),
+  };
+}
+
 export function recoveryRole(
   thread: Pick<
     ProjectionLimitRecoveryCandidate,
@@ -117,9 +216,12 @@ export function recoveryRole(
   const subagentRoles = roles.filter((candidate) => candidate.id !== "orchestrator");
   const matches = subagentRoles.filter((candidate) => {
     const selection = assignments?.[candidate.id];
+    const routineSelection = candidate.routineModelSelection ?? undefined;
     return (
-      selection?.instanceId === thread.modelSelection.instanceId &&
-      selection.model === thread.modelSelection.model
+      (selection?.instanceId === thread.modelSelection.instanceId &&
+        selection.model === thread.modelSelection.model) ||
+      (routineSelection?.instanceId === thread.modelSelection.instanceId &&
+        routineSelection.model === thread.modelSelection.model)
     );
   });
   if (matches.length === 1) return matches[0];
@@ -203,47 +305,14 @@ export function resolveSubagentUsageLimitFallback(input: {
     assignments,
     input.parentTaskPrompt ?? parentTask.prompt,
   );
-  const fallback = role?.fallbackModelSelection ?? null;
-  if (role === undefined || fallback === null) return null;
-  if (
-    fallback.instanceId === blockedRun.modelSelection.instanceId &&
-    fallback.model === blockedRun.modelSelection.model
-  ) {
-    return null;
-  }
-  if (
-    input.taskRuns.some(
-      (run) =>
-        run.modelSelection.instanceId === fallback.instanceId &&
-        run.modelSelection.model === fallback.model,
-    )
-  ) {
-    return null;
-  }
-  const targetProvider = input.providers.find(
-    (provider) => provider.instanceId === fallback.instanceId,
-  );
-  if (
-    !isUsageLimitAlternateEligible(
-      targetProvider,
-      fallback.model,
-      input.nowMs,
-      input.settings,
-      childThread.projectId,
-    )
-  ) {
-    return null;
-  }
-  const targetModel =
-    targetProvider?.models.find((model) => model.slug === fallback.model) ??
-    targetProvider?.models.find((model) =>
-      model.aliases?.some((alias) => alias.toLowerCase() === fallback.model.toLowerCase()),
-    );
-  return {
+  const resolved = resolveEligibleRoleFallbackSelection({
     role,
-    selection: sanitizeModelSelectionOptions(
-      fallback,
-      targetModel?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id),
-    ),
-  };
+    limitedSelection: blockedRun.modelSelection,
+    attemptedSelections: input.taskRuns.map((run) => run.modelSelection),
+    providers: input.providers,
+    settings: input.settings,
+    projectId: childThread.projectId,
+    nowMs: input.nowMs,
+  });
+  return resolved === null ? null : { role: resolved.role, selection: resolved.selection };
 }

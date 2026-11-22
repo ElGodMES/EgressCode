@@ -500,6 +500,128 @@ describe("acpRegistrySnapshotReadiness", () => {
     ]);
   });
 
+  it("gives each Devin model the thinking levels it re-advertises on a model switch", () => {
+    const provider = buildCheckedAcpRegistrySnapshot({
+      ...identity,
+      settings: decodeSettings({ agentId: "devin" }),
+      checkedAt: "2026-08-13T10:00:00.000Z",
+      inspection: {
+        status: "ready",
+        agentId: "devin",
+        version: "1.0.0",
+        distribution: "binary",
+      },
+      probe: {
+        probe: {
+          instanceId: identity.instanceId,
+          ready: true,
+          icon: null,
+          authMethods: [],
+          models: [],
+          currentModelId: null,
+          configOptions: [],
+          sessionManagement: noSessionManagement,
+        },
+        slashCommands: [],
+        skills: [],
+      },
+    });
+
+    // Devin advertises one mode option mirroring `modes`, a model catalog, and a
+    // thought_level option scoped to the current model. Switching the model
+    // re-advertises that model's own levels; the probe harvests them per model.
+    const devinModes = [
+      { value: "accept-edits", name: "Code" },
+      { value: "smart", name: "Smart" },
+      { value: "ask", name: "Ask" },
+      { value: "plan", name: "Plan" },
+      { value: "bypass", name: "Bypass Permissions" },
+    ];
+    const devinModels = [
+      { value: "swe-2-high", name: "SWE-2" },
+      { value: "gpt-6-2-astra-medium", name: "GPT-6.2 Astra" },
+      { value: "claude-opus-5-5-medium", name: "Claude Opus 5.5" },
+      { value: "claude-fable-5-2-medium", name: "Claude Fable 5.2" },
+      { value: "adaptive", name: "Adaptive" },
+    ];
+    const devinSessionOptions = [
+      {
+        id: "mode",
+        name: "Session Mode",
+        category: "mode",
+        type: "select" as const,
+        currentValue: "accept-edits",
+        options: devinModes,
+      },
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select" as const,
+        currentValue: "swe-2-high",
+        options: devinModels,
+      },
+      {
+        id: "thought_level",
+        name: "Thinking",
+        category: "thought_level",
+        type: "select" as const,
+        currentValue: "high",
+        options: ["medium", "high", "max"].map((value) => ({ value, name: value })),
+      },
+    ];
+    const modeState = {
+      currentModeId: "accept-edits",
+      availableModes: devinModes.map(({ value: id, name }) => ({ id, name })),
+    };
+    const thinking = (levels: ReadonlyArray<string>, currentValue = "medium") => ({
+      id: "thought_level",
+      label: "Thinking",
+      type: "select" as const,
+      options: levels.map((id) => ({ id, label: id })),
+      currentValue,
+      role: "reasoning" as const,
+    });
+    const fiveLevels = thinking(["low", "medium", "high", "xhigh", "max"]);
+    const harvested = new Map([
+      ["swe-2-high", thinking(["medium", "high", "max"], "high")],
+      ["gpt-6-2-astra-medium", fiveLevels],
+      ["claude-opus-5-5-medium", fiveLevels],
+      ["claude-fable-5-2-medium", fiveLevels],
+      ["adaptive", null],
+    ]);
+
+    const config = normalizeAcpRegistryLiveConfiguration(
+      devinSessionOptions,
+      modeState,
+      undefined,
+      harvested,
+    );
+    const sessionMode = {
+      id: "mode",
+      label: "Session Mode",
+      type: "select" as const,
+      options: devinModes.map(({ value: id, name: label }) => ({ id, label })),
+      currentValue: "accept-edits",
+    };
+    // The mode option covers every advertised mode, so no synthetic control is added.
+    expect(config.configOptions).toEqual([
+      sessionMode,
+      thinking(["medium", "high", "max"], "high"),
+    ]);
+
+    const snapshot = applyAcpRegistryLiveConfiguration(provider, config, []);
+    expect(
+      snapshot.models.map((model) => [model.slug, model.capabilities?.optionDescriptors ?? []]),
+    ).toEqual([
+      ["swe-2-high", [sessionMode, thinking(["medium", "high", "max"], "high")]],
+      ["gpt-6-2-astra-medium", [sessionMode, fiveLevels]],
+      ["claude-opus-5-5-medium", [sessionMode, fiveLevels]],
+      ["claude-fable-5-2-medium", [sessionMode, fiveLevels]],
+      ["adaptive", [sessionMode]],
+    ]);
+  });
+
   it("projects discovery without claiming authentication when no login methods are advertised", () => {
     const snapshot = buildCheckedAcpRegistrySnapshot({
       ...identity,

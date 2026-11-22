@@ -15,7 +15,9 @@ import { DeviceService } from "../device/DeviceService.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { GitManager } from "../git/GitManager.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
+import { ACP_INLINE_CAP_BYTES } from "../mcp/acpCallers.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import {
   CLAUDE_PROVIDER,
@@ -203,10 +205,36 @@ it.effect("agent context matches the committed budget", () =>
       ),
     };
 
-    expect(measured.mcpToolListJsonBytes).toBeLessThanOrEqual(73_115);
+    expect(measured.mcpToolListJsonBytes).toBeLessThanOrEqual(73_400);
     expect(
       measured,
       "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",
     ).toEqual(budget);
+  }).pipe(Effect.provide(layerAdvertisedTools)),
+);
+
+it.effect("keeps delegated read-only role eager tools/list surfaces within inline budgets", () =>
+  Effect.gen(function* () {
+    const mcp = yield* McpServer.McpServer;
+    const eagerBytesFor = (role: "inspector" | "planner" | "reviewer") =>
+      utf8Bytes(
+        JSON.stringify(
+          mcp.tools
+            .filter(
+              ({ tool }) =>
+                McpToolAccess.isToolListedForDelegatedRole(role, tool.name) &&
+                McpToolAccess.isToolEagerlyListedForDelegatedRole(role, tool.name),
+            )
+            .map(({ tool }) => ({
+              name: tool.name,
+              description: tool.description,
+              inputSchema: tool.inputSchema,
+            })),
+        ),
+      );
+
+    expect(eagerBytesFor("inspector")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+    expect(eagerBytesFor("reviewer")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+    expect(eagerBytesFor("planner")).toBeLessThanOrEqual(14_000);
   }).pipe(Effect.provide(layerAdvertisedTools)),
 );

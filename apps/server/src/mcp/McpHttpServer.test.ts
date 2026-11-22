@@ -2129,12 +2129,14 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         ["otherToken", scopeFor("otherToken")],
         ["inspectorToken", scopeFor("inspectorToken")],
         ["plannerToken", scopeFor("plannerToken")],
+        ["reviewerToken", scopeFor("reviewerToken")],
         ["unknownRoleToken", scopeFor("unknownRoleToken")],
       ]);
       const parentId = ThreadId.make("thread-parent");
       const delegatedRoles = {
         "thread-inspectorToken": "inspector",
         "thread-plannerToken": "planner",
+        "thread-reviewerToken": "review",
       } as const;
       const lineageReads: ThreadId[] = [];
       const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -2197,6 +2199,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         tool("ec_ws_recent"),
         tool("ec_ws_search"),
         tool("ec_ws_symbols"),
+        tool("ec_verify_diff", "Verifies diff review coverage."),
         tool("ec_thread_read"),
         tool("ec_build_hint", "Checks workspace build hints."),
         tool("component_workbench", "Renders an inline HTML workbench."),
@@ -2218,6 +2221,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
               ec_ws_recent: reads,
               ec_ws_search: reads,
               ec_ws_symbols: reads,
+              ec_verify_diff: reads,
               ec_thread_read: reads,
               ec_build_hint: reads,
               component_workbench: reads,
@@ -2310,20 +2314,18 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
 
       const deferring = yield* session("deferringToken", true);
       const other = yield* session("otherToken", false);
-      const plannerDeferred = [
-        "delegate_task",
-        "ec_build_hint",
-        ...inspectorTools,
-        "tool_search",
-      ].sort();
-      const plannerEager = [
+      const plannerCore = ["delegate_task", "ec_build_hint", ...inspectorTools].sort();
+      const plannerDeferred = [...plannerCore, "tool_search"].sort();
+      const reviewerCore = [...inspectorTools, "ec_verify_diff"].sort();
+      const reviewerDeferred = [...reviewerCore, "tool_search"].sort();
+      const fullEager = [
+        ...plannerCore,
         "component_workbench",
-        "delegate_task",
-        "ec_build_hint",
-        ...inspectorTools,
         "ec_thread_read",
+        "ec_verify_diff",
+        "preview_open",
+        "schedule_task",
       ].sort();
-      const fullEager = [...plannerEager, "preview_open", "schedule_task"].sort();
       expect(yield* deferring.listed).toEqual(plannerDeferred);
       expect(yield* other.listed).toEqual(fullEager);
       // Unlisted tools stay callable.
@@ -2348,12 +2350,20 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
         });
         const planner = yield* session("plannerToken", deferred);
-        expect(yield* planner.listed).toEqual(deferred ? plannerDeferred : plannerEager);
+        expect(yield* planner.listed).toEqual(deferred ? plannerDeferred : plannerCore);
+        expect((yield* planner.call("ec_thread_read", {})).structuredContent).toEqual({});
         if (deferred) {
           yield* planner.call("tool_search", { query: "workbench" });
           expect(yield* planner.listed).toEqual([...plannerDeferred, "component_workbench"].sort());
           yield* planner.call("tool_search", { query: "browser" });
           expect(yield* planner.listed).toEqual([...plannerDeferred, "component_workbench"].sort());
+        }
+        const reviewer = yield* session("reviewerToken", deferred);
+        expect(yield* reviewer.listed).toEqual(deferred ? reviewerDeferred : reviewerCore);
+        expect((yield* reviewer.call("ec_thread_read", {})).structuredContent).toEqual({});
+        if (deferred) {
+          yield* reviewer.call("tool_search", { query: "browser" });
+          expect(yield* reviewer.listed).toEqual([...reviewerDeferred, "preview_open"].sort());
         }
         const outside = yield* session("outsideToken", deferred);
         expect(yield* outside.listed).toEqual(fullEager);

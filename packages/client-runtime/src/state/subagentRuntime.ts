@@ -8,6 +8,11 @@ import type {
   OrchestrationV2TurnItem,
 } from "@egresscode/contracts";
 import { isOrchestrationV2WorkActive, isProviderNativeSubagentThread } from "@egresscode/contracts";
+import {
+  delegatedRoleFromPrompt,
+  normalizeDelegatedRole,
+  stripDelegatedPromptMarker,
+} from "@egresscode/shared/delegatedPrompt";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -187,14 +192,15 @@ function workflowMembersToRuntime(
 }
 
 function promptTitle(prompt: string): string {
-  if (prompt.length <= 80) return prompt;
+  const cleaned = stripDelegatedPromptMarker(prompt);
+  if (cleaned.length <= 80) return cleaned;
   let end = 77;
-  const previous = prompt.charCodeAt(end - 1);
-  const next = prompt.charCodeAt(end);
+  const previous = cleaned.charCodeAt(end - 1);
+  const next = cleaned.charCodeAt(end);
   if (previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
     end -= 1;
   }
-  return `${prompt.slice(0, end)}...`;
+  return `${cleaned.slice(0, end)}...`;
 }
 
 export function workflowMemberModelSelection(
@@ -234,11 +240,16 @@ export function projectedSubagentsToRuntime(
     const firstSeenAt = startedAt ?? updatedAt;
     const { workflow } = subagent;
     const runHandles = workflow?.runHandles ?? null;
+    const explicitTitle =
+      subagent.title === null ? "" : stripDelegatedPromptMarker(subagent.title).trim();
     const coordinator = {
       id: subagent.id,
       kind: workflow === undefined ? "subagent" : "workflow",
-      title: subagent.title ?? promptTitle(subagent.prompt),
-      role: null,
+      title: explicitTitle.length > 0 ? explicitTitle : promptTitle(subagent.prompt),
+      role:
+        workflow === undefined
+          ? (normalizeDelegatedRole(delegatedRoleFromPrompt(subagent.prompt)) ?? null)
+          : null,
       model: subagent.model,
       effort: null,
       status: subagent.status,

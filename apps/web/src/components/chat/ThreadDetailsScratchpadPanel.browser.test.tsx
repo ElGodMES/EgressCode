@@ -4,6 +4,7 @@ import {
   EnvironmentId,
   NodeId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   RunId,
   ThreadId,
@@ -11,9 +12,12 @@ import {
   type ClientSettings,
   type CompletionReceiptSummary,
   type OrchestrationV2FileReservation,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadScratchpad,
 } from "@egresscode/contracts";
+import { formatSubagentDisplayTitle } from "@egresscode/client-runtime/state/subagent-display";
 import type { EnvironmentThreadShell } from "@egresscode/client-runtime/state/shell";
+import * as DateTime from "effect/DateTime";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -110,6 +114,7 @@ const state = vi.hoisted(() => {
     refresh: vi.fn(),
     projectFileReads: 0,
     shells: [] as EnvironmentThreadShell[],
+    projection: null as { readonly subagents: ReadonlyArray<OrchestrationV2Subagent> } | null,
     canOperateAtom: null as unknown as Atom.Writable<boolean>,
     releasePermissionAtom: null as unknown as Atom.Writable<boolean>,
     releaseCalls: [] as Array<{ threadId: ThreadId; reservationId: string }>,
@@ -140,7 +145,8 @@ vi.mock(import("~/state/session"), async (importOriginal) => ({
 vi.mock(import("~/state/entities"), async (importOriginal) => ({
   ...(await importOriginal()),
   useQuietThreadShells: () => state.shells,
-  useQuietThreadProjection: () => null,
+  useQuietThreadProjection: (() =>
+    state.projection === null ? null : { projection: state.projection }) as never,
 }));
 
 vi.mock(import("~/state/orchestration"), async (importOriginal) => {
@@ -246,6 +252,7 @@ function resetTestState() {
   state.projectFileReads = 0;
   state.refresh.mockClear();
   state.shells = [];
+  state.projection = null;
   state.canOperateAtom = Atom.make(true);
   state.releasePermissionAtom = Atom.make(true);
   state.releaseCalls = [];
@@ -301,9 +308,12 @@ it("loads thread scratchpad via RPC with owners, wrapping, pagination, and threa
   expect(rows[0]?.textContent).toContain("Pending owned task");
   expect(rows[3]?.textContent).toContain(state.longTask);
 
-  const longText = rows[3]?.querySelector("span.break-all");
-  expect(longText?.className).toContain("break-all");
+  const longText = rows[3]?.querySelector("span.break-words");
+  expect(longText?.className).toContain("break-words");
+  expect(longText?.className).toContain("[overflow-wrap:anywhere]");
+  expect(longText?.className).not.toContain("break-all");
   expect(longText?.className).not.toMatch(/truncate|line-clamp|ellipsis/);
+  expect(rows[3]!.scrollWidth).toBeLessThanOrEqual(rows[3]!.clientWidth);
 
   await page.getByRole("button", { name: "Scratchpad Show" }).click();
   await expect.element(page.getByText("Newest note")).toBeVisible();
@@ -760,4 +770,153 @@ it("filters scratchpad by author/search with Reset filters, opens snapshot in Ex
   await screen.getByRole("button", { name: "Reset filters" }).first().click();
   await expect.element(screen.getByText("UI snapshot check")).toBeVisible();
   await expect.element(screen.getByText("Contract handoff")).toBeVisible();
+});
+
+it("renders inspector and planner role badges without [[egresscode:*]] markers, dedupes mixed-case author pills, and renders Markdown scratchpad bodies", async () => {
+  using mount = sizedContainer(280);
+  const registry = AtomRegistry.make();
+  const inspectorChildId = ThreadId.make("child-inspector");
+  const plannerChildId = ThreadId.make("child-planner");
+  const startedAt = DateTime.makeUnsafe("2026-11-22T00:00:00.000Z");
+  const completedAt = DateTime.makeUnsafe("2026-11-22T00:01:30.000Z");
+
+  state.shells = [
+    makeChildShell({
+      id: inspectorChildId,
+      title: formatSubagentDisplayTitle(
+        "[[egresscode:leaf-inspector:v1]]\n\nSurvey sidebar polish surfaces",
+      ),
+      status: "completed",
+    }),
+  ];
+
+  const makeProjectedSubagent = (input: {
+    readonly id: string;
+    readonly childThreadId: ThreadId;
+    readonly prompt: string;
+    readonly title: string | null;
+  }): OrchestrationV2Subagent => ({
+    id: NodeId.make(input.id),
+    threadId: threadA,
+    runId: RunId.make("run-parent"),
+    parentNodeId: NodeId.make("node-parent"),
+    origin: "app_owned",
+    createdBy: "agent",
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerThreadId: null,
+    childThreadId: input.childThreadId,
+    nativeTaskRef: null,
+    prompt: input.prompt,
+    title: input.title,
+    model: "gpt-5.4",
+    status: "completed",
+    result: "Done.",
+    startedAt,
+    completedAt,
+    updatedAt: completedAt,
+  });
+
+  state.projection = {
+    subagents: [
+      makeProjectedSubagent({
+        id: "subagent-inspector",
+        childThreadId: inspectorChildId,
+        title: null,
+        prompt:
+          "[[egresscode:leaf-inspector:v1]]\n\nAct as the Inspector leaf sub-agent for this task.\n\nSurvey sidebar polish surfaces",
+      }),
+      makeProjectedSubagent({
+        id: "subagent-planner",
+        childThreadId: plannerChildId,
+        title: null,
+        prompt: "[[egresscode:planner:v1]]\n\nPlan wave 1 checklist items",
+      }),
+    ],
+  };
+
+  state.data = {
+    teamThreadId: threadA,
+    exists: true,
+    notes: "Notes",
+    entries: [
+      {
+        text: [
+          "Shipped **bold summary** with `inlineCode`:",
+          "",
+          "- First bullet item",
+          "- Second bullet item",
+          "",
+          '<!-- ec-snapshot:v1 attachmentId="att-md" kind="workbench" title="Markdown Card Shot" -->',
+        ].join("\n"),
+        author: "Coder",
+        heading: "Wave 1 update",
+        timestamp: "2026-11-22T00:05:00.000Z",
+        structured: true,
+      },
+      {
+        text: "Follow-up from lowercase coder.",
+        author: "coder",
+        heading: "Wave 1 follow-up",
+        timestamp: "2026-11-22T00:06:00.000Z",
+        structured: true,
+      },
+      {
+        text: "Independent verification complete.",
+        author: "Reviewer",
+        heading: "Review pass",
+        timestamp: "2026-11-22T00:07:00.000Z",
+        structured: true,
+      },
+    ],
+    checklist: [],
+  };
+
+  state.assetUrlResolver = () => ({
+    _tag: "Success",
+    url: PIXEL,
+    expiresAt: FIXED_EXPIRES_AT,
+  });
+
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <ThreadDetailsScratchpadPanel
+        environmentId={environmentId}
+        threadId={threadA}
+        workspaceMutationId={null}
+        composerDraftTarget={{ environmentId, threadId: threadA }}
+      />
+    </RegistryContext.Provider>,
+    { container: mount.container },
+  );
+
+  // Open collapsible Finished runs section and verify inspector + planner badges and clean titles.
+  await screen.getByRole("button", { name: "Finished runs (2)" }).click();
+  const finishedRunsList = mount.container.querySelector("ul[aria-label='Finished child runs']");
+  expect(finishedRunsList?.textContent).toContain("inspector");
+  expect(finishedRunsList?.textContent).toContain("planner");
+  expect(finishedRunsList?.textContent).toContain("Survey sidebar polish surfaces");
+  expect(finishedRunsList?.textContent).toContain("Plan wave 1 checklist items");
+  expect(mount.container.textContent).not.toContain("[[egresscode:");
+
+  // Expand Scratchpad and verify case-insensitive author pills keeping first-seen casing.
+  await screen.getByRole("button", { name: "Scratchpad Show" }).click();
+  const authorGroup = mount.container.querySelector("[aria-label='Filter notes by author']");
+  const authorButtons = Array.from(authorGroup?.querySelectorAll("button") ?? []).map((button) =>
+    button.textContent?.trim(),
+  );
+  expect(authorButtons).toEqual(["All", "Coder", "Reviewer"]);
+
+  // Verify Markdown rendering via ChatMarkdown and upstream ec-snapshot stripping.
+  const notesContainer = mount.container.querySelector("[data-thread-scratchpad-notes]");
+  expect(notesContainer?.querySelector("strong")?.textContent).toBe("bold summary");
+  expect(notesContainer?.querySelector("code")?.textContent).toBe("inlineCode");
+  expect(notesContainer?.querySelectorAll("li").length).toBe(2);
+  expect(notesContainer?.textContent).not.toContain("ec-snapshot");
+
+  // Clicking the deduped "Coder" pill matches both "Coder" and "coder" entries.
+  await screen.getByRole("button", { name: "Coder", exact: true }).click();
+  await expect.element(screen.getByText("Wave 1 update")).toBeVisible();
+  await expect.element(screen.getByText("Wave 1 follow-up")).toBeVisible();
+  expect(mount.container.textContent).not.toContain("Review pass");
 });

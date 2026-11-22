@@ -9,6 +9,7 @@ import type {
   TurnItemId,
 } from "@egresscode/contracts";
 import { formatModelSlugName, resolveSelectableModel } from "@egresscode/shared/model";
+import { stripDelegatedPromptMarker } from "@egresscode/shared/delegatedPrompt";
 import { fileBasename } from "@egresscode/shared/path";
 import { resolveT3McpToolDefinition } from "@egresscode/shared/t3McpToolPresentation";
 import { compactDynamicToolOutput } from "@egresscode/shared/toolOutput";
@@ -72,7 +73,7 @@ export function summarizeSubagentStatuses(
 }
 
 export function formatSubagentDisplayTitle(title: string): string {
-  const displayTitle = title.replace(/^Subagent:\s*/i, "");
+  const displayTitle = stripDelegatedPromptMarker(title.replace(/^Subagent:\s*/i, ""));
   const path = /^\/root\/(?:[^/]+\/)*([^/]+)\/?$/u.exec(displayTitle);
   if (path === null) return displayTitle;
 
@@ -210,7 +211,6 @@ export function subagentCardDetail(detail: string | null | undefined): string | 
 }
 
 type SubagentItem = Extract<OrchestrationV2TurnItem, { readonly type: "subagent" }>;
-const LEAF_INSPECTOR_PREFIX = /^\[\[egresscode:leaf-inspector:v1\]\]\s*/;
 const DELEGATED_PROMPT_PREAMBLE =
   /^(?:Act as the [^\r\n]+ sub-agent for this task\.|Before editing, call ec_lesson_read\b)/;
 
@@ -220,7 +220,7 @@ function normalizeDelegationText(value: unknown): string {
 
 function matchesDelegationPrompt(prompt: string | null, task: string): boolean {
   if (prompt === null || task === "") return false;
-  const text = prompt.trim().replace(LEAF_INSPECTOR_PREFIX, "");
+  const text = stripDelegatedPromptMarker(prompt).trim();
   if (normalizeDelegationText(text) === task) return true;
   if (!DELEGATED_PROMPT_PREAMBLE.test(text)) return false;
   let end = task.length;

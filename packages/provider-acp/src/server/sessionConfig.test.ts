@@ -154,6 +154,66 @@ describe("acpProviderOptionDescriptors", () => {
     expect(descriptors.map((descriptor) => descriptor.id)).toEqual(["thinking"]);
   });
 
+  it("suppresses the synthetic mode descriptor when a mode option covers every mode", () => {
+    const descriptors = acpProviderOptionDescriptors({
+      configOptions: [
+        {
+          id: "mode",
+          name: "Mode",
+          category: "mode",
+          type: "select",
+          currentValue: "plan",
+          options: [
+            { value: "plan", name: "Plan" },
+            { value: "build", name: "Build" },
+            { value: "ask", name: "Ask" },
+          ],
+        },
+      ],
+      modeState: {
+        currentModeId: "plan",
+        availableModes: [
+          { id: "plan", name: "Plan" },
+          { id: "build", name: "Build" },
+          { id: "ask", name: "Ask" },
+        ],
+      },
+    });
+
+    expect(descriptors.map((descriptor) => descriptor.id)).toEqual(["mode"]);
+  });
+
+  it("keeps the synthetic mode descriptor when a mode option covers only some modes", () => {
+    const descriptors = acpProviderOptionDescriptors({
+      configOptions: [
+        {
+          id: "mode",
+          name: "Mode",
+          category: "mode",
+          type: "select",
+          currentValue: "plan",
+          options: [
+            { value: "plan", name: "Plan" },
+            { value: "build", name: "Build" },
+          ],
+        },
+      ],
+      modeState: {
+        currentModeId: "plan",
+        availableModes: [
+          { id: "plan", name: "Plan" },
+          { id: "build", name: "Build" },
+          { id: "ask", name: "Ask" },
+        ],
+      },
+    });
+
+    expect(descriptors.map((descriptor) => descriptor.id)).toEqual([
+      "mode",
+      ACP_SESSION_MODE_OPTION_ID,
+    ]);
+  });
+
   it("does not let an unrelated select option hide the session modes API", () => {
     const descriptors = acpProviderOptionDescriptors({
       configOptions: [

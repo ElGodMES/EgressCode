@@ -3456,4 +3456,250 @@ describe("AcpRegistryAdapterV2", () => {
       assert.equal(spawned, restarts ? 2 : 1);
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "flows Devin mid-turn and final usage_update _meta counters into live and final main-agent turn usage",
+    () =>
+      Effect.gen(function* () {
+        const sessionId = "devin-root-session";
+        const gate = makeProviderReplayGate(["final-devin-usage", "turn-2-cancel-response"]);
+        const update = (sessionUpdate: Record<string, unknown>) =>
+          claudeFrames.update(sessionId, sessionUpdate);
+        const session = yield* openClaudeReplaySession(
+          [
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "initialize", params: "<any>" },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "initialize",
+                result: {
+                  protocolVersion: 1,
+                  agentInfo: { name: "Devin", version: "1.0.0" },
+                  agentCapabilities: { loadSession: true },
+                  authMethods: [],
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/new", params: "<any>" },
+            },
+            {
+              type: "emit_inbound",
+              frame: { kind: "response", method: "session/new", result: { sessionId } },
+            },
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/prompt", params: "<any>" },
+            },
+            update({
+              sessionUpdate: "usage_update",
+              used: 1_280,
+              size: 200_000,
+              _meta: {
+                "cognition.ai/inputTokens": 1_200,
+                "cognition.ai/outputTokens": 80,
+                "cognition.ai/cachedReadTokens": 900,
+              },
+            }),
+            update({
+              sessionUpdate: "tool_call",
+              toolCallId: "subagent-call-1",
+              title: "Delegate task",
+              kind: "other",
+              status: "in_progress",
+              _meta: {
+                "cognition.ai/subagent_started": {
+                  agentId: "devin-child-1",
+                  task: "Inspect usage",
+                  title: "Inspect usage",
+                  model: "swe-2-high",
+                },
+              },
+            }),
+            update({
+              sessionUpdate: "usage_update",
+              used: 9_500,
+              size: 200_000,
+              _meta: {
+                "cognition.ai/subagent_context": { parentAgentId: "devin-child-1" },
+                "cognition.ai/inputTokens": 9_000,
+                "cognition.ai/outputTokens": 500,
+                "cognition.ai/cachedReadTokens": 4_000,
+              },
+            }),
+            update({ sessionUpdate: "session_info_update", title: "after mid-turn usage" }),
+            {
+              ...update({
+                sessionUpdate: "tool_call_update",
+                toolCallId: "subagent-call-1",
+                status: "completed",
+                _meta: {
+                  "cognition.ai/subagent_completed": {
+                    agentId: "devin-child-1",
+                    success: true,
+                    summary: "Done",
+                  },
+                },
+              }),
+              label: "final-devin-usage",
+            },
+            update({
+              sessionUpdate: "usage_update",
+              used: 2_710,
+              size: 200_000,
+              _meta: {
+                "cognition.ai/inputTokens": 2_500,
+                "cognition.ai/outputTokens": 210,
+                "cognition.ai/cachedReadTokens": 1_800,
+              },
+            }),
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "session/prompt",
+                result: { stopReason: "end_turn" },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/prompt", params: "<any>" },
+            },
+            update({
+              sessionUpdate: "usage_update",
+              used: 645,
+              size: 200_000,
+              _meta: {
+                "cognition.ai/inputTokens": 600,
+                "cognition.ai/outputTokens": 45,
+                "cognition.ai/cachedReadTokens": 300,
+              },
+            }),
+            update({ sessionUpdate: "session_info_update", title: "after turn-2 mid-turn usage" }),
+            {
+              type: "expect_outbound",
+              frame: { kind: "notification", method: "session/cancel", params: "<any>" },
+            },
+            {
+              type: "emit_inbound",
+              label: "turn-2-cancel-response",
+              frame: {
+                kind: "response",
+                method: "session/prompt",
+                result: { stopReason: "cancelled" },
+              },
+            },
+          ],
+          gate,
+          false,
+          "devin",
+        );
+
+        yield* session.runtime.startTurn(session.turnInput(1));
+        const midTurn = yield* session.throughMarker("after mid-turn usage");
+        assert.isFalse(midTurn.some((event) => event.type === "turn.terminal"));
+        const liveRunning = midTurn.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.tokenUsage !== undefined,
+        );
+        if (liveRunning?.type !== "provider_turn.updated") {
+          throw new Error("Missing live Devin provider_turn.updated");
+        }
+        assert.equal(liveRunning.providerTurn.status, "running");
+        assert.isUndefined(liveRunning.providerTurn.turnTokenUsage);
+        const { updatedAt: _midUpdatedAt, ...midLiveUsage } = liveRunning.providerTurn.tokenUsage!;
+        assert.deepEqual(midLiveUsage, {
+          usedTokens: 1_280,
+          maxTokens: 200_000,
+          inputTokens: 1_200,
+          cachedInputTokens: 900,
+          outputTokens: 80,
+        });
+        const rootThreadUpdate = midTurn.findLast(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            event.providerThread.id === session.providerThread.id,
+        );
+        assert.deepEqual(
+          rootThreadUpdate?.type === "provider_thread.updated"
+            ? rootThreadUpdate.providerThread.contextUsage
+            : null,
+          {
+            usedTokens: 1_280,
+            maxTokens: 200_000,
+            inputTokens: 1_200,
+            cachedInputTokens: 900,
+            outputTokens: 80,
+          },
+        );
+
+        gate.release("final-devin-usage");
+        const completedEvents = yield* session.until((event) => event.type === "turn.terminal");
+        const completedTurn = completedEvents.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        if (completedTurn?.type !== "provider_turn.updated") {
+          throw new Error("Missing completed Devin provider_turn.updated");
+        }
+        const { updatedAt: _finalUpdatedAt, ...finalLiveUsage } =
+          completedTurn.providerTurn.tokenUsage!;
+        assert.deepEqual(finalLiveUsage, {
+          usedTokens: 2_710,
+          maxTokens: 200_000,
+          inputTokens: 2_500,
+          cachedInputTokens: 1_800,
+          outputTokens: 210,
+        });
+        assert.deepEqual(completedTurn.providerTurn.turnTokenUsage, {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: true,
+          inputTokens: 2_500,
+          outputTokens: 210,
+          cachedInputTokens: 1_800,
+        });
+
+        yield* session.runtime.startTurn(session.turnInput(2));
+        const turnTwoMid = yield* session.throughMarker("after turn-2 mid-turn usage");
+        const turnTwoRunning = turnTwoMid.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+        );
+        if (turnTwoRunning?.type !== "provider_turn.updated") {
+          throw new Error("Missing running turn 2");
+        }
+        const interrupting = yield* session.runtime
+          .interruptTurn({
+            providerThread: session.providerThread,
+            providerTurnId: turnTwoRunning.providerTurn.id,
+          })
+          .pipe(Effect.forkScoped);
+        gate.release("turn-2-cancel-response");
+        yield* Fiber.join(interrupting);
+        const interruptedEvents = yield* session.until((event) => event.type === "turn.terminal");
+        const interruptedTurn = interruptedEvents.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "interrupted",
+        );
+        assert.deepEqual(
+          interruptedTurn?.type === "provider_turn.updated"
+            ? interruptedTurn.providerTurn.turnTokenUsage
+            : null,
+          {
+            usageScope: "main_agent",
+            usageStatus: "partial",
+            hasSubagents: false,
+            inputTokens: 600,
+            outputTokens: 45,
+            cachedInputTokens: 300,
+          },
+        );
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

@@ -26,7 +26,11 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
-import { recoveryRole, resolveSubagentUsageLimitFallback } from "./subagentUsageLimitFallback.ts";
+import {
+  recoveryRole,
+  resolveSubagentUsageLimitFallback,
+  usageLimitBreakerFor,
+} from "./subagentUsageLimitFallback.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 
 export { recoveryRole, resolveSubagentUsageLimitFallback };
@@ -226,6 +230,14 @@ const makeSweep = Effect.gen(function* () {
       });
     });
     for (const thread of candidates) {
+      if (thread.lastErrorClass === "usage_limit") {
+        usageLimitBreakerFor(providerRegistry).recordFailure({
+          instanceId: thread.modelSelection.instanceId,
+          model: thread.modelSelection.model,
+          resetAt: thread.usageLimitResetAt,
+          nowMs,
+        });
+      }
       if (thread.delegatedTaskId != null && thread.parentThreadId != null) {
         const failedOver = yield* orchestrator
           .failoverSubagentUsageLimit(thread.id, thread.latestRunId ?? undefined)

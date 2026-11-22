@@ -71,6 +71,8 @@ export interface FormatReadBlockInput {
   readonly endLine: number;
   readonly totalLines: number;
   readonly truncated: boolean;
+  readonly nextStartLine?: number | undefined;
+  readonly lineClipped?: boolean | undefined;
   readonly lines: ReadonlyArray<string>;
 }
 
@@ -95,6 +97,31 @@ export interface FormatRecentInput {
   readonly notGitRepository?: boolean | undefined;
 }
 
+const utf8ByteLength = (value: string): number => Buffer.byteLength(value, "utf8");
+
+/** Slices a string to at most `maxBytes` UTF-8 bytes without splitting surrogate pairs. */
+const sliceUtf8Prefix = (value: string, maxBytes: number): string => {
+  if (maxBytes <= 0) return "";
+  if (utf8ByteLength(value) <= maxBytes) return value;
+  let low = 0;
+  let high = Math.min(value.length, maxBytes);
+  while (low < high) {
+    const mid = (low + high + 1) >>> 1;
+    if (utf8ByteLength(value.slice(0, mid)) <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  if (low > 0) {
+    const code = value.charCodeAt(low - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      low -= 1;
+    }
+  }
+  return value.slice(0, low);
+};
+
 export const stripTrailingCr = (line: string): string =>
   line.endsWith("\r") ? line.slice(0, -1) : line;
 
@@ -114,8 +141,12 @@ export const formatPathLabel = (value: string): string =>
     : value;
 
 export const formatReadBlock = (input: FormatReadBlockInput): string => {
-  const truncatedFlag = input.truncated ? ", truncated" : "";
-  const header = `${formatPathLabel(input.path)} L${input.startLine}-${input.endLine}/${input.totalLines} (${input.language}, ${input.sizeBytes}B${truncatedFlag})`;
+  const flags: string[] = [];
+  if (input.truncated) flags.push("truncated");
+  if (input.lineClipped === true) flags.push("line_truncated");
+  if (input.nextStartLine !== undefined) flags.push(`next_start_line=${input.nextStartLine}`);
+  const flagSuffix = flags.length > 0 ? `, ${flags.join(", ")}` : "";
+  const header = `${formatPathLabel(input.path)} L${input.startLine}-${input.endLine}/${input.totalLines} (${input.language}, ${input.sizeBytes}B${flagSuffix})`;
   if (input.lines.length === 0) return header;
   const rows = [header];
   for (let index = 0; index < input.lines.length; index += 1) {
@@ -124,7 +155,106 @@ export const formatReadBlock = (input: FormatReadBlockInput): string => {
   return rows.join("\n");
 };
 
-export const formatSearchResult = (input: FormatSearchInput): string => {
+const formatOmittedReadStub = (input: FormatReadBlockInput): string =>
+  formatReadBlock({
+    ...input,
+    endLine: input.startLine - 1,
+    truncated: true,
+    nextStartLine:
+      input.totalLines > 0 && input.startLine <= input.totalLines ? input.startLine : undefined,
+    lines: [],
+  });
+
+export const fitReadBlockToByteCap = (
+  input: FormatReadBlockInput,
+  maxBytes: number,
+  allowZeroLines = false,
+): string => {
+  const uncapped = formatReadBlock(input);
+  if (utf8ByteLength(uncapped) <= maxBytes) return uncapped;
+  if (input.lines.length === 0) return sliceUtf8Prefix(uncapped, maxBytes);
+
+  const candidateForCount = (count: number): string => {
+    const endLine = input.startLine + count - 1;
+    return formatReadBlock({
+      ...input,
+      endLine,
+      truncated: true,
+      nextStartLine: endLine < input.totalLines ? endLine + 1 : undefined,
+      lines: input.lines.slice(0, count),
+    });
+  };
+
+  if (utf8ByteLength(candidateForCount(1)) <= maxBytes) {
+    let low = 1;
+    let high = input.lines.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >>> 1;
+      if (utf8ByteLength(candidateForCount(mid)) <= maxBytes) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return candidateForCount(low);
+  }
+
+  if (allowZeroLines) {
+    const stub = formatOmittedReadStub(input);
+    return utf8ByteLength(stub) <= maxBytes ? stub : sliceUtf8Prefix(stub, maxBytes);
+  }
+
+  const clippedHeader = formatReadBlock({
+    ...input,
+    endLine: input.startLine,
+    truncated: true,
+    lineClipped: true,
+    nextStartLine: input.startLine < input.totalLines ? input.startLine + 1 : undefined,
+    lines: [],
+  });
+  const linePrefix = `${clippedHeader}\n${input.startLine}| `;
+  const textBudget = maxBytes - utf8ByteLength(linePrefix) - utf8ByteLength("…");
+  if (textBudget <= 0) {
+    return sliceUtf8Prefix(clippedHeader, maxBytes);
+  }
+  return `${linePrefix}${sliceUtf8Prefix(input.lines[0]!, textBudget)}…`;
+};
+
+export const formatCappedReadBlocks = (
+  inputs: ReadonlyArray<FormatReadBlockInput>,
+  maxBytes: number,
+): string => {
+  const uncappedBlocks = inputs.map((item) => formatReadBlock(item));
+  const uncappedJoined = uncappedBlocks.join("\n\n");
+  if (utf8ByteLength(uncappedJoined) <= maxBytes) return uncappedJoined;
+
+  const stubs = inputs.map((item) =>
+    item.lines.length === 0 ? formatReadBlock(item) : formatOmittedReadStub(item),
+  );
+  const trailingBytes = new Array<number>(inputs.length).fill(0);
+  for (let index = inputs.length - 2; index >= 0; index -= 1) {
+    trailingBytes[index] = trailingBytes[index + 1]! + 2 + utf8ByteLength(stubs[index + 1]!);
+  }
+
+  const out: string[] = [];
+  let usedBytes = 0;
+  for (let index = 0; index < inputs.length; index += 1) {
+    const sepBytes = index > 0 ? 2 : 0;
+    const budget = maxBytes - usedBytes - sepBytes - trailingBytes[index]!;
+    const uncappedBlock = uncappedBlocks[index]!;
+    const rendered =
+      utf8ByteLength(uncappedBlock) <= budget
+        ? uncappedBlock
+        : fitReadBlockToByteCap(inputs[index]!, budget, index > 0);
+    out.push(rendered);
+    usedBytes += sepBytes + utf8ByteLength(rendered);
+  }
+
+  const joined = out.join("\n\n");
+  return utf8ByteLength(joined) <= maxBytes ? joined : sliceUtf8Prefix(joined, maxBytes);
+};
+
+const formatSearchResult = (input: FormatSearchInput): string => {
   const flags: string[] = [];
   if (input.offset !== undefined && input.offset > 0) flags.push(`offset=${input.offset}`);
   if (input.truncated) flags.push("truncated");
@@ -204,6 +334,54 @@ export const formatSearchResult = (input: FormatSearchInput): string => {
   }
 
   return lines.join("\n");
+};
+
+export const formatCappedSearchResult = (input: FormatSearchInput, maxBytes?: number): string => {
+  if (maxBytes === undefined) return formatSearchResult(input);
+  const uncapped = formatSearchResult(input);
+  if (utf8ByteLength(uncapped) <= maxBytes) return uncapped;
+  if (input.hits.length === 0) return sliceUtf8Prefix(uncapped, maxBytes);
+
+  const baseOffset = input.offset ?? 0;
+  const candidateForHits = (hits: ReadonlyArray<FormatSearchHit>, count: number): string => {
+    const hasMore = count < input.hits.length || input.nextCursor !== undefined;
+    return formatSearchResult({
+      ...input,
+      hits,
+      truncated: true,
+      nextCursor: hasMore ? String(baseOffset + count) : undefined,
+    });
+  };
+
+  if (utf8ByteLength(candidateForHits(input.hits.slice(0, 1), 1)) <= maxBytes) {
+    let low = 1;
+    let high = input.hits.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >>> 1;
+      if (utf8ByteLength(candidateForHits(input.hits.slice(0, mid), mid)) <= maxBytes) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return candidateForHits(input.hits.slice(0, low), low);
+  }
+
+  const bareHit: FormatSearchHit = {
+    ...input.hits[0]!,
+    before: undefined,
+    after: undefined,
+  };
+  const bareCandidate = candidateForHits([bareHit], 1);
+  if (utf8ByteLength(bareCandidate) <= maxBytes) return bareCandidate;
+
+  const ellipsisTemplate = candidateForHits([{ ...bareHit, context: "…" }], 1);
+  const contextBudget = maxBytes - utf8ByteLength(ellipsisTemplate);
+  if (contextBudget > 0) {
+    const clipped = sliceUtf8Prefix(stripTrailingCr(bareHit.context), contextBudget);
+    return candidateForHits([{ ...bareHit, context: `${clipped}…` }], 1);
+  }
+  return sliceUtf8Prefix(ellipsisTemplate, maxBytes);
 };
 
 const appendTreeLines = (
