@@ -14,6 +14,8 @@ import {
   fileLinkLabel,
 } from "./fileLinks.ts";
 import {
+  dedupeHastAdjacentFileReferences,
+  type HastFileDedupeNode,
   isMarkdownFileLinkLabel,
   extractMarkdownLinkHrefs,
   extractInlineCodeSpans,
@@ -130,6 +132,9 @@ function markdownThreadFindText(
       : insightProcessor
     : processor;
   const tree = renderer.runSync(renderer.parse(markdown), markdown);
+  if (!userMessage) {
+    dedupeHastAdjacentFileReferences(tree as HastFileDedupeNode, cwd);
+  }
   const paths = [
     ...extractMarkdownLinkHrefs(renderCodexInlineDirectivesAsMarkdown(markdown)).map(
       decodeMarkdownLinkEscapes,

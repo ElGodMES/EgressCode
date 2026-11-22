@@ -9,6 +9,7 @@ import {
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
   OrchestrationV2AppThread,
+  OrchestrationV2ConversationExport,
   OrchestrationV2Run,
   OrchestrationV2TurnItem,
   OrchestrationV2ThreadTranscript,
@@ -31,6 +32,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -40,6 +42,8 @@ import * as OrchestrationHttp from "./http.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as ConversationExportService from "./ConversationExportService.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -50,6 +54,7 @@ class TranscriptTestApi extends HttpApi.make("environment").add(
 const decodeTranscript = Schema.decodeUnknownEffect(
   Schema.toCodecJson(OrchestrationV2ThreadTranscript),
 );
+const decodeExport = Schema.decodeUnknownEffect(OrchestrationV2ConversationExport);
 
 const now = DateTime.makeUnsafe("2026-09-29T00:00:00.000Z");
 const environmentId = EnvironmentId.make("source-بيئة");
@@ -151,6 +156,8 @@ const serveOrchestrationHttp = (allowed: () => boolean) =>
     });
     const routes = HttpApiBuilder.layer(TranscriptTestApi).pipe(
       Layer.provide(OrchestrationHttp.layer),
+      Layer.provide(ConversationExportService.layer.pipe(Layer.provide(ProjectionStore.layer))),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "conversation-export-http-" })),
       Layer.provide(
         Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
           getEnvironmentId: Effect.succeed(environmentId),
@@ -180,6 +187,68 @@ const serveOrchestrationHttp = (allowed: () => boolean) =>
     yield* Effect.addFinalizer(() => Effect.promise(dispose));
     return { services, eventSink, handler };
   });
+
+it.effect("serves a canonical conversation export with read scope and typed errors", () =>
+  Effect.gen(function* () {
+    let allowed = true;
+    const { services, eventSink, handler } = yield* serveOrchestrationHttp(() => allowed);
+    const read = (threadId: ThreadId) =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${threadId}/export`, {
+            headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+          }),
+        ),
+      );
+    const item = items.find((item) => item.type === "command_execution")!;
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("export-command"),
+          type: "turn-item.updated",
+          threadId: thread.id,
+          occurredAt: now,
+          payload: item,
+        },
+      ],
+    });
+
+    const response = yield* read(thread.id);
+    expect(response.status).toBe(200);
+    const exported = yield* decodeExport(yield* Effect.promise(() => response.json()));
+    expect(exported).toMatchObject({
+      environmentId,
+      teamWorkspace: null,
+      thread: {
+        threadId: thread.id,
+        title: thread.title,
+        turns: [{ items: [{ output }] }],
+      },
+    });
+
+    const missing = yield* read(ThreadId.make("missing-export"));
+    expect(missing.status).toBe(404);
+    expect(yield* Effect.promise(() => missing.json())).toMatchObject({
+      reason: "thread_not_found",
+    });
+
+    allowed = false;
+    expect((yield* read(thread.id)).status).toBe(403);
+    allowed = true;
+
+    const sql = Context.get(services, SqlClient.SqlClient);
+    yield* sql`
+      UPDATE orchestration_v2_projection_turn_items
+      SET payload_json = json_set(payload_json, '$.output', printf('%.*c', ${64 * 1024 * 1024}, 'x'))
+      WHERE turn_item_id = ${item.id}
+    `;
+    const tooLarge = yield* read(thread.id);
+    expect(tooLarge.status).toBe(400);
+    expect(yield* Effect.promise(() => tooLarge.json())).toMatchObject({
+      reason: "thread_export_too_large",
+    });
+  }),
+);
 
 it.effect("exports full history with size, scope, and missing-thread checks", () =>
   Effect.gen(function* () {

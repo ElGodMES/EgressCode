@@ -2,26 +2,33 @@ import type { AcpRegistrySettings } from "../settings.ts";
 
 // AcpRegistrySupport.validateLocalExecutable refuses .cmd/.bat on Windows, so only native
 // executables are launchable.
-const COMMAND_CODE_EXECUTABLES = /^(?:cmdc|command-code|commandcode)(?:\.exe)?$/iu;
-const COMMAND_CODE_ENTRY_POINTS = [
-  /(?:^|[\\/])node_modules[\\/]command-code[\\/]/iu,
-  /(?:^|[\\/])command-code[\\/]dist[\\/](?:index|cli)\.mjs$/iu,
-];
+const NON_LAUNCHABLE_BATCH_SHIMS = /\.(?:cmd|bat)$/iu;
+const DROPS_HTTP_MCP_AGENT_IDS = new Set(["codex-acp", "pi-acp"]);
+const DROPS_HTTP_MCP_EXECUTABLES = /^(?:codex-acp|pi-acp)(?:\.exe)?$/iu;
+const DROPS_HTTP_MCP_ENTRY_POINTS = /(?:^|[\\/])(?:codex-acp|pi-acp)(?:[\\/]|(?:\.m?[jt]s)?$)/iu;
 
-/**
- * Agents that take T3's MCP endpoint over ACP HTTP: Command Code cannot start the stdio
- * bridge on Windows, where it spawns MCP commands through cmd.exe and the unquoted T3
- * executable path splits at the space.
- */
-export function prefersHttpMcpTransport(settings: AcpRegistrySettings): boolean {
+/** codex-acp 1.2.0 and pi-acp drop injected HTTP MCP servers; keep them on the stdio bridge. */
+export function dropsInjectedHttpMcpServers(settings: AcpRegistrySettings): boolean {
   if (settings.source !== "local") {
-    return false;
+    return DROPS_HTTP_MCP_AGENT_IDS.has(settings.agentId);
   }
   const executable = settings.commandPath.split(/[\\/]/u).pop() ?? "";
   return (
-    COMMAND_CODE_EXECUTABLES.test(executable) ||
-    settings.commandArgs.some((argument) =>
-      COMMAND_CODE_ENTRY_POINTS.some((pattern) => pattern.test(argument)),
-    )
+    DROPS_HTTP_MCP_EXECUTABLES.test(executable) ||
+    settings.commandArgs.some((argument) => DROPS_HTTP_MCP_ENTRY_POINTS.test(argument))
   );
+}
+
+/**
+ * Prefer ACP HTTP MCP whenever the agent advertises `mcpCapabilities.http: true`, except for
+ * agents known to drop injected HTTP servers or unlaunchable Windows batch shims.
+ */
+export function prefersHttpMcpTransport(settings: AcpRegistrySettings): boolean {
+  if (settings.source === "local") {
+    const executable = settings.commandPath.split(/[\\/]/u).pop() ?? "";
+    if (executable.length === 0 || NON_LAUNCHABLE_BATCH_SHIMS.test(executable)) {
+      return false;
+    }
+  }
+  return !dropsInjectedHttpMcpServers(settings);
 }

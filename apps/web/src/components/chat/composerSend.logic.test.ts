@@ -1,9 +1,13 @@
 import {
   EnvironmentId,
+  type OrchestrationV2ThreadProjection,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
+  type ServerProvider,
   ThreadId,
 } from "@egresscode/contracts";
+import { resolvePendingHandoff } from "@egresscode/client-runtime/handoff";
 import { createModelSelection } from "@egresscode/shared/model";
 import { scopeThreadRef } from "@egresscode/client-runtime/environment";
 import { describe, expect, it } from "vite-plus/test";
@@ -18,7 +22,13 @@ import {
   multipleModelSendBlock,
   referencedThreadContexts,
 } from "./composerSend.logic";
-import { resolveAgentTeamSend } from "./chatViewSend";
+import {
+  applyTeamSendOverridePatch,
+  readTeamSendOverride,
+  resolveAgentTeamSend,
+  resolveRouteTeamPendingHandoffSelection,
+  type TeamSendOverride,
+} from "./chatViewSend";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 
 const local = EnvironmentId.make("local");
@@ -287,6 +297,136 @@ describe("resolveAgentTeamSend", () => {
         multipleModelSelections: selections,
       }).kind,
     ).toBe("none");
+  });
+
+  it("isolates sendWithoutTeam, sendToTeam, and post-send clear across route switches while keeping handoff banner and dispatch aligned", () => {
+    const providers = [
+      { instanceId: claudeInstanceId, driver: "claude" },
+      { instanceId: codexInstanceId, driver: "codex" },
+    ] as unknown as ServerProvider[];
+    const projectionWithLastRunOn = (selection: (typeof selections)[number]) =>
+      ({
+        runs: [
+          {
+            id: RunId.make("run-1"),
+            ordinal: 1,
+            providerInstanceId: selection.instanceId,
+            modelSelection: selection,
+            status: "completed",
+            contextHandoffId: null,
+            startedAt: "2026-11-21T00:00:00Z",
+          },
+        ],
+        visibleTurnItems: [{ item: { type: "user_message" } }],
+      }) as unknown as OrchestrationV2ThreadProjection;
+
+    const evaluateRoute = (
+      overridesByRouteKey: Readonly<Record<string, TeamSendOverride>>,
+      routeKey: string,
+      isExistingTeam: boolean,
+      lastRunSelection: (typeof selections)[number],
+    ) => {
+      const handoffTarget = resolveRouteTeamPendingHandoffSelection({
+        overridesByRouteKey,
+        routeKey,
+        selectedModelSelection: selections[1]!,
+        isExistingTeam,
+        multipleModelSelections: null,
+        roleAssignments: assignments,
+        providerInstanceEntries: entries,
+      });
+      const pendingHandoff = resolvePendingHandoff(
+        projectionWithLastRunOn(lastRunSelection),
+        handoffTarget,
+        providers,
+      );
+      const sendResolution = resolveAgentTeamSend({
+        overridesByRouteKey,
+        routeKey,
+        isExistingTeam,
+        multipleModelSelections: null,
+        roleAssignments: assignments,
+        providerInstanceEntries: entries,
+        messageText: "hello",
+        composerSelection: selections[1]!,
+      });
+      return {
+        override: readTeamSendOverride(overridesByRouteKey, routeKey),
+        pendingHandoff,
+        sendResolution,
+      };
+    };
+
+    const teamRouteA = "local:team-a";
+    const teamRouteB = "local:team-b";
+    let overrides: Readonly<Record<string, TeamSendOverride>> = {};
+
+    // Team Thread A toggled to "Send without the team": predicts Claude -> Codex handoff and dispatches without team.
+    overrides = applyTeamSendOverridePatch(overrides, teamRouteA, { sendWithoutTeam: true });
+    const threadAAfterToggle = evaluateRoute(overrides, teamRouteA, true, selections[0]!);
+    expect(threadAAfterToggle.override).toEqual({ sendToTeam: false, sendWithoutTeam: true });
+    expect(threadAAfterToggle.pendingHandoff).toEqual({
+      from: [selections[0]!],
+      to: selections[1]!,
+    });
+    expect(threadAAfterToggle.sendResolution.kind).toBe("none");
+
+    // Switching to untouched Team Thread B without unmounting: suppresses handoff banner AND dispatches to Team Orchestrator.
+    const threadBAfterSwitch = evaluateRoute(overrides, teamRouteB, true, selections[0]!);
+    expect(threadBAfterSwitch.override).toEqual({ sendToTeam: false, sendWithoutTeam: false });
+    expect(threadBAfterSwitch.pendingHandoff).toBeNull();
+    expect(threadBAfterSwitch.sendResolution.kind).toBe("team");
+    if (threadBAfterSwitch.sendResolution.kind === "team") {
+      expect(threadBAfterSwitch.sendResolution.plan.selection).toEqual(selections[0]!);
+    }
+
+    // Toggling Thread B on then off and returning to Thread A preserves Thread A's override.
+    overrides = applyTeamSendOverridePatch(overrides, teamRouteB, { sendWithoutTeam: true });
+    overrides = applyTeamSendOverridePatch(overrides, teamRouteB, { sendWithoutTeam: false });
+    expect(teamRouteB in overrides).toBe(false);
+    const threadAReturned = evaluateRoute(overrides, teamRouteA, true, selections[0]!);
+    expect(threadAReturned.override).toEqual({ sendToTeam: false, sendWithoutTeam: true });
+    expect(threadAReturned.pendingHandoff).toEqual({
+      from: [selections[0]!],
+      to: selections[1]!,
+    });
+    expect(threadAReturned.sendResolution.kind).toBe("none");
+
+    // Single-model Thread C toggled to "Send to team", switch to Thread D, return to Thread C, then clearSendToTeam on C.
+    const singleRouteC = "local:single-c";
+    const singleRouteD = "local:single-d";
+    overrides = applyTeamSendOverridePatch(overrides, singleRouteC, { sendToTeam: true });
+
+    const threadCAfterOptIn = evaluateRoute(overrides, singleRouteC, false, selections[1]!);
+    expect(threadCAfterOptIn.override).toEqual({ sendToTeam: true, sendWithoutTeam: false });
+    expect(threadCAfterOptIn.pendingHandoff).toEqual({
+      from: [selections[1]!],
+      to: selections[0]!,
+    });
+    expect(threadCAfterOptIn.sendResolution.kind).toBe("team");
+
+    const threadDAfterSwitch = evaluateRoute(overrides, singleRouteD, false, selections[1]!);
+    expect(threadDAfterSwitch.override).toEqual({ sendToTeam: false, sendWithoutTeam: false });
+    expect(threadDAfterSwitch.pendingHandoff).toBeNull();
+    expect(threadDAfterSwitch.sendResolution.kind).toBe("none");
+
+    const threadCReturned = evaluateRoute(overrides, singleRouteC, false, selections[1]!);
+    expect(threadCReturned.pendingHandoff).toEqual({
+      from: [selections[1]!],
+      to: selections[0]!,
+    });
+    expect(threadCReturned.sendResolution.kind).toBe("team");
+
+    // Opting in on D as well, then clearing C after C dispatches, clears only C.
+    overrides = applyTeamSendOverridePatch(overrides, singleRouteD, { sendToTeam: true });
+    overrides = applyTeamSendOverridePatch(overrides, singleRouteC, { sendToTeam: false });
+    expect(singleRouteC in overrides).toBe(false);
+    expect(evaluateRoute(overrides, singleRouteC, false, selections[1]!).sendResolution.kind).toBe(
+      "none",
+    );
+    expect(evaluateRoute(overrides, singleRouteD, false, selections[1]!).sendResolution.kind).toBe(
+      "team",
+    );
   });
 });
 

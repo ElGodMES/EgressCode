@@ -41,6 +41,7 @@ import { McpSchema, McpServer } from "effect/ai";
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { STANDING_CHILD_PREAMBLE } from "../mcp/delegatedTaskModes.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -1245,6 +1246,19 @@ it.effect("a task named only by environment inherits the parent's model, within 
         interactionMode: "default",
       });
 
+      const planner = yield* a.call("delegate_task", {
+        task: "Plan the work on the box.",
+        role: "planner",
+        interactionMode: "default",
+        target: { environmentId: box.environmentId },
+        clientRequestId: "planner",
+      });
+      expect(planner.isError, JSON.stringify(planner.content)).toBe(false);
+      expect(yield* Ref.get(thread.launchedWith)).toMatchObject({
+        runtimeMode: "auto-accept-edits",
+        interactionMode: "plan",
+      });
+
       // Asking for more than the link allows is still refused there.
       const broader = yield* a.call("delegate_task", {
         task: "Run the suite on the box.",
@@ -1428,7 +1442,7 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
       const { taskId } = result.structuredContent as { taskId: NodeId };
       // The role reaches the thread there, as it does a child here.
       expect(yield* Ref.get(thread.message)).toBe(
-        "Act as the review sub-agent for this task.\n\nReview the diff.",
+        `Act as the review sub-agent for this task.\n\n${STANDING_CHILD_PREAMBLE}\n\nReview the diff.`,
       );
 
       // A reply longer than one read, then a later run's reply on the same thread.

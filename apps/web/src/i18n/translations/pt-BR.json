@@ -11444,5 +11444,22 @@
   "71ebf2ed865b258e": "{status, select, inProgress {Mesclando um pull request} completed {Mesclou um pull request} failed {Falha ao mesclar um pull request} declined {Recusou mesclar um pull request} stopped {Interrompeu a mesclagem de um pull request} other {Mesclando um pull request}}",
   "9e7150a1d7bc1033": "{status, select, inProgress {Mesclando {changeRequest} #{number}} completed {Mesclou {changeRequest} #{number}} failed {Falha ao mesclar {changeRequest} #{number}} declined {Recusou mesclar {changeRequest} #{number}} stopped {Interrompeu a mesclagem de {changeRequest} #{number}} other {Mesclando {changeRequest} #{number}}}",
   "60bb2086b5154f2d": "{status, select, inProgress {Lendo logs de CI} completed {Leu logs de CI} failed {Falha ao ler logs de CI} declined {Recusou ler logs de CI} stopped {Interrompeu a leitura de logs de CI} other {Lendo logs de CI}}",
-  "880dacab4c72ea38": "{status, select, inProgress {Executando CI novamente} completed {Executou CI novamente} failed {Falha ao executar CI novamente} declined {Recusou executar CI novamente} stopped {Interrompeu a nova execução de CI} other {Executando CI novamente}}"
+  "880dacab4c72ea38": "{status, select, inProgress {Executando CI novamente} completed {Executou CI novamente} failed {Falha ao executar CI novamente} declined {Recusou executar CI novamente} stopped {Interrompeu a nova execução de CI} other {Executando CI novamente}}",
+  "0385d2931027883e": "Copiando conversa…",
+  "30beca8498d2f8a3": "Exportando conversa…",
+  "06486388fe60e0af": "A API da área de transferência não está disponível para copiar a conversa em Markdown.",
+  "dc015de6a1daa59e": "Não foi possível copiar a conversa em Markdown para a área de transferência.",
+  "420a4f40fd25aefc": "Markdown copiado para a área de transferência",
+  "c7617459744ad3e7": "Conversa exportada",
+  "431e8803c1a9e1d2": "Baixar .md",
+  "3dd82372b9977eb0": "Não foi possível copiar a conversa",
+  "b0569e0e9344c50b": "Não foi possível exportar a conversa",
+  "3621fdf7bea507ee": "Exportando…",
+  "619dc9f426b4063f": "Exportar conversa",
+  "6e0178409e00a616": "Exportar como Markdown (.md)",
+  "18739122d4707c9c": "Exportar como JSON (.json)",
+  "26cd7480f17cebfa": "Copiar Markdown",
+  "ddaabd3d61758379": "Exportar a conversa como Markdown",
+  "44917d08043bbede": "Exportar a conversa como JSON",
+  "39fad50a2819a36f": "Copiar a conversa como Markdown"
 }

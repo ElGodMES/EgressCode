@@ -36,6 +36,7 @@ import { withExecutedModelNote } from "@egresscode/provider-core/server/subagent
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
+  plannerDelegationModes,
   resolveInteractionMode,
   resolveRuntimeMode,
   taskPrompt,
@@ -135,7 +136,7 @@ export class RemoteDelegation extends Context.Service<
      */
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
   }
->()("t3/peer/RemoteDelegation") {}
+>()("ec/peer/RemoteDelegation") {}
 
 /** The other side refused because the thread there runs above this caller's modes. */
 const isModeRefusal = (error: OrchestratorMcpFailure) =>
@@ -288,6 +289,12 @@ const make = Effect.gen(function* () {
       }
       const parentNodeId = parentRun.rootNodeId;
       const { target } = input;
+      if (input.role === "inspector") {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Leaf Inspector delegation uses the parent environment.",
+        });
+      }
       // A worktree there would branch from a commit this checkout has and the
       // other may not, so a remote task runs in that project's checkout.
       if (input.isolation === "worktree") {
@@ -329,9 +336,11 @@ const make = Effect.gen(function* () {
           ? undefined
           : yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode);
       const interactionMode =
-        input.interactionMode === undefined || input.interactionMode === "inherit"
-          ? undefined
-          : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
+        input.role === "planner"
+          ? plannerDelegationModes(input).interactionMode
+          : input.interactionMode === undefined || input.interactionMode === "inherit"
+            ? undefined
+            : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
       const projectId = yield* resolveRemoteProject(
         scope,
         target.environmentId,

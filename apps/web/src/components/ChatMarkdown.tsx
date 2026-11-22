@@ -5,6 +5,8 @@ import { resolvePathLinkTarget } from "@egresscode/shared/fileLinks";
 import { clientHostEnvironmentAtom } from "../state/clientHostEnvironment";
 import { buildFileLinkParentSuffixByPath, fileLinkLabel } from "@egresscode/shared/fileLinks";
 import {
+  dedupeHastAdjacentFileReferences,
+  type HastFileDedupeNode,
   isWindowsDrivePathHref,
   normalizeMarkdownLinkDestination,
   extractInlineCodeSpans,
@@ -414,19 +416,46 @@ function normalizeMarkdownLinkHrefKey(href: string): string {
     : rewrittenHref;
 }
 
-// Heading ids are added after sanitizing, which would prefix them a second time.
-const CHAT_MARKDOWN_RENDER_REHYPE_PLUGINS = [
-  ...CHAT_MARKDOWN_REHYPE_PLUGINS,
-  rehypeHeadingIds,
-  rehypeTextDirection,
-  rehypeChipPunctuation,
-] satisfies NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
+const CHAT_MARKDOWN_REHYPE_CACHE_LIMIT = 64;
+const chatMarkdownRehypePluginsCache = new Map<string, PluggableList>();
 
-const CHAT_MARKDOWN_LITERAL_HTML_REHYPE_PLUGINS = [
-  rehypeHeadingIds,
-  rehypeTextDirection,
-  rehypeChipPunctuation,
-] satisfies NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
+function rehypeDedupeAdjacentFileReferences(cwd: string | undefined, baseDir: string | undefined) {
+  return () => (tree: HastFileDedupeNode) => {
+    dedupeHastAdjacentFileReferences(tree, cwd, baseDir);
+  };
+}
+
+// Heading ids are added after sanitizing, which would prefix them a second time.
+function getChatMarkdownRehypePlugins(
+  parseRawHtml: boolean,
+  cwd: string | undefined,
+  imageBaseDir: string | undefined,
+): PluggableList {
+  const baseDir = imageBaseDir ?? cwd;
+  const key = `${parseRawHtml ? 1 : 0}\u0000${cwd ?? ""}\u0000${baseDir ?? ""}`;
+  const cached = chatMarkdownRehypePluginsCache.get(key);
+  if (cached) return cached;
+  const plugins: PluggableList = parseRawHtml
+    ? [
+        ...CHAT_MARKDOWN_REHYPE_PLUGINS,
+        rehypeHeadingIds,
+        rehypeTextDirection,
+        rehypeDedupeAdjacentFileReferences(cwd, baseDir),
+        rehypeChipPunctuation,
+      ]
+    : [
+        rehypeHeadingIds,
+        rehypeTextDirection,
+        rehypeDedupeAdjacentFileReferences(cwd, baseDir),
+        rehypeChipPunctuation,
+      ];
+  if (chatMarkdownRehypePluginsCache.size >= CHAT_MARKDOWN_REHYPE_CACHE_LIMIT) {
+    const oldest = chatMarkdownRehypePluginsCache.keys().next().value;
+    if (oldest !== undefined) chatMarkdownRehypePluginsCache.delete(oldest);
+  }
+  chatMarkdownRehypePluginsCache.set(key, plugins);
+  return plugins;
+}
 
 function markdownUrlTransform(href: string) {
   if (parseAssistantCitationHref(href)) return href;
@@ -1952,11 +1981,11 @@ function ChatMarkdown({
             key={index}
             text={source}
             remarkPlugins={remarkPlugins}
-            rehypePlugins={
-              parseRawHtml
-                ? CHAT_MARKDOWN_RENDER_REHYPE_PLUGINS
-                : CHAT_MARKDOWN_LITERAL_HTML_REHYPE_PLUGINS
-            }
+            rehypePlugins={getChatMarkdownRehypePlugins(
+              parseRawHtml,
+              props.cwd,
+              props.imageBaseDir,
+            )}
             shared={!uncachedPlugins}
             // Every block before the last is finished, so its parse can be reused.
             cache={!props.isStreaming || index < blocks.length - 1}

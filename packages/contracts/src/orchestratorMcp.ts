@@ -138,6 +138,7 @@ export const OrchestratorMcpInteractionMode = Schema.Union([
 export type OrchestratorMcpInteractionMode = typeof OrchestratorMcpInteractionMode.Type;
 
 export const OrchestratorMcpTaskRole = Schema.Literals([
+  "planner",
   "implementation",
   "research",
   "review",
@@ -169,6 +170,9 @@ export const OrchestratorMcpTerminalDelegatedTaskStatus = Schema.Literals([
 export type OrchestratorMcpTerminalDelegatedTaskStatus =
   typeof OrchestratorMcpTerminalDelegatedTaskStatus.Type;
 
+export const ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS = 120_000;
+export const ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS = 300_000;
+
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   task: OrchestratorMcpPrompt,
   // Some providers send the whole target object as JSON text.
@@ -190,7 +194,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     }),
   ),
   timeoutMs: Schema.optional(Schema.Finite).annotate({
-    description: "Mode 'wait' only. At most 45 s. A timeout does not cancel the child.",
+    description: "Mode 'wait' only. At most 300 s. Timeout keeps child running.",
   }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
   runtimeMode: Schema.optional(

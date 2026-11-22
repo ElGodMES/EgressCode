@@ -57,12 +57,16 @@ export function TurnActorBadge(props: {
   if (!hasIcon && !roleLabel && !modelLabel && !effortLabel) return null;
 
   const isCompleted = tone === "completed";
-  const roleClassName = isCompleted
-    ? "max-w-[9rem] truncate font-medium text-foreground/85 transition-colors group-hover/fold-btn:text-foreground group-focus-visible/fold-btn:text-foreground"
-    : "max-w-[9rem] truncate font-medium text-foreground/85";
+  const roleLayoutClassName = modelLabel ? "max-w-[min(9rem,55%)] shrink-0" : "min-w-0";
+  const roleClassName = cn(
+    roleLayoutClassName,
+    "truncate font-medium text-foreground/85",
+    isCompleted &&
+      "transition-colors group-hover/fold-btn:text-foreground group-focus-visible/fold-btn:text-foreground",
+  );
   const modelClassName = isCompleted
-    ? "min-w-0 truncate font-medium text-foreground/85 transition-colors group-hover/fold-btn:text-foreground group-focus-visible/fold-btn:text-foreground"
-    : "min-w-0 truncate font-medium text-foreground/85";
+    ? "min-w-0 shrink truncate font-medium text-foreground/85 transition-colors group-hover/fold-btn:text-foreground group-focus-visible/fold-btn:text-foreground"
+    : "min-w-0 shrink truncate font-medium text-foreground/85";
   const effortClassName = isCompleted
     ? "shrink-0 font-normal text-muted-foreground transition-colors group-hover/fold-btn:text-foreground/80 group-focus-visible/fold-btn:text-foreground/80 @max-[340px]:hidden"
     : "shrink-0 font-normal text-muted-foreground @max-[340px]:hidden";
@@ -71,7 +75,10 @@ export function TurnActorBadge(props: {
   const badge = (
     <span
       data-turn-actor="true"
-      className={cn("inline-flex min-w-0 items-center gap-1.5", className)}
+      className={cn(
+        "inline-flex min-w-0 shrink-0 max-w-[min(22rem,48cqw)] items-center gap-1.5",
+        className,
+      )}
     >
       {hasIcon && <TurnActorIcon actor={actor} />}
       {roleLabel && <span className={roleClassName}>{roleLabel}</span>}

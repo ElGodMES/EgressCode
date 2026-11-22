@@ -127,6 +127,39 @@ describe("inline code that names a file", () => {
       ).toBe(path);
     }
   });
+
+  it("collapses adjacent duplicate shortened file references while keeping distinct paths and line anchors", () => {
+    const fileUri =
+      "file:///C:/Github/EgressCode/apps/web/src/components/settings/AgentTeamSettings.tsx";
+    const relPath = "apps/web/src/components/settings/AgentTeamSettings.tsx";
+
+    expect(rewrite(`Updated [AgentTeamSettings.tsx](${fileUri}) (\`${relPath}\`).`)).toBe(
+      `Updated [AgentTeamSettings.tsx](${fileUri}).`,
+    );
+    expect(rewrite(`Updated \`${relPath}\` ([AgentTeamSettings.tsx](${fileUri})).`)).toBe(
+      `Updated [AgentTeamSettings.tsx](${fileUri}).`,
+    );
+    expect(
+      markdownForNativeRendering(
+        `Updated AgentTeamSettings.tsx ([AgentTeamSettings.tsx](${fileUri})).`,
+        ENRICHED_INLINE_FILE_LINK_REGEX,
+      ),
+    ).toBe(`Updated [AgentTeamSettings.tsx](${fileUri}).`);
+    expect(rewrite(`Updated [AgentTeamSettings.tsx](${fileUri}) — \`${relPath}\`.`)).toBe(
+      `Updated [AgentTeamSettings.tsx](${fileUri}).`,
+    );
+
+    expect(rewrite("Compare `packages/a/index.ts` (`packages/b/index.ts`).")).toBe(
+      "Compare [packages/a/index.ts](<packages/a/index.ts>) ([packages/b/index.ts](<packages/b/index.ts>)).",
+    );
+    expect(
+      rewrite(
+        "Compare [Foo.tsx#L10](/repo/apps/web/Foo.tsx#L10) ([Foo.tsx#L42](/repo/apps/web/Foo.tsx#L42)).",
+      ),
+    ).toBe(
+      "Compare [Foo.tsx#L10](/repo/apps/web/Foo.tsx#L10) ([Foo.tsx#L42](/repo/apps/web/Foo.tsx#L42)).",
+    );
+  });
 });
 
 // Freeze the pre-optimization passes so shared transform regressions cannot change the oracle.

@@ -165,6 +165,10 @@ describe("T3 orchestration instructions", () => {
       EC_CODE_ORCHESTRATION_INSTRUCTIONS,
       "wait only when a hint reports a live thread on one of them",
     );
+    assert.include(
+      EC_CODE_ORCHESTRATION_INSTRUCTIONS,
+      'use `mode:"wait"` (`timeoutMs:300000`) for one sequential blocker and `mode:"async"` for parallel work',
+    );
   });
 
   it("reach ACP agents again when the roster becomes pre-resolved mid-thread", () => {

@@ -401,7 +401,16 @@ import {
 } from "./chat/useSystemComposerBanners";
 import { useDraftHeroLayoutTransition } from "./chat/useDraftHeroLayoutTransition";
 import { useLocalDispatchState } from "./chat/useLocalDispatchState";
-import { draftFanoutSelectionsAtom, draftSendState } from "./chat/chatViewSend";
+import {
+  applyTeamSendOverridePatch,
+  draftFanoutSelectionsAtom,
+  draftSendState,
+  isAgentTeamThread,
+  readTeamSendOverride,
+  resolveRouteTeamPendingHandoffSelection,
+  type TeamSendOverride,
+  teamThreadSelectionsAtom,
+} from "./chat/chatViewSend";
 import {
   isCompactCommandMessage,
   type LocalThreadErrorEntry,
@@ -532,9 +541,6 @@ export default function ChatView(props: ChatViewProps) {
           lastVisitedAt: fallbackLastVisitedAt,
         });
   const promptRef = useRef("");
-  const sendWithoutTeamRef = useRef(false);
-  const sendToTeamRef = useRef(false);
-  const clearSendToTeamRef = useRef<(() => void) | null>(null);
   const localComposerRef = useRef<ChatComposerHandle | null>(null);
   const composerRef = useComposerHandleContext() ?? localComposerRef;
   const queuedRunEdit = useQueuedRunEdit({
@@ -2542,9 +2548,47 @@ export default function ChatView(props: ChatViewProps) {
     hasMoreHistory: serverThreadHistory.hasMoreHistory,
     latestUserMessageAt: serverThread?.latestUserMessageAt ?? null,
   });
-  const pendingHandoffSelection =
+  const effectiveAgentRoles =
+    serverProjection?.thread.agentRoles ?? activeProjectSettings.settings.agentRoles;
+  const effectiveAgentRoleAssignments =
+    serverProjection?.thread.agentRoleAssignments ??
+    activeProjectSettings.settings.agentRoleAssignments;
+  const [teamSendOverridesByThreadKey, setTeamSendOverridesByThreadKey] = useState<
+    Readonly<Record<string, TeamSendOverride>>
+  >({});
+  const teamSendOverridesByThreadKeyRef = useRef<Readonly<Record<string, TeamSendOverride>>>({});
+  const updateTeamSendOverrideStable = useStableCallback(
+    (threadKey: string, patch: Partial<TeamSendOverride>) => {
+      teamSendOverridesByThreadKeyRef.current = applyTeamSendOverridePatch(
+        teamSendOverridesByThreadKeyRef.current,
+        threadKey,
+        patch,
+      );
+      setTeamSendOverridesByThreadKey((current) =>
+        applyTeamSendOverridePatch(current, threadKey, patch),
+      );
+    },
+  );
+  const teamSendOverride = readTeamSendOverride(teamSendOverridesByThreadKey, routeThreadKey);
+  const teamSelectionsForThread = useAtomValue(teamThreadSelectionsAtom(routeThreadRef.threadId));
+  const isExistingTeamThread =
+    isServerThread &&
+    (serverProjection?.thread.agentRoles != null ||
+      serverProjection?.thread.agentRoleAssignments != null ||
+      teamSelectionsForThread === true ||
+      isAgentTeamThread(serverProjection?.messages));
+  const basePendingHandoffSelection =
     (composerModelSelectionApplies ? composerSelectedModelSelection : null) ??
     activeThread?.modelSelection;
+  const pendingHandoffSelection = resolveRouteTeamPendingHandoffSelection({
+    overridesByRouteKey: teamSendOverridesByThreadKey,
+    routeKey: routeThreadKey,
+    selectedModelSelection: basePendingHandoffSelection,
+    isExistingTeam: isExistingTeamThread,
+    multipleModelSelections,
+    roleAssignments: effectiveAgentRoleAssignments,
+    providerInstanceEntries,
+  });
   const pendingHandoffSelectionUsable = providerInstanceEntries.some(
     (entry) =>
       entry.instanceId === pendingHandoffSelection?.instanceId &&
@@ -2980,11 +3024,6 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     setThreadError,
   });
-  const effectiveAgentRoles =
-    serverProjection?.thread.agentRoles ?? activeProjectSettings.settings.agentRoles;
-  const effectiveAgentRoleAssignments =
-    serverProjection?.thread.agentRoleAssignments ??
-    activeProjectSettings.settings.agentRoleAssignments;
   const { onSend } = useComposerSend({
     environmentId,
     routeThreadKey,
@@ -2999,9 +3038,8 @@ export default function ChatView(props: ChatViewProps) {
     activeProjectDefaultModelSelection,
     agentRoles: effectiveAgentRoles,
     agentRoleAssignments: effectiveAgentRoleAssignments,
-    sendWithoutTeamRef,
-    sendToTeamRef,
-    clearSendToTeamRef,
+    teamSendOverridesByThreadKeyRef,
+    updateTeamSendOverride: updateTeamSendOverrideStable,
     threadMessages: serverProjection?.messages,
     activeMessageCount,
     isServerThread,
@@ -3836,9 +3874,8 @@ export default function ChatView(props: ChatViewProps) {
                                 onPageScrollRelease={onComposerPageScrollReleaseStable}
                                 onCompactContext={onComposerCompactContextStable}
                                 onSend={onComposerSendStable}
-                                sendWithoutTeamRef={sendWithoutTeamRef}
-                                sendToTeamRef={sendToTeamRef}
-                                clearSendToTeamRef={clearSendToTeamRef}
+                                teamSendOverride={teamSendOverride}
+                                onTeamSendOverrideChange={updateTeamSendOverrideStable}
                                 threadMessages={serverProjection?.messages}
                                 onResume={onComposerResumeStable}
                                 onInterrupt={onInterruptStable}

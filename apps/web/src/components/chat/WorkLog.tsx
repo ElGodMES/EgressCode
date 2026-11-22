@@ -22,13 +22,14 @@ export function WorkLogBlock({
 }) {
   return (
     <div
-      className={
+      className={cn(
+        "@container w-full min-w-0",
         continues || layout === "group-header"
           ? "pb-0"
           : layout === "group-content"
             ? "pb-1"
-            : "pb-2"
-      }
+            : "pb-2",
+      )}
     >
       {children}
     </div>
@@ -38,7 +39,7 @@ export function WorkLogBlock({
 export function WorkLogList({ children }: { children: ReactNode }) {
   return (
     <GroupedRows value>
-      <div className="flex min-w-0 flex-col">{children}</div>
+      <div className="@container flex w-full min-w-0 flex-col">{children}</div>
     </GroupedRows>
   );
 }

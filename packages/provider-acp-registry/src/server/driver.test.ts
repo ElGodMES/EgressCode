@@ -1617,3 +1617,37 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       }),
   );
 });
+
+describe("normalizeDevinToolCall", () => {
+  it("promotes cognition.ai/inferenceToolName across generic titles while preserving custom titles", async () => {
+    const { normalizeDevinToolCall } = await import("./devinAcp.ts");
+    const baseTool = {
+      toolCallId: "devin-mcp-1",
+      kind: "other",
+      status: "inProgress",
+      title: "Running Tool",
+      locations: [],
+      data: {
+        title: "Running Tool",
+        meta: { "cognition.ai/inferenceToolName": "mcp__eccode__ec_ws_search" },
+      },
+    } as const;
+
+    for (const title of ["", "Tool", "Running Tool", "mcp__eccode__ec_ws_search"]) {
+      const normalized = normalizeDevinToolCall({
+        ...baseTool,
+        title,
+        data: { ...baseTool.data, title },
+      });
+      expect(normalized.title).toBe("mcp__eccode__ec_ws_search");
+      expect(normalized.data.title).toBe("mcp__eccode__ec_ws_search");
+    }
+
+    const custom = {
+      ...baseTool,
+      title: "Inspect workspace",
+      data: { ...baseTool.data, title: "Inspect workspace" },
+    };
+    expect(normalizeDevinToolCall(custom)).toBe(custom);
+  });
+});

@@ -827,6 +827,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
 
     const isExcludedByIgnoreFiles = makeIgnoreFileFilter();
     const matches: Array<ProjectSearchContentsResult["matches"][number]> = [];
+    const perFileCounts = new Map<string, number>();
+    let hitPerFileLimit = false;
     let rangesCutOff = false;
     for (const record of parseGitGrepRecords(
       result.value.stdout,
@@ -835,6 +837,11 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     )) {
       const [relativePath, lineNumber, rawLine] = record as [string, string, string];
       if (yield* isExcludedByIgnoreFiles(relativePath)) continue;
+      const nextFileCount = (perFileCounts.get(relativePath) ?? 0) + 1;
+      perFileCounts.set(relativePath, nextFileCount);
+      if (nextFileCount >= options.maxMatchesPerFile) {
+        hitPerFileLimit = true;
+      }
       const key = `${relativePath}\0${lineNumber}`;
       // Lines past the cut-off of a truncated ranges run have no ranges; stop there instead.
       if (rangesTruncated && !regexMatches.has(key)) {
@@ -871,7 +878,11 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }
     return Option.some({
       matches: matches.slice(0, input.limit),
-      truncated: matches.length > input.limit || result.value.stdoutTruncated || rangesCutOff,
+      truncated:
+        matches.length > input.limit ||
+        result.value.stdoutTruncated ||
+        rangesCutOff ||
+        hitPerFileLimit,
       ...(regexFallbackError !== undefined ? { regexFallbackError } : {}),
     });
   });
@@ -1328,6 +1339,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       ? Math.max(input.limit, CONTENT_SEARCH_MAX_MATCHES_PER_FILE)
       : input.limit;
     const matches: Array<ProjectSearchContentsResult["matches"][number]> = [];
+    const perFileCounts = new Map<string, number>();
+    let hitPerFileLimit = false;
     let nextCursor: GrepCursor | null = null;
     let regexFallbackError: string | undefined;
     let retryLiterally = false;
@@ -1354,13 +1367,19 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
 
       for (const match of result.items) {
         if (isIgnoredPath(ignoredPaths, match.relativePath, hostIsWindows)) continue;
+        const normalizedPath = toPosixPath(match.relativePath, hostIsWindows);
+        const nextFileCount = (perFileCounts.get(normalizedPath) ?? 0) + 1;
+        perFileCounts.set(normalizedPath, nextFileCount);
+        if (nextFileCount >= CONTENT_SEARCH_MAX_MATCHES_PER_FILE) {
+          hitPerFileLimit = true;
+        }
         const matchRanges = mapContentMatchRanges(match.lineContent, match.matchRanges).filter(
           (range) => !input.wholeWord || isWholeWordRange(match.lineContent, range),
         );
         // fff reports hits past its 512-char lineContent cap with no ranges, so whole words can't be verified there.
         if (input.wholeWord && matchRanges.length === 0) continue;
         matches.push({
-          path: toPosixPath(match.relativePath, hostIsWindows),
+          path: normalizedPath,
           lineNumber: match.lineNumber,
           lineContent: match.lineContent,
           matchRanges,
@@ -1375,7 +1394,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
 
     return {
       matches: matches.slice(0, input.limit),
-      truncated: matches.length > input.limit || nextCursor !== null,
+      truncated: matches.length > input.limit || nextCursor !== null || hitPerFileLimit,
       ...(regexFallbackError !== undefined ? { regexFallbackError } : {}),
     };
   });

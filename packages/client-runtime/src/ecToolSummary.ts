@@ -1,6 +1,9 @@
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
-import type { T3McpToolSummaryAction } from "@egresscode/shared/t3McpToolPresentation";
+import {
+  unwrapMcpWrapperToolCall,
+  type T3McpToolSummaryAction,
+} from "@egresscode/shared/t3McpToolPresentation";
 import { unwrapAcpToolContentText } from "@egresscode/shared/toolOutput";
 
 export interface EcToolSummaryCall {
@@ -69,6 +72,8 @@ function readResult(value: unknown, depth = 0): ToolResult {
 
 function readInput(value: unknown): Record<string, unknown> | undefined {
   const input = readResult(value).data;
+  const wrapper = unwrapMcpWrapperToolCall({ args: input });
+  if (wrapper) return wrapper.argumentsRecord;
   // Historical Cursor items retain the MCP args envelope.
   return input && typeof input.toolName === "string" ? asRecord(input.args) : input;
 }

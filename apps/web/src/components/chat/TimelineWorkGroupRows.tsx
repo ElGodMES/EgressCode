@@ -371,7 +371,13 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
   return (
     <div className="@container border-b border-border/60 pb-2 pt-1">
       <div className="flex min-h-6 min-w-0 items-center gap-1.5 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums">
-        {actor ? <TurnActorBadge actor={actor} tone="active" /> : null}
+        {actor ? (
+          <TurnActorBadge
+            actor={actor}
+            tone="active"
+            className="min-w-0 shrink max-w-[min(24rem,60cqw)]"
+          />
+        ) : null}
         {hasActorText ? (
           <span aria-hidden="true" className="shrink-0 text-muted-foreground/60">
             ·
@@ -494,7 +500,7 @@ function LiveActorThinkingRow({
                   showEffort={false}
                   tone="active"
                   includeTooltip={false}
-                  className={constrainActorPrefix ? "max-w-[45%] shrink" : "min-w-0"}
+                  className="min-w-0 shrink-0 max-w-[min(22rem,48cqw)]"
                 />
                 <span aria-hidden="true" className="shrink-0 text-muted-foreground/60">
                   ·
@@ -504,7 +510,7 @@ function LiveActorThinkingRow({
             <span
               className={cn(
                 "relative overflow-hidden whitespace-nowrap",
-                constrainActorPrefix ? "min-w-0 flex-1" : "min-w-0 truncate",
+                constrainActorPrefix ? "min-w-0 shrink flex-1" : "min-w-0 shrink truncate",
               )}
             >
               <span className={cn("block truncate", active && !shimmer && "live-tool-shine")}>
@@ -551,11 +557,11 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
     <LiveActivityRow label={statusLabel} iconName="brain" active={live} shimmer={live} />
   );
   const { groupId } = row;
-  if (groupId === undefined) return activity;
+  if (groupId === undefined) return <div className="@container w-full min-w-0">{activity}</div>;
   return (
     <button
       type="button"
-      className="group/live-work flex min-h-6 w-full max-w-full cursor-pointer items-center rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+      className="group/live-work @container flex min-h-6 w-full max-w-full cursor-pointer items-center rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
       aria-expanded={row.expanded === true}
       onClick={() => ctx.onToggleWorkGroup(groupId, row.id)}
     >
@@ -663,7 +669,7 @@ function LiveActivityContent({
             <>
               <TurnActorBadge
                 actor={actor}
-                className="max-w-[45%] shrink"
+                className="min-w-0 shrink-0 max-w-[min(22rem,48cqw)]"
                 showIcon={false}
                 showEffort={false}
                 includeTooltip={false}
@@ -676,7 +682,7 @@ function LiveActivityContent({
           ) : null}
           <span
             className={cn(
-              "block min-w-0 truncate",
+              "block min-w-0 shrink truncate",
               highlighted && "text-foreground",
               active && "live-tool-shine",
             )}
@@ -729,7 +735,7 @@ export function LiveWorkEntryTimelineRow({
     <button
       type="button"
       className={cn(
-        "group/live-work flex w-full max-w-full cursor-pointer rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
+        "group/live-work @container flex w-full max-w-full cursor-pointer rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
         thoughtLine ? "flex-col items-start" : "min-h-6 items-center",
       )}
       aria-label={

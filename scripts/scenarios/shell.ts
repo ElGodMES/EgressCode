@@ -1,3 +1,9 @@
+import * as HostProcess from "@egresscode/shared/HostProcess";
+import {
+  normalizeUtf8ProcessOutput,
+  resolveSpawnCommand,
+  withUtf8ProcessEnv,
+} from "@egresscode/shared/shell";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -18,25 +24,62 @@ interface RunOptions {
   readonly echo?: boolean;
 }
 
-const collect = <E>(stream: Stream.Stream<Uint8Array, E>, echo: boolean) =>
-  echo
-    ? stream.pipe(
-        Stream.decodeText(),
-        Stream.splitLines,
-        Stream.tap((line) => Console.error(line)),
-        Stream.runCollect,
-        Effect.map((lines) => [...lines].join("\n")),
-      )
-    : Stream.mkString(Stream.decodeText(stream));
+function concatBytes(chunks: Iterable<Uint8Array>): Uint8Array {
+  const list = Array.from(chunks);
+  if (list.length === 0) return new Uint8Array(0);
+  if (list.length === 1) return list[0]!;
+  let total = 0;
+  for (const chunk of list) {
+    total += chunk.byteLength;
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of list) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+// Called within scenario.run's span.
+const collect = Effect.fnUntraced(function* <E>(
+  stream: Stream.Stream<Uint8Array, E>,
+  echo: boolean,
+) {
+  if (!echo) {
+    const chunks = yield* Stream.runCollect(stream);
+    return normalizeUtf8ProcessOutput(concatBytes(chunks));
+  }
+  const chunks: Array<Uint8Array> = [];
+  yield* stream.pipe(
+    Stream.tap((chunk) =>
+      Effect.sync(() => {
+        chunks.push(chunk);
+      }),
+    ),
+    Stream.decodeText(),
+    Stream.splitLines,
+    Stream.runForEach((line) => Console.error(normalizeUtf8ProcessOutput(line))),
+  );
+  return normalizeUtf8ProcessOutput(concatBytes(chunks));
+});
 
 /** Runs a command to its end and returns what it printed. */
 export const run = Effect.fn("scenario.run")(
   function* (program: string, args: ReadonlyArray<string>, options: RunOptions = {}) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const effectiveEnv = withUtf8ProcessEnv(options.env ?? (yield* HostProcess.Environment));
+    const spawnCommand = yield* resolveSpawnCommand(program, args, {
+      cwd: options.cwd,
+      env: effectiveEnv,
+      extendEnv: false,
+    });
     const child = yield* spawner.spawn(
-      ChildProcess.make(program, [...args], {
+      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
         ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-        ...(options.env === undefined ? {} : { env: options.env, extendEnv: false }),
+        env: effectiveEnv,
+        extendEnv: false,
+        shell: spawnCommand.shell,
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",

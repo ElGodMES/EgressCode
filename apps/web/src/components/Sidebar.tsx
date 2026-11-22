@@ -241,6 +241,10 @@ import {
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { titleRegenerationToast } from "./threadTitleRegenerationToast";
 import { copyThreadReference } from "../lib/copyThreadReference";
+import {
+  isThreadExportInFlight,
+  runThreadConversationExport,
+} from "../lib/exportThreadConversation";
 import { threadChipCopyTarget } from "@egresscode/client-runtime/thread-reference";
 import { Button } from "./ui/button";
 import { isProjectPinShortcut, ProjectPinButton } from "./ProjectPinButton";
@@ -2666,6 +2670,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               isSnoozed,
               canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
               isRegeneratingTitle,
+              isExporting: isThreadExportInFlight(threadRef),
               isRunning: !threadRuntimeCanArchive(thread.runtime),
               canShareWithGuest: appAtomRegistry.get(
                 canShareWithGuestAtom(threadRef.environmentId),
@@ -2827,6 +2832,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             if (thread.branch) {
               copyBranchToClipboard(thread.branch, { branch: thread.branch });
             }
+            return;
+          case "export-markdown":
+          case "export-json":
+          case "copy-markdown":
+            void runThreadConversationExport(threadRef, clicked.value, thread.title);
             return;
           case "copy-thread":
             void copyThreadReference(

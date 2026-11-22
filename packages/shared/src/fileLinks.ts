@@ -194,3 +194,92 @@ export function fileLinkLabel(
     .filter(Boolean)
     .join(" · ");
 }
+
+function safeDecodeFileTargetComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function parseComparableFileTarget(rawTarget: string): FilePathPosition | null {
+  const trimmed = rawTarget.trim();
+  const unwrapped =
+    trimmed.startsWith("<") && trimmed.endsWith(">") ? trimmed.slice(1, -1).trim() : trimmed;
+  if (unwrapped.length === 0 || unwrapped.startsWith("#") || unwrapped.startsWith("//")) {
+    return null;
+  }
+  let rawPath: string;
+  let rawHash: string;
+  if (unwrapped.toLowerCase().startsWith("file:")) {
+    const parsedUrl = parseFileUrlHref(unwrapped);
+    if (!parsedUrl) return null;
+    rawPath = parsedUrl.path;
+    rawHash = parsedUrl.hash;
+  } else {
+    const hashIndex = unwrapped.indexOf("#");
+    const pathWithSearch = hashIndex >= 0 ? unwrapped.slice(0, hashIndex) : unwrapped;
+    rawHash = hashIndex >= 0 ? unwrapped.slice(hashIndex) : "";
+    const queryIndex = pathWithSearch.indexOf("?");
+    rawPath = queryIndex >= 0 ? pathWithSearch.slice(0, queryIndex) : pathWithSearch;
+  }
+  const decodedHash = safeDecodeFileTargetComponent(rawHash.trim());
+  if (decodedHash.length > 0 && !POSITION_HASH_PATTERN.test(decodedHash)) return null;
+  const decodedPath = stripSlashPrefixedWindowsDrive(safeDecodeFileTargetComponent(rawPath.trim()));
+  if (decodedPath.length === 0) return null;
+  if (!isWindowsAbsolutePath(decodedPath) && /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(decodedPath)) {
+    return null;
+  }
+  const position = splitFilePathPosition(decodedPath, decodedHash);
+  return position.path.length > 0 ? position : null;
+}
+
+export function areEquivalentShortenedFileTargets(
+  leftTarget: string,
+  rightTarget: string,
+  cwd?: string,
+): boolean {
+  const left = parseComparableFileTarget(leftTarget);
+  const right = parseComparableFileTarget(rightTarget);
+  if (!left || !right) return false;
+  if (left.line !== right.line || left.column !== right.column || left.endLine !== right.endLine) {
+    return false;
+  }
+
+  const resolveComparablePath = (rawPath: string): string => {
+    const hasDirectoryHint =
+      /[\\/]/.test(rawPath) || rawPath.startsWith(".") || rawPath.startsWith("~");
+    if (cwd && !isAbsolutePath(rawPath) && hasDirectoryHint) {
+      return splitFilePathPosition(resolvePathLinkTarget(rawPath, cwd)).path;
+    }
+    return rawPath;
+  };
+
+  const leftResolvedPath = resolveComparablePath(left.path);
+  const rightResolvedPath = resolveComparablePath(right.path);
+  const normalizeComparable = (value: string) =>
+    value
+      .replaceAll("\\", "/")
+      .replace(/^(?:\.\/)+/, "")
+      .replace(/\/+$/, "");
+
+  const leftNormalized = normalizeComparable(leftResolvedPath);
+  const rightNormalized = normalizeComparable(rightResolvedPath);
+  if (leftNormalized.length === 0 || rightNormalized.length === 0) return false;
+
+  const caseInsensitive =
+    isWindowsPathStyle(leftResolvedPath) ||
+    isWindowsPathStyle(rightResolvedPath) ||
+    (cwd !== undefined && isWindowsPathStyle(cwd));
+  const a = caseInsensitive ? leftNormalized.toLowerCase() : leftNormalized;
+  const b = caseInsensitive ? rightNormalized.toLowerCase() : rightNormalized;
+  if (a !== b && !a.endsWith(`/${b}`) && !b.endsWith(`/${a}`)) return false;
+
+  const emptyDisambiguation = new Map<string, string>();
+  const leftLabel = fileLinkLabel({ ...left, path: leftResolvedPath }, emptyDisambiguation);
+  const rightLabel = fileLinkLabel({ ...right, path: rightResolvedPath }, emptyDisambiguation);
+  return caseInsensitive
+    ? leftLabel.toLowerCase() === rightLabel.toLowerCase()
+    : leftLabel === rightLabel;
+}

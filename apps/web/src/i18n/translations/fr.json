@@ -11444,5 +11444,22 @@
   "71ebf2ed865b258e": "{status, select, inProgress {Fusion d'une pull request} completed {Pull request fusionnée} failed {Échec de la fusion d'une pull request} declined {Fusion d'une pull request refusée} stopped {Fusion d'une pull request arrêtée} other {Fusion d'une pull request}}",
   "9e7150a1d7bc1033": "{status, select, inProgress {Fusion de {changeRequest} #{number}} completed {{changeRequest} #{number} fusionnée} failed {Échec de la fusion de {changeRequest} #{number}} declined {Fusion de {changeRequest} #{number} refusée} stopped {Fusion de {changeRequest} #{number} arrêtée} other {Fusion de {changeRequest} #{number}}}",
   "60bb2086b5154f2d": "{status, select, inProgress {Lecture des journaux CI} completed {Journaux CI lus} failed {Échec de la lecture des journaux CI} declined {Lecture des journaux CI refusée} stopped {Lecture des journaux CI arrêtée} other {Lecture des journaux CI}}",
-  "880dacab4c72ea38": "{status, select, inProgress {Relance de la CI} completed {CI relancée} failed {Échec de la relance de la CI} declined {Relance de la CI refusée} stopped {Relance de la CI arrêtée} other {Relance de la CI}}"
+  "880dacab4c72ea38": "{status, select, inProgress {Relance de la CI} completed {CI relancée} failed {Échec de la relance de la CI} declined {Relance de la CI refusée} stopped {Relance de la CI arrêtée} other {Relance de la CI}}",
+  "0385d2931027883e": "Copie de la conversation…",
+  "30beca8498d2f8a3": "Exportation de la conversation…",
+  "06486388fe60e0af": "L’API du presse-papiers est indisponible pour la copie de la conversation au format Markdown.",
+  "dc015de6a1daa59e": "Impossible de copier la conversation au format Markdown dans le presse-papiers.",
+  "420a4f40fd25aefc": "Markdown copié dans le presse-papiers",
+  "c7617459744ad3e7": "Conversation exportée",
+  "431e8803c1a9e1d2": "Télécharger le fichier .md",
+  "3dd82372b9977eb0": "Impossible de copier la conversation",
+  "b0569e0e9344c50b": "Impossible d’exporter la conversation",
+  "3621fdf7bea507ee": "Exportation en cours…",
+  "619dc9f426b4063f": "Exporter la conversation",
+  "6e0178409e00a616": "Exporter au format Markdown (.md)",
+  "18739122d4707c9c": "Exporter au format JSON (.json)",
+  "26cd7480f17cebfa": "Copier le Markdown",
+  "ddaabd3d61758379": "Exporter la conversation au format Markdown",
+  "44917d08043bbede": "Exporter la conversation au format JSON",
+  "39fad50a2819a36f": "Copier la conversation au format Markdown"
 }

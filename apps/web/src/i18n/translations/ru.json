@@ -11444,5 +11444,22 @@
   "71ebf2ed865b258e": "{status, select, inProgress {Слияние пул-реквеста} completed {Пул-реквест слит} failed {Не удалось слить пул-реквест} declined {Слияние пул-реквеста отклонено} stopped {Слияние пул-реквеста остановлено} other {Слияние пул-реквеста}}",
   "9e7150a1d7bc1033": "{status, select, inProgress {Слияние {changeRequest} #{number}} completed {{changeRequest} #{number} слит} failed {Не удалось слить {changeRequest} #{number}} declined {Слияние {changeRequest} #{number} отклонено} stopped {Слияние {changeRequest} #{number} остановлено} other {Слияние {changeRequest} #{number}}}",
   "60bb2086b5154f2d": "{status, select, inProgress {Чтение логов CI} completed {Логи CI прочитаны} failed {Не удалось прочитать логи CI} declined {Чтение логов CI отклонено} stopped {Чтение логов CI остановлено} other {Чтение логов CI}}",
-  "880dacab4c72ea38": "{status, select, inProgress {Перезапуск CI} completed {CI перезапущен} failed {Не удалось перезапустить CI} declined {Перезапуск CI отклонён} stopped {Перезапуск CI остановлен} other {Перезапуск CI}}"
+  "880dacab4c72ea38": "{status, select, inProgress {Перезапуск CI} completed {CI перезапущен} failed {Не удалось перезапустить CI} declined {Перезапуск CI отклонён} stopped {Перезапуск CI остановлен} other {Перезапуск CI}}",
+  "0385d2931027883e": "Копирование беседы…",
+  "30beca8498d2f8a3": "Экспорт беседы…",
+  "06486388fe60e0af": "API буфера обмена недоступен для копирования беседы в формате Markdown.",
+  "dc015de6a1daa59e": "Не удалось скопировать беседу в буфер обмена в формате Markdown.",
+  "420a4f40fd25aefc": "Markdown скопирован в буфер обмена",
+  "c7617459744ad3e7": "Беседа экспортирована",
+  "431e8803c1a9e1d2": "Скачать .md",
+  "3dd82372b9977eb0": "Не удалось скопировать беседу",
+  "b0569e0e9344c50b": "Не удалось экспортировать беседу",
+  "3621fdf7bea507ee": "Экспорт…",
+  "619dc9f426b4063f": "Экспортировать беседу",
+  "6e0178409e00a616": "Экспортировать в Markdown (.md)",
+  "18739122d4707c9c": "Экспортировать в JSON (.json)",
+  "26cd7480f17cebfa": "Скопировать Markdown",
+  "ddaabd3d61758379": "Экспортировать беседу в Markdown",
+  "44917d08043bbede": "Экспортировать беседу в JSON",
+  "39fad50a2819a36f": "Скопировать беседу в формате Markdown"
 }

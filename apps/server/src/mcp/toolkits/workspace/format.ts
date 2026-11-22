@@ -1,3 +1,5 @@
+import type { WorkspaceDiagnostics } from "./symbolsAndDiagnostics.ts";
+
 export type SymbolRelationKind = "declaration" | "import" | "export" | "reexport";
 
 export interface FormatMapNode {
@@ -35,6 +37,9 @@ export interface FormatSearchHit {
 
 export interface FormatSearchInput {
   readonly totalHits: number;
+  readonly totalMatches?: number | undefined;
+  readonly offset?: number | undefined;
+  readonly nextCursor?: string | undefined;
   readonly truncated: boolean;
   readonly countComplete: boolean;
   readonly hits: ReadonlyArray<FormatSearchHit>;
@@ -55,6 +60,7 @@ export interface FormatSymbolsInput {
   readonly perFileTotals: ReadonlyMap<string, number>;
   readonly totalObserved: number;
   readonly countComplete: boolean;
+  readonly diagnostics?: WorkspaceDiagnostics;
 }
 
 export interface FormatReadBlockInput {
@@ -120,10 +126,13 @@ export const formatReadBlock = (input: FormatReadBlockInput): string => {
 
 export const formatSearchResult = (input: FormatSearchInput): string => {
   const flags: string[] = [];
+  if (input.offset !== undefined && input.offset > 0) flags.push(`offset=${input.offset}`);
   if (input.truncated) flags.push("truncated");
   if (!input.countComplete) flags.push("count incomplete");
+  if (input.nextCursor !== undefined) flags.push(`next_cursor=${input.nextCursor}`);
   const suffix = flags.length > 0 ? `, ${flags.join(", ")}` : "";
-  const lines = [`${input.hits.length}/${input.totalHits} hits${suffix}`];
+  const denominator = input.totalMatches ?? input.totalHits;
+  const lines = [`${input.hits.length}/${denominator} hits${suffix}`];
   if (input.hits.length === 0) return lines[0]!;
 
   const groups = new Map<string, { readonly language: string; readonly hits: FormatSearchHit[] }>();
@@ -267,7 +276,7 @@ const formatSymbolBody = (hit: FormatSymbolHit): string => {
   return body;
 };
 
-export const formatSymbolsResult = (input: FormatSymbolsInput): string => {
+const formatSymbolRows = (input: FormatSymbolsInput): string => {
   const shown = input.hits.length;
   const globalTruncated = shown < input.totalObserved;
   const countIncomplete = !input.countComplete;
@@ -307,6 +316,21 @@ export const formatSymbolsResult = (input: FormatSymbolsInput): string => {
   }
 
   return lines.join("\n");
+};
+
+export const formatSymbolsResult = (input: FormatSymbolsInput): string => {
+  const symbols = formatSymbolRows(input);
+  const diagnostics = input.diagnostics;
+  if (diagnostics === undefined) return symbols;
+  return [
+    symbols,
+    `diagnostics (${diagnostics.entries.length}/${diagnostics.total}${diagnostics.truncated ? ", truncated" : ""})`,
+    ...diagnostics.entries.map(
+      (entry) =>
+        `${formatPathLabel(entry.file)}:${entry.line}:${entry.column}| [${entry.code === undefined ? "" : `${entry.code}/`}${entry.severity}] ${entry.message.length <= 400 ? entry.message : `${entry.message.slice(0, 399)}…`}`,
+    ),
+    ...diagnostics.statuses,
+  ].join("\n");
 };
 
 export const formatRecentResult = (input: FormatRecentInput): string => {

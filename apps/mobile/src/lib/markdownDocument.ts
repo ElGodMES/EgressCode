@@ -4,11 +4,18 @@ import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
 import { remarkKeepWindowsProsePaths } from "@egresscode/shared/markdownWindowsPaths";
 import {
+  areEquivalentShortenedFileTargets,
+  buildFileLinkParentSuffixByPath,
+  splitFilePathPosition,
+} from "@egresscode/shared/fileLinks";
+import {
   absoluteFilePathMatches,
   inlineCodeFilePathCandidate,
+  isMarkdownFileLinkLabel,
+  normalizeMarkdownLinkDestination,
   parseMarkdownFileLink,
 } from "@egresscode/shared/markdownLinks";
-import { isWindowsAbsolutePath } from "@egresscode/shared/path";
+import { isAbsolutePath, isWindowsAbsolutePath } from "@egresscode/shared/path";
 
 const parser = unified().use(remarkParse).use(remarkGfm).use(remarkKeepWindowsProsePaths);
 export type MarkdownNode = Root | RootContent;
@@ -335,6 +342,106 @@ export function markdownWithInlineFileLinks(markdown: string, fileLink: RegExp):
   return transformNativeMarkdown(markdown, fileLink, false);
 }
 
+interface NativeClassifiedFileRef {
+  readonly kind: "chip" | "bare-code";
+  readonly tag: "link" | "inlineCode";
+  readonly start: number;
+  readonly end: number;
+  readonly rawTarget: string;
+  readonly sourceIfKept: string;
+  readonly hasPipe: boolean;
+}
+
+const NATIVE_INFIX_DUPLICATE_SEPARATOR_PATTERN = /^(?: [\u2014-] |: |, )$/;
+const NATIVE_TRAILING_PLAIN_FILE_PAREN = /(^|[\s([{'"“‘])([^\s()[\]{}'"“”‘’\\&]+)\s+\($/;
+
+function mdastPlainText(node: MarkdownNode): string {
+  if ("value" in node && typeof node.value === "string") return node.value;
+  if (!("children" in node)) return "";
+  let out = "";
+  for (const child of node.children) out += mdastPlainText(child);
+  return out;
+}
+
+function mdastContainsImage(node: MarkdownNode): boolean {
+  if (node.type === "image" || node.type === "imageReference") return true;
+  return "children" in node ? node.children.some(mdastContainsImage) : false;
+}
+
+function nativeTargetSpecificity(rawTarget: string): number {
+  const unwrapped = normalizeMarkdownLinkDestination(rawTarget);
+  const parsed = parseMarkdownFileLink(unwrapped);
+  const tier =
+    /^file:/i.test(unwrapped) || (parsed !== null && isAbsolutePath(parsed.path))
+      ? 3_000
+      : parsed !== null && /[\\/]/.test(parsed.path)
+        ? 2_000
+        : 1_000;
+  const segments = parsed ? parsed.path.replaceAll("\\", "/").split("/").filter(Boolean).length : 0;
+  return tier + segments;
+}
+
+function classifyNativeMarkdownFileRef(
+  node: MarkdownNode,
+  markdown: string,
+  fileLink: RegExp,
+): NativeClassifiedFileRef | null {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (start === undefined || end === undefined) return null;
+  if (node.type === "link" && !mdastContainsImage(node)) {
+    if (!parseMarkdownFileLink(node.url)) return null;
+    if (!isMarkdownFileLinkLabel(mdastPlainText(node), node.url)) return null;
+    return {
+      kind: "chip",
+      tag: "link",
+      start,
+      end,
+      rawTarget: node.url,
+      sourceIfKept: markdown.slice(start, end),
+      hasPipe: false,
+    };
+  }
+  if (node.type === "inlineCode" && !/[<>]/.test(node.value)) {
+    if (isInlineCodeFileLink(node.value, fileLink) && parseMarkdownFileLink(node.value) !== null) {
+      const escaped = node.value.replace(/[\\[\]&]/g, "\\$&");
+      return {
+        kind: "chip",
+        tag: "inlineCode",
+        start,
+        end,
+        rawTarget: node.value,
+        sourceIfKept: `[${escaped}](<${escaped}>)`,
+        hasPipe: node.value.includes("|"),
+      };
+    }
+    if (parseMarkdownFileLink(node.value) !== null) {
+      return {
+        kind: "bare-code",
+        tag: "inlineCode",
+        start,
+        end,
+        rawTarget: node.value,
+        sourceIfKept: markdown.slice(start, end),
+        hasPipe: false,
+      };
+    }
+  }
+  return null;
+}
+
+function pickPreferredNativeChip(
+  left: NativeClassifiedFileRef,
+  right: NativeClassifiedFileRef,
+): NativeClassifiedFileRef {
+  if (left.kind !== "chip") return right;
+  if (right.kind !== "chip") return left;
+  const leftScore = nativeTargetSpecificity(left.rawTarget);
+  const rightScore = nativeTargetSpecificity(right.rawTarget);
+  if (leftScore !== rightScore) return rightScore > leftScore ? right : left;
+  return left.tag === "link" ? left : right.tag === "link" ? right : left;
+}
+
 function transformNativeMarkdown(
   markdown: string,
   fileLink: RegExp | undefined,
@@ -351,10 +458,54 @@ function transformNativeMarkdown(
     }
   }
   const linkProseFiles = fileLink !== undefined && absoluteFilePathMatches(markdown).length > 0;
-  if (!linkFiles && !linkProseFiles && !breakTables) return markdown;
+  const mayHaveMarkdownLinks = fileLink !== undefined && markdown.includes("](");
+  if (!linkFiles && !linkProseFiles && !mayHaveMarkdownLinks && !breakTables) return markdown;
+  const root = parser.parse(markdown);
+  const parentSuffixByPath = (() => {
+    if (!fileLink) return new Map<string, string>();
+    const chipPaths: string[] = [];
+    const collect = (node: MarkdownNode) => {
+      const ref = classifyNativeMarkdownFileRef(node, markdown, fileLink);
+      if (ref?.kind === "chip") {
+        const parsed = parseMarkdownFileLink(ref.rawTarget);
+        if (parsed) chipPaths.push(splitFilePathPosition(parsed.path).path);
+        return;
+      }
+      if (node.type === "link" || node.type === "linkReference" || !("children" in node)) return;
+      for (const child of node.children) collect(child);
+    };
+    collect(root);
+    return buildFileLinkParentSuffixByPath(chipPaths);
+  })();
+  const isDisambiguatedBareMismatch = (bareTarget: string, chipRawTarget: string): boolean => {
+    if (/[\\/]/.test(bareTarget)) return false;
+    const parsed = parseMarkdownFileLink(chipRawTarget);
+    if (!parsed) return false;
+    return parentSuffixByPath.has(splitFilePathPosition(parsed.path).path.replaceAll("\\", "/"));
+  };
   const edits: MarkdownEdit[] = [];
   const fileEdits: MarkdownEdit[] = [];
   let rewritesPipe = false;
+  const emitProseFileEdits = (
+    sliceStart: number,
+    sliceEnd: number,
+    unmodifiedTextSlice: boolean,
+  ) => {
+    if (!linkProseFiles || sliceEnd <= sliceStart) return;
+    const raw = markdown.slice(sliceStart, sliceEnd);
+    for (const { index, path } of absoluteFilePathMatches(raw)) {
+      // Source offsets stay valid for paths whose own text needs no Markdown decoding.
+      if (!unmodifiedTextSlice && /[\\&]/.test(path)) continue;
+      const escaped = path.replace(/[\\[\]&]/g, "\\$&");
+      const edit = {
+        start: sliceStart + index,
+        end: sliceStart + index + path.length,
+        content: `[${escaped}](<${escaped}>)`,
+      };
+      edits.push(edit);
+      fileEdits.push(edit);
+    }
+  };
   const visit = (node: MarkdownNode) => {
     if (linkFiles && node.type === "inlineCode") {
       const start = node.position?.start.offset;
@@ -380,24 +531,15 @@ function transformNativeMarkdown(
     } else if (
       linkProseFiles &&
       node.type === "text" &&
-      node.position?.start.offset !== undefined
+      node.position?.start.offset !== undefined &&
+      node.position.end.offset !== undefined
     ) {
       const start = node.position.start.offset;
-      const raw = markdown.slice(start, node.position.end.offset);
-      for (const { index, path } of absoluteFilePathMatches(raw)) {
-        // Source offsets stay valid for paths whose own text needs no Markdown decoding.
-        if (raw !== node.value && /[\\&]/.test(path)) continue;
-        const escaped = path.replace(/[\\[\]&]/g, "\\$&");
-        const edit = {
-          start: start + index,
-          end: start + index + path.length,
-          content: `[${escaped}](<${escaped}>)`,
-        };
-        edits.push(edit);
-        fileEdits.push(edit);
-      }
-    } else if (node.type !== "link" && node.type !== "linkReference" && "children" in node)
-      node.children.forEach((child, index) => {
+      const end = node.position.end.offset;
+      emitProseFileEdits(start, end, markdown.slice(start, end) === node.value);
+    } else if (node.type !== "link" && node.type !== "linkReference" && "children" in node) {
+      for (let index = 0; index < node.children.length; index += 1) {
+        const child = node.children[index]!;
         const previous = node.children[index - 1];
         const start = child.position?.start;
         if (
@@ -418,10 +560,131 @@ function transformNativeMarkdown(
             content: `${markers.trimEnd()}${ending}${markers}`,
           });
         }
+
+        if (fileLink !== undefined) {
+          const left = classifyNativeMarkdownFileRef(child, markdown, fileLink);
+          if (left !== null && index + 2 < node.children.length) {
+            const sepNode = node.children[index + 1];
+            const rightNode = node.children[index + 2];
+            const right = rightNode
+              ? classifyNativeMarkdownFileRef(rightNode, markdown, fileLink)
+              : null;
+            if (
+              sepNode?.type === "text" &&
+              sepNode.position?.start.offset === left.end &&
+              sepNode.position.end.offset !== undefined &&
+              right !== null &&
+              sepNode.position.end.offset === right.start &&
+              (left.kind === "chip" || right.kind === "chip")
+            ) {
+              const disambiguated =
+                (left.kind === "bare-code" &&
+                  isDisambiguatedBareMismatch(left.rawTarget, right.rawTarget)) ||
+                (right.kind === "bare-code" &&
+                  isDisambiguatedBareMismatch(right.rawTarget, left.rawTarget));
+              if (
+                !disambiguated &&
+                areEquivalentShortenedFileTargets(left.rawTarget, right.rawTarget)
+              ) {
+                const kept = pickPreferredNativeChip(left, right);
+                const afterNode = node.children[index + 3];
+                if (
+                  (sepNode.value === " (" || sepNode.value === "(") &&
+                  afterNode?.type === "text" &&
+                  afterNode.position?.start.offset === right.end &&
+                  afterNode.position.end.offset !== undefined &&
+                  markdown[right.end] === ")"
+                ) {
+                  const edit = {
+                    start: left.start,
+                    end: right.end + 1,
+                    content: kept.sourceIfKept,
+                  };
+                  edits.push(edit);
+                  fileEdits.push(edit);
+                  if (kept.hasPipe) rewritesPipe = true;
+                  emitProseFileEdits(
+                    right.end + 1,
+                    afterNode.position.end.offset,
+                    markdown.slice(
+                      afterNode.position.start.offset,
+                      afterNode.position.end.offset,
+                    ) === afterNode.value,
+                  );
+                  index += 3;
+                  continue;
+                }
+                if (NATIVE_INFIX_DUPLICATE_SEPARATOR_PATTERN.test(sepNode.value)) {
+                  const edit = { start: left.start, end: right.end, content: kept.sourceIfKept };
+                  edits.push(edit);
+                  fileEdits.push(edit);
+                  if (kept.hasPipe) rewritesPipe = true;
+                  index += 2;
+                  continue;
+                }
+              }
+            }
+          }
+
+          if (
+            child.type === "text" &&
+            child.position?.start.offset !== undefined &&
+            child.position.end.offset !== undefined &&
+            index + 2 < node.children.length
+          ) {
+            const rightNode = node.children[index + 1];
+            const afterNode = node.children[index + 2];
+            const right = rightNode
+              ? classifyNativeMarkdownFileRef(rightNode, markdown, fileLink)
+              : null;
+            if (
+              right?.kind === "chip" &&
+              child.position.end.offset === right.start &&
+              afterNode?.type === "text" &&
+              afterNode.position?.start.offset === right.end &&
+              afterNode.position.end.offset !== undefined &&
+              markdown[right.end] === ")"
+            ) {
+              const childStart = child.position.start.offset;
+              const childEnd = child.position.end.offset;
+              const rawText = markdown.slice(childStart, childEnd);
+              const match = NATIVE_TRAILING_PLAIN_FILE_PAREN.exec(rawText);
+              const leading = match?.[1] ?? "";
+              const token = match?.[2] ?? "";
+              if (
+                match &&
+                parseMarkdownFileLink(token) !== null &&
+                !isDisambiguatedBareMismatch(token, right.rawTarget) &&
+                areEquivalentShortenedFileTargets(token, right.rawTarget)
+              ) {
+                const tokenStart = childStart + match.index + leading.length;
+                emitProseFileEdits(childStart, tokenStart, rawText === child.value);
+                const edit = {
+                  start: tokenStart,
+                  end: right.end + 1,
+                  content: right.sourceIfKept,
+                };
+                edits.push(edit);
+                fileEdits.push(edit);
+                if (right.hasPipe) rewritesPipe = true;
+                emitProseFileEdits(
+                  right.end + 1,
+                  afterNode.position.end.offset,
+                  markdown.slice(afterNode.position.start.offset, afterNode.position.end.offset) ===
+                    afterNode.value,
+                );
+                index += 2;
+                continue;
+              }
+            }
+          }
+        }
+
         visit(child);
-      });
+      }
+    }
   };
-  visit(parser.parse(markdown));
+  visit(root);
   // Rewritten pipes can change table structure, so preserve the original pass ordering.
   if (breakTables && rewritesPipe)
     return markdownWithTableBreaks(applyMarkdownEdits(markdown, fileEdits));

@@ -1,5 +1,9 @@
 import { msg, T, useGT, useMessages } from "gt-react";
-import type { EnvironmentId, ThreadId } from "@egresscode/contracts";
+import type {
+  EnvironmentId,
+  OrchestrationV2ThreadScratchpadItem,
+  ThreadId,
+} from "@egresscode/contracts";
 import { CheckCircle2Icon, CircleDotIcon, CircleIcon, NotebookTextIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -18,6 +22,33 @@ const CHECKLIST_STATUS_LABEL = {
   in_progress: msg("In progress"),
   pending: msg("Pending"),
 };
+
+function ChecklistMetadata({ item }: { readonly item: OrchestrationV2ThreadScratchpadItem }) {
+  const fields = [
+    ["root", item.root],
+    ["files", item.files?.join(", ")],
+    ["dependsOn", item.dependsOn?.join(", ")],
+    ["verifyCmd", item.verifyCmd],
+    ["acceptanceCriteria", item.acceptanceCriteria],
+    ["baseSha", item.baseSha],
+  ] as const;
+  if (!fields.some(([, value]) => value)) return null;
+
+  return (
+    <span className="mt-1 flex flex-wrap gap-1">
+      {fields.map(([field, value]) =>
+        value ? (
+          <code
+            key={field}
+            className="max-w-full rounded bg-muted px-1 py-0.5 text-2xs font-normal break-all whitespace-pre-wrap text-muted-foreground"
+          >
+            {field}={value}
+          </code>
+        ) : null,
+      )}
+    </span>
+  );
+}
 
 function ThreadDetailsScratchpadPanelContent({
   environmentId,
@@ -159,6 +190,7 @@ function ThreadDetailsScratchpadPanelContent({
                       </span>
                     ) : null}
                     {item.text}
+                    <ChecklistMetadata item={item} />
                   </span>
                 </li>
               ))}

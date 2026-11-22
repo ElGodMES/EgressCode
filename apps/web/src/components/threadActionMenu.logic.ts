@@ -29,6 +29,10 @@ export type ThreadActionMenuId =
   | "copy-branch"
   | "copy-thread"
   | "copy-thread-id"
+  | "export"
+  | "export-markdown"
+  | "export-json"
+  | "copy-markdown"
   | "archive"
   | "delete";
 
@@ -107,6 +111,7 @@ export interface ThreadActionMenuState {
   readonly isSnoozed: boolean;
   readonly canSnoozeNow: boolean;
   readonly isRegeneratingTitle: boolean;
+  readonly isExporting?: boolean;
   /** Archive rejects attached providers, so disable it while running. */
   readonly isRunning: boolean;
   readonly supports: {
@@ -123,7 +128,7 @@ export interface ThreadActionMenuState {
   readonly canTurnIntoProject?: boolean;
 }
 
-/** Local navigation, read markers, and copying remain available to read-only clients. */
+/** Local navigation, read markers, copying, and export remain available to read-only clients. */
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
   return ![
     "find",
@@ -136,6 +141,10 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "copy-branch",
     "copy-thread",
     "copy-thread-id",
+    "export",
+    "export-markdown",
+    "export-json",
+    "copy-markdown",
   ].includes(action);
 }
 
@@ -283,6 +292,37 @@ export function buildThreadActionMenuItems(
           icon: "message-square",
         },
         { id: "copy-thread-id", label: resolve(msg("Thread ID")), icon: "hash" },
+      ],
+    },
+    {
+      id: "export",
+      label: state.isExporting
+        ? resolve(msg("Exporting…", { $context: "thread conversation export in progress" }))
+        : resolve(msg("Export conversation")),
+      icon: "download",
+      disabled: state.isExporting === true,
+      children: [
+        {
+          id: "export-markdown",
+          label: resolve(msg("Export as Markdown (.md)")),
+          icon: "file-text",
+          disabled: state.isExporting === true,
+        },
+        {
+          id: "export-json",
+          label: resolve(msg("Export as JSON (.json)")),
+          icon: "braces",
+          disabled: state.isExporting === true,
+        },
+        {
+          id: "copy-markdown",
+          label: resolve(
+            msg("Copy Markdown", { $context: "copy thread conversation as Markdown" }),
+          ),
+          icon: "copy",
+          separatorBefore: true,
+          disabled: state.isExporting === true,
+        },
       ],
     },
     { id: "project-settings", label: resolve(msg("Project settings")), icon: "settings" },

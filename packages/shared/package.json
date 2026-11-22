@@ -327,6 +327,10 @@
       "types": "./src/threadTranscript.ts",
       "import": "./src/threadTranscript.ts"
     },
+    "./conversationExport": {
+      "types": "./src/conversationExport.ts",
+      "import": "./src/conversationExport.ts"
+    },
     "./paletteSearch": {
       "types": "./src/paletteSearch.ts",
       "import": "./src/paletteSearch.ts"

@@ -27,6 +27,7 @@ import {
   listLoginShellCandidates,
   mergePathEntries,
   mergePathValues,
+  normalizeUtf8ProcessOutput,
   npmShimExecutable,
   preferGitForWindowsBinary,
   readEnvironmentFromLoginShell,
@@ -35,10 +36,12 @@ import {
   resolveSpawnCommand,
   resolveWindowsEnvironment,
   runsGitWithoutConsole,
+  WINDOWS_POWERSHELL_UTF8_PREAMBLE,
   windowsEnvironmentValueCommand,
   SpawnExecutableResolution,
   WindowsShellEnvironment,
   withPathDirectoryListings,
+  withUtf8ProcessEnv,
   type WindowsShellEnvironmentReader,
   XcodeGitLocation,
 } from "./shell.ts";
@@ -1054,6 +1057,174 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
       });
     }),
   );
+
+  it.effect(
+    "walks options.cwd ancestors for Windows node_modules/.bin/vp.cmd when PATH misses",
+    () =>
+      Effect.gen(function* () {
+        const vpShim = "C:\\repo\\node_modules\\.bin\\vp.cmd";
+        const nestedCwd = "C:\\repo\\packages\\shared";
+        const resolve = (name: string) =>
+          resolveSpawnCommand(name, ["test", "run", "src/shell.test.ts"], {
+            cwd: nestedCwd,
+            env: { PATH: "C:\\Windows\\System32" },
+          }).pipe(
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(CommandResolutionCache, new Map()),
+            Effect.provideService(SpawnExecutableResolution, (candidate) =>
+              candidate === vpShim ? vpShim : undefined,
+            ),
+          );
+
+        const expected = {
+          command: [
+            String.raw`^"C:\repo\node_modules\.bin\vp.cmd^"`,
+            String.raw`^"test^"`,
+            String.raw`^"run^"`,
+            String.raw`^"src/shell.test.ts^"`,
+          ].join(" "),
+          args: [],
+          shell: true,
+        };
+        expect(yield* resolve("vp")).toEqual(expected);
+        expect(yield* resolve("vp.cmd")).toEqual(expected);
+      }),
+  );
+
+  it.effect.runIf(HostProcess.Platform.defaultValue() === "win32")(
+    "resolves real Windows node_modules/.bin/vp.cmd from ancestor cwd for both wrapped and bypassed npm shims",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repoRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vp-win-" });
+        const packageDir = path.join(repoRoot, "packages", "shared");
+        const binDir = path.join(repoRoot, "node_modules", ".bin");
+        const vpShim = path.join(binDir, "vp.cmd");
+        const vpExe = path.join(repoRoot, "node_modules", "vite-plus", "bin", "vp.exe");
+        yield* fs.makeDirectory(packageDir, { recursive: true });
+        yield* fs.makeDirectory(binDir, { recursive: true });
+        yield* fs.makeDirectory(path.dirname(vpExe), { recursive: true });
+        yield* fs.writeFileString(vpExe, "");
+        yield* fs.writeFileString(
+          vpShim,
+          NPM_OPENCODE_SHIM.replace(
+            "node_modules\\opencode-ai\\bin\\opencode.exe",
+            "..\\vite-plus\\bin\\vp.exe",
+          ),
+        );
+
+        const resolve = (name: string, bypassNpmShim: boolean) =>
+          resolveSpawnCommand(name, ["run", "typecheck"], {
+            cwd: packageDir,
+            env: { PATH: "" },
+            bypassNpmShim,
+          }).pipe(
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(CommandResolutionCache, new Map()),
+          );
+
+        expect(yield* resolve("vp", true)).toEqual({
+          command: vpExe,
+          args: ["run", "typecheck"],
+          shell: false,
+        });
+        expect(yield* resolve("vp.cmd", true)).toEqual({
+          command: vpExe,
+          args: ["run", "typecheck"],
+          shell: false,
+        });
+
+        const wrapped = yield* resolve("vp", false);
+        expect(wrapped.shell).toBe(true);
+        expect(wrapped.args).toEqual([]);
+        expect(wrapped.command).toContain("vp.cmd");
+        expect(yield* resolve("vp.cmd", false)).toEqual(wrapped);
+      }),
+  );
+
+  it.effect("walks options.cwd ancestors for POSIX node_modules/.bin/vp when PATH misses", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const repoRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vp-posix-" });
+      const packageDir = path.join(repoRoot, "packages", "shared");
+      const vpBin = path.join(repoRoot, "node_modules", ".bin", "vp");
+      yield* fs.makeDirectory(packageDir, { recursive: true });
+      yield* fs.makeDirectory(path.dirname(vpBin), { recursive: true });
+      yield* fs.writeFileString(vpBin, "#!/bin/sh\nexit 0\n");
+      yield* fs.chmod(vpBin, 0o755);
+
+      const resolved = yield* resolveSpawnCommand("vp", ["test", "run"], {
+        cwd: packageDir,
+        env: { PATH: "" },
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(CommandResolutionCache, new Map()),
+      );
+
+      expect(resolved).toEqual({
+        command: vpBin,
+        args: ["test", "run"],
+        shell: false,
+      });
+    }),
+  );
+
+  it.effect(
+    "preserves sanitized options.env without host env leaks or implicit process.cwd() walks",
+    () =>
+      Effect.gen(function* () {
+        const seenEnvs: Array<NodeJS.ProcessEnv> = [];
+        const sanitizedEnv: NodeJS.ProcessEnv = { PATH: "C:\\Sanitized\\Bin" };
+        const hostEnv: NodeJS.ProcessEnv = {
+          PATH: "C:\\Host\\node_modules\\.bin",
+          PATHEXT: ".CMD",
+          SECRET_API_KEY: "must-not-leak",
+        };
+
+        for (const extendEnv of [undefined, false] as const) {
+          seenEnvs.length = 0;
+          const resolved = yield* resolveSpawnCommand("vp", ["test"], {
+            cwd: "C:\\repo\\packages\\shared",
+            env: sanitizedEnv,
+            ...(extendEnv === undefined ? {} : { extendEnv }),
+          }).pipe(
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(HostProcess.Environment, hostEnv),
+            Effect.provideService(CommandResolutionCache, new Map()),
+            Effect.provideService(SpawnExecutableResolution, (candidate, _platform, env) => {
+              seenEnvs.push(env);
+              if (env.PATH?.includes("Host") || env.SECRET_API_KEY !== undefined) {
+                return "C:\\Host\\node_modules\\.bin\\vp.cmd";
+              }
+              return candidate === "C:\\repo\\node_modules\\.bin\\vp.cmd" ? candidate : undefined;
+            }),
+          );
+
+          expect(seenEnvs.length).toBeGreaterThan(0);
+          for (const env of seenEnvs) {
+            expect(env).toEqual({ PATH: "C:\\Sanitized\\Bin" });
+          }
+          expect(resolved.shell).toBe(true);
+          expect(resolved.command).toContain("C:\\repo\\node_modules\\.bin\\vp.cmd");
+        }
+
+        const withoutCwd = yield* resolveSpawnCommand("vp", ["test"], {
+          env: { PATH: "", PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+          extendEnv: false,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(HostProcess.Environment, hostEnv),
+          Effect.provideService(CommandResolutionCache, new Map()),
+        );
+        expect(withoutCwd).toEqual({
+          command: "vp",
+          args: ["test"],
+          shell: false,
+        });
+      }),
+  );
 });
 
 effectIt.layer(NodeServices.layer)("resolveWindowsEnvironment", (it) => {
@@ -1303,5 +1474,101 @@ describe("pathSetupCommand", () => {
     expect(
       pathSetup({ ...setup, platform: "linux", configHome: "/home/theo/my cfg" }),
     ).toBeUndefined();
+  });
+});
+
+describe("withUtf8ProcessEnv", () => {
+  it("populates missing UTF-8 defaults while preserving caller overrides without mutating input", () => {
+    expect(WINDOWS_POWERSHELL_UTF8_PREAMBLE).toBe(
+      "[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    );
+
+    const input: NodeJS.ProcessEnv = { PATH: "/usr/bin", PYTHONUTF8: undefined };
+    expect(withUtf8ProcessEnv(input)).toEqual({
+      PATH: "/usr/bin",
+      PYTHONUTF8: "1",
+      PYTHONIOENCODING: "utf-8",
+      LC_ALL: "C.UTF-8",
+    });
+    expect(input).toEqual({ PATH: "/usr/bin", PYTHONUTF8: undefined });
+
+    expect(
+      withUtf8ProcessEnv({
+        PYTHONUTF8: "0",
+        PYTHONIOENCODING: "latin1",
+        LC_ALL: "en_US.UTF-8",
+        CUSTOM_KEY: "keep",
+      }),
+    ).toEqual({
+      PYTHONUTF8: "0",
+      PYTHONIOENCODING: "latin1",
+      LC_ALL: "en_US.UTF-8",
+      CUSTOM_KEY: "keep",
+    });
+
+    expect(withUtf8ProcessEnv()).toEqual({
+      PYTHONUTF8: "1",
+      PYTHONIOENCODING: "utf-8",
+      LC_ALL: "C.UTF-8",
+    });
+  });
+});
+
+describe("normalizeUtf8ProcessOutput", () => {
+  const utf8Encoder = new TextEncoder();
+  const encodeUtf16Be = (text: string): Uint8Array => {
+    const bytes = new Uint8Array(text.length * 2);
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      bytes[index * 2] = (code >> 8) & 0xff;
+      bytes[index * 2 + 1] = code & 0xff;
+    }
+    return bytes;
+  };
+
+  it("preserves empty and valid UTF-8 multibyte strings and bytes intact", () => {
+    expect(normalizeUtf8ProcessOutput("")).toBe("");
+    expect(normalizeUtf8ProcessOutput(new Uint8Array(0))).toBe("");
+
+    const multibyte = "✓ 9 passed — café naïve 日本語テスト 🚀🎉\n";
+    expect(normalizeUtf8ProcessOutput(multibyte)).toBe(multibyte);
+    expect(normalizeUtf8ProcessOutput(utf8Encoder.encode(multibyte))).toBe(multibyte);
+
+    const nulDelimitedUtf8 =
+      "M packages/shared/src/shell.ts\u0000M scripts/scenarios/shell.ts\u0000";
+    expect(normalizeUtf8ProcessOutput(nulDelimitedUtf8)).toBe(nulDelimitedUtf8);
+    expect(normalizeUtf8ProcessOutput(utf8Encoder.encode(nulDelimitedUtf8))).toBe(nulDelimitedUtf8);
+  });
+
+  it("strips UTF-8, UTF-16LE, and UTF-16BE BOMs cleanly", () => {
+    const sample = "✓ Vitest — café 日本語 🚀\r\n";
+    expect(normalizeUtf8ProcessOutput(`\uFEFF${sample}`)).toBe(sample);
+    expect(normalizeUtf8ProcessOutput(Uint8Array.of(0xef, 0xbb, 0xbf))).toBe("");
+    expect(normalizeUtf8ProcessOutput(Uint8Array.of(0xff, 0xfe))).toBe("");
+
+    const utf8WithBom = Uint8Array.from([0xef, 0xbb, 0xbf, ...utf8Encoder.encode(sample)]);
+    expect(normalizeUtf8ProcessOutput(utf8WithBom)).toBe(sample);
+
+    const utf16LeWithBom = Uint8Array.from([0xff, 0xfe, ...Buffer.from(sample, "utf16le")]);
+    expect(normalizeUtf8ProcessOutput(utf16LeWithBom)).toBe(sample);
+
+    const utf16BeWithBom = Uint8Array.from([0xfe, 0xff, ...encodeUtf16Be(sample)]);
+    expect(normalizeUtf8ProcessOutput(utf16BeWithBom)).toBe(sample);
+  });
+
+  it("decodes BOM-less Windows UTF-16LE NUL-interleaved bytes and strings without NUL corruption", () => {
+    const asciiReport = "Test Files  1 passed (1)\r\n     Tests  12 passed (12)\r\n";
+    expect(normalizeUtf8ProcessOutput(new Uint8Array(Buffer.from(asciiReport, "utf16le")))).toBe(
+      asciiReport,
+    );
+
+    const unicodeReport = "✓ 1 passed — café 日本語 🚀\r\n";
+    expect(normalizeUtf8ProcessOutput(new Uint8Array(Buffer.from(unicodeReport, "utf16le")))).toBe(
+      unicodeReport,
+    );
+
+    expect(normalizeUtf8ProcessOutput("a\u0000b\u0000\r\u0000\n\u0000")).toBe("ab\r\n");
+    expect(normalizeUtf8ProcessOutput("\uFFFD\uFFFDa\u0000b\u0000\r\u0000\n\u0000")).toBe("ab\r\n");
+    expect(normalizeUtf8ProcessOutput("\u0000c\u0000d\u0000")).toBe("cd");
   });
 });

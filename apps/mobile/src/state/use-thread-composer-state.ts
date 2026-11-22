@@ -9,7 +9,12 @@ import { compactBeforeSendTokens } from "@egresscode/client-runtime/state/contex
 import { threadRuntimeIsActive } from "@egresscode/client-runtime/state/shell";
 import type { ThreadCheckpointSummary } from "@egresscode/client-runtime/state/thread-checkpoints";
 import { threadSteersDuringCompaction } from "@egresscode/client-runtime/state/thread-workflows";
-import { resolvePendingHandoff } from "@egresscode/client-runtime/handoff";
+import {
+  resolveEffectiveNextTurnModelSelection,
+  resolvePendingHandoff,
+} from "@egresscode/client-runtime/handoff";
+import { isAgentTeamThread } from "@egresscode/shared/agentTeamSend";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import {
   announcedRun,
   isDetailBehindShell,
@@ -343,11 +348,50 @@ export function useThreadComposerState(input: {
   const selectedThread = selectedThreadShell;
   const modelSelection = selectedDraft.modelSelection ?? selectedThread?.modelSelection ?? null;
   const serverConfig = selectedEnvironmentRuntime?.serverConfig;
+  const threadProjection = selectedThreadProjection?.projection;
+  const isExistingTeam =
+    threadProjection?.thread.agentRoles != null ||
+    threadProjection?.thread.agentRoleAssignments != null ||
+    isAgentTeamThread(selectedThreadMessages);
+  const effectiveRoleAssignments =
+    threadProjection?.thread.agentRoleAssignments ??
+    (serverConfig?.settings
+      ? resolveProjectSettings(serverConfig.settings, selectedThread?.projectId ?? null).settings
+          .agentRoleAssignments
+      : undefined);
+  const orchestratorSelection = effectiveRoleAssignments?.orchestrator;
+  const orchestratorProvider = orchestratorSelection
+    ? serverConfig?.providers.find(
+        (candidate) => candidate.instanceId === orchestratorSelection.instanceId,
+      )
+    : undefined;
+  const orchestratorAvailable =
+    orchestratorSelection !== undefined &&
+    !isModelSelectionUnavailable(
+      serverConfig,
+      orchestratorSelection,
+      selectedThread?.projectId ?? null,
+    ) &&
+    (serverConfig === undefined ||
+      (orchestratorProvider !== undefined &&
+        (orchestratorProvider.status === undefined || orchestratorProvider.status === "ready")));
+  const effectiveNextTurnSelection = resolveEffectiveNextTurnModelSelection({
+    selectedModelSelection: modelSelection,
+    isExistingTeam,
+    sendToTeam: false,
+    sendWithoutTeam: false,
+    roleAssignments: effectiveRoleAssignments,
+    orchestratorAvailable,
+  });
   const pendingHandoff = resolvePendingHandoff(
-    selectedThreadProjection?.projection,
-    isModelSelectionUnavailable(serverConfig, modelSelection, selectedThread?.projectId ?? null)
+    threadProjection,
+    isModelSelectionUnavailable(
+      serverConfig,
+      effectiveNextTurnSelection,
+      selectedThread?.projectId ?? null,
+    )
       ? null
-      : modelSelection,
+      : effectiveNextTurnSelection,
     serverConfig?.providers ?? [],
   );
   const runtimeMode = selectedDraft.runtimeMode ?? selectedThread?.runtimeMode ?? null;

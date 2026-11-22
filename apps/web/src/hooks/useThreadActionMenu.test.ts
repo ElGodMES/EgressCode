@@ -21,6 +21,8 @@ const state = vi.hoisted(() => ({
   granted: new Set<string>(),
   effects: [] as string[],
   completed: deferred<void>(),
+  isExporting: false,
+  exportThread: vi.fn(),
   show: vi.fn<
     (
       items: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>>,
@@ -35,6 +37,10 @@ function recordEffect(action: string) {
 }
 
 vi.mock("../components/CustomSnoozeDialog", () => ({ requestCustomSnooze: vi.fn() }));
+vi.mock("../lib/exportThreadConversation", () => ({
+  isThreadExportInFlight: () => state.isExporting,
+  runThreadConversationExport: state.exportThread,
+}));
 vi.mock("react", () => ({
   useCallback: (callback: unknown) => callback,
   useMemo: (factory: () => unknown) => factory(),
@@ -163,6 +169,8 @@ beforeEach(() => {
   state.effects = [];
   state.completed = deferred<void>();
   state.show.mockReset().mockResolvedValue(null);
+  state.isExporting = false;
+  state.exportThread.mockReset().mockImplementation(async () => recordEffect("export"));
 });
 
 describe("thread menu permissions", () => {
@@ -192,5 +200,24 @@ describe("thread menu permissions", () => {
     expect(items[0]?.disabled).not.toBe(true);
     expect(state.effects).toEqual(["find"]);
     expect(onFind).toHaveBeenCalledExactlyOnceWith(target);
+  });
+
+  it.each(["export-markdown", "export-json", "copy-markdown"] as const)(
+    "dispatches %s to the read-only secondary environment",
+    async (action) => {
+      state.show.mockResolvedValue(action);
+      createMenu().openMenu(position);
+      await state.completed.promise;
+      expect(state.exportThread).toHaveBeenCalledExactlyOnceWith(target, action, "Thread");
+    },
+  );
+
+  it("passes the current export state to the thread menu", () => {
+    state.isExporting = true;
+    createMenu().openMenu(position);
+    expect(state.show.mock.calls[0]?.[0].find((item) => item.id === "export")).toMatchObject({
+      label: "Exporting…",
+      disabled: true,
+    });
   });
 });

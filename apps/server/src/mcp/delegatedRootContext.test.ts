@@ -1,0 +1,473 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+
+import {
+  createDelegatedRootContextLoader,
+  DELEGATED_ROOT_AGENTS_MAX_BYTES,
+  DELEGATED_ROOT_CONTEXT_MAX_BYTES,
+  DELEGATED_ROOT_LESSONS_MAX_BYTES,
+  DELEGATED_ROOT_LESSONS_MAX_ENTRIES,
+  DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES,
+  DELEGATED_ROOT_TRUNCATION_MARKER,
+  utf8ByteLength,
+} from "./delegatedRootContext.ts";
+
+describe("delegatedRootContext", () => {
+  it.effect(
+    "returns undefined when root docs are absent and catches unexpected filesystem errors",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const emptyRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-empty-" });
+          const loader = createDelegatedRootContextLoader();
+
+          const missing = yield* loader.load({
+            root: emptyRoot,
+            task: "Inspect OrchestratorMcpService.ts",
+          });
+          expect(missing).toBeUndefined();
+
+          const brokenFs = FileSystem.FileSystem.of({
+            ...fs,
+            stat: () => Effect.die(new Error("unexpected stat defect")),
+            readFileString: () => Effect.die(new Error("unexpected read defect")),
+            readDirectory: () => Effect.die(new Error("unexpected readdir defect")),
+          });
+          const survived = yield* loader
+            .load({ root: emptyRoot, task: "Inspect OrchestratorMcpService.ts" })
+            .pipe(Effect.provideService(FileSystem.FileSystem, brokenFs));
+          expect(survived).toBeUndefined();
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "truncates large AGENTS.md on a clean line boundary within UTF-8 budgets and caps total context at 10 KiB",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-agents-" });
+
+          const lines = Array.from(
+            { length: 220 },
+            (_, idx) =>
+              `Rule ${String(idx + 1).padStart(3, "0")}: Keep orchestration pure (αβγ-${idx}).`,
+          );
+          yield* fs.writeFileString(path.join(root, "AGENTS.md"), `${lines.join("\n")}\n`);
+
+          const skillsDir = path.join(root, ".agents", "skills", "browser-preview");
+          yield* fs.makeDirectory(skillsDir, { recursive: true });
+          const largeSkillBody = Array.from(
+            { length: 120 },
+            (_, idx) => `Step ${idx + 1}: Verify browser preview snapshot locator ${idx + 1}.`,
+          ).join("\n");
+          yield* fs.writeFileString(
+            path.join(skillsDir, "SKILL.md"),
+            [
+              "---",
+              "name: browser-preview",
+              "description: Automate browser preview verification and pairing recovery.",
+              "---",
+              "",
+              largeSkillBody,
+            ].join("\n"),
+          );
+
+          const manyLessons = Array.from(
+            { length: 24 },
+            (_, idx) =>
+              `- [id${String(idx + 1).padStart(2, "0")}] In apps/server/src/mcp/OrchestratorMcpService.ts, guard invariant ${idx + 1} with deterministic TestClock checks and explicit CommandId handling.`,
+          ).join("\n");
+          yield* fs.writeFileString(path.join(root, ".agents", "lessons.md"), `${manyLessons}\n`);
+
+          const loader = createDelegatedRootContextLoader();
+          const rendered = yield* loader.load({
+            root,
+            task: "Run browser-preview checks for apps/server/src/mcp/OrchestratorMcpService.ts",
+          });
+
+          expect(rendered).toBeDefined();
+          expect(rendered!.startsWith(`<preinjected_workspace_context root="${root}">\n`)).toBe(
+            true,
+          );
+          expect(rendered!.endsWith("\n</preinjected_workspace_context>")).toBe(true);
+          expect(utf8ByteLength(rendered!)).toBeLessThanOrEqual(DELEGATED_ROOT_CONTEXT_MAX_BYTES);
+          expect(rendered).toContain(DELEGATED_ROOT_TRUNCATION_MARKER);
+
+          const agentsOnlyRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-root-ctx-agents-only-",
+          });
+          yield* fs.writeFileString(
+            path.join(agentsOnlyRoot, "AGENTS.md"),
+            `${lines.join("\n")}\n`,
+          );
+          const agentsOnly = yield* loader.load({
+            root: agentsOnlyRoot,
+            task: "Check general architecture",
+          });
+          expect(agentsOnly).toBeDefined();
+          const agentsInner = agentsOnly!
+            .replace(/^<preinjected_workspace_context[^>]*>\n### AGENTS\.md\n/, "")
+            .replace(/\n<\/preinjected_workspace_context>$/, "");
+          expect(utf8ByteLength(agentsInner)).toBeLessThanOrEqual(DELEGATED_ROOT_AGENTS_MAX_BYTES);
+          expect(agentsInner.endsWith(`\n${DELEGATED_ROOT_TRUNCATION_MARKER}`)).toBe(true);
+          const beforeMarker = agentsInner.slice(
+            0,
+            agentsInner.length - DELEGATED_ROOT_TRUNCATION_MARKER.length - 1,
+          );
+          const lastKeptLine = beforeMarker.split("\n").at(-1) ?? "";
+          expect(lastKeptLine).toMatch(/^Rule \d{3}: Keep orchestration pure \(αβγ-\d+\)\.$/);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "protects applicable high-severity lessons under the context budget and filters by delegated role",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-scopes-" });
+          yield* fs.makeDirectory(path.join(root, ".agents"), { recursive: true });
+          const matching = "Dispatch invariants to preserve on every registry refresh.";
+          const lower = Array.from(
+            { length: 24 },
+            (_, index) =>
+              `- [filler-${index}] ${matching.repeat(5)}\n  <!-- ec_lesson: {"severity":"medium"} -->`,
+          );
+          yield* fs.writeFileString(
+            path.join(root, ".agents", "lessons.md"),
+            [
+              "## 2026-11-18",
+              "- [coder-global] Preserve durable queue order.",
+              '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+              "- [coder-path] Keep a durable reservation.",
+              '  <!-- ec_lesson: {"roles":["coder"],"paths":["apps/server/**/registry.ts"],"severity":"high"} -->',
+              "- [inspector-path] Read the active admission state.",
+              '  <!-- ec_lesson: {"roles":["inspector"],"paths":["apps/server"],"severity":"high"} -->',
+              "## 2026-11-22",
+              `- [unrelated-high] ${matching}`,
+              '  <!-- ec_lesson: {"paths":["apps/mobile"],"severity":"high"} -->',
+              `- [coder-low] ${matching}`,
+              '  <!-- ec_lesson: {"roles":["coder"],"severity":"low"} -->',
+              ...lower,
+            ].join("\n"),
+          );
+          const loader = createDelegatedRootContextLoader();
+          const task = `${matching} Update ${path.join(root, "apps/server/src/registry.ts")}.`;
+          const coder = yield* loader.load({
+            root,
+            task: `Act as the implementation sub-agent for this task.\n${task}`,
+          });
+          expect(coder).toContain("[coder-global]");
+          expect(coder).toContain("[coder-path]");
+          expect(coder!.indexOf("[coder-path]")).toBeLessThan(coder!.indexOf("[coder-global]"));
+          expect(coder).toContain("[filler-23]");
+          expect(coder).not.toContain("[inspector-path]");
+          expect(coder).not.toContain("[unrelated-high]");
+          expect(coder).not.toContain("[coder-low]");
+          const inspector = yield* loader.load({
+            root,
+            task: `[[egresscode:leaf-inspector:v1]]\n${task}`,
+          });
+          expect(inspector).toContain("[inspector-path]");
+          expect(inspector).not.toContain("[coder-path]");
+          expect(inspector).not.toContain("[coder-global]");
+
+          const budgetEdgeRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-root-ctx-oversized-",
+          });
+          yield* fs.makeDirectory(path.join(budgetEdgeRoot, ".agents"), { recursive: true });
+          const block1400 = "X".repeat(1_420);
+          const block500 = "Y".repeat(500);
+          yield* fs.writeFileString(
+            path.join(budgetEdgeRoot, ".agents", "lessons.md"),
+            [
+              "## 2026-11-22",
+              `- [high-1] ${block1400}`,
+              '  <!-- ec_lesson: {"roles":["coder"],"paths":["apps/server/**/registry.ts"],"severity":"high","updatedAt":"2026-11-22T04:00:00.000Z"} -->',
+              `- [high-2] ${block1400}`,
+              '  <!-- ec_lesson: {"roles":["coder"],"paths":["apps/server/**/registry.ts"],"severity":"high","updatedAt":"2026-11-22T03:00:00.000Z"} -->',
+              `- [oversized-high] ${block500}`,
+              '  <!-- ec_lesson: {"roles":["coder"],"paths":["apps/server/**/registry.ts"],"severity":"high","updatedAt":"2026-11-22T02:00:00.000Z"} -->',
+              "- [compact-high] Keep SynchronizedRef slot releases atomic.",
+              '  <!-- ec_lesson: {"roles":["coder"],"severity":"high","updatedAt":"2026-11-22T01:00:00.000Z"} -->',
+            ].join("\n"),
+          );
+          const budgetEdge = yield* loader.load({
+            root: budgetEdgeRoot,
+            task: `Act as the implementation sub-agent for this task.\nUpdate ${path.join(budgetEdgeRoot, "apps/server/src/registry.ts")}.`,
+          });
+          expect(budgetEdge).toContain("[high-1]");
+          expect(budgetEdge).toContain("[high-2]");
+          expect(budgetEdge).toContain("[compact-high]");
+          expect(budgetEdge).not.toContain("[oversized-high]");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "ranks .agents/lessons.md by path and symbol overlap, filters unrelated lessons, breaks ties by newest, and notes X of Y",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-lessons-" });
+          yield* fs.makeDirectory(path.join(root, ".agents"), { recursive: true });
+
+          const lessonsContent = [
+            "## 2026-11-18",
+            "",
+            "- 11111111 In packages/shared/src/shell.ts, pass extendEnv: false to resolveSpawnCommand when sanitizing env.",
+            '  <!-- ec_lesson: {"updatedAt":"2026-11-18T10:00:00.000Z","occurrences":1} -->',
+            "- [older-tie] When touching OrchestratorMcpService.ts, verify command ids stay stable.",
+            "",
+            "## 2026-11-21",
+            "",
+            "- 22222222 In apps/mobile/src/MetroLauncher.ts, append disableFab=1 when taking screenshots.",
+            '  <!-- ec_lesson: {"updatedAt":"2026-11-21T12:00:00.000Z","occurrences":1} -->',
+            "- [newer-tie] When touching OrchestratorMcpService.ts, preserve leaf Inspector slot reservations.",
+            "- Plain bullet: SynchronizedRef.modifyEffect in apps/server/src/mcp/OrchestratorMcpService.ts returns result directly.",
+          ].join("\n");
+          yield* fs.writeFileString(path.join(root, ".agents", "lessons.md"), lessonsContent);
+
+          const loader = createDelegatedRootContextLoader();
+          const rendered = yield* loader.load({
+            root,
+            task: "Update SynchronizedRef.modifyEffect and timeoutMs in apps/server/src/mcp/OrchestratorMcpService.ts",
+          });
+
+          expect(rendered).toBeDefined();
+          expect(rendered).toContain("showing 3 of 5 lessons");
+          expect(rendered).toContain("SynchronizedRef.modifyEffect");
+          expect(rendered).toContain("[newer-tie]");
+          expect(rendered).toContain("[older-tie]");
+          expect(rendered).not.toContain("MetroLauncher.ts");
+          expect(rendered).not.toContain("resolveSpawnCommand");
+          expect(rendered).not.toContain("<!-- ec_lesson:");
+
+          const pathAndSymbolIdx = rendered!.indexOf("SynchronizedRef.modifyEffect");
+          const newerTieIdx = rendered!.indexOf("[newer-tie]");
+          const olderTieIdx = rendered!.indexOf("[older-tie]");
+          expect(pathAndSymbolIdx).toBeLessThan(newerTieIdx);
+          expect(newerTieIdx).toBeLessThan(olderTieIdx);
+
+          const manyRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-root-ctx-lessons-cap-",
+          });
+          yield* fs.makeDirectory(path.join(manyRoot, ".agents"), { recursive: true });
+          const twentyMatching = Array.from(
+            { length: 20 },
+            (_, idx) =>
+              `- [m${String(idx + 1).padStart(2, "0")}] Lesson ${idx + 1} for apps/server/src/mcp/delegatedTaskModes.ts.`,
+          ).join("\n");
+          yield* fs.writeFileString(path.join(manyRoot, ".agents", "lessons.md"), twentyMatching);
+
+          const capped = yield* loader.load({
+            root: manyRoot,
+            task: "Edit apps/server/src/mcp/delegatedTaskModes.ts",
+          });
+          expect(capped).toBeDefined();
+          expect(capped).toContain(`showing ${DELEGATED_ROOT_LESSONS_MAX_ENTRIES} of 20 lessons`);
+          expect(capped).toContain("[m20]");
+          expect(capped).not.toContain("[m05]");
+          const lessonsSection = capped!
+            .slice(capped!.indexOf("### Lessons"))
+            .replace(/\n<\/preinjected_workspace_context>$/, "");
+          expect(utf8ByteLength(lessonsSection)).toBeLessThanOrEqual(
+            DELEGATED_ROOT_LESSONS_MAX_BYTES,
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "always renders compact skill index and includes bounded SKILL.md excerpt only when task matches skill name or domain terms",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-skills-" });
+
+          const webSkillDir = path.join(root, ".agents", "skills", "test-t3-app");
+          const mobileSkillDir = path.join(root, ".agents", "skills", "test-t3-mobile");
+          yield* fs.makeDirectory(webSkillDir, { recursive: true });
+          yield* fs.makeDirectory(mobileSkillDir, { recursive: true });
+
+          const longWebBody = [
+            "# Browser Verification Workflow",
+            ...Array.from(
+              { length: 80 },
+              (_, idx) =>
+                `Browser step ${idx + 1}: Use preview_snapshot locator assertion ${idx + 1}.`,
+            ),
+          ].join("\n");
+
+          yield* fs.writeFileString(
+            path.join(webSkillDir, "SKILL.md"),
+            [
+              "---",
+              "name: test-t3-app",
+              "description: >",
+              "  Verify web and desktop UI through Browser preview_snapshot and pairing recovery.",
+              "  Use test-t3-mobile for native Android or iOS Metro checks.",
+              "---",
+              "",
+              longWebBody,
+            ].join("\n"),
+          );
+          yield* fs.writeFileString(
+            path.join(mobileSkillDir, "SKILL.md"),
+            [
+              "---",
+              "name: test-t3-mobile",
+              "description: Verify native iOS and Android client builds with Metro and AgentDevice.",
+              "---",
+              "",
+              "# Mobile Verification Workflow",
+              "Call device_open and launch Metro.",
+            ].join("\n"),
+          );
+
+          const loader = createDelegatedRootContextLoader();
+
+          const unrelatedTask = yield* loader.load({
+            root,
+            task: "Fix SQLite projection query in ProjectionStore.ts",
+          });
+          expect(unrelatedTask).toBeDefined();
+          expect(unrelatedTask).toContain(
+            "- test-t3-app (.agents/skills/test-t3-app/SKILL.md): Verify web and desktop UI",
+          );
+          expect(unrelatedTask).toContain(
+            "- test-t3-mobile (.agents/skills/test-t3-mobile/SKILL.md): Verify native iOS and Android",
+          );
+          expect(unrelatedTask).not.toContain("#### Skill Excerpt:");
+          expect(unrelatedTask).not.toContain("Browser Verification Workflow");
+          expect(unrelatedTask).not.toContain("Mobile Verification Workflow");
+
+          const domainMatchedMobile = yield* loader.load({
+            root,
+            task: "Verify Android client with Metro and AgentDevice",
+          });
+          expect(domainMatchedMobile).toContain("#### Skill Excerpt: test-t3-mobile");
+          expect(domainMatchedMobile).toContain("Mobile Verification Workflow");
+          expect(domainMatchedMobile).not.toContain("#### Skill Excerpt: test-t3-app");
+
+          const explicitWebMatch = yield* loader.load({
+            root,
+            task: "Run test-t3-app against the local server",
+          });
+          expect(explicitWebMatch).toContain("#### Skill Excerpt: test-t3-app");
+          expect(explicitWebMatch).toContain("Browser Verification Workflow");
+          const excerptStart = explicitWebMatch!.indexOf("Browser Verification Workflow");
+          const excerptText = explicitWebMatch!
+            .slice(excerptStart)
+            .replace(/\n<\/preinjected_workspace_context>$/, "");
+          expect(utf8ByteLength(excerptText)).toBeLessThanOrEqual(
+            DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES,
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "reuses cached root docs when (mtime, size) match and invalidates immediately when files change",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* baseFs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-cache-" });
+
+          const agentsFile = path.join(root, "AGENTS.md");
+          const lessonsFile = path.join(root, ".agents", "lessons.md");
+          const skillFile = path.join(root, ".agents", "skills", "alpha", "SKILL.md");
+          yield* baseFs.makeDirectory(path.dirname(skillFile), { recursive: true });
+          yield* baseFs.writeFileString(agentsFile, "# Initial Agents Guide\n");
+          yield* baseFs.writeFileString(lessonsFile, "- [a1] Initial lesson on FooService.ts.\n");
+          yield* baseFs.writeFileString(
+            skillFile,
+            "---\nname: alpha\ndescription: Initial alpha skill.\n---\nAlpha v1 body.\n",
+          );
+
+          let readCount = 0;
+          let mtimeBumpMs = 0;
+          const instrumentedFs = FileSystem.FileSystem.of({
+            ...baseFs,
+            stat: (target) =>
+              baseFs.stat(target).pipe(
+                Effect.map((info) =>
+                  mtimeBumpMs === 0
+                    ? info
+                    : {
+                        ...info,
+                        mtime: Option.map(info.mtime, (date) =>
+                          DateTime.toDateUtc(DateTime.makeUnsafe(date.getTime() + mtimeBumpMs)),
+                        ),
+                      },
+                ),
+              ),
+            readFileString: (target, encoding) =>
+              Effect.sync(() => {
+                readCount += 1;
+              }).pipe(Effect.andThen(baseFs.readFileString(target, encoding))),
+          });
+
+          const layer = Layer.merge(
+            Layer.succeed(FileSystem.FileSystem, instrumentedFs),
+            Layer.succeed(Path.Path, path),
+          );
+
+          const loader = createDelegatedRootContextLoader();
+
+          const first = yield* loader
+            .load({ root, task: "Check FooService.ts" })
+            .pipe(Effect.provide(layer));
+          expect(first).toContain("# Initial Agents Guide");
+          expect(first).toContain("Initial lesson on FooService.ts.");
+          expect(first).toContain("Initial alpha skill.");
+          expect(readCount).toBe(3);
+
+          const trailingSepRoot = `${root}${path.sep}`;
+          const second = yield* loader
+            .load({ root: trailingSepRoot, task: "Run alpha skill on FooService.ts" })
+            .pipe(Effect.provide(layer));
+          expect(readCount).toBe(3);
+          expect(second).toContain("Alpha v1 body.");
+
+          // Size change on AGENTS.md invalidates only AGENTS.md without re-reading unchanged files.
+          yield* baseFs.writeFileString(
+            agentsFile,
+            "# Updated Agents Guide With Extra Rules\nAlways run typecheck.\n",
+          );
+          const afterAgentsSizeUpdate = yield* loader
+            .load({ root, task: "Check FooService.ts" })
+            .pipe(Effect.provide(layer));
+          expect(readCount).toBe(4);
+          expect(afterAgentsSizeUpdate).toContain("# Updated Agents Guide With Extra Rules");
+
+          // Same-size edit with bumped mtime invalidates cached entries immediately.
+          yield* baseFs.writeFileString(lessonsFile, "- [b2] Revised lesson on FooService.ts.\n");
+          mtimeBumpMs = 1_000;
+          const afterMtimeUpdate = yield* loader
+            .load({ root, task: "Check FooService.ts" })
+            .pipe(Effect.provide(layer));
+          expect(afterMtimeUpdate).toContain("[b2] Revised lesson on FooService.ts.");
+          expect(afterMtimeUpdate).not.toContain("[a1]");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+});

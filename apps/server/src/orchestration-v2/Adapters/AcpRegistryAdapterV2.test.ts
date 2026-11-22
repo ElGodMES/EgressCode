@@ -1406,9 +1406,19 @@ describe("AcpRegistryAdapterV2", () => {
         load: stdio("Bearer rotated-token"),
       });
       assert.deepEqual(yield* sessionMcpServers({ agentId: "gemini" }, { EC_ACP_MCP_HTTP: "1" }), {
+        new: plainHttp("Bearer opened-token"),
+        load: plainHttp("Bearer rotated-token"),
+      });
+      assert.deepEqual(yield* sessionMcpServers({ agentId: "gemini" }), {
         new: stdio("Bearer opened-token"),
         load: stdio("Bearer rotated-token"),
       });
+      for (const agentId of ["codex-acp", "pi-acp"]) {
+        assert.deepEqual(yield* sessionMcpServers({ agentId }, { EC_ACP_MCP_HTTP: "1" }), {
+          new: stdio("Bearer opened-token"),
+          load: stdio("Bearer rotated-token"),
+        });
+      }
       // Command Code cannot start the stdio bridge on Windows: it spawns MCP commands through
       // cmd.exe, which splits the unquoted T3 executable path at the space.
       const commandCode = {
@@ -1425,10 +1435,19 @@ describe("AcpRegistryAdapterV2", () => {
         new: stdio("Bearer opened-token"),
         load: stdio("Bearer rotated-token"),
       });
-      // Any other local agent keeps the stdio bridge.
       assert.deepEqual(
         yield* sessionMcpServers(
           { source: "local", commandPath: "C:\\tools\\node.exe", commandArgs: ["agent.mjs"] },
+          { EC_ACP_MCP_HTTP: "1" },
+        ),
+        {
+          new: plainHttp("Bearer opened-token"),
+          load: plainHttp("Bearer rotated-token"),
+        },
+      );
+      assert.deepEqual(
+        yield* sessionMcpServers(
+          { source: "local", commandPath: "C:\\tools\\codex-acp.exe", commandArgs: [] },
           { EC_ACP_MCP_HTTP: "1" },
         ),
         { new: stdio("Bearer opened-token"), load: stdio("Bearer rotated-token") },

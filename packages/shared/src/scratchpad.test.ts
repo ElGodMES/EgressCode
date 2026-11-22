@@ -85,6 +85,73 @@ describe("scratchpad", () => {
     ]);
   });
 
+  it("round-trips checklist metadata without changing legacy checkbox bytes", () => {
+    const legacy = { id: "p1-1", text: "[Tag] Legacy row", status: "completed" } as const;
+    const typed = {
+      id: "p2-1",
+      text: "Typed row",
+      status: "pending",
+      owner: "Coder",
+      root: "C:\\Github\\EgressCode",
+      files: ["src/file-name.ts"],
+      dependsOn: ["p1-1"],
+      verifyCmd: "echo '-->'",
+      acceptanceCriteria: "Keep --> inside the comment.\nKeep this on the same checkbox line.",
+      baseSha: "refs/heads/typed-dag",
+    } as const;
+    const markdown = serializeScratchpad({
+      checklist: [
+        {
+          ...legacy,
+          root: " ",
+          files: [],
+          dependsOn: [],
+          verifyCmd: "",
+          acceptanceCriteria: "",
+          baseSha: "",
+        },
+        {
+          ...typed,
+          root: " C:\\Github\\EgressCode ",
+          files: [" src/file-name.ts ", "src/file-name.ts"],
+          dependsOn: [" p1-1 ", "p1-1"],
+        },
+      ],
+      notes: "",
+    });
+    expect(markdown).toContain("- [x] <!-- ec-item:v1 id=p1-1 owner=0 --> [Tag] Legacy row\n");
+    expect(markdown.match(/-->/g)).toHaveLength(2);
+    expect(markdown.split("\n").filter((line) => line.startsWith("- ["))).toHaveLength(2);
+    expect(parseScratchpad(markdown).checklist).toEqual([legacy, typed]);
+    expect(verifyChecklistRoundTrip(markdown, [legacy, typed])).toBe(true);
+    expect(verifyChecklistRoundTrip(markdown, [legacy, { ...typed, files: ["other"] }])).toBe(
+      false,
+    );
+  });
+
+  it("rejects invalid metadata and cycles completed by adding or patching a row", () => {
+    const first = addChecklistItem([], { id: "first", text: "First", dependsOn: [" second "] });
+    if (!first.ok) throw new Error(first.error);
+    expect(first.item.dependsOn).toEqual(["second"]);
+    expect(
+      addChecklistItem(first.items, { id: "second", text: "Second", dependsOn: ["first"] }),
+    ).toMatchObject({ ok: false, error: expect.stringMatching(/cycle/i) });
+    expect(patchChecklistItem(first.items, { id: "first", dependsOn: [" first "] })).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/itself/i),
+    });
+    expect(addChecklistItem([], { text: "Invalid command", verifyCmd: "one\ntwo" })).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/verifyCmd/),
+    });
+    expect(
+      addChecklistItem([], {
+        text: "Too many files",
+        files: Array.from({ length: 101 }, (_, i) => String(i)),
+      }),
+    ).toMatchObject({ ok: false, error: expect.stringMatching(/files/) });
+  });
+
   it("appends structured timestamped notes without splitting nested headings or fake markers", () => {
     const t1 = "2026-11-20T15:00:00.000Z";
     const t2 = "2026-11-20T15:01:00.000Z";

@@ -11444,5 +11444,22 @@
   "71ebf2ed865b258e": "{status, select, inProgress {Pull Request wird gemergt} completed {Pull Request gemergt} failed {Pull Request konnte nicht gemergt werden} declined {Mergen des Pull Requests abgelehnt} stopped {Mergen des Pull Requests gestoppt} other {Pull Request wird gemergt}}",
   "9e7150a1d7bc1033": "{status, select, inProgress {{changeRequest} #{number} wird gemergt} completed {{changeRequest} #{number} gemergt} failed {{changeRequest} #{number} konnte nicht gemergt werden} declined {Mergen von {changeRequest} #{number} abgelehnt} stopped {Mergen von {changeRequest} #{number} gestoppt} other {{changeRequest} #{number} wird gemergt}}",
   "60bb2086b5154f2d": "{status, select, inProgress {CI-Logs werden gelesen} completed {CI-Logs gelesen} failed {CI-Logs konnten nicht gelesen werden} declined {Lesen der CI-Logs abgelehnt} stopped {Lesen der CI-Logs gestoppt} other {CI-Logs werden gelesen}}",
-  "880dacab4c72ea38": "{status, select, inProgress {CI wird erneut ausgeführt} completed {CI erneut ausgeführt} failed {CI konnte nicht erneut ausgeführt werden} declined {Erneutes Ausführen der CI abgelehnt} stopped {Erneutes Ausführen der CI gestoppt} other {CI wird erneut ausgeführt}}"
+  "880dacab4c72ea38": "{status, select, inProgress {CI wird erneut ausgeführt} completed {CI erneut ausgeführt} failed {CI konnte nicht erneut ausgeführt werden} declined {Erneutes Ausführen der CI abgelehnt} stopped {Erneutes Ausführen der CI gestoppt} other {CI wird erneut ausgeführt}}",
+  "0385d2931027883e": "Unterhaltung wird kopiert…",
+  "30beca8498d2f8a3": "Unterhaltung wird exportiert…",
+  "06486388fe60e0af": "Die Zwischenablage-API ist beim Kopieren der Unterhaltung als Markdown nicht verfügbar.",
+  "dc015de6a1daa59e": "Die Unterhaltung konnte nicht als Markdown in die Zwischenablage kopiert werden.",
+  "420a4f40fd25aefc": "Markdown in die Zwischenablage kopiert",
+  "c7617459744ad3e7": "Unterhaltung exportiert",
+  "431e8803c1a9e1d2": ".md herunterladen",
+  "3dd82372b9977eb0": "Unterhaltung konnte nicht kopiert werden",
+  "b0569e0e9344c50b": "Unterhaltung konnte nicht exportiert werden",
+  "3621fdf7bea507ee": "Wird exportiert…",
+  "619dc9f426b4063f": "Unterhaltung exportieren",
+  "6e0178409e00a616": "Als Markdown (.md) exportieren",
+  "18739122d4707c9c": "Als JSON (.json) exportieren",
+  "26cd7480f17cebfa": "Markdown kopieren",
+  "ddaabd3d61758379": "Unterhaltung als Markdown exportieren",
+  "44917d08043bbede": "Unterhaltung als JSON exportieren",
+  "39fad50a2819a36f": "Unterhaltung als Markdown kopieren"
 }

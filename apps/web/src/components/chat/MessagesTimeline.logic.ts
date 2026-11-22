@@ -35,6 +35,7 @@ import {
   type ToolGroupSummaryKind,
   liveThoughtLine,
   workEntryHiddenByToolCallVisibility,
+  workEntryMcpWrapper,
 } from "@egresscode/client-runtime/work-log/presentation";
 import {
   deriveRevertTurnCountByUserMessageId,
@@ -71,7 +72,11 @@ import {
 } from "@egresscode/contracts";
 import type { ThreadRunSummary } from "@egresscode/client-runtime/state/shell";
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
-import { resolveT3McpToolDefinition } from "@egresscode/shared/t3McpToolPresentation";
+import {
+  isEcMcpServerName,
+  resolveT3McpToolDefinition,
+  unwrapMcpWrapperToolCall,
+} from "@egresscode/shared/t3McpToolPresentation";
 import { duplicateDelegateTaskItemIds } from "@egresscode/client-runtime/state/subagent-display";
 import { htmlRenderReferencesEqual, type HtmlRenderReference } from "@egresscode/shared/htmlRender";
 import { mcpAppReferencesEqual, type McpAppReference } from "@egresscode/shared/mcpApp";
@@ -109,12 +114,25 @@ function singleToolCallLabel(entry: WorkLogEntry): string {
   if (entry.itemType === "reasoning") return entry.detail?.trim().replace(/\s+/g, " ") || "Thought";
   const toolPresentation = resolveWorkEntryToolPresentation(entry, "completed");
   if (toolPresentation) return toolPresentation.displayName;
-  const item = entry.structuredPayload;
-  const title =
-    item?.type === "dynamic_tool" ? dynamicToolTitle(item.toolName, item.input, item.title) : null;
+  const title = workEntryDynamicToolTitle(entry);
   if (title) return title;
   if (entry.itemType === "web_search") return entry.toolTitle ?? "Web search";
   return workEntryDisplayLabel(entry, undefined);
+}
+
+function workEntryDynamicToolTitle(entry: WorkLogEntry): string | undefined {
+  const item = entry.structuredPayload;
+  if (item?.type === "dynamic_tool") {
+    const title = dynamicToolTitle(item.toolName, item.input, item.title);
+    if (title) return title;
+  }
+  const wrapper = entry.itemType === "dynamic_tool" ? workEntryMcpWrapper(entry) : undefined;
+  if (wrapper) {
+    return dynamicToolTitle("call_mcp_tool", {
+      ServerName: wrapper.serverName,
+      ToolName: wrapper.toolName,
+    });
+  }
 }
 
 function workEntryToolDataRecord(entry: WorkLogEntry): Record<string, unknown> | undefined {
@@ -165,9 +183,7 @@ export function workEntryDisplayLabel(entry: WorkLogEntry, workspaceRoot: string
   }
   const providerRetry =
     entry.projectedItem?.item.type === "error" && entry.projectedItem.item.retry !== undefined;
-  const item = entry.structuredPayload;
-  const title =
-    item?.type === "dynamic_tool" ? dynamicToolTitle(item.toolName, item.input, item.title) : null;
+  const title = workEntryDynamicToolTitle(entry);
   if (title) return title;
   const compactDetail = entry.detail?.trim();
   const detailIsSearchOutput =
@@ -186,14 +202,26 @@ export function workEntryDisplayLabel(entry: WorkLogEntry, workspaceRoot: string
     return "Read file";
   }
   const heading = normalizeCompactToolLabel(entry.toolTitle || entry.label);
-  return `${heading.charAt(0).toUpperCase()}${heading.slice(1)}`;
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(heading)
+    ? heading
+    : `${heading.charAt(0).toUpperCase()}${heading.slice(1)}`;
 }
 
 export function threadReadTargetId(entry: Pick<WorkLogEntry, "structuredPayload">) {
   const item = entry.structuredPayload;
   if (item?.type !== "dynamic_tool") return null;
-  if (resolveT3McpToolDefinition(item.toolName)?.summaryAction !== "thread-read") return null;
-  const input = item.input;
+  const wrapper = unwrapMcpWrapperToolCall({
+    toolName: item.toolName,
+    title: item.title,
+    args: item.input,
+  });
+  const toolName = wrapper
+    ? isEcMcpServerName(wrapper.serverName)
+      ? `eccode.${wrapper.toolName}`
+      : `${wrapper.serverName}/${wrapper.toolName}`
+    : item.toolName;
+  if (resolveT3McpToolDefinition(toolName)?.summaryAction !== "thread-read") return null;
+  const input = wrapper?.argumentsRecord ?? item.input;
   const threadId =
     input !== null && typeof input === "object" && "threadId" in input ? input.threadId : null;
   return typeof threadId === "string" && threadId.trim().length > 0 ? threadId.trim() : null;
@@ -1491,10 +1519,19 @@ function timelineRowEntries(
     | "latestRun"
     | "runningRunId"
     | "pendingApprovalRequestIds"
+    | "workspaceRoot"
   >,
 ) {
   const visibility = input.toolCallVisibility ?? "showAll";
-  const entries = input.timelineEntries;
+  const entries = input.timelineEntries.filter(
+    (entry) =>
+      entry.kind !== "work" ||
+      !workEntryHiddenByToolCallVisibility(
+        entry.entry,
+        visibility === "zen" ? "showAll" : visibility,
+        input.workspaceRoot,
+      ),
+  );
   let shown = entries;
   if (visibility === "zen") {
     const answering = input.isWorking && input.latestRun?.turnEnded !== true;
@@ -1520,11 +1557,6 @@ function timelineRowEntries(
           (answeringRunId === null || message.runId !== answeringRunId))
       );
     });
-  } else if (visibility !== "showAll") {
-    shown = entries.filter(
-      (entry) =>
-        entry.kind !== "work" || !workEntryHiddenByToolCallVisibility(entry.entry, visibility),
-    );
   }
   return withoutSubagentDelegationRows(settleSupersededReasoning(shown));
 }
@@ -1539,6 +1571,7 @@ function deriveTimelineTurnFolds(
     | "runningRunId"
     | "toolCallVisibility"
     | "revealedMessageId"
+    | "workspaceRoot"
   >,
 ) {
   if (input.toolCallVisibility === "zen") return new Map<string, TurnFold>();
@@ -1583,6 +1616,7 @@ export function deriveMessagesTimelineRows(input: {
   availableRevertTurnCounts?: ReadonlySet<number> | undefined;
   worktreeSetup?: WorktreeSetupSnapshot | null;
   toolCallVisibility?: ToolCallVisibility;
+  workspaceRoot?: string | undefined;
   revealedMessageId?: MessageId | null;
 }): MessagesTimelineRow[] {
   const timelineEntries = timelineRowEntries(input);
@@ -2504,6 +2538,7 @@ export function timelineTurnFoldRunIdsByEntryId(
     | "runningRunId"
     | "toolCallVisibility"
     | "revealedMessageId"
+    | "workspaceRoot"
   >,
 ): ReadonlyMap<string, RunId> {
   const byEntryId = new Map<string, RunId>();

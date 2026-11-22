@@ -669,4 +669,93 @@ describe("mobile handoff preview and submission", () => {
     );
     expect(state.clearDraft).toHaveBeenCalledTimes(1);
   });
+
+  it("suppresses spurious pending handoff on mobile when Team Orchestrator matches latest run", () => {
+    const leadSelection = v2Projection.thread.modelSelection;
+    const otherInstanceId = ProviderInstanceId.make("codex_other");
+    const pickerSelection = { instanceId: otherInstanceId, model: "gpt-5.4" };
+    state.serverConfig = {
+      ...state.serverConfig,
+      providers: [
+        {
+          instanceId: leadSelection.instanceId,
+          driver: "claudeAgent",
+          status: "ready",
+          enabled: true,
+          installed: true,
+          availability: "available",
+          auth: { status: "authenticated" },
+          models: [{ slug: leadSelection.model }],
+        },
+        {
+          instanceId: otherInstanceId,
+          driver: "codex",
+          status: "ready",
+          enabled: true,
+          installed: true,
+          availability: "available",
+          auth: { status: "authenticated" },
+          models: [{ slug: "gpt-5.4" }],
+        },
+      ],
+      settings: DEFAULT_SERVER_SETTINGS,
+    } as unknown as ServerConfig;
+    state.draft.modelSelection = pickerSelection;
+    state.projection = {
+      ...v2Projection,
+      thread: {
+        ...v2Projection.thread,
+        agentRoleAssignments: { orchestrator: leadSelection },
+      },
+      runs: [
+        {
+          id: RunId.make("team-lead-run"),
+          threadId: v2Projection.thread.id,
+          ordinal: 1,
+          providerInstanceId: leadSelection.instanceId,
+          modelSelection: leadSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("source-message"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: v2Now,
+          startedAt: v2Now,
+          completedAt: v2Now,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      ],
+      visibleTurnItems: [
+        {
+          position: 0,
+          visibility: "local",
+          sourceThreadId: v2Projection.thread.id,
+          sourceItemId: TurnItemId.make("reply"),
+          item: {
+            id: TurnItemId.make("reply"),
+            threadId: v2Projection.thread.id,
+            runId: RunId.make("team-lead-run"),
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "assistant_message",
+            messageId: MessageId.make("reply"),
+            status: "completed",
+            title: null,
+            text: "Team lead response",
+            streaming: false,
+            startedAt: v2Now,
+            completedAt: v2Now,
+            updatedAt: v2Now,
+          },
+        },
+      ],
+    };
+
+    expect(useThreadComposerState(NO_SIDE_CHATS).pendingHandoff).toBeNull();
+  });
 });

@@ -130,10 +130,12 @@ import {
   AGENT_TEAM_SEND_BLOCK_MESSAGES,
   draftSendState,
   type MultipleModelTarget,
+  readTeamSendOverride,
   resolveMultipleModelTargets,
   prepareTurnAttachments,
   resolveAgentTeamSend,
   restoreComposerDraft,
+  type TeamSendOverride,
   teamThreadSelectionsAtom,
   isAgentTeamThread,
 } from "./chatViewSend";
@@ -187,9 +189,10 @@ interface ComposerSendInput {
   readonly activeProjectDefaultModelSelection: ModelSelection | null;
   readonly agentRoles: ReadonlyArray<AgentRole>;
   readonly agentRoleAssignments: AgentRoleAssignments;
-  readonly sendWithoutTeamRef?: { readonly current: boolean };
-  readonly sendToTeamRef?: { current: boolean };
-  readonly clearSendToTeamRef?: { readonly current: (() => void) | null };
+  readonly teamSendOverridesByThreadKeyRef?: {
+    readonly current: Readonly<Record<string, TeamSendOverride>>;
+  };
+  readonly updateTeamSendOverride?: (threadKey: string, patch: Partial<TeamSendOverride>) => void;
   readonly threadMessages?: ReadonlyArray<{ readonly text: string }> | undefined;
   readonly activeMessageCount: number;
   readonly isServerThread: boolean;
@@ -294,9 +297,8 @@ export function useComposerSend(input: ComposerSendInput) {
     activeProjectDefaultModelSelection,
     agentRoles,
     agentRoleAssignments,
-    sendWithoutTeamRef,
-    sendToTeamRef,
-    clearSendToTeamRef,
+    teamSendOverridesByThreadKeyRef,
+    updateTeamSendOverride,
     threadMessages,
     activeMessageCount,
     isServerThread,
@@ -583,9 +585,13 @@ export function useComposerSend(input: ComposerSendInput) {
         appAtomRegistry.get(teamThreadSelectionsAtom(activeThread.id)) === true ||
         isAgentTeamThread(threadMessages));
 
+    const routeTeamSendOverride = readTeamSendOverride(
+      teamSendOverridesByThreadKeyRef?.current,
+      routeThreadKey,
+    );
     const teamSendResolution = resolveAgentTeamSend({
-      sendToTeam: sendToTeamRef?.current === true,
-      sendWithoutTeam: sendWithoutTeamRef?.current === true,
+      overridesByRouteKey: teamSendOverridesByThreadKeyRef?.current,
+      routeKey: routeThreadKey,
       isExistingTeam,
       multipleModelSelections: sendCtx.multipleModelSelections,
       roleAssignments: teamThread?.agentRoleAssignments ?? agentRoleAssignments,
@@ -1207,9 +1213,8 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
-    if (agentTeamPlan && sendToTeamRef?.current === true) {
-      clearSendToTeamRef?.current?.();
-      sendToTeamRef.current = false;
+    if (agentTeamPlan && routeTeamSendOverride.sendToTeam) {
+      updateTeamSendOverride?.(routeThreadKey, { sendToTeam: false });
     }
     if (sendQueuesBehindSetup) {
       setSetupQueueSendThreadKey(activeThreadKey);

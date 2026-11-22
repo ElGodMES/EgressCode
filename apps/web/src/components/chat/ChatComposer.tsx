@@ -115,9 +115,12 @@ import {
 import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../../threadRoutes";
 import { useAtomValue } from "@effect/atom-react";
 import {
+  applyTeamSendOverridePatch,
   isAgentTeamThread,
+  readTeamSendOverride,
   resolveTeamSelectionsFromRoleAssignments,
   teamThreadSelectionsAtom,
+  type TeamSendOverride,
 } from "./chatViewSend";
 import {
   formatSendToTeamChipTooltip,
@@ -491,12 +494,8 @@ export interface ChatComposerProps {
     dispatchMode?: ComposerDispatchMode,
     submissionIntent?: ComposerSubmissionIntent,
   ) => void;
-  /** When true, a multi-model send skips the orchestrator and fans out. */
-  sendWithoutTeamRef?: { current: boolean };
-  /** Opts the next send into the agent team even in the single-model state. */
-  sendToTeamRef?: { current: boolean };
-  /** Clears per-thread send-to-team UI state after a successful team dispatch. */
-  clearSendToTeamRef?: { current: (() => void) | null };
+  teamSendOverride?: TeamSendOverride;
+  onTeamSendOverrideChange?: (routeKey: string, patch: Partial<TeamSendOverride>) => void;
   threadMessages?: ReadonlyArray<{ readonly text: string }> | undefined;
   onResume: () => void;
   onInterrupt: () => void;
@@ -2532,11 +2531,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     : composerControlsCollapsed
       ? 0
       : expandedControlsIconOnlyBlockCount;
-  const [sendWithoutTeam, setSendWithoutTeamState] = useState(false);
+  const routeSendToTeamKey = scopedThreadKey(routeThreadRef);
+  const [localTeamSendOverridesByRoute, setLocalTeamSendOverridesByRoute] = useState<
+    Readonly<Record<string, TeamSendOverride>>
+  >({});
+  const effectiveTeamSendOverride =
+    props.teamSendOverride ??
+    readTeamSendOverride(localTeamSendOverridesByRoute, routeSendToTeamKey);
+  const { sendToTeam, sendWithoutTeam } = effectiveTeamSendOverride;
   const setSendWithoutTeam = useStableCallback((next: boolean) => {
-    setSendWithoutTeamState(next);
-    const ref = props.sendWithoutTeamRef;
-    if (ref) Object.assign(ref, { current: next });
+    if (props.teamSendOverride === undefined) {
+      setLocalTeamSendOverridesByRoute((current) =>
+        applyTeamSendOverridePatch(current, routeSendToTeamKey, { sendWithoutTeam: next }),
+      );
+    }
+    props.onTeamSendOverrideChange?.(routeSendToTeamKey, { sendWithoutTeam: next });
   });
   const threadMessages = props.threadMessages;
   const teamSelectionsForThread = useAtomValue(teamThreadSelectionsAtom(routeThreadRef.threadId));
@@ -2550,25 +2559,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isExistingTeamThread,
   });
   const composerMessages = useMessages();
-  const routeSendToTeamKey = scopedThreadKey(routeThreadRef);
-  const [sendToTeamByRoute, setSendToTeamByRoute] = useState<Record<string, boolean>>({});
-  const sendToTeam = sendToTeamByRoute[routeSendToTeamKey] ?? false;
   const setSendToTeam = useStableCallback((next: boolean) => {
-    setSendToTeamByRoute((current) =>
-      current[routeSendToTeamKey] === next ? current : { ...current, [routeSendToTeamKey]: next },
-    );
-    const ref = props.sendToTeamRef;
-    if (ref) Object.assign(ref, { current: next });
+    if (props.teamSendOverride === undefined) {
+      setLocalTeamSendOverridesByRoute((current) =>
+        applyTeamSendOverridePatch(current, routeSendToTeamKey, { sendToTeam: next }),
+      );
+    }
+    props.onTeamSendOverrideChange?.(routeSendToTeamKey, { sendToTeam: next });
   });
-  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- exposes clear() for the send hook after a successful team dispatch
-  useEffect(() => {
-    const clearRef = props.clearSendToTeamRef;
-    if (!clearRef) return;
-    Object.assign(clearRef, { current: () => setSendToTeam(false) });
-    return () => {
-      Object.assign(clearRef, { current: null });
-    };
-  }, [props.clearSendToTeamRef, setSendToTeam]);
   const roleAssignmentCount = Object.keys(agentRoleAssignments).length;
   const sendToTeamVisibility = resolveSendToTeamControlVisibility({
     multipleModelSelections,

@@ -2465,4 +2465,143 @@ describe("turn actor presentation", () => {
     expect(updated.find((entry) => entry.type === "run-fold")?.actor).toEqual(updatedActor);
     expect(updated.find((entry) => entry.type === "thinking")?.actor).toEqual(updatedActor);
   });
+
+  it("unwraps call_mcp_tool labels and filters internal schema reads across showAll and live rows", () => {
+    const schemaPath =
+      "C:\\Users\\dev\\.ec\\userdata\\providers\\antigravity\\mcp\\eccode\\ec_ws_read.json";
+    const dynamic = (
+      id: string,
+      ordinal: number,
+      fields: Partial<Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }>>,
+    ) =>
+      projected(
+        {
+          ...base(id, `2026-06-20T00:00:0${ordinal}.000Z`, ordinal),
+          type: "dynamic_tool",
+          toolName: "Running call_mcp_tool",
+          title: "Running call_mcp_tool",
+          input: {},
+          output: null,
+          ...fields,
+        },
+        ordinal,
+      );
+
+    const labelFeed = buildThreadFeed([
+      dynamic("ec-map", 1, {
+        input: { ServerName: "eccode", ToolName: "ec_ws_map", Arguments: {} },
+      }),
+      dynamic("ec-check", 2, {
+        input: { ServerName: "eccode", ToolName: "ec_checklist", Arguments: { action: "read" } },
+      }),
+      dynamic("ext-hist", 3, {
+        input: { ServerName: "weather", ToolName: "get_weather", Arguments: { city: "Toronto" } },
+      }),
+      dynamic("ext-live", 4, {
+        toolName: "weather.get_weather",
+        title: "weather/get_weather",
+        input: { city: "Toronto" },
+      }),
+    ]);
+    const labelActivities = labelFeed.flatMap((entry) =>
+      entry.type === "activity-group" ? entry.activities : [],
+    );
+    expect(labelActivities.map((activity) => workEntryRowLabel(activity.workEntry))).toEqual([
+      "Ec ws map",
+      "Updated the checklist",
+      "weather/get_weather",
+      "weather/get_weather",
+    ]);
+
+    const mixedFeed = buildThreadFeed([
+      dynamic("schema-read", 1, {
+        toolName: "Running client_view_file",
+        title: `Read ${schemaPath}`,
+        input: { AbsolutePath: schemaPath },
+      }),
+      dynamic("ws-read-1", 2, {
+        toolName: "Read",
+        title: "Read src/a.ts",
+        input: { path: "C:\\repo\\src\\a.ts" },
+      }),
+      dynamic("ws-read-2", 3, {
+        toolName: "Read",
+        title: "Read src/b.ts",
+        input: { path: "C:\\repo\\src\\b.ts" },
+      }),
+    ]);
+    const shown = deriveThreadFeedPresentation(
+      mixedFeed,
+      null,
+      new Set([runId]),
+      new Set(),
+      null,
+      false,
+      undefined,
+      { toolCallVisibility: "showAll", revealedMessageId: null, workspaceRoot: "C:\\repo" },
+    );
+    expect(shown.find((row) => row.type === "work-toggle")).toMatchObject({
+      summary: "Read 2 files",
+    });
+
+    const inProviderWorkspace = deriveThreadFeedPresentation(
+      mixedFeed,
+      null,
+      new Set([runId]),
+      new Set(),
+      null,
+      false,
+      undefined,
+      {
+        toolCallVisibility: "showAll",
+        revealedMessageId: null,
+        workspaceRoot: "C:\\Users\\dev\\.ec\\userdata\\providers\\antigravity",
+      },
+    );
+    expect(inProviderWorkspace.find((row) => row.type === "work-toggle")).toMatchObject({
+      summary: "Read 3 files",
+    });
+
+    const runningSchemaFeed = buildThreadFeed([
+      dynamic("live-schema", 1, {
+        status: "running",
+        toolName: "Running view_file",
+        title: `Read ${schemaPath}`,
+        input: { absolute_path: schemaPath },
+      }),
+    ]);
+    const liveRows = deriveThreadFeedPresentation(
+      runningSchemaFeed,
+      { runId, status: "running", startedAt: "2026-06-20T00:00:00.000Z", completedAt: null },
+      new Set([runId]),
+      new Set(),
+      "2026-06-20T00:00:00.000Z",
+      false,
+      undefined,
+      { toolCallVisibility: "showAll", revealedMessageId: null, workspaceRoot: "C:\\repo" },
+    );
+    expect(
+      liveRows.some((row) => row.type === "work-toggle" || row.type === "activity-group"),
+    ).toBe(false);
+
+    const failedSchemaFeed = buildThreadFeed([
+      dynamic("failed-schema", 1, {
+        status: "failed",
+        toolName: "Running view_file",
+        title: `Read ${schemaPath}`,
+        input: { absolute_path: schemaPath },
+      }),
+    ]);
+    const failedRows = deriveThreadFeedPresentation(
+      failedSchemaFeed,
+      null,
+      new Set([runId]),
+      new Set(),
+      null,
+      false,
+      undefined,
+      { toolCallVisibility: "showAll", revealedMessageId: null, workspaceRoot: "C:\\repo" },
+    );
+    expect(failedRows.some((row) => row.type === "activity-group")).toBe(true);
+  });
 });

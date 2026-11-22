@@ -13,19 +13,32 @@ export const MAX_THREAD_SCRATCHPAD_WS_LIMIT = 200;
 
 export type ChecklistItemStatus = "pending" | "in_progress" | "completed";
 
-export interface ChecklistItem {
+export interface ChecklistItemMetadata {
+  readonly root?: string | undefined;
+  readonly files?: ReadonlyArray<string> | undefined;
+  readonly dependsOn?: ReadonlyArray<string> | undefined;
+  readonly verifyCmd?: string | undefined;
+  readonly acceptanceCriteria?: string | undefined;
+  readonly baseSha?: string | undefined;
+}
+
+export interface ChecklistItem extends ChecklistItemMetadata {
   readonly id: string;
   readonly text: string;
   readonly status: ChecklistItemStatus;
   readonly owner?: string | undefined;
 }
 
-export interface ChecklistItemInput {
+export interface ChecklistItemInput extends ChecklistItemMetadata {
   readonly id?: string | undefined;
   readonly text: string;
   readonly status?: ChecklistItemStatus | undefined;
   readonly owner?: string | undefined;
 }
+
+type ChecklistItemPatch = Omit<ChecklistItemInput, "text"> & {
+  readonly text?: string | undefined;
+};
 
 export interface ScratchpadNoteEntry {
   readonly text: string;
@@ -58,7 +71,7 @@ export interface ReadScratchpadNotesResult {
 const CHECKLIST_ITEM_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 
 const CHECKBOX_LINE_REGEX =
-  /^\s*[-*]\s+\[(?<marker>[ xX/~-])\]\s+(?:<!--\s*ec-item:v1\s+id=(?<id>[A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s+owner=(?<ownerFlag>0))?\s*-->\s+)?(?<rest>.+?)\s*$/u;
+  /^\s*[-*]\s+\[(?<marker>[ xX/~-])\]\s+(?:<!--\s*ec-item:v1\s+id=(?<id>[A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s+owner=(?<ownerFlag>0))?(?:\s+meta=(?<meta>[^\r\n]+?))?\s*-->\s+)?(?<rest>.+?)\s*$/u;
 
 const OWNER_PREFIX_REGEX = /^\[(?<owner>[^\]\r\n]{1,48})\]\s+(?<text>.+)$/u;
 
@@ -121,6 +134,106 @@ export function validateChecklistItemOwner(owner: string): string | null {
   return null;
 }
 
+function trimMetadataString(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
+function trimMetadataList(value: unknown): ReadonlyArray<string> | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const entries = new Set<string>();
+  for (const entry of value) {
+    const trimmed = trimMetadataString(entry);
+    if (trimmed !== undefined) entries.add(trimmed);
+  }
+  return entries.size > 0 ? [...entries] : undefined;
+}
+
+export function normalizeChecklistMetadata(
+  input: { readonly [Key in keyof ChecklistItemMetadata]?: unknown },
+  previous: ChecklistItemMetadata = {},
+): ChecklistItemMetadata {
+  const root = trimMetadataString(input.root ?? previous.root);
+  const files = trimMetadataList(input.files ?? previous.files);
+  const dependsOn = trimMetadataList(input.dependsOn ?? previous.dependsOn);
+  const verifyCmd = trimMetadataString(input.verifyCmd ?? previous.verifyCmd);
+  const acceptanceCriteria = trimMetadataString(
+    input.acceptanceCriteria ?? previous.acceptanceCriteria,
+  );
+  const baseSha = trimMetadataString(input.baseSha ?? previous.baseSha);
+  return {
+    ...(root !== undefined ? { root } : {}),
+    ...(files !== undefined ? { files } : {}),
+    ...(dependsOn !== undefined ? { dependsOn } : {}),
+    ...(verifyCmd !== undefined ? { verifyCmd } : {}),
+    ...(acceptanceCriteria !== undefined ? { acceptanceCriteria } : {}),
+    ...(baseSha !== undefined ? { baseSha } : {}),
+  };
+}
+
+function validateChecklistMetadata({
+  root,
+  files,
+  dependsOn,
+  verifyCmd,
+  acceptanceCriteria,
+  baseSha,
+}: ChecklistItemMetadata): string | null {
+  for (const [field, value, maxLength] of [
+    ["root", root, 1_000],
+    ["verifyCmd", verifyCmd, 1_000],
+    ["acceptanceCriteria", acceptanceCriteria, 1_000],
+    ["baseSha", baseSha, 128],
+  ] as const) {
+    if (value !== undefined && value.length > maxLength) {
+      return "Checklist item '" + field + "' must be at most " + maxLength + " characters.";
+    }
+  }
+  if (verifyCmd !== undefined && /[\r\n\u2028\u2029]/u.test(verifyCmd)) {
+    return "Checklist item 'verifyCmd' must be a single line.";
+  }
+  if (files !== undefined && (files.length > 100 || files.some((file) => file.length > 1_000))) {
+    return "Checklist item 'files' must contain at most 100 paths of at most 1000 characters each.";
+  }
+  if (
+    dependsOn !== undefined &&
+    (dependsOn.length > 100 || dependsOn.some((id) => !isValidChecklistItemId(id)))
+  ) {
+    return "Checklist item 'dependsOn' must contain at most 100 valid checklist item IDs.";
+  }
+  return null;
+}
+
+function validateChecklistDependencies(items: ReadonlyArray<ChecklistItem>): string | null {
+  if (!items.some((item) => item.dependsOn?.length)) return null;
+  const remaining = new Map(items.map(({ id }) => [id, 0]));
+  const dependents = new Map<string, Array<string>>();
+  for (const { id, dependsOn } of items) {
+    let count = 0;
+    for (const dependency of trimMetadataList(dependsOn) ?? []) {
+      if (dependency === id) return "Checklist item '" + id + "' cannot depend on itself.";
+      // A dependency may have been cleared or may be added in a later write.
+      if (!remaining.has(dependency)) continue;
+      count += 1;
+      const matches = dependents.get(dependency);
+      if (matches === undefined) dependents.set(dependency, [id]);
+      else matches.push(id);
+    }
+    remaining.set(id, count);
+  }
+  const ready: Array<string> = [];
+  for (const [id, count] of remaining) {
+    if (count === 0) ready.push(id);
+  }
+  for (let index = 0; index < ready.length; index += 1) {
+    for (const id of dependents.get(ready[index]!) ?? []) {
+      const count = remaining.get(id)! - 1;
+      remaining.set(id, count);
+      if (count === 0) ready.push(id);
+    }
+  }
+  return ready.length === remaining.size ? null : "Checklist dependencies contain a cycle.";
+}
+
 export function generateChecklistItemId(existingIds: ReadonlySet<string>): string {
   for (let attempt = 0; attempt < 64; attempt += 1) {
     const bytes = new Uint8Array(6);
@@ -157,8 +270,10 @@ export function validateChecklistItems(items: ReadonlyArray<ChecklistItem>): str
       const ownerError = validateChecklistItemOwner(item.owner);
       if (ownerError !== null) return ownerError;
     }
+    const metadataError = validateChecklistMetadata(normalizeChecklistMetadata(item));
+    if (metadataError !== null) return metadataError;
   }
-  return null;
+  return validateChecklistDependencies(items);
 }
 
 export function verifyChecklistRoundTrip(
@@ -174,7 +289,9 @@ export function verifyChecklistRoundTrip(
       actual.id !== expected.id ||
       actual.text !== expected.text ||
       actual.status !== expected.status ||
-      actual.owner !== expected.owner
+      actual.owner !== expected.owner ||
+      JSON.stringify(normalizeChecklistMetadata(actual)) !==
+        JSON.stringify(normalizeChecklistMetadata(expected))
     ) {
       return false;
     }
@@ -216,6 +333,7 @@ export function normalizeChecklistItems(
         text,
         status: item.status ?? ("pending" as const),
         ...(owner ? { owner } : {}),
+        ...normalizeChecklistMetadata(item),
       };
     })
     .filter((item) => item.text.length > 0);
@@ -247,12 +365,8 @@ export function normalizeChecklistItems(
       }
     }
     assigned.add(id);
-    return {
-      id,
-      text: item.text,
-      status: item.status,
-      ...(item.owner ? { owner: item.owner } : {}),
-    };
+    const { id: _explicitId, ...fields } = item;
+    return { id, ...fields };
   });
 }
 
@@ -360,6 +474,18 @@ function parseLegacyNotesBlock(block: string): ReadonlyArray<ScratchpadNoteEntry
   return entries;
 }
 
+function parseChecklistMetadata(raw: string | undefined): ChecklistItemMetadata {
+  if (raw === undefined) return {};
+  try {
+    const decoded: unknown = JSON.parse(raw);
+    if (decoded === null || typeof decoded !== "object") return {};
+    const metadata = normalizeChecklistMetadata(decoded);
+    return validateChecklistMetadata(metadata) === null ? metadata : {};
+  } catch {
+    return {};
+  }
+}
+
 function parseCheckboxLine(line: string): ChecklistItemInput | null {
   const checkbox = CHECKBOX_LINE_REGEX.exec(line);
   if (checkbox?.groups?.marker === undefined || checkbox.groups.rest === undefined) {
@@ -386,6 +512,7 @@ function parseCheckboxLine(line: string): ChecklistItemInput | null {
     text,
     status: markerToStatus(checkbox.groups.marker),
     ...(owner !== undefined ? { owner } : {}),
+    ...parseChecklistMetadata(checkbox.groups.meta),
   };
 }
 
@@ -543,9 +670,13 @@ export function parseScratchpad(markdown: string): ParsedScratchpad {
 function serializeChecklistLine(item: ChecklistItem): string {
   const marker = statusToMarker(item.status);
   const needsOwnerSuppression = item.owner === undefined && OWNER_PREFIX_REGEX.test(item.text);
-  const idComment = needsOwnerSuppression
-    ? `<!-- ec-item:v1 id=${item.id} owner=0 -->`
-    : `<!-- ec-item:v1 id=${item.id} -->`;
+  const metadata = JSON.stringify(normalizeChecklistMetadata(item))
+    .replaceAll("-", "\\u002d")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
+  const ownerFlag = needsOwnerSuppression ? " owner=0" : "";
+  const metaAttribute = metadata === "{}" ? "" : " meta=" + metadata;
+  const idComment = "<!-- ec-item:v1 id=" + item.id + ownerFlag + metaAttribute + " -->";
   const ownerPrefix = item.owner ? `[${item.owner}] ` : "";
   return `- [${marker}] ${idComment} ${ownerPrefix}${item.text}`;
 }
@@ -687,12 +818,7 @@ export function readScratchpadNotes(
 
 export function addChecklistItem(
   existingItems: ReadonlyArray<ChecklistItem>,
-  input: {
-    readonly id?: string | undefined;
-    readonly text: string;
-    readonly status?: ChecklistItemStatus | undefined;
-    readonly owner?: string | undefined;
-  },
+  input: ChecklistItemInput,
 ):
   | {
       readonly ok: true;
@@ -726,22 +852,21 @@ export function addChecklistItem(
     text: input.text.trim(),
     status: input.status ?? "pending",
     ...(trimmedOwner ? { owner: trimmedOwner } : {}),
+    ...normalizeChecklistMetadata(input),
   };
+  const items = [...existingItems, item];
+  const validationError = validateChecklistMetadata(item) ?? validateChecklistDependencies(items);
+  if (validationError !== null) return { ok: false, error: validationError };
   return {
     ok: true,
-    items: [...existingItems, item],
+    items,
     item,
   };
 }
 
 export function patchChecklistItem(
   existingItems: ReadonlyArray<ChecklistItem>,
-  input: {
-    readonly id: string;
-    readonly text?: string | undefined;
-    readonly status?: ChecklistItemStatus | undefined;
-    readonly owner?: string | undefined;
-  },
+  input: ChecklistItemPatch & { readonly id: string },
 ):
   | {
       readonly ok: true;
@@ -774,25 +899,24 @@ export function patchChecklistItem(
     if (ownerError !== null) return { ok: false, reason: "invalid", error: ownerError };
   }
 
-  let updatedItem: ChecklistItem | undefined;
-  const nextItems = existingItems.map((item, index) => {
-    if (index !== matchedIndex) return item;
-    const nextText = input.text !== undefined ? input.text.trim() : item.text;
-    const nextOwner = input.owner !== undefined ? input.owner.trim() : item.owner;
-    const next: ChecklistItem = {
-      id: item.id,
-      text: nextText,
-      status: input.status ?? item.status,
-      ...(nextOwner !== undefined && nextOwner.length > 0 ? { owner: nextOwner } : {}),
-    };
-    updatedItem = next;
-    return next;
-  });
+  const previous = existingItems[matchedIndex]!;
+  const owner = input.owner?.trim() ?? previous.owner;
+  const item: ChecklistItem = {
+    id: previous.id,
+    text: input.text?.trim() ?? previous.text,
+    status: input.status ?? previous.status,
+    ...(owner ? { owner } : {}),
+    ...normalizeChecklistMetadata(input, previous),
+  };
+  const items = [...existingItems];
+  items[matchedIndex] = item;
+  const validationError = validateChecklistMetadata(item) ?? validateChecklistDependencies(items);
+  if (validationError !== null) return { ok: false, reason: "invalid", error: validationError };
 
   return {
     ok: true,
-    items: nextItems,
-    item: updatedItem!,
+    items,
+    item,
   };
 }
 
@@ -834,12 +958,7 @@ export type UpdateChecklistItemResult = {
 
 export function updateChecklistItem(
   existingItems: ReadonlyArray<ChecklistItem>,
-  input: {
-    readonly id?: string | undefined;
-    readonly text?: string | undefined;
-    readonly status?: ChecklistItemStatus | undefined;
-    readonly owner?: string | undefined;
-  },
+  input: ChecklistItemPatch,
 ): UpdateChecklistItemResult {
   const hasExplicitId = input.id !== undefined && input.id.trim().length > 0;
   const targetKey = (hasExplicitId ? input.id : input.text)?.trim() ?? "";
@@ -897,33 +1016,12 @@ export function updateChecklistItem(
     };
   }
 
-  if (hasExplicitId && input.text !== undefined) {
-    const textError = validateChecklistItemText(input.text);
-    if (textError !== null) {
-      return { items: existingItems, matched: false, reason: "invalid", error: textError };
-    }
-  }
-  if (input.owner !== undefined) {
-    const ownerError = validateChecklistItemOwner(input.owner);
-    if (ownerError !== null) {
-      return { items: existingItems, matched: false, reason: "invalid", error: ownerError };
-    }
-  }
-
-  const updated = existingItems.map((item, index) => {
-    if (index !== matchedIndex) return item;
-    const nextText = hasExplicitId && input.text !== undefined ? input.text.trim() : item.text;
-    const nextOwner = input.owner !== undefined ? input.owner.trim() : item.owner;
-    return {
-      id: item.id,
-      text: nextText,
-      status: input.status ?? item.status,
-      ...(nextOwner !== undefined && nextOwner.length > 0 ? { owner: nextOwner } : {}),
-    };
+  const patched = patchChecklistItem(existingItems, {
+    ...input,
+    id: existingItems[matchedIndex]!.id,
+    text: hasExplicitId ? input.text : undefined,
   });
-
-  return {
-    items: updated,
-    matched: true,
-  };
+  return patched.ok
+    ? { items: patched.items, matched: true }
+    : { items: existingItems, matched: false, reason: patched.reason, error: patched.error };
 }

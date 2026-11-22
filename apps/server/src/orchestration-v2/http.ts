@@ -5,7 +5,6 @@ import {
 } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -21,6 +20,8 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as ConversationExportService from "./ConversationExportService.ts";
+import { isThreadNotFound } from "./ProjectionStore.ts";
 import {
   buildBoundedThreadProjection,
   decodeThreadHistoryCursor,
@@ -45,14 +46,6 @@ const isThreadTranscriptTooLargeError = Schema.is(
   ThreadManagementService.ThreadTranscriptTooLargeError,
 );
 
-function isThreadNotFound(error: unknown): boolean {
-  return (
-    Predicate.hasProperty(error, "cause") &&
-    Predicate.hasProperty(error.cause, "_tag") &&
-    error.cause._tag === "ProjectionStoreThreadNotFoundError"
-  );
-}
-
 export const layer = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "orchestration",
@@ -60,6 +53,7 @@ export const layer = HttpApiBuilder.group(
     const sql = yield* SqlClient.SqlClient;
     const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+    const conversationExport = yield* ConversationExportService.ConversationExportService;
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
@@ -222,6 +216,30 @@ export const layer = HttpApiBuilder.group(
               Effect.fnUntraced(function* (error) {
                 if (isThreadTranscriptTooLargeError(error)) {
                   return yield* failEnvironmentInvalidRequest("thread_transcript_too_large");
+                }
+                if (isThreadNotFound(error)) {
+                  return yield* failEnvironmentNotFound("thread_not_found");
+                }
+                return yield* failEnvironmentInternal(
+                  "orchestration_thread_snapshot_failed",
+                  error,
+                );
+              }),
+            ),
+          );
+        }),
+      )
+      .handle(
+        "threadExport",
+        Effect.fn("environment.orchestration.threadExport")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.name);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          return yield* conversationExport.exportThread(args.params.threadId).pipe(
+            traceLocalHandlerWork,
+            Effect.catch(
+              Effect.fnUntraced(function* (error) {
+                if (error._tag === "ThreadExportTooLargeError") {
+                  return yield* failEnvironmentInvalidRequest("thread_export_too_large");
                 }
                 if (isThreadNotFound(error)) {
                   return yield* failEnvironmentNotFound("thread_not_found");

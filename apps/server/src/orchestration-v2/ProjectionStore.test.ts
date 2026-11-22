@@ -8742,6 +8742,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             agentRoles: null,
             agentRoleAssignments: null,
             parentThreadId: null,
+            title: sqlShell.title,
             status: sqlShell.status,
             lastErrorClass: sqlShell.lastErrorClass,
             usageLimitResetAt: sqlShell.usageLimitResetAt,

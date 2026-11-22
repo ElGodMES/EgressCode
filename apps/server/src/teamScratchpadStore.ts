@@ -19,6 +19,7 @@ import {
   MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES,
   generateChecklistItemId,
   isValidChecklistItemId,
+  normalizeChecklistMetadata,
   parseScratchpad,
   parseUtcIsoTimestamp,
   patchChecklistItem,
@@ -35,6 +36,7 @@ import {
   verifyChecklistRoundTrip,
   type ChecklistItem,
   type ChecklistItemInput,
+  type ChecklistItemMetadata,
   type ChecklistItemStatus,
 } from "@egresscode/shared/scratchpad";
 import * as Context from "effect/Context";
@@ -48,6 +50,7 @@ import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "./config.ts";
 import { unavailable } from "./mcp/threadAccess.ts";
@@ -149,6 +152,36 @@ export const teamScratchpadScope = Effect.fn("TeamScratchpadStore.teamScratchpad
   } satisfies TeamScratchpadScope;
 });
 
+export const resolveTeamThreadIdFromLookup = Effect.fn(
+  "TeamScratchpadStore.resolveTeamThreadIdFromLookup",
+)(function* <E, R>(
+  threadId: ThreadId,
+  lookup: (
+    id: ThreadId,
+  ) => Effect.Effect<
+    Pick<OrchestrationV2ThreadShell, "id" | "deletedAt" | "lineage" | "delegatedFrom"> | null,
+    E,
+    R
+  >,
+) {
+  const initialShell = yield* lookup(threadId);
+  if (initialShell === null || initialShell.deletedAt !== null) return null;
+  let shell = initialShell;
+  let teamThreadId = shell.id;
+  for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
+    const parentId: ThreadId | null =
+      shell.lineage.relationshipToParent === "subagent"
+        ? shell.lineage.parentThreadId
+        : (shell.delegatedFrom?.threadId ?? null);
+    if (parentId === null) break;
+    const parent = yield* lookup(parentId).pipe(Effect.orElseSucceed(() => null));
+    if (parent === null || parent.deletedAt !== null) break;
+    shell = parent;
+    teamThreadId = parent.id;
+  }
+  return teamThreadId;
+});
+
 /**
  * The top-level thread whose file pair `threadId` shares. Follows subagent
  * parent links and delegated origins only, so independent threads (including
@@ -159,24 +192,9 @@ export const resolveTeamThreadId = Effect.fn("TeamScratchpadStore.resolveTeamThr
   threadId: ThreadId,
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const initialShell = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
-  if (initialShell === null || initialShell.deletedAt !== null) return null;
-  let shell: OrchestrationV2ThreadShell = initialShell;
-  let teamThreadId = shell.id;
-  for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
-    const parentId: ThreadId | null =
-      shell.lineage.relationshipToParent === "subagent"
-        ? shell.lineage.parentThreadId
-        : (shell.delegatedFrom?.threadId ?? null);
-    if (parentId === null) break;
-    const parent: OrchestrationV2ThreadShell | null = yield* threads
-      .getThreadShell(parentId)
-      .pipe(Effect.orElseSucceed(() => null));
-    if (parent === null || parent.deletedAt !== null) break;
-    shell = parent;
-    teamThreadId = parent.id;
-  }
-  return teamThreadId;
+  return yield* resolveTeamThreadIdFromLookup(threadId, (id) =>
+    threads.getThreadShell(id).pipe(Effect.mapError(unavailable)),
+  );
 });
 
 const isNotFoundError = (error: PlatformError.PlatformError): boolean =>
@@ -464,10 +482,12 @@ const withTeamFileMutation = Effect.fn("TeamScratchpadStore.withTeamFileMutation
   );
 });
 
-export interface TeamScratchpadChecklistItem {
-  readonly id: string;
-  readonly text: string;
-  readonly status: ChecklistItemStatus;
+class ScratchpadValidationError extends Schema.TaggedError<
+  ScratchpadValidationError,
+  { readonly brand: unique symbol }
+>()("ScratchpadValidationError", { message: Schema.String }) {}
+
+export interface TeamScratchpadChecklistItem extends Omit<ChecklistItem, "owner"> {
   readonly owner?: string;
 }
 
@@ -483,11 +503,9 @@ export interface TeamChecklistResult {
 const formatChecklistItems = (
   items: ReadonlyArray<ChecklistItem>,
 ): ReadonlyArray<TeamScratchpadChecklistItem> =>
-  items.map((item) => ({
-    id: item.id,
-    text: item.text,
-    status: item.status,
-    ...(item.owner !== undefined ? { owner: item.owner } : {}),
+  items.map(({ owner, ...item }) => ({
+    ...item,
+    ...(owner !== undefined ? { owner } : {}),
   }));
 
 const buildChecklistResult = (
@@ -595,7 +613,7 @@ export const readTeamChecklist = Effect.fn("TeamScratchpadStore.readTeamChecklis
   return buildChecklistResult(scope.checklistPath, current.raw, parsed.checklist);
 });
 
-export interface TeamChecklistMutationInput {
+export interface TeamChecklistMutationInput extends ChecklistItemMetadata {
   readonly action: "add_item" | "update_item" | "remove_item" | "set" | "add" | "update" | "clear";
   readonly items?: ReadonlyArray<ChecklistItemInput> | undefined;
   readonly id?: string | undefined;
@@ -640,6 +658,7 @@ const buildItemsWithStableIds = (
       text: rawItem.text.trim(),
       status: rawItem.status ?? "pending",
       ...(trimmedOwner ? { owner: trimmedOwner } : {}),
+      ...normalizeChecklistMetadata(rawItem),
     });
   }
   return { ok: true, items: built };
@@ -673,15 +692,12 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           });
         }
         const added = addChecklistItem(existing.checklist, {
+          ...input,
+          id: undefined,
           text: input.text,
-          status: input.status,
-          owner: input.owner,
         });
         if (!added.ok) {
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: added.error,
-          });
+          return yield* new ScratchpadValidationError({ message: added.error });
         }
         nextChecklist = added.items;
       } else if (input.action === "update_item") {
@@ -692,16 +708,11 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           });
         }
         const patched = patchChecklistItem(existing.checklist, {
+          ...input,
           id: input.id,
-          text: input.text,
-          status: input.status,
-          owner: input.owner,
         });
         if (!patched.ok) {
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: patched.error,
-          });
+          return yield* new ScratchpadValidationError({ message: patched.error });
         }
         nextChecklist = patched.items;
       } else if (input.action === "remove_item") {
@@ -722,10 +733,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
       } else if (input.action === "set") {
         const built = buildItemsWithStableIds(input.items ?? []);
         if (!built.ok) {
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: built.error,
-          });
+          return yield* new ScratchpadValidationError({ message: built.error });
         }
         nextChecklist = built.items;
       } else if (input.action === "add") {
@@ -737,9 +745,9 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
             : input.text !== undefined && input.text.trim().length > 0
               ? [
                   {
+                    ...input,
+                    id: undefined,
                     text: input.text,
-                    status: input.status,
-                    owner: input.owner,
                   },
                 ]
               : [];
@@ -753,24 +761,15 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         for (const itemInput of addedInputs) {
           const added = addChecklistItem(working, itemInput);
           if (!added.ok) {
-            return yield* new OrchestratorMcpFailure({
-              code: "invalid_request",
-              message: added.error,
-            });
+            return yield* new ScratchpadValidationError({ message: added.error });
           }
           working = added.items;
         }
         nextChecklist = working;
       } else if (input.action === "update") {
-        const updated = updateChecklistItem(existing.checklist, {
-          id: input.id,
-          text: input.text,
-          status: input.status,
-          owner: input.owner,
-        });
+        const updated = updateChecklistItem(existing.checklist, input);
         if (!updated.matched) {
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
+          return yield* new ScratchpadValidationError({
             message:
               updated.error ??
               `No checklist item matched '${input.id ?? input.text ?? ""}'. Call ec_checklist with action 'read' to inspect item ids.`,
@@ -786,10 +785,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
 
       const validationError = validateChecklistItems(nextChecklist);
       if (validationError !== null) {
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message: validationError,
-        });
+        return yield* new ScratchpadValidationError({ message: validationError });
       }
 
       const content = serializeScratchpad({
@@ -1092,3 +1088,19 @@ export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratch
     checklist: formatChecklistItems(checklist),
   } satisfies OrchestrationV2ThreadScratchpad;
 });
+
+export const readFullTeamScratchpad = Effect.fn("TeamScratchpadStore.readFullTeamScratchpad")(
+  function* (threadId: ThreadId) {
+    const teamThreadId = yield* resolveTeamThreadId(threadId);
+    if (teamThreadId === null) return { exists: false, checklist: [], notes: "" };
+
+    const scope = yield* teamScratchpadScope(teamThreadId);
+    yield* assertConfinedTeamFile(scope.dir, scope.scratchpadPath);
+    yield* assertConfinedTeamFile(scope.dir, scope.checklistPath);
+    const scratchpad = yield* readScratchpadFile(scope.scratchpadPath);
+    const checklistFile = yield* readScratchpadFile(scope.checklistPath);
+    const { notes } = parseScratchpad(scratchpad.raw);
+    const checklist = formatChecklistItems(parseScratchpad(checklistFile.raw).checklist);
+    return { exists: scratchpad.exists || checklistFile.exists, checklist, notes };
+  },
+);

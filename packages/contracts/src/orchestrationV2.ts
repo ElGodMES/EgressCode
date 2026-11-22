@@ -4049,11 +4049,27 @@ export const OrchestrationV2GetThreadScratchpadInput = Schema.Struct({
 export type OrchestrationV2GetThreadScratchpadInput =
   typeof OrchestrationV2GetThreadScratchpadInput.Type;
 
+const ScratchpadMetadataText = TrimmedNonEmptyString.check(Schema.isMaxLength(1_000));
+
 export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
   id: Schema.String,
   text: Schema.String,
   status: Schema.Literals(["pending", "in_progress", "completed"]),
   owner: Schema.optionalKey(Schema.String),
+  root: Schema.optional(ScratchpadMetadataText),
+  files: Schema.optional(
+    Schema.Array(ScratchpadMetadataText).check(Schema.isMaxLength(100), Schema.isUnique()),
+  ),
+  dependsOn: Schema.optional(
+    Schema.Array(
+      TrimmedNonEmptyString.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u)),
+    ).check(Schema.isMaxLength(100), Schema.isUnique()),
+  ),
+  verifyCmd: Schema.optional(
+    ScratchpadMetadataText.check(Schema.isPattern(/^[^\r\n\u2028\u2029]+$/u)),
+  ),
+  acceptanceCriteria: Schema.optional(ScratchpadMetadataText),
+  baseSha: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
 });
 export type OrchestrationV2ThreadScratchpadItem = typeof OrchestrationV2ThreadScratchpadItem.Type;
 

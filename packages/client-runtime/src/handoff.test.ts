@@ -7,6 +7,7 @@ import {
 } from "@egresscode/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  resolveEffectiveNextTurnModelSelection,
   resolveHandoffEndpoints,
   resolveModelSwitchChange,
   resolvePendingHandoff,
@@ -268,5 +269,81 @@ describe("model switch change", () => {
         [],
       ),
     ).toBeNull();
+  });
+});
+
+describe("resolveEffectiveNextTurnModelSelection in Team mode", () => {
+  const claudeLead = { instanceId: to, model: "claude-opus-4-7" };
+  const codexPicker = { instanceId: from, model: "gpt-5.4" };
+  const teamProjection = {
+    runs: [
+      {
+        ...run("lead-1", 1, to, "claude-opus-4-7"),
+        status: "completed",
+        contextHandoffId: null,
+        startedAt: "2026-10-11T00:00:00Z",
+      },
+    ],
+    visibleTurnItems: [{ item: { type: "user_message" } }],
+  } as unknown as OrchestrationV2ThreadProjection;
+
+  it("suppresses spurious handoff when Team Orchestrator matches latest run despite differing single-agent picker", () => {
+    const effective = resolveEffectiveNextTurnModelSelection({
+      selectedModelSelection: codexPicker,
+      isExistingTeam: true,
+      roleAssignments: { orchestrator: claudeLead },
+      orchestratorAvailable: true,
+    });
+    expect(effective).toEqual(claudeLead);
+    expect(resolvePendingHandoff(teamProjection, effective, [])).toBeNull();
+  });
+
+  it("projects handoff to the new Orchestrator when Orchestrator provider differs from latest run", () => {
+    const codexLead = { instanceId: from, model: "gpt-5.4" };
+    const effective = resolveEffectiveNextTurnModelSelection({
+      selectedModelSelection: claudeLead,
+      isExistingTeam: true,
+      roleAssignments: { orchestrator: codexLead },
+      orchestratorAvailable: true,
+    });
+    expect(effective).toEqual(codexLead);
+    expect(resolvePendingHandoff(teamProjection, effective, [])).toEqual({
+      from: [claudeLead],
+      to: codexLead,
+    });
+  });
+
+  it("falls back to single-agent picker when sendWithoutTeam is true or Orchestrator is unavailable", () => {
+    const bypassed = resolveEffectiveNextTurnModelSelection({
+      selectedModelSelection: codexPicker,
+      isExistingTeam: true,
+      sendWithoutTeam: true,
+      roleAssignments: { orchestrator: claudeLead },
+      orchestratorAvailable: true,
+    });
+    expect(bypassed).toEqual(codexPicker);
+    expect(resolvePendingHandoff(teamProjection, bypassed, [])).toEqual({
+      from: [claudeLead],
+      to: codexPicker,
+    });
+
+    const offlineLead = resolveEffectiveNextTurnModelSelection({
+      selectedModelSelection: codexPicker,
+      isExistingTeam: true,
+      roleAssignments: { orchestrator: claudeLead },
+      orchestratorAvailable: false,
+    });
+    expect(offlineLead).toEqual(codexPicker);
+  });
+
+  it("uses Orchestrator when sendToTeam opts into team mode on a non-team thread", () => {
+    const effective = resolveEffectiveNextTurnModelSelection({
+      selectedModelSelection: codexPicker,
+      isExistingTeam: false,
+      sendToTeam: true,
+      roleAssignments: { orchestrator: claudeLead },
+      orchestratorAvailable: true,
+    });
+    expect(effective).toEqual(claudeLead);
   });
 });

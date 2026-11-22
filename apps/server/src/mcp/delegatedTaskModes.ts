@@ -1,4 +1,5 @@
 import {
+  type AgentRole,
   type ModelSelection,
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskInput,
@@ -8,6 +9,40 @@ import {
   type RuntimeMode,
 } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
+
+const DELEGATED_ROLE_PREFIX = /^Act as the (.+?) sub-agent for this task\.(?:\r?\n|$)/i;
+
+function promptStart(message: string | null | undefined) {
+  return (
+    message
+      ?.trimStart()
+      .replace(/^Ultrathink:\r?\n/, "")
+      .trimStart() ?? ""
+  );
+}
+
+export function delegatedRoleFromPrompt(message: string | null | undefined) {
+  const prompt = promptStart(message);
+  return hasLeadingMarker(prompt, LEAF_INSPECTOR_PROMPT_MARKER)
+    ? "inspector"
+    : hasLeadingMarker(prompt, PLANNER_PROMPT_MARKER)
+      ? "planner"
+      : DELEGATED_ROLE_PREFIX.exec(prompt)?.[1]?.toLowerCase();
+}
+
+export function findDelegatedRole(roles: ReadonlyArray<AgentRole>, explicit: string | undefined) {
+  if (explicit === undefined) return undefined;
+  return (
+    roles.find((role) => role.id.toLowerCase() === explicit) ??
+    roles.find((role) => role.label.toLowerCase() === explicit) ??
+    roles.find(
+      (role) =>
+        (role.id === "coder" && explicit === "implementation") ||
+        (role.id === "designer" && explicit === "design") ||
+        (role.id === "reviewer" && explicit === "review"),
+    )
+  );
+}
 
 /** How much a runtime mode allows, narrowest first. */
 export function runtimeModeRank(mode: RuntimeMode): number {
@@ -92,32 +127,57 @@ export const STANDING_CHILD_PREAMBLE = `Before editing, call ec_lesson_read for 
 /** Server marker persisted on leaf Inspector delegated-task prompts for lineage guardrails. */
 export const LEAF_INSPECTOR_PROMPT_MARKER = "[[egresscode:leaf-inspector:v1]]";
 
-const INSPECTOR_STANDING_PREAMBLE = `Call ec_lesson_read for the root named in the task, or the thread workspace when none is named, and read that root's AGENTS.md for context only. Do not call ec_lesson_add, ec_build_hint, ec_scratchpad, or ec_checklist. Do not edit files or start builds.`;
+export const PLANNER_PROMPT_MARKER = "[[egresscode:planner:v1]]";
+export const DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD = 3;
 
-const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only). Use ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, and ec_lesson_read only. You may run at most one bounded shell command when ec_ws_* cannot answer. Never call delegate_task, task_status, task_cancel, orchestrator_capabilities, ec_thread_launch, create_threads, ec_thread_send, ec_scratchpad, ec_checklist, ec_lesson_add, ec_build_hint, preview_*, device_*, or any tool that writes. Do not delegate further.`;
+const INSPECTOR_STANDING_PREAMBLE = `Call ec_lesson_read for the root named in the task, or the thread workspace when none is named, and read that root's AGENTS.md for context only; you may also call ec_scratchpad with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_checklist, or ec_scratchpad (append/write/clear). Do not edit files or start builds.`;
+
+const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only). Use ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, ec_lesson_read, ec_lesson_search, and ec_scratchpad (action: "read" only). You may run at most one bounded shell command when ec_ws_* cannot answer. Never call delegate_task, task_status, task_cancel, orchestrator_capabilities, ec_thread_launch, create_threads, ec_thread_send, ec_scratchpad (append/write/clear), ec_checklist, ec_lesson_add, ec_build_hint, preview_*, device_*, or any tool that writes. Do not delegate further.`;
 
 const LEAF_INSPECTOR_HANDOFF = `Finish with a synthesized evidence brief for the parent (not raw search dumps): up to 5 findings, each with absolute path:line, a one-line evidence quote, and what was checked; then unresolved questions and coverage limits (roots/paths searched, truncation, index fallback). Keep verbose tool output in this child context only.`;
 
+export const PREINJECTED_ROOT_CONTEXT_GUIDANCE = `Workspace context for the target root is pre-injected below. Do not spend cold-start turns re-reading that root's AGENTS.md, listing .agents/skills, or calling ec_lesson_read for that pre-injected root unless reading lines past a truncated slice, reading a matching SKILL.md body that was not inlined, or inspecting a different workspace root.`;
+
+export interface DelegatedTaskPromptOptions {
+  readonly preinjectedRootContext?: string | undefined;
+}
+
 export function isLeafInspectorPrompt(prompt: string): boolean {
-  return prompt.includes(LEAF_INSPECTOR_PROMPT_MARKER);
+  return hasLeadingMarker(promptStart(prompt), LEAF_INSPECTOR_PROMPT_MARKER);
+}
+
+export function isPlannerPrompt(prompt: string): boolean {
+  return hasLeadingMarker(promptStart(prompt), PLANNER_PROMPT_MARKER);
+}
+
+function hasLeadingMarker(prompt: string, marker: string): boolean {
+  const firstLine = prompt.split(/\r?\n/, 1)[0];
+  return firstLine === marker;
+}
+
+export function leafInspectorLimitMessage(maxActiveLeafInspectors: number): string {
+  return `This thread has reached its limit of ${maxActiveLeafInspectors} active leaf Inspector delegates. Wait for one to finish or cancel it before starting another.`;
 }
 
 export function leafInspectorDelegationRefused(
   input: Pick<OrchestratorMcpDelegateTaskInput, "role" | "isolation">,
-  context: {
+  context?: {
     readonly callerIsLeafInspector: boolean;
     readonly activeLeafInspectorChildCount: number;
+    readonly maxActiveLeafInspectors?: number;
   },
 ): string | undefined {
   if (input.role !== "inspector") return undefined;
-  if (context.callerIsLeafInspector) {
+  if (context?.callerIsLeafInspector === true) {
     return "Leaf Inspector delegates cannot call delegate_task.";
   }
   if (input.isolation === "worktree") {
     return 'Leaf Inspector delegation uses the parent checkout. Omit isolation or use "shared".';
   }
-  if (context.activeLeafInspectorChildCount > 0) {
-    return "This thread already has an active leaf Inspector delegate. Wait for it to finish or cancel it before starting another.";
+  const maxActiveLeafInspectors =
+    context?.maxActiveLeafInspectors ?? DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD;
+  if ((context?.activeLeafInspectorChildCount ?? 0) >= maxActiveLeafInspectors) {
+    return leafInspectorLimitMessage(maxActiveLeafInspectors);
   }
   return undefined;
 }
@@ -136,7 +196,45 @@ export function leafInspectorDelegationModes(): Pick<
   };
 }
 
-function leafInspectorTaskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
+export function plannerDelegationModes(
+  input: Pick<OrchestratorMcpDelegateTaskInput, "role" | "runtimeMode" | "interactionMode">,
+) {
+  return { runtimeMode: input.runtimeMode ?? "inherit", interactionMode: "plan" as const };
+}
+
+export function restrictedDelegateTaskDenial(
+  callerRole: string | undefined,
+  input: {
+    readonly role?: unknown;
+    readonly isolation?: unknown;
+    readonly target?: { readonly environmentId?: unknown } | undefined;
+  },
+): OrchestratorMcpFailure | undefined {
+  const message =
+    callerRole === "inspector"
+      ? "Leaf Inspector delegates cannot call delegate_task."
+      : callerRole === "planner" &&
+          (input.role !== "inspector" ||
+            input.isolation === "worktree" ||
+            input.target?.environmentId !== undefined)
+        ? "Planner delegates can only delegate to a local leaf Inspector in the shared checkout."
+        : undefined;
+  return message === undefined
+    ? undefined
+    : new OrchestratorMcpFailure({ code: "capability_denied", message });
+}
+
+function formatPreinjectedContextBlock(options: DelegatedTaskPromptOptions | undefined): string {
+  const context = options?.preinjectedRootContext?.trim();
+  return context !== undefined && context.length > 0
+    ? `\n\n${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`
+    : "";
+}
+
+export function leafInspectorTaskPrompt(
+  task: string,
+  options?: DelegatedTaskPromptOptions,
+): string {
   return `${LEAF_INSPECTOR_PROMPT_MARKER}
 
 Act as the Inspector leaf sub-agent for this task.
@@ -145,15 +243,32 @@ ${LEAF_INSPECTOR_TOOL_GUARDRAIL}
 
 ${INSPECTOR_STANDING_PREAMBLE}
 
-${LEAF_INSPECTOR_HANDOFF}
+${LEAF_INSPECTOR_HANDOFF}${formatPreinjectedContextBlock(options)}
 
-${input.task}`;
+${task}`;
+}
+
+function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): string {
+  return `${PLANNER_PROMPT_MARKER}
+
+Act as the planner sub-agent for this task.
+
+Plan in the read-only workspace. Use delegate_task with role: "inspector" for bounded local workspace surveys. Record the plan in ec_checklist and append findings to ec_scratchpad.
+
+${STANDING_CHILD_PREAMBLE}${formatPreinjectedContextBlock(options)}
+
+${task}`;
 }
 
 /** The task as its child receives it, with the role the caller asked for. */
-export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
-  if (input.role === "inspector") return leafInspectorTaskPrompt(input);
+export function taskPrompt(
+  input: OrchestratorMcpDelegateTaskInput,
+  options?: DelegatedTaskPromptOptions,
+): string {
+  if (input.role === "inspector") return leafInspectorTaskPrompt(input.task, options);
+  if (input.role === "planner") return plannerTaskPrompt(input.task, options);
+  const preinjectedBlock = formatPreinjectedContextBlock(options);
   return input.role === undefined || input.role === "general"
-    ? `${STANDING_CHILD_PREAMBLE}\n\n${input.task}`
-    : `Act as the ${input.role} sub-agent for this task.\n\n${STANDING_CHILD_PREAMBLE}\n\n${input.task}`;
+    ? `${STANDING_CHILD_PREAMBLE}${preinjectedBlock}\n\n${input.task}`
+    : `Act as the ${input.role} sub-agent for this task.\n\n${STANDING_CHILD_PREAMBLE}${preinjectedBlock}\n\n${input.task}`;
 }

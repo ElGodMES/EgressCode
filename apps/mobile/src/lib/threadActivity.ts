@@ -44,7 +44,9 @@ import {
 } from "@egresscode/client-runtime/work-log/presentation";
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
 import {
+  isEcMcpServerName,
   resolveT3McpToolDefinition,
+  unwrapMcpWrapperToolCall,
   type T3McpToolLogo,
   type T3McpToolPresentation,
 } from "@egresscode/shared/t3McpToolPresentation";
@@ -469,7 +471,9 @@ function isUserInputActivityGroup(entry: ThreadFeedActivityGroup): boolean {
 
 function capitalizePhrase(value: string): string {
   const trimmed = value.trim();
-  return trimmed.length === 0 ? value : `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`;
+  return trimmed.length === 0 || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(trimmed)
+    ? trimmed
+    : `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`;
 }
 
 function memoizeValue<T>(build: () => T): () => T {
@@ -638,6 +642,16 @@ function itemToolPresentation(
 ): T3McpToolPresentation | null {
   if (item.type !== "dynamic_tool") {
     return null;
+  }
+  const wrapper = unwrapMcpWrapperToolCall({
+    toolName: item.toolName,
+    title: item.title,
+    args: item.input,
+  });
+  if (wrapper) {
+    return isEcMcpServerName(wrapper.serverName)
+      ? resolveT3McpToolPresentation(`eccode.${wrapper.toolName}`, wrapper.argumentsRecord, resolve)
+      : null;
   }
   return (
     resolveT3McpToolPresentation(item.toolName, item.input, resolve) ??
@@ -1543,6 +1557,7 @@ function presentationRestart(
     previous.activeWorkStartedAt !== activeWorkStartedAt ||
     previous.runlessWorkActive !== runlessWorkActive ||
     previous.display.toolCallVisibility !== display.toolCallVisibility ||
+    previous.display.workspaceRoot !== display.workspaceRoot ||
     previous.display.revealedMessageId !== display.revealedMessageId ||
     !turnActorsMapEqual(previous.turnActorsByRunId, turnActorsByRunId) ||
     !setsEqual(previous.expandedRunIds, expandedRunIds) ||
@@ -1565,7 +1580,11 @@ function presentationRestart(
 
 const visibleActivityGroups = new WeakMap<
   ThreadFeedActivityGroup,
-  { readonly visibility: ToolCallVisibility; readonly group: ThreadFeedActivityGroup | null }
+  {
+    readonly visibility: ToolCallVisibility;
+    readonly workspaceRoot: string | null | undefined;
+    readonly group: ThreadFeedActivityGroup | null;
+  }
 >();
 
 function zenKeepsActivity(activity: ThreadFeedActivity): boolean {
@@ -1583,13 +1602,19 @@ function zenKeepsActivity(activity: ThreadFeedActivity): boolean {
 function activityGroupForVisibility(
   entry: ThreadFeedActivityGroup,
   visibility: ToolCallVisibility,
+  workspaceRoot: string | null | undefined,
 ): ThreadFeedActivityGroup | null {
   const cached = visibleActivityGroups.get(entry);
-  if (cached?.visibility === visibility) return cached.group;
-  const activities = entry.activities.filter((activity) =>
-    visibility === "zen"
-      ? zenKeepsActivity(activity)
-      : !workEntryHiddenByToolCallVisibility(activity.workEntry, visibility),
+  if (cached?.visibility === visibility && cached.workspaceRoot === workspaceRoot)
+    return cached.group;
+  const activities = entry.activities.filter(
+    (activity) =>
+      !workEntryHiddenByToolCallVisibility(
+        activity.workEntry,
+        visibility === "zen" ? "showAll" : visibility,
+        workspaceRoot,
+      ) &&
+      (visibility !== "zen" || zenKeepsActivity(activity)),
   );
   const group =
     activities.length === 0
@@ -1597,7 +1622,7 @@ function activityGroupForVisibility(
       : activities.length === entry.activities.length
         ? entry
         : { ...entry, activities };
-  visibleActivityGroups.set(entry, { visibility, group });
+  visibleActivityGroups.set(entry, { visibility, workspaceRoot, group });
   return group;
 }
 
@@ -1693,6 +1718,7 @@ function liveAnswerPreview(feed: ReadonlyArray<ThreadFeedEntry>): string | null 
 export interface ThreadFeedDisplay {
   readonly toolCallVisibility: ToolCallVisibility;
   readonly revealedMessageId: MessageId | null;
+  readonly workspaceRoot?: string | null | undefined;
 }
 
 const DEFAULT_THREAD_FEED_DISPLAY: ThreadFeedDisplay = {
@@ -1768,8 +1794,8 @@ export function deriveThreadFeedPresentation(
       if (!firstEntryByRun.has(runId)) firstEntryByRun.set(runId, index);
       lastEntryByRun.set(runId, index);
     }
-    if (entry.type === "activity-group" && toolCallVisibility !== "showAll") {
-      const shown = activityGroupForVisibility(entry, toolCallVisibility);
+    if (entry.type === "activity-group") {
+      const shown = activityGroupForVisibility(entry, toolCallVisibility, display.workspaceRoot);
       if (shown === null) continue;
       entry = shown;
     } else if (

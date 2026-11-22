@@ -11,8 +11,10 @@ import {
   toolGroupSummaryKind,
   toolItemForDisplay,
   type WorkLogPresentationEntry,
+  workEntryHiddenByToolCallVisibility,
   workEntryIndicatesToolFailure,
   workEntryDisplayIndicatesToolFailure,
+  workEntryToolInput,
 } from "./presentation.js";
 
 function commandItem(
@@ -141,18 +143,35 @@ describe("resolveWorkEntryToolPresentation", () => {
       toolName: "Tool",
       input: null,
     };
+    const wrappedInput = {
+      ServerName: "eccode",
+      ToolName: "ec_checklist",
+      Arguments: { action: "read" },
+      toolSummary: "Read checklist",
+    };
     const entries: Array<Parameters<typeof resolveWorkEntryToolPresentation>[0]> = [
       { label: name },
       { label: "Tool call", toolTitle: name },
       { label: "Tool call", toolData: { toolName: name } },
       { label: "Tool call", structuredPayload: { ...item, toolName: name, title: null } },
       { label: "Tool call", structuredPayload: item },
+      {
+        label: "Running call_mcp_tool",
+        structuredPayload: {
+          ...item,
+          toolName: "Running call_mcp_tool",
+          title: "Running call_mcp_tool",
+          input: wrappedInput,
+        },
+      },
+      { label: "Running call_mcp_tool", detail: JSON.stringify(wrappedInput) },
     ];
     for (const entry of entries) {
       expect(resolveWorkEntryToolPresentation(entry, "completed")?.displayName).toBe(
         "Updated the checklist",
       );
     }
+    expect(workEntryToolInput(entries[5]!)).toEqual({ action: "read" });
     expect(
       resolveWorkEntryToolPresentation({
         label: name,
@@ -438,5 +457,57 @@ describe("resolveWorkEntryToolPresentation", () => {
       summary: "Opened 1 pull request and re-ran 1 check, 1 refused",
       hasFailure: true,
     });
+  });
+
+  it("hides internal provider schema reads even under showAll unless failed or inside that workspace", () => {
+    const schemaPath = "/home/dev/.ec/userdata/providers/antigravity/mcp/eccode/ec_ws_read.json";
+    const schemaEntry: WorkLogPresentationEntry = {
+      id: "schema-read",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      tone: "tool",
+      label: `Read ${schemaPath}`,
+      itemType: "dynamic_tool",
+      toolLifecycleStatus: "completed",
+      toolData: { toolName: "Running client_view_file", input: { AbsolutePath: schemaPath } },
+    };
+    expect(workEntryHiddenByToolCallVisibility(schemaEntry, "showAll", "/workspace/app")).toBe(
+      true,
+    );
+    expect(
+      workEntryHiddenByToolCallVisibility(
+        schemaEntry,
+        "showAll",
+        "/home/dev/.ec/userdata/providers",
+      ),
+    ).toBe(false);
+    expect(
+      workEntryHiddenByToolCallVisibility(
+        { ...schemaEntry, toolLifecycleStatus: "failed" },
+        "showAll",
+        "/workspace/app",
+      ),
+    ).toBe(false);
+    expect(
+      workEntryHiddenByToolCallVisibility(
+        { ...schemaEntry, detail: "File not found" },
+        "showAll",
+        "/workspace/app",
+      ),
+    ).toBe(false);
+    expect(
+      workEntryHiddenByToolCallVisibility(
+        {
+          id: "schema-cmd-failed",
+          createdAt: "2026-09-19T00:00:00.000Z",
+          tone: "tool",
+          label: `cat ${schemaPath}`,
+          itemType: "command_execution",
+          toolLifecycleStatus: "completed",
+          structuredPayload: commandItem({ input: `cat ${schemaPath}`, exitCode: 2 }),
+        },
+        "showAll",
+        "/workspace/app",
+      ),
+    ).toBe(false);
   });
 });

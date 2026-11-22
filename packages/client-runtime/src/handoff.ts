@@ -1,4 +1,5 @@
 import type {
+  AgentRoleAssignments,
   ModelSelection,
   OrchestrationV2ModelSwitch,
   OrchestrationV2Run,
@@ -22,6 +23,26 @@ export type HandoffTimelineRun = Pick<
 >;
 
 export type HandoffEndpoints = ReturnType<typeof resolveHandoffEndpoints>;
+
+export function resolveEffectiveNextTurnModelSelection(input: {
+  readonly selectedModelSelection: ModelSelection | null | undefined;
+  readonly isExistingTeam: boolean;
+  readonly sendToTeam?: boolean | undefined;
+  readonly sendWithoutTeam?: boolean | undefined;
+  readonly roleAssignments?: AgentRoleAssignments | null | undefined;
+  readonly orchestratorAvailable?: boolean | undefined;
+}): ModelSelection | null {
+  const orchestrator = input.roleAssignments?.orchestrator;
+  if (
+    !input.sendWithoutTeam &&
+    (input.isExistingTeam || input.sendToTeam === true) &&
+    orchestrator !== undefined &&
+    input.orchestratorAvailable !== false
+  ) {
+    return orchestrator;
+  }
+  return input.selectedModelSelection ?? null;
+}
 
 export function resolvePendingHandoff(
   projection: Pick<ThreadStructure, "runs" | "visibleTurnItems"> | null | undefined,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { summarizeAcpInvalidParams } from "./AcpSessionRuntime.ts";
+import { acpSessionMcpServers, summarizeAcpInvalidParams } from "./AcpSessionRuntime.ts";
 
 describe("summarizeAcpInvalidParams", () => {
   it("keeps actionable union issues and drops unrelated schema branches", () => {
@@ -29,5 +29,86 @@ describe("summarizeAcpInvalidParams", () => {
     expect(summarizeAcpInvalidParams("x".repeat(1000) + "\ncheck model\nextra")).toBe(
       "x".repeat(239) + "…\ncheck model",
     );
+  });
+});
+
+describe("acpSessionMcpServers", () => {
+  const stdioEccode = {
+    name: "eccode",
+    command: "node",
+    args: ["acp-mcp-bridge"],
+    env: [],
+  };
+  const stdioMarketplace = {
+    type: "stdio" as const,
+    name: "github-mcp",
+    command: "npx",
+    args: ["-y", "github-mcp"],
+    env: [],
+  };
+  const httpEccode = {
+    type: "http" as const,
+    name: "eccode",
+    url: "http://127.0.0.1:43123/mcp",
+    headers: [{ name: "Authorization", value: "Bearer token" }],
+  };
+
+  it("selects HTTP MCP when mcpCapabilities.http is true and falls back to stdio otherwise", () => {
+    expect(
+      acpSessionMcpServers({
+        initializeResult: {
+          protocolVersion: 1,
+          agentCapabilities: { mcpCapabilities: { http: true } },
+        },
+        mcpServers: [stdioEccode],
+        httpMcpServers: [httpEccode],
+      }),
+    ).toEqual([httpEccode]);
+
+    expect(
+      acpSessionMcpServers({
+        initializeResult: {
+          protocolVersion: 1,
+          agentCapabilities: { mcpCapabilities: { http: false } },
+        },
+        mcpServers: [stdioEccode],
+        httpMcpServers: [httpEccode],
+      }),
+    ).toEqual([stdioEccode]);
+  });
+
+  it("preserves marketplace stdio servers alongside HTTP eccode only when stdio is supported for the negotiated protocol version", () => {
+    expect(
+      acpSessionMcpServers({
+        initializeResult: {
+          protocolVersion: 1,
+          agentCapabilities: { mcpCapabilities: { http: true } },
+        },
+        mcpServers: [stdioEccode, stdioMarketplace],
+        httpMcpServers: [httpEccode],
+      }),
+    ).toEqual([httpEccode, stdioMarketplace]);
+
+    expect(
+      acpSessionMcpServers({
+        initializeResult: {
+          protocolVersion: 2,
+          agentCapabilities: { mcpCapabilities: { http: true } },
+        },
+        mcpServers: [stdioEccode, stdioMarketplace],
+        httpMcpServers: [httpEccode],
+      }),
+    ).toEqual([httpEccode]);
+
+    expect(
+      acpSessionMcpServers({
+        initializeResult: {
+          protocolVersion: 2,
+          agentCapabilities: { mcpCapabilities: { http: true, stdio: true } },
+        },
+        mcpServers: [stdioEccode, stdioMarketplace],
+        httpMcpServers: [httpEccode],
+      }),
+    ).toEqual([httpEccode, stdioMarketplace]);
   });
 });

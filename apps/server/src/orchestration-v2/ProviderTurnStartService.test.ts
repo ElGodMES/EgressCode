@@ -469,6 +469,7 @@ function makeLocalCommandHarness(input: {
   readonly failReadsAfterRunning?: boolean;
   readonly missingProviderSession?: boolean;
   readonly recoveryReadFailure?: string;
+  readonly allowRecoveryHandoff?: boolean;
   readonly previousTurn?: {
     readonly runStatus: "failed" | "completed" | "interrupted";
     readonly turnStatus: "running" | "completed" | "interrupted";
@@ -1303,7 +1304,7 @@ function makeLocalCommandHarness(input: {
         ),
   );
   const writeIfRunCurrent = vi.fn<EventSink.EventSinkV2["Service"]["writeIfRunCurrent"]>(
-    ({ events: incoming, activeAttemptId, expectedStatus }) =>
+    ({ runId: targetRunId, events: incoming, activeAttemptId, expectedStatus }) =>
       "writeFailure" in input
         ? Effect.fail(
             new EventSink.EventSinkWriteError({
@@ -1312,7 +1313,7 @@ function makeLocalCommandHarness(input: {
             }),
           )
         : Effect.sync(() => {
-            const current = projection.runs.find((candidate) => candidate.id === runId);
+            const current = projection.runs.find((candidate) => candidate.id === targetRunId);
             const committed =
               current !== undefined &&
               current.activeAttemptId === activeAttemptId &&
@@ -1375,22 +1376,34 @@ function makeLocalCommandHarness(input: {
       projection.runs.find((candidate) => candidate.id === id),
     ),
   );
+  const prepareProviderHandoff = vi.fn(
+    (
+      handoff: Parameters<
+        ContextHandoffService.ContextHandoffServiceV2["Service"]["prepareProviderHandoff"]
+      >[0],
+    ) =>
+      input.sideChat?.nativeForkFrom === undefined && input.allowRecoveryHandoff !== true
+        ? Effect.die("history read must fail first")
+        : Effect.succeed({
+            ...handoff,
+            id: ContextHandoffId.make(
+              input.allowRecoveryHandoff === true
+                ? "rotated-recovery-context"
+                : "side-chat-fork-context",
+            ),
+            createdByProviderInstanceId: handoff.toProviderInstanceId,
+            status: "ready" as const,
+            summaryMessageId: null,
+            summaryText:
+              input.allowRecoveryHandoff === true ? "TURN_1_HISTORY_SUMMARY" : "PARENT_HISTORY",
+            updatedAt: handoff.createdAt,
+          }),
+  );
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
-          prepareProviderHandoff: (handoff) =>
-            input.sideChat?.nativeForkFrom === undefined
-              ? Effect.die("history read must fail first")
-              : Effect.succeed({
-                  ...handoff,
-                  id: ContextHandoffId.make("side-chat-fork-context"),
-                  createdByProviderInstanceId: handoff.toProviderInstanceId,
-                  status: "ready",
-                  summaryMessageId: null,
-                  summaryText: "PARENT_HISTORY",
-                  updatedAt: handoff.createdAt,
-                }),
+          prepareProviderHandoff,
         }),
         Layer.mock(EventSink.EventSinkV2)({
           writeIfRunCurrent,
@@ -1404,7 +1417,9 @@ function makeLocalCommandHarness(input: {
             }),
         }),
         IdAllocator.layer,
-        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)(
+          input.allowRecoveryHandoff === true ? { allocate: () => Effect.succeed(1) } : {},
+        ),
         layerWorktreeLocation(input.worktreesDir),
         input.fileSystem === undefined
           ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
@@ -1428,7 +1443,7 @@ function makeLocalCommandHarness(input: {
           getRuntimeRecoveryProjection,
           getRun,
           getTurnStartHistory: () =>
-            input.sideChat !== undefined
+            input.sideChat !== undefined || input.allowRecoveryHandoff === true
               ? Effect.succeed([])
               : Effect.fail(
                   new ProjectionStore.ProjectionStoreReadError({
@@ -1487,6 +1502,8 @@ function makeLocalCommandHarness(input: {
     forkThread,
     interruptTurn,
     tryHandlePromptCommand,
+    prepareProviderHandoff,
+    providerSession,
     events,
     oldInstanceId,
     newInstanceId,
@@ -1495,6 +1512,13 @@ function makeLocalCommandHarness(input: {
     start: Effect.gen(function* () {
       yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({ threadId, runId });
     }).pipe(Effect.provide(layer)),
+    startRun: (targetRunId: RunId) =>
+      Effect.gen(function* () {
+        yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({
+          threadId,
+          runId: targetRunId,
+        });
+      }).pipe(Effect.provide(layer)),
     startWithRetry: Effect.gen(function* () {
       yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({
         threadId,
@@ -3179,3 +3203,177 @@ for (const previousMessages of [[], ["/compact", " /COMPACT "]]) {
       }),
   );
 }
+
+effectIt.effect(
+  "injects recovery handoff once when resumeThread rotates native session id and reuses rotated session on Turn 3",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Coordinate team on Turn 2",
+        modelSwitch: { from: "gpt-5.4" },
+        allowRecoveryHandoff: true,
+      });
+      const initial = harness.projection();
+      const baseThread = initial.providerThreads[0]!;
+      harness.setProjection({
+        ...initial,
+        runs: initial.runs.map((candidate, index) =>
+          index === 0 ? { ...candidate, startedAt: initial.updatedAt } : candidate,
+        ),
+        providerThreads: [
+          {
+            ...baseThread,
+            nativeThreadRef: {
+              driver: baseThread.driver,
+              nativeId: "acp-session-1",
+              strength: "strong",
+            },
+          },
+        ],
+      });
+
+      const ensureThread = vi.fn(() =>
+        Effect.die("ensureThread must not run after rotated resume"),
+      );
+      let nextNativeId = "acp-session-2";
+      const resumeThread = vi.fn(
+        ({ providerThread: current }: { readonly providerThread: typeof baseThread }) =>
+          Effect.succeed({
+            ...current,
+            nativeThreadRef: {
+              driver: current.driver,
+              nativeId: nextNativeId,
+              strength: "strong" as const,
+            },
+            nativeMetadata: {
+              ...current.nativeMetadata,
+              itemIdentityVersion: 2 as const,
+            },
+          }),
+      );
+      harness.open.mockReturnValue(
+        Effect.succeed({
+          driver: baseThread.driver,
+          providerSession: harness.providerSession,
+          ensureThread,
+          resumeThread,
+          startTurn: harness.startTurn,
+        } as never),
+      );
+
+      yield* harness.start;
+
+      expect(resumeThread).toHaveBeenCalledTimes(1);
+      expect(ensureThread).not.toHaveBeenCalled();
+      expect(harness.prepareProviderHandoff).toHaveBeenCalledTimes(1);
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      const turn2Input = harness.startTurn.mock.calls[0]![0];
+      expect(turn2Input.providerThread.nativeThreadRef?.nativeId).toBe("acp-session-2");
+      expect(turn2Input.message.text).toContain("Context handoff (full_thread_summary):");
+      expect(turn2Input.message.text).toContain("TURN_1_HISTORY_SUMMARY");
+      expect(turn2Input.message.text).toContain("User message:\nCoordinate team on Turn 2");
+
+      const afterTurn2 = harness.projection();
+      expect(afterTurn2.providerThreads[0]?.nativeThreadRef?.nativeId).toBe("acp-session-2");
+      expect(afterTurn2.providerThreads[0]?.nativeMetadata?.itemIdentityVersion).toBe(2);
+      expect(afterTurn2.contextHandoffs).toMatchObject([
+        {
+          id: "rotated-recovery-context",
+          summaryText: "TURN_1_HISTORY_SUMMARY",
+          status: "ready",
+        },
+      ]);
+      expect(afterTurn2.turnItems).toMatchObject([
+        {
+          type: "handoff",
+          title: "Recovered context",
+          summary: "TURN_1_HISTORY_SUMMARY",
+          status: "completed",
+        },
+      ]);
+      expect(afterTurn2.contextTransfers).toMatchObject([
+        {
+          status: "resolved_portable",
+          resolution: {
+            strategy: "portable_context",
+            contextHandoffId: "rotated-recovery-context",
+          },
+        },
+      ]);
+
+      const turn2Run = afterTurn2.runs.at(-1)!;
+      const turn2Attempt = afterTurn2.attempts.at(-1)!;
+      const turn3RunId = RunId.make("team-run-3");
+      const turn3AttemptId = RunAttemptId.make("team-attempt-3");
+      const turn3MessageId = MessageId.make("team-message-3");
+      harness.setProjection({
+        ...afterTurn2,
+        runs: [
+          ...afterTurn2.runs.slice(0, -1),
+          { ...turn2Run, status: "completed", completedAt: afterTurn2.updatedAt },
+          {
+            ...turn2Run,
+            id: turn3RunId,
+            ordinal: 3,
+            userMessageId: turn3MessageId,
+            activeAttemptId: turn3AttemptId,
+            status: "starting",
+            startedAt: null,
+            completedAt: null,
+            contextHandoffId: null,
+          },
+        ],
+        attempts: [
+          ...afterTurn2.attempts.slice(0, -1),
+          { ...turn2Attempt, status: "completed" as const, completedAt: afterTurn2.updatedAt },
+          {
+            ...turn2Attempt,
+            id: turn3AttemptId,
+            runId: turn3RunId,
+            attemptOrdinal: 1,
+            providerTurnId: null,
+            status: "pending" as const,
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        providerTurns: [
+          ...afterTurn2.providerTurns,
+          {
+            id: ProviderTurnId.make("team-turn-2-provider-turn"),
+            providerThreadId: baseThread.id,
+            nodeId: turn2Run.rootNodeId!,
+            runAttemptId: turn2Attempt.id,
+            ordinal: 2,
+            nativeTurnRef: null,
+            status: "completed" as const,
+            startedAt: afterTurn2.updatedAt,
+            completedAt: afterTurn2.updatedAt,
+          },
+        ],
+        messages: [
+          ...afterTurn2.messages,
+          {
+            ...afterTurn2.messages.at(-1)!,
+            id: turn3MessageId,
+            runId: turn3RunId,
+            text: "Follow up in team mode",
+          },
+        ],
+      });
+
+      nextNativeId = "acp-session-2";
+      yield* harness.startRun(turn3RunId);
+
+      expect(resumeThread).toHaveBeenCalledTimes(2);
+      expect(ensureThread).not.toHaveBeenCalled();
+      expect(harness.prepareProviderHandoff).toHaveBeenCalledTimes(1);
+      expect(harness.startTurn).toHaveBeenCalledTimes(2);
+      const turn3Input = harness.startTurn.mock.calls[1]![0];
+      expect(turn3Input.providerThread.nativeThreadRef?.nativeId).toBe("acp-session-2");
+      expect(turn3Input.message.text).toBe("Follow up in team mode");
+      expect(
+        harness.projection().turnItems.filter((item) => item.title === "Recovered context"),
+      ).toHaveLength(1);
+    }),
+);

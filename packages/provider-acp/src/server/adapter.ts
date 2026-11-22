@@ -1378,7 +1378,16 @@ function pathFromToolCall(toolCall: AcpToolCallState): string | undefined {
     }
   }
   const rawInput = unknownRecord(toolCall.data.rawInput);
-  for (const key of ["path", "filePath", "file_path", "url", "query", "pattern"]) {
+  for (const key of [
+    "path",
+    "filePath",
+    "file_path",
+    "absolute_path",
+    "AbsolutePath",
+    "url",
+    "query",
+    "pattern",
+  ]) {
     const candidate = rawInput?.[key];
     if (typeof candidate === "string" && candidate.trim().length > 0) {
       return candidate.trim();
@@ -2007,12 +2016,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             sessionId: null,
           };
         };
+        let currentRootTerminalEnvironment: NodeJS.ProcessEnv | undefined;
+        const rootSessionIdByChildSessionId = new Map<string, string>();
+        const nativeChildren = new Map<string, AcpNativeChildSession>();
         const rememberTerminalEnvironment = (
           sessionId: string,
           mcpContext: AcpMcpContext,
         ): void => {
           const environment = mcpContext.processEnvironment;
           pendingTerminalEnvironment = null;
+          currentRootTerminalEnvironment = environment;
           if (environment === undefined) {
             terminalEnvironmentBySessionId.delete(sessionId);
           } else {
@@ -2029,18 +2042,35 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 environmentForSession: (sessionId) => {
                   const remembered = terminalEnvironmentBySessionId.get(sessionId);
                   if (remembered !== undefined) return remembered;
-                  if (pendingTerminalEnvironment === null) return undefined;
-                  if (
-                    pendingTerminalEnvironment.sessionId === null &&
-                    pendingTerminalEnvironment.claimUnknownSession
-                  ) {
-                    pendingTerminalEnvironment = {
-                      ...pendingTerminalEnvironment,
-                      sessionId,
-                    };
+                  if (pendingTerminalEnvironment !== null) {
+                    if (
+                      pendingTerminalEnvironment.sessionId === null &&
+                      pendingTerminalEnvironment.claimUnknownSession
+                    ) {
+                      pendingTerminalEnvironment = {
+                        ...pendingTerminalEnvironment,
+                        sessionId,
+                      };
+                    }
+                    if (pendingTerminalEnvironment.sessionId === sessionId) {
+                      return pendingTerminalEnvironment.environment;
+                    }
                   }
-                  return pendingTerminalEnvironment.sessionId === sessionId
-                    ? pendingTerminalEnvironment.environment
+                  const mappedRoot = rootSessionIdByChildSessionId.get(sessionId);
+                  if (mappedRoot !== undefined) {
+                    return terminalEnvironmentBySessionId.get(mappedRoot);
+                  }
+                  let parent = nativeChildren.get(sessionId)?.parentSessionId ?? null;
+                  const visited = new Set<string>([sessionId]);
+                  while (parent !== null && !visited.has(parent)) {
+                    const parentEnvironment = terminalEnvironmentBySessionId.get(parent);
+                    if (parentEnvironment !== undefined) return parentEnvironment;
+                    visited.add(parent);
+                    parent = nativeChildren.get(parent)?.parentSessionId ?? null;
+                  }
+                  return flavor.extractSubagentUpdate !== undefined &&
+                    terminalEnvironmentBySessionId.size <= 1
+                    ? currentRootTerminalEnvironment
                     : undefined;
                 },
               }).pipe(
@@ -2136,7 +2166,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         // The root's last reportForegroundWork state; undefined until the agent reports one.
         let rootForegroundWork: "running" | "idle" | undefined;
         const agentRequests = new Set<object>();
-        const nativeChildren = new Map<string, AcpNativeChildSession>();
         const extractSubagentUpdate = (tool: AcpToolCallState) =>
           flavor.extractSubagentSessionEvent !== undefined && !followsAgentWorkState
             ? undefined
@@ -2182,6 +2211,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           rootForegroundWork = undefined;
           agentRequests.clear();
           nativeChildren.clear();
+          rootSessionIdByChildSessionId.clear();
           yield* Ref.set(activeSessionSetup, setup);
         });
         const recordMcpFingerprint = (
@@ -3447,6 +3477,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 : mcpToolPresentation({
                     serverName: mcpIdentity.server,
                     toolName: mcpIdentity.tool,
+                    title: mcpIdentity.title,
                     source: unknownRecord(
                       (
                         unknownRecord(unknownRecord(merged.data.rawOutput)?.result) ??
@@ -3654,6 +3685,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (childSessionId !== null && subagent.childSessionId === null) {
             subagent.childSessionId = childSessionId;
             context.subagentsBySessionId.set(childSessionId, subagent);
+            rootSessionIdByChildSessionId.set(childSessionId, context.nativeThreadId);
             const providerThread = makeProviderThread({
               driver,
               providerInstanceId: context.input.modelSelection.instanceId,
@@ -4549,6 +4581,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ...mcpToolPresentation({
                 serverName: mcpIdentity.server,
                 toolName: mcpIdentity.tool,
+                title: mcpIdentity.title,
                 source: unknownRecord(
                   (unknownRecord(rawOutputRecord?.result) ?? rawOutputRecord)?._meta,
                 )?.source,
@@ -4579,7 +4612,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   toolName: "Read",
                   input:
                     path === undefined ||
-                    ["path", "filePath", "file_path"].some((key) => rawInputRecord?.[key] === path)
+                    ["path", "filePath", "file_path", "absolute_path", "AbsolutePath"].some(
+                      (key) => rawInputRecord?.[key] === path,
+                    )
                       ? (rawInputRecord ?? {})
                       : { ...rawInputRecord, path },
                   ...(rawOutput === undefined ? {} : { output: rawOutput }),
@@ -7626,7 +7661,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             candidate: AcpSessionRuntime.AcpSessionRuntimeStartResult,
             mcpContext: AcpMcpContext,
           ) {
+            const previousSessionId = yield* Ref.get(activeSessionId);
             rememberTerminalEnvironment(candidate.sessionId, mcpContext);
+            if (previousSessionId !== null && previousSessionId !== candidate.sessionId) {
+              terminalEnvironmentBySessionId.delete(previousSessionId);
+              yield* Ref.update(mcpFingerprintBySessionId, (current) => {
+                const next = new Map(current);
+                next.delete(previousSessionId);
+                return next;
+              });
+            }
             yield* Ref.set(runtimeRestartRequired, false);
             yield* Ref.set(activeSessionId, candidate.sessionId);
             yield* setActiveSessionSetup(candidate);
@@ -8695,8 +8739,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return { turnInput, restartAfterInterrupt };
           }
           const replacement = yield* replaceActiveAcpSession(turnInput.threadId);
+          const updatedAt = yield* DateTime.now;
           const providerThread: OrchestrationV2ProviderThread = {
             ...turnInput.providerThread,
+            providerSessionId: input.providerSessionId,
             nativeThreadRef: {
               driver,
               nativeId: replacement.sessionId,
@@ -8706,10 +8752,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ...turnInput.providerThread.nativeMetadata,
               itemIdentityVersion: 2 as const,
             },
+            updatedAt,
           };
           yield* Ref.update(providerThreadByNativeSessionId, (current) =>
             new Map(current).set(replacement.sessionId, providerThread),
           );
+          yield* emitProviderEvent({
+            type: "provider_thread.updated",
+            driver,
+            providerThread,
+          });
           return { turnInput: { ...turnInput, providerThread }, restartAfterInterrupt: false };
         });
 
@@ -9368,6 +9420,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 Effect.gen(function* () {
                   if (threadInput.forceNewNativeThread) {
                     yield* replaceActiveAcpSession(threadInput.threadId);
+                  } else {
+                    const currentSessionId = yield* Ref.get(activeSessionId);
+                    const boundThread =
+                      currentSessionId === null
+                        ? undefined
+                        : (yield* Ref.get(providerThreadByNativeSessionId)).get(currentSessionId);
+                    if (
+                      currentSessionId !== null &&
+                      (boundThread === undefined ||
+                        boundThread.appThreadId === threadInput.threadId) &&
+                      (yield* mcpAttachmentDrifted(threadInput.threadId, currentSessionId))
+                    ) {
+                      yield* replaceActiveAcpSession(threadInput.threadId);
+                    }
                   }
                   const now = yield* DateTime.now;
                   const sessionId = yield* Ref.get(activeSessionId);

@@ -214,3 +214,47 @@ it("loads thread scratchpad via RPC with owners, wrapping, and thread switches",
   expect(state.refresh).toHaveBeenCalledTimes(2);
   expect(mount.container.textContent).not.toContain("Previous note");
 });
+
+it("keeps typed metadata visible and within the scratchpad panel", async () => {
+  using mount = narrowContainer();
+  const longFile = "src/" + "long-path".repeat(20) + ".ts";
+  state.data = scratchpadFor(threadA, [
+    {
+      id: "typed",
+      text: "Implement",
+      status: "pending",
+      root: "/worktree",
+      files: [longFile, "src/index.ts"],
+      dependsOn: ["prepare", "review"],
+      verifyCmd: "vp test run src/index.test.ts",
+      acceptanceCriteria: "Tests pass",
+      baseSha: "refs/heads/main",
+    },
+    { id: "legacy", text: "Legacy", status: "completed" },
+  ]);
+  state.error = null;
+  state.isPending = false;
+  await using screen = await render(
+    <ThreadDetailsScratchpadPanel
+      environmentId={environmentId}
+      threadId={threadA}
+      workspaceMutationId={null}
+      composerDraftTarget={{ environmentId, threadId: threadA }}
+    />,
+    { container: mount.container },
+  );
+  const checklist = screen.getByRole("list", { name: "Thread checklist" });
+  for (const text of [
+    "root=/worktree",
+    "files=" + longFile + ", src/index.ts",
+    "dependsOn=prepare, review",
+    "verifyCmd=vp test run src/index.test.ts",
+    "acceptanceCriteria=Tests pass",
+    "baseSha=refs/heads/main",
+  ]) {
+    await expect.element(checklist.getByText(text, { exact: true })).toBeVisible();
+  }
+  const [typed, legacy] = mount.container.querySelectorAll("li");
+  expect(typed?.scrollWidth).toBe(typed?.clientWidth);
+  expect(legacy?.querySelector("code")).toBeNull();
+});

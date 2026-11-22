@@ -230,6 +230,7 @@ import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
 import { makePersistedServerRuntimeState } from "./serverRuntimeState.ts";
 import { closeNonPrivateNetworkConnections, loopbackUrlHostForAddress } from "./startupAccess.ts";
 import * as OrchestrationHttp from "./orchestration-v2/http.ts";
+import * as ConversationExportService from "./orchestration-v2/ConversationExportService.ts";
 import * as ProjectHttp from "./project/http.ts";
 import * as NetService from "@egresscode/shared/Net";
 import * as RelayClient from "@egresscode/shared/relayClient";
@@ -849,6 +850,7 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(McpOAuthHttp.layer.pipe(Layer.provide(McpOAuth.layer))),
       Layer.provide(CloudHttp.layer),
       Layer.provide(OrchestrationHttp.layer),
+      Layer.provide(ConversationExportService.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
       Layer.provide(botHttp.layerBotAdmin),
       Layer.provide(botHttp.layerBotRoutes),
       Layer.provide(RuntimeLayer.layerProjectService),

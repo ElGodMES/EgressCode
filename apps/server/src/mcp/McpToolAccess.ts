@@ -1,5 +1,6 @@
 import {
   type EnvironmentId,
+  NodeId,
   type OrchestrationV2LinkOrigin,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
@@ -22,10 +23,17 @@ import {
   DispatchModeLimit,
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import { assertNotLinked, assertSameLink, callerLinkOrigin } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
+import { resolveCallerDelegatedRole, type DelegatedLineageRole } from "./delegatedRoleLineage.ts";
+import {
+  isLeafInspectorPrompt,
+  resolveInteractionMode,
+  resolveRuntimeMode,
+  restrictedDelegateTaskDenial,
+} from "./delegatedTaskModes.ts";
 import {
   assertFullAccess,
   assertLiveCaller,
@@ -406,6 +414,121 @@ const linksUnavailable = new OrchestratorMcpFailure({
   message: "This environment cannot reach linked environments.",
 });
 
+const inspectorTools = new Set([
+  "ec_ws_map",
+  "ec_ws_search",
+  "ec_ws_symbols",
+  "ec_ws_read",
+  "ec_ws_recent",
+  "ec_lesson_read",
+  "ec_lesson_search",
+  "ec_project_list",
+  "ec_project_read",
+  "ec_environment_read",
+  "ec_worktree_list",
+  "ec_worktree_status",
+  "ec_theme_read",
+  "tool_search",
+]);
+
+const plannerTools = new Set([
+  "ec_build_hint",
+  "orchestrator_capabilities",
+  "ec_thread_list",
+  "ec_thread_read",
+  "ec_thread_search",
+  "ec_pending_request",
+  "list_scheduled_tasks",
+  "ec_preview_list",
+  "pull_request_read",
+  "pull_request_list",
+  "list_thread_pull_requests",
+  "read_pull_request_guide",
+  "ci_logs",
+  "list_issues",
+  "read_issue",
+  "list_thread_issues",
+  "ec_checklist",
+  "ec_lesson_add",
+  "task_status",
+  "task_cancel",
+  "ec_background_wait",
+]);
+
+type DelegatedToolParams = Parameters<typeof restrictedDelegateTaskDenial>[1] & {
+  readonly action?: unknown;
+};
+
+function delegatedToolDenial(
+  role: DelegatedLineageRole | undefined,
+  tool: string,
+  params: DelegatedToolParams,
+): OrchestratorMcpFailure | undefined {
+  if (role !== "inspector" && role !== "planner") return undefined;
+  if (tool === "delegate_task") return restrictedDelegateTaskDenial(role, params);
+  if (role === "planner") {
+    if (plannerTools.has(tool)) return undefined;
+    if (tool === "ec_scratchpad" && params.action === "append") return undefined;
+  }
+  return new OrchestratorMcpFailure({
+    code: "capability_denied",
+    message: `The delegated ${role} role cannot use ${tool} with these parameters.`,
+  });
+}
+
+const taskControlTools = new Set(["task_status", "task_cancel", "ec_background_wait"]);
+
+const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAccess")(function* (
+  threadsAtRegistration: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
+  name: string,
+  params: DelegatedToolParams,
+) {
+  const invocation = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+  if (Option.isNone(invocation) || invocation.value.thread === undefined) return;
+  const scope = invocation.value;
+  const threadId = invocation.value.thread.threadId;
+  if (inspectorTools.has(name) || (name === "ec_scratchpad" && params.action === "read")) return;
+
+  const threadsAtCall = yield* Effect.serviceOption(
+    ThreadManagementService.ThreadManagementService,
+  );
+  const threads = Option.orElse(threadsAtCall, () => threadsAtRegistration);
+  if (Option.isNone(threads)) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "Unable to verify the caller's delegated role.",
+    });
+  }
+  const role = yield* resolveCallerDelegatedRole(scope, threads.value);
+  const denial = delegatedToolDenial(role, name, params);
+  if (denial !== undefined) return yield* denial;
+  if (role !== "planner" || !taskControlTools.has(name)) return;
+
+  const { taskId, taskIds } = params as { taskId?: NodeId; taskIds?: readonly string[] };
+  const ids = taskIds?.map((id) => NodeId.make(id)) ?? (taskId === undefined ? [] : [taskId]);
+  const failure = new OrchestratorMcpFailure({
+    code: "capability_denied",
+    message: `The delegated planner role can only use ${name} for its own local Inspector tasks.`,
+  });
+  if (ids.length === 0) return yield* failure;
+  const { subagents } = yield* threads.value
+    .getThreadRecords(threadId, ["subagents"], { subagentIds: ids })
+    .pipe(Effect.mapError(() => failure));
+  if (
+    !ids.every((id) =>
+      subagents.some(
+        (task) =>
+          task.id === id &&
+          task.threadId === threadId &&
+          task.origin === "app_owned" &&
+          task.remoteChild === undefined &&
+          isLeafInspectorPrompt(task.prompt),
+      ),
+    )
+  )
+    return yield* failure;
+});
+
 /**
  * Every tool that takes a linked environment runs there the same way: its
  * declaration checks the caller here, and the same call goes to the other
@@ -419,6 +542,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
 ) {
   // Optional so toolkits that never leave this environment build without it.
   const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
+  const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
   const handlers: Record<string, unknown> = { ...checked };
   for (const [name, declaration] of Object.entries<Declaration<unknown>>(declarations)) {
     const tool = toolkit.tools[name];
@@ -432,7 +556,14 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
       return yield* Effect.die(
         `${name} acts as its calling thread, so outside clients must not be offered it.`,
       );
-    if (!takesLinkedEnvironment(tool)) continue;
+    const here = handlers[name] as (
+      params: object,
+    ) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>;
+    if (!takesLinkedEnvironment(tool)) {
+      handlers[name] = (params: object) =>
+        Effect.andThen(checkDelegatedToolAccess(threads, name, params), () => here(params));
+      continue;
+    }
     const forwarded = forwardedOf(declaration) as
       | Forwarded<object, unknown, Tool.Failure<Tools[keyof Tools]>, never>
       | undefined;
@@ -440,11 +571,9 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
       return yield* Effect.die(
         `${name} takes a linked environment, but it acts as its calling thread, which is here.`,
       );
-    const here = handlers[name] as (
-      params: object,
-    ) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>;
     handlers[name] = ({ environmentId, ...params }: { readonly environmentId?: EnvironmentId }) =>
       Effect.gen(function* () {
+        yield* checkDelegatedToolAccess(threads, name, params);
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, environmentId);
         if (target === undefined) return yield* here(params);

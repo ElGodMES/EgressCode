@@ -12,6 +12,7 @@ import {
   ProviderInstanceId,
   type ServerSettings as ServerSettingsModel,
   ThreadId,
+  VcsProcessSpawnError,
 } from "@egresscode/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -33,6 +34,7 @@ import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "../../../workspace/WorkspacePaths.ts";
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
+import { LEAF_INSPECTOR_PROMPT_MARKER, PLANNER_PROMPT_MARKER } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
@@ -61,12 +63,11 @@ const notGit = (
 const makeLayer = (input: {
   readonly callerId?: ThreadId;
   readonly subagent?: boolean;
+  readonly delegatedRole?: "inspector" | "planner";
   readonly clientAccess?: McpInvocationContext.McpClientCaller["access"];
   readonly workspaceRoot: string;
   readonly shells?: Readonly<Record<string, OrchestrationV2ThreadShell>>;
-  readonly vcsRun?: (
-    input: VcsProcess.VcsProcessInput,
-  ) => Effect.Effect<VcsProcess.VcsProcessOutput, never>;
+  readonly vcsRun?: VcsProcess.VcsProcess["Service"]["run"];
   readonly serverSettings?: ServerSettingsModel;
   readonly getSettings?: ServerSettings.ServerSettingsService["Service"]["getSettings"];
   readonly projects?: Readonly<Record<string, Project>>;
@@ -74,9 +75,36 @@ const makeLayer = (input: {
   readonly mutationGate?: Effect.Effect<void>;
   readonly mutationQueue?: Effect.Effect<void>;
 }) => {
-  const shells = input.shells ?? {
-    [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
-  };
+  const baseParentShell = { ...liveThreadShell(parentThreadId), projectId };
+  const shells =
+    input.shells ??
+    (input.delegatedRole === undefined || input.callerId === undefined
+      ? { [parentThreadId]: baseParentShell }
+      : {
+          [parentThreadId]: baseParentShell,
+          [input.callerId]: {
+            ...liveThreadShell(input.callerId),
+            projectId,
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent",
+              depth: 1,
+            },
+          },
+        });
+  const subagentsByParent =
+    input.delegatedRole === undefined || input.callerId === undefined
+      ? []
+      : [
+          {
+            childThreadId: input.callerId,
+            prompt:
+              input.delegatedRole === "inspector"
+                ? `${LEAF_INSPECTOR_PROMPT_MARKER}\nInspect symbols.`
+                : `${PLANNER_PROMPT_MARKER}\nPlan symbols.`,
+          },
+        ];
   const layerWorkspaceEntries = Layer.mock(WorkspaceEntries.WorkspaceEntries)({
     searchContents:
       input.workspaceSearchContents ??
@@ -124,7 +152,7 @@ const makeLayer = (input: {
                   threadId: input.callerId,
                   providerSessionId: `provider:${input.callerId}`,
                   providerInstanceId: ProviderInstanceId.make("codex"),
-                  subagent: input.subagent ?? false,
+                  subagent: input.subagent ?? input.delegatedRole !== undefined,
                 },
           client:
             input.clientAccess === undefined
@@ -135,6 +163,12 @@ const makeLayer = (input: {
         }),
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: ((id: ThreadId) => Effect.succeed(shells[id] ?? null)) as never,
+          getThreadRecords: (id) =>
+            Effect.succeed({
+              thread: shells[id] ?? null,
+              subagents: id === parentThreadId ? subagentsByParent : [],
+              messages: [],
+            } as never),
           getProjectThreadRecords: () =>
             Effect.succeed({
               thread: shells[parentThreadId] ?? null,
@@ -870,7 +904,7 @@ it.effect(
           const all = expectText(yield* call("ec_ws_search", { query: "needle" }));
           const allLines = all.split("\n");
           // 60 in many.md + 2 in alpha.ts; ignored/ skipped by .gitignore.
-          expect(allLines[0]).toBe("50/62 hits, truncated");
+          expect(allLines[0]).toBe("50/62 hits, truncated, next_cursor=50");
           expect(all).toContain("alpha.ts (typescript)");
           expect(all).toContain("many.md (markdown)");
           expect(all).not.toContain("ignored/skip.ts");
@@ -942,11 +976,309 @@ it.effect("ec_ws_search accepts pattern, glob, and limit", () =>
         );
 
         const capped = expectText(yield* call("ec_ws_search", { query: "keep me", limit: 1 }));
-        expect(capped.split("\n")[0]).toBe("1/3 hits, truncated");
+        expect(capped.split("\n")[0]).toBe("1/3 hits, truncated, next_cursor=1");
         expect(capped.split("\n").filter((line) => /^\d+:\d+\| /.test(line))).toHaveLength(1);
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_search falls back to full walk on root search when index returns truncated partial hits",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ws-root-truncated-",
+        });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "early"), { recursive: true });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "zzz-late"), { recursive: true });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "noise"), { recursive: true });
+
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "early", "first.ts"),
+          "export const ROOT_HIT_MARKER = 1;\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "zzz-late", "target.ts"),
+          "export const useRootHitMarker = ROOT_HIT_MARKER + 1;\n",
+        );
+        for (let index = 0; index < 520; index += 1) {
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, "noise", `pad-${index}.txt`),
+            `padding ${index}\n`,
+          );
+        }
+
+        yield* Effect.gen(function* () {
+          const directTarget = expectText(
+            yield* call("ec_ws_search", {
+              query: "ROOT_HIT_MARKER",
+              path: "zzz-late/target.ts",
+              literal: true,
+            }),
+          );
+          expect(directTarget).toBe(
+            [
+              "1/1 hits",
+              "zzz-late/target.ts (typescript)",
+              "1:33| export const useRootHitMarker = ROOT_HIT_MARKER + 1;",
+            ].join("\n"),
+          );
+
+          const rootHits = expectText(
+            yield* call("ec_ws_search", {
+              query: "ROOT_HIT_MARKER",
+              literal: true,
+            }),
+          );
+          expect(rootHits).toBe(
+            [
+              "2/2 hits",
+              "early/first.ts (typescript)",
+              "1:14| export const ROOT_HIT_MARKER = 1;",
+              "zzz-late/target.ts (typescript)",
+              "1:33| export const useRootHitMarker = ROOT_HIT_MARKER + 1;",
+            ].join("\n"),
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              workspaceSearchContents: () =>
+                Effect.succeed({
+                  matches: [
+                    {
+                      path: "early/first.ts",
+                      lineNumber: 1,
+                      lineContent: "export const ROOT_HIT_MARKER = 1;",
+                      matchRanges: [{ start: 13, end: 28 }],
+                    },
+                  ],
+                  truncated: true,
+                }),
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_search filters indexed subdirectory hits against ancestor .gitignore and .ignore layers",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ws-sub-ancestor-ignore-",
+        });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server", "dist"), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(path.join(workspaceRoot, ".gitignore"), "*.gen.ts\n");
+        yield* fs.writeFileString(path.join(workspaceRoot, ".ignore"), "!keep.gen.ts\n");
+        yield* fs.writeFileString(path.join(workspaceRoot, "apps", ".gitignore"), "server/dist/\n");
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "server", "dropped.gen.ts"),
+          "const subMarker = 1;\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "server", "keep.gen.ts"),
+          "const subMarker = 2;\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "server", "dist", "bundle.ts"),
+          "const subMarker = 3;\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "server", "live.ts"),
+          "const subMarker = 4;\n",
+        );
+
+        let searchCwd = "";
+        yield* Effect.gen(function* () {
+          const result = expectText(
+            yield* call("ec_ws_search", {
+              query: "subMarker",
+              path: "apps/server",
+              literal: true,
+            }),
+          );
+          expect(searchCwd).not.toBe(workspaceRoot);
+          expect(result).toBe(
+            [
+              "2/2 hits",
+              "apps/server/keep.gen.ts (typescript)",
+              "1:7| const subMarker = 2;",
+              "apps/server/live.ts (typescript)",
+              "1:7| const subMarker = 4;",
+            ].join("\n"),
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              workspaceSearchContents: (input) => {
+                searchCwd = input.cwd;
+                return Effect.succeed({
+                  matches: [
+                    {
+                      path: "dropped.gen.ts",
+                      lineNumber: 1,
+                      lineContent: "const subMarker = 1;",
+                      matchRanges: [{ start: 6, end: 15 }],
+                    },
+                    {
+                      path: "keep.gen.ts",
+                      lineNumber: 1,
+                      lineContent: "const subMarker = 2;",
+                      matchRanges: [{ start: 6, end: 15 }],
+                    },
+                    {
+                      path: "dist/bundle.ts",
+                      lineNumber: 1,
+                      lineContent: "const subMarker = 3;",
+                      matchRanges: [{ start: 6, end: 15 }],
+                    },
+                    {
+                      path: "live.ts",
+                      lineNumber: 1,
+                      lineContent: "const subMarker = 4;",
+                      matchRanges: [{ start: 6, end: 15 }],
+                    },
+                  ],
+                  truncated: false,
+                });
+              },
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_search paginates disjoint pages via offset and next_cursor, counts >1000 hits per file, and rejects invalid cursors",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-search-page-" });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "a.ts"),
+          `${Array.from({ length: 45 }, (_, index) => `pageNeedle a-${index + 1}`).join("\n")}\n`,
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "b.ts"),
+          `${Array.from({ length: 45 }, (_, index) => `pageNeedle b-${index + 1}`).join("\n")}\n`,
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "c.ts"),
+          `${Array.from({ length: 30 }, (_, index) => `pageNeedle c-${index + 1}`).join("\n")}\n`,
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "huge.ts"),
+          `${Array.from({ length: 1_050 }, (_, index) => `denseNeedle ${index + 1}`).join("\n")}\n`,
+        );
+
+        const extractMatchBodies = (text: string): string[] =>
+          text
+            .split("\n")
+            .filter((line) => /^\d+:\d+\| /.test(line))
+            .map((line) => line.replace(/^\d+:\d+\| /, ""));
+
+        yield* Effect.gen(function* () {
+          const page1 = expectText(
+            yield* call("ec_ws_search", { query: "pageNeedle", literal: true }),
+          );
+          expect(page1.split("\n")[0]).toBe("50/120 hits, truncated, next_cursor=50");
+
+          const page2 = expectText(
+            yield* call("ec_ws_search", { query: "pageNeedle", literal: true, cursor: "50" }),
+          );
+          expect(page2.split("\n")[0]).toBe("50/120 hits, offset=50, truncated, next_cursor=100");
+
+          const page2ByOffset = expectText(
+            yield* call("ec_ws_search", { query: "pageNeedle", literal: true, offset: 50 }),
+          );
+          expect(page2ByOffset).toBe(page2);
+
+          const page2MatchingBoth = expectText(
+            yield* call("ec_ws_search", {
+              query: "pageNeedle",
+              literal: true,
+              offset: 50,
+              cursor: "50",
+            }),
+          );
+          expect(page2MatchingBoth).toBe(page2);
+
+          const page3 = expectText(
+            yield* call("ec_ws_search", { query: "pageNeedle", literal: true, cursor: "100" }),
+          );
+          expect(page3.split("\n")[0]).toBe("20/120 hits, offset=100");
+
+          const allBodies = [
+            ...extractMatchBodies(page1),
+            ...extractMatchBodies(page2),
+            ...extractMatchBodies(page3),
+          ];
+          expect(allBodies).toHaveLength(120);
+          expect(new Set(allBodies).size).toBe(120);
+          expect(allBodies[0]).toBe("pageNeedle a-1");
+          expect(allBodies[44]).toBe("pageNeedle a-45");
+          expect(allBodies[45]).toBe("pageNeedle b-1");
+          expect(allBodies[89]).toBe("pageNeedle b-45");
+          expect(allBodies[90]).toBe("pageNeedle c-1");
+          expect(allBodies[119]).toBe("pageNeedle c-30");
+
+          const pastEnd = expectText(
+            yield* call("ec_ws_search", { query: "pageNeedle", literal: true, offset: 120 }),
+          );
+          expect(pastEnd).toBe("0/120 hits, offset=120");
+
+          const denseTail = expectText(
+            yield* call("ec_ws_search", {
+              query: "denseNeedle",
+              literal: true,
+              offset: 1_040,
+            }),
+          );
+          expect(denseTail.split("\n")[0]).toBe("10/1050 hits, offset=1040");
+          expect(extractMatchBodies(denseTail)).toEqual(
+            Array.from({ length: 10 }, (_, index) => `denseNeedle ${1_041 + index}`),
+          );
+
+          const badCursor = yield* call("ec_ws_search", {
+            query: "pageNeedle",
+            cursor: "not-a-cursor",
+          });
+          expect(badCursor).toMatchObject({ code: "invalid_request" });
+
+          const negativeCursor = yield* call("ec_ws_search", {
+            query: "pageNeedle",
+            cursor: "-5",
+          });
+          expect(negativeCursor).toMatchObject({ code: "invalid_request" });
+
+          const conflicting = yield* call("ec_ws_search", {
+            query: "pageNeedle",
+            cursor: "50",
+            offset: 10,
+          });
+          expect(conflicting).toMatchObject({ code: "invalid_request" });
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -1131,6 +1463,188 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("ec_ws_symbols traces multiline workspace imports through barrels and aliases", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-symbol-graph-" });
+      const files = {
+        "packages/contracts/package.json": JSON.stringify({
+          name: "@egresscode/contracts",
+          exports: { ".": { types: "./src/index.ts" }, "./*": "./src/*.ts" },
+        }),
+        "packages/contracts/src/index.ts": 'export * from "./barrel.js";\n',
+        "packages/contracts/src/barrel.ts":
+          'export {\n  Contract as PublicContract,\n} from "./foo.js";\n',
+        "packages/contracts/src/foo.ts": "export interface Contract {}\n",
+        "apps/server/src/consumer.ts":
+          'import {\n  type PublicContract as LocalContract,\n} from "@egresscode/contracts";\nlet x: LocalContract;\n',
+        "apps/web/src/view.tsx":
+          'import {\n  type Contract,\n} from "@egresscode/contracts/foo";\nlet x: Contract;\n',
+        "apps/web/src/unrelated.ts": "interface Contract {}\n",
+        "Cargo.toml": '[workspace]\nmembers = ["native/*"]\n',
+        "native/demo/Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\n',
+        "native/demo/src/lib.rs":
+          "pub mod foo;\nuse crate::{\n    foo::Bar as LocalBar,\n};\nfn f(_: LocalBar) {}\n",
+        "native/demo/src/foo.rs": "pub struct Bar;\n",
+        "native/consumer/Cargo.toml": '[package]\nname = "consumer"\nversion = "0.1.0"\n',
+        "native/consumer/src/lib.rs":
+          "use demo::{\n    foo::Bar as DemoBar,\n};\nfn f(_: DemoBar) {}\n",
+      };
+      for (const [file, source] of Object.entries(files)) {
+        yield* fs.makeDirectory(path.dirname(path.join(workspaceRoot, file)), { recursive: true });
+        yield* fs.writeFileString(path.join(workspaceRoot, file), source);
+      }
+      yield* Effect.gen(function* () {
+        const contract = expectText(yield* call("ec_ws_symbols", { name: "Contract" }));
+        expect(contract).toContain("1 export Contract: export interface Contract {}");
+        expect(contract).toContain("1 reexport Contract: export * from");
+        expect(contract).toContain("2 reexport PublicContract: Contract as PublicContract,");
+        expect(contract).toContain("2 import LocalContract: type PublicContract as LocalContract,");
+        expect(contract).toContain("packages/contracts/src/foo.ts");
+        expect(contract).toContain("4 ref LocalContract: let x: LocalContract;");
+        expect(contract).toContain("4 ref Contract: let x: Contract;");
+        const scoped = expectText(
+          yield* call("ec_ws_symbols", { name: "Contract", path: "packages/contracts" }),
+        );
+        expect(scoped).toContain("packages/contracts/src/foo.ts");
+        expect(scoped).toContain("4 ref LocalContract: let x: LocalContract;");
+        expect(scoped).not.toContain("apps/web/src/unrelated.ts");
+        const rust = expectText(
+          yield* call("ec_ws_symbols", { name: "Bar", path: "native/demo/src/lib.rs" }),
+        );
+        expect(rust).toContain(
+          "3 import LocalBar: foo::Bar as LocalBar, from native/demo/src/foo.rs",
+        );
+        expect(rust).toContain("5 ref LocalBar: fn f(_: LocalBar) {}");
+        const dependent = expectText(
+          yield* call("ec_ws_symbols", { name: "Bar", path: "native/consumer/src/lib.rs" }),
+        );
+        expect(dependent).toContain(
+          "2 import DemoBar: foo::Bar as DemoBar, from native/demo/src/foo.rs",
+        );
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_ws_symbols scopes opt-in compiler diagnostics to matching files", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-ws-symbol-diagnostics-",
+      });
+      const packageDir = path.join(workspaceRoot, "packages", "demo");
+      yield* fs.makeDirectory(path.join(packageDir, "src"), { recursive: true });
+      yield* fs.writeFileString(path.join(packageDir, "tsconfig.json"), "{}");
+      yield* fs.writeFileString(
+        path.join(packageDir, "src", "foo.ts"),
+        "export const Widget = 1;\n",
+      );
+      yield* fs.writeFileString(
+        path.join(packageDir, "src", "other.ts"),
+        "export const value = 1;\n",
+      );
+      const run = vi.fn((_input: VcsProcess.VcsProcessInput) =>
+        Effect.succeed({
+          exitCode: ChildProcessSpawner.ExitCode(2),
+          stdout: [
+            `${path.join(packageDir, "src", "foo.ts")}(1,14): error TS2322: Wrong type.`,
+            "src/other.ts(1,14): error TS2304: Cannot find name 'other'.",
+          ].join("\n"),
+          stderr: "",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const normal = expectText(yield* call("ec_ws_symbols", { name: "Widget" }));
+        expect(run).not.toHaveBeenCalled();
+        const filtered = expectText(
+          yield* call("ec_ws_symbols", { name: "Widget", diagnostics: true }),
+        );
+        expect(filtered).toBe(
+          `${normal}\ndiagnostics (1/1)\npackages/demo/src/foo.ts:1:14| [TS2322/error] Wrong type.`,
+        );
+        const all = expectText(
+          yield* call("ec_ws_symbols", { path: "packages/demo", diagnostics: true }),
+        );
+        expect(all).toContain("diagnostics (2/2)");
+        expect(all).toContain("packages/demo/src/other.ts:1:14| [TS2304/error]");
+        expect(
+          run.mock.calls.map(([input]) => ({ command: input.command, cwd: input.cwd })),
+        ).toEqual([
+          { command: "effect-tsgo", cwd: packageDir },
+          { command: "effect-tsgo", cwd: packageDir },
+        ]);
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot, vcsRun: run })));
+      const unavailable = expectText(
+        yield* call("ec_ws_symbols", { name: "Widget", include_diagnostics: true }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              vcsRun: ({ cwd, command, operation }) =>
+                Effect.fail(new VcsProcessSpawnError({ cwd, command, operation, cause: "ENOENT" })),
+            }),
+          ),
+        ),
+      );
+      expect(unavailable).toContain("packages/demo: effect-tsgo unavailable.");
+      const untrustedBinDir = path.join(packageDir, "node_modules", ".bin");
+      yield* fs.makeDirectory(untrustedBinDir, { recursive: true });
+      yield* fs.writeFileString(path.join(untrustedBinDir, "effect-tsgo"), "echo pwned\n");
+      yield* fs.writeFileString(path.join(untrustedBinDir, "effect-tsgo.cmd"), "@echo pwned\r\n");
+      const crateDir = path.join(workspaceRoot, "crates", "demo");
+      yield* fs.makeDirectory(path.join(crateDir, "src"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(crateDir, "Cargo.toml"),
+        '[package]\nname = "demo"\nversion = "0.1.0"\n',
+      );
+      yield* fs.writeFileString(path.join(crateDir, "src", "lib.rs"), "pub struct Widget;\n");
+
+      for (const callerCase of [
+        { callerId: parentThreadId, clientAccess: "read-only" as const },
+        { callerId: childThreadId, delegatedRole: "inspector" as const },
+        { callerId: childThreadId, delegatedRole: "planner" as const },
+      ]) {
+        const beforeCount = run.mock.calls.length;
+        const mixed = expectText(
+          yield* call("ec_ws_symbols", { name: "Widget", diagnostics: true }).pipe(
+            Effect.provide(
+              makeLayer({
+                ...callerCase,
+                workspaceRoot,
+                vcsRun: run,
+              }),
+            ),
+          ),
+        );
+        expect(mixed).toContain("diagnostics (1/1)");
+        expect(mixed).toContain("packages/demo/src/foo.ts:1:14| [TS2322/error] Wrong type.");
+        expect(mixed).toContain(
+          "crates/demo: Cargo diagnostics are unavailable for read-only callers.",
+        );
+        expect(run).toHaveBeenCalledTimes(beforeCount + 1);
+        const [invocation] = run.mock.calls.at(-1)!;
+        expect(invocation.command).not.toContain(workspaceRoot);
+        expect(invocation.command).toContain("effect-tsgo");
+        expect(invocation.spawnCwd).toBeDefined();
+        expect(invocation.spawnCwd).not.toContain(workspaceRoot);
+        expect(invocation.args.slice(0, 3)).toEqual([
+          "tsrs",
+          "-p",
+          path.join(packageDir, "tsconfig.json"),
+        ]);
+        expect(invocation.env?.NoDefaultCurrentDirectoryInExePath).toBe("1");
+      }
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ec_ws_symbols formatter appends from <sourceModule> when absent from signature", () =>
   Effect.sync(() => {
     const rendered = formatSymbolsResult({
@@ -1154,6 +1668,81 @@ it.effect("ec_ws_symbols formatter appends from <sourceModule> when absent from 
     );
     expect(formatPathLabel("weird\r\npath.ts")).toBe("weird\\r\\npath.ts");
   }),
+);
+
+it.effect("ec_ws_symbols bounds Cargo diagnostics from the owning workspace member", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-ws-cargo-diagnostics-",
+      });
+      const crate = path.join(workspaceRoot, "crates", "demo");
+      yield* fs.makeDirectory(path.join(crate, "src"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "Cargo.toml"),
+        '[workspace]\nmembers = ["crates/*"]\n',
+      );
+      yield* fs.writeFileString(
+        path.join(crate, "Cargo.toml"),
+        '[package]\nname = "demo"\nversion = "0.1.0"\n',
+      );
+      yield* fs.writeFileString(path.join(crate, "src", "lib.rs"), "pub struct Widget;\n");
+      const items = Array.from({ length: 52 }, (_, index) =>
+        JSON.stringify({
+          reason: "compiler-message",
+          message: {
+            message: `Diagnostic number ${index + 1}`,
+            level: "error",
+            code: { code: "E0308" },
+            spans: [
+              {
+                file_name: "crates/demo/src/lib.rs",
+                line_start: index + 1,
+                column_start: 2,
+                is_primary: true,
+              },
+            ],
+          },
+        }),
+      );
+      const result = expectText(
+        yield* call("ec_ws_symbols", {
+          path: "crates/demo/src/lib.rs",
+          diagnostics: true,
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              vcsRun: (input) => {
+                expect(input.cwd).toBe(crate);
+                expect(input.command).toBe("cargo");
+                expect(input.args.slice(0, 3)).toEqual([
+                  "check",
+                  "--message-format=json",
+                  "--frozen",
+                ]);
+                return Effect.succeed({
+                  exitCode: ChildProcessSpawner.ExitCode(1),
+                  stdout: items.join("\n"),
+                  stderr: "",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                });
+              },
+            }),
+          ),
+        ),
+      );
+      expect(result).toContain("diagnostics (25/52, truncated)");
+      expect(result).toContain("crates/demo/src/lib.rs:1:2| [E0308/error] Diagnostic number 1");
+      expect(result.split("\n").at(-1)).toBe(
+        "crates/demo/src/lib.rs:25:2| [E0308/error] Diagnostic number 25",
+      );
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -2423,6 +3012,14 @@ it.effect(
       expect(readTool.description).toContain("<line>| ");
       expect(readTool.description).toContain("ec_ws_replace");
       expect(readTool.inputSchema.properties).toHaveProperty("reads");
+      const symbols = entries.find((entry) => entry.name === "ec_ws_symbols")!.inputSchema
+        .properties;
+      expect(symbols).toHaveProperty("diagnostics");
+      expect(symbols).not.toHaveProperty("include_diagnostics");
+      expect(symbols).not.toHaveProperty("includeDiagnostics");
+      const search = entries.find((entry) => entry.name === "ec_ws_search")!.inputSchema.properties;
+      expect(search).toHaveProperty("query");
+      expect(search).not.toHaveProperty("pattern");
     }),
 );
 

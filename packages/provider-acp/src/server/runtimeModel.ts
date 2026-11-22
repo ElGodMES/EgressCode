@@ -6,6 +6,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpSchemaV1 from "effect-acp/schema-v1";
+import { normalizeMcpText } from "@egresscode/provider-core/server/mcpToolPresentation";
 import {
   deriveToolActivityPresentation,
   mergeToolActivityData,
@@ -16,6 +17,7 @@ import {
   isMcpToolIdentifier,
   normalizeT3McpToolLabel,
   parseMcpQualifiedToolName,
+  unwrapMcpWrapperToolCall,
 } from "@egresscode/shared/t3McpToolPresentation";
 import type {
   OrchestrationV2ProviderThreadNativeMetadata,
@@ -1062,6 +1064,7 @@ export function decideToolCallUpdateEmission(
 export interface AcpMcpToolCallIdentity {
   readonly server: string;
   readonly tool: string;
+  readonly title?: string;
   readonly input?: Record<string, unknown>;
   readonly viaShellFallback?: true;
 }
@@ -1137,6 +1140,22 @@ export function extractMcpToolCallIdentity(
 ): AcpMcpToolCallIdentity | undefined {
   const rawInput = isRecord(toolCall.data.rawInput) ? toolCall.data.rawInput : undefined;
   const meta = isRecord(toolCall.data.meta) ? toolCall.data.meta : undefined;
+  const rawName = normalizeMcpText(toolCall.data.name ?? meta?.toolName, 512);
+  const wrapper = unwrapMcpWrapperToolCall({
+    toolName: rawName,
+    title: normalizeMcpText(toolCall.data.title, 512) ?? toolCall.title,
+    args: rawInput,
+  });
+  if (wrapper) {
+    const { serverName, toolName, argumentsRecord } = wrapper;
+    const isEc = isEcMcpServerName(serverName);
+    return {
+      server: isEc ? "eccode" : serverName,
+      tool: toolName,
+      input: argumentsRecord,
+      ...(isEc ? {} : { title: `${serverName}/${toolName}` }),
+    };
+  }
   const server = typeof rawInput?.server === "string" ? rawInput.server.trim() : "";
   const tool = typeof rawInput?.tool === "string" ? rawInput.tool.trim() : "";
   if (meta?.is_mcp_tool_call === true && server.length > 0 && tool.length > 0) {
@@ -1214,10 +1233,12 @@ export function extractMcpToolCallIdentity(
     }
   }
   const candidates = [
+    normalizeMcpText(meta?.["cognition.ai/inferenceToolName"], 512),
+    rawName,
     meta?.toolName,
     claudeCode?.toolName,
     gooseToolCall?.toolName,
-    toolCall.data.title,
+    ...(!rawName?.includes(".") ? [toolCall.data.title, toolCall.title] : []),
   ].filter((value): value is string => typeof value === "string");
   for (const candidate of candidates) {
     const trimmed = candidate.trim();
@@ -1234,6 +1255,19 @@ export function extractMcpToolCallIdentity(
     const candidateTool = match?.groups?.tool;
     if (candidateTool !== undefined && EC_MCP_TOOL_NAMES.has(candidateTool)) {
       return { server: "eccode", tool: candidateTool };
+    }
+  }
+  if (rawName?.includes(".")) {
+    const dot = rawName.indexOf(".");
+    const server = rawName.slice(0, dot);
+    const tool = rawName.slice(dot + 1);
+    const isEc = isEcMcpServerName(server);
+    const qualifiedTitle = [toolCall.data.title, toolCall.title].some(
+      (title) =>
+        typeof title === "string" && parseMcpQualifiedToolName(normalizeT3McpToolLabel(title)),
+    );
+    if ((isEc || qualifiedTitle) && isMcpToolIdentifier(server) && isMcpToolIdentifier(tool)) {
+      return { server: isEc ? "eccode" : server, tool };
     }
   }
   const commands = [

@@ -921,6 +921,42 @@ const resolveMacosGit = Effect.fnUntraced(function* (
 export interface SpawnCommandOptions extends CommandAvailabilityOptions {
   /** Bypass npm cmd-shims; see npmShimExecutable for process-lifetime semantics. */
   readonly bypassNpmShim?: boolean;
+  readonly cwd?: string | undefined;
+}
+
+function isBareVpCommand(command: string, platform: NodeJS.Platform): boolean {
+  if (command.includes("/") || command.includes("\\")) return false;
+  if (platform === "win32" && command.includes(":")) return false;
+  const normalized = platform === "win32" ? command.toLowerCase() : command;
+  return normalized === "vp" || (platform === "win32" && normalized === "vp.cmd");
+}
+
+function resolveLocalVpExecutable(
+  platform: NodeJS.Platform,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  resolveExecutable: SpawnExecutableResolver,
+): string | undefined {
+  const path =
+    platform === "win32" || /^[A-Za-z]:[\\/]/.test(cwd) ? NodePath.win32 : NodePath.posix;
+  let current = path.normalize(cwd);
+  while (current.length > 0) {
+    const binDir = path.join(current, "node_modules", ".bin");
+    const resolved =
+      platform === "win32"
+        ? (resolveExecutable(path.join(binDir, "vp.cmd"), platform, env) ??
+          resolveExecutable(path.join(binDir, "vp"), platform, env))
+        : resolveExecutable(path.join(binDir, "vp"), platform, env);
+    if (resolved !== undefined) {
+      return resolved;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+  return undefined;
 }
 
 // `*` is one argument that is not an option. These forms read refs or config
@@ -970,7 +1006,12 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
 ): Effect.fn.Return<ResolvedSpawnCommand> {
   const platform = yield* HostProcess.Platform;
   const isMacosGit = platform === "darwin" && command === "git";
-  if (platform !== "win32" && !isMacosGit) {
+  const rawCwd = options.cwd === undefined ? undefined : trimPathEntry(options.cwd, platform);
+  const localVpCwd =
+    rawCwd !== undefined && rawCwd.trim().length > 0 && isBareVpCommand(command, platform)
+      ? rawCwd
+      : undefined;
+  if (platform !== "win32" && !isMacosGit && localVpCwd === undefined) {
     return { command, args: [...args], shell: false };
   }
 
@@ -988,6 +1029,13 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
       args: [...args],
       shell: false,
     };
+  }
+  if (platform !== "win32") {
+    const resolvedVp =
+      resolveExecutable(command, platform, env) !== undefined
+        ? command
+        : (resolveLocalVpExecutable(platform, localVpCwd!, env, resolveExecutable) ?? command);
+    return { command: resolvedVp, args: [...args], shell: false };
   }
   // The scan is synchronous and runs before every child process, so it shares
   // the PATH scan cache above. Explicit paths stay uncached for the same reason,
@@ -1015,6 +1063,10 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
     if (!explicitPath && resolvedExecutable !== null) {
       cacheCommandResolution(cache, cacheKey, resolvedExecutable, nowNanos);
     }
+  }
+  if (resolvedExecutable === null && localVpCwd !== undefined) {
+    resolvedExecutable =
+      resolveLocalVpExecutable(platform, localVpCwd, env, resolveExecutable) ?? null;
   }
   const resolvedCommand = resolvedExecutable ?? command;
   const extension = NodePath.win32.extname(resolvedCommand).toLowerCase();
@@ -1187,4 +1239,169 @@ export function pathSetupCommand(input: PathSetupInput): string | undefined {
   return setup.file.endsWith(".fish")
     ? `mkdir -p ${setup.file.slice(0, setup.file.lastIndexOf("/"))} && ${append}`
     : append;
+}
+
+export const WINDOWS_POWERSHELL_UTF8_PREAMBLE =
+  "[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)";
+
+const UTF8_PROCESS_ENV_DEFAULTS = {
+  PYTHONUTF8: "1",
+  PYTHONIOENCODING: "utf-8",
+  LC_ALL: "C.UTF-8",
+} as const;
+
+export function withUtf8ProcessEnv(env: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...env };
+  for (const [key, defaultValue] of Object.entries(UTF8_PROCESS_ENV_DEFAULTS)) {
+    if (next[key] === undefined) {
+      next[key] = defaultValue;
+    }
+  }
+  return next;
+}
+
+const utf8Decoder = new TextDecoder("utf-8");
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+const utf16LeDecoder = new TextDecoder("utf-16le");
+const utf16LeFatalDecoder = new TextDecoder("utf-16le", { fatal: true });
+const utf16BeDecoder = new TextDecoder("utf-16be");
+const utf16BeFatalDecoder = new TextDecoder("utf-16be", { fatal: true });
+
+function isPrintableOrWhitespaceAsciiCode(code: number): boolean {
+  return code === 0x09 || code === 0x0a || code === 0x0d || (code >= 0x20 && code <= 0x7e);
+}
+
+function stripLeadingBom(text: string): string {
+  return text.startsWith("\uFEFF") ? text.slice(1) : text;
+}
+
+function canDecodeUtf8Fatal(bytes: Uint8Array): boolean {
+  try {
+    utf8FatalDecoder.decode(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function decodeBomlessUtf16Bytes(bytes: Uint8Array): string | undefined {
+  if (bytes.byteLength < 2 || bytes.byteLength % 2 !== 0) {
+    return undefined;
+  }
+  const pairCount = bytes.byteLength / 2;
+  let asciiLePairs = 0;
+  let zeroHighLePairs = 0;
+  let asciiBePairs = 0;
+  let zeroLowBePairs = 0;
+  for (let index = 0; index < bytes.byteLength; index += 2) {
+    const first = bytes[index]!;
+    const second = bytes[index + 1]!;
+    if (first === 0 && second === 0) {
+      return undefined;
+    }
+    if (second === 0) {
+      if (isPrintableOrWhitespaceAsciiCode(first)) {
+        asciiLePairs += 1;
+        zeroHighLePairs += 1;
+      } else if (first >= 0xa0) {
+        zeroHighLePairs += 1;
+      }
+    }
+    if (first === 0) {
+      if (isPrintableOrWhitespaceAsciiCode(second)) {
+        asciiBePairs += 1;
+        zeroLowBePairs += 1;
+      } else if (second >= 0xa0) {
+        zeroLowBePairs += 1;
+      }
+    }
+  }
+
+  const minZeroPlanePairs = Math.ceil(pairCount * 0.5);
+  const validUtf8 =
+    (asciiLePairs > 0 && zeroHighLePairs < minZeroPlanePairs) ||
+    (asciiBePairs > 0 && zeroLowBePairs < minZeroPlanePairs)
+      ? canDecodeUtf8Fatal(bytes)
+      : true;
+
+  if (asciiLePairs > 0 && (zeroHighLePairs >= minZeroPlanePairs || !validUtf8)) {
+    try {
+      return stripLeadingBom(utf16LeFatalDecoder.decode(bytes));
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (asciiBePairs > 0 && (zeroLowBePairs >= minZeroPlanePairs || !validUtf8)) {
+    try {
+      return stripLeadingBom(utf16BeFatalDecoder.decode(bytes));
+    } catch {
+      return undefined;
+    }
+  }
+
+  return undefined;
+}
+
+function tryExtractInterleavedAscii(candidate: string, nulParity: 0 | 1): string | undefined {
+  let charCount = 0;
+  let asciiCount = 0;
+  for (let index = 0; index < candidate.length; index += 1) {
+    const code = candidate.charCodeAt(index);
+    if (index % 2 === nulParity) {
+      if (code !== 0) return undefined;
+    } else {
+      if (code === 0) return undefined;
+      charCount += 1;
+      if (isPrintableOrWhitespaceAsciiCode(code)) {
+        asciiCount += 1;
+      }
+    }
+  }
+  if (charCount === 0 || asciiCount < Math.ceil(charCount * 0.5)) {
+    return undefined;
+  }
+  let normalized = "";
+  for (let index = nulParity === 1 ? 0 : 1; index < candidate.length; index += 2) {
+    normalized += candidate[index]!;
+  }
+  return stripLeadingBom(normalized);
+}
+
+function normalizeUtf16NulInterleavedString(text: string): string {
+  const withoutBom = stripLeadingBom(text);
+  if (!withoutBom.includes("\u0000")) {
+    return withoutBom;
+  }
+  const candidate = withoutBom.startsWith("\uFFFD\uFFFD") ? withoutBom.slice(2) : withoutBom;
+  if (candidate.length < 2) {
+    return withoutBom;
+  }
+  return (
+    tryExtractInterleavedAscii(candidate, 1) ??
+    tryExtractInterleavedAscii(candidate, 0) ??
+    withoutBom
+  );
+}
+
+export function normalizeUtf8ProcessOutput(input: Uint8Array | string): string {
+  if (typeof input === "string") {
+    return normalizeUtf16NulInterleavedString(input);
+  }
+  if (input.byteLength === 0) {
+    return "";
+  }
+  if (input.byteLength >= 3 && input[0] === 0xef && input[1] === 0xbb && input[2] === 0xbf) {
+    return utf8Decoder.decode(input.subarray(3));
+  }
+  if (input.byteLength >= 2 && input[0] === 0xff && input[1] === 0xfe) {
+    return stripLeadingBom(utf16LeDecoder.decode(input.subarray(2)));
+  }
+  if (input.byteLength >= 2 && input[0] === 0xfe && input[1] === 0xff) {
+    return stripLeadingBom(utf16BeDecoder.decode(input.subarray(2)));
+  }
+  if (!input.includes(0)) {
+    return stripLeadingBom(utf8Decoder.decode(input));
+  }
+  return decodeBomlessUtf16Bytes(input) ?? stripLeadingBom(utf8Decoder.decode(input));
 }

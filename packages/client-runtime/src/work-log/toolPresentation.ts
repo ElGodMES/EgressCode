@@ -1,7 +1,10 @@
 import { isWorkspaceImagePreviewPath } from "@egresscode/shared/mediaPreview";
 import {
+  isEcMcpServerName,
   normalizeT3McpToolLabel,
   parseMcpQualifiedToolName,
+  unwrapMcpWrapperToolCall,
+  unwrapMcpWrapperToolDetail,
 } from "@egresscode/shared/t3McpToolPresentation";
 import { COMPUTER_USE_TOOL_SOURCE, dynamicToolSurface } from "@egresscode/shared/toolActivity";
 import type {
@@ -127,6 +130,19 @@ export function extractToolActivityPresentation(
         : dynamicToolSurface(dynamicToolName, payload?.input);
   const dynamicToolTitle =
     payload?.type === "dynamic_tool" ? trimmedString(payload.title, 512) : undefined;
+  const wrapper =
+    payload?.type === "dynamic_tool"
+      ? (unwrapMcpWrapperToolCall({
+          toolName: dynamicToolName,
+          title: dynamicToolTitle,
+          args: payload.input,
+        }) ??
+        unwrapMcpWrapperToolDetail({
+          toolName: dynamicToolName,
+          title: dynamicToolTitle,
+          detail: typeof payload.detail === "string" ? payload.detail : undefined,
+        }))
+      : undefined;
   const qualified = !retainedSource
     ? ((dynamicToolName
         ? parseMcpQualifiedToolName(normalizeT3McpToolLabel(dynamicToolName))
@@ -135,12 +151,18 @@ export function extractToolActivityPresentation(
         ? parseMcpQualifiedToolName(normalizeT3McpToolLabel(dynamicToolTitle))
         : null))
     : null;
-  const server = qualified?.isEcServer ? "eccode" : qualified?.server;
+  const server = wrapper
+    ? isEcMcpServerName(wrapper.serverName)
+      ? "eccode"
+      : wrapper.serverName
+    : qualified?.isEcServer
+      ? "eccode"
+      : qualified?.server;
   const mcpName = server && trimmedString(server.replace(/[_-]+/g, " "), 160);
   const toolSource =
     toolSurface === "computer" && retainedSource?.kind !== "computer"
       ? COMPUTER_USE_TOOL_SOURCE
-      : (retainedSource ??
+      : ((!wrapper ? retainedSource : undefined) ??
         (mcpName && server
           ? { key: `mcp:${server.toLowerCase()}`, name: mcpName, kind: "integration" as const }
           : undefined));

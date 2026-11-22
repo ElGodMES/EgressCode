@@ -36,9 +36,10 @@ import {
   isTimelineMinimapTurnVisible,
   resolveAssistantMessageCopyState,
   type MessagesTimelineRow,
+  threadReadTargetId,
   workEntryDisplayLabel,
 } from "./MessagesTimeline.logic";
-import { workEntryIconName } from "./TimelineWorkEntryRow.logic";
+import { buildToolCallExpandedBody, workEntryIconName } from "./TimelineWorkEntryRow.logic";
 
 const makeActor = (runId: RunId, overrides: Partial<TurnActor> = {}): TurnActor => ({
   runId,
@@ -5498,5 +5499,219 @@ describe("turn actor timeline rows", () => {
       state2,
     );
     expect(state3.rows.find((row) => row.kind === "working")).toMatchObject({ actor: lateActor });
+  });
+});
+
+describe("Scope 1 MCP normalization and internal schema-read filtering", () => {
+  it("unwraps call_mcp_tool labels, target thread ids, and expanded bodies without wrapper duplication", () => {
+    const fixture = makeStreamingTimelineFixture();
+    const source = fixture.visibleTurnItems.find((row) => row.item.type === "dynamic_tool")!;
+    if (source.item.type !== "dynamic_tool") throw new Error("Expected dynamic_tool fixture");
+    const baseItem = source.item;
+
+    const makeWork = (
+      fields: Partial<Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }>>,
+      detail?: string,
+    ) => {
+      const item: Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }> = {
+        ...baseItem,
+        type: "dynamic_tool",
+        status: "completed",
+        toolName: "Running call_mcp_tool",
+        title: "Running call_mcp_tool",
+        input: {},
+        output: null,
+        ...fields,
+      };
+      const entry = deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: [{ ...source, item }],
+        optimisticMessages: [],
+      }).find((row) => row.kind === "work");
+      if (!entry || entry.kind !== "work") throw new Error("Expected work entry");
+      return detail === undefined ? entry.entry : { ...entry.entry, detail };
+    };
+
+    const ecMap = makeWork({
+      input: {
+        ServerName: "eccode",
+        ToolName: "ec_ws_map",
+        Arguments: {},
+        toolSummary: "Map workspace",
+      },
+    });
+    expect(workEntryDisplayLabel(ecMap, undefined)).toBe("Ec ws map");
+
+    const ecSearchPayload = {
+      ServerName: "eccode",
+      ToolName: "ec_ws_search",
+      Arguments: { query: "unwrapMcpWrapperToolCall" },
+      toolSummary: "Search workspace",
+      toolAction: "Searching workspace",
+    };
+    const ecSearch = makeWork({ input: ecSearchPayload }, JSON.stringify(ecSearchPayload));
+    expect(workEntryDisplayLabel(ecSearch, undefined)).toBe("Ec ws search");
+    const expandedSearch = buildToolCallExpandedBody(ecSearch, undefined, "Ec ws search", null);
+    expect(expandedSearch).toContain('"query": "unwrapMcpWrapperToolCall"');
+    expect(expandedSearch).not.toContain("ServerName");
+    expect(expandedSearch).not.toContain("toolSummary");
+
+    const emptyArgsBody = buildToolCallExpandedBody(
+      makeWork(
+        { input: { ServerName: "eccode", ToolName: "ec_checklist", Arguments: null } },
+        JSON.stringify({ ServerName: "eccode", ToolName: "ec_checklist", Arguments: null }),
+      ),
+      undefined,
+      "Updated the checklist",
+      null,
+    );
+    expect(emptyArgsBody).toBeNull();
+
+    const realOutputBody = buildToolCallExpandedBody(
+      makeWork(
+        { input: { ServerName: "eccode", ToolName: "ec_checklist", Arguments: null } },
+        "Revision 42",
+      ),
+      undefined,
+      "Updated the checklist",
+      null,
+    );
+    expect(realOutputBody).toBe("Revision 42");
+
+    const threadRead = makeWork({
+      input: {
+        ServerName: "eccode",
+        ToolName: "ec_thread_read",
+        Arguments: { threadId: "thread-child-9" },
+      },
+    });
+    expect(threadReadTargetId(threadRead)).toBe("thread-child-9");
+
+    const extHistorical = makeWork({
+      input: { ServerName: "weather", ToolName: "get_weather", Arguments: { city: "Toronto" } },
+    });
+    const extLive = makeWork({
+      toolName: "weather.get_weather",
+      title: "weather/get_weather",
+      input: { city: "Toronto" },
+    });
+    expect(workEntryDisplayLabel(extHistorical, undefined)).toBe("weather/get_weather");
+    expect(workEntryDisplayLabel(extLive, undefined)).toBe("weather/get_weather");
+  });
+
+  it("filters internal provider schema reads before grouping and work-live under showAll", () => {
+    const fixture = makeStreamingTimelineFixture();
+    const source = fixture.visibleTurnItems.find((row) => row.item.type === "dynamic_tool")!;
+    if (source.item.type !== "dynamic_tool") throw new Error("Expected dynamic_tool fixture");
+    const baseItem = source.item;
+    const schemaPath =
+      "C:\\Users\\dev\\.ec\\userdata\\providers\\antigravity\\antigravity-acp\\brain\\s1\\mcp\\eccode\\ec_ws_read.json";
+    const runId = fixture.runId;
+
+    const toolRow = (
+      id: string,
+      ordinal: number,
+      fields: Partial<Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }>>,
+    ): OrchestrationV2ProjectedTurnItem => ({
+      ...source,
+      sourceItemId: TurnItemId.make(id),
+      item: {
+        ...baseItem,
+        id: TurnItemId.make(id),
+        runId,
+        ordinal,
+        type: "dynamic_tool",
+        status: "completed",
+        toolName: "Read",
+        title: "Read file",
+        input: {},
+        output: null,
+        ...fields,
+      },
+    });
+
+    const mixedEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        toolRow("schema", 1, {
+          toolName: "Running client_view_file",
+          title: `Read ${schemaPath}`,
+          input: { AbsolutePath: schemaPath },
+        }),
+        toolRow("ws-1", 2, {
+          title: "Read C:\\repo\\src\\a.ts",
+          input: { path: "C:\\repo\\src\\a.ts" },
+        }),
+        toolRow("ws-2", 3, {
+          title: "Read C:\\repo\\src\\b.ts",
+          input: { path: "C:\\repo\\src\\b.ts" },
+        }),
+      ],
+      optimisticMessages: [],
+    });
+    const mixedRows = deriveMessagesTimelineRows({
+      timelineEntries: mixedEntries,
+      expandedRunIds: new Set([runId]),
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      toolCallVisibility: "showAll",
+      workspaceRoot: "C:\\repo",
+    });
+    expect(mixedRows.find((row) => row.kind === "work-toggle")).toMatchObject({
+      summary: "Read 2 files",
+    });
+
+    const pureSchemaEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        toolRow("schema-only", 1, {
+          status: "running",
+          toolName: "Running view_file",
+          title: `Read ${schemaPath}`,
+          input: { absolute_path: schemaPath },
+        }),
+      ],
+      optimisticMessages: [],
+    });
+    const liveRows = deriveMessagesTimelineRows({
+      timelineEntries: pureSchemaEntries,
+      expandedRunIds: new Set([runId]),
+      isWorking: true,
+      latestRun: {
+        runId,
+        status: "running",
+        startedAt: "2026-06-20T00:00:00.000Z",
+        completedAt: null,
+      },
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      toolCallVisibility: "showAll",
+      workspaceRoot: "C:\\repo",
+    });
+    expect(
+      liveRows.some(
+        (row) => row.kind === "work-live" || row.kind === "work-toggle" || row.kind === "work",
+      ),
+    ).toBe(false);
+
+    const failedSchemaEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        toolRow("schema-failed", 1, {
+          status: "failed",
+          toolName: "Running view_file",
+          title: `Read ${schemaPath}`,
+          input: { absolute_path: schemaPath },
+        }),
+      ],
+      optimisticMessages: [],
+    });
+    const failedRows = deriveMessagesTimelineRows({
+      timelineEntries: failedSchemaEntries,
+      expandedRunIds: new Set([runId]),
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      toolCallVisibility: "showAll",
+      workspaceRoot: "C:\\repo",
+    });
+    expect(failedRows.some((row) => row.kind === "work")).toBe(true);
   });
 });

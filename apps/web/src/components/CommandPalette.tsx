@@ -56,13 +56,17 @@ import {
   resolveEnvironmentMachineKind,
 } from "@egresscode/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
+import { useGT } from "gt-react";
 import {
   ArrowLeftIcon,
+  BracesIcon,
   BugIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
   ChevronRightIcon,
+  CopyIcon,
   CornerLeftUpIcon,
+  DownloadIcon,
   FileSearchIcon,
   FolderGit2Icon,
   FolderIcon,
@@ -91,6 +95,7 @@ import {
   useReducer,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
@@ -102,6 +107,11 @@ import { useDesktopLocalBootstraps } from "../connection/useDesktopLocalBootstra
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useOpenPanelPullRequestUrl } from "../hooks/useOpenPanelPullRequestUrl";
 import { copyThreadReference } from "../lib/copyThreadReference";
+import {
+  isThreadExportInFlight,
+  runThreadConversationExport,
+  subscribeToThreadExports,
+} from "../lib/exportThreadConversation";
 import {
   queueWorkspaceFocusFromPalette,
   restoreWorkspaceFocusFromPalette,
@@ -428,6 +438,7 @@ function OpenCommandPaletteDialog(props: {
 }) {
   const navigate = useNavigate();
   const pathname = useLocation({ select: (location) => location.pathname });
+  const gt = useGT();
   const { openChildSearch, setOpen } = props;
   // Keyed by palette session: the intent and restored search only seed this
   // mount, and closing must not change what the closing palette shows.
@@ -495,6 +506,13 @@ function OpenCommandPaletteDialog(props: {
   const availableSettingsSearchItems = useAvailableSettingsSearchItems();
   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
     useHandleNewThread();
+  const activeThreadRef =
+    activeThread === null ? null : scopeThreadRef(activeThread.environmentId, activeThread.id);
+  const isExporting = useSyncExternalStore(
+    subscribeToThreadExports,
+    () => activeThreadRef !== null && isThreadExportInFlight(activeThreadRef),
+    () => false,
+  );
   const paletteRouteTarget = useThreadRouteTarget();
   const projects = useProjects();
   const referenceThreadRef =
@@ -502,9 +520,7 @@ function OpenCommandPaletteDialog(props: {
       ? environments.some((environment) => environment.serverConfig !== null)
         ? PULL_REQUESTS_PANEL_REF
         : null
-      : activeThread
-        ? scopeThreadRef(activeThread.environmentId, activeThread.id)
-        : null;
+      : activeThreadRef;
   const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(referenceThreadRef);
   const activeThreadServerConfig = useServerConfigs().get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
@@ -699,9 +715,7 @@ function OpenCommandPaletteDialog(props: {
 
   const { projectByKey } = useProjectLookups();
 
-  const activeThreadKey = activeThread
-    ? scopedThreadKey(scopeThreadRef(activeThread.environmentId, activeThread.id))
-    : null;
+  const activeThreadKey = activeThreadRef === null ? null : scopedThreadKey(activeThreadRef);
   const previewPanelThreadRef = activeThread
     ? scopeThreadRef(activeThread.environmentId, activeThread.id)
     : activeDraftThread
@@ -1477,6 +1491,39 @@ function OpenCommandPaletteDialog(props: {
       shortcutCommand: "thread.copyReference",
       run: copyActiveThreadReference,
     });
+  }
+
+  if (activeThreadRef !== null && activeThread !== null) {
+    const { title } = activeThread;
+    actionItems.push(
+      {
+        kind: "action",
+        value: "action:export-thread-markdown",
+        title: gt("Export conversation as Markdown"),
+        icon: <DownloadIcon className={ITEM_ICON_CLASS} />,
+        disabled: isExporting,
+        searchTerms: ["export", "download", "conversation", "transcript", "markdown", "md"],
+        run: () => runThreadConversationExport(activeThreadRef, "export-markdown", title),
+      },
+      {
+        kind: "action",
+        value: "action:export-thread-json",
+        title: gt("Export conversation as JSON"),
+        icon: <BracesIcon className={ITEM_ICON_CLASS} />,
+        disabled: isExporting,
+        searchTerms: ["export", "download", "conversation", "transcript", "json"],
+        run: () => runThreadConversationExport(activeThreadRef, "export-json", title),
+      },
+      {
+        kind: "action",
+        value: "action:copy-thread-markdown",
+        title: gt("Copy conversation as Markdown"),
+        icon: <CopyIcon className={ITEM_ICON_CLASS} />,
+        disabled: isExporting,
+        searchTerms: ["copy", "export", "conversation", "transcript", "markdown", "clipboard"],
+        run: () => runThreadConversationExport(activeThreadRef, "copy-markdown", title),
+      },
+    );
   }
 
   if (

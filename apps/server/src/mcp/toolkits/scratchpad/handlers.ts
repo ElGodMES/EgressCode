@@ -9,10 +9,16 @@ import {
   resolveTeamThreadId,
   teamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
+import { isLeafInspectorPrompt } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { assertLiveCaller, loadCaller } from "../../threadAccess.ts";
+import { assertLiveCaller, type Caller, loadCaller } from "../../threadAccess.ts";
 import { ScratchpadToolkit } from "./tools.ts";
+
+const MAX_LINEAGE_DEPTH = 8;
+const LEAF_INSPECTOR_SCRATCHPAD_MUTATION_DENIED =
+  "Leaf Inspector threads have read-only access to ec_scratchpad (action: 'read' only).";
+const LEAF_INSPECTOR_CHECKLIST_DENIED = "Leaf Inspector threads cannot call ec_checklist.";
 
 /**
  * The calling thread's team file pair. Subagents and delegated descendants
@@ -32,7 +38,73 @@ const resolveCallerTeamScope = Effect.fn("ScratchpadHandlers.resolveCallerTeamSc
   return yield* teamScratchpadScope(teamThreadId);
 });
 
-const requireActiveCaller = loadCaller().pipe(Effect.tap(assertLiveCaller), Effect.asVoid);
+const isCallerLeafInspector = Effect.fn("ScratchpadHandlers.isCallerLeafInspector")(function* ({
+  caller,
+  threads,
+}: Caller) {
+  let childId = caller?.id ?? null;
+  let parentId =
+    caller?.lineage.relationshipToParent === "subagent" ? caller.lineage.parentThreadId : null;
+  for (
+    let depth = 0;
+    depth < MAX_LINEAGE_DEPTH && childId !== null && parentId !== null;
+    depth += 1
+  ) {
+    const { thread: parent, subagents } = yield* threads
+      .getThreadRecords(parentId, ["subagents"])
+      .pipe(
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Unable to verify delegate lineage for scratchpad access.",
+            }),
+        ),
+      );
+    if (
+      subagents.some(
+        (task) =>
+          task.origin === "app_owned" &&
+          task.childThreadId === childId &&
+          isLeafInspectorPrompt(task.prompt),
+      )
+    ) {
+      return true;
+    }
+    childId = parent.id;
+    parentId =
+      parent.lineage.relationshipToParent === "subagent" ? parent.lineage.parentThreadId : null;
+  }
+  return false;
+});
+
+const requireMutatingScratchpadCaller = Effect.fn(
+  "ScratchpadHandlers.requireMutatingScratchpadCaller",
+)(function* () {
+  const context = yield* loadCaller();
+  if (yield* isCallerLeafInspector(context)) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: LEAF_INSPECTOR_SCRATCHPAD_MUTATION_DENIED,
+    });
+  }
+  yield* assertLiveCaller(context);
+});
+
+const requireChecklistCaller = Effect.fn("ScratchpadHandlers.requireChecklistCaller")(function* (
+  mutating: boolean,
+) {
+  const context = yield* loadCaller();
+  if (yield* isCallerLeafInspector(context)) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: LEAF_INSPECTOR_CHECKLIST_DENIED,
+    });
+  }
+  if (mutating) {
+    yield* assertLiveCaller(context);
+  }
+});
 
 const handlers = {
   ec_scratchpad: McpToolAccess.readsAsCaller((input) =>
@@ -55,7 +127,7 @@ const handlers = {
         };
       }
 
-      yield* requireActiveCaller;
+      yield* requireMutatingScratchpadCaller();
       const result = yield* mutateTeamScratchpad(scope, {
         action: input.action,
         note: input.note,
@@ -72,6 +144,7 @@ const handlers = {
   ec_checklist: McpToolAccess.readsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* resolveCallerTeamScope();
+      yield* requireChecklistCaller(input.action !== "read");
       if (input.action === "read") {
         const result = yield* readTeamChecklist(scope);
         return {
@@ -80,17 +153,17 @@ const handlers = {
         };
       }
 
-      yield* requireActiveCaller;
       const result = yield* mutateTeamChecklist(scope, {
+        ...input,
         action: input.action,
-        items: input.items,
-        id: input.id,
-        text: input.text,
-        status: input.status,
-        owner: input.owner,
-        onlyCompleted: input.onlyCompleted,
-        expectedRevision: input.expectedRevision,
-      });
+      }).pipe(
+        Effect.catchTags({
+          ScratchpadValidationError: (error) =>
+            Effect.fail(
+              new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
+            ),
+        }),
+      );
       return {
         revision: result.revision,
         items: result.items,

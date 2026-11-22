@@ -673,6 +673,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
         isWorking,
         runlessWorkActive,
         toolCallVisibility,
+        workspaceRoot,
         revealedMessageId,
       })
     : null;
@@ -717,6 +718,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
         isWorking,
         runlessWorkActive,
         toolCallVisibility,
+        workspaceRoot,
         revealedMessageId,
       })
     ).get(citedEntry.id);
@@ -781,6 +783,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     availableRevertTurnCounts,
     worktreeSetup,
     toolCallVisibility,
+    workspaceRoot,
     revealedMessageId,
   });
   const rows = useStableRows(rawRows, listIdentityKey);
@@ -1338,6 +1341,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     isWorking,
     runlessWorkActive,
     toolCallVisibility,
+    workspaceRoot,
     rows,
     contentInsetEndAdjustment,
   });
@@ -1884,7 +1888,12 @@ function TurnFoldTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "turn-
       className="group/fold-btn flex min-h-6 min-w-0 max-w-full cursor-pointer select-none items-center gap-1.5 rounded-md px-1 text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
     >
       {row.actor ? (
-        <TurnActorBadge actor={row.actor} tone="completed" includeTooltip={false} />
+        <TurnActorBadge
+          actor={row.actor}
+          tone="completed"
+          includeTooltip={false}
+          className="min-w-0 shrink max-w-[min(24rem,65cqw)]"
+        />
       ) : null}
       {hasActorText ? (
         <span aria-hidden="true" className="shrink-0 text-muted-foreground/60">

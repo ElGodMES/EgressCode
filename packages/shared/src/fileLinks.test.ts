@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
+  areEquivalentShortenedFileTargets,
   buildFileLinkParentSuffixByPath,
   fileLinkLabel,
   parseFileUrlHref,
@@ -186,5 +187,53 @@ describe("fileLinkLabel", () => {
     [{ path: "/repo/src/http.ts", line: 42, endLine: 64 }, "http.ts · L42–64"],
   ])("labels %o", (file, label) => {
     expect(fileLinkLabel(file, new Map())).toBe(label);
+  });
+});
+
+describe("areEquivalentShortenedFileTargets", () => {
+  it("matches equivalent workspace-relative paths, file:// URIs, bare basenames, and line anchors", () => {
+    expect(
+      areEquivalentShortenedFileTargets(
+        "apps/web/src/components/settings/AgentTeamSettings.tsx",
+        "file:///C:/Github/EgressCode/apps/web/src/components/settings/AgentTeamSettings.tsx",
+        "C:\\Github\\EgressCode",
+      ),
+    ).toBe(true);
+    expect(
+      areEquivalentShortenedFileTargets(
+        "AgentTeamSettings.tsx",
+        "file:///C:/Github/EgressCode/apps/web/src/components/settings/AgentTeamSettings.tsx",
+      ),
+    ).toBe(true);
+    expect(
+      areEquivalentShortenedFileTargets(
+        "apps/web/Foo.tsx:42",
+        "file:///repo/apps/web/Foo.tsx#L42",
+        "/repo",
+      ),
+    ).toBe(true);
+    expect(
+      areEquivalentShortenedFileTargets(
+        "apps/web/Foo.tsx:42-50",
+        "/repo/apps/web/Foo.tsx#L42-L50",
+        "/repo",
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects distinct directory paths sharing a basename and distinct line anchors", () => {
+    expect(
+      areEquivalentShortenedFileTargets("packages/a/index.ts", "packages/b/index.ts", "/repo"),
+    ).toBe(false);
+    expect(
+      areEquivalentShortenedFileTargets(
+        "./AgentTeamSettings.tsx",
+        "/repo/apps/web/AgentTeamSettings.tsx",
+        "/repo",
+      ),
+    ).toBe(false);
+    expect(
+      areEquivalentShortenedFileTargets("apps/web/Foo.tsx#L10", "apps/web/Foo.tsx#L42", "/repo"),
+    ).toBe(false);
   });
 });

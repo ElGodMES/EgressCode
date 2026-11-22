@@ -2,8 +2,6 @@ import {
   CommandId,
   MessageId,
   RuntimeRequestId,
-  type AgentRole,
-  type AgentRoleAssignments,
   type OrchestrationV2Command,
   type OrchestrationV2InternalCommand,
   type OrchestrationV2UsageLimitAlternate,
@@ -16,12 +14,11 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import type { OrchestrationV2DomainEvent } from "@egresscode/contracts";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
-import { hasAgentTeamLeadPreamble } from "@egresscode/shared/agentTeamSend";
 import {
   parseUsageLimitResetAtMs,
   usageLimitAlternateSelections,
 } from "@egresscode/shared/usageLimits";
-import { LEAF_INSPECTOR_PROMPT_MARKER } from "../mcp/delegatedTaskModes.ts";
+import { delegatedRoleFromPrompt } from "../mcp/delegatedTaskModes.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -29,7 +26,10 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { recoveryRole, resolveSubagentUsageLimitFallback } from "./subagentUsageLimitFallback.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+
+export { recoveryRole, resolveSubagentUsageLimitFallback };
 
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
 
@@ -133,51 +133,6 @@ export function usageLimitChoiceCommand(
   };
 }
 
-const DELEGATED_ROLE_PREFIX = /^Act as the (.+?) sub-agent for this task\.\r?\n\r?\n/i;
-const delegatedRole = (message: string | null | undefined) => {
-  const prompt = message
-    ?.trimStart()
-    .replace(/^Ultrathink:\r?\n/, "")
-    .trimStart();
-  return prompt?.startsWith(LEAF_INSPECTOR_PROMPT_MARKER)
-    ? "inspector"
-    : DELEGATED_ROLE_PREFIX.exec(prompt ?? "")?.[1]?.toLowerCase();
-};
-
-export function recoveryRole(
-  thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
-  roles: ReadonlyArray<AgentRole>,
-  assignments: AgentRoleAssignments | null | undefined,
-  parentTaskPrompt?: string,
-) {
-  if (thread.delegatedTaskId == null) {
-    return hasAgentTeamLeadPreamble(thread.firstUserPrompt ?? "")
-      ? roles.find((role) => role.id === "orchestrator")
-      : undefined;
-  }
-  const explicit = delegatedRole(thread.firstUserPrompt) ?? delegatedRole(parentTaskPrompt);
-  if (explicit !== undefined) {
-    const role =
-      roles.find((candidate) => candidate.id.toLowerCase() === explicit) ??
-      roles.find((candidate) => candidate.label.toLowerCase() === explicit) ??
-      roles.find(
-        (candidate) =>
-          (candidate.id === "coder" && explicit === "implementation") ||
-          (candidate.id === "designer" && explicit === "design") ||
-          (candidate.id === "reviewer" && explicit === "review"),
-      );
-    if (role !== undefined) return role;
-  }
-  const matches = roles.filter((role) => {
-    const selection = assignments?.[role.id];
-    return (
-      selection?.instanceId === thread.modelSelection.instanceId &&
-      selection.model === thread.modelSelection.model
-    );
-  });
-  return matches.length === 1 ? matches[0] : undefined;
-}
-
 // Events that can make a thread a candidate or change its command; streaming items cannot.
 const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>
   event.type.startsWith("thread.") ||
@@ -246,7 +201,7 @@ const makeSweep = Effect.gen(function* () {
         roles.some((role) => role.fallbackModelSelection != null) &&
         thread.delegatedTaskId != null &&
         thread.parentThreadId != null &&
-        delegatedRole(thread.firstUserPrompt) === undefined
+        delegatedRoleFromPrompt(thread.firstUserPrompt) === undefined
       ) {
         const taskId = thread.delegatedTaskId;
         const parent = yield* projections
@@ -271,6 +226,23 @@ const makeSweep = Effect.gen(function* () {
       });
     });
     for (const thread of candidates) {
+      if (thread.delegatedTaskId != null && thread.parentThreadId != null) {
+        const failedOver = yield* orchestrator
+          .failoverSubagentUsageLimit(thread.id, thread.latestRunId ?? undefined)
+          .pipe(
+            Effect.catchCause((cause) => {
+              acted = true;
+              return Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
+                threadId: thread.id,
+                cause,
+              }).pipe(Effect.as(null));
+            }),
+          );
+        if (failedOver !== null) {
+          if (failedOver.replayed !== true) acted = true;
+          continue;
+        }
+      }
       const command = limitRecoveryCommand(
         thread,
         preferences.autoResumeLimitedThreads,

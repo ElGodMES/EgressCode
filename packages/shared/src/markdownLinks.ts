@@ -1,10 +1,13 @@
 import {
+  isAbsolutePath,
   isNetworkPath,
   isWindowsAbsolutePath,
   stripSlashPrefixedWindowsDrive,
   workspaceRelativeFilePath,
 } from "./path.ts";
 import {
+  areEquivalentShortenedFileTargets,
+  buildFileLinkParentSuffixByPath,
   type FilePathPosition,
   formatFilePathPosition,
   parseFileUrlHref,
@@ -288,9 +291,31 @@ export function markdownDestinationHostPath(source: string): string | null {
 export function isMarkdownFileLinkLabel(label: string, href: string): boolean {
   const destination = parseMarkdownFileLink(href);
   if (!destination) return false;
-  const normalize = (path: string) =>
-    path.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
-  const labelPosition = splitFilePathPosition(label.trim());
+  let cleaned = label.trim();
+  const backtickMatch = /^(`+)([\s\S]*)\1$/.exec(cleaned);
+  if (backtickMatch?.[2] !== undefined) {
+    cleaned = backtickMatch[2].trim();
+  }
+  cleaned = normalizeMarkdownLinkDestination(cleaned);
+
+  let rawPath: string;
+  let rawHash: string;
+  if (cleaned.toLowerCase().startsWith("file:")) {
+    const fileUrl = parseFileUrlHref(cleaned);
+    if (!fileUrl) return false;
+    rawPath = fileUrl.path;
+    rawHash = fileUrl.hash;
+  } else {
+    const split = splitMarkdownLinkSearchAndHash(cleaned);
+    rawPath = split.path;
+    rawHash = split.hash;
+  }
+  const decodedHash = safeDecodeURIComponent(rawHash.trim());
+  if (decodedHash.length > 0 && !/^#L\d+(?:C\d+|-L?\d+)?$/i.test(decodedHash)) {
+    return false;
+  }
+  const decodedPath = stripSlashPrefixedWindowsDrive(safeDecodeURIComponent(rawPath.trim()));
+  const labelPosition = splitFilePathPosition(decodedPath, decodedHash);
   if (
     (labelPosition.line !== undefined && labelPosition.line !== destination.line) ||
     (labelPosition.column !== undefined && labelPosition.column !== destination.column) ||
@@ -298,10 +323,17 @@ export function isMarkdownFileLinkLabel(label: string, href: string): boolean {
   ) {
     return false;
   }
+  const normalize = (path: string) =>
+    path
+      .replaceAll("\\", "/")
+      .replace(/^(?:\.\/)+/, "")
+      .replace(/\/+$/, "");
   let labelPath = normalize(labelPosition.path);
   let destinationPath = normalize(destination.path);
-  if (labelPath.length === 0) return true;
-  if (isWindowsAbsolutePath(destination.path)) {
+  if (labelPath.length === 0) {
+    return cleaned.length === 0 || labelPosition.line !== undefined;
+  }
+  if (isWindowsAbsolutePath(destination.path) || isWindowsAbsolutePath(labelPosition.path)) {
     labelPath = labelPath.toLowerCase();
     destinationPath = destinationPath.toLowerCase();
   }
@@ -556,4 +588,295 @@ export function absoluteFilePathMatches(text: string): Array<{ index: number; pa
     paths.push({ index: match.index + match[1]!.length, path });
   }
   return paths;
+}
+
+export interface HastFileDedupeNode {
+  type?: string;
+  tagName?: string;
+  value?: string;
+  properties?: Record<string, unknown>;
+  children?: HastFileDedupeNode[];
+  position?: unknown;
+}
+
+interface ClassifiedHastFileNode {
+  readonly kind: "chip" | "bare-code";
+  readonly tag: "a" | "code";
+  readonly rawTarget: string;
+  readonly resolvedTarget: string | null;
+  readonly node: HastFileDedupeNode;
+}
+
+function plainTextFromHastNode(node: HastFileDedupeNode): string {
+  if (node.type === "text") return node.value ?? "";
+  if (!node.children) return "";
+  let out = "";
+  for (const child of node.children) out += plainTextFromHastNode(child);
+  return out;
+}
+
+function hastSubtreeContainsMedia(node: HastFileDedupeNode): boolean {
+  if (node.tagName === "img" || node.tagName === "video") return true;
+  return node.children?.some(hastSubtreeContainsMedia) ?? false;
+}
+
+function resolveHastInlineCodeBaseDir(
+  candidate: string,
+  cwd: string | undefined,
+  baseDir: string | undefined,
+): string | undefined {
+  if (!cwd || !baseDir || !isRelativeFilePath(candidate)) return baseDir;
+  if (/^(?:~|\.{1,2})\//.test(candidate)) return baseDir;
+  if (!splitFilePathPosition(candidate).path.includes("/")) return baseDir;
+  return workspaceRelativeFilePath(baseDir, cwd) !== null ? cwd : baseDir;
+}
+
+function classifyHastFileNode(
+  node: HastFileDedupeNode,
+  cwd: string | undefined,
+  baseDir: string | undefined,
+): ClassifiedHastFileNode | null {
+  if (
+    node.type === "element" &&
+    node.tagName === "a" &&
+    typeof node.properties?.href === "string" &&
+    !hastSubtreeContainsMedia(node)
+  ) {
+    const href = node.properties.href;
+    const resolvedTarget = resolveMarkdownFileLinkTarget(href, cwd, baseDir);
+    if (!resolvedTarget) return null;
+    if (!isMarkdownFileLinkLabel(plainTextFromHastNode(node), href)) return null;
+    return {
+      kind: "chip",
+      tag: "a",
+      rawTarget: href,
+      resolvedTarget,
+      node,
+    };
+  }
+  if (
+    node.type === "element" &&
+    node.tagName === "code" &&
+    node.properties?.dataInlineCode !== undefined
+  ) {
+    const codeText = plainTextFromHastNode(node).trim();
+    const candidate = inlineCodeFilePathCandidate(codeText);
+    if (candidate !== null) {
+      const resolvedTarget = resolveMarkdownFileLinkTarget(
+        candidate,
+        cwd,
+        resolveHastInlineCodeBaseDir(candidate, cwd, baseDir),
+      );
+      if (resolvedTarget !== null) {
+        return {
+          kind: "chip",
+          tag: "code",
+          rawTarget: candidate,
+          resolvedTarget,
+          node,
+        };
+      }
+    }
+    if (parseMarkdownFileLink(codeText) !== null) {
+      return {
+        kind: "bare-code",
+        tag: "code",
+        rawTarget: codeText,
+        resolvedTarget: null,
+        node,
+      };
+    }
+  }
+  return null;
+}
+
+function fileTargetSpecificityScore(rawTarget: string): number {
+  const unwrapped = normalizeMarkdownLinkDestination(rawTarget);
+  const parsed = parseMarkdownFileLink(unwrapped);
+  const tier =
+    /^file:/i.test(unwrapped) || (parsed !== null && isAbsolutePath(parsed.path))
+      ? 3_000
+      : parsed !== null && /[\\/]/.test(parsed.path)
+        ? 2_000
+        : 1_000;
+  const segments = parsed ? parsed.path.replaceAll("\\", "/").split("/").filter(Boolean).length : 0;
+  return tier + segments;
+}
+
+function pickPreferredHastChip(
+  left: ClassifiedHastFileNode,
+  right: ClassifiedHastFileNode,
+): HastFileDedupeNode {
+  if (left.kind !== "chip") return right.node;
+  if (right.kind !== "chip") return left.node;
+  const leftScore = fileTargetSpecificityScore(left.rawTarget);
+  const rightScore = fileTargetSpecificityScore(right.rawTarget);
+  if (left.tag === "a" && right.tag === "code") {
+    return rightScore > leftScore
+      ? {
+          ...left.node,
+          properties: { ...left.node.properties, href: right.rawTarget },
+          position: undefined,
+        }
+      : left.node;
+  }
+  if (right.tag === "a" && left.tag === "code") {
+    return leftScore > rightScore
+      ? {
+          ...right.node,
+          properties: { ...right.node.properties, href: left.rawTarget },
+          position: undefined,
+        }
+      : right.node;
+  }
+  return rightScore > leftScore ? right.node : left.node;
+}
+
+const INFIX_DUPLICATE_SEPARATOR_PATTERN = /^(?: [\u2014-] |: |, )$/;
+const TRAILING_PLAIN_FILE_PAREN_PATTERN = /(^|[\s([{'"“‘])([^\s()[\]{}'"“”‘’]+)\s+\($/;
+
+export function dedupeHastAdjacentFileReferences(
+  tree: HastFileDedupeNode,
+  cwd?: string,
+  baseDir: string | undefined = cwd,
+): void {
+  const resolvedPaths: string[] = [];
+  const collectPaths = (node: HastFileDedupeNode) => {
+    if (node.tagName === "pre") return;
+    const classified = classifyHastFileNode(node, cwd, baseDir);
+    if (classified?.kind === "chip" && classified.resolvedTarget !== null) {
+      resolvedPaths.push(splitFilePathPosition(classified.resolvedTarget).path);
+      return;
+    }
+    if (node.tagName === "a" || node.tagName === "code" || !node.children) return;
+    for (const child of node.children) collectPaths(child);
+  };
+  collectPaths(tree);
+  const parentSuffixByPath = buildFileLinkParentSuffixByPath(resolvedPaths);
+  const isDisambiguatedBareMismatch = (bareTarget: string, resolvedChipTarget: string): boolean => {
+    if (/[\\/]/.test(bareTarget)) return false;
+    const chipPath = splitFilePathPosition(resolvedChipTarget).path.replaceAll("\\", "/");
+    return parentSuffixByPath.has(chipPath);
+  };
+
+  const visit = (node: HastFileDedupeNode): void => {
+    if (
+      node.tagName === "pre" ||
+      node.tagName === "code" ||
+      node.tagName === "a" ||
+      !node.children
+    ) {
+      return;
+    }
+    for (const child of node.children) visit(child);
+
+    const merged: HastFileDedupeNode[] = [];
+    for (const child of node.children) {
+      const prev = merged.at(-1);
+      if (child.type === "text" && prev?.type === "text") {
+        merged[merged.length - 1] = {
+          ...prev,
+          value: `${prev.value ?? ""}${child.value ?? ""}`,
+        };
+      } else {
+        merged.push(child);
+      }
+    }
+
+    const out: HastFileDedupeNode[] = [];
+    let index = 0;
+    while (index < merged.length) {
+      const current = merged[index]!;
+      const left = classifyHastFileNode(current, cwd, baseDir);
+      if (left !== null && index + 2 < merged.length) {
+        const sepNode = merged[index + 1];
+        const rightNode = merged[index + 2];
+        const right = rightNode ? classifyHastFileNode(rightNode, cwd, baseDir) : null;
+        if (
+          sepNode?.type === "text" &&
+          right !== null &&
+          (left.kind === "chip" || right.kind === "chip")
+        ) {
+          const disambiguated =
+            (left.kind === "bare-code" &&
+              right.resolvedTarget !== null &&
+              isDisambiguatedBareMismatch(left.rawTarget, right.resolvedTarget)) ||
+            (right.kind === "bare-code" &&
+              left.resolvedTarget !== null &&
+              isDisambiguatedBareMismatch(right.rawTarget, left.resolvedTarget));
+          if (
+            !disambiguated &&
+            areEquivalentShortenedFileTargets(left.rawTarget, right.rawTarget, baseDir ?? cwd)
+          ) {
+            const sepText = sepNode.value ?? "";
+            if (
+              (sepText === " (" || sepText === "(") &&
+              merged[index + 3]?.type === "text" &&
+              (merged[index + 3]?.value ?? "").startsWith(")")
+            ) {
+              out.push(pickPreferredHastChip(left, right));
+              const afterNode = merged[index + 3]!;
+              const afterRest = (afterNode.value ?? "").slice(1);
+              if (afterRest.length > 0) {
+                merged[index + 3] = { ...afterNode, value: afterRest };
+                index += 3;
+              } else {
+                index += 4;
+              }
+              continue;
+            }
+            if (INFIX_DUPLICATE_SEPARATOR_PATTERN.test(sepText)) {
+              out.push(pickPreferredHastChip(left, right));
+              index += 3;
+              continue;
+            }
+          }
+        }
+      }
+
+      if (current.type === "text" && index + 2 < merged.length) {
+        const rightNode = merged[index + 1];
+        const afterNode = merged[index + 2];
+        const right = rightNode ? classifyHastFileNode(rightNode, cwd, baseDir) : null;
+        if (
+          right?.kind === "chip" &&
+          right.resolvedTarget !== null &&
+          afterNode?.type === "text" &&
+          (afterNode.value ?? "").startsWith(")")
+        ) {
+          const rawText = current.value ?? "";
+          const match = TRAILING_PLAIN_FILE_PAREN_PATTERN.exec(rawText);
+          const leading = match?.[1] ?? "";
+          const token = match?.[2] ?? "";
+          if (
+            match &&
+            parseMarkdownFileLink(token) !== null &&
+            !isDisambiguatedBareMismatch(token, right.resolvedTarget) &&
+            areEquivalentShortenedFileTargets(token, right.rawTarget, baseDir ?? cwd)
+          ) {
+            const prefixText = rawText.slice(0, match.index + leading.length);
+            if (prefixText.length > 0) {
+              out.push({ ...current, value: prefixText });
+            }
+            out.push(right.node);
+            const afterRest = (afterNode.value ?? "").slice(1);
+            if (afterRest.length > 0) {
+              merged[index + 2] = { ...afterNode, value: afterRest };
+              index += 2;
+            } else {
+              index += 3;
+            }
+            continue;
+          }
+        }
+      }
+
+      out.push(current);
+      index += 1;
+    }
+
+    node.children = out;
+  };
+
+  visit(tree);
 }

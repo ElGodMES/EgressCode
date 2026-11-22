@@ -3,10 +3,15 @@ import { expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  MessageId,
+  NodeId,
   OrchestratorMcpFailure,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   type ServerSettings as ServerSettingsModel,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
 } from "@egresscode/contracts";
@@ -31,14 +36,16 @@ import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementSer
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
+import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import {
   LessonMutationGate,
   LessonMutationQueue,
   lessonIdForText,
   normalizeLessonText,
+  parseLessonsDocument,
   type LessonEntry,
 } from "./handlers.ts";
 import * as LessonHandlers from "./handlers.ts";
@@ -49,7 +56,8 @@ const parentThreadId = ThreadId.make("thread:lesson-parent");
 const childThreadId = ThreadId.make("thread:lesson-child");
 const projectId = ProjectId.make("project:lesson");
 const PINNED_TIME = Date.UTC(2026, 10, 18, 18, 0, 0);
-const PINNED_ISO = DateTime.formatIso(DateTime.makeUnsafe(PINNED_TIME));
+const PINNED_UTC = DateTime.makeUnsafe(PINNED_TIME);
+const PINNED_ISO = DateTime.formatIso(PINNED_UTC);
 
 const notGit = (
   _input: VcsProcess.VcsProcessInput,
@@ -93,6 +101,8 @@ const makeLayer = (input: {
   readonly mutationGate?: Effect.Effect<void>;
   readonly mutationQueue?: Effect.Effect<void>;
   readonly onGetThreadShell?: (id: ThreadId) => void;
+  readonly subagents?: ReadonlyArray<OrchestrationV2Subagent>;
+  readonly messages?: ReadonlyArray<OrchestrationV2ConversationMessage>;
 }) => {
   const shells = input.shells ?? {
     [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
@@ -106,6 +116,36 @@ const makeLayer = (input: {
       },
     },
   };
+  const defaultSubagents: ReadonlyArray<OrchestrationV2Subagent> = Object.values(shells).flatMap(
+    (shell, index) =>
+      shell.lineage.relationshipToParent === "subagent" && shell.lineage.parentThreadId !== null
+        ? [
+            {
+              id: `subagent:${shell.id}:${index}` as OrchestrationV2Subagent["id"],
+              threadId: shell.lineage.parentThreadId,
+              runId: null,
+              parentNodeId:
+                `node:${shell.lineage.parentThreadId}` as OrchestrationV2Subagent["parentNodeId"],
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: "codex" as OrchestrationV2Subagent["driver"],
+              providerInstanceId: shell.providerInstanceId,
+              providerThreadId: null,
+              childThreadId: shell.id,
+              nativeTaskRef: null,
+              prompt: "Act as the implementation sub-agent for this task.\nImplement.",
+              title: null,
+              model: null,
+              status: "running",
+              result: null,
+              startedAt: null,
+              completedAt: null,
+              updatedAt: shell.updatedAt,
+            },
+          ]
+        : [],
+  );
+  const subagentRecords = input.subagents ?? defaultSubagents;
   const baseServices = Layer.mergeAll(
     NodeServices.layer,
     Layer.succeed(VcsProcess.VcsProcess, VcsProcess.VcsProcess.of({ run: notGit })),
@@ -118,6 +158,18 @@ const makeLayer = (input: {
         input.onGetThreadShell?.(id);
         return Effect.succeed(shells[id] ?? null);
       }) as never,
+      getThreadRecords: (id, _fields, filter) =>
+        Effect.succeed({
+          ...idleThreadProjection(shells[id] ?? liveThreadShell(id)),
+          messages: input.messages?.filter((message) => message.threadId === id) ?? [],
+          subagents: subagentRecords.filter(
+            (task) =>
+              task.threadId === id &&
+              task.childThreadId !== null &&
+              (filter?.subagentChildThreadIds === undefined ||
+                filter.subagentChildThreadIds.includes(task.childThreadId)),
+          ),
+        }),
       getProjectThreadRecords: () =>
         Effect.succeed({
           thread: shells[parentThreadId] ?? null,
@@ -210,6 +262,292 @@ const callWithFailure = (name: ToolName, params: Record<string, unknown>) =>
   );
 
 const pinClock = TestClock.adjust(Duration.millis(PINNED_TIME));
+
+it.effect("parses all migrated workspace lessons with valid metadata", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const filename = yield* path.fromFileUrl(
+      new URL("../../../../../../.agents/lessons.md", import.meta.url),
+    );
+    const { lessons } = parseLessonsDocument(yield* fs.readFileString(filename));
+    const knownIds = `
+      57fb6154 7f0183fc 7d479ce6 0ae33e53 84e72bc7 985e454d 34fabf93 4e587da7
+      2dd281b3 087cb3bd 63998047 f8ef001d e9296071 61c42511 ccbd7a0c 9004d8d5
+      81144f65 0f92a074 ae2ac690 5b395886 8f64d271 ba64ea56 01294209 bad49a46
+      c5ff6928 176500c5 c4cf14f7 1af6f07e 6165c98b a271aebf 63f97d14 9d140095
+      d3cc5005 904efc31 2dba29e8 aa2a8a89 24e8a4d7 8ad7ac21 1e69471b ada27253
+      7091cf9d 3a06373b 992fb2ff 4ad5cb69 82fae05a 6bf6ed15 ebfc935e 93ac1098
+      386c959e e8cc7e45 1588e914 8ebdd6a5 b3829a37 a508e325 66ecd2e0 50037c87
+      8dbf109c 5bd671d9
+    `
+      .trim()
+      .split(/\s+/);
+    expect(lessons.length).toBeGreaterThanOrEqual(58);
+    expect(lessons.map(({ entry }) => entry.id)).toEqual(expect.arrayContaining(knownIds));
+    const byId = new Map(lessons.map(({ entry }) => [entry.id, entry]));
+    for (const id of knownIds) {
+      const entry = byId.get(id);
+      expect(entry, `missing migrated lesson ${id}`).toBeDefined();
+      expect(["high", "medium", "low"]).toContain(entry?.severity);
+      expect(entry?.roles?.length).toBeGreaterThan(0);
+    }
+    for (const { entry } of lessons) {
+      if (entry.severity !== undefined) {
+        expect(["high", "medium", "low"]).toContain(entry.severity);
+      }
+      if (entry.roles !== undefined) {
+        expect(entry.roles.length).toBeGreaterThan(0);
+      }
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it("advertises lesson roles and severities as strings and hides the all alias", () => {
+  expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_read).properties).toMatchObject({
+    role: {
+      type: "string",
+      enum: ["orchestrator", "planner", "coder", "reviewer", "designer", "inspector"],
+    },
+    includeAll: { type: "boolean" },
+  });
+  expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_read).properties).not.toHaveProperty(
+    "all",
+  );
+  expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_add).properties).toMatchObject({
+    severity: { type: "string", enum: ["high", "medium", "low"] },
+  });
+});
+
+it.effect("merges scoped lesson metadata and searches by ID, path, role, and severity", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-tags-" });
+      const root = yield* fs.realPath(workspaceRoot);
+      yield* pinClock;
+      yield* Effect.gen(function* () {
+        const text = "Keep the first lesson bullet byte-for-byte.";
+        const first = yield* call("ec_lesson_add", {
+          text,
+          roles: ["reviewer", "coder", "reviewer"],
+          paths: [" apps\\server\\**\\*.ts ", "apps/server/**/*.ts", "docs/-->.md"],
+          severity: "high",
+        });
+        yield* TestClock.adjust(Duration.minutes(1));
+        const duplicate = yield* call("ec_lesson_add", {
+          text,
+          roles: ["planner", "coder"],
+          paths: ["packages/shared"],
+          severity: "low",
+        });
+        const entry = duplicate?.lesson as LessonEntry;
+        expect(first?.deduplicated).toBe(false);
+        expect(duplicate?.deduplicated).toBe(true);
+        expect(entry).toMatchObject({
+          id: lessonIdForText(text),
+          roles: ["planner", "coder", "reviewer"],
+          paths: ["apps/server/**/*.ts", "docs/-->.md", "packages/shared"],
+          severity: "high",
+          occurrences: 2,
+        });
+        expect(entry.updatedAt).not.toBe((first!.lesson as LessonEntry).updatedAt);
+        const raw = yield* fs.readFileString(path.join(root, ".agents", "lessons.md"));
+        expect(raw).toContain(String.raw`docs/\u002d\u002d\u003e.md`);
+        expect(raw.match(/-->/g)).toHaveLength(1);
+        expect(
+          (yield* call("ec_lesson_search", {
+            query: "SERVER/",
+            paths: ["apps/server/src/tool.ts"],
+            role: "coder",
+            severity: "high",
+          }))?.lessons,
+        ).toEqual([entry]);
+        expect(
+          (yield* call("ec_lesson_search", {
+            query: entry.id.toUpperCase(),
+            paths: ["apps/server"],
+          }))?.lessons,
+        ).toEqual([entry]);
+        expect(
+          (yield* call("ec_lesson_search", {
+            query: entry.id,
+            paths: ["apps/server-other/tool.ts"],
+          }))?.lessons,
+        ).toEqual([]);
+        expect(
+          (yield* call("ec_lesson_search", {
+            query: entry.id,
+            paths: ["apps/server/src/tool.js"],
+          }))?.lessons,
+        ).toEqual([]);
+        expect(
+          (yield* call("ec_lesson_search", {
+            query: entry.id,
+            paths: ["apps/server/tool.ts"],
+          }))?.lessons,
+        ).toEqual([entry]);
+        expect(
+          (yield* call("ec_lesson_search", { query: entry.id, role: "designer" }))?.lessons,
+        ).toEqual([]);
+        expect(
+          (yield* call("ec_lesson_search", { query: entry.id, severity: "low" }))?.lessons,
+        ).toEqual([]);
+        expect(
+          (yield* callWithFailure("ec_lesson_add", { text, paths: ["../elsewhere"] }))?.code,
+        ).toBe("invalid_request");
+        expect(
+          (yield* callWithFailure("ec_lesson_add", { text, paths: ["docs/multiline\nname"] }))
+            ?.code,
+        ).toBe("invalid_request");
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: root })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "reads scoped lessons for a delegate or team lead and keeps applicable traps under the cap",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-role-" });
+        const root = yield* fs.realPath(workspaceRoot);
+        const taskId = NodeId.make("task:lesson-coder");
+        const task: OrchestrationV2Subagent = {
+          id: taskId,
+          threadId: parentThreadId,
+          runId: null,
+          parentNodeId: taskId,
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerThreadId: null,
+          childThreadId,
+          nativeTaskRef: null,
+          prompt: "Act as the implementation sub-agent for this task.",
+          title: null,
+          model: null,
+          status: "running",
+          result: null,
+          startedAt: null,
+          completedAt: null,
+          updatedAt: PINNED_UTC,
+        };
+        const opening: OrchestrationV2ConversationMessage = {
+          id: MessageId.make("lesson-lead-opening"),
+          threadId: parentThreadId,
+          runId: null,
+          nodeId: null,
+          role: "user",
+          createdBy: "user",
+          creationSource: "web",
+          text: "You are leading an agent team.",
+          attachments: [],
+          streaming: false,
+          createdAt: PINNED_UTC,
+          updatedAt: PINNED_UTC,
+        };
+        const doc = [
+          "## 2026-11-18",
+          "- 00000001 Old high severity global trap.",
+          '  <!-- ec_lesson: {"severity":"high","roles":["coder"]} -->',
+          "- 00000002 Old high severity matching trap.",
+          '  <!-- ec_lesson: {"severity":"high","roles":["coder"],"paths":["apps/server/**/*.ts"]} -->',
+          "## 2026-11-22",
+          "- 00000003 New matching medium entry.",
+          '  <!-- ec_lesson: {"roles":["coder"],"paths":["apps/server"]} -->',
+          "- 00000004 Unrelated high severity path.",
+          '  <!-- ec_lesson: {"severity":"high","roles":["coder"],"paths":["apps/mobile"]} -->',
+          "- 00000005 Lead-only trap.",
+          '  <!-- ec_lesson: {"severity":"high","roles":["orchestrator"]} -->',
+          "- 00000006 Legacy untagged guidance.",
+        ].join("\n");
+        yield* fs.makeDirectory(path.join(root, ".agents"), { recursive: true });
+        yield* fs.writeFileString(path.join(root, ".agents", "lessons.md"), doc);
+        const ids = (response: Record<string, unknown> | undefined) =>
+          (response!.lessons as Array<{ id: string }>).map(({ id }) => id);
+        yield* Effect.gen(function* () {
+          const pathScope = { paths: ["apps\\server\\src\\main.ts"] };
+          const ranked = yield* call("ec_lesson_read", { ...pathScope, limit: 3 });
+          expect(ids(ranked).sort()).toEqual(["00000001", "00000002", "00000003"]);
+          const one = yield* call("ec_lesson_read", { ...pathScope, limit: 1 });
+          expect(ids(one)).toEqual(["00000002"]);
+          const budget = Buffer.byteLength(JSON.stringify(one?.lessons), "utf8");
+          expect(ids(yield* call("ec_lesson_read", { ...pathScope, maxBytes: budget }))).toEqual(
+            ids(one),
+          );
+          expect(ids(yield* call("ec_lesson_read", { role: "orchestrator" })).sort()).toEqual([
+            "00000005",
+            "00000006",
+          ]);
+          expect(ids(yield* call("ec_lesson_read", { includeAll: true })).sort()).toEqual(
+            ids(yield* call("ec_lesson_read", { all: true })).sort(),
+          );
+          expect(ids(yield* call("ec_lesson_read", { all: true }))).toHaveLength(6);
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: childThreadId,
+              subagent: true,
+              workspaceRoot: root,
+              subagents: [task],
+            }),
+          ),
+        );
+        expect(
+          ids(
+            yield* call("ec_lesson_read", {}).pipe(
+              Effect.provide(
+                makeLayer({ callerId: parentThreadId, workspaceRoot: root, messages: [opening] }),
+              ),
+            ),
+          ).sort(),
+        ).toEqual(["00000005", "00000006"]);
+        expect(
+          ids(
+            yield* call("ec_lesson_read", {}).pipe(
+              Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: root })),
+            ),
+          ),
+        ).toHaveLength(6);
+
+        const oversizedRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-lesson-oversized-",
+        });
+        const realOversizedRoot = yield* fs.realPath(oversizedRoot);
+        yield* fs.makeDirectory(path.join(realOversizedRoot, ".agents"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(realOversizedRoot, ".agents", "lessons.md"),
+          [
+            "## 2026-11-22",
+            `- 00000099 ${"Oversized path-matched trap ".repeat(20).trim()}.`,
+            '  <!-- ec_lesson: {"severity":"high","roles":["coder"],"paths":["apps/server/**/*.ts"]} -->',
+            "- 00000098 Compact high severity fallback trap.",
+            '  <!-- ec_lesson: {"severity":"high","roles":["coder"]} -->',
+          ].join("\n"),
+        );
+        const edgeRes = yield* call("ec_lesson_read", {
+          paths: ["apps/server/src/main.ts"],
+          maxBytes: 256,
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: childThreadId,
+              subagent: true,
+              workspaceRoot: realOversizedRoot,
+              subagents: [task],
+            }),
+          ),
+        );
+        expect(ids(edgeRes)).toEqual(["00000098"]);
+        expect(edgeRes?.truncated).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.effect(
   "ec_lesson_read on a missing file returns empty lessons and does not create .agents",

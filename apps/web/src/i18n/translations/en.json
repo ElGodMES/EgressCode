@@ -11444,5 +11444,22 @@
   "71ebf2ed865b258e": "{status, select, inProgress {Merging a pull request} completed {Merged a pull request} failed {Failed to merge a pull request} declined {Declined to merge a pull request} stopped {Stopped merging a pull request} other {Merging a pull request}}",
   "9e7150a1d7bc1033": "{status, select, inProgress {Merging {changeRequest} #{number}} completed {Merged {changeRequest} #{number}} failed {Failed to merge {changeRequest} #{number}} declined {Declined to merge {changeRequest} #{number}} stopped {Stopped merging {changeRequest} #{number}} other {Merging {changeRequest} #{number}}}",
   "60bb2086b5154f2d": "{status, select, inProgress {Reading CI logs} completed {Read CI logs} failed {Failed to read CI logs} declined {Declined to read CI logs} stopped {Stopped reading CI logs} other {Reading CI logs}}",
-  "880dacab4c72ea38": "{status, select, inProgress {Re-running CI} completed {Re-ran CI} failed {Failed to re-run CI} declined {Declined to re-run CI} stopped {Stopped re-running CI} other {Re-running CI}}"
+  "880dacab4c72ea38": "{status, select, inProgress {Re-running CI} completed {Re-ran CI} failed {Failed to re-run CI} declined {Declined to re-run CI} stopped {Stopped re-running CI} other {Re-running CI}}",
+  "0385d2931027883e": "Copying conversation…",
+  "30beca8498d2f8a3": "Exporting conversation…",
+  "06486388fe60e0af": "Clipboard API is unavailable while copying conversation Markdown.",
+  "dc015de6a1daa59e": "Failed to copy conversation Markdown to the clipboard.",
+  "420a4f40fd25aefc": "Copied Markdown to clipboard",
+  "c7617459744ad3e7": "Exported conversation",
+  "431e8803c1a9e1d2": "Download .md",
+  "3dd82372b9977eb0": "Failed to copy conversation",
+  "b0569e0e9344c50b": "Failed to export conversation",
+  "3621fdf7bea507ee": "Exporting…",
+  "619dc9f426b4063f": "Export conversation",
+  "6e0178409e00a616": "Export as Markdown (.md)",
+  "18739122d4707c9c": "Export as JSON (.json)",
+  "26cd7480f17cebfa": "Copy Markdown",
+  "ddaabd3d61758379": "Export conversation as Markdown",
+  "44917d08043bbede": "Export conversation as JSON",
+  "39fad50a2819a36f": "Copy conversation as Markdown"
 }

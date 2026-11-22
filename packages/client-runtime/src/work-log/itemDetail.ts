@@ -1,6 +1,7 @@
 import type { AssetResource, OrchestrationV2TurnItem } from "@egresscode/contracts";
 import { commandItemOutput } from "@egresscode/shared/commandOutput";
 import { MCP_APP_OUTPUT_KEY } from "@egresscode/shared/mcpApp";
+import { unwrapMcpWrapperToolCall } from "@egresscode/shared/t3McpToolPresentation";
 import {
   mcpToolResultOutput,
   toolOutputImageBlocks,
@@ -134,6 +135,8 @@ function formatToolValue(
 export function toolCallLines(input: {
   readonly command?: string | undefined;
   readonly args?: unknown;
+  readonly toolName?: string | null | undefined;
+  readonly title?: string | null | undefined;
 }): {
   readonly command: string | null;
   readonly args: ReadonlyArray<readonly [string, string]> | null;
@@ -143,7 +146,7 @@ export function toolCallLines(input: {
     const command = input.command.trim();
     return { command: command || null, args: null, argsText: null };
   }
-  const args = input.args;
+  const args = unwrapMcpWrapperToolCall(input)?.argumentsRecord ?? input.args;
   if (isRecord(args) && !isSummarizedValue(args)) {
     const entries = Object.entries(args).flatMap(
       ([key, value]): Array<readonly [string, string]> => {
@@ -281,7 +284,9 @@ export function turnItemHasDetail(item: OrchestrationV2TurnItem): boolean {
     case "dynamic_tool":
       return (
         item.outputOmitted === true ||
-        toolCallHasLines(toolCallLines({ args: item.input })) ||
+        toolCallHasLines(
+          toolCallLines({ args: item.input, toolName: item.toolName, title: item.title }),
+        ) ||
         dynamicToolOutputText(item) !== null
       );
     case "approval_request":

@@ -32,8 +32,13 @@ describe("summarizeEcToolCalls", () => {
       summarizeEcToolCalls("thread-send", [
         completed({ toolName: "ec_thread_send", args: { threadId: "input-thread" } }),
         completed({ threadId: "input-thread" }),
+        completed({
+          ServerName: "eccode",
+          ToolName: "ec_thread_send",
+          Arguments: { threadId: "input-thread" },
+        }),
       ]).label,
-    ).toBe("Sent 2 messages to 1 thread");
+    ).toBe("Sent 3 messages to 1 thread");
   });
 
   it("counts the pull requests batch link and unlink calls changed", () => {

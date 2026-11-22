@@ -18,6 +18,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@egresscode/client-runtime/state/runtime";
+import { resolveEffectiveNextTurnModelSelection } from "@egresscode/client-runtime/handoff";
 import { readLocalApi } from "../../localApi";
 import {
   getUploadedAttachments,
@@ -411,11 +412,52 @@ export function resolveDefaultInspectorSelection(
   return null;
 }
 
-/**
- * Team send: the orchestrator's model gets the roster and delegates via
- * `delegate_task` instead of independent fan-out threads. Null when no
- * orchestrator is assigned or its provider cannot take the send.
- */
+export interface TeamSendOverride {
+  readonly sendToTeam: boolean;
+  readonly sendWithoutTeam: boolean;
+}
+
+const DEFAULT_TEAM_SEND_OVERRIDE: TeamSendOverride = {
+  sendToTeam: false,
+  sendWithoutTeam: false,
+};
+
+export function readTeamSendOverride(
+  overridesByRouteKey: Readonly<Record<string, TeamSendOverride>> | undefined,
+  routeKey: string,
+): TeamSendOverride {
+  return overridesByRouteKey?.[routeKey] ?? DEFAULT_TEAM_SEND_OVERRIDE;
+}
+
+export function applyTeamSendOverridePatch(
+  overridesByRouteKey: Readonly<Record<string, TeamSendOverride>>,
+  routeKey: string,
+  patch: Partial<TeamSendOverride>,
+): Readonly<Record<string, TeamSendOverride>> {
+  const previous = readTeamSendOverride(overridesByRouteKey, routeKey);
+  const next: TeamSendOverride = {
+    sendToTeam: patch.sendToTeam ?? previous.sendToTeam,
+    sendWithoutTeam: patch.sendWithoutTeam ?? previous.sendWithoutTeam,
+  };
+  if (
+    next.sendToTeam === previous.sendToTeam &&
+    next.sendWithoutTeam === previous.sendWithoutTeam
+  ) {
+    return overridesByRouteKey;
+  }
+  if (!next.sendToTeam && !next.sendWithoutTeam) {
+    if (!(routeKey in overridesByRouteKey)) {
+      return overridesByRouteKey;
+    }
+    const { [routeKey]: _removed, ...rest } = overridesByRouteKey;
+    return rest;
+  }
+  return {
+    ...overridesByRouteKey,
+    [routeKey]: next,
+  };
+}
+
 function providerCanLead(provider: ProviderInstanceEntry | undefined, model: string): boolean {
   return (
     !!provider?.enabled &&
@@ -423,6 +465,40 @@ function providerCanLead(provider: ProviderInstanceEntry | undefined, model: str
     provider.status === "ready" &&
     getAntigravitySendBlockReason(provider.snapshot, model) === null
   );
+}
+
+export function resolveRouteTeamPendingHandoffSelection(input: {
+  readonly overridesByRouteKey: Readonly<Record<string, TeamSendOverride>> | undefined;
+  readonly routeKey: string;
+  readonly selectedModelSelection: ModelSelection | null | undefined;
+  readonly isExistingTeam: boolean;
+  readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null | undefined;
+  readonly roleAssignments: AgentRoleAssignments | undefined;
+  readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
+}): ModelSelection | null {
+  const override = readTeamSendOverride(input.overridesByRouteKey, input.routeKey);
+  const canOptInTeamSend =
+    (override.sendToTeam &&
+      resolveTeamSelectionsFromRoleAssignments(input.roleAssignments).length >= 2) ||
+    ((input.multipleModelSelections?.length ?? 0) >= 2 &&
+      input.roleAssignments?.orchestrator !== undefined);
+  const orchestratorSelection = input.roleAssignments?.orchestrator;
+  const orchestratorProviderEntry = orchestratorSelection
+    ? input.providerInstanceEntries.find(
+        (entry) => entry.instanceId === orchestratorSelection.instanceId,
+      )
+    : undefined;
+  const orchestratorAvailable =
+    orchestratorSelection !== undefined &&
+    providerCanLead(orchestratorProviderEntry, orchestratorSelection.model);
+  return resolveEffectiveNextTurnModelSelection({
+    selectedModelSelection: input.selectedModelSelection,
+    isExistingTeam: input.isExistingTeam,
+    sendToTeam: canOptInTeamSend,
+    sendWithoutTeam: override.sendWithoutTeam,
+    roleAssignments: input.roleAssignments,
+    orchestratorAvailable,
+  });
 }
 
 export function buildAgentTeamSendPlan(input: {
@@ -588,26 +664,47 @@ export type AgentTeamSendResolution =
   | { readonly kind: "none" };
 
 /** Resolves agent-team send from `sendToTeam` / role roster; blocks when the plan cannot be built. */
-export function resolveAgentTeamSend(input: {
-  readonly sendToTeam: boolean;
-  readonly sendWithoutTeam: boolean;
-  readonly isExistingTeam: boolean;
-  readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null;
-  readonly roleAssignments: AgentRoleAssignments | undefined;
-  readonly roles?:
-    | ReadonlyArray<{ readonly id: string; readonly label: string; readonly prompt?: string }>
-    | undefined;
-  readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
-  readonly messageText: string;
-  readonly composerSelection?: ModelSelection | null | undefined;
-}): AgentTeamSendResolution {
-  const optedIn = input.sendToTeam && !input.isExistingTeam;
+export function resolveAgentTeamSend(
+  input: (
+    | {
+        readonly sendToTeam: boolean;
+        readonly sendWithoutTeam: boolean;
+        readonly overridesByRouteKey?: never;
+        readonly routeKey?: never;
+      }
+    | {
+        readonly overridesByRouteKey: Readonly<Record<string, TeamSendOverride>> | undefined;
+        readonly routeKey: string;
+        readonly sendToTeam?: never;
+        readonly sendWithoutTeam?: never;
+      }
+  ) & {
+    readonly isExistingTeam: boolean;
+    readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null;
+    readonly roleAssignments: AgentRoleAssignments | undefined;
+    readonly roles?:
+      | ReadonlyArray<{ readonly id: string; readonly label: string; readonly prompt?: string }>
+      | undefined;
+    readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
+    readonly messageText: string;
+    readonly composerSelection?: ModelSelection | null | undefined;
+  },
+): AgentTeamSendResolution {
+  const routeOverride =
+    input.routeKey !== undefined
+      ? readTeamSendOverride(input.overridesByRouteKey, input.routeKey)
+      : undefined;
+  const sendToTeam = routeOverride ? routeOverride.sendToTeam : (input.sendToTeam ?? false);
+  const sendWithoutTeam = routeOverride
+    ? routeOverride.sendWithoutTeam
+    : (input.sendWithoutTeam ?? false);
+  const optedIn = sendToTeam && !input.isExistingTeam;
   const teamSelections =
     optedIn || input.isExistingTeam
       ? resolveTeamSelectionsFromRoleAssignments(input.roleAssignments)
       : input.multipleModelSelections;
   const plan =
-    input.sendWithoutTeam ||
+    sendWithoutTeam ||
     teamSelections === null ||
     (!input.isExistingTeam && teamSelections.length < 2)
       ? null
@@ -626,7 +723,7 @@ export function resolveAgentTeamSend(input: {
   if (plan !== null && teamSelections !== null) {
     return { kind: "team", plan, selections: teamSelections };
   }
-  if (optedIn && !input.sendWithoutTeam) {
+  if (optedIn && !sendWithoutTeam) {
     const reason =
       agentTeamSendBlockReason({
         selections: teamSelections ?? [],

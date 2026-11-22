@@ -11444,5 +11444,22 @@
   "71ebf2ed865b258e": "{status, select, inProgress {풀 리퀘스트 병합 중} completed {풀 리퀘스트 병합함} failed {풀 리퀘스트 병합 실패} declined {풀 리퀘스트 병합 거부됨} stopped {풀 리퀘스트 병합 중지됨} other {풀 리퀘스트 병합 중}}",
   "9e7150a1d7bc1033": "{status, select, inProgress {{changeRequest} #{number} 병합 중} completed {{changeRequest} #{number} 병합함} failed {{changeRequest} #{number} 병합 실패} declined {{changeRequest} #{number} 병합 거부됨} stopped {{changeRequest} #{number} 병합 중지됨} other {{changeRequest} #{number} 병합 중}}",
   "60bb2086b5154f2d": "{status, select, inProgress {CI 로그 읽는 중} completed {CI 로그 읽음} failed {CI 로그 읽기 실패} declined {CI 로그 읽기 거부됨} stopped {CI 로그 읽기 중지됨} other {CI 로그 읽는 중}}",
-  "880dacab4c72ea38": "{status, select, inProgress {CI 재실행 중} completed {CI 재실행함} failed {CI 재실행 실패} declined {CI 재실행 거부됨} stopped {CI 재실행 중지됨} other {CI 재실행 중}}"
+  "880dacab4c72ea38": "{status, select, inProgress {CI 재실행 중} completed {CI 재실행함} failed {CI 재실행 실패} declined {CI 재실행 거부됨} stopped {CI 재실행 중지됨} other {CI 재실행 중}}",
+  "0385d2931027883e": "대화를 복사하는 중…",
+  "30beca8498d2f8a3": "대화를 내보내는 중…",
+  "06486388fe60e0af": "대화를 Markdown으로 복사하는 데 필요한 클립보드 API를 사용할 수 없습니다.",
+  "dc015de6a1daa59e": "대화를 Markdown으로 클립보드에 복사하지 못했습니다.",
+  "420a4f40fd25aefc": "Markdown을 클립보드에 복사했습니다",
+  "c7617459744ad3e7": "대화를 내보냈습니다",
+  "431e8803c1a9e1d2": ".md 다운로드",
+  "3dd82372b9977eb0": "대화를 복사하지 못했습니다",
+  "b0569e0e9344c50b": "대화를 내보내지 못했습니다",
+  "3621fdf7bea507ee": "내보내는 중…",
+  "619dc9f426b4063f": "대화 내보내기",
+  "6e0178409e00a616": "Markdown (.md)으로 내보내기",
+  "18739122d4707c9c": "JSON (.json)으로 내보내기",
+  "26cd7480f17cebfa": "Markdown 복사",
+  "ddaabd3d61758379": "대화를 Markdown으로 내보내기",
+  "44917d08043bbede": "대화를 JSON으로 내보내기",
+  "39fad50a2819a36f": "대화를 Markdown으로 복사"
 }

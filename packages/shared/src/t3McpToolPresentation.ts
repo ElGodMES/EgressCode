@@ -150,6 +150,64 @@ export function parseMcpQualifiedToolName(
   return isMcpToolIdentifier(tool) ? { server, tool, isEcServer: isEcMcpServerName(server) } : null;
 }
 
+const MCP_WRAPPER_NAME = /^(?:(?:Running |Run )?call_mcp_tool\??|mcp__.+__call_mcp_tool)$/i;
+const MCP_WRAPPER_KEYS = new Set([
+  "ServerName",
+  "ToolName",
+  "Arguments",
+  "toolSummary",
+  "toolAction",
+]);
+
+function plainRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function parseRecord(value: string): Record<string, unknown> | undefined {
+  if (!value.trimStart().startsWith("{")) return undefined;
+  try {
+    return plainRecord(JSON.parse(value));
+  } catch {
+    return undefined;
+  }
+}
+
+export function unwrapMcpWrapperToolCall(input: {
+  toolName?: string | null | undefined;
+  title?: string | null | undefined;
+  args?: unknown;
+}): { serverName: string; toolName: string; argumentsRecord: Record<string, unknown> } | undefined {
+  const name = input.toolName?.trim();
+  const title = input.title?.trim();
+  const identity = name && name !== "Tool" ? name : title;
+  if (identity && identity !== "Tool" && !MCP_WRAPPER_NAME.test(identity)) return undefined;
+  const args = plainRecord(input.args);
+  const serverName = typeof args?.ServerName === "string" ? args.ServerName.trim() : "";
+  const toolName = typeof args?.ToolName === "string" ? args.ToolName.trim() : "";
+  if (!serverName || !toolName) return undefined;
+  const argsValue = args?.Arguments;
+  const record =
+    (typeof argsValue === "string" ? parseRecord(argsValue) : plainRecord(argsValue)) ?? {};
+  const argumentsRecord = Object.keys(record).some((key) => MCP_WRAPPER_KEYS.has(key))
+    ? Object.fromEntries(Object.entries(record).filter(([key]) => !MCP_WRAPPER_KEYS.has(key)))
+    : record;
+  return { serverName, toolName, argumentsRecord };
+}
+
+export function unwrapMcpWrapperToolDetail(input: {
+  toolName?: string | null | undefined;
+  title?: string | null | undefined;
+  detail?: string | null | undefined;
+}): ReturnType<typeof unwrapMcpWrapperToolCall> {
+  const args = input.detail == null ? undefined : parseRecord(input.detail);
+  if (!args || Object.keys(args).some((key) => !MCP_WRAPPER_KEYS.has(key))) return undefined;
+  return unwrapMcpWrapperToolCall({ ...input, args });
+}
+
 const EC_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   link_pull_request: tool(
     ["Link", "Linking", "Linked", "a pull request"],

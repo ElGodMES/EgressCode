@@ -15,12 +15,36 @@ import {
   OrchestrationV2ThreadShellJson,
   OrchestrationV2SubagentJson,
   OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadScratchpadItem,
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
   OrchestrationV2UsageLimitChoice,
 } from "./orchestrationV2.ts";
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
+
+it("round-trips legacy and typed scratchpad items through the wire schema", () => {
+  const decode = Schema.decodeSync(OrchestrationV2ThreadScratchpadItem);
+  const encode = Schema.encodeSync(OrchestrationV2ThreadScratchpadItem);
+  const legacy = { id: "legacy", text: "Review", status: "completed", owner: "Reviewer" } as const;
+  const typed = {
+    id: "typed",
+    text: "Implement",
+    status: "in_progress",
+    root: "/repo",
+    files: ["src/index.ts"],
+    dependsOn: ["legacy"],
+    verifyCmd: "vp test run src/index.test.ts",
+    acceptanceCriteria: "First outcome\nSecond outcome",
+    baseSha: "refs/heads/main",
+  } as const;
+  expect(encode(decode(legacy))).toEqual(legacy);
+  expect(encode(decode({ ...typed, root: " /repo " }))).toEqual(typed);
+  expect(() => decode({ ...typed, dependsOn: ["legacy", " legacy "] })).toThrow();
+  expect(() => decode({ ...typed, files: [""] })).toThrow();
+  expect(() => decode({ ...typed, verifyCmd: "one\ntwo" })).toThrow();
+  expect(() => decode({ ...typed, baseSha: "a".repeat(129) })).toThrow();
+});
 
 const decodeOrchestrationV2TurnItemJson = Schema.decodeUnknownSync(OrchestrationV2TurnItemJson);
 const encodeOrchestrationV2TurnItemJson = Schema.encodeSync(OrchestrationV2TurnItemJson);

@@ -2,25 +2,32 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
 import {
+  ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS,
+  ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
   OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpThreadWaitResult,
-} from "./orchestratorMcp.ts";
+} from "./index.ts";
 
-const decodeDelegateTaskInput = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskInput);
+const decodeDelegateTaskInput = Schema.decodeSync(OrchestratorMcpDelegateTaskInput);
+const decodeUnknownDelegateTaskInput = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskInput);
 const decodeDelegateTaskResult = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
 const decodeThreadWaitResult = Schema.decodeUnknownSync(OrchestratorMcpThreadWaitResult);
 
 describe("orchestrator MCP contracts", () => {
   it("decodes cross-provider delegated task requests and durable results", () => {
+    expect(ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS).toBe(120_000);
+    expect(ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS).toBe(300_000);
+
     const request = decodeDelegateTaskInput({
       task: "Inspect the workspace and report the result.",
       target: {
         providerInstanceId: "claudeAgent",
         model: "claude-sonnet-4-6",
       },
+      role: "inspector",
       mode: "wait",
-      timeoutMs: 5_000,
+      timeoutMs: ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
       clientRequestId: "delegate-1",
       runtimeMode: "inherit",
       interactionMode: "inherit",
@@ -47,6 +54,17 @@ describe("orchestrator MCP contracts", () => {
     });
 
     expect(request.target?.providerInstanceId).toBe("claudeAgent");
+    expect(request.timeoutMs).toBe(300_000);
+    expect(decodeUnknownDelegateTaskInput({ task: "Plan the work.", role: "planner" }).role).toBe(
+      "planner",
+    );
+    expect(() =>
+      decodeUnknownDelegateTaskInput({
+        task: "Inspect the workspace and report the result.",
+        mode: "wait",
+        timeoutMs: Number.POSITIVE_INFINITY,
+      }),
+    ).toThrow();
     expect(result.status).toBe("completed");
     expect(result.summary).toBe("Workspace inspected.");
     expect(result.pendingApproval).toBeNull();

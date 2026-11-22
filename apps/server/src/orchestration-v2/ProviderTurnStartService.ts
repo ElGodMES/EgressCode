@@ -1460,7 +1460,21 @@ export const layer: Layer.Layer<
                 importedNativeSession,
               }),
         );
-        if (resumed._tag === "Success") {
+        const previousRun = projection.runs.findLast(
+          (candidate) =>
+            candidate.providerThreadId === providerThread.id &&
+            candidate.ordinal < run.ordinal &&
+            candidate.startedAt !== null,
+        );
+        const rotatedThread =
+          resumed._tag === "Success" &&
+          providerThread.nativeThreadRef?.nativeId != null &&
+          resumed.success.nativeThreadRef?.nativeId != null &&
+          resumed.success.nativeThreadRef.nativeId !== providerThread.nativeThreadRef.nativeId &&
+          previousRun !== undefined
+            ? resumed.success
+            : undefined;
+        if (resumed._tag === "Success" && rotatedThread === undefined) {
           const context = handoffContextForThread(resumed.success);
           context.budget = yield* Effect.cached(context.budget);
           resumedHandoffContext = context;
@@ -1532,33 +1546,36 @@ export const layer: Layer.Layer<
             ? "uncertain_history_delivery"
             : nativeSessionLacksKeptTurns
               ? "native_session_lacks_kept_turns"
-              : resumed._tag === "Success"
-                ? "handoff_budget_exhausted"
-                : "resume_failed",
-          errorTag: resumed._tag === "Failure" ? resumed.failure._tag : "ContextHandoffBudgetError",
+              : rotatedThread !== undefined
+                ? "native_session_rotated"
+                : resumed._tag === "Success"
+                  ? "handoff_budget_exhausted"
+                  : "resume_failed",
+          errorTag:
+            resumed._tag === "Failure"
+              ? resumed.failure._tag
+              : rotatedThread !== undefined
+                ? "NativeSessionRotated"
+                : "ContextHandoffBudgetError",
         });
-        const replacement = yield* loadFromProvider(
-          session.ensureThread({
-            threadId: projection.thread.id,
-            title: projection.thread.title,
-            modelSelection: run.modelSelection,
-            runtimePolicy: resolvedRuntimePolicy,
-            providerSessionId,
-            // Clear the native ref to force a fresh session while preserving row identity.
-            existingProviderThread: { ...providerThread, nativeThreadRef: null },
-            forceNewNativeThread: true,
-          }),
-        );
+        const replacement =
+          rotatedThread ??
+          (yield* loadFromProvider(
+            session.ensureThread({
+              threadId: projection.thread.id,
+              title: projection.thread.title,
+              modelSelection: run.modelSelection,
+              runtimePolicy: resolvedRuntimePolicy,
+              providerSessionId,
+              // Clear the native ref to force a fresh session while preserving row identity.
+              existingProviderThread: { ...providerThread, nativeThreadRef: null },
+              forceNewNativeThread: true,
+            }),
+          ));
         if (replacement === undefined) return undefined;
         const { handoff, transferId, createdAt } = yield* recoveryHandoff;
         effectiveHandoffs = withRecoveryHandoff(handoff);
         resumeFellBack = true;
-        const previousRun = projection.runs.findLast(
-          (candidate) =>
-            candidate.providerThreadId === providerThread.id &&
-            candidate.ordinal < run.ordinal &&
-            candidate.startedAt !== null,
-        );
         // Stable per run so a retried start reuses the reserved run-start position.
         const handoffTurnItemId = idAllocator.derive.runSignalTurnItem({
           runId,

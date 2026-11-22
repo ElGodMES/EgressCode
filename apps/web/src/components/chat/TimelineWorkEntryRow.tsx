@@ -565,7 +565,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
                   showEffort={false}
                   tone="active"
                   includeTooltip={false}
-                  className="max-w-[45%] shrink"
+                  className="min-w-0 shrink-0 max-w-[min(22rem,48cqw)]"
                 />
                 <span aria-hidden="true" className="shrink-0 text-muted-foreground/60">
                   ·
@@ -573,7 +573,11 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               </>
             ) : null}
             <span
-              className={cn(answerPreview ? "min-w-0" : "min-w-0 flex-1", "truncate", headingClass)}
+              className={cn(
+                answerPreview ? "min-w-0 shrink" : "min-w-0 flex-1",
+                "truncate",
+                headingClass,
+              )}
             >
               {isReasoning && !expanded ? (
                 <ChatMarkdown

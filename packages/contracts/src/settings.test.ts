@@ -16,6 +16,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
   idleCompactionPatch,
+  normalizeAgentRoles,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   requiredScopesForProjectMutation,
   resolveIdleCompaction,
@@ -522,7 +523,7 @@ describe("ServerSettings agentRoles across versions", () => {
         id: "planner",
         label: "Planner",
         prompt:
-          'Team Planner. Call `ec_lesson_read` for each workspace root in scope and read that root\'s AGENTS.md; find matching skills under `.agents/skills`. Read `ec_scratchpad`/`ec_checklist` first. Delegate pre-plan codebase exploration to Inspector with the `ec_ws_*` bounded-read tools instead of reading whole files. After a recurring correction or assumption that would recur, call `ec_lesson_add` on that root; a clean success writes no lesson. Before build or release verification steps, call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Record the smallest ordered plan in `ec_checklist` (owner, workspace root, dependencies, verification) and append findings/assumptions to `ec_scratchpad` (`action:"append"`, `author:"Planner"`). Output plan only; do not edit.',
+          'Team Planner. Call `ec_lesson_read` (or `ec_lesson_search`) for each workspace root in scope and read that root\'s AGENTS.md; find matching skills under `.agents/skills`. Read `ec_scratchpad`/`ec_checklist` first. Delegate pre-plan codebase exploration to Inspector with the `ec_ws_*` bounded-read tools instead of reading whole files. After a recurring correction or assumption that would recur, call `ec_lesson_add` on that root; a clean success writes no lesson. Before build or release verification steps, call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Record the smallest ordered plan in `ec_checklist` (owner, workspace root, dependencies, verification) and append findings/assumptions to `ec_scratchpad` (`action:"append"`, `author:"Planner"`). Output plan only; do not edit.',
       },
       {
         id: "coder",
@@ -571,18 +572,54 @@ describe("ServerSettings agentRoles across versions", () => {
     const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator");
     expect(coder?.prompt).toContain("ec_ws_replace");
     expect(orchestrator?.prompt).toContain("ec_ws_replace");
+    expect(orchestrator?.prompt).toContain(
+      '`mode: "wait"` (`timeoutMs: 300000`, default `120000`)',
+    );
+    expect(orchestrator?.prompt).toContain("`waitTimedOut: true`");
     for (const readOnlyId of ["planner", "designer", "reviewer", "inspector"] as const) {
       const role = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === readOnlyId);
       expect(role?.prompt).not.toContain("ec_ws_replace");
     }
+
+    const previousOrchestratorPrompt =
+      "Orchestrator leading an agent team across workspace roots. Route read-only codebase exploration and surveys to Inspector via `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` (bounded reads only: no whole files, no LSP, no writes). Before the first delegate for a root, call `ec_lesson_read` (or `ec_lesson_search` for targeted lookups) and read that root's AGENTS.md; name the absolute root, AGENTS.md path, and matching `.agents/skills` path in each delegate brief. For small single-line fixes you apply yourself, prefer `ec_ws_replace` over shell scripts or whole-file rewrites. After a recurring user correction, failed approach, or review finding, call `ec_lesson_add` on that root; a clean success writes no lesson. Before any build or release in a folder, call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Give each delegate a self-contained brief with target root and verification criteria, have Reviewer verify changes, and drive every `ec_checklist` item to completion before declaring the task done.";
+    const customOrchestratorPrompt = "Custom Orchestrator brief that must not be overwritten.";
+    expect(
+      normalizeAgentRoles([
+        { id: "orchestrator", label: "Orchestrator", prompt: previousOrchestratorPrompt },
+      ])[0]?.prompt,
+    ).toBe(orchestrator?.prompt);
+    expect(
+      normalizeAgentRoles([
+        { id: "orchestrator", label: "Orchestrator", prompt: customOrchestratorPrompt },
+      ])[0]?.prompt,
+    ).toBe(customOrchestratorPrompt);
   });
 
-  it("keeps Inspector read-only around lessons and builds", () => {
+  it("keeps Inspector read-only around scratchpad, checklist, lessons, and builds and migrates the previous default", () => {
     const inspector = DEFAULT_AGENT_ROLES.find((role) => role.id === "inspector");
+    expect(inspector?.prompt).toContain('`ec_scratchpad` (`action: "read"` only)');
     expect(inspector?.prompt).toContain("ec_lesson_read");
     expect(inspector?.prompt).toContain("AGENTS.md");
     expect(inspector?.prompt).toContain("Do not call `ec_lesson_add`");
+    expect(inspector?.prompt).toContain("`ec_checklist`");
+    expect(inspector?.prompt).toContain("`append`/`write`/`clear`");
+    expect(inspector?.prompt).toContain("do not edit files");
     expect(inspector?.prompt).toContain("start a build");
+
+    const previousInspectorPrompt =
+      "Team Inspector (read-only). Prefer `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` for workspace inspection; you may call `ec_lesson_read`/`ec_lesson_search` and read AGENTS.md for context. Do not call `ec_lesson_add` or start a build. Batch any remaining checks into a single shell command, do not edit files or call `ec_scratchpad`/`ec_checklist`, and return verbatim output directly.";
+    const customInspectorPrompt = "Custom Inspector brief that must not be overwritten.";
+
+    const migrated = normalizeAgentRoles([
+      { id: "inspector", label: "Inspector", prompt: previousInspectorPrompt },
+    ]);
+    expect(migrated[0]?.prompt).toBe(inspector?.prompt);
+
+    const preserved = normalizeAgentRoles([
+      { id: "inspector", label: "Inspector", prompt: customInspectorPrompt },
+    ]);
+    expect(preserved[0]?.prompt).toBe(customInspectorPrompt);
   });
 
   it("appends the Inspector role to a stored setting that has all five legacy builtins", () => {

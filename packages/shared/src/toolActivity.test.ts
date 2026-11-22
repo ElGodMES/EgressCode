@@ -4,6 +4,8 @@ import {
   classifyToolActivity,
   describeDynamicToolTitle,
   dynamicToolSurface,
+  isInternalProviderRuntimePath,
+  isInternalProviderSchemaRead,
   mergeToolActivityData,
 } from "./toolActivity.ts";
 
@@ -26,6 +28,18 @@ describe("toolActivity", () => {
     expect(
       describeDynamicToolTitle("weather.get_weather", {}, "mcp__eccode__ec_ws_search"),
     ).toBeUndefined();
+  });
+
+  it.each([
+    ["call_mcp_tool", "eccode", "ec_ws_map", "Ec ws map"],
+    ["Running call_mcp_tool", "eccode", "ec_ws_search", "Ec ws search"],
+    ["Tool", "eccode", "ec_ws_read", "Ec ws read"],
+    ["Run call_mcp_tool?", "weather", "get_weather", "weather/get_weather"],
+  ])("labels %s with the underlying MCP identity", (name, server, tool, title) => {
+    expect(describeDynamicToolTitle(name, { ServerName: server, ToolName: tool })).toEqual({
+      kind: "title",
+      title,
+    });
   });
 
   it("classifies from kind and toolName without sniffing titles", () => {
@@ -69,5 +83,67 @@ describe("toolActivity", () => {
       expect(dynamicToolSurface(name, { code: "await fs.readFile(path);" })).toBeUndefined();
     }
     expect(dynamicToolSurface("github.js", { code: "await sky.click(app);" })).toBeUndefined();
+  });
+
+  it.each([
+    "/home/dev/.ec/userdata/providers/antigravity/schema.json",
+    "/home/dev/.t3/userdata/providers/antigravity/schema.json",
+    "C:\\custom-home\\userdata\\providers\\antigravity\\schema.json",
+    "file:///C:/Users/dev/.ec/userdata/providers/antigravity/schema.json",
+    "~/.ec/userdata/providers/antigravity/schema.json",
+    "/tmp/antigravity-tmp/schema.json",
+    "/tmp/antigravity-acp/brain/session/mcp/schema.json",
+    "/tmp/antigravity-acp/brain/session/.system_generated/schema.json",
+  ])("recognizes provider runtime path %s", (path) => {
+    expect(isInternalProviderRuntimePath(path)).toBe(true);
+    expect(isInternalProviderRuntimePath(path, path.replace(/[\\/]schema\.json$/, ""))).toBe(false);
+  });
+
+  it("hides only inspections limited to internal paths", () => {
+    const path = "/home/dev/.ec/userdata/providers/antigravity/schema.json";
+    const read = {
+      itemType: "dynamic_tool",
+      toolName: "Running client_view_file",
+      rawInput: { AbsolutePath: path },
+    };
+    expect(isInternalProviderSchemaRead(read)).toBe(true);
+    expect(
+      isInternalProviderSchemaRead({ ...read, rawInput: JSON.stringify({ absolute_path: path }) }),
+    ).toBe(true);
+    expect(isInternalProviderSchemaRead({ requestKind: "file-read", title: `Read ${path}` })).toBe(
+      true,
+    );
+    expect(
+      isInternalProviderSchemaRead({
+        toolName: "list_directory",
+        rawInput: { directory: "/tmp/antigravity-tmp" },
+      }),
+    ).toBe(true);
+    expect(
+      isInternalProviderSchemaRead({
+        ...read,
+        rawInput: { locations: [{ path }, { path: "src/main.ts" }] },
+      }),
+    ).toBe(false);
+    expect(isInternalProviderSchemaRead({ ...read, detail: "Read /workspace/src/main.ts" })).toBe(
+      false,
+    );
+    expect(isInternalProviderSchemaRead({ ...read, status: "failed" })).toBe(false);
+    expect(isInternalProviderSchemaRead({ ...read, itemType: "image_view" })).toBe(false);
+    expect(isInternalProviderSchemaRead({ ...read, itemType: "file_change" })).toBe(false);
+    expect(
+      isInternalProviderSchemaRead({ ...read, requestKind: "file-read", toolName: "edit_file" }),
+    ).toBe(false);
+    expect(
+      isInternalProviderSchemaRead({ ...read, workspaceRoot: "/home/dev/.ec/userdata/providers" }),
+    ).toBe(false);
+    expect(isInternalProviderSchemaRead({ ...read, rawInput: {} })).toBe(false);
+    expect(
+      isInternalProviderRuntimePath("/tmp/antigravity-acp/brain/session/workspace/schema.json"),
+    ).toBe(false);
+    expect(isInternalProviderRuntimePath("https://example.com/userdata/providers/index.json")).toBe(
+      false,
+    );
+    expect(isInternalProviderRuntimePath("userdata/providers/config.ts")).toBe(false);
   });
 });

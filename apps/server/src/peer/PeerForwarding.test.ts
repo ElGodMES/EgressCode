@@ -316,6 +316,23 @@ const makeLaptop = Effect.gen(function* () {
                     : { runtimeMode: "full-access" },
                 ),
           ),
+        getThreadRecords: (threadId) =>
+          Effect.succeed({
+            thread:
+              threadId === ThreadId.make("thread:laptop-from-desk")
+                ? {
+                    ...liveThreadShell(threadId, { runtimeMode: "full-access" }),
+                    linkOrigin: { sessionId: "session:desk", label: "Egress Code · Desk" },
+                  }
+                : liveThreadShell(
+                    threadId,
+                    threadId === ThreadId.make("thread:laptop-plan")
+                      ? { runtimeMode: "full-access", interactionMode: "plan" }
+                      : { runtimeMode: "full-access" },
+                  ),
+            subagents: [],
+            messages: [],
+          } as never),
         getProjectThreadRecords: ({ threadId }) =>
           Effect.succeed({
             thread: liveThreadShell(threadId, { runtimeMode: "full-access" }),
@@ -477,8 +494,14 @@ it.effect("keeps a forwarded wait short and its retries scoped to the caller", (
         status: "completed",
         timedOut: false,
       });
+      yield* a.call("thread:laptop-full", "ec_thread_wait", {
+        environmentId: box.environmentId,
+        threadId: boxThread,
+      });
       // One capped piece, so the caller's MCP request returns before its client times out.
-      expect((yield* Ref.get(seen)).waits.map(({ timeoutMs }) => timeoutMs)).toEqual([45_000]);
+      expect((yield* Ref.get(seen)).waits.map(({ timeoutMs }) => timeoutMs)).toEqual([
+        300_000, 120_000,
+      ]);
 
       const send = (caller: string, clientRequestId: string) =>
         a.call(caller, "ec_thread_send", {

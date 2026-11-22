@@ -4,7 +4,10 @@ import type { Root, RootContent } from "mdast";
 import {
   resolveWorkEntryToolPresentation,
   toolGroupAction,
+  workEntryMcpWrapper,
+  workEntryToolInput,
 } from "@egresscode/client-runtime/work-log/presentation";
+import { unwrapMcpWrapperToolDetail } from "@egresscode/shared/t3McpToolPresentation";
 import { isJavaScriptReplTool } from "@egresscode/shared/toolActivity";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { m, type MessageResolver } from "../../i18n/messages";
@@ -107,16 +110,11 @@ export function buildToolCallExpandedBody(
     seen.add(text);
     blocks.push(text);
   };
-  if (workEntry.itemType === "dynamic_tool" && workEntry.toolData !== undefined) {
-    const input =
-      workEntry.structuredPayload?.type === "dynamic_tool"
-        ? workEntry.structuredPayload.input
-        : workEntry.toolData !== null &&
-            typeof workEntry.toolData === "object" &&
-            "input" in workEntry.toolData
-          ? workEntry.toolData.input
-          : undefined;
-    if (input !== undefined) {
+  const wrapper =
+    workEntry.itemType === "dynamic_tool" ? workEntryMcpWrapper(workEntry) : undefined;
+  if (workEntry.itemType === "dynamic_tool") {
+    const input = wrapper?.argumentsRecord ?? workEntryToolInput(workEntry);
+    if (input !== undefined && (!wrapper || Object.keys(wrapper.argumentsRecord).length > 0)) {
       addBlock(resolve(msg("Tool input\n{input}", { input: JSON.stringify(input, null, 2) })));
     }
   }
@@ -128,7 +126,11 @@ export function buildToolCallExpandedBody(
     addBlock(raw ?? command);
   }
   const detail = workEntry.detail?.trim();
-  if (detail !== viewedImagePath?.trim()) {
+  const echoed = wrapper && unwrapMcpWrapperToolDetail({ detail });
+  if (
+    detail !== viewedImagePath?.trim() &&
+    !(echoed && echoed.serverName === wrapper.serverName && echoed.toolName === wrapper.toolName)
+  ) {
     addBlock(detail);
   }
   const viewedImagePaths = new Set(

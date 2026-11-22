@@ -1316,6 +1316,69 @@ describe("extractMcpToolCallIdentity", () => {
   });
 
   it.each([
+    [
+      "Running call_mcp_tool",
+      "t3-code",
+      "ec_ws_search",
+      '{"query":"test"}',
+      { server: "eccode", tool: "ec_ws_search", input: { query: "test" } },
+    ],
+    [
+      "Run call_mcp_tool?",
+      "eccode",
+      "delegate_task",
+      null,
+      { server: "eccode", tool: "delegate_task", input: {} },
+    ],
+    [
+      "Tool",
+      "weather",
+      "get_weather",
+      { city: "Toronto" },
+      {
+        server: "weather",
+        tool: "get_weather",
+        title: "weather/get_weather",
+        input: { city: "Toronto" },
+      },
+    ],
+  ] as const)("unwraps ACP %s calls", (title, ServerName, ToolName, Arguments, expected) => {
+    const call = toolCallFromUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "wrapper",
+      kind: "other",
+      title,
+      rawInput: { ServerName, ToolName, Arguments, toolSummary: "Wrapped tool" },
+    });
+    expect(extractMcpToolCallIdentity(call)).toEqual(expected);
+  });
+
+  it("resolves Devin inference names and qualified state titles while respecting raw MCP names", () => {
+    const title = "mcp__eccode__ec_ws_search";
+    const call = toolCallFromUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "devin-tool",
+      kind: "other",
+      title: "Running Tool",
+    });
+    expect(extractMcpToolCallIdentity({ ...call, title })).toEqual({
+      server: "eccode",
+      tool: "ec_ws_search",
+    });
+    const foreign = { ...call.data, name: "weather.get_weather" };
+    expect(extractMcpToolCallIdentity({ ...call, title, data: foreign })).toEqual({
+      server: "weather",
+      tool: "get_weather",
+    });
+    expect(
+      extractMcpToolCallIdentity({
+        ...call,
+        data: { ...foreign, meta: { "cognition.ai/inferenceToolName": title } },
+      }),
+    ).toEqual({ server: "eccode", tool: "ec_ws_search" });
+  });
+
+  it.each([
     ['/usr/bin/node /srv/t3/bin.ts acp-mcp-call delegate_task {"task":"x"}', { task: "x" }],
     [
       'ELECTRON_RUN_AS_NODE=1 node bin.js acp-mcp-call delegate_task \'{\n"task":"x"\n}\'',

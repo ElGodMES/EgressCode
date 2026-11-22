@@ -11,10 +11,13 @@ import {
 } from "@egresscode/contracts";
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
 import {
+  isEcMcpServerName,
   normalizeT3McpToolLabel,
   parseMcpQualifiedToolName,
   resolveT3McpSummaryAction,
   resolveT3McpToolDefinition,
+  unwrapMcpWrapperToolCall,
+  unwrapMcpWrapperToolDetail,
   type T3McpToolDefinition,
   type T3McpToolSummaryAction,
 } from "@egresscode/shared/t3McpToolPresentation";
@@ -23,7 +26,10 @@ import { resolveMediaSource } from "@egresscode/client-runtime/media-source";
 import { sourceControlClients } from "@egresscode/client-runtime/source-control-clients";
 import { isWorkspaceImagePreviewPath } from "@egresscode/shared/mediaPreview";
 import { formatTokens } from "@egresscode/shared/usageFormat";
-import { classifyToolActivity } from "@egresscode/shared/toolActivity";
+import {
+  classifyToolActivity,
+  isInternalProviderSchemaRead,
+} from "@egresscode/shared/toolActivity";
 import { toolOutputIndicatesFailure } from "@egresscode/shared/toolOutput";
 
 import {
@@ -142,9 +148,37 @@ export function normalizeCompactToolLabel(value: string): string {
   return qualified ? qualified.tool.replace(/[_-]+/g, " ").trimEnd() : label;
 }
 
-function workEntryToolName(
-  entry: Pick<WorkLogPresentationEntry, "label" | "toolTitle" | "toolData" | "structuredPayload">,
-): string | undefined {
+type WorkEntryToolIdentityFields = Pick<
+  WorkLogPresentationEntry,
+  "label" | "toolTitle" | "toolData" | "structuredPayload" | "detail"
+>;
+
+export function workEntryMcpWrapper(entry: WorkEntryToolIdentityFields) {
+  const item = entry.structuredPayload;
+  const data = asRecord(entry.toolData);
+  const toolName =
+    item?.type === "dynamic_tool"
+      ? item.toolName
+      : typeof data?.toolName === "string"
+        ? data.toolName
+        : typeof data?.server === "string" && typeof data.tool === "string"
+          ? `${data.server}.${data.tool}`
+          : undefined;
+  const title = item?.title ?? entry.toolTitle ?? entry.label;
+  const args = workEntryRawToolInput(entry) ?? data;
+  return (
+    unwrapMcpWrapperToolCall({ toolName, title, args }) ??
+    unwrapMcpWrapperToolDetail({ toolName, title, detail: entry.detail })
+  );
+}
+
+function workEntryToolName(entry: WorkEntryToolIdentityFields): string | undefined {
+  const wrapper = workEntryMcpWrapper(entry);
+  if (wrapper) {
+    return isEcMcpServerName(wrapper.serverName)
+      ? `eccode.${wrapper.toolName}`
+      : `${wrapper.serverName}/${wrapper.toolName}`;
+  }
   const item = entry.structuredPayload;
   const itemToolName = item?.type === "dynamic_tool" ? item.toolName : undefined;
   const data = itemToolName ? null : asRecord(entry.toolData);
@@ -174,7 +208,7 @@ function workEntryToolName(
   return resolveT3McpToolDefinition(entry.toolTitle) ? entry.toolTitle : entry.label;
 }
 
-function workEntryToolInput(
+function workEntryRawToolInput(
   entry: Pick<WorkLogPresentationEntry, "toolData" | "structuredPayload">,
 ): unknown {
   const item = entry.structuredPayload;
@@ -182,6 +216,10 @@ function workEntryToolInput(
   return item?.type === "dynamic_tool"
     ? item.input
     : (data?.arguments ?? data?.input ?? data?.rawInput);
+}
+
+export function workEntryToolInput(entry: WorkEntryToolIdentityFields): unknown {
+  return workEntryMcpWrapper(entry)?.argumentsRecord ?? workEntryRawToolInput(entry);
 }
 
 function workEntryToolOutput(
@@ -300,7 +338,7 @@ export function liveActivityToolStatus(status: string | undefined, presentTense:
 export function resolveWorkEntryToolPresentation(
   entry: Pick<
     WorkLogPresentationEntry,
-    "label" | "toolTitle" | "toolData" | "toolLifecycleStatus" | "structuredPayload"
+    "label" | "toolTitle" | "toolData" | "toolLifecycleStatus" | "structuredPayload" | "detail"
   >,
   fallbackStatus?: "inProgress" | "completed",
   resolve: MFunctionType = mFallback,
@@ -370,7 +408,12 @@ function workEntryIndicatesToolFailureFromOutput(
 // their item is unchanged, so these per-entry checks are computed once.
 const entryChecks = new WeakMap<
   WorkLogPresentationEntry,
-  { failure?: boolean; displayFailure?: boolean; action?: ToolGroupAction }
+  {
+    failure?: boolean;
+    displayFailure?: boolean;
+    action?: ToolGroupAction;
+    internalRead?: { workspaceRoot: string | null | undefined; hidden: boolean };
+  }
 >();
 
 function checksFor(entry: WorkLogPresentationEntry) {
@@ -404,8 +447,39 @@ const HIDEABLE_TOOL_CALL_ITEM_TYPES: ReadonlySet<WorkLogPresentationEntry["itemT
 export function workEntryHiddenByToolCallVisibility(
   entry: WorkLogPresentationEntry,
   visibility: ToolCallVisibility,
+  workspaceRoot?: string | null,
 ): boolean {
-  if (visibility === "showAll" || !HIDEABLE_TOOL_CALL_ITEM_TYPES.has(entry.itemType)) return false;
+  if (!HIDEABLE_TOOL_CALL_ITEM_TYPES.has(entry.itemType)) return false;
+  const checks = checksFor(entry);
+  if (!checks.internalRead || checks.internalRead.workspaceRoot !== workspaceRoot) {
+    const item = entry.structuredPayload;
+    const data = asRecord(entry.toolData);
+    const hidden =
+      entry.tone !== "error" &&
+      !workEntryDisplayIndicatesToolFailure(entry) &&
+      isInternalProviderSchemaRead({
+        status: entry.toolLifecycleStatus ?? item?.status,
+        itemType: entry.itemType,
+        requestKind: entry.requestKind,
+        toolName:
+          item?.type === "dynamic_tool"
+            ? item.toolName
+            : typeof data?.toolName === "string"
+              ? data.toolName
+              : entry.toolTitle,
+        title: entry.toolTitle ?? item?.title ?? entry.label,
+        detail: entry.detail,
+        rawInput: {
+          ...data,
+          input: item?.type === "dynamic_tool" ? item.input : data?.input,
+          ...(item?.type === "file_search" ? { locations: item.results } : {}),
+        },
+        workspaceRoot,
+      });
+    checks.internalRead = { workspaceRoot, hidden };
+  }
+  if (checks.internalRead.hidden) return true;
+  if (visibility === "showAll") return false;
   if (visibility !== "hideSuccessful") return true;
   return entry.toolLifecycleStatus === "completed" && !workEntryDisplayIndicatesToolFailure(entry);
 }

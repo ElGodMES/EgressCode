@@ -188,3 +188,38 @@ it("indexes insight bodies without hidden fences and keeps user and plan text li
   expect(searchablePlanSegments(text).join("\n")).toContain("★ Insight");
   expect(assistantSegments(`\`\`\`text\n${text}\n\`\`\``)?.join("\n")).toContain("★ Insight");
 });
+
+it("collapses adjacent duplicate shortened file chips while preserving distinct paths, lines, and prose labels", () => {
+  const cwd = "/repo";
+  const fileUri = "file:///repo/apps/web/src/components/settings/AgentTeamSettings.tsx";
+  const relPath = "apps/web/src/components/settings/AgentTeamSettings.tsx";
+
+  expect(
+    assistantSegments(`Updated [AgentTeamSettings.tsx](${fileUri}) (\`${relPath}\`).`, cwd),
+  ).toEqual(["Updated AgentTeamSettings.tsx."]);
+  expect(
+    assistantSegments(`Updated \`${relPath}\` ([AgentTeamSettings.tsx](${fileUri})).`, cwd),
+  ).toEqual(["Updated AgentTeamSettings.tsx."]);
+  expect(
+    assistantSegments(`Updated AgentTeamSettings.tsx ([AgentTeamSettings.tsx](${fileUri})).`, cwd),
+  ).toEqual(["Updated AgentTeamSettings.tsx."]);
+  expect(
+    assistantSegments(
+      `Updated \`AgentTeamSettings.tsx\` ([AgentTeamSettings.tsx](${fileUri})).`,
+      cwd,
+    ),
+  ).toEqual(["Updated AgentTeamSettings.tsx."]);
+
+  expect(assistantSegments("Compare `packages/a/index.ts` (`packages/b/index.ts`).", cwd)).toEqual([
+    "Compare index.ts · packages/a (index.ts · packages/b).",
+  ]);
+  expect(
+    assistantSegments(
+      "Compare [Foo.tsx#L10](/repo/apps/web/Foo.tsx#L10) ([Foo.tsx#L42](/repo/apps/web/Foo.tsx#L42)).",
+      cwd,
+    ),
+  ).toEqual(["Compare Foo.tsx · L10 (Foo.tsx · L42)."]);
+  expect(assistantSegments(`See [the settings panel](${fileUri}) (\`${relPath}\`).`, cwd)).toEqual([
+    "See the settings panel AgentTeamSettings.tsx (AgentTeamSettings.tsx).",
+  ]);
+});

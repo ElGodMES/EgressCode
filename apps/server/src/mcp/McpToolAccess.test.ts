@@ -1,8 +1,11 @@
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  NodeId,
+  type OrchestrationV2Subagent,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
+  type OrchestratorMcpTaskRole,
   ProviderInstanceId,
   ProviderInteractionMode,
   RuntimeMode,
@@ -23,7 +26,8 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
-import { liveThreadShell } from "./McpToolAccess.testkit.ts";
+import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
+import { taskPrompt } from "./delegatedTaskModes.ts";
 
 const supervisedThreadId = ThreadId.make("thread:supervised");
 const planThreadId = ThreadId.make("thread:plan");
@@ -328,6 +332,8 @@ it.effect.each([
       probeServer(
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: (threadId) => Effect.succeed(shells.get(threadId) ?? null),
+          getThreadRecords: (threadId) =>
+            Effect.succeed(idleThreadProjection(liveThreadShell(threadId))),
         }),
       ),
     ),
@@ -352,11 +358,13 @@ it("refuses a declaration or handlers layer that only wears another's fields", (
 
 it.effect("refuses a change when the calling thread cannot be read", () =>
   call("writes", supervised).pipe(
-    Effect.map((outcome) => expect(outcome).toBe("orchestration_error")),
+    Effect.map((outcome) => expect(outcome).toBe("capability_denied")),
     Effect.provide(
       probeServer(
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: (threadId) =>
+            Effect.fail(new OrchestratorProjectionError({ threadId, cause: "unreadable" })),
+          getThreadRecords: (threadId) =>
             Effect.fail(new OrchestratorProjectionError({ threadId, cause: "unreadable" })),
         }),
       ),
@@ -366,6 +374,34 @@ it.effect("refuses a change when the calling thread cannot be read", () =>
 
 const box = EnvironmentId.make("environment-box");
 const here = EnvironmentId.make("environment");
+const plannerThreadId = ThreadId.make("thread:delegated-planner");
+const inspectorThreadId = ThreadId.make("thread:delegated-inspector");
+const inspectorTaskId = NodeId.make("task:planner-inspector");
+const coderTaskId = NodeId.make("task:planner-coder");
+const probeTasks: ReadonlyArray<{
+  readonly threadId: ThreadId;
+  readonly id?: NodeId;
+  readonly childThreadId?: ThreadId;
+  readonly role: OrchestratorMcpTaskRole;
+}> = [
+  { threadId: fullAccessThreadId, childThreadId: inspectorThreadId, role: "inspector" },
+  { threadId: fullAccessThreadId, childThreadId: plannerThreadId, role: "planner" },
+  { threadId: plannerThreadId, id: inspectorTaskId, role: "inspector" },
+  { threadId: plannerThreadId, id: coderTaskId, role: "implementation" },
+];
+const probeShell = (threadId: ThreadId) => {
+  const shell = liveThreadShell(threadId);
+  return threadId === plannerThreadId || threadId === inspectorThreadId
+    ? {
+        ...shell,
+        lineage: {
+          rootThreadId: fullAccessThreadId,
+          parentThreadId: fullAccessThreadId,
+          relationshipToParent: "subagent" as const,
+        },
+      }
+    : (shells.get(threadId) ?? shell);
+};
 const linkedProbe = {
   ...probe,
   parameters: Schema.Struct({
@@ -376,6 +412,20 @@ const linkedProbe = {
   }),
 };
 const LinkedProbeToolkit = Toolkit.make(
+  Tool.make("ec_ws_read", linkedProbe),
+  Tool.make("ec_ws_replace", linkedProbe),
+  Tool.make("ec_scratchpad", {
+    ...probe,
+    parameters: Schema.Struct({ action: Schema.Literals(["read", "append", "write", "clear"]) }),
+  }),
+  Tool.make("task_status", {
+    ...probe,
+    parameters: Schema.Struct({ taskId: NodeId }),
+  }),
+  Tool.make("ec_background_wait", {
+    ...probe,
+    parameters: Schema.Struct({ taskIds: Schema.Array(Schema.String) }),
+  }),
   Tool.make("reads", linkedProbe),
   Tool.make("writes", linkedProbe),
   Tool.make("writes_with_capability", linkedProbe),
@@ -390,6 +440,11 @@ const ranHere = <P extends object>(params: P) =>
 const linkedProbeServer = McpHttpServer.toolkitRegistration(
   LinkedProbeToolkit,
   McpToolAccess.toLayer(LinkedProbeToolkit, {
+    ec_ws_read: McpToolAccess.reads(ranHere),
+    ec_ws_replace: McpToolAccess.writes(ranHere),
+    ec_scratchpad: McpToolAccess.reads(ranHere),
+    task_status: McpToolAccess.reads(ranHere),
+    ec_background_wait: McpToolAccess.reads(ranHere),
     reads: McpToolAccess.reads(ranHere),
     writes: McpToolAccess.writes(ranHere),
     writes_with_capability: McpToolAccess.writesWithCapability(ranHere),
@@ -401,7 +456,27 @@ const linkedProbeServer = McpHttpServer.toolkitRegistration(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
   Layer.provideMerge(
     Layer.mock(ThreadManagement.ThreadManagementService)({
-      getThreadShell: (threadId) => Effect.succeed(shells.get(threadId) ?? null),
+      getThreadShell: (threadId) => Effect.succeed(probeShell(threadId)),
+      getThreadRecords: (threadId, _fields, filter) =>
+        Effect.succeed({
+          ...idleThreadProjection(probeShell(threadId)),
+          subagents: probeTasks.flatMap(({ threadId: owner, childThreadId, id, role }) =>
+            owner === threadId &&
+            ((childThreadId !== undefined &&
+              filter?.subagentChildThreadIds?.includes(childThreadId)) ||
+              (id !== undefined && filter?.subagentIds?.includes(id)))
+              ? [
+                  {
+                    id,
+                    threadId: owner,
+                    childThreadId,
+                    origin: "app_owned",
+                    prompt: taskPrompt({ role, task: "Look around." }),
+                  } as OrchestrationV2Subagent,
+                ]
+              : [],
+          ),
+        }),
     }),
   ),
   // Stands in for the linked environment, answering with where the call went.
@@ -411,6 +486,33 @@ const linkedProbeServer = McpHttpServer.toolkitRegistration(
         Effect.succeed({ ran: `${tool.name} in ${environmentId}` } as never),
     }),
   ),
+);
+
+it.effect.each([
+  ["ec_ws_read", inspectorThreadId, {}, "here"],
+  ["ec_ws_read", inspectorThreadId, { environmentId: box }, "ec_ws_read in environment-box"],
+  ["ec_ws_replace", inspectorThreadId, {}, "capability_denied"],
+  ["ec_ws_replace", plannerThreadId, { environmentId: box }, "capability_denied"],
+  ["ec_scratchpad", inspectorThreadId, { action: "read" }, "here"],
+  ["ec_scratchpad", inspectorThreadId, { action: "append" }, "capability_denied"],
+  ["ec_scratchpad", plannerThreadId, { action: "append" }, "here"],
+  ["ec_scratchpad", plannerThreadId, { action: "write" }, "capability_denied"],
+  ["ec_scratchpad", plannerThreadId, { action: "clear" }, "capability_denied"],
+  ["task_status", plannerThreadId, { taskId: inspectorTaskId }, "here"],
+  ["task_status", plannerThreadId, { taskId: coderTaskId }, "capability_denied"],
+  ["task_status", plannerThreadId, { taskId: "task:another-thread" }, "capability_denied"],
+  ["task_status", inspectorThreadId, { taskId: inspectorTaskId }, "capability_denied"],
+  ["ec_background_wait", plannerThreadId, { taskIds: [inspectorTaskId] }, "here"],
+  [
+    "ec_background_wait",
+    plannerThreadId,
+    { taskIds: [inspectorTaskId, coderTaskId] },
+    "capability_denied",
+  ],
+] as const)("applies role access to %s from %s with %j", ([tool, threadId, params, expected]) =>
+  Effect.gen(function* () {
+    expect(yield* call(tool, threadCaller(threadId), params)).toBe(expected);
+  }).pipe(Effect.provide(linkedProbeServer)),
 );
 
 it.effect.each([

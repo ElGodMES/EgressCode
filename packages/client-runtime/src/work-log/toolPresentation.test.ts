@@ -24,11 +24,30 @@ describe("extractToolActivityPresentation", () => {
     },
   );
 
-  it("synthesizes external MCP sources and keeps dotted foreign tool names authoritative", () => {
+  it("synthesizes external MCP sources, unwraps call_mcp_tool, and keeps dotted foreign tool names authoritative", () => {
     expect(
       extractToolActivityPresentation({
         type: "dynamic_tool",
         toolName: "mcp::weather_api::forecast",
+      }),
+    ).toEqual({
+      toolSource: { key: "mcp:weather_api", name: "weather api", kind: "integration" },
+    });
+    expect(
+      extractToolActivityPresentation({
+        type: "dynamic_tool",
+        toolName: "Running call_mcp_tool",
+        toolSource: { key: "mcp:antigravity", name: "antigravity", kind: "integration" },
+        input: { ServerName: "eccode", ToolName: "ec_ws_search", Arguments: { query: "mcp" } },
+      }),
+    ).toEqual({
+      toolSource: { key: "mcp:eccode", name: "eccode", kind: "integration" },
+    });
+    expect(
+      extractToolActivityPresentation({
+        type: "dynamic_tool",
+        toolName: "call_mcp_tool",
+        detail: JSON.stringify({ ServerName: "weather_api", ToolName: "forecast" }),
       }),
     ).toEqual({
       toolSource: { key: "mcp:weather_api", name: "weather api", kind: "integration" },

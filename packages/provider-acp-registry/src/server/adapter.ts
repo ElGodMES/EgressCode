@@ -231,11 +231,9 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     ? yield* makeKimiPromptOutcomeWatch(options.environment.KIMI_CODE_HOME)
     : undefined;
   const copilotRouting = isCopilot ? makeCopilotSubagentRouting() : undefined;
-  // Copilot CLI 1.0.105 rejects stdio MCP servers from the client, and Command Code cannot
-  // start the stdio bridge on Windows (it spawns MCP commands through cmd.exe, which splits
-  // the unquoted "Egress Code (Beta).exe" path). Both take T3's MCP endpoint over ACP HTTP.
-  const useHttpMcpServers =
-    isDevin || copilotRouting !== undefined || prefersHttpMcpTransport(options.settings);
+  // Offer T3's HTTP MCP endpoint whenever the agent advertises mcpCapabilities.http (except
+  // codex-acp and pi-acp, which drop injected HTTP servers); stdio remains the negotiated fallback.
+  const useHttpMcpServers = prefersHttpMcpTransport(options.settings);
   const flavor: AcpAdapterV2Flavor = {
     driver: ACP_REGISTRY_PROVIDER,
     // Cancelling a Copilot prompt also kills the background agents it started.

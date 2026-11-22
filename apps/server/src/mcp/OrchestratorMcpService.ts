@@ -5,6 +5,8 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS,
+  ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   TurnItemId,
   type OrchestrationV2Run,
@@ -66,9 +68,16 @@ import {
   resolveProjectProviderInstanceEnabled,
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@egresscode/contracts";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@egresscode/shared/model";
 import { backgroundWorkHoldsCompletion } from "@egresscode/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@egresscode/shared/orchestrationV2ThreadError";
+import {
+  isAbsolutePath,
+  isWindowsAbsolutePath,
+  normalizeProjectPathForComparison,
+  normalizeProjectPathForDispatch,
+} from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { sanitizeModelSelectionOptions } from "@egresscode/shared/agentTeamSend";
 import { formatThreadLink } from "@egresscode/shared/threadLinks";
@@ -84,8 +93,10 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -97,6 +108,7 @@ import {
   subagentResultForRun,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
+  monitorUpdateRunIds,
 } from "@egresscode/provider-core/server/subagentProjection";
 import {
   DispatchModeLimit,
@@ -130,24 +142,83 @@ import {
   threadLinkFor,
 } from "./McpInvocationContext.ts";
 import * as Metrics from "../observability/Metrics.ts";
+import { createDelegatedRootContextLoader } from "./delegatedRootContext.ts";
 import {
   interactionModeRank,
+  DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD,
   isLeafInspectorPrompt,
+  leafInspectorLimitMessage,
   leafInspectorDelegationModes,
   leafInspectorDelegationRefused,
+  plannerDelegationModes,
+  restrictedDelegateTaskDenial,
   resolveInteractionMode,
   resolveRuntimeMode,
   runtimeModeRank,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
+import { resolveCallerDelegatedRole } from "./delegatedRoleLineage.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 
-// Return recoverable handles before common MCP client timeouts expire.
-const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
-const MAX_WAIT_TIMEOUT_MS = 45_000;
+const MIN_CONFIGURED_MAX_WAIT_TIMEOUT_MS = 1_000;
+
+function resolveMaxWaitTimeoutMs(env: NodeJS.ProcessEnv): number {
+  const raw = env.ECCODE_MCP_MAX_WAIT_TIMEOUT_MS?.trim();
+  if (raw === undefined || raw.length === 0 || !/^\d+$/.test(raw)) {
+    return ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS;
+  }
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= MIN_CONFIGURED_MAX_WAIT_TIMEOUT_MS
+    ? parsed
+    : ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS;
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findAllowedRootMentionIndex(taskText: string, root: string): number | null {
+  const normalized = normalizeProjectPathForDispatch(root);
+  if (normalized.length === 0) return null;
+  const pattern = isWindowsAbsolutePath(normalized)
+    ? normalized
+        .split(/[/\\]+/)
+        .filter((part) => part.length > 0)
+        .map(escapeRegExpLiteral)
+        .join("[/\\\\]+")
+    : escapeRegExpLiteral(normalized);
+  const flags = isWindowsAbsolutePath(normalized) ? "i" : "";
+  const boundary = isWindowsAbsolutePath(normalized)
+    ? new RegExp(`(?:^|[\\s=\`"'(,[{<;:])(${pattern})(?=$|[\\s\`"'.,;:!?)\\]}>/\\\\])`, flags)
+    : new RegExp(`(?:^|[\\s=\`"'(,[{<;:])(${pattern})(?=$|[\\s\`"'.,;:!?)\\]}>/])`, flags);
+  const match = boundary.exec(taskText);
+  if (match === null) return null;
+  return match.index + match[0].length - match[1]!.length;
+}
+
+function selectMentionedAllowedRoot(
+  taskText: string,
+  defaultRoot: string,
+  allowedRoots: ReadonlyArray<string>,
+): string {
+  if (allowedRoots.length <= 1) return defaultRoot;
+  let bestRoot: string | null = null;
+  let bestIndex = Number.POSITIVE_INFINITY;
+  let bestLength = -1;
+  for (const candidate of allowedRoots) {
+    const index = findAllowedRootMentionIndex(taskText, candidate);
+    if (index === null) continue;
+    if (index < bestIndex || (index === bestIndex && candidate.length > bestLength)) {
+      bestRoot = candidate;
+      bestIndex = index;
+      bestLength = candidate.length;
+    }
+  }
+  return bestRoot ?? defaultRoot;
+}
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
 const TASK_WAKE_EVENTS = [
@@ -246,7 +317,7 @@ export interface OrchestratorMcpServiceShape {
 export class OrchestratorMcpService extends Context.Service<
   OrchestratorMcpService,
   OrchestratorMcpServiceShape
->()("t3/mcp/OrchestratorMcpService") {}
+>()("ec/mcp/OrchestratorMcpService") {}
 
 const countActiveLeafInspectorChildren = (
   subagents: ReadonlyArray<{
@@ -750,12 +821,16 @@ function latestTerminalResultRun(
   // A restart-cut run, and each cut run before it in the chain, has no outcome while a
   // continuation is pending, live, or ran to a result.
   const runsById = new Map(projection.runs.map((run) => [run.id, run]));
+  const continuationParentId = (run: OrchestrationV2Run | undefined) =>
+    run?.restartContinuationOfRunId ??
+    run?.manualContinuationOfRunId ??
+    run?.usageLimitContinuationOfRunId;
   const supersededRunIds = new Set<RunId>();
   const supersede = (runId: RunId | undefined) => {
     let id = runId;
     while (id !== undefined && !supersededRunIds.has(id)) {
       supersededRunIds.add(id);
-      id = runsById.get(id)?.restartContinuationOfRunId;
+      id = continuationParentId(runsById.get(id));
     }
   };
   supersede(awaitingContinuationRun?.id);
@@ -764,7 +839,7 @@ function latestTerminalResultRun(
       !ThreadManagementService.isTerminalRunStatus(run.status) ||
       (run.status !== "rolled_back" && run.startedAt !== null)
     )
-      supersede(run.restartContinuationOfRunId);
+      supersede(continuationParentId(run));
   }
   return projection.runs
     .filter(
@@ -1297,8 +1372,82 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const hostEnvironment = yield* HostProcess.Environment;
+  const maxWaitTimeoutMs = resolveMaxWaitTimeoutMs(hostEnvironment);
+  const configuredInspectorLimit = hostEnvironment.ECCODE_MCP_MAX_ACTIVE_LEAF_INSPECTORS?.trim();
+  const maxActiveLeafInspectors =
+    configuredInspectorLimit !== undefined && /^-?\d+$/.test(configuredInspectorLimit)
+      ? Math.min(8, Math.max(1, Number(configuredInspectorLimit)))
+      : DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD;
+  const layerFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const layerPath = yield* Effect.serviceOption(Path.Path);
+  const rootContextLoader = createDelegatedRootContextLoader();
   const leafInspectorDispatchReservations = yield* SynchronizedRef.make(
     new Map<ThreadId, number>(),
+  );
+
+  const loadPreinjectedRootContext = Effect.fn("OrchestratorMcpService.loadPreinjectedRootContext")(
+    function* (
+      parentThread: Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath">,
+      taskText: string,
+      builtTaskText: string,
+    ) {
+      const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+      const callPath = yield* Effect.serviceOption(Path.Path);
+      const fsService = Option.orElse(callFileSystem, () => layerFileSystem);
+      const pathService = Option.orElse(callPath, () => layerPath);
+      if (Option.isNone(fsService) || Option.isNone(pathService)) {
+        return undefined;
+      }
+
+      const projectOption = yield* projects
+        .getById(parentThread.projectId)
+        .pipe(Effect.catchCause(() => Effect.succeedNone));
+      const project = Option.getOrUndefined(projectOption);
+      const worktreeRoot = parentThread.worktreePath?.trim();
+      const projectRoot = project?.workspaceRoot?.trim();
+      const defaultRoot =
+        worktreeRoot !== undefined && worktreeRoot.length > 0
+          ? worktreeRoot
+          : projectRoot !== undefined && projectRoot.length > 0
+            ? projectRoot
+            : undefined;
+      if (defaultRoot === undefined) {
+        return undefined;
+      }
+
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.catchCause(() => Effect.undefined),
+      );
+      const additionalRoots =
+        settings !== undefined
+          ? resolveProjectSettings(settings, parentThread.projectId, project).settings
+              .additionalWorkspaceRoots
+          : [];
+
+      const seen = new Set<string>();
+      const allowedRoots: Array<string> = [];
+      const addAllowedRoot = (candidate: string | undefined) => {
+        const trimmed = candidate?.trim();
+        if (trimmed === undefined || trimmed.length === 0 || !isAbsolutePath(trimmed)) return;
+        const key = normalizeProjectPathForComparison(trimmed);
+        if (seen.has(key)) return;
+        seen.add(key);
+        allowedRoots.push(trimmed);
+      };
+      addAllowedRoot(defaultRoot);
+      addAllowedRoot(projectRoot);
+      for (const candidate of additionalRoots) {
+        addAllowedRoot(candidate);
+      }
+
+      const targetRoot = selectMentionedAllowedRoot(taskText, defaultRoot, allowedRoots);
+      return yield* rootContextLoader.load({ root: targetRoot, task: builtTaskText }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fsService.value),
+        Effect.provideService(Path.Path, pathService.value),
+        Effect.catchCause(() => Effect.undefined),
+      );
+    },
   );
 
   const acquireLeafInspectorDispatchSlot = (
@@ -1307,14 +1456,13 @@ const make = Effect.gen(function* () {
     SynchronizedRef.modifyEffect(leafInspectorDispatchReservations, (reserved) =>
       threadManagement.getThreadRecords(parentThreadId, ["subagents"]).pipe(
         Effect.map(({ subagents }) => {
-          if ((reserved.get(parentThreadId) ?? 0) > 0) {
-            return [false, reserved] as const;
-          }
-          if (countActiveLeafInspectorChildren(subagents) > 0) {
+          const reservedCount = reserved.get(parentThreadId) ?? 0;
+          const activeCount = countActiveLeafInspectorChildren(subagents);
+          if (reservedCount + activeCount >= maxActiveLeafInspectors) {
             return [false, reserved] as const;
           }
           const next = new Map(reserved);
-          next.set(parentThreadId, 1);
+          next.set(parentThreadId, reservedCount + 1);
           return [true, next] as const;
         }),
         Effect.mapError(() =>
@@ -1329,7 +1477,9 @@ const make = Effect.gen(function* () {
   const releaseLeafInspectorDispatchSlot = (parentThreadId: ThreadId) =>
     SynchronizedRef.update(leafInspectorDispatchReservations, (reserved) => {
       const next = new Map(reserved);
-      next.delete(parentThreadId);
+      const nextCount = (reserved.get(parentThreadId) ?? 0) - 1;
+      if (nextCount <= 0) next.delete(parentThreadId);
+      else next.set(parentThreadId, nextCount);
       return next;
     });
 
@@ -1784,9 +1934,38 @@ const make = Effect.gen(function* () {
     acknowledgeTerminal = false,
     acknowledgementOperation = "task-status-acknowledge",
     suppressDeliveredResult = false,
+    controlTool?: "task_status" | "task_cancel",
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     yield* requireCapability(scope);
-    const task = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
+    const parent = yield* loadThreadRecords(scope.thread.threadId, ["subagents"], {
+      subagentIds: [taskId],
+    });
+    if (controlTool !== undefined) {
+      const callerRole = yield* resolveCallerDelegatedRole(scope, threadManagement, parent.thread);
+      if (callerRole === "inspector") {
+        return yield* failure(
+          "capability_denied",
+          `The delegated inspector role cannot use ${controlTool}.`,
+        );
+      }
+      if (
+        callerRole === "planner" &&
+        !parent.subagents.some(
+          (candidate) =>
+            candidate.id === taskId &&
+            candidate.threadId === scope.thread.threadId &&
+            candidate.origin === "app_owned" &&
+            candidate.remoteChild === undefined &&
+            isLeafInspectorPrompt(candidate.prompt),
+        )
+      ) {
+        return yield* failure(
+          "capability_denied",
+          `The delegated planner role can only use ${controlTool} for its own local Inspector tasks.`,
+        );
+      }
+    }
+    const task = parent.subagents.find(
       (candidate) =>
         candidate.id === taskId &&
         candidate.origin === "app_owned" &&
@@ -1940,9 +2119,16 @@ const make = Effect.gen(function* () {
       : null;
     const resultContextTransferId = resultTransfer?.id ?? null;
     const latestTerminalResultContextTransferId = resultTransferForRun(terminalRun)?.id ?? null;
+    const monitorRunIds = monitorUpdateRunIds(childControls.messages);
+    const activeTaskRun = (followupRuns ?? childControls.runs).findLast(
+      (run) =>
+        !monitorRunIds.has(run.id) &&
+        !ThreadManagementService.isTerminalRunStatus(run.status) &&
+        !(run.status === "queued" && run.queueHeld === true),
+    );
     const executionRun =
       task.result === null
-        ? (taskResultRun ?? childRun)
+        ? (activeTaskRun ?? taskResultRun ?? childRun)
         : (childControls.runs.find((run) => run.id === resultTransfer?.sourcePoint.runId) ??
           childRun);
     const modelSelection = executionRun?.modelSelection ??
@@ -2044,8 +2230,8 @@ const make = Effect.gen(function* () {
     requestedTimeoutMs: number | undefined,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     const timeoutMs = Math.min(
-      MAX_WAIT_TIMEOUT_MS,
-      Math.max(1, requestedTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
+      maxWaitTimeoutMs,
+      Math.max(1, requestedTimeoutMs ?? ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS),
     );
     const delivered = (waited: Option.Option<OrchestratorMcpDelegateTaskResult>) =>
       Option.isSome(waited) && isTerminalTaskStatus(waited.value.status);
@@ -2930,13 +3116,15 @@ const make = Effect.gen(function* () {
       };
     }),
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
+      const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
+      const callerRole = yield* resolveCallerDelegatedRole(scope, threadManagement, parent.thread);
+      const denial = restrictedDelegateTaskDenial(callerRole, input);
+      if (denial !== undefined) return yield* denial;
       const environmentId =
         input.target === undefined
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
-        yield* requireCapability(callerScope);
-        const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // The task's child runs as an ordinary thread there; this thread keeps the task.
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
@@ -2946,55 +3134,22 @@ const make = Effect.gen(function* () {
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
           : readTask(scope, taskId, false, true);
       }
-      const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
-      const delegationGuardrailFailure = (message: string) =>
-        failure("orchestration_error", message);
-      const callerIsLeafInspector =
-        parent.thread.lineage.relationshipToParent === "subagent" &&
-        parent.thread.lineage.parentThreadId !== null
-          ? yield* threadManagement
-              .getThreadRecords(parent.thread.lineage.parentThreadId, ["subagents"])
-              .pipe(
-                Effect.map(({ subagents }) =>
-                  subagents.some(
-                    (task) =>
-                      task.origin === "app_owned" &&
-                      task.childThreadId === parent.thread.id &&
-                      isLeafInspectorPrompt(task.prompt),
-                  ),
-                ),
-                Effect.mapError(() =>
-                  delegationGuardrailFailure(
-                    "Unable to verify delegate lineage for delegate_task.",
-                  ),
-                ),
-              )
-          : false;
-      if (callerIsLeafInspector) {
-        return yield* failure(
-          "invalid_request",
-          "Leaf Inspector delegates cannot call delegate_task.",
-        );
-      }
-      let activeLeafInspectorChildCount = yield* threadManagement
-        .getThreadRecords(scope.thread.threadId, ["subagents"])
-        .pipe(
-          Effect.map(({ subagents }) => countActiveLeafInspectorChildren(subagents)),
-          Effect.mapError(() =>
-            delegationGuardrailFailure(
-              "Unable to verify active leaf Inspector delegates for delegate_task.",
-            ),
-          ),
-        );
-      const leafInspectorRefusal = leafInspectorDelegationRefused(input, {
-        callerIsLeafInspector,
-        activeLeafInspectorChildCount,
-      });
+      const leafInspectorRefusal = leafInspectorDelegationRefused(input);
       if (leafInspectorRefusal !== undefined) {
         return yield* failure("invalid_request", leafInspectorRefusal);
       }
+      if (
+        input.target?.projectId !== undefined &&
+        input.target.projectId !== parent.thread.projectId
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
+        );
+      }
       const providers = yield* loadProviders;
-      let delegateInput = input;
+      let delegateInput =
+        input.role === "planner" ? { ...input, ...plannerDelegationModes(input) } : input;
       let defaultRoleSelection: ModelSelection | undefined;
       if (input.role !== undefined && input.role !== "general") {
         const settings = yield* serverSettings.getSettings.pipe(
@@ -3035,7 +3190,7 @@ const make = Effect.gen(function* () {
         if (matchesTarget) {
           defaultRoleSelection = selection;
           delegateInput = {
-            ...input,
+            ...delegateInput,
             ...(role === "inspector" ? leafInspectorDelegationModes() : {}),
             target: {
               ...input.target,
@@ -3044,15 +3199,6 @@ const make = Effect.gen(function* () {
             },
           };
         }
-      }
-      if (
-        delegateInput.target?.projectId !== undefined &&
-        delegateInput.target.projectId !== parent.thread.projectId
-      ) {
-        return yield* failure(
-          "invalid_request",
-          "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
-        );
       }
       const parentRun = parent.runs
         .filter(ThreadManagementService.isActiveRun)
@@ -3075,18 +3221,6 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
-      const leafInspectorDispatchReserved =
-        delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation
-          ? yield* acquireLeafInspectorDispatchSlot(scope.thread.threadId)
-          : false;
-      if (delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation) {
-        if (!leafInspectorDispatchReserved) {
-          return yield* failure(
-            "invalid_request",
-            "This thread already has an active leaf Inspector delegate. Wait for it to finish or cancel it before starting another.",
-          );
-        }
-      }
       const dispatchDelegatedTask = Effect.gen(function* () {
         const target = yield* resolveTargetRechecking({
           parent,
@@ -3134,6 +3268,11 @@ const make = Effect.gen(function* () {
           }
           workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
         }
+        const preinjectedRootContext = yield* loadPreinjectedRootContext(
+          parent.thread,
+          delegateInput.task,
+          taskPrompt(delegateInput),
+        );
         // ThreadManagementService.dispatch is the chokepoint for this command
         // type's own enablement check, using the same command id and its
         // receipt-replay exemption, so no separate assert runs here.
@@ -3146,7 +3285,7 @@ const make = Effect.gen(function* () {
             parentThreadId: scope.thread.threadId,
             parentRunId: parentRun.id,
             parentNodeId,
-            task: taskPrompt(delegateInput),
+            task: taskPrompt(delegateInput, { preinjectedRootContext }),
             ...(delegateInput.title === undefined ? {} : { title: delegateInput.title }),
             modelSelection: target.modelSelection,
             runtimeMode,
@@ -3168,11 +3307,23 @@ const make = Effect.gen(function* () {
             ),
           );
       });
-      const result = yield* leafInspectorDispatchReserved
-        ? dispatchDelegatedTask.pipe(
-            Effect.ensuring(releaseLeafInspectorDispatchSlot(scope.thread.threadId)),
-          )
-        : dispatchDelegatedTask;
+      const result =
+        delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation
+          ? yield* Effect.acquireUseRelease(
+              acquireLeafInspectorDispatchSlot(scope.thread.threadId),
+              (acquired) =>
+                acquired
+                  ? dispatchDelegatedTask
+                  : Effect.fail(
+                      failure(
+                        "invalid_request",
+                        leafInspectorLimitMessage(maxActiveLeafInspectors),
+                      ),
+                    ),
+              (acquired) =>
+                acquired ? releaseLeafInspectorDispatchSlot(scope.thread.threadId) : Effect.void,
+            )
+          : yield* dispatchDelegatedTask;
       const taskEvent = result.storedEvents.find(
         (stored) =>
           stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
@@ -3206,11 +3357,27 @@ const make = Effect.gen(function* () {
     }),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
-      return yield* readTask(scope, taskId, false, true, "task-status-acknowledge", true);
+      return yield* readTask(
+        scope,
+        taskId,
+        false,
+        true,
+        "task-status-acknowledge",
+        true,
+        "task_status",
+      );
     }),
     cancelTask: Effect.fn("OrchestratorMcpService.cancelTask")(function* (callerScope, input) {
       const scope = yield* requireThreadScope(callerScope, "task_cancel");
-      const current = yield* readTask(scope, input.taskId);
+      const current = yield* readTask(
+        scope,
+        input.taskId,
+        false,
+        false,
+        "task-status-acknowledge",
+        false,
+        "task_cancel",
+      );
       const childThreadId = current.childThreadId;
       if (childThreadId === null) {
         // The task runs in a linked environment: its thread there is stopped through the link.
@@ -3902,8 +4069,8 @@ const make = Effect.gen(function* () {
           threadId: input.threadId,
           ...(input.runId === undefined ? {} : { runId: input.runId }),
           timeoutMs: Math.min(
-            MAX_WAIT_TIMEOUT_MS,
-            Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
+            maxWaitTimeoutMs,
+            Math.max(1, input.timeoutMs ?? ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS),
           ),
           ...(input.untilDelegatedWorkSettled === true ? { untilDelegatedWorkSettled: true } : {}),
         })

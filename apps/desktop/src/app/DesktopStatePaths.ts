@@ -12,15 +12,30 @@ function normalizeConfiguredBaseDir(t3Home: Option.Option<string>): Option.Optio
   return trimmed.length > 0 ? Option.some(trimmed) : Option.none();
 }
 
+function isExistingDirectory(path: string): boolean {
+  try {
+    return NodeFS.statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 export function resolveDesktopBaseDir(input: {
   readonly homeDirectory: string;
+  readonly isDevelopment?: boolean;
   readonly joinPath: JoinPath;
   readonly t3Home: Option.Option<string>;
 }): string {
   return Option.getOrElse(normalizeConfiguredBaseDir(input.t3Home), () => {
+    const stateSubdir = input.isDevelopment ? "dev" : "userdata";
     const next = input.joinPath(input.homeDirectory, ".ec");
     const previous = input.joinPath(input.homeDirectory, ".t3");
-    if (!NodeFS.existsSync(next) && NodeFS.existsSync(previous)) return previous;
+    if (
+      !isExistingDirectory(input.joinPath(next, stateSubdir)) &&
+      isExistingDirectory(input.joinPath(previous, stateSubdir))
+    ) {
+      return previous;
+    }
     return next;
   });
 }

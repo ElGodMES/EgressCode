@@ -74,4 +74,24 @@ describe("buildThreadActionMenuItems", () => {
     expect(items.find((item) => item.id === "archive")?.disabled).toBe(true);
     expect(items.find((item) => item.id === "turn-into-project")?.disabled).toBe(true);
   });
+
+  it.each([false, true])("shows export for read-only viewers (exporting: %s)", (isExporting) => {
+    const items = buildThreadActionMenuItems({ ...baseState, canOperate: false, isExporting });
+    const copyIndex = items.findIndex((item) => item.id === "copy");
+    expect(items.slice(copyIndex, copyIndex + 3).map((item) => item.id)).toEqual([
+      "copy",
+      "export",
+      "project-settings",
+    ]);
+    expect(items[copyIndex + 1]).toMatchObject({
+      label: isExporting ? "Exporting…" : "Export conversation",
+      icon: "download",
+      disabled: isExporting,
+      children: [
+        { id: "export-markdown", icon: "file-text", disabled: isExporting },
+        { id: "export-json", icon: "braces", disabled: isExporting },
+        { id: "copy-markdown", icon: "copy", disabled: isExporting, separatorBefore: true },
+      ],
+    });
+  });
 });

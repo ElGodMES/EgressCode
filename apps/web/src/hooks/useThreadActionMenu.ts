@@ -26,6 +26,10 @@ import {
 import { titleRegenerationToast } from "../components/threadTitleRegenerationToast";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { copyThreadReference } from "../lib/copyThreadReference";
+import {
+  isThreadExportInFlight,
+  runThreadConversationExport,
+} from "../lib/exportThreadConversation";
 import { m } from "../i18n/messages";
 import { threadChipCopyTarget } from "@egresscode/client-runtime/thread-reference";
 import { threadEnvironment } from "../state/threads";
@@ -149,6 +153,7 @@ export function useThreadActionMenu(input: {
         isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
         canSnoozeNow: canSnooze(thread, { now: now.toISOString() }),
         isRegeneratingTitle,
+        isExporting: isThreadExportInFlight(threadRef),
         isRunning: !threadRuntimeCanArchive(thread.runtime),
         supports,
         snoozePresets,
@@ -195,6 +200,11 @@ export function useThreadActionMenu(input: {
         }
       };
       switch (action) {
+        case "export-markdown":
+        case "export-json":
+        case "copy-markdown":
+          void runThreadConversationExport(threadRef, action, thread.title);
+          return;
         case "find":
           onFind?.(threadRef);
           return;

@@ -4,6 +4,8 @@ import { serializeComposerFileLink } from "./composerTrigger.ts";
 import { extractMarkdownLinkHrefs, resolveMarkdownFileLinkTarget } from "./markdownLinks.ts";
 
 import {
+  dedupeHastAdjacentFileReferences,
+  type HastFileDedupeNode,
   inlineCodeFilePathCandidate,
   isMarkdownFileLinkLabel,
   parseMarkdownFileLink,
@@ -17,8 +19,100 @@ describe("isMarkdownFileLinkLabel", () => {
     ["example.ts:99", "/repo/src/example.ts:12", false],
     ["example.ts:12-20", "/repo/src/example.ts:12-20", true],
     ["example.ts:12-20", "/repo/src/example.ts:12", false],
+    [
+      "`AgentTeamSettings.tsx`",
+      "file:///C:/Github/EgressCode/apps/web/AgentTeamSettings.tsx",
+      true,
+    ],
+    [
+      "AgentTeamSettings.tsx#L42",
+      "file:///C:/Github/EgressCode/apps/web/AgentTeamSettings.tsx#L42",
+      true,
+    ],
+    ["`AgentTeamSettings.tsx:42-50`", "/repo/apps/web/AgentTeamSettings.tsx#L42-L50", true],
+    ["AgentTeamSettings.tsx#L10", "/repo/apps/web/AgentTeamSettings.tsx#L42", false],
+    [
+      "the settings component",
+      "file:///C:/Github/EgressCode/apps/web/AgentTeamSettings.tsx",
+      false,
+    ],
+    ["example.ts#section", "/repo/src/example.ts", false],
   ])("classifies %s for %s", (label, href, expected) => {
     expect(isMarkdownFileLinkLabel(label, href)).toBe(expected);
+  });
+});
+
+describe("dedupeHastAdjacentFileReferences", () => {
+  const text = (value: string): HastFileDedupeNode => ({ type: "text", value });
+  const link = (label: string, href: string): HastFileDedupeNode => ({
+    type: "element",
+    tagName: "a",
+    properties: { href },
+    children: [text(label)],
+  });
+  const code = (value: string): HastFileDedupeNode => ({
+    type: "element",
+    tagName: "code",
+    properties: { dataInlineCode: "" },
+    children: [text(value)],
+  });
+
+  it("collapses parenthetical and infix duplicate shortened file chips while keeping more specific hrefs", () => {
+    const fileUrl =
+      "file:///C:/Github/EgressCode/apps/web/src/components/settings/AgentTeamSettings.tsx";
+    const relPath = "apps/web/src/components/settings/AgentTeamSettings.tsx";
+    const tree: HastFileDedupeNode = {
+      type: "root",
+      children: [
+        {
+          type: "element",
+          tagName: "p",
+          children: [
+            text("See "),
+            code(relPath),
+            text(" ("),
+            link("AgentTeamSettings.tsx", fileUrl),
+            text(") and "),
+            link("AgentTeamSettings.tsx", fileUrl),
+            text(" — "),
+            code(relPath),
+            text("."),
+          ],
+        },
+      ],
+    };
+    dedupeHastAdjacentFileReferences(tree, "C:\\Github\\EgressCode");
+    expect(tree.children?.[0]?.children).toEqual([
+      text("See "),
+      link("AgentTeamSettings.tsx", fileUrl),
+      text(" and "),
+      link("AgentTeamSettings.tsx", fileUrl),
+      text("."),
+    ]);
+  });
+
+  it("preserves distinct paths with the same basename and distinct line numbers", () => {
+    const tree: HastFileDedupeNode = {
+      type: "root",
+      children: [
+        {
+          type: "element",
+          tagName: "p",
+          children: [
+            code("packages/a/index.ts"),
+            text(" ("),
+            code("packages/b/index.ts"),
+            text(") and "),
+            link("Foo.tsx#L10", "/repo/apps/web/Foo.tsx#L10"),
+            text(" ("),
+            link("Foo.tsx#L42", "/repo/apps/web/Foo.tsx#L42"),
+            text(")"),
+          ],
+        },
+      ],
+    };
+    dedupeHastAdjacentFileReferences(tree, "/repo");
+    expect(tree.children?.[0]?.children).toHaveLength(8);
   });
 });
 

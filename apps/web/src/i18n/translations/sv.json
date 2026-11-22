@@ -11443,5 +11443,22 @@
   "71ebf2ed865b258e": "{status, select, inProgress {Mergar en pull request} completed {Mergade en pull request} failed {Kunde inte merga en pull request} declined {Avböjde att merga en pull request} stopped {Slutade merga en pull request} other {Mergar en pull request}}",
   "9e7150a1d7bc1033": "{status, select, inProgress {Mergar {changeRequest} #{number}} completed {Mergade {changeRequest} #{number}} failed {Kunde inte merga {changeRequest} #{number}} declined {Avböjde att merga {changeRequest} #{number}} stopped {Slutade merga {changeRequest} #{number}} other {Mergar {changeRequest} #{number}}}",
   "60bb2086b5154f2d": "{status, select, inProgress {Läser CI-loggar} completed {Läste CI-loggar} failed {Kunde inte läsa CI-loggar} declined {Avböjde att läsa CI-loggar} stopped {Slutade läsa CI-loggar} other {Läser CI-loggar}}",
-  "880dacab4c72ea38": "{status, select, inProgress {Kör om CI} completed {Körde om CI} failed {Kunde inte köra om CI} declined {Avböjde att köra om CI} stopped {Slutade köra om CI} other {Kör om CI}}"
+  "880dacab4c72ea38": "{status, select, inProgress {Kör om CI} completed {Körde om CI} failed {Kunde inte köra om CI} declined {Avböjde att köra om CI} stopped {Slutade köra om CI} other {Kör om CI}}",
+  "0385d2931027883e": "Kopierar konversationen…",
+  "30beca8498d2f8a3": "Exporterar konversationen…",
+  "06486388fe60e0af": "Urklipps-API:t är inte tillgängligt för att kopiera konversationen som Markdown.",
+  "dc015de6a1daa59e": "Det gick inte att kopiera konversationen som Markdown till urklipp.",
+  "420a4f40fd25aefc": "Markdown kopierades till urklipp",
+  "c7617459744ad3e7": "Konversationen exporterades",
+  "431e8803c1a9e1d2": "Ladda ned .md",
+  "3dd82372b9977eb0": "Det gick inte att kopiera konversationen",
+  "b0569e0e9344c50b": "Det gick inte att exportera konversationen",
+  "3621fdf7bea507ee": "Exporterar…",
+  "619dc9f426b4063f": "Exportera konversationen",
+  "6e0178409e00a616": "Exportera som Markdown (.md)",
+  "18739122d4707c9c": "Exportera som JSON (.json)",
+  "26cd7480f17cebfa": "Kopiera Markdown",
+  "ddaabd3d61758379": "Exportera konversationen som Markdown",
+  "44917d08043bbede": "Exportera konversationen som JSON",
+  "39fad50a2819a36f": "Kopiera konversationen som Markdown"
 }

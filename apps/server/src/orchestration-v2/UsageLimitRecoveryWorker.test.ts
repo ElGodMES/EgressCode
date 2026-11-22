@@ -2,13 +2,18 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
+  MessageId,
   NodeId,
+  PositiveInt,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
+  RunAttemptId,
   RunId,
   RuntimeRequestId,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2UsageLimitAlternate,
@@ -23,6 +28,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { STANDING_CHILD_PREAMBLE } from "../mcp/delegatedTaskModes.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -33,6 +39,7 @@ import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import {
   limitRecoveryCommand,
   recoveryRole,
+  resolveSubagentUsageLimitFallback,
   usageLimitChoiceCommand,
 } from "./UsageLimitRecoveryWorker.ts";
 
@@ -267,11 +274,13 @@ it("resolves the team lead and delegated roles before matching provider and mode
   const roles = [
     { id: "orchestrator", label: "Orchestrator" },
     { id: "coder", label: "Coder", fallbackModelSelection: sampleAlternate.selection },
+    { id: "reviewer", label: "Reviewer", fallbackModelSelection: sampleAlternate.selection },
     { id: "inspector", label: "Inspector" },
   ];
   const assignments = {
     orchestrator: thread.modelSelection,
     coder: thread.modelSelection,
+    reviewer: thread.modelSelection,
     inspector: thread.modelSelection,
   };
   assert.equal(
@@ -313,8 +322,316 @@ it("resolves the team lead and delegated roles before matching provider and mode
       ?.id,
     "coder",
   );
+  assert.equal(
+    recoveryRole(
+      {
+        ...child,
+        firstUserPrompt: `${STANDING_CHILD_PREAMBLE}\n\nTeam Reviewer — inspect the diff.`,
+      },
+      roles,
+      assignments,
+    )?.id,
+    "reviewer",
+  );
+  assert.equal(
+    recoveryRole(
+      {
+        ...child,
+        firstUserPrompt: `${STANDING_CHILD_PREAMBLE}\n\nBrief: [Coder]\nImplement the change.`,
+      },
+      roles,
+      assignments,
+    )?.id,
+    "coder",
+  );
+  assert.equal(
+    recoveryRole(
+      {
+        ...child,
+        title: "Team Reviewer",
+        firstUserPrompt: `${STANDING_CHILD_PREAMBLE}\n\nInspect the diff.`,
+      },
+      roles,
+      assignments,
+    )?.id,
+    "reviewer",
+  );
+  assert.equal(
+    recoveryRole(
+      {
+        ...child,
+        title: "Reviewer",
+        firstUserPrompt: `${STANDING_CHILD_PREAMBLE}\n\nInspect the diff.`,
+      },
+      roles,
+      assignments,
+    )?.id,
+    "reviewer",
+  );
+  for (const proseCase of [
+    {
+      firstUserPrompt: `${STANDING_CHILD_PREAMBLE}\n\nFix the regression Reviewer reported in Orchestrator.ts.`,
+    },
+    {
+      firstUserPrompt: `${STANDING_CHILD_PREAMBLE}\n\nAddress Team Reviewer findings.`,
+    },
+    {
+      firstUserPrompt: `${STANDING_CHILD_PREAMBLE}\n\nImplement what Planner proposed in ec_scratchpad.`,
+    },
+    {
+      title: "Fix Reviewer crash",
+      firstUserPrompt: `${STANDING_CHILD_PREAMBLE}\n\nInvestigate the stack trace.`,
+    },
+  ]) {
+    assert.isUndefined(
+      recoveryRole(
+        { ...child, ...proseCase },
+        [...roles, { id: "planner", label: "Planner" }],
+        assignments,
+      ),
+    );
+    assert.equal(
+      recoveryRole({ ...child, ...proseCase }, [...roles, { id: "planner", label: "Planner" }], {
+        orchestrator: thread.modelSelection,
+        coder: thread.modelSelection,
+        reviewer: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4-mini",
+        },
+        planner: sampleAlternate.selection,
+      })?.id,
+      "coder",
+    );
+  }
   assert.isUndefined(recoveryRole(child, roles, assignments));
   assert.equal(recoveryRole(child, roles, { coder: thread.modelSelection })?.id, "coder");
+});
+
+describe("resolveSubagentUsageLimitFallback", () => {
+  const fallbackProvider: ServerProvider = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    displayName: "Claude",
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-10-19T11:55:00.000Z",
+    models: [
+      {
+        slug: "claude-sonnet-4-6",
+        name: "Sonnet 4.6",
+        isCustom: false,
+        isDefault: true,
+        capabilities: null,
+      },
+    ],
+    slashCommands: [],
+    skills: [],
+  };
+
+  it("returns the role fallback once and stops after the fallback selection already ran", () => {
+    const at = DateTime.makeUnsafe(nowMs);
+    const taskId = NodeId.make("node:delegated-task");
+    const runId = RunId.make("run:blocked");
+    const rootNodeId = NodeId.make("node:child-root");
+    const primarySelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5.4",
+    };
+    const fallbackSelection = {
+      instanceId: fallbackProvider.instanceId,
+      model: "claude-sonnet-4-6",
+    };
+    const blockedRun = {
+      id: runId,
+      threadId: ThreadId.make("thread:child"),
+      userMessageId: MessageId.make("message:child-1"),
+      ordinal: PositiveInt.make(1),
+      providerInstanceId: primarySelection.instanceId,
+      providerThreadId: ProviderThreadId.make("provider-thread:child"),
+      modelSelection: primarySelection,
+      status: "failed" as const,
+      activeAttemptId: RunAttemptId.make("attempt:1"),
+      rootNodeId,
+      requestedAt: at,
+      startedAt: at,
+      completedAt: at,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    const baseInput = {
+      childThread: {
+        projectId: ProjectId.make("project:limited"),
+        lineage: {
+          parentThreadId: ThreadId.make("thread:parent"),
+          relationshipToParent: "subagent" as const,
+          rootThreadId: ThreadId.make("thread:parent"),
+        },
+        forkedFrom: {
+          type: "node" as const,
+          threadId: ThreadId.make("thread:parent"),
+          nodeId: taskId,
+        },
+        archivedAt: null,
+        deletedAt: null,
+        settledOverride: null,
+        agentRoles: [{ id: "coder", label: "Coder", fallbackModelSelection: fallbackSelection }],
+        agentRoleAssignments: { coder: primarySelection },
+        title: "Team Coder",
+      },
+      blockedRun,
+      taskRuns: [blockedRun],
+      turnItems: [
+        {
+          id: TurnItemId.make("item:error"),
+          threadId: blockedRun.threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerThreadId: blockedRun.providerThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: PositiveInt.make(1),
+          status: "failed" as const,
+          title: "Usage limit",
+          startedAt: at,
+          completedAt: at,
+          updatedAt: at,
+          type: "error" as const,
+          failure: {
+            class: "usage_limit" as const,
+            message: "Codex usage limit reached.",
+            code: null,
+            retryable: null,
+            resetAt: null,
+          },
+        },
+      ],
+      runtimeRequests: [],
+      firstUserPrompt: "Act as the implementation sub-agent for this task.\n\nFix it.",
+      parentTask: {
+        id: taskId,
+        origin: "app_owned" as const,
+        result: null,
+        prompt: "Fix it.",
+      },
+      settings: DEFAULT_SERVER_SETTINGS,
+      providers: [fallbackProvider],
+      nowMs,
+    };
+
+    const eligible = resolveSubagentUsageLimitFallback(baseInput);
+    assert.equal(eligible?.role.id, "coder");
+    assert.deepEqual(eligible?.selection, fallbackSelection);
+
+    assert.isNull(
+      resolveSubagentUsageLimitFallback({
+        ...baseInput,
+        taskRuns: [
+          blockedRun,
+          { id: RunId.make("run:fallback"), modelSelection: fallbackSelection },
+        ],
+      }),
+    );
+    assert.isNull(
+      resolveSubagentUsageLimitFallback({
+        ...baseInput,
+        parentTask: { ...baseInput.parentTask, cancelledRunId: runId },
+      }),
+    );
+    assert.isNull(
+      resolveSubagentUsageLimitFallback({
+        ...baseInput,
+        parentTask: { ...baseInput.parentTask, result: "Already settled" },
+      }),
+    );
+    assert.isNull(
+      resolveSubagentUsageLimitFallback({
+        ...baseInput,
+        providers: [],
+      }),
+    );
+
+    const selectionWithStaleOptions = {
+      ...fallbackSelection,
+      options: [
+        { id: "reasoningEffort", value: "high" },
+        { id: "thinking_level", value: "medium" },
+      ],
+    };
+    const providerWithOptionDescriptors: ServerProvider = {
+      ...fallbackProvider,
+      models: [
+        {
+          slug: "claude-sonnet-4-6",
+          name: "Sonnet 4.6",
+          isCustom: false,
+          isDefault: true,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "thinking_level",
+                label: "Thinking",
+                type: "select",
+                options: [{ id: "medium", label: "Medium" }],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    assert.deepEqual(
+      resolveSubagentUsageLimitFallback({
+        ...baseInput,
+        childThread: {
+          ...baseInput.childThread,
+          agentRoles: [
+            { id: "coder", label: "Coder", fallbackModelSelection: selectionWithStaleOptions },
+          ],
+        },
+        providers: [providerWithOptionDescriptors],
+      })?.selection,
+      {
+        ...fallbackSelection,
+        options: [{ id: "thinking_level", value: "medium" }],
+      },
+    );
+    assert.deepEqual(
+      resolveSubagentUsageLimitFallback({
+        ...baseInput,
+        childThread: {
+          ...baseInput.childThread,
+          agentRoles: [
+            {
+              id: "coder",
+              label: "Coder",
+              fallbackModelSelection: {
+                ...fallbackSelection,
+                options: [{ id: "reasoningEffort", value: "high" }],
+              },
+            },
+          ],
+        },
+        providers: [providerWithOptionDescriptors],
+      })?.selection,
+      fallbackSelection,
+    );
+    assert.deepEqual(
+      resolveSubagentUsageLimitFallback({
+        ...baseInput,
+        childThread: {
+          ...baseInput.childThread,
+          agentRoles: [
+            { id: "coder", label: "Coder", fallbackModelSelection: selectionWithStaleOptions },
+          ],
+        },
+        providers: [fallbackProvider],
+      })?.selection,
+      selectionWithStaleOptions,
+    );
+  });
 });
 
 describe("UsageLimitRecoveryWorker choice sweep", () => {
@@ -532,6 +849,66 @@ describe("UsageLimitRecoveryWorker choice sweep", () => {
           assert.equal(sent.length, 1);
           assert.equal(sent[0]?.type, "thread.usage-limit-choice.offer");
           assert.equal((yield* Ref.get(armed)).length, 1);
+          assert.equal(yield* Ref.get(sweeps), 2);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "delegates subagent usage-limit failover to the orchestrator without offering a user-only choice card",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        const failovers = yield* Ref.make<ReadonlyArray<string>>([]);
+        const sweeps = yield* Ref.make(0);
+        const candidate = failedThread(5 * 60_000, -HOUR_MS, {
+          delegatedTaskId: NodeId.make("node:delegated-task"),
+          parentThreadId: ThreadId.make("thread:parent"),
+        });
+        const layer = UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Scheduler.layer,
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getLimitRecoveryCandidates: () =>
+                  Ref.updateAndGet(sweeps, (count) => count + 1).pipe(
+                    Effect.map((count) => (count === 1 ? [candidate] : [])),
+                  ),
+                getLimitRecoveryWakeAt: () => Effect.succeed(null),
+              }),
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                dispatch: (command) =>
+                  Ref.update(dispatched, (list) => [...list, command]).pipe(
+                    Effect.as({ sequence: 1, replayed: false } as never),
+                  ),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.never,
+                failoverSubagentUsageLimit: (threadId, runId) =>
+                  Ref.update(failovers, (list) => [...list, `${threadId}:${runId}`]).pipe(
+                    Effect.as({}),
+                  ),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([alternateProvider]),
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  autoResumeLimitedThreads: true,
+                  snoozeLimitedThreads: false,
+                }),
+                streamChanges: Stream.never,
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          yield* TestClock.adjust("5 seconds");
+          yield* TestClock.adjust("30 seconds");
+          assert.deepEqual(yield* Ref.get(failovers), [`${candidate.id}:${candidate.latestRunId}`]);
+          assert.deepEqual(yield* Ref.get(dispatched), []);
           assert.equal(yield* Ref.get(sweeps), 2);
         }).pipe(Effect.provide(layer));
       }),

@@ -298,6 +298,78 @@ it.effect("continues whole-word searches after a filtered grep page", () =>
   ).pipe(Effect.provide(testLayer)),
 );
 
+it.effect(
+  "marks grepAsync content search truncated when any file reaches maxMatchesPerFile (100)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const makeItems = (count: number): GrepResult["items"] =>
+          Array.from({ length: count }, (_, index) => ({
+            path: "/workspace/project/src/dense.ts",
+            relativePath: "src/dense.ts",
+            fileName: "dense.ts",
+            gitStatus: "unmodified",
+            size: 10,
+            modified: 0,
+            isBinary: false,
+            totalFrecencyScore: 0,
+            accessFrecencyScore: 0,
+            modificationFrecencyScore: 0,
+            lineNumber: index + 1,
+            col: 0,
+            byteOffset: index * 7,
+            lineContent: "needle",
+            matchRanges: [[0, 6]] as Array<[number, number]>,
+          }));
+        let itemCount = 100;
+        const grep = vi.fn(async () => ({
+          ok: true as const,
+          value: {
+            items: makeItems(itemCount),
+            totalMatched: itemCount,
+            totalFilesSearched: 1,
+            totalFiles: 1,
+            filteredFileCount: 1,
+            nextCursor: null,
+          } satisfies GrepResult,
+        }));
+        const finder = {
+          destroy: vi.fn(),
+          waitForIndexReady: vi.fn(async () => ({ ok: true as const, value: true })),
+          getScanProgressAsync: async () => ({
+            ok: true as const,
+            value: { isScanning: false },
+          }),
+          watchAsync: async () => ({ ok: true as const, value: () => undefined }),
+          grepAsync: grep,
+        } as unknown as FileFinder;
+        vi.spyOn(FileFinder, "create").mockReturnValueOnce({ ok: true, value: finder });
+
+        const searchIndex = yield* WorkspaceSearchIndex.make("/workspace/project", "content");
+        const capped = yield* searchIndex.searchContents({
+          query: "needle",
+          limit: 500,
+          caseSensitive: true,
+          wholeWord: false,
+          useRegex: false,
+        });
+        expect(capped.matches).toHaveLength(100);
+        expect(capped.truncated).toBe(true);
+
+        itemCount = 99;
+        const uncapped = yield* searchIndex.searchContents({
+          query: "needle",
+          limit: 500,
+          caseSensitive: true,
+          wholeWord: false,
+          useRegex: false,
+        });
+        expect(uncapped.matches).toHaveLength(99);
+        expect(uncapped.truncated).toBe(false);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
 it.live("answers content searches with git grep while a slow content index builds", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -406,6 +478,13 @@ it.live("answers content searches with git grep while a slow content index build
     expect(invalid.matches).toEqual([]);
     expect(invalid.regexFallbackError).toBeDefined();
     expect(yield* search({ limit: 1 })).toMatchObject({ truncated: true });
+    yield* fileSystem.writeFileString(
+      path.join(cwd, "src/many.ts"),
+      `${Array.from({ length: 105 }, (_, index) => `perFileCapToken_${index}`).join("\n")}\n`,
+    );
+    const perFileCapped = yield* search({ query: "perFileCapToken", limit: 500 });
+    expect(perFileCapped.matches).toHaveLength(100);
+    expect(perFileCapped.truncated).toBe(true);
     expect(grep).not.toHaveBeenCalled();
 
     // When git cannot give regex results or their ranges, fff answers once ready instead.

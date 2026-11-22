@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import { OrchestratorMcpFailure } from "@egresscode/contracts";
+import { hasAgentTeamLeadPreamble } from "@egresscode/shared/agentTeamSend";
 import { isWindowsRenameLock } from "@egresscode/shared/atomicWrite";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { isAbsolutePath, normalizeProjectPathForComparison } from "@egresscode/shared/path";
@@ -11,15 +12,32 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import type { Tool } from "effect/ai";
 
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
+import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertLiveCaller, loadCaller } from "../../threadAccess.ts";
 import { resolveInsideWorkspace, resolveSelectedWorkspaceRoot } from "../workspace/handlers.ts";
-import { LessonToolkit } from "./tools.ts";
+import {
+  type LessonRole,
+  type LessonSeverity,
+  type LessonTags,
+  lessonMatchesPaths,
+  lessonMatchesRole,
+  lessonSeverityRank,
+  LessonToolkit,
+  MAX_LESSON_PATHS,
+  normalizeLessonPath,
+  normalizeLessonRoles,
+  parseLessonMetadata,
+  parseLessonTags,
+} from "./tools.ts";
 
 const LESSONS_RELATIVE = ".agents/lessons.md";
 const MAX_SEARCH_HITS = 20;
@@ -31,7 +49,7 @@ const AGENTS_FILE = "AGENTS.md";
 const LOCKED_RENAME_RETRIES = 20;
 const LOCKED_RENAME_RETRY_DELAY = "100 millis";
 
-export interface LessonEntry {
+export interface LessonEntry extends LessonTags {
   readonly id: string;
   readonly date: string;
   readonly text: string;
@@ -78,7 +96,6 @@ const utcDateFromUtc = (instant: DateTime.Utc): string => DateTime.formatIso(ins
 const BULLET_RE = /^- ([0-9a-f]{8}) (.+)$/;
 const HEADING_RE = /^## (\d{4}-\d{2}-\d{2})$/;
 const ANY_HEADING_RE = /^#{1,6}\s+/;
-const METADATA_RE = /^\s*<!--\s*ec_lesson:\s*(\{.*\})\s*-->\s*$/;
 
 const BENIGN_ARTICLES = new Set(["a", "an", "the"]);
 const PLAIN_PROSE_WORD_RE = /^[a-zA-Z]+(?:'[a-zA-Z]+)?$/;
@@ -198,8 +215,14 @@ const nearDuplicateKey = (normalized: string): string | null => {
   return tokens.length >= 2 ? tokens.join("\0") : null;
 };
 
-const formatMetadataLine = (updatedAt: string, occurrences: number): string =>
-  `  <!-- ec_lesson: ${JSON.stringify({ updatedAt, occurrences })} -->`;
+const formatMetadataLine = ({ updatedAt, occurrences, roles, paths, severity }: LessonEntry) => {
+  const json = JSON.stringify({ updatedAt, occurrences, roles, paths, severity })
+    .replaceAll("--", "\\u002d\\u002d")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
+  return `  <!-- ec_lesson: ${json} -->`;
+};
 
 const splitDocumentLines = (raw: string): Array<string> => {
   if (raw.length === 0) return [];
@@ -211,32 +234,23 @@ const splitDocumentLines = (raw: string): Array<string> => {
 const parseMetadataComment = (
   line: string,
   defaultUpdatedAt: string,
-): { readonly updatedAt: string; readonly occurrences: number } | null => {
-  const match = line.match(METADATA_RE);
-  if (match === null) return null;
-  try {
-    const parsed: unknown = JSON.parse(match[1]!);
-    if (typeof parsed !== "object" || parsed === null) {
-      return { updatedAt: defaultUpdatedAt, occurrences: 1 };
-    }
-    const record = parsed as Record<string, unknown>;
-    const updatedAt =
-      typeof record.updatedAt === "string" && !Number.isNaN(Date.parse(record.updatedAt))
-        ? record.updatedAt
-        : defaultUpdatedAt;
-    const occurrences =
-      typeof record.occurrences === "number" &&
-      Number.isSafeInteger(record.occurrences) &&
-      record.occurrences >= 1
-        ? record.occurrences
-        : 1;
-    return { updatedAt, occurrences };
-  } catch {
-    return { updatedAt: defaultUpdatedAt, occurrences: 1 };
-  }
+): (LessonTags & Pick<LessonEntry, "updatedAt" | "occurrences">) | null => {
+  const record = parseLessonMetadata(line);
+  if (record === undefined) return null;
+  const updatedAt =
+    typeof record.updatedAt === "string" && !Number.isNaN(Date.parse(record.updatedAt))
+      ? record.updatedAt
+      : defaultUpdatedAt;
+  const occurrences =
+    typeof record.occurrences === "number" &&
+    Number.isSafeInteger(record.occurrences) &&
+    record.occurrences >= 1
+      ? record.occurrences
+      : 1;
+  return { updatedAt, occurrences, ...parseLessonTags(record) };
 };
 
-const parseLessonsDocument = (raw: string): ParsedLessonsDocument => {
+export const parseLessonsDocument = (raw: string): ParsedLessonsDocument => {
   const lines = splitDocumentLines(raw);
   const lessons: Array<ParsedLesson> = [];
   let currentDate: string | null = null;
@@ -270,8 +284,7 @@ const parseLessonsDocument = (raw: string): ParsedLessonsDocument => {
         id: bullet[1]!,
         date: currentDate,
         text: bullet[2]!,
-        updatedAt: parsedMeta?.updatedAt ?? defaultUpdatedAt,
-        occurrences: parsedMeta?.occurrences ?? 1,
+        ...(parsedMeta ?? { updatedAt: defaultUpdatedAt, occurrences: 1 }),
       },
       bulletLineIndex: metadataLineIndex !== null ? i - 1 : i,
       metadataLineIndex,
@@ -287,7 +300,7 @@ const applyLessonUpdate = (
   updated: LessonEntry,
 ): string => {
   const next = [...lines];
-  const metadataLine = formatMetadataLine(updated.updatedAt, updated.occurrences);
+  const metadataLine = formatMetadataLine(updated);
   if (target.metadataLineIndex !== null) {
     next[target.metadataLineIndex] = metadataLine;
   } else {
@@ -299,10 +312,7 @@ const applyLessonUpdate = (
 const applyLessonInsert = (lines: ReadonlyArray<string>, lesson: LessonEntry): string => {
   const next = [...lines];
   const wantedHeading = `## ${lesson.date}`;
-  const entryLines = [
-    `- ${lesson.id} ${lesson.text}`,
-    formatMetadataLine(lesson.updatedAt, lesson.occurrences),
-  ];
+  const entryLines = [`- ${lesson.id} ${lesson.text}`, formatMetadataLine(lesson)];
 
   let headingIndex = -1;
   for (let i = next.length - 1; i >= 0; i -= 1) {
@@ -503,51 +513,113 @@ const agentsContainsLesson = Effect.fn("LessonHandlers.agentsContainsLesson")(fu
   return agents.toLowerCase().includes(normalized.toLowerCase());
 });
 
-interface LessonReadEntry {
+interface LessonReadEntry extends LessonTags {
   readonly id: string;
   readonly date: string;
   readonly text: string;
 }
 
+const normalizeInputPaths = Effect.fn("LessonHandlers.normalizeInputPaths")(function* (
+  paths: ReadonlyArray<string> | undefined,
+) {
+  const normalized = new Set<string>();
+  for (const path of paths ?? []) {
+    const cleaned = normalizeLessonPath(path);
+    if (cleaned === undefined) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "Lesson paths must be non-empty workspace-relative paths or globs.",
+      });
+    }
+    normalized.add(cleaned);
+  }
+  if (normalized.size > MAX_LESSON_PATHS) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: `A lesson can have at most ${MAX_LESSON_PATHS} distinct paths.`,
+    });
+  }
+  return [...normalized];
+});
+
+const callerLessonRole = Effect.fn("LessonHandlers.callerLessonRole")(function* () {
+  const invocation = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+  const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
+  if (Option.isNone(invocation) || Option.isNone(threads)) return undefined;
+  const scope = invocation.value;
+  if (scope.thread === undefined) return undefined;
+  const service = threads.value;
+  const caller = yield* service
+    .getThreadRecords(scope.thread.threadId, [])
+    .pipe(Effect.orElseSucceed(() => undefined));
+  if (caller === undefined) return undefined;
+  const role = yield* resolveCallerDelegatedRole(scope, service, caller.thread).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+  if (role !== undefined) return role;
+  if (caller.thread.lineage.parentThreadId !== null || caller.thread.delegatedFrom != null) {
+    return undefined;
+  }
+  const opening = yield* service
+    .getThreadRecords(scope.thread.threadId, ["messages"], { messageRoles: ["user"] })
+    .pipe(Effect.orElseSucceed(() => undefined));
+  return hasAgentTeamLeadPreamble(opening?.messages[0]?.text ?? "") ? "orchestrator" : undefined;
+});
+
 const selectLessonsPage = (
   lessons: ReadonlyArray<LessonEntry>,
   limit: number,
   maxBytes: number,
+  paths: ReadonlyArray<string>,
 ): { readonly lessons: Array<LessonReadEntry>; readonly truncated: boolean } => {
   const ranked = lessons
-    .map((entry, index) => ({
-      entry,
-      index,
-      updatedAtMs: Date.parse(entry.updatedAt),
-    }))
+    .map((entry, index) => {
+      const pathMatch = paths.length > 0 && lessonMatchesPaths(entry, paths);
+      return {
+        entry,
+        index,
+        updatedAtMs: Date.parse(entry.updatedAt) || 0,
+        applicable: paths.length === 0 || !entry.paths?.length || pathMatch,
+        severity: lessonSeverityRank(entry.severity),
+        pathMatch,
+      };
+    })
     .sort((a, b) => {
-      const aMs = Number.isNaN(a.updatedAtMs) ? 0 : a.updatedAtMs;
-      const bMs = Number.isNaN(b.updatedAtMs) ? 0 : b.updatedAtMs;
-      if (bMs !== aMs) return bMs - aMs;
-      return b.index - a.index;
+      return (
+        Number(b.applicable) - Number(a.applicable) ||
+        b.severity - a.severity ||
+        Number(b.pathMatch) - Number(a.pathMatch) ||
+        b.updatedAtMs - a.updatedAtMs ||
+        b.index - a.index
+      );
     });
 
-  const selectedNewestFirst: Array<LessonReadEntry> = [];
+  const selected: Array<LessonReadEntry> = [];
   let usedBytes = 2;
   for (const item of ranked) {
-    if (selectedNewestFirst.length >= limit) break;
+    if (selected.length >= limit) break;
+    const { id, date, text, roles, paths, severity } = item.entry;
     const readEntry: LessonReadEntry = {
-      id: item.entry.id,
-      date: item.entry.date,
-      text: item.entry.text,
+      id,
+      date,
+      text,
+      ...(roles !== undefined ? { roles } : {}),
+      ...(paths !== undefined ? { paths } : {}),
+      ...(severity !== undefined ? { severity } : {}),
     };
     const entryBytes = Buffer.byteLength(JSON.stringify(readEntry), "utf8");
-    const nextBytes =
-      selectedNewestFirst.length === 0 ? 2 + entryBytes : usedBytes + 1 + entryBytes;
-    if (nextBytes > maxBytes) break;
-    selectedNewestFirst.push(readEntry);
+    const nextBytes = selected.length === 0 ? 2 + entryBytes : usedBytes + 1 + entryBytes;
+    if (nextBytes > maxBytes) {
+      if (item.applicable && item.entry.severity === "high") continue;
+      break;
+    }
+    selected.push(readEntry);
     usedBytes = nextBytes;
   }
 
-  selectedNewestFirst.reverse();
   return {
-    lessons: selectedNewestFirst,
-    truncated: selectedNewestFirst.length < lessons.length,
+    lessons: selected.reverse(),
+    truncated: selected.length < lessons.length,
   };
 };
 
@@ -640,8 +712,16 @@ const handlers = {
             message: `Lesson read maxBytes must be between ${MIN_READ_MAX_BYTES} and ${MAX_READ_MAX_BYTES}.`,
           });
         }
+        const paths = yield* normalizeInputPaths(input.paths);
+        const role: LessonRole | undefined =
+          input.includeAll || input.all ? undefined : (input.role ?? (yield* callerLessonRole()));
         const { lessons } = yield* readLessonsAtRoot(root);
-        const page = selectLessonsPage(lessons, limit, maxBytes);
+        const page = selectLessonsPage(
+          lessons.filter((lesson) => lessonMatchesRole(lesson, role)),
+          limit,
+          maxBytes,
+          paths,
+        );
         return { lessons: page.lessons, truncated: page.truncated };
       }),
   ),
@@ -656,11 +736,22 @@ const handlers = {
             message: "Pass a non-empty 'query' to ec_lesson_search.",
           });
         }
+        const paths = yield* normalizeInputPaths(input.paths);
         const { lessons } = yield* readLessonsAtRoot(root);
         const needle = query.toLowerCase();
         const hits: Array<LessonEntry> = [];
         for (const lesson of lessons) {
-          if (!lesson.text.toLowerCase().includes(needle)) continue;
+          if (!lessonMatchesRole(lesson, input.role)) continue;
+          if (paths.length > 0 && !lessonMatchesPaths(lesson, paths)) continue;
+          if (input.severity !== undefined && (lesson.severity ?? "medium") !== input.severity) {
+            continue;
+          }
+          if (
+            ![lesson.id, lesson.text, ...(lesson.paths ?? [])].some((value) =>
+              value.toLowerCase().includes(needle),
+            )
+          )
+            continue;
           hits.push(lesson);
           if (hits.length >= MAX_SEARCH_HITS) break;
         }
@@ -691,6 +782,8 @@ const handlers = {
             message: "Lessons cannot be only a filesystem path.",
           });
         }
+        const paths = yield* normalizeInputPaths(input.paths);
+        const roles = normalizeLessonRoles(input.roles ?? []);
 
         const rootKey = yield* canonicalRootKey(root);
         return yield* withRootMutationLock(
@@ -713,12 +806,23 @@ const handlers = {
             const existing = findDuplicateLesson(snapshot.document.lessons, normalized);
 
             if (existing !== null) {
+              const mergedPaths = yield* normalizeInputPaths([
+                ...(existing.entry.paths ?? []),
+                ...paths,
+              ]);
+              const mergedRoles = normalizeLessonRoles([...(existing.entry.roles ?? []), ...roles]);
+              const severity: LessonSeverity | undefined =
+                input.severity !== undefined &&
+                lessonSeverityRank(input.severity) >= lessonSeverityRank(existing.entry.severity)
+                  ? input.severity
+                  : existing.entry.severity;
               const updated: LessonEntry = {
-                id: existing.entry.id,
-                date: existing.entry.date,
-                text: existing.entry.text,
+                ...existing.entry,
                 updatedAt,
                 occurrences: existing.entry.occurrences + 1,
+                ...(mergedRoles.length > 0 ? { roles: mergedRoles } : {}),
+                ...(mergedPaths.length > 0 ? { paths: mergedPaths } : {}),
+                ...(severity !== undefined ? { severity } : {}),
               };
               const nextContent = applyLessonUpdate(snapshot.document.lines, existing, updated);
               yield* writeLessonsDocument(root, nextContent);
@@ -732,6 +836,9 @@ const handlers = {
               text: normalized,
               updatedAt,
               occurrences: 1,
+              ...(roles.length > 0 ? { roles } : {}),
+              ...(paths.length > 0 ? { paths } : {}),
+              ...(input.severity !== undefined ? { severity: input.severity } : {}),
             };
             const nextContent = applyLessonInsert(snapshot.document.lines, lesson);
             yield* writeLessonsDocument(root, nextContent);

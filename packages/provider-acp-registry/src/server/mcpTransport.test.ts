@@ -2,7 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
 import { AcpRegistrySettings } from "../settings.ts";
-import { prefersHttpMcpTransport } from "./mcpTransport.ts";
+import { dropsInjectedHttpMcpServers, prefersHttpMcpTransport } from "./mcpTransport.ts";
 
 const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
 
@@ -33,21 +33,44 @@ describe("prefersHttpMcpTransport", () => {
 
   it("keeps the stdio bridge for a batch shim T3 refuses to launch", () => {
     expect(prefersHttpMcpTransport(local("C:\\tools\\cmdc.cmd", ["acp"]))).toBe(false);
+    expect(prefersHttpMcpTransport(local("C:\\tools\\agent.bat"))).toBe(false);
   });
 
-  it("keeps the stdio bridge for other local agents", () => {
+  it("uses HTTP for registry and launchable local agents that honor injected HTTP servers", () => {
+    expect(
+      prefersHttpMcpTransport(decodeSettings({ source: "registry", agentId: "claude-acp" })),
+    ).toBe(true);
+    expect(prefersHttpMcpTransport(decodeSettings({ source: "registry", agentId: "gemini" }))).toBe(
+      true,
+    );
+    expect(prefersHttpMcpTransport(decodeSettings({ source: "registry", agentId: "devin" }))).toBe(
+      true,
+    );
     expect(
       prefersHttpMcpTransport(
         local("C:\\tools\\node.exe", ["C:\\tools\\some-other-agent\\dist\\index.mjs", "acp"]),
       ),
-    ).toBe(false);
-    expect(prefersHttpMcpTransport(local("C:\\tools\\claude-agent-acp.exe"))).toBe(false);
-    expect(prefersHttpMcpTransport(local("C:\\tools\\command-code\\runner.mjs"))).toBe(false);
+    ).toBe(true);
+    expect(prefersHttpMcpTransport(local("C:\\tools\\claude-agent-acp.exe"))).toBe(true);
   });
 
-  it("keeps the stdio bridge for registry agents", () => {
+  it("keeps the stdio bridge for codex-acp and pi-acp registry and local agents", () => {
+    for (const agentId of ["codex-acp", "pi-acp"]) {
+      const registrySettings = decodeSettings({ source: "registry", agentId });
+      expect(dropsInjectedHttpMcpServers(registrySettings)).toBe(true);
+      expect(prefersHttpMcpTransport(registrySettings)).toBe(false);
+    }
+    expect(prefersHttpMcpTransport(local("C:\\tools\\codex-acp.exe"))).toBe(false);
+    expect(prefersHttpMcpTransport(local("/usr/local/bin/pi-acp"))).toBe(false);
     expect(
-      prefersHttpMcpTransport(decodeSettings({ source: "registry", agentId: "claude-acp" })),
+      prefersHttpMcpTransport(
+        local("C:\\tools\\node.exe", ["C:\\tools\\node_modules\\pi-acp\\dist\\index.js"]),
+      ),
+    ).toBe(false);
+    expect(
+      prefersHttpMcpTransport(
+        local("C:\\tools\\node.exe", ["C:\\tools\\codex-acp\\cli.mjs", "acp"]),
+      ),
     ).toBe(false);
   });
 });

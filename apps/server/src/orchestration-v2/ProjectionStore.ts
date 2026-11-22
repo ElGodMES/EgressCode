@@ -90,6 +90,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -208,6 +209,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly agentRoles?: OrchestrationV2AppThread["agentRoles"];
   readonly agentRoleAssignments?: OrchestrationV2AppThread["agentRoleAssignments"];
   readonly parentThreadId?: ThreadId | null;
+  readonly title?: string;
 };
 
 export type ProjectionThreadPullRequests = Pick<
@@ -1417,6 +1419,15 @@ const decodeContextTransferPayload = Schema.decodeUnknownEffect(
 
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
 const isProjectionStoreReadError = Schema.is(ProjectionStoreReadError);
+
+export function isThreadNotFound(error: unknown): boolean {
+  return (
+    isProjectionStoreThreadNotFoundError(error) ||
+    (Predicate.hasProperty(error, "cause") &&
+      Predicate.hasProperty(error.cause, "_tag") &&
+      error.cause._tag === "ProjectionStoreThreadNotFoundError")
+  );
+}
 
 function parseEncodedPayload(json: string): Record<string, unknown> {
   return JSON.parse(json) as Record<string, unknown>;
@@ -4897,10 +4908,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             projectId: thread.projectId,
             modelSelection: run.modelSelection,
             firstUserPrompt: row.first_user_prompt,
-            delegatedTaskId: run.delegatedTaskId,
+            delegatedTaskId:
+              run.delegatedTaskId ??
+              (thread.lineage.relationshipToParent === "subagent" &&
+              thread.forkedFrom?.type === "node"
+                ? thread.forkedFrom.nodeId
+                : undefined),
             agentRoles: thread.agentRoles ?? null,
             agentRoleAssignments: thread.agentRoleAssignments ?? null,
             parentThreadId: thread.lineage?.parentThreadId ?? null,
+            title: thread.title,
             status: "failed",
             lastErrorClass: summary.lastErrorClass,
             usageLimitResetAt: summary.usageLimitResetAt,

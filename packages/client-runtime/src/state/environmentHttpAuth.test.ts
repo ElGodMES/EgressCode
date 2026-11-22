@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+  OrchestrationV2ConversationExport,
   ProjectId,
   ThreadId,
   type AuthSessionState,
@@ -37,14 +38,16 @@ import * as RpcHttp from "../rpc/http.ts";
 import * as PullRequestDiffLoader from "./pullRequestDiffHttp.ts";
 import { fetchEnvironmentSessionState, sessionDeniesScope } from "./session.ts";
 import { fetchEnvironmentShellSnapshot } from "./shellSnapshotHttp.ts";
+import { fetchEnvironmentThreadExport } from "./threadExportHttp.ts";
 import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
 import { fetchEnvironmentThreadTranscript } from "./threadTranscriptHttp.ts";
 import { fetchEnvironmentBoundedThreadSnapshot } from "./boundedThreadSnapshotHttp.ts";
 import * as BoundedThreadSnapshotHttp from "./boundedThreadSnapshotHttp.ts";
 import { fetchEnvironmentThreadHistoryPage } from "./threadHistoryHttp.ts";
-import { v2Projection } from "./orchestrationV2TestFixtures.ts";
+import { v2Project, v2Projection } from "./orchestrationV2TestFixtures.ts";
 
 const encodeBoundedSnapshot = Schema.encodeSync(OrchestrationV2ThreadBoundedSnapshot);
+const encodeThreadExport = Schema.encodeSync(OrchestrationV2ConversationExport);
 const encodeThreadTranscript = Schema.encodeSync(OrchestrationV2ThreadTranscript);
 
 const TARGET = new RelayConnectionTarget({
@@ -97,6 +100,29 @@ const TRANSCRIPT = {
   updatedAt: v2Projection.updatedAt,
   items: v2Projection.visibleTurnItems,
 } satisfies OrchestrationV2ThreadTranscript;
+const THREAD_EXPORT = {
+  schemaVersion: 1,
+  exportedAt: v2Project.updatedAt,
+  environmentId: TARGET.environmentId,
+  thread: {
+    threadId: v2Projection.thread.id,
+    projectId: v2Project.id,
+    title: v2Projection.thread.title,
+    projectTitle: v2Project.title,
+    workspaceRoot: v2Project.workspaceRoot,
+    createdAt: v2Projection.thread.createdAt,
+    updatedAt: v2Projection.thread.updatedAt,
+    branch: v2Projection.thread.branch,
+    worktreePath: v2Projection.thread.worktreePath,
+    lineage: v2Projection.thread.lineage,
+    providerInstanceId: v2Projection.thread.providerInstanceId,
+    modelSelection: v2Projection.thread.modelSelection,
+    runtimeMode: v2Projection.thread.runtimeMode,
+    interactionMode: v2Projection.thread.interactionMode,
+    turns: [],
+  },
+  teamWorkspace: { checklist: [], notes: "Conversation notes" },
+} satisfies OrchestrationV2ConversationExport;
 const BOUNDED_THREAD = {
   ...THREAD,
   historyCursor: "older-page",
@@ -244,6 +270,15 @@ const LOADERS: ReadonlyArray<{
       fetchEnvironmentThreadTranscript({ ...input, threadId: TRANSCRIPT.threadId }),
   },
   {
+    name: "thread export",
+    method: "GET",
+    path: `/api/orchestration/threads/${THREAD_EXPORT.thread.threadId}/export`,
+    response: encodeThreadExport(THREAD_EXPORT),
+    expected: THREAD_EXPORT,
+    load: (input: HttpInput) =>
+      fetchEnvironmentThreadExport({ ...input, threadId: THREAD_EXPORT.thread.threadId }),
+  },
+  {
     name: "bounded thread snapshot",
     method: "GET",
     path: `/api/orchestration/threads/${THREAD.projection.thread.id}/bounded`,
@@ -339,6 +374,12 @@ describe("authenticated environment HTTP requests", () => {
         fetchEnvironmentThreadTranscript({ ...input, threadId: MCP_THREAD_ID }),
     },
     {
+      name: "thread export",
+      response: encodeThreadExport(THREAD_EXPORT),
+      load: (input: HttpInput) =>
+        fetchEnvironmentThreadExport({ ...input, threadId: MCP_THREAD_ID }),
+    },
+    {
       name: "bounded thread snapshot",
       response: encodeBoundedSnapshot(BOUNDED_THREAD),
       load: (input: HttpInput) =>
@@ -365,6 +406,39 @@ describe("authenticated environment HTTP requests", () => {
         const sent = harness.calls[0]!.url;
         expect(new URL(sent).pathname).toContain("/mcp%3A3534bc83-");
         expect(harness.proofs.map((proof) => proof.url)).toEqual([sent]);
+      }),
+  );
+
+  it.effect.each([
+    { name: "cookie", authorization: null },
+    { name: "bearer", authorization: { _tag: "Bearer", token: "bearer-token" } },
+  ] satisfies ReadonlyArray<{ name: string; authorization: PreparedHttpAuthorization | null }>)(
+    "fetches the thread export with $name authorization",
+    ({ authorization }) =>
+      Effect.gen(function* () {
+        const harness = makeHarness(() => Response.json(encodeThreadExport(THREAD_EXPORT)));
+        const result = yield* fetchEnvironmentThreadExport({
+          prepared: { ...PREPARED, httpAuthorization: authorization },
+          signer: Option.none(),
+          threadId: THREAD_EXPORT.thread.threadId,
+        }).pipe(Effect.provide(harness.httpLayer));
+
+        expect(result).toEqual(THREAD_EXPORT);
+        expect(harness.calls).toHaveLength(1);
+        const call = harness.calls[0]!;
+        expect(call.url).toBe(
+          `${PREPARED.httpBaseUrl}/api/orchestration/threads/${THREAD_EXPORT.thread.threadId}/export`,
+        );
+        expect(call.init.method).toBe("GET");
+        const headers = new Headers(call.init.headers);
+        expect(headers.get(ORCHESTRATION_PROTOCOL_HEADER)).toBe(
+          ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+        );
+        expect(headers.get("authorization")).toBe(
+          authorization === null ? null : "Bearer bearer-token",
+        );
+        expect(headers.get("dpop")).toBeNull();
+        expect(call.init.credentials).toBe(authorization === null ? "include" : undefined);
       }),
   );
 

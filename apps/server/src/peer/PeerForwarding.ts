@@ -1,5 +1,7 @@
 import {
   type EnvironmentId,
+  ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS,
+  ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
   OrchestratorMcpFailure,
   type OrchestratorMcpEnvironmentLinksResult,
   OrchestratorMcpThreadInterruptInput,
@@ -29,9 +31,9 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 
-// Match local waits: return before MCP client timeouts and T3 Connect's ~100 s idle drop.
-const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
-const MAX_WAIT_TIMEOUT_MS = 45_000;
+// Match local waits: return recoverable handles before common MCP client timeouts expire.
+const DEFAULT_WAIT_TIMEOUT_MS = ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS;
+const MAX_WAIT_TIMEOUT_MS = ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS;
 
 type Scope = McpInvocationContext.McpInvocationScope;
 

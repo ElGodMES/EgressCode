@@ -11444,5 +11444,22 @@
   "71ebf2ed865b258e": "{status, select, inProgress {プルリクエストをマージ中} completed {プルリクエストをマージしました} failed {プルリクエストのマージに失敗しました} declined {プルリクエストのマージを拒否しました} stopped {プルリクエストのマージを停止しました} other {プルリクエストをマージ中}}",
   "9e7150a1d7bc1033": "{status, select, inProgress {{changeRequest} #{number} をマージ中} completed {{changeRequest} #{number} をマージしました} failed {{changeRequest} #{number} のマージに失敗しました} declined {{changeRequest} #{number} のマージを拒否しました} stopped {{changeRequest} #{number} のマージを停止しました} other {{changeRequest} #{number} をマージ中}}",
   "60bb2086b5154f2d": "{status, select, inProgress {CI ログを読み取り中} completed {CI ログを読み取りました} failed {CI ログの読み取りに失敗しました} declined {CI ログの読み取りを拒否しました} stopped {CI ログの読み取りを停止しました} other {CI ログを読み取り中}}",
-  "880dacab4c72ea38": "{status, select, inProgress {CI を再実行中} completed {CI を再実行しました} failed {CI の再実行に失敗しました} declined {CI の再実行を拒否しました} stopped {CI の再実行を停止しました} other {CI を再実行中}}"
+  "880dacab4c72ea38": "{status, select, inProgress {CI を再実行中} completed {CI を再実行しました} failed {CI の再実行に失敗しました} declined {CI の再実行を拒否しました} stopped {CI の再実行を停止しました} other {CI を再実行中}}",
+  "0385d2931027883e": "会話をコピーしています…",
+  "30beca8498d2f8a3": "会話をエクスポートしています…",
+  "06486388fe60e0af": "会話を Markdown としてコピーするためのクリップボード API を利用できません。",
+  "dc015de6a1daa59e": "会話を Markdown としてクリップボードにコピーできませんでした。",
+  "420a4f40fd25aefc": "Markdown をクリップボードにコピーしました",
+  "c7617459744ad3e7": "会話をエクスポートしました",
+  "431e8803c1a9e1d2": ".md をダウンロード",
+  "3dd82372b9977eb0": "会話をコピーできませんでした",
+  "b0569e0e9344c50b": "会話をエクスポートできませんでした",
+  "3621fdf7bea507ee": "エクスポート中…",
+  "619dc9f426b4063f": "会話をエクスポート",
+  "6e0178409e00a616": "Markdown (.md) でエクスポート",
+  "18739122d4707c9c": "JSON (.json) でエクスポート",
+  "26cd7480f17cebfa": "Markdown をコピー",
+  "ddaabd3d61758379": "会話を Markdown でエクスポート",
+  "44917d08043bbede": "会話を JSON でエクスポート",
+  "39fad50a2819a36f": "会話を Markdown としてコピー"
 }

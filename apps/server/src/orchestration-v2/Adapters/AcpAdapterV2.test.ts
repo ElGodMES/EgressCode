@@ -3969,6 +3969,147 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "propagates root MCP terminal env to Devin child-session terminal/create requests",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* bundledMockAgentPath;
+        type Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let handler: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
+        let createTerminal: Parameters<Runtime["handleCreateTerminal"]>[0] | undefined;
+        let readTerminalOutput: Parameters<Runtime["handleTerminalOutput"]>[0] | undefined;
+        let waitForTerminalExit: Parameters<Runtime["handleTerminalWaitForExit"]>[0] | undefined;
+        const instanceId = ProviderInstanceId.make("devin-child-terminal-env");
+        const threadId = ThreadId.make("thread-devin-child-terminal-env");
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("environment-devin-child-terminal-env"),
+          threadId,
+          providerSessionId: "mcp-session-devin-child-terminal-env",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer devin-child-token",
+          browserToolsAvailable: false,
+        });
+        let earlyChildEnvOutput = "";
+        let mappedChildEnvOutput = "";
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          clientTerminals: { shellCommands: true },
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            normalizeSessionUpdate: normalizeDevinSessionUpdate,
+            normalizeToolCall: normalizeDevinToolCall,
+            extractSubagentUpdate: extractDevinSubagentUpdate,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (next) =>
+                  Effect.sync(() => {
+                    handler = next;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(next))),
+                handleCreateTerminal: (next) =>
+                  Effect.sync(() => {
+                    createTerminal = next;
+                  }).pipe(Effect.andThen(runtime.handleCreateTerminal(next))),
+                handleTerminalOutput: (next) =>
+                  Effect.sync(() => {
+                    readTerminalOutput = next;
+                  }).pipe(Effect.andThen(runtime.handleTerminalOutput(next))),
+                handleTerminalWaitForExit: (next) =>
+                  Effect.sync(() => {
+                    waitForTerminalExit = next;
+                  }).pipe(Effect.andThen(runtime.handleTerminalWaitForExit(next))),
+                prompt: () =>
+                  Effect.gen(function* () {
+                    const runChildTerminal = (childSessionId: string, requestId: string) =>
+                      Effect.gen(function* () {
+                        const created = yield* createTerminal!(
+                          {
+                            sessionId: childSessionId,
+                            command: process.execPath,
+                            args: [
+                              "-e",
+                              "process.stdout.write(`${process.env.ECCODE_THREAD_ID ?? ''}\\n${process.env.EC_ACP_MCP_AUTHORIZATION ?? ''}`)",
+                            ],
+                          },
+                          { requestId: `${requestId}-create`, method: "terminal/create" },
+                        );
+                        yield* waitForTerminalExit!(
+                          { sessionId: childSessionId, terminalId: created.terminalId },
+                          { requestId: `${requestId}-wait`, method: "terminal/wait_for_exit" },
+                        );
+                        const output = yield* readTerminalOutput!(
+                          { sessionId: childSessionId, terminalId: created.terminalId },
+                          { requestId: `${requestId}-output`, method: "terminal/output" },
+                        );
+                        return output.output;
+                      });
+
+                    earlyChildEnvOutput = yield* runChildTerminal("child-early", "early");
+                    yield* handler!({
+                      sessionId: "mock-session-1",
+                      update: {
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: "child-a",
+                        status: "in_progress",
+                        _meta: {
+                          "cognition.ai/subagent_started": {
+                            agentId: "child-a",
+                            title: "Inspect workspace",
+                            task: "Read thread state",
+                          },
+                        },
+                      },
+                    });
+                    mappedChildEnvOutput = yield* runChildTerminal("child-a", "mapped");
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("devin-child-terminal-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+          }),
+        );
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        const expected = "thread-devin-child-terminal-env\nBearer devin-child-token";
+        assert.equal(earlyChildEnvOutput, expected);
+        assert.equal(mappedChildEnvOutput, expected);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("emits coalesced subagent text before a failed turn's terminal", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -5037,6 +5178,138 @@ describe("AcpAdapterV2", () => {
         assert.notInclude(turnMethods, "session/load");
         assert.notInclude(turnMethods, "session/resume");
       }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("rotates pooled ensureThread sessions and persists startTurn MCP drift rotation", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* bundledMockAgentPath;
+      const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+      const runtimeInputs: Array<AcpAdapterV2RuntimeInput> = [];
+      const instanceId = ProviderInstanceId.make("acp-test-mcp-pooled-drift");
+      const baseMakeRuntime = makeMockRuntime({
+        childProcessSpawner,
+        mockAgentPath,
+        protocolEvents,
+        wrapRuntime: (runtime, ordinal) => ({
+          ...runtime,
+          start: () =>
+            runtime.start().pipe(
+              Effect.map((started) => ({
+                ...started,
+                sessionId: `mock-pooled-session-${ordinal}`,
+              })),
+            ),
+        }),
+      });
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          makeRuntime: (runtimeInput) => {
+            runtimeInputs.push(runtimeInput);
+            return baseMakeRuntime(runtimeInput);
+          },
+        },
+        selfInvocation,
+      });
+      const threadId = ThreadId.make("thread-acp-mcp-pooled-drift");
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const setCredential = (ordinal: number) =>
+        mcpSessions.set({
+          environmentId: EnvironmentId.make("environment-acp-mcp-pooled-drift"),
+          threadId,
+          providerSessionId: `mcp-credential-acp-pooled-${ordinal}`,
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: `Bearer pooled-token-${ordinal}`,
+          browserToolsAvailable: true,
+        });
+
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-pooled-drift"),
+        modelSelection,
+        runtimePolicy,
+      });
+      assert.deepEqual(runtimeInputs[0]?.mcpServers, []);
+
+      yield* setCredential(1);
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      assert.equal(providerThread.nativeThreadRef?.nativeId, "mock-pooled-session-2");
+      assert.equal(
+        runtimeInputs.at(-1)?.processEnvironment?.EC_ACP_MCP_AUTHORIZATION,
+        "Bearer pooled-token-1",
+      );
+      assert.equal(runtimeInputs.length, 2);
+
+      yield* setCredential(2);
+      yield* runtime.startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+          ordinal: 1,
+        }),
+      );
+      const turn1Events = Array.from(
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        ),
+      );
+      const updatedThreadEvent = turn1Events.findLast(
+        (
+          event,
+        ): event is Extract<
+          (typeof turn1Events)[number],
+          { readonly type: "provider_thread.updated" }
+        > => event.type === "provider_thread.updated",
+      );
+      assert.isDefined(updatedThreadEvent);
+      assert.equal(
+        updatedThreadEvent.providerThread.nativeThreadRef?.nativeId,
+        "mock-pooled-session-3",
+      );
+      assert.equal(
+        updatedThreadEvent.providerThread.providerSessionId,
+        ProviderSessionId.make("provider-session-acp-pooled-drift"),
+      );
+      assert.equal(runtimeInputs.length, 3);
+      yield* pollProtocolMethods(protocolEvents);
+
+      yield* runtime.startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread: updatedThreadEvent.providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+          ordinal: 2,
+        }),
+      );
+      yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      assert.equal(runtimeInputs.length, 3);
+      const steadyTurnMethods = yield* pollProtocolMethods(protocolEvents);
+      assert.notInclude(steadyTurnMethods, "session/new");
+    }).pipe(Effect.provide(layerTest)),
   );
 
   it.live("preserves new-session fallback when an eager ACP session load is stale", () =>

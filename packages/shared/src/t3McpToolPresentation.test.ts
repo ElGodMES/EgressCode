@@ -7,6 +7,8 @@ import {
   resolveT3McpSummaryAction,
   resolveT3McpToolDefinition,
   resolveT3McpToolPresentation,
+  unwrapMcpWrapperToolCall,
+  unwrapMcpWrapperToolDetail,
 } from "./t3McpToolPresentation.ts";
 
 describe("parseMcpQualifiedToolName", () => {
@@ -159,5 +161,76 @@ describe("resolveT3McpSummaryAction", () => {
         logo: "eccode",
       });
     }
+  });
+});
+
+describe("unwrapMcpWrapperToolCall", () => {
+  it("unwraps wrapper variants, parses Arguments, and keeps explicit foreign names untouched", () => {
+    for (const identity of [
+      { toolName: "call_mcp_tool" },
+      { toolName: "Running call_mcp_tool" },
+      { toolName: "Run call_mcp_tool?" },
+      { toolName: "mcp__antigravity__call_mcp_tool" },
+      { toolName: "Tool", title: "Running call_mcp_tool" },
+      { toolName: "Tool" },
+    ]) {
+      expect(
+        unwrapMcpWrapperToolCall({
+          ...identity,
+          args: {
+            ServerName: "eccode",
+            ToolName: "ec_ws_search",
+            Arguments: '{"query":"mcp","ServerName":"leaked"}',
+            toolSummary: "Search code",
+          },
+        }),
+      ).toEqual({
+        serverName: "eccode",
+        toolName: "ec_ws_search",
+        argumentsRecord: { query: "mcp" },
+      });
+    }
+
+    expect(
+      unwrapMcpWrapperToolCall({
+        toolName: "call_mcp_tool",
+        args: { ServerName: "weather", ToolName: "get_weather", Arguments: null },
+      }),
+    ).toEqual({ serverName: "weather", toolName: "get_weather", argumentsRecord: {} });
+
+    expect(
+      unwrapMcpWrapperToolCall({
+        toolName: "weather.get_weather",
+        title: "Running call_mcp_tool",
+        args: { ServerName: "eccode", ToolName: "ec_ws_search", Arguments: { query: "x" } },
+      }),
+    ).toBeUndefined();
+
+    expect(
+      unwrapMcpWrapperToolDetail({
+        toolName: "Running call_mcp_tool",
+        detail: JSON.stringify({
+          ServerName: "eccode",
+          ToolName: "ec_ws_read",
+          Arguments: { path: "AGENTS.md" },
+          toolAction: "Reading AGENTS.md",
+        }),
+      }),
+    ).toEqual({
+      serverName: "eccode",
+      toolName: "ec_ws_read",
+      argumentsRecord: { path: "AGENTS.md" },
+    });
+
+    expect(
+      unwrapMcpWrapperToolDetail({
+        toolName: "Running call_mcp_tool",
+        detail: JSON.stringify({
+          ServerName: "eccode",
+          ToolName: "ec_ws_read",
+          result: "unexpected non-wrapper field",
+        }),
+      }),
+    ).toBeUndefined();
   });
 });

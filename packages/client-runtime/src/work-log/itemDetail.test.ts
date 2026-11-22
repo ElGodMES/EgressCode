@@ -4,6 +4,7 @@ import * as DateTime from "effect/DateTime";
 
 import {
   isJsonToolText,
+  toolCallLines,
   turnItemHasDetail,
   turnItemOutputImages,
   turnItemOutputText,
@@ -28,7 +29,7 @@ describe("isJsonToolText", () => {
   });
 });
 
-function toolItem(output: unknown): OrchestrationV2TurnItem {
+function toolItem(output: unknown): Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }> {
   return {
     id: TurnItemId.make("images"),
     threadId: ThreadId.make("thread"),
@@ -133,6 +134,28 @@ describe("tool text output formatting", () => {
     expect(
       turnItemHasDetail(toolItem([{ type: "content", content: { type: "text", text: "" } }])),
     ).toBe(false);
+    const wrappedEmpty: OrchestrationV2TurnItem = {
+      ...toolItem(null),
+      toolName: "Running call_mcp_tool",
+      title: "Running call_mcp_tool",
+      input: {
+        ServerName: "eccode",
+        ToolName: "ec_checklist",
+        Arguments: null,
+        toolSummary: "Read checklist",
+      },
+    };
+    expect(turnItemHasDetail(wrappedEmpty)).toBe(false);
+    expect(
+      toolCallLines({
+        toolName: "Running call_mcp_tool",
+        args: { ServerName: "eccode", ToolName: "ec_ws_search", Arguments: { query: "mcp" } },
+      }),
+    ).toEqual({
+      command: null,
+      args: [["query", "mcp"]],
+      argsText: null,
+    });
   });
   it.each([
     '{"id":1234567890123456789,"name":"x"}',

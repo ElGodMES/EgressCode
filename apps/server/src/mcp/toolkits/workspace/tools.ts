@@ -107,7 +107,7 @@ export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_search", {
     title: "Search workspace contents",
     description:
-      "Ripgrep-style workspace content search (max 50 hits; smart-case unless `case_sensitive`; `literal` disables regex; `pattern` aliases `query`; `glob` filters files). Read-only.",
+      "Ripgrep-style workspace content search (max 50 hits/page; exact match totals; paginate with `offset` or `cursor` (`next_cursor`); smart-case unless `case_sensitive`; `literal` disables regex; `glob` filters files). Read-only.",
     parameters: {
       query: Schema.optional(
         Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)).annotate({
@@ -126,6 +126,17 @@ export const WorkspaceToolkit = Toolkit.make(
             description: "Max hits (default 50).",
           },
         ),
+      ),
+      offset: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).annotate({
+          description: "Zero-based match offset for pagination.",
+        }),
+      ),
+      cursor: Schema.optional(
+        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)).annotate({
+          description:
+            "Opaque pagination cursor from a previous truncated ec_ws_search header (next_cursor).",
+        }),
       ),
       root: WorkspaceRoot,
       path: WorkspacePath,
@@ -150,11 +161,11 @@ export const WorkspaceToolkit = Toolkit.make(
       ),
     },
     success: Schema.String,
-  }),
+  }).annotate(UnadvertisedAliases, new Set(["pattern", "caseSensitive", "contextLines"])),
   workspaceTool("ec_ws_symbols", {
     title: "Find symbol definitions and references",
     description:
-      "Rust/TypeScript definitions, references, and TS import/export/re-export relations (other languages fall back to search when `name` is set). Ranks exact, prefix, and token matches. Read-only; no LSP.",
+      "Rust/TypeScript definitions, references, and workspace imports/re-exports. Ranks exact, prefix, and token matches. Other languages use text search when `name` is set.",
     parameters: {
       name: Schema.optional(
         Schema.String.check(Schema.isMaxLength(256)).annotate({
@@ -168,9 +179,14 @@ export const WorkspaceToolkit = Toolkit.make(
           description: "Filter kind (default all).",
         }),
       ),
+      diagnostics: Schema.optional(
+        Schema.Boolean.annotate({ description: "Include tsgo/cargo diagnostics." }),
+      ),
+      include_diagnostics: Schema.optional(Schema.Boolean),
+      includeDiagnostics: Schema.optional(Schema.Boolean),
     },
     success: Schema.String,
-  }),
+  }).annotate(UnadvertisedAliases, new Set(["include_diagnostics", "includeDiagnostics"])),
   workspaceTool("ec_ws_read", {
     title: "Read workspace file slices",
     description:

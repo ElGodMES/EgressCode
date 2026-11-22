@@ -11444,5 +11444,22 @@
   "71ebf2ed865b258e": "{status, select, inProgress {正在合并 PR} completed {已合并 PR} failed {合并 PR 失败} declined {已拒绝合并 PR} stopped {已停止合并 PR} other {正在合并 PR}}",
   "9e7150a1d7bc1033": "{status, select, inProgress {正在合并 {changeRequest} #{number}} completed {已合并 {changeRequest} #{number}} failed {合并 {changeRequest} #{number} 失败} declined {已拒绝合并 {changeRequest} #{number}} stopped {已停止合并 {changeRequest} #{number}} other {正在合并 {changeRequest} #{number}}}",
   "60bb2086b5154f2d": "{status, select, inProgress {正在读取 CI 日志} completed {已读取 CI 日志} failed {读取 CI 日志失败} declined {已拒绝读取 CI 日志} stopped {已停止读取 CI 日志} other {正在读取 CI 日志}}",
-  "880dacab4c72ea38": "{status, select, inProgress {正在重新运行 CI} completed {已重新运行 CI} failed {重新运行 CI 失败} declined {已拒绝重新运行 CI} stopped {已停止重新运行 CI} other {正在重新运行 CI}}"
+  "880dacab4c72ea38": "{status, select, inProgress {正在重新运行 CI} completed {已重新运行 CI} failed {重新运行 CI 失败} declined {已拒绝重新运行 CI} stopped {已停止重新运行 CI} other {正在重新运行 CI}}",
+  "0385d2931027883e": "正在复制对话…",
+  "30beca8498d2f8a3": "正在导出对话…",
+  "06486388fe60e0af": "剪贴板 API 不可用，无法将对话复制为 Markdown。",
+  "dc015de6a1daa59e": "无法将对话以 Markdown 格式复制到剪贴板。",
+  "420a4f40fd25aefc": "已将 Markdown 复制到剪贴板",
+  "c7617459744ad3e7": "对话已导出",
+  "431e8803c1a9e1d2": "下载 .md",
+  "3dd82372b9977eb0": "无法复制对话",
+  "b0569e0e9344c50b": "无法导出对话",
+  "3621fdf7bea507ee": "正在导出…",
+  "619dc9f426b4063f": "导出对话",
+  "6e0178409e00a616": "导出为 Markdown (.md)",
+  "18739122d4707c9c": "导出为 JSON (.json)",
+  "26cd7480f17cebfa": "复制 Markdown",
+  "ddaabd3d61758379": "将对话导出为 Markdown",
+  "44917d08043bbede": "将对话导出为 JSON",
+  "39fad50a2819a36f": "将对话复制为 Markdown"
 }

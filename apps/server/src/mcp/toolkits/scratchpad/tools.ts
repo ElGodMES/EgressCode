@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure } from "@egresscode/contracts";
+import { OrchestrationV2ThreadScratchpadItem, OrchestratorMcpFailure } from "@egresscode/contracts";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -18,14 +18,20 @@ const dependencies = [
 
 const ChecklistStatus = Schema.Literals(["pending", "in_progress", "completed"]);
 
-const ChecklistItemSchema = Schema.Struct({
-  id: Schema.String,
-  text: Schema.String,
-  status: ChecklistStatus,
-  owner: Schema.optional(Schema.String),
-});
+const ChecklistMetadataText = Schema.String.check(Schema.isMaxLength(1_000));
+const ChecklistMetadataParams = {
+  root: Schema.optional(ChecklistMetadataText),
+  files: Schema.optional(Schema.Array(ChecklistMetadataText).check(Schema.isMaxLength(100))),
+  dependsOn: Schema.optional(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(64))).check(Schema.isMaxLength(100)),
+  ),
+  verifyCmd: Schema.optional(ChecklistMetadataText),
+  acceptanceCriteria: Schema.optional(ChecklistMetadataText),
+  baseSha: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
+};
 
 const ChecklistItemInputSchema = Schema.Struct({
+  ...ChecklistMetadataParams,
   id: Schema.optional(Schema.String),
   text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
   status: Schema.optional(ChecklistStatus),
@@ -107,8 +113,9 @@ export const ScratchpadToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_checklist", {
     description:
-      "Read or update the shared team checklist. Prefer atomic 'add_item', 'update_item', and 'remove_item'. Multiple items may be 'in_progress'.",
+      "Read or update the shared team checklist. Prefer atomic 'add_item', 'update_item', and 'remove_item'. Multiple items may be 'in_progress'. Use empty strings or arrays to clear metadata on update.",
     parameters: Schema.Struct({
+      ...ChecklistMetadataParams,
       action: Schema.Literals([
         "read",
         "add_item",
@@ -149,7 +156,7 @@ export const ScratchpadToolkit = Toolkit.make(
     }),
     success: Schema.Struct({
       revision: Schema.String,
-      items: Schema.Array(ChecklistItemSchema),
+      items: Schema.Array(OrchestrationV2ThreadScratchpadItem),
     }),
     failure: OrchestratorMcpFailure,
     dependencies,

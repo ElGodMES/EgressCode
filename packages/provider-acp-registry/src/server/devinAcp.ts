@@ -31,9 +31,25 @@ export function normalizeDevinSessionUpdate(
 
 export function normalizeDevinToolCall(tool: AcpToolCallState): AcpToolCallState {
   const name = record(tool.data.meta)?.["cognition.ai/inferenceToolName"];
-  return typeof name === "string" && (!tool.title || tool.title === "Tool")
-    ? { ...tool, title: name }
-    : tool;
+  const title = typeof name === "string" ? name.trim() : "";
+  if (
+    !title ||
+    (tool.title &&
+      tool.title !== "Tool" &&
+      !tool.title.startsWith("Running ") &&
+      !tool.title.startsWith("mcp__"))
+  ) {
+    return tool;
+  }
+  const dataTitle = tool.data.title;
+  const data =
+    typeof dataTitle !== "string" ||
+    !dataTitle.trim() ||
+    dataTitle === "Tool" ||
+    dataTitle.startsWith("Running ")
+      ? { ...tool.data, title }
+      : tool.data;
+  return { ...tool, title, data };
 }
 
 export function extractDevinSubagentUpdate(

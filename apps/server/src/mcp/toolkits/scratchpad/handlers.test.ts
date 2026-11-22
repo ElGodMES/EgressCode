@@ -2,8 +2,11 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  NodeId,
   OrchestratorMcpFailure,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
+  ProjectId,
   ProviderInstanceId,
   ThreadId,
 } from "@egresscode/contracts";
@@ -32,6 +35,7 @@ import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import {
   mutateTeamScratchpad,
+  readFullTeamScratchpad,
   readTeamScratchpad,
   TEAM_CHECKLIST_FILE_NAME,
   TEAM_SCRATCHPAD_ROOT_DIR,
@@ -40,9 +44,10 @@ import {
   teamScratchpadDirName,
   teamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
+import { LEAF_INSPECTOR_PROMPT_MARKER, taskPrompt } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as ScratchpadHandlers from "./handlers.ts";
 import { ScratchpadToolkit } from "./tools.ts";
 
@@ -99,17 +104,37 @@ const expectMcpFailure = <A, E, R>(
     }),
   );
 
+type SubagentLineageStub = Pick<OrchestrationV2Subagent, "origin" | "childThreadId" | "prompt">;
+
 interface CallerLayerOptions {
   readonly fileSystem?: FileSystem.FileSystem;
   readonly mutationGate?: Effect.Effect<void>;
   readonly mutationQueue?: Effect.Effect<void>;
+  readonly subagentsByThread?: Readonly<Record<string, ReadonlyArray<SubagentLineageStub>>>;
 }
 
 const makeCallerLayer = (
   shells: Readonly<Record<string, OrchestrationV2ThreadShell>>,
   configLayer: Layer.Layer<ServerConfig.ServerConfig>,
+  subagentsByThread?: Readonly<Record<string, ReadonlyArray<SubagentLineageStub>>>,
 ) => {
+  const derivedSubagents: Record<string, SubagentLineageStub[]> = {};
+  for (const shell of Object.values(shells)) {
+    if (
+      shell.lineage.relationshipToParent === "subagent" &&
+      shell.lineage.parentThreadId !== null
+    ) {
+      (derivedSubagents[shell.lineage.parentThreadId] ??= []).push({
+        origin: "app_owned",
+        childThreadId: shell.id,
+        prompt: taskPrompt({ task: "Work", role: "implementation" }),
+      });
+    }
+  }
   const makeLayer = (callerId: ThreadId, subagent: boolean, options: CallerLayerOptions = {}) => {
+    const providerInstanceId =
+      shells[callerId]?.providerInstanceId ?? ProviderInstanceId.make("codex");
+    const effectiveSubagents = options.subagentsByThread ?? subagentsByThread ?? derivedSubagents;
     const baseServices = Layer.mergeAll(
       NodeServices.layer,
       configLayer,
@@ -119,7 +144,7 @@ const makeCallerLayer = (
         thread: {
           threadId: callerId,
           providerSessionId: `provider:${callerId}`,
-          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerInstanceId,
           subagent,
         },
         client: undefined,
@@ -128,6 +153,42 @@ const makeCallerLayer = (
       }),
       Layer.mock(ThreadManagement.ThreadManagementService)({
         getThreadShell: ((id: ThreadId) => Effect.succeed(shells[id] ?? null)) as never,
+        getThreadRecords: ((id: ThreadId) => {
+          const shell = shells[id];
+          return shell === undefined
+            ? Effect.fail(
+                new ThreadManagement.ThreadManagementThreadNotFoundError({
+                  projectId: ProjectId.make("project:mcp-test"),
+                  threadId: id,
+                }),
+              )
+            : Effect.succeed({
+                thread: idleThreadProjection(shell).thread,
+                subagents: (effectiveSubagents[id] ?? []).map((entry, index) => ({
+                  id: NodeId.make(`subagent:${id}:${index}`),
+                  threadId: id,
+                  runId: null,
+                  parentNodeId: NodeId.make(`node:${id}`),
+                  origin: entry.origin,
+                  createdBy: "agent" as const,
+                  driver: "codex" as const,
+                  providerInstanceId: shell.providerInstanceId,
+                  providerThreadId: null,
+                  childThreadId: entry.childThreadId,
+                  nativeTaskRef: null,
+                  prompt: entry.prompt,
+                  title: null,
+                  model: null,
+                  status: "running" as const,
+                  result: null,
+                  startedAt: null,
+                  completedAt: null,
+                  updatedAt: shell.updatedAt,
+                  promptOmitted: false,
+                  resultOmitted: false,
+                })),
+              });
+        }) as never,
       }),
       ...(options.mutationGate === undefined
         ? []
@@ -822,6 +883,153 @@ it.effect(
         }).pipe(Effect.provide(makeLayer(threadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_checklist persists typed metadata and validates DAG mutations atomically", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const configLayer = Layer.succeedContext(
+        yield* Layer.build(ServerConfig.layerTest(process.cwd(), { prefix: "t3-checklist-dag-" })),
+      );
+      const threadId = ThreadId.make("thread-dag");
+      const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        const scope = yield* teamScratchpadScope(threadId);
+        const legacy = {
+          id: "p1-1",
+          text: "Prepare",
+          owner: "Planner",
+          status: "completed",
+        } as const;
+        const seeded = yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            action: "set",
+            items: [legacy],
+          }),
+        );
+        const legacyLine = "- [x] <!-- ec-item:v1 id=p1-1 --> [Planner] Prepare";
+        expect(yield* fs.readFileString(scope.checklistPath)).toContain(legacyLine + "\n");
+        expect(seeded?.items).toEqual([legacy]);
+
+        const metadata = {
+          root: "C:\\repo",
+          files: ["src/file.ts", "src/file.test.ts"],
+          dependsOn: [legacy.id],
+          verifyCmd: "vp test run src/file.test.ts",
+          acceptanceCriteria: "Return useful output.\nHandle --> safely.",
+          baseSha: "refs/heads/main",
+        };
+        const added = yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            action: "add_item",
+            text: "Implement",
+            ...metadata,
+            root: " C:\\repo ",
+            files: [" src/file.ts ", ...metadata.files],
+            dependsOn: [" p1-1 ", ...metadata.dependsOn],
+          }),
+        );
+        const id = added!.items[1]!.id;
+        const typed = { id, text: "Implement", status: "pending" as const, ...metadata };
+        expect(added?.items).toEqual([legacy, typed]);
+        expect(yield* fs.readFileString(scope.checklistPath)).toContain(legacyLine + "\n");
+        expect((yield* readTeamScratchpad(threadId)).checklist).toEqual([legacy, typed]);
+        expect((yield* readFullTeamScratchpad(threadId)).checklist).toEqual([legacy, typed]);
+
+        const set = yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            action: "set",
+            expectedRevision: added!.revision,
+            items: [legacy, typed],
+          }),
+        );
+        expect(set?.items[1]).toEqual(typed);
+        const review = { id: "review", text: "Review", dependsOn: [id] };
+        const appended = yield* lastResult(
+          toolkit.handle("ec_checklist", { action: "add", items: [review] }),
+        );
+        expect(appended?.items[2]).toEqual({ ...review, status: "pending" });
+
+        const updated = yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            action: "update_item",
+            id,
+            status: "in_progress",
+            verifyCmd: "vp lint src/file.ts",
+          }),
+        );
+        const active = { ...typed, status: "in_progress", verifyCmd: "vp lint src/file.ts" };
+        expect(updated?.items[1]).toEqual(active);
+        const beforeRejected = yield* fs.readFileString(scope.checklistPath);
+        for (const [dependsOn, message] of [
+          [[id], /itself/],
+          [["review"], /cycle/],
+        ] as const) {
+          const failure = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "update_item",
+                id,
+                dependsOn,
+              }),
+            ),
+          );
+          expect(failure.code).toBe("invalid_request");
+          expect(failure.message).toMatch(message);
+        }
+        const setCycle = yield* expectMcpFailure(
+          lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              expectedRevision: updated!.revision,
+              items: [
+                { id: "one", text: "First", dependsOn: ["two"] },
+                { id: "two", text: "Second", dependsOn: ["one"] },
+              ],
+            }),
+          ),
+        );
+        expect(setCycle.message).toMatch(/cycle/);
+        expect(yield* fs.readFileString(scope.checklistPath)).toBe(beforeRejected);
+
+        yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            action: "clear",
+            expectedRevision: updated!.revision,
+            onlyCompleted: true,
+          }),
+        );
+        const withDanglingDependency = yield* lastResult(
+          toolkit.handle("ec_checklist", { action: "read" }),
+        );
+        expect(withDanglingDependency?.items[0]).toEqual(active);
+        const selected = yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            action: "update",
+            text: "Implement",
+            status: "pending",
+          }),
+        );
+        expect(selected?.items[0]).toEqual({ ...active, status: "pending" });
+        const cleared = yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            action: "update_item",
+            id,
+            root: "",
+            files: [],
+            dependsOn: [],
+            verifyCmd: "",
+            acceptanceCriteria: "",
+            baseSha: "",
+          }),
+        );
+        expect(cleared?.items[0]).toEqual({ id, text: "Implement", status: "pending" });
+      }).pipe(Effect.provide(makeLayer(threadId, false)));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -1638,6 +1846,227 @@ it.effect(
           }
           expect(yield* fs.readFileString(scratchpadPath)).toBe(pruned);
         }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "allows leaf Inspector delegates across providers to read ec_scratchpad while rejecting scratchpad mutations and ec_checklist calls",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-inspector-" }),
+          ),
+        );
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+        const teamThreadId = ThreadId.make("thread-inspector-team");
+        const coderThreadId = ThreadId.make("thread-inspector-coder");
+        const directInspectorId = ThreadId.make("thread-inspector-direct");
+        const workerInspectorId = ThreadId.make("thread-inspector-from-worker");
+        const inspectorNativeSubagentId = ThreadId.make("thread-inspector-native-subagent");
+        const providerNativeId = ThreadId.make("thread-provider-native");
+
+        const teamDir = path.join(
+          config.stateDir,
+          TEAM_SCRATCHPAD_ROOT_DIR,
+          teamScratchpadDirName(teamThreadId),
+        );
+        const scratchpadPath = path.join(teamDir, "scratchpad.md");
+        const checklistPath = path.join(teamDir, TEAM_CHECKLIST_FILE_NAME);
+
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const antigravityInstanceId = ProviderInstanceId.make("antigravity");
+
+        const makeSubagentShell = (
+          id: ThreadId,
+          parentThreadId: ThreadId,
+          providerInstanceId = ProviderInstanceId.make("codex"),
+        ): OrchestrationV2ThreadShell => ({
+          ...liveThreadShell(id),
+          providerInstanceId,
+          modelSelection: { instanceId: providerInstanceId, model: "model-test" },
+          lineage: {
+            rootThreadId: teamThreadId,
+            parentThreadId,
+            relationshipToParent: "subagent",
+            sideChat: false,
+          },
+        });
+
+        const makeLayer = makeCallerLayer(
+          {
+            [teamThreadId]: liveThreadShell(teamThreadId),
+            [coderThreadId]: makeSubagentShell(coderThreadId, teamThreadId),
+            [directInspectorId]: makeSubagentShell(
+              directInspectorId,
+              teamThreadId,
+              claudeInstanceId,
+            ),
+            [workerInspectorId]: makeSubagentShell(
+              workerInspectorId,
+              coderThreadId,
+              antigravityInstanceId,
+            ),
+            [inspectorNativeSubagentId]: makeSubagentShell(
+              inspectorNativeSubagentId,
+              directInspectorId,
+              claudeInstanceId,
+            ),
+            [providerNativeId]: makeSubagentShell(providerNativeId, teamThreadId),
+          },
+          configLayer,
+          {
+            [teamThreadId]: [
+              {
+                origin: "app_owned",
+                childThreadId: coderThreadId,
+                prompt: taskPrompt({ task: "Implement guard", role: "implementation" }),
+              },
+              {
+                origin: "app_owned",
+                childThreadId: directInspectorId,
+                prompt: taskPrompt({ task: "Survey contracts", role: "inspector" }),
+              },
+              {
+                origin: "provider_native",
+                childThreadId: providerNativeId,
+                prompt: `Native task mentioning ${LEAF_INSPECTOR_PROMPT_MARKER}`,
+              },
+            ],
+            [coderThreadId]: [
+              {
+                origin: "app_owned",
+                childThreadId: workerInspectorId,
+                prompt: taskPrompt({ task: "Survey handlers for Coder", role: "inspector" }),
+              },
+            ],
+            [directInspectorId]: [
+              {
+                origin: "provider_native",
+                childThreadId: inspectorNativeSubagentId,
+                prompt: "Nested native probe",
+              },
+            ],
+          },
+        );
+
+        yield* pinClock;
+        let seededItemId = "";
+        let seededNoteRev = "";
+        let seededChecklistRev = "";
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const checklist = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: [{ text: "Guard scratchpad", status: "in_progress", owner: "Coder" }],
+            }),
+          );
+          seededItemId = checklist!.items[0]!.id;
+          seededChecklistRev = checklist!.revision;
+
+          const appended = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Planner",
+              heading: "Architecture",
+              note: "Shared context for leaf Inspector.",
+            }),
+          );
+          seededNoteRev = appended!.revision;
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+
+        const scratchpadBytesBefore = yield* fs.readFileString(scratchpadPath);
+        const checklistBytesBefore = yield* fs.readFileString(checklistPath);
+
+        for (const inspectorCallerId of [
+          directInspectorId,
+          workerInspectorId,
+          inspectorNativeSubagentId,
+        ] as const) {
+          yield* Effect.gen(function* () {
+            const toolkit = yield* ScratchpadToolkit;
+
+            const readAll = yield* lastResult(
+              toolkit.handle("ec_scratchpad", { action: "read", author: "planner", limit: 5 }),
+            );
+            expect(readAll).toEqual({
+              byteLength: expect.any(Number),
+              revision: seededNoteRev,
+              exists: true,
+              notes: "### [Planner] Architecture\nShared context for leaf Inspector.",
+              truncated: false,
+            });
+
+            for (const scratchpadMutation of [
+              { action: "append" as const, author: "Inspector", note: "Blocked append" },
+              {
+                action: "write" as const,
+                note: "Blocked overwrite",
+                expectedRevision: seededNoteRev,
+              },
+              { action: "clear" as const, expectedRevision: seededNoteRev },
+            ]) {
+              const failure = yield* expectMcpFailure(
+                lastResult(toolkit.handle("ec_scratchpad", scratchpadMutation)),
+              );
+              expect(failure.code).toBe("capability_denied");
+              expect(failure.message).toContain("ec_scratchpad");
+            }
+
+            for (const checklistCall of [
+              { action: "read" as const },
+              { action: "add_item" as const, text: "Blocked add_item" },
+              {
+                action: "update_item" as const,
+                id: seededItemId,
+                status: "completed" as const,
+              },
+              { action: "remove_item" as const, id: seededItemId },
+              {
+                action: "set" as const,
+                items: [{ text: "Blocked set" }],
+                expectedRevision: seededChecklistRev,
+              },
+              { action: "add" as const, text: "Blocked add" },
+              { action: "update" as const, id: seededItemId, status: "completed" as const },
+              { action: "clear" as const, expectedRevision: seededChecklistRev },
+            ]) {
+              const failure = yield* expectMcpFailure(
+                lastResult(toolkit.handle("ec_checklist", checklistCall)),
+              );
+              expect(failure.code).toBe("capability_denied");
+            }
+          }).pipe(Effect.provide(makeLayer(inspectorCallerId, true)));
+        }
+
+        expect(yield* fs.readFileString(scratchpadPath)).toBe(scratchpadBytesBefore);
+        expect(yield* fs.readFileString(checklistPath)).toBe(checklistBytesBefore);
+
+        // Non-Inspector app_owned workers and provider_native subagents of non-Inspector parents keep write access.
+        for (const writableChildId of [coderThreadId, providerNativeId] as const) {
+          yield* Effect.gen(function* () {
+            const toolkit = yield* ScratchpadToolkit;
+            const appended = yield* lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "append",
+                author: "Coder",
+                note: `Note from ${writableChildId}`,
+              }),
+            );
+            expect(appended?.byteLength).toBeGreaterThan(0);
+
+            const checklistRead = yield* lastResult(
+              toolkit.handle("ec_checklist", { action: "read" }),
+            );
+            expect(checklistRead?.items).toHaveLength(1);
+          }).pipe(Effect.provide(makeLayer(writableChildId, true)));
+        }
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

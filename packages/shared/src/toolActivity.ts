@@ -6,6 +6,7 @@ import {
   normalizeT3McpToolLabel,
   parseMcpQualifiedToolName,
   resolveT3McpToolDefinition,
+  unwrapMcpWrapperToolCall,
 } from "./t3McpToolPresentation.ts";
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -74,6 +75,15 @@ export function describeDynamicToolTitle(
   input: unknown,
   retainedTitle?: string | null,
 ): DynamicToolTitle | undefined {
+  const wrapper = unwrapMcpWrapperToolCall({ toolName, title: retainedTitle, args: input });
+  if (wrapper) {
+    if (!isEcMcpServerName(wrapper.serverName)) {
+      return { kind: "title", title: `${wrapper.serverName}/${wrapper.toolName}` };
+    }
+    toolName = `eccode.${wrapper.toolName}`;
+    input = wrapper.argumentsRecord;
+    retainedTitle = undefined;
+  }
   if (isJavaScriptReplTool(toolName)) {
     const title = asTrimmedString(retainedTitle);
     const meaningfulTitle =
@@ -208,6 +218,8 @@ const PATH_KEYS = [
   "path",
   "filePath",
   "file_path",
+  "absolute_path",
+  "AbsolutePath",
   "relativePath",
   "filename",
   "fileName",
@@ -215,14 +227,20 @@ const PATH_KEYS = [
   "oldPath",
 ] as const;
 
-function collectPaths(value: unknown, paths: string[], seen: Set<string>, depth: number): void {
-  if (depth > 4 || paths.length >= 8) {
+function collectPaths(
+  value: unknown,
+  paths: string[],
+  seen: Set<string>,
+  depth: number,
+  limit: number,
+): void {
+  if (depth > 4 || paths.length >= limit) {
     return;
   }
   if (Array.isArray(value)) {
     for (const entry of value) {
-      collectPaths(entry, paths, seen, depth + 1);
-      if (paths.length >= 8) {
+      collectPaths(entry, paths, seen, depth + 1, limit);
+      if (paths.length >= limit) {
         return;
       }
     }
@@ -239,7 +257,7 @@ function collectPaths(value: unknown, paths: string[], seen: Set<string>, depth:
     }
     seen.add(candidate);
     paths.push(candidate);
-    if (paths.length >= 8) {
+    if (paths.length >= limit) {
       return;
     }
   }
@@ -247,8 +265,8 @@ function collectPaths(value: unknown, paths: string[], seen: Set<string>, depth:
     if (!(nestedKey in record)) {
       continue;
     }
-    collectPaths(record[nestedKey], paths, seen, depth + 1);
-    if (paths.length >= 8) {
+    collectPaths(record[nestedKey], paths, seen, depth + 1, limit);
+    if (paths.length >= limit) {
       return;
     }
   }
@@ -256,7 +274,7 @@ function collectPaths(value: unknown, paths: string[], seen: Set<string>, depth:
 
 export function collectToolFilePaths(data: unknown): string[] {
   const paths: string[] = [];
-  collectPaths(data, paths, new Set<string>(), 0);
+  collectPaths(data, paths, new Set<string>(), 0, 8);
   return paths;
 }
 
@@ -333,9 +351,9 @@ export function classifyToolActivity(input: {
   const itemType = input.itemType ?? undefined;
   const requestKind = asTrimmedString(input.requestKind)?.toLowerCase();
   const kind = asTrimmedString(input.data?.kind)?.toLowerCase();
-  const toolName = toolNameToken(
-    asTrimmedString(input.data?.toolName) ?? asTrimmedString(asRecord(input.data?.item)?.tool),
-  );
+  const rawToolName =
+    asTrimmedString(input.data?.toolName) ?? asTrimmedString(asRecord(input.data?.item)?.tool);
+  const toolName = toolNameToken(rawToolName?.replace(/^(?:Running |Run )|\?$/giu, ""));
 
   if (itemType === "command_execution") {
     return "command";
@@ -377,7 +395,12 @@ export function classifyToolActivity(input: {
   if (toolName === "terminal" || toolName === "bash" || toolName === "shell") {
     return "command";
   }
-  if (toolName === "read" || toolName === "readfile") {
+  if (
+    toolName === "read" ||
+    toolName === "readfile" ||
+    toolName === "viewfile" ||
+    toolName === "clientviewfile"
+  ) {
     return "read";
   }
   return "other";
@@ -400,6 +423,129 @@ const SEARCH_TARGET_KEYS = [
   "cwd",
   "root",
 ] as const;
+
+const INTERNAL_PROVIDER_DIRECTORY =
+  /\/(?:userdata\/providers|antigravity-tmp|antigravity-acp\/brain\/[^/]+\/(?:mcp|\.system_generated))(?=\/|$)/u;
+
+function stripLocalFileUri(value: string): string {
+  return value
+    .trim()
+    .replace(/^file:\/\/\/?(?=[a-z]:[\\/])/iu, "")
+    .replace(/^file:\/\//iu, "");
+}
+
+function normalizeRuntimePath(value: string): string {
+  const path = stripLocalFileUri(value).replaceAll("\\", "/");
+  const segments: string[] = [];
+  for (const segment of path.split("/")) {
+    if (segment === "..") segments.pop();
+    else if (segment && segment !== ".") segments.push(segment);
+  }
+  const normalized = `/${segments.join("/")}`;
+  return /^(?:[a-z]:\/|\/\/)/i.test(path) ? normalized.toLowerCase() : normalized;
+}
+
+export function isInternalProviderRuntimePath(rawPath: string, workspaceRoot?: string | null) {
+  const stripped = stripLocalFileUri(rawPath);
+  if (!/^(?:[a-z]:[\\/]|~[\\/]|[\\/])/iu.test(stripped)) return false;
+  const path = normalizeRuntimePath(stripped);
+  const match = INTERNAL_PROVIDER_DIRECTORY.exec(path);
+  if (!match) return false;
+  if (!workspaceRoot) return true;
+  const directory = path.slice(0, match.index + match[0].length);
+  const root = normalizeRuntimePath(workspaceRoot);
+  return root !== directory && !root.startsWith(`${directory}/`);
+}
+
+const INSPECTION_TITLE =
+  /^(?:read(?:ing)?(?: file)?|view(?:ing)?(?: file)?|list(?:ed|ing)?(?: directory)?|search(?:ed|ing)?(?: in)?)\s+/iu;
+
+export function isInternalProviderSchemaRead(input: {
+  readonly status?: string | null | undefined;
+  readonly requestKind?: string | null | undefined;
+  readonly itemType?: string | null | undefined;
+  readonly toolName?: string | null | undefined;
+  readonly title?: string | null | undefined;
+  readonly detail?: string | null | undefined;
+  readonly rawInput?: unknown;
+  readonly workspaceRoot?: string | null | undefined;
+}): boolean {
+  if (
+    input.status === "failed" ||
+    input.itemType === "image_view" ||
+    input.itemType === "file_change" ||
+    input.itemType === "command_execution"
+  )
+    return false;
+
+  const data = asRecord(input.rawInput);
+  const name = asTrimmedString(input.toolName) ?? asTrimmedString(data?.toolName);
+  const nativeName = name?.replace(/^(?:Running |Run )|\?$/giu, "");
+  const token = toolNameToken(nativeName);
+  if (
+    /^(?:(?:client)?(?:write|edit|replace|delete|move|create|patch|update|insert|append)|applypatch|(?:client)?viewimage|imageview)/u.test(
+      token ?? "",
+    )
+  ) {
+    return false;
+  }
+  const kind = asTrimmedString(data?.kind)?.toLowerCase();
+  const action = classifyToolActivity({
+    itemType: input.itemType,
+    requestKind: input.requestKind,
+    data: { kind, toolName: nativeName },
+  });
+  const search = action === "search" || input.itemType === "file_search";
+  const inspection =
+    search ||
+    action === "read" ||
+    kind === "list" ||
+    /^(?:(?:client)?(?:viewfile|readfile)|list(?:files|directory|dir)?|search(?:files|code)?|grepsearch|findfiles)$/u.test(
+      token ?? "",
+    ) ||
+    ((!name || name === "Tool" || name === input.title) &&
+      INSPECTION_TITLE.test(input.title?.trim() ?? ""));
+  if (!inspection || action === "file_change" || action === "command") return false;
+
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const pathLimit = 64;
+  for (const value of [input.rawInput, input.detail, input.title]) {
+    if (typeof value === "string") {
+      const text = value.trim();
+      if (text.startsWith("{")) {
+        try {
+          collectPaths(JSON.parse(text), paths, seen, 0, pathLimit);
+        } catch {
+          // Provider details are often plain text.
+        }
+      } else {
+        const path = text.replace(INSPECTION_TITLE, "").replace(/^[`'"]|[`'"]$/gu, "");
+        if (/^(?:[A-Za-z]:)?(?:~?[\\/]|\.\.?[\\/])/u.test(path) && !/[\r\n]/u.test(path)) {
+          if (/\s\+\d+ more$/u.test(path)) {
+            if (paths.length === 0) return false;
+          } else {
+            paths.push(path);
+          }
+        }
+      }
+    } else {
+      collectPaths(value, paths, seen, 0, pathLimit);
+    }
+  }
+  if (search || kind === "list" || token?.startsWith("list")) {
+    const target = searchInputRecord(data);
+    for (const key of SEARCH_TARGET_KEYS) {
+      const path = asTrimmedString(target?.[key]);
+      if (path) paths.push(path);
+    }
+  }
+  return (
+    paths.length > 0 &&
+    paths.length < pathLimit &&
+    paths.every((path) => isInternalProviderRuntimePath(path, input.workspaceRoot))
+  );
+}
 
 function firstInputString(
   record: Record<string, unknown> | undefined,
