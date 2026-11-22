@@ -1,6 +1,7 @@
+import { useAtomValue } from "@effect/atom-react";
 import { settlePromise, squashAtomCommandFailure } from "@egresscode/client-runtime/state/runtime";
 import { AsyncResult } from "effect/reactivity";
-import type { EnvironmentId, ThreadId } from "@egresscode/contracts";
+import type { EnvironmentId, ReviewDiagnosticItem, ThreadId } from "@egresscode/contracts";
 import { formatDiffCount } from "@egresscode/client-runtime/diff-count";
 import { LegendList } from "@legendapp/list/react-native";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
@@ -8,7 +9,7 @@ import { AppBar } from "../../components/ui/AppBar";
 import type { AppBarMenuItem } from "../../components/ui/AppBar.types";
 import type { ReviewSectionItem } from "./reviewModel";
 import { useReviewHeaderPresentation } from "./useReviewHeaderPresentation";
-import { T, useGT } from "gt-react-native";
+import { T, useGT, useMessages } from "gt-react-native";
 import { type Ref, type ReactElement, useImperativeHandle, useRef, useState } from "react";
 import { Pressable, ScrollView, type NativeSyntheticEvent, StyleSheet, View } from "react-native";
 import { RefreshControl } from "../../components/ui/RefreshControl";
@@ -28,6 +29,8 @@ import { PaneListItem } from "../../components/ui/PaneListItem";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { SheetPane } from "../../components/ui/SheetPane";
 import { useEnvironmentPresentation } from "../../state/presentation";
+import { reviewEnvironment } from "../../state/review";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { useThreadDraftForThread } from "../../state/use-thread-composer-state";
 import { EnvironmentConnectionNotice } from "../connection/EnvironmentConnectionNotice";
 import { useRetryEnvironment } from "../connection/useRetryEnvironment";
@@ -38,7 +41,14 @@ import {
   useWorkspacePaneState,
 } from "../layout/AdaptiveWorkspaceLayout";
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
-import { useReviewCacheForThread } from "./reviewState";
+import { ReviewTaskPinBanner } from "./ReviewTaskPinBanner";
+import {
+  buildReviewDiagnosticRouteParams,
+  buildReviewVerificationScopeKey,
+  resolveActiveReviewDiagnostics,
+  setReviewVerificationResult,
+  useReviewCacheForThread,
+} from "./reviewState";
 import {
   isNativeReviewDiffDrawEvent,
   type NativeReviewDiffViewHandle,
@@ -355,6 +365,7 @@ type ReviewSheetProps = StaticScreenProps<{
 
 export function ReviewSheet(props: ReviewSheetProps) {
   const gt = useGT();
+  const messages = useMessages();
   const reduceMotion = useReduceMotionEnabled();
   const { nativeReviewDiffStyle } = useAppearanceCodeSurface();
   const { panes } = useWorkspacePaneState();
@@ -373,12 +384,18 @@ export function ReviewSheet(props: ReviewSheetProps) {
   const bottomContentInset = useSheetContentBottomInset();
 
   const {
+    effectiveCwd,
+    taskPin,
+    activeReceipt,
+    totalUnscopedFiles,
     error,
     reviewSections,
     selectedSection,
     refreshSelectedSection,
     selectSection,
     isSelectedSectionPending,
+    toggleTaskPinIncludeAllFiles,
+    unpinTaskDiff,
   } = useReviewSections({
     enabled: isEnvironmentReady,
     environmentId,
@@ -400,11 +417,84 @@ export function ReviewSheet(props: ReviewSheetProps) {
   } = useReviewDiffData({
     threadKey: reviewCache.threadKey,
     environmentId,
-    cwd: selectedThreadCwd,
+    cwd: effectiveCwd,
     selectedSection,
     draftMessage,
     draftContext,
   });
+  const canVerifyDiff = useAtomValue(reviewEnvironment.verifyDiff.permissionAtom(environmentId));
+  const runVerifyDiff = useAtomCommand(reviewEnvironment.verifyDiff);
+  const runCancelVerifyDiff = useAtomCommand(reviewEnvironment.cancelVerifyDiff);
+  const [activeVerifyRunId, setActiveVerifyRunId] = useState<string | null>(null);
+  const isVerifying = activeVerifyRunId !== null;
+  const handleVerifyDiff = async () => {
+    if (!effectiveCwd || activeVerifyRunId !== null || !reviewCache.threadKey) {
+      return;
+    }
+    const threadKey = reviewCache.threadKey;
+    const scopeKey = buildReviewVerificationScopeKey(effectiveCwd, taskPin);
+    const runId = `verify-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const scopedPaths =
+      taskPin !== null && !taskPin.includeAllWorkspaceFiles && taskPin.files.length > 0
+        ? taskPin.files.slice(0, 200)
+        : undefined;
+    const trimmedVerifyCmd = taskPin?.verifyCmd?.slice(0, 1_000);
+    const checklistItemId =
+      taskPin && taskPin.checklistItemId.length > 0 ? taskPin.checklistItemId : undefined;
+    setActiveVerifyRunId(runId);
+    const result = await runVerifyDiff({
+      environmentId,
+      input: {
+        runId,
+        cwd: effectiveCwd,
+        ...(taskPin ? { baseRef: taskPin.baseSha } : {}),
+        ...(scopedPaths !== undefined ? { paths: scopedPaths, scopedOnly: true } : {}),
+        ...(trimmedVerifyCmd ? { verifyCmd: trimmedVerifyCmd } : {}),
+        threadId,
+        ...(checklistItemId !== undefined ? { checklistItemId } : {}),
+      },
+    });
+    setActiveVerifyRunId((current) => (current === runId ? null : current));
+    if (result._tag === "Success") {
+      setReviewVerificationResult(threadKey, scopeKey, result.value);
+    }
+  };
+  const handleCancelVerifyDiff = async () => {
+    if (activeVerifyRunId === null) {
+      return;
+    }
+    const runId = activeVerifyRunId;
+    await runCancelVerifyDiff({
+      environmentId,
+      input: { runId },
+    });
+  };
+  const activeDiagnostics = resolveActiveReviewDiagnostics({
+    cwd: effectiveCwd,
+    taskPin,
+    verificationResult: reviewCache.verificationResult,
+    liveReceipt: activeReceipt,
+    resolve: messages,
+  });
+  const isDiagnosticNavigable = (diagnostic: ReviewDiagnosticItem): boolean =>
+    buildReviewDiagnosticRouteParams({
+      environmentId,
+      threadId,
+      workspaceRoot: effectiveCwd,
+      diagnostic,
+    }) !== null;
+  const handleOpenDiagnostic = (diagnostic: ReviewDiagnosticItem) => {
+    const routeParams = buildReviewDiagnosticRouteParams({
+      environmentId,
+      threadId,
+      workspaceRoot: effectiveCwd,
+      diagnostic,
+    });
+    if (routeParams === null) {
+      return;
+    }
+    navigation.navigate("ThreadFile", routeParams);
+  };
   // Expo may return null before registration or in older binaries; use the fallback.
   const NativeReviewDiffView = resolveNativeReviewDiffView();
   const nativeReviewDiffViewRef = useRef<NativeReviewDiffViewHandle>(null);
@@ -560,8 +650,36 @@ export function ReviewSheet(props: ReviewSheetProps) {
     NativeReviewDiffView !== null;
   const showChangedFilesToggle = panes.supportsAuxiliaryPane && showChangedFilesPane;
 
+  const hasTaskPinBanner =
+    taskPin !== null ||
+    activeDiagnostics.diagnostics.length > 0 ||
+    activeDiagnostics.verificationStatus !== null ||
+    isVerifying;
+
   const listHeader = (() => {
     const children: ReactElement[] = [];
+
+    if (hasTaskPinBanner) {
+      children.push(
+        <ReviewTaskPinBanner
+          key="review-task-pin"
+          taskPin={taskPin}
+          receipt={activeReceipt}
+          totalUnscopedFiles={totalUnscopedFiles}
+          diagnostics={activeDiagnostics.diagnostics}
+          diagnosticsTruncated={activeDiagnostics.truncated}
+          verificationStatus={activeDiagnostics.verificationStatus}
+          isVerifying={isVerifying}
+          canVerifyDiff={Boolean(canVerifyDiff && effectiveCwd !== null)}
+          onToggleIncludeAllFiles={toggleTaskPinIncludeAllFiles}
+          onClearTaskPin={unpinTaskDiff}
+          onVerifyDiff={() => void handleVerifyDiff()}
+          onCancelVerifyDiff={() => void handleCancelVerifyDiff()}
+          onOpenDiagnostic={handleOpenDiagnostic}
+          isDiagnosticNavigable={isDiagnosticNavigable}
+        />,
+      );
+    }
 
     if (error) {
       children.push(
@@ -611,7 +729,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
         title={headerTitleText}
         subtitle={headerSubtitle}
         androidSubtitle={androidHeaderSubtitle}
-        selectedThreadCwd={selectedThreadCwd}
+        selectedThreadCwd={effectiveCwd ?? selectedThreadCwd}
         sectionMenu={sectionMenu}
         selectedSection={selectedSection}
         showSectionToolbar={showSectionToolbar}
@@ -666,7 +784,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
                     appearanceScheme={selectedTheme}
                     collapsedFileIdsJson={nativeBridge.collapsedFileIdsJson}
                     collapsedCommentIdsJson={nativeBridge.collapsedCommentIdsJson}
-                    contentResetKey={`${reviewCache.threadKey}:${selectedSection.id}`}
+                    contentResetKey={`${reviewCache.threadKey}:${selectedSection.id}:${selectedSection.source?.diffHash ?? ""}`}
                     contentWidth={NATIVE_REVIEW_DIFF_CONTENT_WIDTH}
                     contentInsetTop={listHeader ? 0 : topContentInset}
                     contentInsetBottom={bottomContentInset}

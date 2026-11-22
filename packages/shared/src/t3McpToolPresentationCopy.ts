@@ -119,6 +119,19 @@ const DISPLAY_NAMES: ReadonlyMap<string, string> = new Map([
   ["Preview an HTML page", msg("Preview an HTML page")],
   ["Render an HTML page", msg("Render an HTML page")],
   ["Send a message", msg("Send a message")],
+  ["Map the workspace", msg("Map the workspace")],
+  ["Search workspace code", msg("Search workspace code")],
+  ["Search workspace symbols", msg("Search workspace symbols")],
+  ["Read workspace files", msg("Read workspace files")],
+  ["Edit workspace files", msg("Edit workspace files")],
+  ["List recent workspace files", msg("List recent workspace files")],
+  ["Read workspace lessons", msg("Read workspace lessons")],
+  ["Search workspace lessons", msg("Search workspace lessons")],
+  ["Record a workspace lesson", msg("Record a workspace lesson")],
+  ["Check workspace build hints", msg("Check workspace build hints")],
+  ["Verify the diff", msg("Verify the diff")],
+  ["Open the component workbench", msg("Open the component workbench")],
+  ["Search MCP tools", msg("Search MCP tools")],
 ]);
 
 /** @public */

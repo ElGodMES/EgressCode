@@ -3,7 +3,10 @@ import { expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  NodeId,
+  OrchestratorMcpFailure,
   type OrchestrationV2Run,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
   ProjectId,
@@ -14,17 +17,26 @@ import {
 } from "@egresscode/contracts";
 import type { Project } from "@egresscode/contracts";
 
+import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { Tool } from "effect/ai";
+import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import { taskPrompt } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 
 import * as BuildHintHandlers from "./handlers.ts";
@@ -140,19 +152,39 @@ interface ThreadRecords {
   readonly turnItems: ReadonlyArray<Partial<OrchestrationV2TurnItem>>;
 }
 
+type SubagentLineageStub = Pick<OrchestrationV2Subagent, "origin" | "childThreadId" | "prompt">;
+
 const makeLayer = (input: {
   readonly workspaceRoot: string;
   readonly callerId?: ThreadId;
+  readonly subagent?: boolean;
   readonly shells: Readonly<Record<string, OrchestrationV2ThreadShell>>;
   readonly records?: Readonly<Record<string, ThreadRecords>>;
   readonly projects?: Readonly<Record<string, Project>>;
+  readonly configLayer?: Layer.Layer<ServerConfig.ServerConfig>;
+  readonly subagentsByThread?: Readonly<Record<string, ReadonlyArray<SubagentLineageStub>>>;
 }) => {
   const callerId = input.callerId ?? callerThreadId;
   const shells = input.shells;
+  const derivedSubagents: Record<string, SubagentLineageStub[]> = {};
+  for (const shell of Object.values(shells)) {
+    if (
+      shell.lineage.relationshipToParent === "subagent" &&
+      shell.lineage.parentThreadId !== null
+    ) {
+      (derivedSubagents[shell.lineage.parentThreadId] ??= []).push({
+        origin: "app_owned",
+        childThreadId: shell.id,
+        prompt: taskPrompt({ task: "Work", role: "implementation" }),
+      });
+    }
+  }
+  const effectiveSubagents = input.subagentsByThread ?? derivedSubagents;
   return McpToolAccess.HandlersLayer.layer(BuildHintHandlers.layer).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         NodeServices.layer,
+        ...(input.configLayer === undefined ? [] : [input.configLayer]),
         Layer.succeed(McpInvocationContext.McpInvocationContext, {
           environmentId,
           requestNamespace: `provider:${callerId}`,
@@ -160,7 +192,7 @@ const makeLayer = (input: {
             threadId: callerId,
             providerSessionId: `provider:${callerId}`,
             providerInstanceId: ProviderInstanceId.make("codex"),
-            subagent: false,
+            subagent: input.subagent ?? false,
           },
           client: undefined,
           capabilities: new Set(["orchestration" as const]),
@@ -168,6 +200,42 @@ const makeLayer = (input: {
         }),
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: ((id: ThreadId) => Effect.succeed(shells[id] ?? null)) as never,
+          getThreadRecords: ((id: ThreadId) => {
+            const shell = shells[id];
+            return shell === undefined
+              ? Effect.fail(
+                  new ThreadManagement.ThreadManagementThreadNotFoundError({
+                    projectId,
+                    threadId: id,
+                  }),
+                )
+              : Effect.succeed({
+                  thread: idleThreadProjection(shell).thread,
+                  subagents: (effectiveSubagents[id] ?? []).map((entry, index) => ({
+                    id: NodeId.make(`subagent:${id}:${index}`),
+                    threadId: id,
+                    runId: null,
+                    parentNodeId: NodeId.make(`node:${id}`),
+                    origin: entry.origin,
+                    createdBy: "agent" as const,
+                    driver: "codex" as const,
+                    providerInstanceId: shell.providerInstanceId,
+                    providerThreadId: null,
+                    childThreadId: entry.childThreadId,
+                    nativeTaskRef: null,
+                    prompt: entry.prompt,
+                    title: null,
+                    model: null,
+                    status: "running" as const,
+                    result: null,
+                    startedAt: null,
+                    completedAt: null,
+                    updatedAt: shell.updatedAt,
+                    promptOmitted: false,
+                    resultOmitted: false,
+                  })),
+                });
+          }) as never,
           listProjectThreads: () =>
             Effect.succeed(
               Object.values(shells).map((shell) => ({
@@ -231,6 +299,7 @@ const makeLayer = (input: {
 };
 
 type ToolName = keyof typeof BuildHintToolkit.tools;
+const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
 
 const call = (name: ToolName, params: Record<string, unknown>) =>
   Effect.gen(function* () {
@@ -241,6 +310,31 @@ const call = (name: ToolName, params: Record<string, unknown>) =>
     ) => Effect.Effect<Stream.Stream<{ readonly result: unknown }>, never>;
     const parts = yield* handle(name, params).pipe(Stream.unwrap, Stream.runCollect);
     return parts.at(-1)?.result as Record<string, unknown> | undefined;
+  });
+
+const expectCallFailure = (name: ToolName, params: Record<string, unknown>) =>
+  Effect.gen(function* () {
+    const toolkit = yield* BuildHintToolkit;
+    const handle = toolkit.handle as unknown as (
+      tool: string | number,
+      arguments_: Record<string, unknown>,
+    ) => Effect.Effect<
+      Stream.Stream<
+        { readonly isFailure?: boolean; readonly result: unknown },
+        OrchestratorMcpFailure
+      >,
+      OrchestratorMcpFailure
+    >;
+    const exit = yield* Effect.exit(handle(name, params).pipe(Stream.unwrap, Stream.runCollect));
+    if (Exit.isFailure(exit)) {
+      const squashed = Cause.squash(exit.cause);
+      expect(isOrchestratorMcpFailure(squashed)).toBe(true);
+      return squashed as OrchestratorMcpFailure;
+    }
+    const last = exit.value.at(-1);
+    expect(last?.isFailure).toBe(true);
+    expect(isOrchestratorMcpFailure(last?.result)).toBe(true);
+    return last!.result as OrchestratorMcpFailure;
   });
 
 it.effect("ec_build_hint is clear when a running thread shares only the folder", () =>
@@ -1046,4 +1140,174 @@ it.effect(
         expect(hints[0]?.link).toContain(peerId);
       }),
     ),
+);
+
+it.effect(
+  "ec_build_hint supports opt-in reserve/check/release, keeps Tool.Readonly true, and denies reserve/release to planner and inspector",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        expect(
+          Context.getOrUndefined(BuildHintToolkit.tools.ec_build_hint.annotations, Tool.Readonly),
+        ).toBe(true);
+
+        const root = testRoot("build-hint-reservations");
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-build-hint-res-" }),
+          ),
+        );
+        const teamId = callerThreadId;
+        const coderAId = ThreadId.make("thread:build-hint-coder-a");
+        const coderBId = ThreadId.make("thread:build-hint-coder-b");
+        const plannerId = ThreadId.make("thread:build-hint-planner");
+        const inspectorId = ThreadId.make("thread:build-hint-inspector");
+
+        const shells: Record<string, OrchestrationV2ThreadShell> = {
+          [teamId]: makeShell(teamId, { title: "Orchestrator" }),
+          [coderAId]: makeShell(coderAId, {
+            title: "Coder A",
+            parentThreadId: teamId,
+            relationshipToParent: "subagent",
+          }),
+          [coderBId]: makeShell(coderBId, {
+            title: "Coder B",
+            parentThreadId: teamId,
+            relationshipToParent: "subagent",
+          }),
+          [plannerId]: makeShell(plannerId, {
+            title: "Planner",
+            parentThreadId: teamId,
+            relationshipToParent: "subagent",
+          }),
+          [inspectorId]: makeShell(inspectorId, {
+            title: "Inspector",
+            parentThreadId: teamId,
+            relationshipToParent: "subagent",
+          }),
+        };
+
+        const subagentsByThread: Record<string, ReadonlyArray<SubagentLineageStub>> = {
+          [teamId]: [
+            {
+              origin: "app_owned",
+              childThreadId: coderAId,
+              prompt: taskPrompt({ task: "Implement A", role: "implementation" }),
+            },
+            {
+              origin: "app_owned",
+              childThreadId: coderBId,
+              prompt: taskPrompt({ task: "Implement B", role: "implementation" }),
+            },
+            {
+              origin: "app_owned",
+              childThreadId: plannerId,
+              prompt: taskPrompt({ task: "Plan wave", role: "planner" }),
+            },
+            {
+              origin: "app_owned",
+              childThreadId: inspectorId,
+              prompt: taskPrompt({ task: "Inspect tree", role: "inspector" }),
+            },
+          ],
+        };
+
+        const forCaller = (callerId: ThreadId, subagent = callerId !== teamId) =>
+          makeLayer({
+            workspaceRoot: root,
+            callerId,
+            subagent,
+            shells,
+            configLayer,
+            subagentsByThread,
+          });
+
+        yield* TestClock.adjust(Duration.millis(Date.UTC(2026, 10, 18, 18, 0, 0)));
+
+        const reservedA = yield* call("ec_build_hint", {
+          action: "reserve",
+          path: root,
+          files: ["src/auth", "src/shared.ts"],
+          mode: "block",
+          ttlMinutes: 15,
+          checklistItemId: "p3-4",
+        }).pipe(Effect.provide(forCaller(coderAId)));
+        expect(reservedA?.clear).toBe(true);
+        const reservationA = reservedA?.reservation as Record<string, unknown>;
+        expect(reservationA?.ownerThreadId).toBe(coderAId);
+        expect(reservationA?.ownerLabel).toBe("Coder A");
+        expect(reservationA?.mode).toBe("block");
+        expect(reservationA?.checklistItemId).toBe("p3-4");
+
+        // Self-check by Coder A and parent Orchestrator check exclude Coder A's reservation.
+        const selfCheckA = yield* call("ec_build_hint", {
+          action: "check",
+          path: root,
+          files: ["src/auth/login.ts"],
+        }).pipe(Effect.provide(forCaller(coderAId)));
+        expect(selfCheckA?.clear).toBe(true);
+        expect(selfCheckA?.reservations).toEqual([]);
+
+        const parentCheck = yield* call("ec_build_hint", {
+          path: root,
+          files: ["src/auth/login.ts"],
+        }).pipe(Effect.provide(forCaller(teamId)));
+        expect(parentCheck?.clear).toBe(true);
+
+        // Sibling Coder B and Planner see Coder A's reservation on check.
+        const siblingCheckB = yield* call("ec_build_hint", {
+          path: root,
+          files: ["src/auth/login.ts"],
+        }).pipe(Effect.provide(forCaller(coderBId)));
+        expect(siblingCheckB?.clear).toBe(false);
+        expect(
+          (siblingCheckB?.reservations as ReadonlyArray<Record<string, unknown>>)?.[0]?.id,
+        ).toBe(reservationA?.id);
+
+        const plannerCheck = yield* call("ec_build_hint", {
+          action: "check",
+          path: root,
+          files: ["src/auth/login.ts"],
+        }).pipe(Effect.provide(forCaller(plannerId)));
+        expect(plannerCheck?.clear).toBe(false);
+        expect(
+          (plannerCheck?.reservations as ReadonlyArray<Record<string, unknown>>)?.[0]?.id,
+        ).toBe(reservationA?.id);
+
+        // Planner and Inspector are denied reserve and release with capability_denied.
+        for (const restrictedId of [plannerId, inspectorId] as const) {
+          const reserveDenied = yield* expectCallFailure("ec_build_hint", {
+            action: "reserve",
+            path: root,
+            files: ["src/plan.ts"],
+          }).pipe(Effect.provide(forCaller(restrictedId)));
+          expect(reserveDenied.code).toBe("capability_denied");
+
+          const releaseDenied = yield* expectCallFailure("ec_build_hint", {
+            action: "release",
+            reservationId: reservationA?.id,
+          }).pipe(Effect.provide(forCaller(restrictedId)));
+          expect(releaseDenied.code).toBe("capability_denied");
+        }
+
+        // Sibling Coder B cannot release Coder A's reservation, while Orchestrator can.
+        const siblingReleaseFailure = yield* expectCallFailure("ec_build_hint", {
+          action: "release",
+          reservationId: reservationA?.id,
+        }).pipe(Effect.provide(forCaller(coderBId)));
+        expect(siblingReleaseFailure.code).toBe("capability_denied");
+
+        const orchestratorRelease = yield* call("ec_build_hint", {
+          action: "release",
+          reservationId: reservationA?.id,
+        }).pipe(Effect.provide(forCaller(teamId)));
+        expect(orchestratorRelease?.released).toBe(true);
+
+        const afterRelease = yield* call("ec_build_hint", {
+          path: root,
+          files: ["src/auth/login.ts"],
+        }).pipe(Effect.provide(forCaller(coderBId)));
+        expect(afterRelease?.clear).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );

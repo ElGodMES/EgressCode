@@ -2477,6 +2477,7 @@ export const CLAUDE_READ_ONLY_EC_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__t3-code__ec_theme_read",
   "mcp__t3-code__html_preview",
   "mcp__t3-code__html_render",
+  "mcp__t3-code__component_workbench",
   "mcp__t3-code__ec_ws_map",
   "mcp__t3-code__ec_ws_search",
   "mcp__t3-code__ec_ws_symbols",

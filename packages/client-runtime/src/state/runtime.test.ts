@@ -3,8 +3,10 @@ import * as NodeV8 from "node:v8";
 import * as NodeVM from "node:vm";
 import { vi } from "vite-plus/test";
 import {
+  AuthOrchestrationOperateScope,
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   EnvironmentId,
+  type AuthSessionState,
   type FilesystemBrowseEntry,
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2ArchivedShellSnapshot,
@@ -80,6 +82,25 @@ const QUERY_ENVIRONMENT = new PrimaryConnectionTarget({
 const decodeNumber = Schema.decodeUnknownEffect(Schema.Number);
 
 const QUERY_RPC_SESSION = {} as RpcSession.RpcSession;
+
+// Commands authorize against the destination session's scopes before touching RPC.
+vi.mock("./session.ts", () => ({
+  createEnvironmentSessionAtoms: () => ({ sessionStateAtom: missionControlSessions }),
+}));
+const missionControlSessions = Atom.family((_id: EnvironmentId) =>
+  Atom.make<AsyncResult.AsyncResult<AuthSessionState>>(AsyncResult.initial()),
+);
+const missionControlGrant = (operate: boolean): AuthSessionState => ({
+  authenticated: true,
+  auth: {
+    policy: "remote-reachable",
+    bootstrapMethods: [],
+    sessionMethods: [],
+    sessionCookieName: "test",
+  },
+  scopes: operate ? [AuthOrchestrationOperateScope] : [],
+  permissions: operate ? [AuthOrchestrationOperateScope] : [],
+});
 
 class TestQueryError extends Schema.TaggedError<TestQueryError>()("TestQueryError", {
   message: Schema.String,
@@ -1501,6 +1522,122 @@ describe("environment query lifecycle", () => {
       registry.set(shellState, { removedAt: new Map([[v2ThreadId, 3]]) });
       yield* Deferred.succeed(yield* Queue.take(requests), page([]));
       expect(yield* archivedIds).toEqual([]);
+    }),
+  );
+});
+
+describe("mission control commands", () => {
+  it.effect("releaseReservation sends the RPC and re-reads the thread scratchpad on settle", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("team");
+      const environmentId = QUERY_ENVIRONMENT.environmentId;
+      let scratchpadReads = 0;
+      const release = vi.fn(
+        (input: { readonly threadId: string; readonly reservationId: string }) =>
+          Effect.succeed({ released: true, reservation: null, input }),
+      );
+      const harness = yield* makeEnvironmentQueryHarness(Effect.void, {
+        rpcSession: {
+          client: {
+            [ORCHESTRATION_V2_WS_METHODS.getThreadScratchpad]: () =>
+              Effect.sync(() => {
+                scratchpadReads += 1;
+                return {
+                  teamThreadId: threadId,
+                  exists: true,
+                  notes: `notes-${scratchpadReads}`,
+                  checklist: [],
+                };
+              }),
+            [ORCHESTRATION_V2_WS_METHODS.releaseReservation]: release,
+          },
+        } as unknown as RpcSession.RpcSession,
+      });
+      const runtime = harness.runtime as unknown as Atom.AtomRuntime<
+        EnvironmentRegistry.EnvironmentRegistry | HttpClient.HttpClient
+      >;
+      const atoms = createOrchestrationEnvironmentAtoms(runtime);
+      const scratchpad = atoms.threadScratchpad({ environmentId, input: { threadId } });
+      const registry = yield* mountEnvironmentQuery(scratchpad);
+      registry.mount(missionControlSessions(environmentId));
+      registry.set(
+        missionControlSessions(environmentId),
+        AsyncResult.success(missionControlGrant(true)),
+      );
+
+      expect((yield* readEnvironmentQuery(registry, scratchpad)).notes).toBe("notes-1");
+      const exit = yield* Effect.promise(() =>
+        atoms.releaseReservation.run(registry, {
+          environmentId,
+          input: { threadId, reservationId: "res-1" },
+        }),
+      );
+      expect(exit._tag).toBe("Success");
+      expect(release).toHaveBeenCalledWith({ threadId, reservationId: "res-1" });
+      expect((yield* readEnvironmentQuery(registry, scratchpad)).notes).toBe("notes-2");
+    }),
+  );
+
+  it.effect("verifyDiff and cancelVerifyDiff dispatch through the guarded RPC commands", () =>
+    Effect.gen(function* () {
+      const environmentId = QUERY_ENVIRONMENT.environmentId;
+      const verifyResult = {
+        runId: "verify-1",
+        cwd: "/repo",
+        status: "passed" as const,
+        startedAt: "2026-12-01T00:00:00.000Z",
+        completedAt: "2026-12-01T00:00:01.000Z",
+        checks: [],
+        diagnostics: [],
+        truncated: false,
+      };
+      const verify = vi.fn(() => Effect.succeed(verifyResult));
+      const cancel = vi.fn(() => Effect.succeed({ runId: "verify-1", cancelled: true }));
+      const harness = yield* makeEnvironmentQueryHarness(Effect.void, {
+        rpcSession: {
+          client: {
+            [WS_METHODS.reviewVerifyDiff]: verify,
+            [WS_METHODS.reviewCancelVerifyDiff]: cancel,
+          },
+        } as unknown as RpcSession.RpcSession,
+      });
+      const runtime = harness.runtime as unknown as Atom.AtomRuntime<
+        EnvironmentRegistry.EnvironmentRegistry | HttpClient.HttpClient
+      >;
+      const atoms = createReviewEnvironmentAtoms(runtime);
+      const registry = AtomRegistry.make();
+      yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+      registry.mount(missionControlSessions(environmentId));
+      registry.set(
+        missionControlSessions(environmentId),
+        AsyncResult.success(missionControlGrant(true)),
+      );
+
+      const verifyInput = { runId: "verify-1", cwd: "/repo", paths: ["src/a.ts"] };
+      const verifyExit = yield* Effect.promise(() =>
+        atoms.verifyDiff.run(registry, { environmentId, input: verifyInput }),
+      );
+      expect(verifyExit).toMatchObject({ _tag: "Success", value: verifyResult });
+      expect(verify).toHaveBeenCalledWith(verifyInput);
+      const cancelExit = yield* Effect.promise(() =>
+        atoms.cancelVerifyDiff.run(registry, { environmentId, input: { runId: "verify-1" } }),
+      );
+      expect(cancelExit).toMatchObject({
+        _tag: "Success",
+        value: { runId: "verify-1", cancelled: true },
+      });
+      expect(cancel).toHaveBeenCalledWith({ runId: "verify-1" });
+
+      // Without the operate grant the command fails before the RPC fires.
+      registry.set(
+        missionControlSessions(environmentId),
+        AsyncResult.success(missionControlGrant(false)),
+      );
+      const denied = yield* Effect.promise(() =>
+        atoms.verifyDiff.run(registry, { environmentId, input: verifyInput }),
+      );
+      expect(denied._tag).toBe("Failure");
+      expect(verify).toHaveBeenCalledTimes(1);
     }),
   );
 });

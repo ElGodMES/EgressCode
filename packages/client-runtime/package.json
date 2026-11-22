@@ -127,6 +127,10 @@
       "types": "./src/markdownImages.ts",
       "default": "./src/markdownImages.ts"
     },
+    "./mission-control": {
+      "types": "./src/missionControl.ts",
+      "default": "./src/missionControl.ts"
+    },
     "./media-reference": {
       "types": "./src/mediaReference.ts",
       "default": "./src/mediaReference.ts"

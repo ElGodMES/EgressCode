@@ -57,6 +57,7 @@ import { gitConfigEnv } from "./VcsProcess.ts";
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
 const decodeVcsRef = Schema.decodeUnknownSync(VcsRef);
 const decodeVcsListRefsResult = Schema.decodeUnknownSync(VcsListRefsResult);
+const decodeReviewDiffPreviewInput = Schema.decodeUnknownSync(ReviewDiffPreviewInput);
 
 const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-git-vcs-driver-test-",
@@ -4692,6 +4693,172 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           );
         }
       }),
+    );
+
+    it.effect(
+      "ReviewDiffPreview scopes tracked, untracked, and temp-index staging to paths and counts totalUnscopedFiles",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          yield* writeTextFile(cwd, "src/out-dirty.ts", "export const base = 1;\n");
+          yield* git(cwd, ["add", "src/out-dirty.ts"]);
+          yield* git(cwd, ["commit", "-m", "seed out-dirty"]);
+
+          yield* git(cwd, ["checkout", "-b", "feature/scoped-task"]);
+          yield* writeTextFile(cwd, "src/in-scope-committed.ts", "export const scoped = true;\n");
+          yield* writeTextFile(cwd, "src/out-committed.ts", "export const unscoped = true;\n");
+          yield* git(cwd, ["add", "src/in-scope-committed.ts", "src/out-committed.ts"]);
+          yield* git(cwd, ["commit", "-m", "branch changes"]);
+
+          yield* writeTextFile(cwd, "README.md", "# test\nscoped dirty edit\n");
+          yield* writeTextFile(cwd, "src/out-dirty.ts", "export const base = 2;\n");
+          yield* writeTextFile(cwd, "src/in-scope-untracked.ts", "export const fresh = 1;\n");
+          yield* writeTextFile(cwd, "src/out-untracked.ts", "export const noisy = 1;\n");
+
+          const lsFilesInvocations: Array<ReadonlyArray<string>> = [];
+          const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const spawner = ChildProcessSpawner.make((command) => {
+            if (ChildProcess.isStandardCommand(command)) {
+              const stringArgs = command.args.map(String);
+              if (stringArgs.includes("ls-files") && stringArgs.includes("--others")) {
+                lsFilesInvocations.push(stringArgs);
+              }
+            }
+            return delegate.spawn(command);
+          });
+          const driver = yield* makeGitVcsDriverCore().pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provide(layerServerConfig),
+          );
+
+          const scopedPaths = [
+            "README.md",
+            "src/in-scope-committed.ts",
+            "src/in-scope-untracked.ts",
+          ];
+          const branchPreview = yield* driver.getReviewDiffPreview(
+            decodeReviewDiffPreviewInput({
+              cwd,
+              baseRef: initialBranch,
+              sourceKind: "branch-range",
+              paths: scopedPaths,
+            }),
+          );
+
+          assert.strictEqual(branchPreview.totalUnscopedFiles, 3);
+          const branchSource = branchPreview.sources[0]!;
+          assert.strictEqual(branchSource.kind, "branch-range");
+          assert.deepStrictEqual(
+            branchSource.files?.map((file) => file.path),
+            ["README.md", "src/in-scope-committed.ts", "src/in-scope-untracked.ts"],
+          );
+          assert.include(branchSource.diff, "b/README.md");
+          assert.include(branchSource.diff, "b/src/in-scope-committed.ts");
+          assert.include(branchSource.diff, "b/src/in-scope-untracked.ts");
+          assert.notInclude(branchSource.diff, "out-committed.ts");
+          assert.notInclude(branchSource.diff, "out-dirty.ts");
+          assert.notInclude(branchSource.diff, "out-untracked.ts");
+
+          const scopedIndexListing = lsFilesInvocations.find((args) =>
+            args.some((arg) => arg.startsWith(":(top,literal)")),
+          );
+          assert.isDefined(scopedIndexListing);
+          assert.includeMembers(
+            [...(scopedIndexListing ?? [])],
+            [
+              ":(top,literal)README.md",
+              ":(top,literal)src/in-scope-committed.ts",
+              ":(top,literal)src/in-scope-untracked.ts",
+            ],
+          );
+
+          const workingTreePreview = yield* driver.getReviewDiffPreview(
+            decodeReviewDiffPreviewInput({
+              cwd,
+              sourceKind: "working-tree",
+              paths: scopedPaths,
+            }),
+          );
+          assert.strictEqual(workingTreePreview.totalUnscopedFiles, 2);
+          assert.deepStrictEqual(
+            workingTreePreview.sources[0]?.files?.map((file) => file.path),
+            ["README.md", "src/in-scope-untracked.ts"],
+          );
+
+          const outOfScopeFilePreview = yield* driver.getReviewDiffPreview(
+            decodeReviewDiffPreviewInput({
+              cwd,
+              paths: scopedPaths,
+              file: {
+                path: "src/out-dirty.ts",
+                previousPath: null,
+                sourceKind: "working-tree",
+              },
+            }),
+          );
+          const blockedSource = outOfScopeFilePreview.sources.find(
+            (source) => source.kind === "working-tree",
+          )!;
+          assert.deepStrictEqual(blockedSource.files, []);
+          assert.strictEqual(blockedSource.diff, "");
+        }),
+    );
+
+    it.effect(
+      "ReviewDiffPreview scopes commit previews, rejects unsafe paths, and lists changed paths",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+
+          yield* git(cwd, ["checkout", "-b", "feature/commit-scope"]);
+          yield* writeTextFile(cwd, "src/keep.ts", "export const keep = 1;\n");
+          yield* writeTextFile(cwd, "src/omit-a.ts", "export const omitA = 1;\n");
+          yield* writeTextFile(cwd, "src/omit-b.ts", "export const omitB = 1;\n");
+          yield* git(cwd, ["add", "src/keep.ts", "src/omit-a.ts", "src/omit-b.ts"]);
+          yield* git(cwd, ["commit", "-m", "multi-file commit"]);
+          const commitSha = yield* git(cwd, ["rev-parse", "HEAD"]);
+          yield* writeTextFile(cwd, "src/local-untracked.ts", "export const untracked = 1;\n");
+
+          const commitScoped = yield* driver.getReviewDiffPreview(
+            decodeReviewDiffPreviewInput({
+              cwd,
+              commitSha,
+              paths: ["src\\keep.ts"],
+            }),
+          );
+          assert.strictEqual(commitScoped.totalUnscopedFiles, 2);
+          assert.deepStrictEqual(
+            commitScoped.sources[0]?.files?.map((file) => file.path),
+            ["src/keep.ts"],
+          );
+          assert.include(commitScoped.sources[0]!.diff, "b/src/keep.ts");
+          assert.notInclude(commitScoped.sources[0]!.diff, "omit-a.ts");
+          assert.notInclude(commitScoped.sources[0]!.diff, "omit-b.ts");
+
+          const invalidError = yield* driver
+            .getReviewDiffPreview({
+              cwd,
+              paths: ["../escape.ts" as ReviewDiffPreviewInput["cwd"]],
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(invalidError.operation, "GitVcsDriver.getReviewDiffPreview");
+          assert.include(invalidError.detail, "Invalid scoped diff path");
+
+          const changed = yield* driver.listReviewChangedPaths({
+            cwd,
+            baseRef: initialBranch,
+          });
+          assert.isNotNull(changed.worktreeRoot);
+          assert.deepStrictEqual(changed.files, [
+            "src/keep.ts",
+            "src/local-untracked.ts",
+            "src/omit-a.ts",
+            "src/omit-b.ts",
+          ]);
+        }),
     );
   });
 

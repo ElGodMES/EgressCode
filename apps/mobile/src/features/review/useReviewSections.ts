@@ -1,19 +1,19 @@
 import { useAtomValue } from "@effect/atom-react";
 import { resolveFilesystemReadAccess } from "@egresscode/client-runtime/state/filesystem";
+import { deriveThreadCheckpointSummaries } from "@egresscode/client-runtime/state/thread-checkpoints";
+import type { EnvironmentId, ReviewDiffPreviewSource, ThreadId } from "@egresscode/contracts";
 import { Atom } from "effect/reactivity";
 import { msg, useMessages } from "gt-react-native";
 
-import { deriveThreadCheckpointSummaries } from "@egresscode/client-runtime/state/thread-checkpoints";
-import type { EnvironmentId, ReviewDiffPreviewSource, ThreadId } from "@egresscode/contracts";
-
+import { orchestrationEnvironment } from "../../state/orchestration";
+import { useEnvironmentPresentation } from "../../state/presentation";
 import { useCheckpointDiff } from "../../state/queries";
 import { useEnvironmentQuery } from "../../state/query";
-import { useEnvironmentPresentation } from "../../state/presentation";
 import { lastReviewGitSectionsAtom, reviewEnvironment } from "../../state/review";
 import { lastReviewTurnDiffsAtom } from "../../state/reviewTurnDiffs";
 import { environmentSession } from "../../state/session";
-import { useSelectedThreadProjection } from "../../state/use-thread-detail";
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
+import { useSelectedThreadProjection } from "../../state/use-thread-detail";
 import {
   buildReviewSectionItems,
   getReadyReviewCheckpoints,
@@ -22,7 +22,13 @@ import {
   reviewTurnDiffsBySectionId,
   type ReviewSectionItem,
 } from "./reviewModel";
-import { setReviewSelectedSectionId, type ReviewCacheForThread } from "./reviewState";
+import {
+  buildReviewDiffPreviewInput,
+  clearReviewTaskPin,
+  setReviewSelectedSectionId,
+  setReviewTaskPinIncludeAllFiles,
+  type ReviewCacheForThread,
+} from "./reviewState";
 
 const NO_GIT_SECTIONS_ATOM = Atom.make<ReadonlyArray<ReviewDiffPreviewSource>>([]).pipe(
   Atom.keepAlive,
@@ -58,17 +64,29 @@ export function useReviewSections(input: {
   const { canReadFiles } = fileAccess;
   const selectedThread = useSelectedThreadProjection();
   const { selectedThreadCwd } = useSelectedThreadWorktree();
+  const taskPin = reviewCache.taskPin;
+  const effectiveCwd = selectedThreadCwd ?? taskPin?.root ?? null;
+  const diffPreviewInput =
+    effectiveCwd === null ? null : buildReviewDiffPreviewInput(effectiveCwd, taskPin);
   const diffPreview = useEnvironmentQuery(
-    canReadFiles && enabled && environmentId !== undefined && selectedThreadCwd !== null
+    canReadFiles && enabled && environmentId !== undefined && diffPreviewInput !== null
       ? reviewEnvironment.diffPreview({
           environmentId,
-          input: { cwd: selectedThreadCwd },
+          input: diffPreviewInput,
+        })
+      : null,
+  );
+  const scratchpadQuery = useEnvironmentQuery(
+    enabled && environmentId !== undefined && threadId !== undefined && taskPin !== null
+      ? orchestrationEnvironment.threadScratchpad({
+          environmentId,
+          input: { threadId },
         })
       : null,
   );
   const lastGitSections = useAtomValue(
-    environmentId !== undefined && selectedThreadCwd !== null
-      ? lastReviewGitSectionsAtom(environmentId, selectedThreadCwd)
+    environmentId !== undefined && effectiveCwd !== null
+      ? lastReviewGitSectionsAtom(environmentId, effectiveCwd)
       : NO_GIT_SECTIONS_ATOM,
   );
 
@@ -84,12 +102,17 @@ export function useReviewSections(input: {
   const checkpointBySectionId = new Map(
     readyCheckpoints.map((checkpoint) => [getReviewSectionIdForCheckpoint(checkpoint), checkpoint]),
   );
+  const resolvedGitSections =
+    canReadFiles || fileAccess.isPending
+      ? taskPin !== null
+        ? (diffPreview.data?.sources ?? [])
+        : (diffPreview.data?.sources ?? lastGitSections)
+      : [];
   // Turns show their last answered diff; the active turn's live query below overrides it.
   // Section ids and the selection do not depend on the live query, so they are resolved first.
   const cachedSections = buildReviewSectionItems({
     checkpoints: readyCheckpoints,
-    gitSections:
-      canReadFiles || fileAccess.isPending ? (diffPreview.data?.sources ?? lastGitSections) : [],
+    gitSections: resolvedGitSections,
     turnDiffById: reviewTurnDiffsBySectionId(readyCheckpoints, lastTurnDiffs),
     loadingGitSections: fileAccess.isPending || diffPreview.isPending,
     resolve: messages,
@@ -130,6 +153,16 @@ export function useReviewSections(input: {
   const selectedSection =
     reviewSections.find((section) => section.id === selectedSectionId) ?? null;
 
+  const scratchpadReceipts = scratchpadQuery.data?.receipts ?? [];
+  const activeReceipt =
+    taskPin === null
+      ? null
+      : (scratchpadReceipts.find(
+          (receipt) =>
+            receipt.checklistItemId === taskPin.checklistItemId ||
+            (taskPin.receipt !== null && receipt.id === taskPin.receipt.id),
+        ) ?? taskPin.receipt);
+
   const refreshSelectedSection = async () => {
     if (!enabled) {
       return;
@@ -139,6 +172,9 @@ export function useReviewSections(input: {
       return;
     }
     diffPreview.refresh();
+    if (taskPin !== null) {
+      scratchpadQuery.refresh();
+    }
   };
 
   const selectSection = (sectionId: string) => {
@@ -147,7 +183,23 @@ export function useReviewSections(input: {
     }
   };
 
+  const toggleTaskPinIncludeAllFiles = (includeAllWorkspaceFiles: boolean) => {
+    if (reviewCache.threadKey) {
+      setReviewTaskPinIncludeAllFiles(reviewCache.threadKey, includeAllWorkspaceFiles);
+    }
+  };
+
+  const unpinTaskDiff = () => {
+    if (reviewCache.threadKey) {
+      clearReviewTaskPin(reviewCache.threadKey);
+    }
+  };
+
   return {
+    effectiveCwd,
+    taskPin,
+    activeReceipt,
+    totalUnscopedFiles: diffPreview.data?.totalUnscopedFiles ?? null,
     error:
       diffPreview.error ??
       activeTurnDiff.error ??
@@ -160,5 +212,7 @@ export function useReviewSections(input: {
     selectedSection,
     refreshSelectedSection,
     selectSection,
+    toggleTaskPinIncludeAllFiles,
+    unpinTaskDiff,
   };
 }

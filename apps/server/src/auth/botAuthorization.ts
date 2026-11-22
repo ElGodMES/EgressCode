@@ -18,14 +18,17 @@ const BOT_FORBIDDEN_RPC_METHODS = [
   ORCHESTRATION_V2_WS_METHODS.forceStopThread,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+  ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+  WS_METHODS.reviewVerifyDiff,
+  WS_METHODS.reviewCancelVerifyDiff,
 ] as const;
 
-const BOT_FORBIDDEN_GIT_STACKED_ACTIONS = new Set([
+const BOT_FORBIDDEN_GIT_STACKED_ACTIONS: ReadonlySet<string> = new Set([
   "commit",
   "push",
   "commit_push",
   "commit_push_pr",
-] as const);
+]);
 
 export function botDeniedRpcScope(
   subject: string,

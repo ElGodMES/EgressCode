@@ -1,69 +1,159 @@
-import { msg, T, useGT, useMessages } from "gt-react";
+import { scopeThreadRef } from "@egresscode/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@egresscode/client-runtime/state/shell";
+import { projectedSubagentsToRuntime } from "@egresscode/client-runtime/state/subagentRuntime";
 import type {
+  CompletionReceiptSummary,
   EnvironmentId,
-  OrchestrationV2ThreadScratchpadItem,
+  NodeId,
+  OrchestrationV2Subagent,
   ThreadId,
 } from "@egresscode/contracts";
-import { CheckCircle2Icon, CircleDotIcon, CircleIcon, NotebookTextIcon } from "lucide-react";
+import { useNavigate } from "@tanstack/react-router";
+import { T, useGT } from "gt-react";
 import { useEffect, useRef, useState } from "react";
 
 import type { ComposerThreadTarget } from "../../composerDraftStore";
+import { useClientSettings } from "../../hooks/useSettings";
 import { handlePanelSelectionContextMenu } from "../../lib/selectionAddToChat";
-import { cn } from "../../lib/utils";
-import { SelectionAddToChatOffer } from "../selection/SelectionAddToChatOffer";
+import { useRightPanelStore } from "../../rightPanelStore";
+import { useQuietThreadProjection, useQuietThreadShells } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
-import { useQuietThreadShells } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
-import { Button } from "../ui/button";
+import { buildThreadRouteParams } from "../../threadRoutes";
+import { SelectionAddToChatOffer } from "../selection/SelectionAddToChatOffer";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
+import { MissionControlChecklistDag } from "./missionControl/MissionControlChecklistDag";
+import {
+  MissionControlChildRunsStrip,
+  type MissionControlChildRun,
+  type MissionControlChildRunStatus,
+} from "./missionControl/MissionControlChildRunsStrip";
+import { MissionControlReservationsBar } from "./missionControl/MissionControlReservationsBar";
+import { MissionControlVisualScratchpad } from "./missionControl/MissionControlVisualScratchpad";
 
-const CHECKLIST_STATUS_LABEL = {
-  completed: msg("Completed"),
-  in_progress: msg("In progress"),
-  pending: msg("Pending"),
-};
+function shellRunStatus(shell: EnvironmentThreadShell): MissionControlChildRunStatus {
+  const status = shell.runtime?.status ?? shell.latestRun?.status ?? "idle";
+  switch (status) {
+    case "queued":
+    case "preparing":
+    case "starting":
+    case "running":
+    case "waiting":
+    case "completed":
+    case "failed":
+    case "cancelled":
+    case "interrupted":
+    case "idle":
+      return status;
+    default:
+      return "idle";
+  }
+}
 
-function ChecklistMetadata({ item }: { readonly item: OrchestrationV2ThreadScratchpadItem }) {
-  const fields = [
-    ["root", item.root],
-    ["files", item.files?.join(", ")],
-    ["dependsOn", item.dependsOn?.join(", ")],
-    ["verifyCmd", item.verifyCmd],
-    ["acceptanceCriteria", item.acceptanceCriteria],
-    ["baseSha", item.baseSha],
-  ] as const;
-  if (!fields.some(([, value]) => value)) return null;
+function buildMissionControlChildRuns({
+  environmentId,
+  childShells,
+  subagents,
+  receipts,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly childShells: ReadonlyArray<EnvironmentThreadShell>;
+  readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
+  readonly receipts: ReadonlyArray<CompletionReceiptSummary>;
+}): ReadonlyArray<MissionControlChildRun> {
+  const runtimeSubagents = projectedSubagentsToRuntime(subagents);
+  const subagentByChildThreadId = new Map<
+    string,
+    { readonly runtime: (typeof runtimeSubagents)[number]; readonly raw: OrchestrationV2Subagent }
+  >();
+  for (let index = 0; index < subagents.length; index += 1) {
+    const raw = subagents[index];
+    const runtime = runtimeSubagents[index];
+    if (raw?.childThreadId && runtime && !subagentByChildThreadId.has(raw.childThreadId)) {
+      subagentByChildThreadId.set(raw.childThreadId, { runtime, raw });
+    }
+  }
 
-  return (
-    <span className="mt-1 flex flex-wrap gap-1">
-      {fields.map(([field, value]) =>
-        value ? (
-          <code
-            key={field}
-            className="max-w-full rounded bg-muted px-1 py-0.5 text-2xs font-normal break-all whitespace-pre-wrap text-muted-foreground"
-          >
-            {field}={value}
-          </code>
-        ) : null,
-      )}
-    </span>
-  );
+  const receiptRoleByChildThreadId = new Map<string, string>();
+  for (const receipt of receipts) {
+    if (
+      receipt.childThreadId &&
+      receipt.ownerRole &&
+      !receiptRoleByChildThreadId.has(receipt.childThreadId)
+    ) {
+      receiptRoleByChildThreadId.set(receipt.childThreadId, receipt.ownerRole);
+    }
+  }
+
+  const runs: Array<MissionControlChildRun> = [];
+  const seenThreadIds = new Set<string>();
+
+  for (const shell of childShells) {
+    seenThreadIds.add(shell.id);
+    const matchedSubagent = subagentByChildThreadId.get(shell.id);
+    const role = matchedSubagent?.runtime.role ?? receiptRoleByChildThreadId.get(shell.id) ?? null;
+    const status = shellRunStatus(shell);
+    const startedAt =
+      shell.runtime?.activityStartedAt ??
+      shell.latestRun?.startedAt ??
+      matchedSubagent?.runtime.startedAt ??
+      shell.createdAt;
+    const completedAt =
+      shell.latestRun?.completedAt ?? matchedSubagent?.runtime.completedAt ?? null;
+    runs.push({
+      id: shell.id,
+      environmentId: shell.environmentId,
+      threadId: shell.id,
+      subagentId: matchedSubagent?.raw.id ?? null,
+      title: shell.title || matchedSubagent?.runtime.title || shell.id,
+      role,
+      status,
+      startedAt,
+      completedAt,
+    });
+  }
+
+  for (let index = 0; index < subagents.length; index += 1) {
+    const raw = subagents[index];
+    const runtime = runtimeSubagents[index];
+    if (!raw?.childThreadId || !runtime || seenThreadIds.has(raw.childThreadId)) continue;
+    seenThreadIds.add(raw.childThreadId);
+    runs.push({
+      id: raw.id,
+      environmentId,
+      threadId: raw.childThreadId,
+      subagentId: raw.id as NodeId,
+      title: runtime.title || raw.childThreadId,
+      role: runtime.role ?? receiptRoleByChildThreadId.get(raw.childThreadId) ?? null,
+      status: runtime.status,
+      startedAt: runtime.startedAt,
+      completedAt: runtime.completedAt,
+    });
+  }
+
+  return runs;
 }
 
 function ThreadDetailsScratchpadPanelContent({
   environmentId,
   threadId,
+  refreshRevision,
+  childShells,
   composerDraftTarget,
 }: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly refreshRevision: string;
+  readonly childShells: ReadonlyArray<EnvironmentThreadShell>;
   readonly composerDraftTarget: ComposerThreadTarget;
 }) {
   const gt = useGT();
-  const m = useMessages();
+  const navigate = useNavigate();
   const panelRef = useRef<HTMLDivElement>(null);
-  const [notesExpanded, setNotesExpanded] = useState(false);
   const [cursor, setCursor] = useState<string | null>(null);
+  const threadRef = scopeThreadRef(environmentId, threadId);
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
   const query = useEnvironmentQuery(
     orchestrationEnvironment.threadScratchpad({ environmentId, input: { threadId } }),
   );
@@ -73,10 +163,13 @@ function ThreadDetailsScratchpadPanelContent({
       : orchestrationEnvironment.threadScratchpad({ environmentId, input: { threadId, cursor } }),
   );
   const refreshQuery = query.refresh;
-  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- refetch scratchpad when remounted after workspace/delegate signature change
+  const lastRefreshRevisionRef = useRef<string | null>(null);
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- refetch scratchpad on thread mount or workspace/child-run revision change
   useEffect(() => {
+    if (lastRefreshRevisionRef.current === refreshRevision) return;
+    lastRefreshRevisionRef.current = refreshRevision;
     void refreshQuery();
-  }, [refreshQuery]);
+  }, [refreshQuery, refreshRevision]);
 
   if (query.isPending) {
     return (
@@ -99,7 +192,7 @@ function ThreadDetailsScratchpadPanelContent({
         title={gt("Checklist & Scratchpad")}
         showHeading={false}
       >
-        <p className="px-2.5 py-1 text-xs text-destructive">{query.error}</p>
+        <p className="px-2.5 py-1 text-xs text-destructive break-words">{query.error}</p>
       </ThreadDetailsSection>
     );
   }
@@ -108,15 +201,36 @@ function ThreadDetailsScratchpadPanelContent({
   if (scratchpad === null) return null;
 
   const checklist = scratchpad.checklist;
+  const reservations = scratchpad.reservations ?? [];
+  const receipts = scratchpad.receipts ?? [];
   const notesPage = cursor === null ? scratchpad : olderNotesQuery.data;
   const notes = notesPage?.notes.trim() ?? "";
-  const nextCursor = notesPage?.nextCursor ?? null;
-  const totalBytes = notesPage?.totalBytes;
-  const hasMoreNotes = notesPage?.truncated === true || nextCursor !== null;
-  const completedCount = checklist.filter((item) => item.status === "completed").length;
-  const isEmpty = !scratchpad.exists && checklist.length === 0 && notes.length === 0;
+  const childRuns = buildMissionControlChildRuns({
+    environmentId,
+    childShells,
+    subagents: projection?.subagents ?? [],
+    receipts,
+  });
+  const hasActiveReservations = reservations.some((reservation) => reservation.releasedAt === null);
+  const isEmpty =
+    !scratchpad.exists &&
+    checklist.length === 0 &&
+    notes.length === 0 &&
+    childRuns.length === 0 &&
+    !hasActiveReservations;
 
   const checklistSource = checklist.map((item) => item.text).join("\n");
+
+  const openFile = (filePath: string) => {
+    useRightPanelStore.getState().openFile(threadRef, filePath);
+  };
+
+  const openThread = (targetThreadId: ThreadId) => {
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(scopeThreadRef(environmentId, targetThreadId)),
+    });
+  };
 
   return (
     <ThreadDetailsSection
@@ -126,7 +240,7 @@ function ThreadDetailsScratchpadPanelContent({
     >
       <div
         ref={panelRef}
-        className="space-y-2 py-1"
+        className="min-w-0 max-w-full space-y-2.5 py-1"
         onContextMenu={(event) => {
           const inNotes =
             event.target instanceof Element &&
@@ -146,118 +260,48 @@ function ThreadDetailsScratchpadPanelContent({
           surface={{ kind: "checklist", threadId }}
           getSourceText={() => checklistSource}
         />
+
         {isEmpty ? (
           <p className="px-2.5 text-xs text-muted-foreground">
             <T>No checklist or notes for this thread.</T>
           </p>
         ) : null}
 
-        {checklist.length > 0 ? (
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-xs font-medium text-foreground/90">
-              <T>Checklist</T>
-              <span className="tabular-nums text-muted-foreground">
-                {completedCount}/{checklist.length}
-              </span>
-            </div>
-            <ul className="space-y-1" aria-label={gt("Thread checklist")}>
-              {checklist.map((item) => (
-                <li key={item.id} className="flex items-start gap-1.5 text-xs leading-snug">
-                  {item.status === "completed" ? (
-                    <CheckCircle2Icon
-                      className="mt-0.5 size-3.5 shrink-0 text-success"
-                      aria-hidden
-                    />
-                  ) : item.status === "in_progress" ? (
-                    <CircleDotIcon className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden />
-                  ) : (
-                    <CircleIcon
-                      className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70"
-                      aria-hidden
-                    />
-                  )}
-                  <span
-                    className={cn(
-                      "min-w-0 flex-1 break-all",
-                      item.status === "completed" && "text-foreground/80",
-                      item.status === "in_progress" && "font-medium text-foreground",
-                    )}
-                  >
-                    <span className="sr-only">{m(CHECKLIST_STATUS_LABEL[item.status])}: </span>
-                    {item.owner ? (
-                      <span className="mr-1 inline-block rounded bg-muted px-1 py-0.5 text-3xs font-medium text-muted-foreground">
-                        {item.owner}
-                      </span>
-                    ) : null}
-                    {item.text}
-                    <ChecklistMetadata item={item} />
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
+        <MissionControlChildRunsStrip
+          environmentId={environmentId}
+          parentThreadId={threadId}
+          runs={childRuns}
+          onOpenThread={openThread}
+        />
 
-        {notes.length > 0 || hasMoreNotes || cursor !== null ? (
-          <div className="space-y-1">
-            <button
-              type="button"
-              onClick={() => setNotesExpanded(!notesExpanded)}
-              className="flex w-full items-center justify-between text-left text-xs font-medium text-foreground/90 hover:text-foreground"
-              aria-expanded={notesExpanded}
-            >
-              <span className="flex items-center gap-1">
-                <NotebookTextIcon className="size-3.5 text-muted-foreground" aria-hidden />
-                <T>Scratchpad</T>
-              </span>
-              <span className="text-2xs text-muted-foreground">
-                {notesExpanded ? gt("Hide") : gt("Show")}
-              </span>
-            </button>
-            {notesExpanded ? (
-              <>
-                {cursor !== null && olderNotesQuery.isPending ? (
-                  <p className="text-xs text-muted-foreground" role="status">
-                    <T>Loading notes…</T>
-                  </p>
-                ) : cursor !== null && olderNotesQuery.error ? (
-                  <p className="text-xs text-destructive" role="alert">
-                    {olderNotesQuery.error}
-                  </p>
-                ) : (
-                  <pre
-                    key={cursor}
-                    data-thread-scratchpad-notes
-                    className="max-h-44 overflow-y-auto rounded border border-border/60 bg-muted/30 p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-muted-foreground"
-                  >
-                    {notes}
-                  </pre>
-                )}
-                {hasMoreNotes ? (
-                  <p className="text-xs text-muted-foreground">
-                    {totalBytes === undefined
-                      ? gt("Older notes are available.")
-                      : gt("Older notes are available. {bytes} bytes total.", {
-                          bytes: String(totalBytes),
-                        })}
-                  </p>
-                ) : null}
-                <div className="flex flex-wrap gap-1">
-                  {nextCursor !== null ? (
-                    <Button variant="ghost-muted" size="xs" onClick={() => setCursor(nextCursor)}>
-                      <T>Load older notes</T>
-                    </Button>
-                  ) : null}
-                  {cursor !== null ? (
-                    <Button variant="ghost-muted" size="xs" onClick={() => setCursor(null)}>
-                      <T>Show latest notes</T>
-                    </Button>
-                  ) : null}
-                </div>
-              </>
-            ) : null}
-          </div>
-        ) : null}
+        <MissionControlReservationsBar
+          environmentId={environmentId}
+          threadId={threadId}
+          reservations={reservations}
+          onOpenFile={openFile}
+        />
+
+        <MissionControlChecklistDag
+          environmentId={environmentId}
+          threadId={threadId}
+          checklist={checklist}
+          receipts={receipts}
+          timestampFormat={timestampFormat}
+          onOpenFile={openFile}
+          onOpenThread={openThread}
+        />
+
+        <MissionControlVisualScratchpad
+          environmentId={environmentId}
+          threadId={threadId}
+          notesPage={notesPage}
+          cursor={cursor}
+          isOlderPending={olderNotesQuery.isPending}
+          olderError={olderNotesQuery.error}
+          timestampFormat={timestampFormat}
+          onLoadOlder={setCursor}
+          onShowLatest={() => setCursor(null)}
+        />
       </div>
     </ThreadDetailsSection>
   );
@@ -275,28 +319,30 @@ export function ThreadDetailsScratchpadPanel({
   readonly composerDraftTarget: ComposerThreadTarget;
 }) {
   const shells = useQuietThreadShells();
-  const childSignature = shells
-    .filter((shell) => {
-      if (shell.lineage.sideChat === true) return false;
-      const delegatedHere =
-        shell.delegatedFrom?.threadId === threadId &&
-        shell.delegatedFrom.environmentId === environmentId;
-      const childHere =
-        shell.environmentId === environmentId &&
-        shell.lineage.parentThreadId === threadId &&
-        shell.lineage.relationshipToParent === "subagent";
-      return delegatedHere || childHere;
-    })
-    .map((shell) => `${shell.id}:${shell.updatedAt}`)
+  const childShells = shells.filter((shell) => {
+    if (shell.lineage.sideChat === true) return false;
+    const delegatedHere =
+      shell.delegatedFrom?.threadId === threadId &&
+      shell.delegatedFrom.environmentId === environmentId;
+    const childHere =
+      shell.environmentId === environmentId &&
+      shell.lineage.parentThreadId === threadId &&
+      shell.lineage.relationshipToParent === "subagent";
+    return delegatedHere || childHere;
+  });
+  const childSignature = childShells
+    .map((shell) => `${shell.id}:${String(shell.updatedAt)}`)
     .join("|");
 
   const refreshRevision = `${environmentId}:${threadId}:${workspaceMutationId ?? ""}:${childSignature}`;
 
   return (
     <ThreadDetailsScratchpadPanelContent
-      key={refreshRevision}
+      key={`${environmentId}:${threadId}`}
       environmentId={environmentId}
       threadId={threadId}
+      refreshRevision={refreshRevision}
+      childShells={childShells}
       composerDraftTarget={composerDraftTarget}
     />
   );

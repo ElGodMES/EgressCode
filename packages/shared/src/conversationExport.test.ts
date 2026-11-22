@@ -70,7 +70,11 @@ function item(ordinal: number, fields: object) {
   };
 }
 
-function subagent(ordinal: number, childExport: object) {
+function subagent(
+  ordinal: number,
+  childExport: object,
+  prompt = "Delegated task with ``` tick marks",
+) {
   const subagentId = `agent-${ordinal}`;
   return item(ordinal, {
     type: "subagent",
@@ -79,7 +83,7 @@ function subagent(ordinal: number, childExport: object) {
     driver: "codex",
     providerInstanceId: "codex",
     childThreadId: null,
-    prompt: "Delegated task with ``` tick marks",
+    prompt,
     result: "**Finished delegated work.**",
     subagent: {
       id: subagentId,
@@ -93,7 +97,7 @@ function subagent(ordinal: number, childExport: object) {
       providerThreadId: null,
       childThreadId: null,
       nativeTaskRef: null,
-      prompt: "Delegated task with ``` tick marks",
+      prompt,
       title: "Coder <Review> & follow-up",
       model: "configured-coder-model",
       executedModel: "actual-coder-model",
@@ -386,6 +390,13 @@ describe("conversation export Markdown", () => {
           }),
         ],
         runId: "grandchild-run",
+        tokenUsage: {
+          usedTokens: 1_089,
+          inputTokens: 1_001,
+          outputTokens: 88,
+          maxTokens: null,
+          updatedAt: completedAt,
+        },
       },
     ]);
     const child = thread("child", [
@@ -394,10 +405,24 @@ describe("conversation export Markdown", () => {
         agentRole: "Coder",
         items: [subagent(1, { status: "exported", thread: nested })],
         durationMs: 76_000,
+        tokenUsage: {
+          usedTokens: 220,
+          inputTokens: 200,
+          outputTokens: 20,
+          maxTokens: null,
+          updatedAt: completedAt,
+        },
       },
     ]);
     const root = thread("root", [
       {
+        tokenUsage: {
+          usedTokens: 110,
+          inputTokens: 100,
+          outputTokens: 10,
+          maxTokens: null,
+          updatedAt: completedAt,
+        },
         items: [
           subagent(0, { status: "exported", thread: child }),
           subagent(1, { status: "cycle_detected", threadId: "root" }),
@@ -412,6 +437,9 @@ describe("conversation export Markdown", () => {
     ]);
     const data = exported(root);
     const markdown = formatConversationExportMarkdown(data);
+    expect(markdown).toContain(
+      "| **Totals** | 1 turns · 5 subagents · 100 in / 10 out root tokens (1,301 in / 118 out team total) |",
+    );
     expect(markdown).toContain(
       "<strong>Coder &lt;Review&gt; &amp; follow-up</strong> · <code>actual-coder-model</code> · <code>completed</code> (14.2s)",
     );
@@ -446,6 +474,53 @@ describe("conversation export Markdown", () => {
     ]);
     expect(() => exported(invalidChild)).toThrow();
   });
+
+  it.each([
+    [
+      "matching",
+      "Review the source.\n\n<preinjected_workspace_context>\nFixture context\n</preinjected_workspace_context>",
+      false,
+    ],
+    ["different", "Different child prompt", true],
+    ["unavailable", null, true],
+  ])(
+    "preserves the full delegated prompt once with a %s child transcript",
+    (_, childPrompt, showTaskPrompt) => {
+      const prompt =
+        "Review the source.\n\n<preinjected_workspace_context>\nFixture context\n</preinjected_workspace_context>";
+      const child =
+        childPrompt === null
+          ? { status: "not_found", threadId: "child" }
+          : {
+              status: "exported",
+              thread: thread("child", [
+                {
+                  senderThreadId: "root",
+                  items: [
+                    item(0, {
+                      type: "user_message",
+                      messageId: "child-message",
+                      inputIntent: "turn_start",
+                      createdBy: "agent",
+                      creationSource: "mcp",
+                      text: childPrompt,
+                      attachments: [],
+                    }),
+                  ],
+                },
+              ]),
+            };
+      const markdown = formatConversationExportMarkdown(
+        exported(thread("root", [{ items: [subagent(0, child, prompt)] }])),
+      );
+      expect(markdown.split(prompt)).toHaveLength(2);
+      expect(markdown.includes("**Delegated Task Prompt**")).toBe(showTaskPrompt);
+      if (childPrompt !== null) {
+        expect(markdown).toContain("Turn 1 · Delegated Prompt");
+        expect(markdown).toContain(childPrompt);
+      }
+    },
+  );
 
   it("appends the checklist and full scratchpad, demoting headings only outside code fences", () => {
     const notes =

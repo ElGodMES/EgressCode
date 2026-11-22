@@ -27,8 +27,8 @@ describe("TurnActorBadge", () => {
       <TurnActorBadge actor={baseActor} showIcon={false} includeTooltip={false} />,
     );
     expect(html).toContain("shrink-0");
-    expect(html).toContain("max-w-[min(22rem,48cqw)]");
-    expect(html).toContain("max-w-[min(9rem,55%)] shrink-0 truncate");
+    expect(html).toContain("max-w-[min(24rem,60cqw)]");
+    expect(html).toContain("max-w-[11rem] shrink-0 truncate");
     expect(html).toContain("min-w-0 shrink truncate");
   });
 
@@ -41,6 +41,6 @@ describe("TurnActorBadge", () => {
       />,
     );
     expect(html).toContain('class="min-w-0 truncate font-medium text-foreground/85">Orchestrator<');
-    expect(html).not.toContain("max-w-[min(9rem,55%)]");
+    expect(html).not.toContain("max-w-[11rem]");
   });
 });

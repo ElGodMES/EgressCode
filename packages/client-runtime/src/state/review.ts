@@ -130,5 +130,13 @@ export function createReviewEnvironmentAtoms<R, E>(
           ]),
       },
     }),
+    verifyDiff: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:review:verify-diff",
+      tag: WS_METHODS.reviewVerifyDiff,
+    }),
+    cancelVerifyDiff: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:review:cancel-verify-diff",
+      tag: WS_METHODS.reviewCancelVerifyDiff,
+    }),
   };
 }

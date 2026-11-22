@@ -1379,6 +1379,42 @@ describe("extractMcpToolCallIdentity", () => {
   });
 
   it.each([
+    ["ec_lesson_read", "Running ec_lesson_read", { root: "workspace" }, "Tool"],
+    ["ec_ws_read", "Running ec_ws_read", '{"path":"AGENTS.md"}', "  running TOOL  "],
+    ["ec_ws_map", "Running mcp__eccode__ec_ws_map", {}, "Tool Call"],
+    ["ec_ws_map", "ec_ws_map", {}, "Terminal"],
+  ] as const)(
+    "preserves Antigravity %s identity through a placeholder update",
+    (tool, title, args, placeholder) => {
+      const toolCallId = "antigravity-workspace";
+      const rawInput = { arguments: args, toolAction: "Working", toolSummary: "Workspace tool" };
+      const created = toolCallFromUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        kind: "other",
+        title,
+        status: "in_progress",
+        rawInput,
+      });
+      const completed = toolCallFromUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        title: placeholder,
+        status: "completed",
+      });
+      const identity = { server: "eccode", tool };
+      expect(extractMcpToolCallIdentity(created)).toMatchObject(identity);
+      const merged = mergeToolCallState(created, completed);
+      expect(merged).toMatchObject({
+        title: created.title,
+        status: "completed",
+        data: { title, rawInput },
+      });
+      expect(extractMcpToolCallIdentity(merged)).toMatchObject(identity);
+    },
+  );
+
+  it.each([
     ['/usr/bin/node /srv/t3/bin.ts acp-mcp-call delegate_task {"task":"x"}', { task: "x" }],
     [
       'ELECTRON_RUN_AS_NODE=1 node bin.js acp-mcp-call delegate_task \'{\n"task":"x"\n}\'',

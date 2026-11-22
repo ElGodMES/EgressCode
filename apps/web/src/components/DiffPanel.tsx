@@ -1,17 +1,22 @@
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { useAtomValue } from "@effect/atom-react";
 import type { FileDiffContentsLoader, FileDiffMetadata } from "@pierre/diffs";
+import { scopedThreadKey } from "@egresscode/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@egresscode/client-runtime/state/runtime";
-import { safeErrorLogAttributes } from "@egresscode/client-runtime/errors";
+import { errorDisplayMessage, safeErrorLogAttributes } from "@egresscode/client-runtime/errors";
 import {
   CHECKPOINT_DIFF_TRUNCATED_MARKER,
+  type CompletionReceiptSummary,
   type ReviewBranchCommitsResult,
+  type ReviewDiagnosticSource,
+  type ReviewVerifyDiffResult,
   type ScopedThreadRef,
   type RunId,
 } from "@egresscode/contracts";
+import { useGT } from "gt-react";
 import {
   ArrowRightIcon,
   CheckIcon,
@@ -21,6 +26,7 @@ import {
   FolderTreeIcon,
   PilcrowIcon,
   Rows3Icon,
+  ShieldCheckIcon,
   TextWrapIcon,
   ChevronRightIcon,
   ChevronsDownUpIcon,
@@ -47,6 +53,7 @@ import {
   useDiffPanelSessionStore,
   useDiffPanelStore,
 } from "../diffPanelStore";
+import { useRightPanelStore } from "../rightPanelStore";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { isTestChangedFile } from "@egresscode/shared/changedFileKind";
 import { useHideTestFiles } from "./diffs/useHideTestFiles";
@@ -75,7 +82,14 @@ import { DiffFilePathCopyButton } from "./DiffFilePathCopyButton";
 import { DiffPanelLoadingState, DiffPanelShell, type DiffPanelMode } from "./DiffPanelShell";
 import { DiffStatLabel } from "./chat/DiffStatLabel";
 import { AnnotatableCodeView, type AnnotatableCodeViewHandle } from "./diffs/AnnotatableCodeView";
+import { CompletionReceiptDrawer } from "./diffs/CompletionReceiptDrawer";
+import {
+  DiffDiagnosticsDrawer,
+  type DiagnosticSeverityFilter,
+} from "./diffs/DiffDiagnosticsDrawer";
 import { DiffFileTree } from "./diffs/DiffFileTree";
+import { TaskDiffPinBanner } from "./diffs/TaskDiffPinBanner";
+import { VerifyDiffActionBar, type VerifyDiffRunStatus } from "./diffs/VerifyDiffActionBar";
 import { FileExplorerPane } from "./files/FileExplorerPane";
 import { diffFileTreeEntries } from "./diffs/diffFileTree.logic";
 import { getDiffHeaderClickAction } from "./diffs/diffHeaderClick";
@@ -105,6 +119,7 @@ import {
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { useEnvironmentQuery } from "../state/query";
 import { useAtomCommand } from "../state/use-atom-command";
+import { orchestrationEnvironment } from "../state/orchestration";
 import { serverEnvironment } from "../state/server";
 import { reviewEnvironment } from "../state/review";
 import { vcsEnvironment } from "../state/vcs";
@@ -124,6 +139,31 @@ const AUTOMATIC_BASE_REF = "__automatic_base_ref__";
 const DIFF_FILE_TREE_STORAGE_KEY = "eccode.diffFileTreeOpen";
 
 const EMPTY_COLLAPSED_DIFF_FILE_KEYS: ReadonlySet<string> = new Set();
+
+interface ScopeVerificationState {
+  readonly status: VerifyDiffRunStatus;
+  readonly runId: string | null;
+  readonly result: ReviewVerifyDiffResult | null;
+  readonly error: string | null;
+  readonly completedMutationId: string | null;
+  readonly isCancelling: boolean;
+}
+
+const IDLE_VERIFICATION_STATE: ScopeVerificationState = {
+  status: "idle",
+  runId: null,
+  result: null,
+  error: null,
+  completedMutationId: null,
+  isCancelling: false,
+};
+
+let verifyRunCounter = 0;
+
+function createVerifyRunId(): string {
+  verifyRunCounter += 1;
+  return `verify-${Date.now()}-${verifyRunCounter}`;
+}
 
 function DiffFileCollapseToggle({
   filePath,
@@ -217,6 +257,7 @@ export default function DiffPanel({
   workspaceMutationId,
   visible,
 }: DiffPanelProps) {
+  const gt = useGT();
   const resolvedTheme = useRenderedAppearance();
   const settings = useClientSettings((settings) => ({
     diffFilesCollapsed: settings.diffFilesCollapsed,
@@ -239,6 +280,15 @@ export default function DiffPanel({
   const [baseRefQuery, setBaseRefQuery] = useState("");
   // The open commit menu keeps the list it opened with, so rows do not move under the pointer.
   const [openCommitMenu, setOpenCommitMenu] = useState<ReviewBranchCommitsResult | null>(null);
+  const [verificationByScope, setVerificationByScope] = useState<
+    Record<string, ScopeVerificationState>
+  >({});
+  const [verifyBarOpen, setVerifyBarOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [severityFilter, setSeverityFilter] = useState<DiagnosticSeverityFilter>("all");
+  const [sourceFilter, setSourceFilter] = useState<ReviewDiagnosticSource | null>(null);
+  const [receiptDrawerOpen, setReceiptDrawerOpen] = useState(false);
+  const activeVerifyRunRef = useRef<{ scopeKey: string; runId: string } | null>(null);
 
   const routeThreadRef = useThreadRouteRef();
   const activeThreadId = routeThreadRef?.threadId ?? null;
@@ -271,11 +321,27 @@ export default function DiffPanel({
     serverConfig?.availableEditors ?? [],
   );
   const getDiffFileContents = useAtomCommand(reviewEnvironment.diffFileContents);
+  const runVerifyDiff = useAtomCommand(reviewEnvironment.verifyDiff, {
+    label: "review verify diff",
+    reportFailure: false,
+  });
+  const runCancelVerifyDiff = useAtomCommand(reviewEnvironment.cancelVerifyDiff, {
+    label: "review cancel verify diff",
+    reportFailure: false,
+  });
   const gitStatusQuery = useEnvironmentQuery(
     activeThread !== null && activeThread !== undefined && activeCwd != null
       ? vcsEnvironment.status({
           environmentId: activeThread.environmentId,
           input: { cwd: activeCwd },
+        })
+      : null,
+  );
+  const scratchpadQuery = useEnvironmentQuery(
+    visible && activeThread && typeof orchestrationEnvironment.threadScratchpad === "function"
+      ? orchestrationEnvironment.threadScratchpad({
+          environmentId: activeThread.environmentId,
+          input: { threadId: activeThread.id },
         })
       : null,
   );
@@ -288,14 +354,19 @@ export default function DiffPanel({
   const rememberedBaseRef = useDiffPanelStore((state) =>
     selectThreadBranchBaseRef(state, routeThreadRef),
   );
+  const pendingVerifyRequestId = useDiffPanelSessionStore((state) =>
+    routeThreadRef ? (state.verifyRequestIdByThreadKey[scopedThreadKey(routeThreadRef)] ?? 0) : 0,
+  );
   const toolCallSelection = diffSelection.kind === "tool-call" ? diffSelection : null;
+  const taskPinSelection = diffSelection.kind === "task-pin" ? diffSelection : null;
   // Turn and git diffs name files from the repository root; a tool call's diff names them as
   // its provider recorded them, absolute or relative to the workspace.
   const diffPathRepositoryRoot = toolCallSelection ? undefined : activeRepositoryRoot;
   const isGitSelection =
     diffSelection.kind === "branch" ||
     diffSelection.kind === "unstaged" ||
-    diffSelection.kind === "commit";
+    diffSelection.kind === "commit" ||
+    diffSelection.kind === "task-pin";
   const toolCallItems = useQuietThreadVisibleTurnItems(toolCallSelection ? routeThreadRef : null);
   const toolCallDetail = useTurnItemDetail(
     toolCallSelection && routeThreadRef
@@ -331,9 +402,17 @@ export default function DiffPanel({
       : "branch";
   const selectedCommitSha = diffSelection.kind === "commit" ? diffSelection.sha : null;
   const selectedBaseRef =
-    diffSelection.kind === "branch" || diffSelection.kind === "commit"
-      ? diffSelection.baseRef
-      : null;
+    diffSelection.kind === "task-pin"
+      ? diffSelection.baseSha
+      : diffSelection.kind === "branch" || diffSelection.kind === "commit"
+        ? diffSelection.baseRef
+        : null;
+  const selectedScopedPaths =
+    taskPinSelection &&
+    !taskPinSelection.includeAllWorkspaceFiles &&
+    taskPinSelection.files.length > 0
+      ? taskPinSelection.files
+      : undefined;
   const selectedFilePath = diffSelection.kind === "turn" ? (diffSelection.filePath ?? null) : null;
   const selectedFileRevealRequestId =
     diffSelection.kind === "turn" ? diffSelection.revealRequestId : 0;
@@ -346,11 +425,13 @@ export default function DiffPanel({
   const latestTurn = orderedTurnDiffSummaries[0];
   const reviewSectionId = toolCallSelection
     ? `tool-call:${toolCallSelection.threadId}:${toolCallSelection.itemId}`
-    : selectedTurn
-      ? `turn:${selectedTurn.runId}`
-      : selectedCommitSha !== null
-        ? `commit:${selectedCommitSha}`
-        : selectedGitScope;
+    : taskPinSelection
+      ? `task-pin:${taskPinSelection.checklistItemId}:${taskPinSelection.includeAllWorkspaceFiles ? "all" : "scoped"}`
+      : selectedTurn
+        ? `turn:${selectedTurn.runId}`
+        : selectedCommitSha !== null
+          ? `commit:${selectedCommitSha}`
+          : selectedGitScope;
   const collapseScopeKey = routeThreadRef
     ? `${routeThreadRef.environmentId}:${routeThreadRef.threadId}:${reviewSectionId}`
     : null;
@@ -379,6 +460,7 @@ export default function DiffPanel({
           cwd: activeCwd,
           ...(selectedBaseRef ? { baseRef: selectedBaseRef } : {}),
           ...(selectedCommitSha !== null ? { commitSha: selectedCommitSha } : {}),
+          ...(selectedScopedPaths ? { paths: selectedScopedPaths } : {}),
           ignoreWhitespace: diffIgnoreWhitespace,
           metadataOnly: true,
           ...(selectedCommitSha === null
@@ -422,6 +504,26 @@ export default function DiffPanel({
     ? `${routeThreadRef.environmentId}:${routeThreadRef.threadId}`
     : null;
 
+  const receiptsById = new Map<string, CompletionReceiptSummary>();
+  const receiptsByChecklistItemId = new Map<string, CompletionReceiptSummary>();
+  for (const receipt of scratchpadQuery.data?.receipts ?? []) {
+    receiptsById.set(receipt.id, receipt);
+    if (receipt.checklistItemId && !receiptsByChecklistItemId.has(receipt.checklistItemId)) {
+      receiptsByChecklistItemId.set(receipt.checklistItemId, receipt);
+    }
+  }
+  const pinnableTasks = (scratchpadQuery.data?.checklist ?? []).filter((item) => {
+    const receipt = receiptsByChecklistItemId.get(item.id);
+    return Boolean(item.baseSha || receipt?.baseSha);
+  });
+  const activeReceipt = taskPinSelection
+    ? taskPinSelection.receiptId
+      ? (receiptsById.get(taskPinSelection.receiptId) ??
+        receiptsByChecklistItemId.get(taskPinSelection.checklistItemId) ??
+        null)
+      : (receiptsByChecklistItemId.get(taskPinSelection.checklistItemId) ?? null)
+    : null;
+
   const selectedGitSource = branchDiffPreview.data?.sources.find(
     (source) =>
       source.kind ===
@@ -445,18 +547,22 @@ export default function DiffPanel({
         : "Changes";
   const selectedScopeLabel = toolCallSelection
     ? "Tool call"
-    : selectedRunId === null
-      ? selectedCommitSha !== null
-        ? (selectedCommitSubject ?? "Commit")
-        : selectedGitScopeLabel
-      : selectedTurn?.runId === latestTurn?.runId
-        ? "Latest turn"
-        : `Turn ${selectedCheckpointTurnCount ?? "?"}`;
+    : taskPinSelection
+      ? taskPinSelection.taskLabel || gt("Pinned task")
+      : selectedRunId === null
+        ? selectedCommitSha !== null
+          ? (selectedCommitSubject ?? "Commit")
+          : selectedGitScopeLabel
+        : selectedTurn?.runId === latestTurn?.runId
+          ? "Latest turn"
+          : `Turn ${selectedCheckpointTurnCount ?? "?"}`;
   const reviewSectionTitle = toolCallSelection
     ? "Tool call"
-    : selectedTurn
-      ? `Turn ${selectedCheckpointTurnCount ?? "?"}`
-      : selectedGitScopeLabel;
+    : taskPinSelection
+      ? taskPinSelection.taskLabel || gt("Pinned task")
+      : selectedTurn
+        ? `Turn ${selectedCheckpointTurnCount ?? "?"}`
+        : selectedGitScopeLabel;
   const headerCommitSha = selectedRunId === null ? selectedCommitSha : null;
   const selectedCommitUrl =
     headerCommitSha !== null
@@ -560,7 +666,7 @@ export default function DiffPanel({
     }
     return currentLoadDiffFiles(fileDiff);
   });
-  const canSelectBranchBase = canReadFiles && canRefreshGitDiff && selectedGitScope === "branch";
+  const canSelectBranchBase = canReadFiles && canRefreshGitDiff && diffSelection.kind === "branch";
   const branchRefsCwd = branchDiffPreview.data?.cwd ?? activeCwd;
   const localBranchRefs = useEnvironmentQuery(
     canSelectBranchBase && activeThread && branchRefsCwd
@@ -814,15 +920,190 @@ export default function DiffPanel({
     if (!routeThreadRef) return;
     useDiffPanelStore.getState().selectBranchBaseRef(routeThreadRef, baseRef);
   };
+  const verifyScopeKey = collapseScopeKey ?? reviewSectionId;
+  const activeVerification = verificationByScope[verifyScopeKey] ?? IDLE_VERIFICATION_STATE;
+  const isVerificationStale =
+    activeVerification.result !== null &&
+    activeVerification.completedMutationId !== workspaceMutationId;
+  const showVerifyBar =
+    isGitSelection &&
+    (taskPinSelection !== null || verifyBarOpen || activeVerification.status !== "idle");
+  const verifyInputBaseRef = selectedBaseRef ?? (selectedGitSource?.baseRef || undefined);
+  const diffFilePaths = new Set(renderableFiles.map((file) => resolveFileDiffPath(file)));
+
+  const startVerification = () => {
+    if (!activeThread || !activeCwd || !isGitSelection || !canReadFiles) return;
+    if (activeVerification.status === "running") return;
+    const runId = createVerifyRunId();
+    const scopeKey = verifyScopeKey;
+    const mutationSnapshot = workspaceMutationId;
+    activeVerifyRunRef.current = { scopeKey, runId };
+    setVerifyBarOpen(true);
+    setVerificationByScope((current) => ({
+      ...current,
+      [scopeKey]: {
+        status: "running",
+        runId,
+        result: current[scopeKey]?.result ?? null,
+        error: null,
+        completedMutationId: mutationSnapshot,
+        isCancelling: false,
+      },
+    }));
+    void (async () => {
+      const outcome = await runVerifyDiff({
+        environmentId: activeThread.environmentId,
+        input: {
+          runId,
+          cwd: activeCwd,
+          ...(verifyInputBaseRef ? { baseRef: verifyInputBaseRef } : {}),
+          ...(selectedScopedPaths
+            ? { paths: selectedScopedPaths, scopedOnly: true }
+            : { scopedOnly: false }),
+          ...(taskPinSelection?.verifyCmd ? { verifyCmd: taskPinSelection.verifyCmd } : {}),
+          threadId: activeThread.id,
+          ...(taskPinSelection ? { checklistItemId: taskPinSelection.checklistItemId } : {}),
+        },
+      });
+      if (activeVerifyRunRef.current?.runId === runId) {
+        activeVerifyRunRef.current = null;
+      }
+      if (outcome._tag === "Success") {
+        const verifyResult = outcome.value;
+        setVerificationByScope((current) => {
+          const existing = current[scopeKey];
+          if (existing && existing.runId !== runId) return current;
+          return {
+            ...current,
+            [scopeKey]: {
+              status: verifyResult.status,
+              runId,
+              result: verifyResult,
+              error: null,
+              completedMutationId: mutationSnapshot,
+              isCancelling: false,
+            },
+          };
+        });
+        if (verifyResult.diagnostics.length > 0) {
+          setDiagnosticsOpen(true);
+        }
+        return;
+      }
+      if (isAtomCommandInterrupted(outcome)) {
+        setVerificationByScope((current) => {
+          const existing = current[scopeKey];
+          if (existing && existing.runId !== runId) return current;
+          return {
+            ...current,
+            [scopeKey]: {
+              status: "cancelled",
+              runId,
+              result: existing?.result ?? null,
+              error: null,
+              completedMutationId: mutationSnapshot,
+              isCancelling: false,
+            },
+          };
+        });
+        return;
+      }
+      const detail = errorDisplayMessage(squashAtomCommandFailure(outcome));
+      setVerificationByScope((current) => {
+        const existing = current[scopeKey];
+        if (existing && existing.runId !== runId) return current;
+        return {
+          ...current,
+          [scopeKey]: {
+            status: "error",
+            runId,
+            result: existing?.result ?? null,
+            error: detail,
+            completedMutationId: mutationSnapshot,
+            isCancelling: false,
+          },
+        };
+      });
+    })();
+  };
+
+  const cancelVerification = () => {
+    if (!activeThread || activeVerification.status !== "running" || !activeVerification.runId) {
+      return;
+    }
+    const runId = activeVerification.runId;
+    const scopeKey = verifyScopeKey;
+    setVerificationByScope((current) => {
+      const existing = current[scopeKey];
+      if (!existing || existing.runId !== runId) return current;
+      return {
+        ...current,
+        [scopeKey]: {
+          ...existing,
+          isCancelling: true,
+        },
+      };
+    });
+    void (async () => {
+      const outcome = await runCancelVerifyDiff({
+        environmentId: activeThread.environmentId,
+        input: { runId },
+      });
+      if (outcome._tag === "Failure" && !isAtomCommandInterrupted(outcome)) {
+        const detail = errorDisplayMessage(squashAtomCommandFailure(outcome));
+        setVerificationByScope((current) => {
+          const existing = current[scopeKey];
+          if (!existing || existing.runId !== runId) return current;
+          return {
+            ...current,
+            [scopeKey]: {
+              ...existing,
+              isCancelling: false,
+              error: detail,
+            },
+          };
+        });
+      }
+    })();
+  };
+
+  const startVerificationStable = useStableCallback(() => {
+    startVerification();
+  });
+
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- consumes an imperative Verify This Diff request triggered from the command palette or right-panel actions
+  useEffect(() => {
+    if (!visible || !routeThreadRef || pendingVerifyRequestId === 0) return;
+    useDiffPanelSessionStore
+      .getState()
+      .consumeVerifyRequest(routeThreadRef, pendingVerifyRequestId);
+    startVerificationStable();
+  }, [pendingVerifyRequestId, routeThreadRef, startVerificationStable, visible]);
+
+  const openDiagnosticFile = (filePath: string, line?: number) => {
+    if (!routeThreadRef) return;
+    useRightPanelStore.getState().openFile(routeThreadRef, filePath, line);
+  };
+
+  const handleSelectDiagnosticSource = (source: ReviewDiagnosticSource) => {
+    setSourceFilter((current) => (current === source ? null : source));
+    setDiagnosticsOpen(true);
+  };
+
   const selectedTurnValue = selectedTurn ? `turn:${selectedTurn.runId}` : "";
   const selectedCommitValue = selectedCommitSha !== null ? `commit:${selectedCommitSha}` : "";
+  const selectedTaskPinValue = taskPinSelection
+    ? `task-pin:${taskPinSelection.checklistItemId}`
+    : "";
   const selectedScopeValue = toolCallSelection
     ? ""
-    : selectedRunId === null
-      ? selectedCommitValue || selectedGitScope
-      : selectedTurn?.runId === latestTurn?.runId
-        ? "latest"
-        : selectedTurnValue;
+    : taskPinSelection
+      ? selectedTaskPinValue
+      : selectedRunId === null
+        ? selectedCommitValue || selectedGitScope
+        : selectedTurn?.runId === latestTurn?.runId
+          ? "latest"
+          : selectedTurnValue;
   const selectScopeValue = (value: string) => {
     if (value === "unstaged" || value === "branch") {
       selectGitScope(value);
@@ -832,6 +1113,21 @@ export default function DiffPanel({
       if (routeThreadRef) {
         useDiffPanelStore.getState().selectCommit(routeThreadRef, value.slice("commit:".length));
       }
+    } else if (value.startsWith("task-pin:")) {
+      if (!routeThreadRef) return;
+      const checklistItemId = value.slice("task-pin:".length);
+      const item = pinnableTasks.find((candidate) => candidate.id === checklistItemId);
+      const receipt = receiptsByChecklistItemId.get(checklistItemId);
+      const baseSha = receipt?.baseSha ?? item?.baseSha;
+      if (!item || !baseSha) return;
+      useDiffPanelStore.getState().selectTaskPin(routeThreadRef, {
+        checklistItemId: item.id,
+        taskLabel: item.text,
+        baseSha,
+        files: receipt && receipt.files.length > 0 ? [...receipt.files] : [...(item.files ?? [])],
+        ...(item.verifyCmd ? { verifyCmd: item.verifyCmd } : {}),
+        ...(receipt ? { receiptId: receipt.id } : {}),
+      });
     } else if (value === "latest") {
       if (latestTurn) selectTurn(latestTurn.runId);
     } else {
@@ -1006,6 +1302,38 @@ export default function DiffPanel({
                 ) : null}
               </DropdownMenuSubContent>
             </DropdownMenuSub>
+            {pinnableTasks.length > 0 && (
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger>{gt("Tasks")}</DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="max-h-80 max-w-96">
+                  <DropdownMenuRadioGroup
+                    value={selectedTaskPinValue}
+                    onValueChange={selectScopeValue}
+                  >
+                    {pinnableTasks.map((item) => {
+                      const receipt = receiptsByChecklistItemId.get(item.id);
+                      const baseSha = receipt?.baseSha ?? item.baseSha ?? "";
+                      return (
+                        <DropdownMenuRadioItem
+                          key={item.id}
+                          value={`task-pin:${item.id}`}
+                          closeOnClick
+                        >
+                          <span className="flex min-w-0 items-center gap-3">
+                            <span className="min-w-0 flex-1 truncate">{item.text}</span>
+                            {baseSha ? (
+                              <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                                {baseSha.slice(0, 7)}
+                              </span>
+                            ) : null}
+                          </span>
+                        </DropdownMenuRadioItem>
+                      );
+                    })}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
         {canSelectBranchBase && (
@@ -1152,6 +1480,24 @@ export default function DiffPanel({
             layout="inline"
           />
         ) : null}
+        {canRefreshGitDiff && canReadFiles && !showVerifyBar && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label={gt("Verify this diff")}
+                  onClick={startVerification}
+                />
+              }
+            >
+              <ShieldCheckIcon className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipPopup side="top">{gt("Verify this diff")}</TooltipPopup>
+          </Tooltip>
+        )}
         {canRefreshGitDiff && (
           <Tooltip>
             <TooltipTrigger
@@ -1328,6 +1674,57 @@ export default function DiffPanel({
       ) : (
         <>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+            {taskPinSelection && routeThreadRef ? (
+              <TaskDiffPinBanner
+                selection={taskPinSelection}
+                totalUnscopedFiles={preview?.totalUnscopedFiles ?? null}
+                hasReceipt={activeReceipt !== null}
+                onToggleIncludeAllFiles={(includeAll) => {
+                  useDiffPanelStore
+                    .getState()
+                    .setTaskPinIncludeAllFiles(routeThreadRef, includeAll);
+                }}
+                onClearTaskPin={() => {
+                  useDiffPanelStore.getState().clearTaskPin(routeThreadRef);
+                }}
+                {...(activeReceipt ? { onOpenReceipt: () => setReceiptDrawerOpen(true) } : {})}
+              />
+            ) : null}
+            {showVerifyBar ? (
+              <VerifyDiffActionBar
+                environmentId={activeThread.environmentId}
+                status={activeVerification.status}
+                result={activeVerification.result}
+                error={activeVerification.error}
+                isStale={isVerificationStale}
+                isCancelling={activeVerification.isCancelling}
+                hasScopedFiles={Boolean(selectedScopedPaths && selectedScopedPaths.length > 0)}
+                hasVerifyCmd={Boolean(taskPinSelection?.verifyCmd)}
+                disabled={!canRefreshGitDiff || !canReadFiles}
+                diagnosticsOpen={diagnosticsOpen}
+                activeSourceFilter={sourceFilter}
+                onVerify={startVerification}
+                onCancel={cancelVerification}
+                onSelectSource={handleSelectDiagnosticSource}
+                onToggleDiagnostics={() => setDiagnosticsOpen((open) => !open)}
+              />
+            ) : null}
+            {showVerifyBar && diagnosticsOpen && activeVerification.result ? (
+              <DiffDiagnosticsDrawer
+                diagnostics={activeVerification.result.diagnostics}
+                truncated={activeVerification.result.truncated}
+                severityFilter={severityFilter}
+                sourceFilter={sourceFilter}
+                diffFilePaths={diffFilePaths}
+                onSeverityFilterChange={setSeverityFilter}
+                onSourceFilterChange={setSourceFilter}
+                onOpenFile={openDiagnosticFile}
+                onShowInDiff={(filePath) => {
+                  revealDiffFile(filePath);
+                }}
+                onClose={() => setDiagnosticsOpen(false)}
+              />
+            ) : null}
             {preview?.incomplete && (
               <p className="shrink-0 border-b border-border/70 bg-muted/40 px-3 py-1.5 text-2xs text-muted-foreground">
                 {selectedPatchError
@@ -1536,6 +1933,22 @@ export default function DiffPanel({
               </div>
             )}
           </div>
+          <CompletionReceiptDrawer
+            open={receiptDrawerOpen && activeReceipt !== null}
+            onOpenChange={setReceiptDrawerOpen}
+            receipt={activeReceipt}
+            taskLabel={taskPinSelection?.taskLabel ?? null}
+            currentHeadSha={selectedGitSource?.headRef ?? null}
+            isWorkspaceChanged={isVerificationStale}
+            timestampFormat={settings.timestampFormat}
+            canReverify={canRefreshGitDiff && canReadFiles}
+            isReverifying={activeVerification.status === "running"}
+            onOpenFile={(filePath) => openDiagnosticFile(filePath)}
+            onReverify={() => {
+              setReceiptDrawerOpen(false);
+              startVerification();
+            }}
+          />
         </>
       )}
     </DiffPanelShell>

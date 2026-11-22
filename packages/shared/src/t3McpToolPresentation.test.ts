@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import { resolveExportDynamicToolLabel } from "./conversationExport.ts";
 import {
   EC_MCP_TOOL_NAMES,
   isEcMcpServerName,
@@ -165,6 +166,49 @@ describe("resolveT3McpSummaryAction", () => {
 });
 
 describe("unwrapMcpWrapperToolCall", () => {
+  it.each([
+    [
+      "ec_lesson_read",
+      "Running ec_lesson_read",
+      { root: "workspace" },
+      { root: "workspace" },
+      "Read workspace lessons",
+    ],
+    [
+      "ec_ws_read",
+      "Running ec_ws_read",
+      '{"path":"AGENTS.md"}',
+      { path: "AGENTS.md" },
+      "Read workspace files",
+    ],
+    ["ec_ws_map", "mcp__eccode__ec_ws_map", {}, {}, "Map the workspace"],
+  ] as const)(
+    "presents Antigravity %s calls before and after completion",
+    (toolName, title, args, argumentsRecord, displayName) => {
+      const rawInput = { arguments: args, toolSummary: "Workspace tool", toolAction: "Working" };
+      for (const rawName of ["Tool", "call_mcp_tool"]) {
+        expect(unwrapMcpWrapperToolCall({ toolName: rawName, title, args: rawInput })).toEqual({
+          serverName: "eccode",
+          toolName,
+          argumentsRecord,
+        });
+      }
+      expect(unwrapMcpWrapperToolDetail({ title, detail: JSON.stringify(rawInput) })).toEqual({
+        serverName: "eccode",
+        toolName,
+        argumentsRecord,
+      });
+      const effectiveName = `eccode.${toolName}`;
+      expect(
+        resolveExportDynamicToolLabel({
+          toolName: effectiveName,
+          title: "Tool",
+          input: argumentsRecord,
+        }),
+      ).toMatchObject({ effectiveName, displayName });
+    },
+  );
+
   it("unwraps wrapper variants, parses Arguments, and keeps explicit foreign names untouched", () => {
     for (const identity of [
       { toolName: "call_mcp_tool" },

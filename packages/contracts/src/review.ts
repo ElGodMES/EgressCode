@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { GitCommandError } from "./git.ts";
 import { VcsError } from "./vcs.ts";
 
@@ -18,6 +18,8 @@ export const ReviewDiffPreviewInput = Schema.Struct({
       sourceKind: Schema.Literals(["working-tree", "branch-range", "commit"]),
     }),
   ),
+  // Workspace-relative paths the diff is scoped to; omitted means the whole comparison.
+  paths: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(200))),
 });
 export type ReviewDiffPreviewInput = typeof ReviewDiffPreviewInput.Type;
 
@@ -102,8 +104,91 @@ export const ReviewDiffPreviewResult = Schema.Struct({
   generatedAt: Schema.DateTimeUtc,
   sources: Schema.Array(ReviewDiffPreviewSource),
   incomplete: Schema.optionalKey(Schema.Boolean),
+  // Files outside `paths` the scoped preview left out, so the UI can report the hidden count.
+  totalUnscopedFiles: Schema.optionalKey(Schema.Int),
 });
 export type ReviewDiffPreviewResult = typeof ReviewDiffPreviewResult.Type;
 
 export const ReviewDiffPreviewError = Schema.Union([VcsError, GitCommandError]);
 export type ReviewDiffPreviewError = typeof ReviewDiffPreviewError.Type;
+
+export const ReviewDiagnosticSource = Schema.Literals([
+  "typecheck",
+  "lint",
+  "test",
+  "cargo",
+  "verify_cmd",
+]);
+export type ReviewDiagnosticSource = typeof ReviewDiagnosticSource.Type;
+
+export const ReviewDiagnosticSeverity = Schema.Literals(["error", "warning", "info"]);
+export type ReviewDiagnosticSeverity = typeof ReviewDiagnosticSeverity.Type;
+
+/** A single verification finding in a workspace-relative POSIX file location. */
+export const ReviewDiagnosticItem = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  source: ReviewDiagnosticSource,
+  severity: ReviewDiagnosticSeverity,
+  file: Schema.String,
+  line: Schema.optionalKey(Schema.Int),
+  column: Schema.optionalKey(Schema.Int),
+  code: Schema.optionalKey(Schema.String),
+  message: Schema.String,
+});
+export type ReviewDiagnosticItem = typeof ReviewDiagnosticItem.Type;
+
+export const ReviewVerifyCheckResult = Schema.Struct({
+  source: ReviewDiagnosticSource,
+  status: Schema.Literals(["passed", "failed", "skipped", "cancelled"]),
+  exitCode: Schema.NullOr(Schema.Int),
+  durationMs: Schema.Number,
+  errorCount: Schema.Int,
+  warningCount: Schema.Int,
+  outOfScopeErrorCount: Schema.optionalKey(Schema.Int),
+  logTail: Schema.optionalKey(Schema.String),
+});
+export type ReviewVerifyCheckResult = typeof ReviewVerifyCheckResult.Type;
+
+export const ReviewVerifyDiffInput = Schema.Struct({
+  runId: TrimmedNonEmptyString,
+  cwd: TrimmedNonEmptyString,
+  baseRef: Schema.optionalKey(TrimmedNonEmptyString),
+  paths: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(200))),
+  scopedOnly: Schema.optionalKey(Schema.Boolean),
+  verifyCmd: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))),
+  threadId: Schema.optionalKey(ThreadId),
+  checklistItemId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ReviewVerifyDiffInput = typeof ReviewVerifyDiffInput.Type;
+
+export const ReviewVerifyDiffResult = Schema.Struct({
+  runId: TrimmedNonEmptyString,
+  cwd: TrimmedNonEmptyString,
+  status: Schema.Literals(["passed", "failed", "cancelled"]),
+  startedAt: Schema.String,
+  completedAt: Schema.String,
+  checks: Schema.Array(ReviewVerifyCheckResult),
+  diagnostics: Schema.Array(ReviewDiagnosticItem),
+  truncated: Schema.Boolean,
+});
+export type ReviewVerifyDiffResult = typeof ReviewVerifyDiffResult.Type;
+
+export const ReviewCancelVerifyDiffInput = Schema.Struct({
+  runId: TrimmedNonEmptyString,
+});
+export type ReviewCancelVerifyDiffInput = typeof ReviewCancelVerifyDiffInput.Type;
+
+export const ReviewCancelVerifyDiffResult = Schema.Struct({
+  runId: TrimmedNonEmptyString,
+  cancelled: Schema.Boolean,
+});
+export type ReviewCancelVerifyDiffResult = typeof ReviewCancelVerifyDiffResult.Type;
+
+export class ReviewVerificationError extends Schema.TaggedError<ReviewVerificationError>()(
+  "ReviewVerificationError",
+  {
+    operation: Schema.String,
+    detail: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}

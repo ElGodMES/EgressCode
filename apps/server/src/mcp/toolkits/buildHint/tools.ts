@@ -1,4 +1,9 @@
-import { OrchestratorMcpFailure, TrimmedNonEmptyString } from "@egresscode/contracts";
+import {
+  OrchestrationV2FileReservation,
+  OrchestrationV2FileReservationMode,
+  OrchestratorMcpFailure,
+  TrimmedNonEmptyString,
+} from "@egresscode/contracts";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
@@ -24,22 +29,53 @@ const BuildHintSchema = Schema.Struct({
 export const BuildHintToolkit = Toolkit.make(
   Tool.make("ec_build_hint", {
     description:
-      "Before building or releasing, pass the files this build reads or writes and check whether another live Egress Code thread is already using one of them in its current run: a file it read or wrote, or a build it is running that declared the same files. Wait only when clear is false because those files overlap. Advisory only: does not lock, stop builds, or write to other threads.",
+      "Before building or editing shared files, check whether another live thread or team reservation overlaps `files` (`action: 'check'`, default), or opt in to `reserve` / `release` team file reservations (`warn` or `block`). Wait on builds only when `clear` is false.",
     parameters: Schema.Struct({
-      path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)).annotate({
-        description:
-          "Absolute path of the folder the build runs in; relative `files` entries resolve against it. Relative paths are rejected.",
-      }),
-      files: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000)))
-        .check(Schema.isMinLength(1), Schema.isMaxLength(200))
-        .annotate({
-          description:
-            "The files and folders this build will read or write: source folders, manifests, and build outputs such as the exe a package build produces. A folder entry covers every file under it.",
+      action: Schema.optionalKey(
+        Schema.Literals(["check", "reserve", "release"]).annotate({
+          description: "Default 'check'; 'reserve' or 'release' manages team file reservations.",
         }),
+      ),
+      path: Schema.optionalKey(
+        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)).annotate({
+          description: "Absolute folder path; relative `files` resolve against it.",
+        }),
+      ),
+      files: Schema.optionalKey(
+        Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000)))
+          .check(Schema.isMinLength(1), Schema.isMaxLength(200))
+          .annotate({
+            description:
+              "Files or folders read, written, or reserved; a folder covers all files under it.",
+          }),
+      ),
+      mode: Schema.optionalKey(
+        OrchestrationV2FileReservationMode.annotate({
+          description: "Lease mode for 'reserve': 'warn' (default) or 'block'.",
+        }),
+      ),
+      ttlMinutes: Schema.optionalKey(
+        Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1_440 })).annotate({
+          description: "Optional reservation TTL in minutes (1..1440).",
+        }),
+      ),
+      checklistItemId: Schema.optionalKey(
+        TrimmedNonEmptyString.check(Schema.isMaxLength(128)).annotate({
+          description: "Optional checklist item id for 'reserve'.",
+        }),
+      ),
+      reservationId: Schema.optionalKey(
+        TrimmedNonEmptyString.check(Schema.isMaxLength(128)).annotate({
+          description: "Reservation id to update or release.",
+        }),
+      ),
     }),
     success: Schema.Struct({
       clear: Schema.Boolean,
       hints: Schema.Array(BuildHintSchema),
+      reservation: Schema.optionalKey(Schema.NullOr(OrchestrationV2FileReservation)),
+      released: Schema.optionalKey(Schema.Boolean),
+      reservations: Schema.optionalKey(Schema.Array(OrchestrationV2FileReservation)),
     }),
     failure: OrchestratorMcpFailure,
     dependencies,

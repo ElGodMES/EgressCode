@@ -92,7 +92,7 @@ export const ScratchpadToolkit = Toolkit.make(
         Schema.Int.check(
           Schema.isGreaterThanOrEqualTo(1),
           Schema.isLessThanOrEqualTo(32_768),
-        ).annotate({ description: "UTF-8 notes cap for 'read' (default 8192, max 32768)." }),
+        ).annotate({ description: "UTF-8 cap for 'read' (default 32768, max 32768)." }),
       ),
     }),
     success: Schema.Struct({

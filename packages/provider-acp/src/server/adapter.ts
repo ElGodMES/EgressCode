@@ -1131,7 +1131,21 @@ function acpMcpToolCallInput(
   if (identity.input !== undefined) return identity.input;
   if (identity.viaShellFallback) return {};
   const record = unknownRecord(rawInput);
-  return unknownRecord(record?.arguments) ?? record ?? {};
+  if (!record) return {};
+  const args = record.arguments;
+  const nested = unknownRecord(args);
+  if (nested) return nested;
+  if (typeof args === "string" && args.trimStart().startsWith("{")) {
+    try {
+      const parsed = unknownRecord(JSON.parse(args));
+      if (parsed) return parsed;
+    } catch {
+      // Keep the original input if the provider sends incomplete JSON.
+    }
+  }
+  if (!Object.hasOwn(record, "toolAction") && !Object.hasOwn(record, "toolSummary")) return record;
+  const { toolAction: _toolAction, toolSummary: _toolSummary, ...input } = record;
+  return input;
 }
 
 function acpMcpToolCallOutput(rawOutput: unknown): unknown {

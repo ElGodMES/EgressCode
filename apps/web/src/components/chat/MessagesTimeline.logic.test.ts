@@ -5539,7 +5539,7 @@ describe("Scope 1 MCP normalization and internal schema-read filtering", () => {
         toolSummary: "Map workspace",
       },
     });
-    expect(workEntryDisplayLabel(ecMap, undefined)).toBe("Ec ws map");
+    expect(workEntryDisplayLabel(ecMap, undefined)).toBe("Mapped the workspace");
 
     const ecSearchPayload = {
       ServerName: "eccode",
@@ -5549,8 +5549,13 @@ describe("Scope 1 MCP normalization and internal schema-read filtering", () => {
       toolAction: "Searching workspace",
     };
     const ecSearch = makeWork({ input: ecSearchPayload }, JSON.stringify(ecSearchPayload));
-    expect(workEntryDisplayLabel(ecSearch, undefined)).toBe("Ec ws search");
-    const expandedSearch = buildToolCallExpandedBody(ecSearch, undefined, "Ec ws search", null);
+    expect(workEntryDisplayLabel(ecSearch, undefined)).toBe("Searched workspace code");
+    const expandedSearch = buildToolCallExpandedBody(
+      ecSearch,
+      undefined,
+      "Searched workspace code",
+      null,
+    );
     expect(expandedSearch).toContain('"query": "unwrapMcpWrapperToolCall"');
     expect(expandedSearch).not.toContain("ServerName");
     expect(expandedSearch).not.toContain("toolSummary");

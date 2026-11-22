@@ -155,11 +155,16 @@ import {
 import {
   ReviewBranchCommitsInput,
   ReviewBranchCommitsResult,
+  ReviewCancelVerifyDiffInput,
+  ReviewCancelVerifyDiffResult,
   ReviewDiffFileContentsInput,
   ReviewDiffFileContentsResult,
   ReviewDiffPreviewError,
   ReviewDiffPreviewInput,
   ReviewDiffPreviewResult,
+  ReviewVerificationError,
+  ReviewVerifyDiffInput,
+  ReviewVerifyDiffResult,
 } from "./review.ts";
 import { KeybindingsConfigError } from "./keybindings.ts";
 import { OrchestrationSearchThreadsError } from "./threadSearch.ts";
@@ -257,6 +262,7 @@ import {
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2CommandOutputError,
   OrchestrationV2GetThreadProjectionError,
+  OrchestrationV2ReleaseReservationError,
   OrchestrationV2RpcSchemas,
   OrchestrationV2ThreadLaunchError,
 } from "./orchestrationV2.ts";
@@ -499,6 +505,8 @@ export const WS_METHODS = {
   reviewGetBranchCommits: "review.getBranchCommits",
   reviewGetDiffPreview: "review.getDiffPreview",
   reviewGetDiffFileContents: "review.getDiffFileContents",
+  reviewVerifyDiff: "review.verifyDiff",
+  reviewCancelVerifyDiff: "review.cancelVerifyDiff",
 
   terminalOpen: "terminal.open",
   terminalAttach: "terminal.attach",
@@ -1773,6 +1781,18 @@ const WsReviewGetDiffFileContentsRpc = Rpc.make(WS_METHODS.reviewGetDiffFileCont
   error: Schema.Union([ReviewDiffPreviewError, EnvironmentAuthorizationError]),
 });
 
+const WsReviewVerifyDiffRpc = Rpc.make(WS_METHODS.reviewVerifyDiff, {
+  payload: ReviewVerifyDiffInput,
+  success: ReviewVerifyDiffResult,
+  error: Schema.Union([ReviewVerificationError, EnvironmentAuthorizationError]),
+});
+
+const WsReviewCancelVerifyDiffRpc = Rpc.make(WS_METHODS.reviewCancelVerifyDiff, {
+  payload: ReviewCancelVerifyDiffInput,
+  success: ReviewCancelVerifyDiffResult,
+  error: Schema.Union([ReviewVerificationError, EnvironmentAuthorizationError]),
+});
+
 const WsTerminalOpenRpc = Rpc.make(WS_METHODS.terminalOpen, {
   payload: TerminalOpenInput,
   success: TerminalSessionSnapshot,
@@ -2063,6 +2083,15 @@ const WsOrchestrationV2ForceStopThreadRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS
   success: OrchestrationV2RpcSchemas.forceStopThread.output,
   error: Schema.Union([OrchestrationV2ForceStopThreadError, EnvironmentAuthorizationError]),
 });
+
+const WsOrchestrationV2ReleaseReservationRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+  {
+    payload: OrchestrationV2RpcSchemas.releaseReservation.input,
+    success: OrchestrationV2RpcSchemas.releaseReservation.output,
+    error: Schema.Union([OrchestrationV2ReleaseReservationError, EnvironmentAuthorizationError]),
+  },
+);
 
 const WsOrchestrationV2GetWorkflowScriptRpc = Rpc.make(
   ORCHESTRATION_V2_WS_METHODS.getWorkflowScript,
@@ -2432,6 +2461,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsReviewGetBranchCommitsRpc,
   WsReviewGetDiffPreviewRpc,
   WsReviewGetDiffFileContentsRpc,
+  WsReviewVerifyDiffRpc,
+  WsReviewCancelVerifyDiffRpc,
   WsTerminalOpenRpc,
   WsTerminalAttachRpc,
   WsTerminalObserveRpc,
@@ -2471,6 +2502,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetNativeChildWorkRpc,
   WsOrchestrationV2StopWorkflowRpc,
   WsOrchestrationV2ForceStopThreadRpc,
+  WsOrchestrationV2ReleaseReservationRpc,
   WsOrchestrationV2GetTurnItemRpc,
   WsOrchestrationV2GetTurnDiffRpc,
   WsOrchestrationV2GetFullThreadDiffRpc,

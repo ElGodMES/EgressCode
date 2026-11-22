@@ -91,6 +91,8 @@ describe("delegatedTaskModes leaf Inspector", () => {
     expect(inspectorWithCtx.startsWith(LEAF_INSPECTOR_PROMPT_MARKER)).toBe(true);
     expect(isLeafInspectorPrompt(inspectorWithCtx)).toBe(true);
     expect(delegatedRoleFromPrompt(inspectorWithCtx)).toBe("inspector");
+    expect(inspectorWithCtx).not.toContain("Call ec_lesson_read");
+    expect(leafInspectorTaskPrompt("Locate symbol")).toContain("Call ec_lesson_read");
     expect(inspectorWithCtx).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
     expect(inspectorWithCtx).toContain(sampleContext);
     expect(inspectorWithCtx.endsWith("\n\nLocate symbol")).toBe(true);

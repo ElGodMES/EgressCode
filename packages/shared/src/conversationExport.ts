@@ -350,10 +350,15 @@ function renderSubagent(item: ConversationExportSubagentItem, level: number): st
     ["Model", model == null ? undefined : code(model)],
     ["Status", timestamps ? `${code(status)} (${timestamps})` : code(status)],
   ]);
+  const prompt = subagent?.prompt ?? item.prompt;
+  const childRendersPrompt =
+    childExport?.status === "exported" &&
+    childExport.thread.turns[0]?.items.some(
+      (entry) => entry.type === "user_message" && entry.text === prompt,
+    );
   const body = [
     metadata,
-    "**Delegated Task Prompt**",
-    fenceCodeBlock(subagent?.prompt ?? item.prompt, "text"),
+    ...(childRendersPrompt ? [] : ["**Delegated Task Prompt**", fenceCodeBlock(prompt, "text")]),
     "**Final Subagent Result**",
     subagent?.result ?? item.result ?? "_No final result recorded._",
   ];
@@ -584,6 +589,28 @@ function demoteScratchpadHeadings(notes: string) {
   return parts.length === 0 ? notes : parts.join("") + notes.slice(cursor);
 }
 
+function threadTokenTotals(thread: ConversationExportThreadNode) {
+  let input = 0;
+  let output = 0;
+  let childInput = 0;
+  let childOutput = 0;
+  let subagents = 0;
+  for (const turn of thread.turns) {
+    const usage = turnTokens(turn);
+    input += usage.input ?? 0;
+    output += usage.output ?? 0;
+    for (const item of turn.items) {
+      if (item.type !== "subagent") continue;
+      subagents += 1;
+      if (item.childExport?.status !== "exported") continue;
+      const child = threadTokenTotals(item.childExport.thread);
+      childInput += child.input + child.childInput;
+      childOutput += child.output + child.childOutput;
+    }
+  }
+  return { input, output, childInput, childOutput, subagents };
+}
+
 export function formatConversationExportMarkdown(data: OrchestrationV2ConversationExport): string {
   const { thread, teamWorkspace } = data;
   const parent = thread.delegatedFrom?.threadId ?? thread.lineage.parentThreadId;
@@ -595,15 +622,8 @@ export function formatConversationExportMarkdown(data: OrchestrationV2Conversati
   ]
     .filter(Boolean)
     .join(" ");
-  let input = 0;
-  let output = 0;
-  let subagents = 0;
-  for (const turn of thread.turns) {
-    const usage = turnTokens(turn);
-    input += usage.input ?? 0;
-    output += usage.output ?? 0;
-    subagents += turn.items.filter(({ type }) => type === "subagent").length;
-  }
+  const { input, output, childInput, childOutput, subagents } = threadTokenTotals(thread);
+  const totals = `${formatNumber(thread.turns.length)} turns · ${formatNumber(subagents)} subagents · ${formatNumber(input)} in / ${formatNumber(output)} out`;
   const blocks = [
     heading(1, plain(thread.title)),
     table([
@@ -623,7 +643,9 @@ export function formatConversationExportMarkdown(data: OrchestrationV2Conversati
       ["Parent Thread", parent ? `${code(relation)} of ${code(parent)}` : undefined],
       [
         "Totals",
-        `${formatNumber(thread.turns.length)} turns · ${formatNumber(subagents)} subagents · ${formatNumber(input)} in / ${formatNumber(output)} out tokens`,
+        subagents === 0
+          ? `${totals} tokens`
+          : `${totals} root tokens (${formatNumber(input + childInput)} in / ${formatNumber(output + childOutput)} out team total)`,
       ],
     ]),
     renderTurns(thread, 2),

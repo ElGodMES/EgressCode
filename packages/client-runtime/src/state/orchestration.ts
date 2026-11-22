@@ -55,6 +55,12 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       ? {}
       : { onAnswer: options.onCheckpointDiffAnswer };
   const shellState = options.shellState;
+  const threadScratchpad = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:orchestration:thread-scratchpad",
+    tag: ORCHESTRATION_V2_WS_METHODS.getThreadScratchpad,
+    staleTimeMs: 0,
+    idleTtlMs: 0,
+  });
   const liveTurnItem = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:orchestration:turn-item",
     tag: ORCHESTRATION_V2_WS_METHODS.getTurnItem,
@@ -230,6 +236,17 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       label: "environment-data:orchestration:force-stop-thread",
       tag: ORCHESTRATION_V2_WS_METHODS.forceStopThread,
     }),
+    releaseReservation: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:orchestration:release-reservation",
+      tag: ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+      // The reservation list lives in the team scratchpad; re-read it on success or failure.
+      onSettled: ({ environmentId, input }, registry) =>
+        Effect.sync(() =>
+          registry.refresh(
+            threadScratchpad({ environmentId, input: { threadId: input.threadId } }),
+          ),
+        ),
+    }),
     turnItem: (target: {
       readonly environmentId: EnvironmentId;
       readonly input: OrchestrationV2GetTurnItemInput;
@@ -277,12 +294,7 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       staleTimeMs: 0,
       idleTtlMs: 0,
     }),
-    threadScratchpad: createEnvironmentRpcQueryAtomFamily(runtime, {
-      label: "environment-data:orchestration:thread-scratchpad",
-      tag: ORCHESTRATION_V2_WS_METHODS.getThreadScratchpad,
-      staleTimeMs: 0,
-      idleTtlMs: 0,
-    }),
+    threadScratchpad,
     // Read right before deleting a worktree, so never served from cache.
     worktreeThreadIds: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:worktree-thread-ids",

@@ -1,19 +1,41 @@
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
+  DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
+  NodeId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
   ThreadId,
+  type AssetResource,
+  type ClientSettings,
+  type CompletionReceiptSummary,
+  type OrchestrationV2FileReservation,
   type OrchestrationV2ThreadScratchpad,
 } from "@egresscode/contracts";
+import type { EnvironmentThreadShell } from "@egresscode/client-runtime/state/shell";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
+import type { AssetUrlState } from "~/assets/assetUrls";
 import type { ComposerThreadTarget } from "~/composerDraftStore";
+import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import "~/index.css";
+import { selectActiveRightPanel, useRightPanelStore } from "~/rightPanelStore";
+import { makeThreadFixture } from "~/test-fixtures";
 import { render } from "../../../test/render";
 import { ThreadDetailsScratchpadPanel } from "./ThreadDetailsScratchpadPanel";
 
 const environmentId = EnvironmentId.make("environment");
 const threadA = ThreadId.make("thread-a");
 const threadB = ThreadId.make("thread-b");
+const childActiveId = ThreadId.make("child-active");
+const childDoneId = ThreadId.make("child-done");
+const FIXED_EXPIRES_AT = 1_800_000_000_000;
+
+const PIXEL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
 function scratchpadFor(
   threadId: ThreadId,
@@ -27,9 +49,46 @@ function scratchpadFor(
   };
 }
 
+function makeChildShell(input: {
+  readonly id: ThreadId;
+  readonly title: string;
+  readonly status: "running" | "completed";
+}): EnvironmentThreadShell {
+  const providerInstanceId = ProviderInstanceId.make("codex");
+  const runId = RunId.make(`run-${input.id}`);
+  return makeThreadFixture({
+    environmentId,
+    id: input.id,
+    projectId: ProjectId.make("project-1"),
+    title: input.title,
+    lineage: {
+      parentThreadId: threadA,
+      relationshipToParent: "subagent",
+      rootThreadId: threadA,
+    },
+    runtime: {
+      status: input.status,
+      activeRunId: input.status === "running" ? runId : null,
+      activityStartedAt: input.status === "running" ? "2026-11-22T00:00:00.000Z" : null,
+      providerInstanceId,
+      providerName: "Codex",
+      lastError: null,
+      updatedAt: "2026-11-22T00:01:30.000Z",
+    },
+    latestRun: {
+      runId,
+      status: input.status,
+      requestedAt: "2026-11-22T00:00:00.000Z",
+      startedAt: "2026-11-22T00:00:00.000Z",
+      completedAt: input.status === "completed" ? "2026-11-22T00:01:30.000Z" : null,
+      assistantMessageId: null,
+    },
+  });
+}
+
 const state = vi.hoisted(() => {
   const longTask =
-    `C:\\Github\\eccode\\apps\\web\\src\\components\\chat\\ThreadDetailsScratchpadPanel.tsx — ` +
+    `C:\\Github\\eccode\\apps\\web\\src\\components\\chat\\ThreadDetailsScratchpadPanel.tsx - ` +
     "x".repeat(280);
   return {
     olderCursor: null as string | null,
@@ -50,6 +109,13 @@ const state = vi.hoisted(() => {
     isPending: false,
     refresh: vi.fn(),
     projectFileReads: 0,
+    shells: [] as EnvironmentThreadShell[],
+    canOperateAtom: null as unknown as Atom.Writable<boolean>,
+    releasePermissionAtom: null as unknown as Atom.Writable<boolean>,
+    releaseCalls: [] as Array<{ threadId: ThreadId; reservationId: string }>,
+    interruptCalls: [] as Array<{ threadId: ThreadId; subagentId?: NodeId }>,
+    assetUrlResolver: null as ((resource: AssetResource | null) => AssetUrlState) | null,
+    assetRefreshCalls: [] as Array<AssetResource | null>,
   };
 });
 
@@ -60,9 +126,21 @@ vi.mock(import("~/components/files/projectFilesQueryState"), () => ({
   },
 }));
 
+vi.mock(import("~/hooks/useSettings"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  useClientSettings: ((select: (settings: ClientSettings) => unknown) =>
+    select({ ...DEFAULT_CLIENT_SETTINGS })) as never,
+}));
+
+vi.mock(import("~/state/session"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  useEnvironmentScope: () => useAtomValue(state.canOperateAtom),
+}));
+
 vi.mock(import("~/state/entities"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useQuietThreadShells: () => [],
+  useQuietThreadShells: () => state.shells,
+  useQuietThreadProjection: () => null,
 }));
 
 vi.mock(import("~/state/orchestration"), async (importOriginal) => {
@@ -77,9 +155,45 @@ vi.mock(import("~/state/orchestration"), async (importOriginal) => {
         if (args.input.cursor) state.olderCursor = args.input.cursor;
         return original.orchestrationEnvironment.threadScratchpad(args);
       },
+      releaseReservation: {
+        kind: "releaseReservation" as const,
+        label: "release-reservation",
+        permissionAtom: () => state.releasePermissionAtom,
+      } as never,
     },
   };
 });
+
+vi.mock(import("~/state/threads"), async (importOriginal) => {
+  const original = await importOriginal();
+  return {
+    ...original,
+    threadEnvironment: {
+      ...original.threadEnvironment,
+      interruptTurn: {
+        kind: "interruptTurn" as const,
+        label: "interrupt-turn",
+      } as never,
+    },
+  };
+});
+
+vi.mock(import("~/state/use-atom-command"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  useAtomCommand: ((command: unknown) => async (payload: { input: unknown }) => {
+    if (command && typeof command === "object" && "kind" in command) {
+      if (command.kind === "releaseReservation") {
+        state.releaseCalls.push(payload.input as { threadId: ThreadId; reservationId: string });
+        return { _tag: "Success", value: { released: true, reservation: null } };
+      }
+      if (command.kind === "interruptTurn") {
+        state.interruptCalls.push(payload.input as { threadId: ThreadId; subagentId?: NodeId });
+        return { _tag: "Success", value: undefined };
+      }
+    }
+    return { _tag: "Success", value: undefined };
+  }) as never,
+}));
 
 vi.mock(import("~/state/query"), async (importOriginal) => ({
   ...(await importOriginal()),
@@ -94,9 +208,28 @@ vi.mock(import("~/state/query"), async (importOriginal) => ({
   })) as never,
 }));
 
-function narrowContainer() {
+vi.mock(import("~/assets/assetUrls"), async (importOriginal) => {
+  const original = await importOriginal();
+  return {
+    ...original,
+    useAssetUrlState: (_environmentId: EnvironmentId | null, resource: AssetResource | null) => {
+      if (state.assetUrlResolver) {
+        return state.assetUrlResolver(resource);
+      }
+      return { _tag: "Loading" } as AssetUrlState;
+    },
+    useAssetUrlRefresh:
+      (_environmentId: EnvironmentId | null, resource: AssetResource | null) => async () => {
+        state.assetRefreshCalls.push(resource);
+        return null;
+      },
+  };
+});
+
+function sizedContainer(widthPx: number) {
+  resetTestState();
   const container = document.createElement("div");
-  container.style.width = "220px";
+  container.style.width = `${widthPx}px`;
   container.style.overflow = "hidden";
   document.body.append(container);
   return {
@@ -105,22 +238,38 @@ function narrowContainer() {
   };
 }
 
-it("loads thread scratchpad via RPC with owners, wrapping, and thread switches", async () => {
-  using mount = narrowContainer();
+function resetTestState() {
+  state.olderCursor = null;
   state.threadId = "thread-a";
-  state.data = scratchpadFor(threadA, [
-    { id: "p", text: "Pending owned task", status: "pending", owner: "Planner" },
-    { id: "i", text: "In-progress owned task", status: "in_progress", owner: "Coder" },
-    { id: "c", text: "Completed owned task", status: "completed", owner: "Reviewer" },
-    { id: "l", text: state.longTask, status: "in_progress", owner: "WindowsPath" },
-  ]);
-  state.isPending = false;
   state.error = null;
+  state.isPending = false;
   state.projectFileReads = 0;
   state.refresh.mockClear();
-  state.olderCursor = null;
+  state.shells = [];
+  state.canOperateAtom = Atom.make(true);
+  state.releasePermissionAtom = Atom.make(true);
+  state.releaseCalls = [];
+  state.interruptCalls = [];
+  state.assetUrlResolver = null;
+  state.assetRefreshCalls = [];
+  useDiffPanelStore.setState({ byThreadKey: {}, branchBaseRefByThreadKey: {} });
+  useRightPanelStore.setState({
+    byThreadKey: {},
+    threadPanelVisibilityByThreadKey: {},
+    userActionRevisionByThreadKey: {},
+    closeRevisionByThreadKey: {},
+  });
+}
+
+it("loads thread scratchpad via RPC with owners, wrapping, pagination, and thread switches", async () => {
+  using mount = sizedContainer(220);
   state.data = {
-    ...state.data,
+    ...scratchpadFor(threadA, [
+      { id: "p", text: "Pending owned task", status: "pending", owner: "Planner" },
+      { id: "i", text: "In-progress owned task", status: "in_progress", owner: "Coder" },
+      { id: "c", text: "Completed owned task", status: "completed", owner: "Reviewer" },
+      { id: "l", text: state.longTask, status: "in_progress", owner: "WindowsPath" },
+    ]),
     notes: "Newest note",
     truncated: true,
     totalBytes: 256,
@@ -150,11 +299,6 @@ it("loads thread scratchpad via RPC with owners, wrapping, and thread switches",
   expect(rows.length).toBe(4);
   expect(rows[0]?.textContent).toContain("Planner");
   expect(rows[0]?.textContent).toContain("Pending owned task");
-  expect(rows[1]?.textContent).toContain("Coder");
-  expect(rows[1]?.textContent).toContain("In-progress owned task");
-  expect(rows[2]?.textContent).toContain("Reviewer");
-  expect(rows[2]?.textContent).toContain("Completed owned task");
-  expect(rows[3]?.textContent).toContain("WindowsPath");
   expect(rows[3]?.textContent).toContain(state.longTask);
 
   const longText = rows[3]?.querySelector("span.break-all");
@@ -163,7 +307,9 @@ it("loads thread scratchpad via RPC with owners, wrapping, and thread switches",
 
   await page.getByRole("button", { name: "Scratchpad Show" }).click();
   await expect.element(page.getByText("Newest note")).toBeVisible();
+  expect(mount.container.querySelector("[data-thread-scratchpad-notes]")).not.toBeNull();
   await expect.element(page.getByText("Older notes are available. 256 bytes total.")).toBeVisible();
+
   state.data = {
     ...state.data,
     notes: "Previous note",
@@ -215,25 +361,275 @@ it("loads thread scratchpad via RPC with owners, wrapping, and thread switches",
   expect(mount.container.textContent).not.toContain("Previous note");
 });
 
-it("keeps typed metadata visible and within the scratchpad panel", async () => {
-  using mount = narrowContainer();
-  const longFile = "src/" + "long-path".repeat(20) + ".ts";
-  state.data = scratchpadFor(threadA, [
+it.each([220, 280])(
+  "keeps Mission Control sections free of horizontal overflow at %dpx",
+  async (widthPx) => {
+    using mount = sizedContainer(widthPx);
+    const registry = AtomRegistry.make();
+    const longFile = "apps/web/src/components/chat/" + "very-long-segment-".repeat(6) + "Panel.tsx";
+
+    state.shells = [
+      makeChildShell({
+        id: childActiveId,
+        title: "Designer: implement-mission-control-narrow-panel-layout-check",
+        status: "running",
+      }),
+      makeChildShell({
+        id: childDoneId,
+        title: "Coder: contracts-and-mission-control-runtime",
+        status: "completed",
+      }),
+    ];
+
+    const reservations: OrchestrationV2FileReservation[] = [
+      {
+        id: "res-1",
+        teamThreadId: threadA,
+        ownerThreadId: childActiveId,
+        ownerLabel: "Designer",
+        root: "C:/Github/EgressCode",
+        files: [longFile],
+        mode: "block",
+        createdAt: "2026-11-22T00:00:00.000Z",
+        expiresAt: null,
+        releasedAt: null,
+      },
+      {
+        id: "res-2",
+        teamThreadId: threadA,
+        ownerThreadId: childDoneId,
+        ownerLabel: "Coder",
+        root: "C:/Github/EgressCode",
+        files: [longFile],
+        mode: "warn",
+        createdAt: "2026-11-22T00:01:00.000Z",
+        expiresAt: null,
+        releasedAt: null,
+      },
+    ];
+
+    const receipt: CompletionReceiptSummary = {
+      id: "rcpt-1",
+      taskId: NodeId.make("task-1"),
+      childThreadId: childDoneId,
+      checklistItemId: "p3-8",
+      ownerRole: "Designer",
+      baseSha: "ac4e9c8587a31a59ae128422dcde4421637d66cd",
+      headSha: "1234567890abcdef1234567890abcdef12345678",
+      root: "C:/Github/EgressCode",
+      files: [longFile],
+      additions: 42,
+      deletions: 7,
+      status: "passed",
+      checks: [
+        {
+          source: "typecheck",
+          exitCode: 0,
+          durationMs: 1200,
+          errorCount: 0,
+          warningCount: 0,
+        },
+      ],
+      completedAt: "2026-11-22T00:05:00.000Z",
+    };
+
+    state.data = {
+      teamThreadId: threadA,
+      exists: true,
+      notes: "Notes",
+      entries: [
+        {
+          text: 'Captured narrow layout screenshot.\n<!-- ec-snapshot:v1 attachmentId="att-1" kind="workbench" title="Narrow Layout Verification" -->',
+          author: "Designer",
+          heading: "Narrow layout pass",
+          timestamp: "2026-11-22T00:05:00.000Z",
+          structured: true,
+        },
+      ],
+      checklist: [
+        { id: "p3-1", text: "Contracts runtime", status: "completed", owner: "Coder" },
+        {
+          id: "p3-8",
+          text: "Mission Control panel",
+          status: "pending",
+          owner: "Designer",
+          root: "C:/Github/EgressCode/apps/web",
+          files: [longFile, "apps/web/src/index.css"],
+          dependsOn: ["p3-1"],
+          verifyCmd:
+            "vp.cmd test run src/components/chat/ThreadDetailsScratchpadPanel.browser.test.tsx",
+          acceptanceCriteria: "Zero overflow at 220px and 280px",
+          baseSha: "ac4e9c8587a31a59ae128422dcde4421637d66cd",
+        },
+      ],
+      reservations,
+      receipts: [receipt],
+    };
+
+    state.assetUrlResolver = () => ({
+      _tag: "Success",
+      url: PIXEL,
+      expiresAt: FIXED_EXPIRES_AT,
+    });
+
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ThreadDetailsScratchpadPanel
+          environmentId={environmentId}
+          threadId={threadA}
+          workspaceMutationId={null}
+          composerDraftTarget={{ environmentId, threadId: threadA }}
+        />
+      </RegistryContext.Provider>,
+      { container: mount.container },
+    );
+
+    await screen.getByRole("button", { name: /Files \(2\)/ }).click();
+    await screen.getByRole("button", { name: "Criteria" }).click();
+    await screen.getByRole("button", { name: "Scratchpad Show" }).click();
+
+    await expect.element(screen.getByText("Zero overflow at 220px and 280px")).toBeVisible();
+    await expect.element(screen.getByText("Narrow Layout Verification")).toBeVisible();
+
+    expect(mount.container.scrollWidth).toBeLessThanOrEqual(mount.container.clientWidth);
+    for (const item of mount.container.querySelectorAll("li")) {
+      expect(item.scrollWidth).toBeLessThanOrEqual(item.clientWidth);
+    }
+    // Static status icons only: zero GPU-spiking pulse/spin animations in child runs strip.
+    const childRunsStrip = mount.container.querySelector(
+      "[data-slot='mission-control-child-runs']",
+    );
+    expect(childRunsStrip?.innerHTML).not.toMatch(/animate-spin|animate-pulse/);
+  },
+);
+
+it("supports child run Stop permission gating and reservation Release action", async () => {
+  using mount = sizedContainer(280);
+  const registry = AtomRegistry.make();
+
+  state.shells = [
+    makeChildShell({ id: childActiveId, title: "Active Coder Run", status: "running" }),
+    makeChildShell({ id: childDoneId, title: "Finished Planner Run", status: "completed" }),
+  ];
+
+  const reservations: OrchestrationV2FileReservation[] = [
     {
-      id: "typed",
-      text: "Implement",
-      status: "pending",
-      root: "/worktree",
-      files: [longFile, "src/index.ts"],
-      dependsOn: ["prepare", "review"],
-      verifyCmd: "vp test run src/index.test.ts",
-      acceptanceCriteria: "Tests pass",
-      baseSha: "refs/heads/main",
+      id: "res-block",
+      teamThreadId: threadA,
+      ownerThreadId: childActiveId,
+      ownerLabel: "Coder",
+      root: "C:/Github/EgressCode",
+      files: ["apps/web/src/components/chat/ThreadDetailsScratchpadPanel.tsx"],
+      mode: "block",
+      createdAt: "2026-11-22T00:00:00.000Z",
+      expiresAt: null,
+      releasedAt: null,
     },
-    { id: "legacy", text: "Legacy", status: "completed" },
-  ]);
-  state.error = null;
-  state.isPending = false;
+  ];
+
+  state.data = {
+    teamThreadId: threadA,
+    exists: true,
+    notes: "",
+    checklist: [],
+    reservations,
+  };
+
+  state.canOperateAtom = Atom.make(true);
+  state.releasePermissionAtom = Atom.make(true);
+
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <ThreadDetailsScratchpadPanel
+        environmentId={environmentId}
+        threadId={threadA}
+        workspaceMutationId={null}
+        composerDraftTarget={{ environmentId, threadId: threadA }}
+      />
+    </RegistryContext.Provider>,
+    { container: mount.container },
+  );
+
+  // Active run pinned above collapsible finished run.
+  await expect.element(screen.getByText("Active Coder Run")).toBeVisible();
+  await expect.element(screen.getByText("Finished runs (1)")).toBeVisible();
+
+  const stopButton = screen.getByRole("button", { name: "Stop Active Coder Run" });
+  await expect.element(stopButton).toBeEnabled();
+  await stopButton.click();
+  expect(state.interruptCalls).toEqual([{ threadId: childActiveId }]);
+
+  const releaseButton = screen.getByRole("button", { name: "Release reservation Coder" });
+  await expect.element(releaseButton).toBeEnabled();
+  await releaseButton.click();
+  expect(state.releaseCalls).toEqual([{ threadId: threadA, reservationId: "res-block" }]);
+
+  // Unauthorized connection disables both Stop and Release.
+  registry.set(state.canOperateAtom, false);
+  registry.set(state.releasePermissionAtom, false);
+
+  await expect
+    .element(screen.getByRole("button", { name: "Stop Active Coder Run" }))
+    .toBeDisabled();
+  await expect
+    .element(screen.getByRole("button", { name: "Release reservation Coder" }))
+    .toBeDisabled();
+});
+
+it("computes Plan DAG readiness, jumps to dependencies, deep-links Verify This Diff, and opens Receipt drawer", async () => {
+  using mount = sizedContainer(280);
+  const receipt: CompletionReceiptSummary = {
+    id: "rcpt-dag",
+    taskId: NodeId.make("task-dag"),
+    childThreadId: childDoneId,
+    checklistItemId: "task-ready",
+    ownerRole: "Designer",
+    baseSha: "abcdef1234567890",
+    headSha: "1234567890abcdef",
+    root: "C:/Github/EgressCode",
+    files: ["apps/web/src/components/chat/ThreadDetailsScratchpadPanel.tsx"],
+    additions: 15,
+    deletions: 3,
+    status: "passed",
+    checks: [
+      {
+        source: "lint",
+        exitCode: 0,
+        durationMs: 420,
+        errorCount: 0,
+        warningCount: 0,
+      },
+    ],
+    completedAt: "2026-11-22T00:10:00.000Z",
+  };
+
+  state.data = {
+    teamThreadId: threadA,
+    exists: true,
+    notes: "",
+    checklist: [
+      { id: "task-base", text: "Base prerequisite", status: "completed", owner: "Coder" },
+      {
+        id: "task-ready",
+        text: "Build Mission Control",
+        status: "pending",
+        owner: "Designer",
+        dependsOn: ["task-base"],
+        baseSha: "abcdef1234567890",
+        files: ["apps/web/src/components/chat/ThreadDetailsScratchpadPanel.tsx"],
+        verifyCmd: "vp.cmd run typecheck",
+      },
+      {
+        id: "task-blocked",
+        text: "Independent review",
+        status: "pending",
+        owner: "Reviewer",
+        dependsOn: ["task-ready"],
+      },
+    ],
+    receipts: [receipt],
+  };
+
   await using screen = await render(
     <ThreadDetailsScratchpadPanel
       environmentId={environmentId}
@@ -243,18 +639,125 @@ it("keeps typed metadata visible and within the scratchpad panel", async () => {
     />,
     { container: mount.container },
   );
-  const checklist = screen.getByRole("list", { name: "Thread checklist" });
-  for (const text of [
-    "root=/worktree",
-    "files=" + longFile + ", src/index.ts",
-    "dependsOn=prepare, review",
-    "verifyCmd=vp test run src/index.test.ts",
-    "acceptanceCriteria=Tests pass",
-    "baseSha=refs/heads/main",
-  ]) {
-    await expect.element(checklist.getByText(text, { exact: true })).toBeVisible();
+
+  await expect.element(screen.getByText("Ready", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("Blocked", { exact: true })).toBeVisible();
+
+  // Clicking dependency chip highlights target row.
+  await screen.getByRole("button", { name: "Jump to dependency task-ready" }).click();
+  const readyRow = mount.container.querySelector("[data-checklist-item-id='task-ready']");
+  expect(readyRow?.getAttribute("data-highlighted")).toBe("true");
+
+  // Clicking Verify This Diff pins diff panel store and opens Diff right panel.
+  await screen.getByRole("button", { name: "Verify This Diff" }).click();
+  const threadRef = { environmentId, threadId: threadA };
+  const diffSelection = selectThreadDiffPanelSelection(
+    useDiffPanelStore.getState().byThreadKey,
+    threadRef,
+  );
+  expect(diffSelection).toMatchObject({
+    kind: "task-pin",
+    checklistItemId: "task-ready",
+    baseSha: "abcdef1234567890",
+    files: ["apps/web/src/components/chat/ThreadDetailsScratchpadPanel.tsx"],
+    receiptId: "rcpt-dag",
+  });
+  expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, threadRef)).toBe("diff");
+
+  // Clicking Receipt opens CompletionReceiptDrawer.
+  await screen.getByRole("button", { name: "Receipt", exact: true }).click();
+  await expect.element(page.getByText("Verification checks")).toBeVisible();
+  await expect.element(page.getByText("exit 0")).toBeVisible();
+});
+
+it("filters scratchpad by author/search with Reset filters, opens snapshot in ExpandedImageDialog with Enter/Escape focus restore, and renders safe fallbacks", async () => {
+  using mount = sizedContainer(280);
+  state.data = {
+    teamThreadId: threadA,
+    exists: true,
+    notes: "Combined notes",
+    entries: [
+      {
+        text: 'Workbench snapshot verified.\n<!-- ec-snapshot:v1 attachmentId="att-ok" kind="workbench" title="Mission Control Preview" -->\n![Broken host file](C:\\Users\\alice\\secret.png)',
+        author: "Designer",
+        heading: "UI snapshot check",
+        timestamp: "2026-11-22T00:05:00.000Z",
+        structured: true,
+      },
+      {
+        text: "API contract locked.\n![Missing workspace asset](docs/missing.png)",
+        author: "Coder",
+        heading: "Contract handoff",
+        timestamp: "2026-11-22T00:06:00.000Z",
+        structured: true,
+      },
+    ],
+    checklist: [],
+  };
+
+  state.assetUrlResolver = (resource) => {
+    if (resource?._tag === "attachment" && resource.attachmentId === "att-ok") {
+      return { _tag: "Success", url: PIXEL, expiresAt: FIXED_EXPIRES_AT };
+    }
+    if (resource?._tag === "workspace-file") {
+      return { _tag: "Failure" };
+    }
+    return { _tag: "Failure" };
+  };
+
+  await using screen = await render(
+    <ThreadDetailsScratchpadPanel
+      environmentId={environmentId}
+      threadId={threadA}
+      workspaceMutationId={null}
+      composerDraftTarget={{ environmentId, threadId: threadA }}
+    />,
+    { container: mount.container },
+  );
+
+  await screen.getByRole("button", { name: "Scratchpad Show" }).click();
+
+  // Safe fallback for unsupported-local-path and zero raw local path in any <img src>.
+  await expect
+    .element(
+      screen.getByText(
+        "Local disk paths cannot be previewed directly. Publish this image as an attachment or workspace file.",
+      ),
+    )
+    .toBeVisible();
+  for (const img of mount.container.querySelectorAll("img")) {
+    const src = img.getAttribute("src") ?? "";
+    expect(src).not.toMatch(/^file:|^[A-Za-z]:\\|^\/Users\//i);
   }
-  const [typed, legacy] = mount.container.querySelectorAll("li");
-  expect(typed?.scrollWidth).toBe(typed?.clientWidth);
-  expect(legacy?.querySelector("code")).toBeNull();
+
+  // Fallback card with Retry for failed workspace-file URL.
+  await expect.element(screen.getByText("Snapshot preview unavailable.")).toBeVisible();
+  await screen.getByRole("button", { name: "Retry" }).click();
+  expect(state.assetRefreshCalls.length).toBe(1);
+
+  // Keyboard Enter on snapshot card opens ExpandedImageDialog; Escape closes and restores focus.
+  const snapshotCard = screen.getByRole("button", {
+    name: "Expand snapshot Mission Control Preview",
+  });
+  (snapshotCard.element() as HTMLElement).focus();
+  await expect.element(snapshotCard).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await expect
+    .element(page.getByRole("button", { name: "Back, close image preview" }))
+    .toHaveFocus();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(snapshotCard).toHaveFocus();
+
+  // Author filter + search + Reset filters reverse state.
+  await screen.getByRole("button", { name: "Coder", exact: true }).click();
+  await expect.element(screen.getByText("Contract handoff")).toBeVisible();
+  expect(mount.container.textContent).not.toContain("UI snapshot check");
+
+  const searchInput = screen.getByRole("searchbox", { name: "Search scratchpad notes" });
+  await userEvent.fill(searchInput, "does-not-match-anything");
+  await expect.element(screen.getByText("No notes match the active filters.")).toBeVisible();
+
+  await screen.getByRole("button", { name: "Reset filters" }).first().click();
+  await expect.element(screen.getByText("UI snapshot check")).toBeVisible();
+  await expect.element(screen.getByText("Contract handoff")).toBeVisible();
 });

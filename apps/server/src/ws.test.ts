@@ -12,6 +12,7 @@ import {
   AuthOrchestrationReadScope,
   AuthSessionId,
   AuthSourceControlWriteScope,
+  ORCHESTRATION_V2_WS_METHODS,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   EnvironmentId,
@@ -21,6 +22,7 @@ import {
   MessageId,
   ProjectId,
   ThreadId,
+  TrimmedNonEmptyString,
   TurnItemId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -123,6 +125,8 @@ import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as ReviewService from "./review/ReviewService.ts";
+import * as ReviewVerificationService from "./review/ReviewVerificationService.ts";
+import * as TeamScratchpadStore from "./teamScratchpadStore.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -867,6 +871,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
   Layer.mock(ResourceTelemetry.ResourceTelemetry)({}),
   Layer.mock(ReviewService.ReviewService)({}),
+  Layer.mock(ReviewVerificationService.ReviewVerificationService)({}),
   Layer.mock(ScheduledTasks.ScheduledTaskService)({}),
   Layer.mock(SecretRequests.SecretRequests)({}),
   Layer.mock(SecretResolver.SecretResolver)({}),
@@ -2624,4 +2629,154 @@ it.effect("ACP session RPCs list a thread missing its history and repair it on i
       ),
     ),
   ),
+);
+
+const phase3RpcTags = [
+  ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+  WS_METHODS.reviewVerifyDiff,
+  WS_METHODS.reviewCancelVerifyDiff,
+] as const;
+
+const phase3Rpcs = WsRpcGroup.omit(
+  ...[...WsRpcGroup.requests.keys()].filter(
+    (
+      tag,
+    ): tag is Exclude<
+      keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+      (typeof phase3RpcTags)[number]
+    > => !(phase3RpcTags as ReadonlyArray<string>).includes(tag),
+  ),
+);
+
+it.effect(
+  "routes review.verifyDiff, review.cancelVerifyDiff, and orchestration.releaseReservation through layerWsRpc",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const workspaceDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-ws-phase3-rpc-",
+      });
+      const teamThreadId = yield* seedAcpThread("phase3-team", { imported: false, ran: true });
+
+      const verifyCalls: Array<string> = [];
+      const cancelCalls: Array<string> = [];
+
+      const servicesContext = yield* Layer.build(
+        Layer.mergeAll(
+          layerUnusedConfigRpcServices,
+          Layer.fresh(layerConfigSources),
+          Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+          Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+          Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+          Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+          Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+          Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({}),
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (threadId) =>
+              projections
+                .getThreadShell(threadId)
+                .pipe(
+                  Effect.mapError(
+                    (cause) => new Orchestrator.OrchestratorProjectionError({ threadId, cause }),
+                  ),
+                ),
+          }),
+          Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+            verifyDiff: (input) =>
+              Effect.sync(() => {
+                verifyCalls.push(`${input.runId}:${input.cwd}`);
+                return {
+                  runId: input.runId,
+                  cwd: input.cwd,
+                  status: "passed" as const,
+                  startedAt: "2026-11-22T00:00:00.000Z",
+                  completedAt: "2026-11-22T00:00:01.000Z",
+                  checks: [],
+                  diagnostics: [],
+                  truncated: false,
+                };
+              }),
+            cancelVerifyDiff: (input) =>
+              Effect.sync(() => {
+                cancelCalls.push(input.runId);
+                return { runId: input.runId, cancelled: true };
+              }),
+          }),
+          Layer.succeed(SqlClient.SqlClient, sql),
+        ),
+      );
+      const services = Layer.succeedContext(servicesContext);
+
+      const reservationId = yield* Effect.gen(function* () {
+        const scope = yield* TeamScratchpadStore.teamScratchpadScope(teamThreadId);
+        const reserved = yield* TeamScratchpadStore.reserveTeamFiles(scope, {
+          ownerThreadId: teamThreadId,
+          root: workspaceDir,
+          files: ["src/index.ts"],
+          mode: "block",
+        });
+        return reserved.reservation.id;
+      }).pipe(Effect.provideContext(servicesContext));
+
+      const client = yield* RpcTest.makeClient(phase3Rpcs).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("phase3-test"),
+              subject: "phase3-test",
+              method: "browser-session-cookie",
+              scopes: [],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.provide(services),
+            Layer.merge(
+              RpcAuthorization.layer([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]),
+            ),
+          ),
+        ),
+      );
+
+      const verified = yield* client[WS_METHODS.reviewVerifyDiff]({
+        runId: TrimmedNonEmptyString.make("run-verify-1"),
+        cwd: TrimmedNonEmptyString.make(workspaceDir),
+      });
+      assert.equal(verified.status, "passed");
+      assert.deepEqual(verifyCalls, [`run-verify-1:${workspaceDir}`]);
+
+      const cancelled = yield* client[WS_METHODS.reviewCancelVerifyDiff]({
+        runId: TrimmedNonEmptyString.make("run-verify-1"),
+      });
+      assert.deepEqual(cancelled, {
+        runId: TrimmedNonEmptyString.make("run-verify-1"),
+        cancelled: true,
+      });
+      assert.deepEqual(cancelCalls, ["run-verify-1"]);
+
+      const released = yield* client[ORCHESTRATION_V2_WS_METHODS.releaseReservation]({
+        threadId: teamThreadId,
+        reservationId,
+      });
+      assert.equal(released.released, true);
+      assert.equal(released.reservation?.id, reservationId);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          EventSink.layer.pipe(Layer.provideMerge(acpStores)),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ).pipe(Layer.provideMerge(NodeServices.layer), Layer.provideMerge(NodeCrypto.layer)),
+      ),
+    ),
 );

@@ -599,4 +599,45 @@ const make = Effect.gen(function* () {
   return HtmlRender.of({ prepare, publish, preview });
 });
 
+export const savePreviewAttachment = Effect.fn("HtmlRender.savePreviewAttachment")(
+  function* (input: {
+    readonly threadId: ThreadId;
+    readonly title?: string | undefined;
+    readonly png: Uint8Array | string;
+  }) {
+    const config = yield* ServerConfig.ServerConfig;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const attachmentId = createAttachmentId(input.threadId, "png");
+    const filePath =
+      attachmentId === null
+        ? null
+        : resolveAttachmentRelativePath({
+            attachmentsDir: config.attachmentsDir,
+            relativePath: `${attachmentId}.png`,
+          });
+    if (attachmentId === null || filePath === null) {
+      return yield* new HtmlRenderStoreError({ cause: new Error("Invalid thread id.") });
+    }
+    const bytes =
+      typeof input.png === "string" ? new Uint8Array(Buffer.from(input.png, "base64")) : input.png;
+    yield* fileSystem.makeDirectory(config.attachmentsDir, { recursive: true }).pipe(
+      Effect.mapError((cause) => new HtmlRenderStoreError({ cause })),
+      Effect.uninterruptible,
+    );
+    yield* fileSystem.writeFile(filePath, bytes).pipe(
+      Effect.mapError((cause) => new HtmlRenderStoreError({ cause })),
+      Effect.uninterruptible,
+    );
+    const safeAlt = (input.title?.trim() || "Preview")
+      .slice(0, HTML_RENDER_MAX_TITLE_LENGTH)
+      .replaceAll("[", "(")
+      .replaceAll("]", ")")
+      .replaceAll("\n", " ");
+    return {
+      attachmentId,
+      markdownEmbed: `![${safeAlt}](attachment:${attachmentId})`,
+    };
+  },
+);
+
 export const layer = Layer.effect(HtmlRender, make);

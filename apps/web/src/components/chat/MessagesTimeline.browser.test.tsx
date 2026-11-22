@@ -2469,22 +2469,25 @@ describe("turn active actor indicators", () => {
     });
   });
 
-  it("renders actor on active live reasoning work rows (LiveWorkEntryTimelineRow path)", async () => {
+  it.each([
+    ["reasoning", "thinking", "Thinking"],
+    ["command_execution", "tool", "Running tests"],
+  ] as const)("fits the Orchestrator and model on a live %s row", async (itemType, tone, label) => {
     const props = baseProps();
     const actor = makeActor(run1, {
       providerInstanceId: ProviderInstanceId.make("claude-primary"),
-      roleLabel: "Inspector",
+      roleLabel: "Orchestrator",
       modelLabel: "Opus 4.6",
       effortLabel: "High",
     });
     const entries: Entry[] = [
       message("Audit the files", { runId: run1 }, "u-live"),
-      work("reasoning-live", {
+      work("actor-live", {
         runId: run1,
-        tone: "thinking",
-        itemType: "reasoning",
-        label: "Checking timeline components",
-        detail: "Checking timeline components",
+        tone,
+        itemType,
+        label,
+        detail: label,
         toolLifecycleStatus: "inProgress",
       }),
     ];
@@ -2506,14 +2509,20 @@ describe("turn active actor indicators", () => {
     );
 
     await vi.waitFor(() => {
-      const badges = [
-        ...screen.container.querySelectorAll<HTMLElement>("[data-turn-actor='true']"),
-      ];
-      expect(badges.length).toBeGreaterThanOrEqual(2);
-      const thinkingBadges = badges.filter((badge) => !badge.textContent?.includes("High"));
-      expect(thinkingBadges.some((badge) => badge.textContent?.includes("Inspector"))).toBe(true);
-      expect(thinkingBadges.some((badge) => badge.textContent?.includes("Opus 4.6"))).toBe(true);
-      expect(thinkingBadges.every((badge) => badge.getAttribute("data-slot") === null)).toBe(true);
+      const liveBadges = Array.from(
+        screen.container.querySelectorAll<HTMLElement>("button [data-turn-actor='true']"),
+      ).filter((badge) => badge.closest("button")?.textContent?.includes(label));
+      expect(liveBadges.length).toBeGreaterThan(0);
+      for (const badge of liveBadges) {
+        expect(badge.textContent).toContain("Orchestrator");
+        expect(badge.textContent).toContain("Opus 4.6");
+        expect(badge.textContent).not.toContain("High");
+        expect(badge.getAttribute("data-slot")).toBeNull();
+        for (const text of badge.querySelectorAll<HTMLElement>("span.truncate")) {
+          expect(text.clientWidth).toBeGreaterThan(0);
+          expect(text.scrollWidth).toBeLessThanOrEqual(text.clientWidth);
+        }
+      }
     });
   });
 

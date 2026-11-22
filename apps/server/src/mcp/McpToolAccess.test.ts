@@ -376,8 +376,37 @@ const box = EnvironmentId.make("environment-box");
 const here = EnvironmentId.make("environment");
 const plannerThreadId = ThreadId.make("thread:delegated-planner");
 const inspectorThreadId = ThreadId.make("thread:delegated-inspector");
+const coderThreadId = ThreadId.make("thread:delegated-coder");
+const designerThreadId = ThreadId.make("thread:delegated-designer");
+const reviewerThreadId = ThreadId.make("thread:delegated-reviewer");
+
+it.each([
+  ["inspector", "ec_scratchpad", true],
+  ["inspector", "ec_project_read", false],
+  ["inspector", "tool_search", false],
+  ["inspector", "delegate_task", false],
+  ["planner", "tool_search", true],
+  ["planner", "delegate_task", true],
+  ["planner", "ec_thread_read", true],
+  ["planner", "ec_build_hint", true],
+  ["planner", "component_workbench", true],
+  ["planner", "ec_ws_replace", false],
+  ["coder", "ec_ws_replace", true],
+  ["reviewer", "ec_ws_replace", true],
+  [undefined, "ec_ws_replace", true],
+] as const)("lists %s role's %s tool when allowed", (role, tool, listed) => {
+  expect(McpToolAccess.isToolListedForDelegatedRole(role, tool)).toBe(listed);
+});
+
 const inspectorTaskId = NodeId.make("task:planner-inspector");
 const coderTaskId = NodeId.make("task:planner-coder");
+const delegatedChildIds = new Set<ThreadId>([
+  plannerThreadId,
+  inspectorThreadId,
+  coderThreadId,
+  designerThreadId,
+  reviewerThreadId,
+]);
 const probeTasks: ReadonlyArray<{
   readonly threadId: ThreadId;
   readonly id?: NodeId;
@@ -386,12 +415,15 @@ const probeTasks: ReadonlyArray<{
 }> = [
   { threadId: fullAccessThreadId, childThreadId: inspectorThreadId, role: "inspector" },
   { threadId: fullAccessThreadId, childThreadId: plannerThreadId, role: "planner" },
+  { threadId: fullAccessThreadId, childThreadId: coderThreadId, role: "implementation" },
+  { threadId: fullAccessThreadId, childThreadId: designerThreadId, role: "design" },
+  { threadId: fullAccessThreadId, childThreadId: reviewerThreadId, role: "review" },
   { threadId: plannerThreadId, id: inspectorTaskId, role: "inspector" },
   { threadId: plannerThreadId, id: coderTaskId, role: "implementation" },
 ];
 const probeShell = (threadId: ThreadId) => {
   const shell = liveThreadShell(threadId);
-  return threadId === plannerThreadId || threadId === inspectorThreadId
+  return delegatedChildIds.has(threadId)
     ? {
         ...shell,
         lineage: {
@@ -418,6 +450,27 @@ const LinkedProbeToolkit = Toolkit.make(
     ...probe,
     parameters: Schema.Struct({ action: Schema.Literals(["read", "append", "write", "clear"]) }),
   }),
+  Tool.make("ec_build_hint", {
+    ...probe,
+    parameters: Schema.Struct({
+      action: Schema.optionalKey(Schema.Literals(["check", "reserve", "release"])),
+    }),
+  }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  Tool.make("component_workbench", {
+    ...probe,
+    parameters: Schema.Struct({
+      kind: Schema.Literals(["html", "component"]),
+      html: Schema.optionalKey(Schema.String),
+      path: Schema.optionalKey(Schema.String),
+      checkParityPaths: Schema.optionalKey(Schema.Array(Schema.String)),
+    }),
+  }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  Tool.make("ec_verify_diff", {
+    ...probe,
+    parameters: Schema.Struct({
+      cwd: Schema.optionalKey(Schema.String),
+    }),
+  }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("task_status", {
     ...probe,
     parameters: Schema.Struct({ taskId: NodeId }),
@@ -443,6 +496,9 @@ const linkedProbeServer = McpHttpServer.toolkitRegistration(
     ec_ws_read: McpToolAccess.reads(ranHere),
     ec_ws_replace: McpToolAccess.writes(ranHere),
     ec_scratchpad: McpToolAccess.reads(ranHere),
+    ec_build_hint: McpToolAccess.readsAsCaller(ranHere),
+    component_workbench: McpToolAccess.readsAsCaller(ranHere),
+    ec_verify_diff: McpToolAccess.actsAsCaller(ranHere),
     task_status: McpToolAccess.reads(ranHere),
     ec_background_wait: McpToolAccess.reads(ranHere),
     reads: McpToolAccess.reads(ranHere),
@@ -498,6 +554,45 @@ it.effect.each([
   ["ec_scratchpad", plannerThreadId, { action: "append" }, "here"],
   ["ec_scratchpad", plannerThreadId, { action: "write" }, "capability_denied"],
   ["ec_scratchpad", plannerThreadId, { action: "clear" }, "capability_denied"],
+  ["ec_build_hint", plannerThreadId, {}, "here"],
+  ["ec_build_hint", plannerThreadId, { action: "check" }, "here"],
+  ["ec_build_hint", plannerThreadId, { action: "reserve" }, "capability_denied"],
+  ["ec_build_hint", plannerThreadId, { action: "release" }, "capability_denied"],
+  ["ec_build_hint", inspectorThreadId, { action: "check" }, "capability_denied"],
+  ["ec_build_hint", coderThreadId, { action: "reserve" }, "here"],
+  ["component_workbench", plannerThreadId, { kind: "html", html: "<p>ok</p>" }, "here"],
+  [
+    "component_workbench",
+    plannerThreadId,
+    { kind: "html", path: "mockup.html" },
+    "capability_denied",
+  ],
+  [
+    "component_workbench",
+    plannerThreadId,
+    { kind: "html", html: "<p>ok</p>", checkParityPaths: ["a.ts"] },
+    "capability_denied",
+  ],
+  [
+    "component_workbench",
+    plannerThreadId,
+    { kind: "component", path: "Button.tsx" },
+    "capability_denied",
+  ],
+  [
+    "component_workbench",
+    inspectorThreadId,
+    { kind: "html", html: "<p>ok</p>" },
+    "capability_denied",
+  ],
+  ["component_workbench", designerThreadId, { kind: "component", path: "Button.tsx" }, "here"],
+  ["component_workbench", coderThreadId, { kind: "component", path: "Button.tsx" }, "here"],
+  ["ec_verify_diff", inspectorThreadId, {}, "capability_denied"],
+  ["ec_verify_diff", plannerThreadId, {}, "capability_denied"],
+  ["ec_verify_diff", coderThreadId, {}, "here"],
+  ["ec_verify_diff", designerThreadId, {}, "here"],
+  ["ec_verify_diff", reviewerThreadId, {}, "here"],
+  ["ec_verify_diff", fullAccessThreadId, {}, "here"],
   ["task_status", plannerThreadId, { taskId: inspectorTaskId }, "here"],
   ["task_status", plannerThreadId, { taskId: coderTaskId }, "capability_denied"],
   ["task_status", plannerThreadId, { taskId: "task:another-thread" }, "capability_denied"],
@@ -523,6 +618,7 @@ it.effect.each([
   // The caller is checked here before anything goes.
   ["writes", readOnlyClient, { environmentId: box }, "capability_denied"],
   ["writes", ended, { environmentId: box }, "parent_not_active"],
+  ["ec_verify_diff", ended, {}, "parent_not_active"],
   ["writes", supervised, { environmentId: box }, "writes in environment-box"],
   ["writes_with_capability", readOnlyClient, { environmentId: box }, "capability_denied"],
   [

@@ -13,12 +13,36 @@ export interface ToolCallDiffTarget {
   readonly revision: string;
 }
 
+export interface TaskDiffPinTarget {
+  readonly checklistItemId: string;
+  readonly taskLabel: string;
+  readonly baseSha: string;
+  readonly files: ReadonlyArray<string>;
+  readonly root?: string | null;
+  readonly verifyCmd?: string | null;
+  readonly receiptId?: string | null;
+  readonly includeAllWorkspaceFiles?: boolean;
+}
+
+export interface TaskPinDiffSelection {
+  readonly kind: "task-pin";
+  readonly checklistItemId: string;
+  readonly taskLabel: string;
+  readonly baseSha: string;
+  readonly files: ReadonlyArray<string>;
+  readonly root: string | null;
+  readonly verifyCmd: string | null;
+  readonly receiptId: string | null;
+  readonly includeAllWorkspaceFiles: boolean;
+}
+
 export type DiffPanelSelection =
   | ({ kind: "tool-call" } & ToolCallDiffTarget)
   | { kind: "branch"; baseRef: string | null }
   | { kind: "unstaged" }
   | { kind: "commit"; sha: string; baseRef: string | null }
-  | { kind: "turn"; turnId: RunId; filePath: string | null; revealRequestId: number };
+  | { kind: "turn"; turnId: RunId; filePath: string | null; revealRequestId: number }
+  | TaskPinDiffSelection;
 
 const DEFAULT_SELECTION: DiffPanelSelection = { kind: "branch", baseRef: null };
 
@@ -30,6 +54,9 @@ interface DiffPanelStoreState {
   selectToolCall: (ref: ScopedThreadRef, target: ToolCallDiffTarget) => void;
   selectTurn: (ref: ScopedThreadRef, turnId: RunId, filePath?: string) => void;
   selectCommit: (ref: ScopedThreadRef, sha: string) => void;
+  selectTaskPin: (ref: ScopedThreadRef, pin: TaskDiffPinTarget) => void;
+  setTaskPinIncludeAllFiles: (ref: ScopedThreadRef, includeAllWorkspaceFiles: boolean) => void;
+  clearTaskPin: (ref: ScopedThreadRef) => void;
   reconcileTurnSelection: (ref: ScopedThreadRef, availableTurnIds: ReadonlyArray<RunId>) => void;
   removeThread: (ref: ScopedThreadRef) => void;
 }
@@ -37,6 +64,18 @@ interface DiffPanelStoreState {
 function normalizeBaseRef(baseRef: string | null): string | null {
   const normalized = baseRef?.trim();
   return normalized ? normalized : null;
+}
+
+function normalizeTaskPinFiles(files: ReadonlyArray<string>): ReadonlyArray<string> {
+  const seen = new Set<string>();
+  const normalized: Array<string> = [];
+  for (const file of files) {
+    const trimmed = file.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized;
 }
 
 function branchBaseRef(
@@ -123,6 +162,62 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
             branchBaseRefByThreadKey: { ...state.branchBaseRefByThreadKey, [threadKey]: baseRef },
           };
         }),
+      selectTaskPin: (ref, pin) =>
+        set((state) => {
+          const threadKey = scopedThreadKey(ref);
+          const previous = state.byThreadKey[threadKey];
+          const normalizedPin: TaskPinDiffSelection = {
+            kind: "task-pin",
+            checklistItemId: pin.checklistItemId.trim(),
+            taskLabel: pin.taskLabel.trim(),
+            baseSha: pin.baseSha.trim(),
+            files: normalizeTaskPinFiles(pin.files),
+            root: pin.root?.trim() || null,
+            verifyCmd: pin.verifyCmd?.trim() || null,
+            receiptId: pin.receiptId?.trim() || null,
+            includeAllWorkspaceFiles: pin.includeAllWorkspaceFiles ?? false,
+          };
+          return {
+            byThreadKey: {
+              ...state.byThreadKey,
+              [threadKey]: normalizedPin,
+            },
+            branchBaseRefByThreadKey:
+              previous?.kind === "branch" || previous?.kind === "commit"
+                ? { ...state.branchBaseRefByThreadKey, [threadKey]: previous.baseRef }
+                : state.branchBaseRefByThreadKey,
+          };
+        }),
+      setTaskPinIncludeAllFiles: (ref, includeAllWorkspaceFiles) =>
+        set((state) => {
+          const threadKey = scopedThreadKey(ref);
+          const previous = state.byThreadKey[threadKey];
+          if (
+            previous?.kind !== "task-pin" ||
+            previous.includeAllWorkspaceFiles === includeAllWorkspaceFiles
+          ) {
+            return state;
+          }
+          return {
+            byThreadKey: {
+              ...state.byThreadKey,
+              [threadKey]: {
+                ...previous,
+                includeAllWorkspaceFiles,
+              },
+            },
+          };
+        }),
+      clearTaskPin: (ref) =>
+        set((state) => {
+          const threadKey = scopedThreadKey(ref);
+          return {
+            byThreadKey: {
+              ...state.byThreadKey,
+              [threadKey]: { kind: "branch", baseRef: branchBaseRef(state, threadKey) },
+            },
+          };
+        }),
       reconcileTurnSelection: (ref, availableTurnIds) =>
         set((state) => {
           const threadKey = scopedThreadKey(ref);
@@ -178,6 +273,9 @@ interface DiffPanelSessionStoreState {
   // Null follows the diffIgnoreWhitespace setting until the panel toggle is used.
   ignoreWhitespace: boolean | null;
   setIgnoreWhitespace: (ignoreWhitespace: boolean) => void;
+  verifyRequestIdByThreadKey: Record<string, number>;
+  requestVerifyDiff: (ref: ScopedThreadRef) => void;
+  consumeVerifyRequest: (ref: ScopedThreadRef, requestId: number) => void;
 }
 
 // Session-only so folds and the whitespace toggle survive right-panel switches without
@@ -195,6 +293,26 @@ export const useDiffPanelSessionStore = create<DiffPanelSessionStoreState>()((se
     }),
   ignoreWhitespace: null,
   setIgnoreWhitespace: (ignoreWhitespace) => set({ ignoreWhitespace }),
+  verifyRequestIdByThreadKey: {},
+  requestVerifyDiff: (ref) =>
+    set((state) => {
+      const threadKey = scopedThreadKey(ref);
+      const nextRequestId = (state.verifyRequestIdByThreadKey[threadKey] ?? 0) + 1;
+      return {
+        verifyRequestIdByThreadKey: {
+          ...state.verifyRequestIdByThreadKey,
+          [threadKey]: nextRequestId,
+        },
+      };
+    }),
+  consumeVerifyRequest: (ref, requestId) =>
+    set((state) => {
+      const threadKey = scopedThreadKey(ref);
+      if (state.verifyRequestIdByThreadKey[threadKey] !== requestId) return state;
+      const { [threadKey]: _removed, ...verifyRequestIdByThreadKey } =
+        state.verifyRequestIdByThreadKey;
+      return { verifyRequestIdByThreadKey };
+    }),
 }));
 
 export function selectThreadDiffPanelSelection(

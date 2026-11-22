@@ -343,6 +343,19 @@ it.effect(
   },
 );
 
+it.effect("rejects accumulated export items whose escaped JSON exceeds 64 MiB", () => {
+  const text = "\u0000".repeat(3 * 1024 * 1024);
+  const rows = Array.from({ length: 4 }, (_, position) =>
+    itemRow(rootId, position, { type: "reasoning", text, streaming: false }),
+  );
+  const root = projection(rootId, { visibleTurnItems: rows });
+  return Effect.gen(function* () {
+    const service = yield* ConversationExport.ConversationExportService;
+    const error = yield* Effect.flip(service.exportThread(rootId));
+    expect(error).toEqual(new ConversationExport.ThreadExportTooLargeError({ threadId: rootId }));
+  }).pipe(Effect.provide(exportLayer([root])));
+});
+
 it.effect("resolves explicit delegated roles before model matches and skips ordinary runs", () => {
   const childId = ThreadId.make("role-child");
   const selection = { instanceId: ProviderInstanceId.make("codex"), model: "shared-model" };

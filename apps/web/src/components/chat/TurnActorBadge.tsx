@@ -57,7 +57,7 @@ export function TurnActorBadge(props: {
   if (!hasIcon && !roleLabel && !modelLabel && !effortLabel) return null;
 
   const isCompleted = tone === "completed";
-  const roleLayoutClassName = modelLabel ? "max-w-[min(9rem,55%)] shrink-0" : "min-w-0";
+  const roleLayoutClassName = modelLabel ? "max-w-[11rem] shrink-0" : "min-w-0";
   const roleClassName = cn(
     roleLayoutClassName,
     "truncate font-medium text-foreground/85",
@@ -76,7 +76,7 @@ export function TurnActorBadge(props: {
     <span
       data-turn-actor="true"
       className={cn(
-        "inline-flex min-w-0 shrink-0 max-w-[min(22rem,48cqw)] items-center gap-1.5",
+        "inline-flex min-w-0 shrink-0 max-w-[min(24rem,60cqw)] items-center gap-1.5",
         className,
       )}
     >

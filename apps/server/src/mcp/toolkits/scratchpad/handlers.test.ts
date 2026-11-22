@@ -11,7 +11,6 @@ import {
   ThreadId,
 } from "@egresscode/contracts";
 import {
-  DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
   MAX_TEAM_SCRATCHPAD_FILE_BYTES,
   serializeScratchpad,
   type ChecklistItem,
@@ -34,10 +33,22 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import {
+  findOverlappingTeamReservations,
+  listTeamCompletionReceipts,
+  listTeamReservations,
   mutateTeamScratchpad,
   readFullTeamScratchpad,
+  readTeamDelegatedTaskContext,
   readTeamScratchpad,
+  recordTeamCompletionReceipt,
+  recordTeamDelegatedTaskContext,
+  releaseTeamReservation,
+  releaseTeamReservationsByOwner,
+  releaseTeamThreadReservation,
+  reserveTeamFiles,
   TEAM_CHECKLIST_FILE_NAME,
+  TEAM_RECEIPTS_FILE_NAME,
+  TEAM_RESERVATIONS_FILE_NAME,
   TEAM_SCRATCHPAD_ROOT_DIR,
   TeamScratchpadMutationGate,
   TeamScratchpadMutationQueue,
@@ -456,22 +467,31 @@ it.effect(
             items: [],
           });
 
-          // Default read caps at 8 KiB preserving tail; maxBytes override returns up to 32 KiB.
-          const longNote = `HEAD-${"a".repeat(19_990)}-TAIL`;
-          yield* lastResult(toolkit.handle("ec_scratchpad", { action: "write", note: longNote }));
+          const mediumNote = "a".repeat(16_384);
+          yield* lastResult(toolkit.handle("ec_scratchpad", { action: "write", note: mediumNote }));
+          const mediumRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
+          expect(mediumRead?.truncated).toBe(false);
+
+          const longNote = `HEAD-${"a".repeat(39_990)}-TAIL`;
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "write",
+              note: longNote,
+              expectedRevision: mediumRead!.revision,
+            }),
+          );
           const defaultRead = yield* lastResult(
             toolkit.handle("ec_scratchpad", { action: "read" }),
           );
           expect(defaultRead?.truncated).toBe(true);
-          expect(Buffer.byteLength(defaultRead?.notes ?? "", "utf8")).toBe(
-            DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
-          );
+          expect(Buffer.byteLength(defaultRead?.notes ?? "", "utf8")).toBe(32_768);
           expect(defaultRead?.notes?.endsWith("-TAIL")).toBe(true);
 
-          const expandedRead = yield* lastResult(
-            toolkit.handle("ec_scratchpad", { action: "read", maxBytes: 32_768 }),
+          const smallerRead = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", maxBytes: 8_192 }),
           );
-          expect(expandedRead).toMatchObject({ notes: longNote, truncated: false });
+          expect(smallerRead?.truncated).toBe(true);
+          expect(Buffer.byteLength(smallerRead?.notes ?? "", "utf8")).toBe(8_192);
         }).pipe(Effect.provide(makeLayer(parentThreadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -2067,6 +2087,264 @@ it.effect(
             expect(checklistRead?.items).toHaveLength(1);
           }).pipe(Effect.provide(makeLayer(writableChildId, true)));
         }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "persists team file reservations with TTL pruning, owner/orchestrator release, completion receipts, and structured readTeamScratchpad entries",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-reservations-workspace-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-reservations-state-" }),
+          ),
+        );
+        const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+
+        const teamThreadId = ThreadId.make("thread-res-team");
+        const coderAThreadId = ThreadId.make("thread-res-coder-a");
+        const coderBThreadId = ThreadId.make("thread-res-coder-b");
+        const teamDir = path.join(
+          config.stateDir,
+          TEAM_SCRATCHPAD_ROOT_DIR,
+          teamScratchpadDirName(teamThreadId),
+        );
+        const reservationsPath = path.join(teamDir, TEAM_RESERVATIONS_FILE_NAME);
+        const receiptsPath = path.join(teamDir, TEAM_RECEIPTS_FILE_NAME);
+
+        const makeSubagent = (id: ThreadId): OrchestrationV2ThreadShell => ({
+          ...liveThreadShell(id),
+          title: `Worker ${id}`,
+          lineage: {
+            rootThreadId: teamThreadId,
+            parentThreadId: teamThreadId,
+            relationshipToParent: "subagent",
+            sideChat: false,
+          },
+        });
+
+        const makeLayer = makeCallerLayer(
+          {
+            [teamThreadId]: liveThreadShell(teamThreadId),
+            [coderAThreadId]: makeSubagent(coderAThreadId),
+            [coderBThreadId]: makeSubagent(coderBThreadId),
+          },
+          configLayer,
+        );
+
+        yield* pinClock;
+
+        yield* Effect.gen(function* () {
+          const scope = yield* teamScratchpadScope(teamThreadId);
+          expect(scope.reservationsPath).toBe(reservationsPath);
+          expect(scope.receiptsPath).toBe(receiptsPath);
+
+          const reservedA = yield* reserveTeamFiles(scope, {
+            ownerThreadId: coderAThreadId,
+            ownerLabel: "Coder A",
+            checklistItemId: "p3-4",
+            root: workspaceRoot,
+            files: [path.join(workspaceRoot, "src", "auth"), "src/shared.ts"],
+            mode: "block",
+            ttlMinutes: 10,
+          });
+          expect(reservedA.reservation.files).toEqual(["src/auth", "src/shared.ts"]);
+          expect(reservedA.reservation.mode).toBe("block");
+          expect(reservedA.overlaps).toEqual([]);
+
+          const reReservedA = yield* reserveTeamFiles(scope, {
+            ownerThreadId: coderAThreadId,
+            root: workspaceRoot,
+            files: ["src/auth", "src/shared.ts"],
+            mode: "block",
+            ttlMinutes: 10,
+          });
+          expect(reReservedA.reservation.id).toBe(reservedA.reservation.id);
+
+          const reservedB = yield* reserveTeamFiles(scope, {
+            ownerThreadId: coderBThreadId,
+            ownerLabel: "Coder B",
+            root: workspaceRoot,
+            files: ["src/auth/login.ts", "src/ui/button.tsx"],
+            mode: "warn",
+          });
+          expect(reservedB.overlaps).toHaveLength(1);
+          expect(reservedB.overlaps[0]?.reservation.id).toBe(reservedA.reservation.id);
+          expect(reservedB.overlaps[0]?.overlappingPaths).toEqual(["src/auth/login.ts"]);
+
+          const overlapsForB = yield* findOverlappingTeamReservations(scope, {
+            root: workspaceRoot,
+            files: ["src/auth/session.ts"],
+            excludeOwnerThreadId: coderBThreadId,
+          });
+          expect(overlapsForB.map((item) => item.reservation.id)).toEqual([
+            reservedA.reservation.id,
+          ]);
+
+          const siblingReleaseDenied = yield* expectMcpFailure(
+            releaseTeamReservation(scope, {
+              callerThreadId: coderBThreadId,
+              reservationId: reservedA.reservation.id,
+            }),
+          );
+          expect(siblingReleaseDenied.code).toBe("capability_denied");
+
+          const narrowedB = yield* releaseTeamReservation(scope, {
+            callerThreadId: coderBThreadId,
+            root: workspaceRoot,
+            files: ["src/auth/login.ts"],
+          });
+          expect(narrowedB.released).toBe(true);
+          expect(narrowedB.reservation?.files).toEqual(["src/ui/button.tsx"]);
+
+          yield* TestClock.adjust(Duration.minutes(11));
+          const afterExpiry = yield* listTeamReservations(scope);
+          expect(afterExpiry.map((item) => item.id)).toEqual([reservedB.reservation.id]);
+
+          const uiReleased = yield* releaseTeamThreadReservation({
+            threadId: coderAThreadId,
+            reservationId: reservedB.reservation.id,
+          });
+          expect(uiReleased.released).toBe(true);
+          expect(uiReleased.reservation?.releasedAt).not.toBeNull();
+          expect(yield* fs.exists(reservationsPath)).toBe(false);
+
+          const ownerReserve = yield* reserveTeamFiles(scope, {
+            ownerThreadId: coderAThreadId,
+            root: workspaceRoot,
+            files: ["src/worker.ts"],
+          });
+          expect(ownerReserve.reservation.mode).toBe("warn");
+          const byOwner = yield* releaseTeamReservationsByOwner(scope, coderAThreadId);
+          expect(byOwner.releasedCount).toBe(1);
+          expect(yield* listTeamReservations(scope)).toEqual([]);
+
+          const taskIdOne = NodeId.make("task:receipt-1");
+          const taskIdTwo = NodeId.make("task:receipt-2");
+          yield* recordTeamDelegatedTaskContext(scope, {
+            taskId: taskIdOne,
+            childThreadId: coderAThreadId,
+            checklistItemId: "p3-4",
+            ownerRole: "coder",
+            baseSha: "1111111111111111111111111111111111111111",
+            root: workspaceRoot,
+          });
+          expect(yield* readTeamDelegatedTaskContext(scope, taskIdOne)).toMatchObject({
+            taskId: taskIdOne,
+            checklistItemId: "p3-4",
+            baseSha: "1111111111111111111111111111111111111111",
+          });
+
+          yield* recordTeamCompletionReceipt(scope, {
+            id: "rcpt_1",
+            taskId: taskIdOne,
+            childThreadId: coderAThreadId,
+            checklistItemId: "p3-4",
+            ownerRole: "coder",
+            status: "partial",
+            baseSha: "1111111111111111111111111111111111111111",
+            headSha: "2222222222222222222222222222222222222222",
+            root: workspaceRoot,
+            files: ["src/worker.ts"],
+            additions: 12,
+            deletions: 3,
+            checks: [],
+            completedAt: isoAtOffsetMs(60_000),
+          });
+          yield* recordTeamCompletionReceipt(scope, {
+            id: "rcpt_2",
+            taskId: taskIdTwo,
+            childThreadId: coderBThreadId,
+            status: "passed",
+            baseSha: null,
+            headSha: null,
+            root: workspaceRoot,
+            files: ["src/ui/button.tsx"],
+            additions: 4,
+            deletions: 1,
+            checks: [
+              {
+                source: "test",
+                exitCode: 0,
+                errorCount: 0,
+                warningCount: 0,
+                summary: "vp test",
+              },
+            ],
+            completedAt: isoAtOffsetMs(120_000),
+          });
+          yield* recordTeamCompletionReceipt(scope, {
+            id: "rcpt_1_updated",
+            taskId: taskIdOne,
+            childThreadId: coderAThreadId,
+            checklistItemId: "p3-4",
+            ownerRole: "coder",
+            status: "passed",
+            baseSha: "1111111111111111111111111111111111111111",
+            headSha: "3333333333333333333333333333333333333333",
+            root: workspaceRoot,
+            files: ["src/worker.ts"],
+            additions: 14,
+            deletions: 3,
+            checks: [
+              {
+                source: "test",
+                exitCode: 0,
+                errorCount: 0,
+                warningCount: 0,
+                summary: "vp test",
+              },
+            ],
+            completedAt: isoAtOffsetMs(180_000),
+          });
+
+          const receipts = yield* listTeamCompletionReceipts(scope);
+          expect(receipts.map((item) => item.id)).toEqual(["rcpt_1_updated", "rcpt_2"]);
+
+          const toolkit = yield* ScratchpadToolkit;
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder A",
+              heading: "Handoff",
+              note: "Reservations verified.",
+            }),
+          );
+          yield* reserveTeamFiles(scope, {
+            ownerThreadId: coderAThreadId,
+            ownerLabel: "Coder A",
+            root: workspaceRoot,
+            files: ["src/final.ts"],
+            mode: "warn",
+          });
+
+          const panel = yield* readTeamScratchpad(coderBThreadId);
+          expect(panel.teamThreadId).toBe(teamThreadId);
+          expect(panel.exists).toBe(true);
+          expect(panel.entries).toEqual([
+            expect.objectContaining({
+              author: "Coder A",
+              heading: "Handoff",
+              structured: true,
+            }),
+          ]);
+          expect(panel.reservations).toHaveLength(1);
+          expect(panel.reservations[0]?.files).toEqual(["src/final.ts"]);
+          expect(panel.receipts?.map((item) => item.id)).toEqual(["rcpt_1_updated", "rcpt_2"]);
+
+          yield* fs.writeFileString(reservationsPath, "{corrupt json");
+          yield* fs.writeFileString(receiptsPath, "{corrupt json");
+          const recovered = yield* readTeamScratchpad(teamThreadId);
+          expect(recovered.reservations).toEqual([]);
+          expect(recovered.receipts).toEqual([]);
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

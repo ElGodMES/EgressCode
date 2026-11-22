@@ -500,7 +500,7 @@ function LiveActorThinkingRow({
                   showEffort={false}
                   tone="active"
                   includeTooltip={false}
-                  className="min-w-0 shrink-0 max-w-[min(22rem,48cqw)]"
+                  className="min-w-0 shrink-0 max-w-[min(24rem,60cqw)]"
                 />
                 <span aria-hidden="true" className="shrink-0 text-muted-foreground/60">
                   ·
@@ -669,7 +669,7 @@ function LiveActivityContent({
             <>
               <TurnActorBadge
                 actor={actor}
-                className="min-w-0 shrink-0 max-w-[min(22rem,48cqw)]"
+                className="min-w-0 shrink-0 max-w-[min(24rem,60cqw)]"
                 showIcon={false}
                 showEffort={false}
                 includeTooltip={false}

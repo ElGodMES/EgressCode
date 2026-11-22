@@ -3902,6 +3902,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getNativeChildWork: "orchestration.getNativeChildWork",
   stopWorkflow: "orchestration.stopWorkflow",
   forceStopThread: "orchestration.forceStopThread",
+  releaseReservation: "orchestration.releaseReservation",
   getTurnItem: "orchestration.getTurnItem",
   launchThread: "orchestration.launchThread",
   subscribeShell: "orchestration.subscribeShell",
@@ -4074,6 +4075,83 @@ export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
 export type OrchestrationV2ThreadScratchpadItem = typeof OrchestrationV2ThreadScratchpadItem.Type;
 
 /**
+ * A parsed notes entry carried alongside `notes` so clients can render authored,
+ * timestamped sections without re-parsing the joined Markdown payload.
+ */
+export const OrchestrationV2ScratchpadEntry = Schema.Struct({
+  text: Schema.String,
+  timestamp: Schema.optionalKey(Schema.String),
+  timestampMs: Schema.optionalKey(Schema.Number),
+  author: Schema.optionalKey(Schema.String),
+  heading: Schema.optionalKey(Schema.String),
+  structured: Schema.Boolean,
+});
+export type OrchestrationV2ScratchpadEntry = typeof OrchestrationV2ScratchpadEntry.Type;
+
+export const OrchestrationV2FileReservationMode = Schema.Literals(["warn", "block"]);
+export type OrchestrationV2FileReservationMode = typeof OrchestrationV2FileReservationMode.Type;
+
+/**
+ * A team's advisory file-scope reservation. `releasedAt` is null while it is held;
+ * `expiresAt` null means it ends only on release.
+ */
+export const OrchestrationV2FileReservation = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  teamThreadId: ThreadId,
+  ownerThreadId: ThreadId,
+  ownerLabel: Schema.optionalKey(Schema.String),
+  checklistItemId: Schema.optionalKey(Schema.String),
+  root: TrimmedNonEmptyString,
+  files: Schema.Array(TrimmedNonEmptyString),
+  mode: OrchestrationV2FileReservationMode,
+  createdAt: Schema.String,
+  expiresAt: Schema.NullOr(Schema.String),
+  releasedAt: Schema.NullOr(Schema.String),
+});
+export type OrchestrationV2FileReservation = typeof OrchestrationV2FileReservation.Type;
+
+export const CompletionReceiptCheckSource = Schema.Literals([
+  "typecheck",
+  "lint",
+  "test",
+  "cargo",
+  "verify_cmd",
+]);
+export type CompletionReceiptCheckSource = typeof CompletionReceiptCheckSource.Type;
+
+export const CompletionReceiptCheck = Schema.Struct({
+  source: CompletionReceiptCheckSource,
+  exitCode: Schema.Int,
+  durationMs: Schema.optionalKey(Schema.Number),
+  errorCount: Schema.Int,
+  warningCount: Schema.Int,
+  summary: Schema.optionalKey(Schema.String),
+});
+export type CompletionReceiptCheck = typeof CompletionReceiptCheck.Type;
+
+/**
+ * The durable verification snapshot a delegated run leaves on its team's scratchpad so
+ * Mission Control can pin and re-verify exactly the diff it produced.
+ */
+export const CompletionReceiptSummary = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  taskId: NodeId,
+  childThreadId: Schema.NullOr(ThreadId),
+  checklistItemId: Schema.optionalKey(Schema.String),
+  ownerRole: Schema.optionalKey(Schema.String),
+  baseSha: Schema.NullOr(TrimmedNonEmptyString),
+  headSha: Schema.NullOr(TrimmedNonEmptyString),
+  root: TrimmedNonEmptyString,
+  files: Schema.Array(TrimmedNonEmptyString),
+  additions: Schema.Int,
+  deletions: Schema.Int,
+  status: Schema.Literals(["passed", "failed", "partial"]),
+  checks: Schema.Array(CompletionReceiptCheck),
+  completedAt: Schema.String,
+});
+export type CompletionReceiptSummary = typeof CompletionReceiptSummary.Type;
+
+/**
  * The scratchpad notes and checklist rows of the thread's team, stored per
  * top-level thread in environment state. A subagent or delegated child
  * resolves to its parent's pair; an unknown thread reports `exists: false`.
@@ -4083,11 +4161,37 @@ export const OrchestrationV2ThreadScratchpad = Schema.Struct({
   exists: Schema.Boolean,
   notes: Schema.String,
   checklist: Schema.Array(OrchestrationV2ThreadScratchpadItem),
+  entries: Schema.optionalKey(Schema.Array(OrchestrationV2ScratchpadEntry)),
+  reservations: Schema.optionalKey(Schema.Array(OrchestrationV2FileReservation)),
+  receipts: Schema.optionalKey(Schema.Array(CompletionReceiptSummary)),
   truncated: Schema.optionalKey(Schema.Boolean),
   totalBytes: Schema.optionalKey(Schema.Number),
   nextCursor: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type OrchestrationV2ThreadScratchpad = typeof OrchestrationV2ThreadScratchpad.Type;
+
+export const OrchestrationV2ReleaseReservationInput = Schema.Struct({
+  threadId: ThreadId,
+  reservationId: TrimmedNonEmptyString,
+});
+export type OrchestrationV2ReleaseReservationInput =
+  typeof OrchestrationV2ReleaseReservationInput.Type;
+
+export const OrchestrationV2ReleaseReservationOutput = Schema.Struct({
+  released: Schema.Boolean,
+  reservation: Schema.NullOr(OrchestrationV2FileReservation),
+});
+export type OrchestrationV2ReleaseReservationOutput =
+  typeof OrchestrationV2ReleaseReservationOutput.Type;
+
+export class OrchestrationV2ReleaseReservationError extends Schema.TaggedError<OrchestrationV2ReleaseReservationError>()(
+  "OrchestrationV2ReleaseReservationError",
+  {
+    threadId: ThreadId,
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
 
 export const OrchestrationV2GetThreadTitlesInput = Schema.Struct({
   threadIds: Schema.Array(ThreadId),
@@ -4627,6 +4731,10 @@ export const OrchestrationV2RpcSchemas = {
   getThreadScratchpad: {
     input: OrchestrationV2GetThreadScratchpadInput,
     output: OrchestrationV2ThreadScratchpad,
+  },
+  releaseReservation: {
+    input: OrchestrationV2ReleaseReservationInput,
+    output: OrchestrationV2ReleaseReservationOutput,
   },
   getThreadTitles: {
     input: OrchestrationV2GetThreadTitlesInput,

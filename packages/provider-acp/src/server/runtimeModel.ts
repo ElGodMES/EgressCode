@@ -819,6 +819,10 @@ function canonicalItemTypeFromAcpToolKind(kind: string | undefined): ToolLifecyc
   }
 }
 
+function isGenericToolCallPlaceholderTitle(value: string | undefined): boolean {
+  return value !== undefined && /^(?:tool|running tool|tool call|terminal)$/i.test(value.trim());
+}
+
 function makeToolCallState(
   input: {
     readonly toolCallId: string;
@@ -845,10 +849,7 @@ function makeToolCallState(
   const command = extractToolCallCommand(input.rawInput, title, kind);
   const extractedContent = extractTextContentFromToolCallContent(input.content);
   const textContent = extractedContent.text;
-  const normalizedTitle =
-    title && title.toLowerCase() !== "terminal" && title.toLowerCase() !== "tool call"
-      ? title
-      : undefined;
+  const normalizedTitle = isGenericToolCallPlaceholderTitle(title) ? undefined : title;
   const data: Record<string, unknown> = { toolCallId };
   // ACP v2 clears a field set to null; mergeToolCallState consumes these markers.
   const clearable = {
@@ -951,7 +952,20 @@ export function mergeToolCallState(
 ): AcpToolCallState {
   const nextKind = next.kind ?? (typeof next.data.kind === "string" ? next.data.kind : undefined);
   const kind = next.data.kind === null ? nextKind : (nextKind ?? previous?.kind);
-  const title = next.data.title === null ? next.title : (next.title ?? previous?.title);
+  const previousRawTitle =
+    typeof previous?.data.title === "string" ? previous.data.title : undefined;
+  const nextRawTitle = typeof next.data.title === "string" ? next.data.title : next.title;
+  const preserveTitle =
+    next.data.title !== null &&
+    isGenericToolCallPlaceholderTitle(nextRawTitle) &&
+    [previousRawTitle, previous?.title].some(
+      (title) => title !== undefined && !isGenericToolCallPlaceholderTitle(title),
+    );
+  const title = preserveTitle
+    ? (previous?.title ?? previousRawTitle)
+    : next.data.title === null
+      ? next.title
+      : (next.title ?? previous?.title);
   const status = next.data.status === null ? next.status : (next.status ?? previous?.status);
   const command = next.command ?? previous?.command;
   const detail = next.detail ?? previous?.detail;
@@ -963,7 +977,7 @@ export function mergeToolCallState(
     ...(status ? { status } : {}),
     ...(command ? { command } : {}),
     ...(detail ? { detail } : {}),
-    data,
+    data: preserveTitle ? { ...data, title: previous?.data.title } : data,
   };
 }
 
@@ -1141,11 +1155,14 @@ export function extractMcpToolCallIdentity(
   const rawInput = isRecord(toolCall.data.rawInput) ? toolCall.data.rawInput : undefined;
   const meta = isRecord(toolCall.data.meta) ? toolCall.data.meta : undefined;
   const rawName = normalizeMcpText(toolCall.data.name ?? meta?.toolName, 512);
-  const wrapper = unwrapMcpWrapperToolCall({
-    toolName: rawName,
-    title: normalizeMcpText(toolCall.data.title, 512) ?? toolCall.title,
-    args: rawInput,
-  });
+  const wrapper =
+    rawInput?.ServerName !== undefined || rawInput?.ToolName !== undefined
+      ? unwrapMcpWrapperToolCall({
+          toolName: rawName,
+          title: normalizeMcpText(toolCall.data.title, 512) ?? toolCall.title,
+          args: rawInput,
+        })
+      : undefined;
   if (wrapper) {
     const { serverName, toolName, argumentsRecord } = wrapper;
     const isEc = isEcMcpServerName(serverName);
@@ -1241,7 +1258,7 @@ export function extractMcpToolCallIdentity(
     ...(!rawName?.includes(".") ? [toolCall.data.title, toolCall.title] : []),
   ].filter((value): value is string => typeof value === "string");
   for (const candidate of candidates) {
-    const trimmed = candidate.trim();
+    const trimmed = candidate.trim().replace(/^Running\s+/i, "");
     const qualified = parseMcpQualifiedToolName(
       normalizeT3McpToolLabel(trimmed.replace(/:\s*\{[\s\S]*$/u, "")),
     );

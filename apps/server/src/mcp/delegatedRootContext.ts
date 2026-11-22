@@ -25,6 +25,7 @@ export const DELEGATED_ROOT_TRUNCATION_MARKER =
   "[...truncated; read remaining lines via ec_ws_read if needed]";
 
 const SKILLS_SECTION_MAX_BYTES = 3_072;
+const SKILL_EXCERPT_MIN_SCORE = 30;
 const DEFAULT_MAX_CACHED_ROOTS = 16;
 const SKILL_DESCRIPTION_MAX_CHARS = 320;
 const SINGLE_LESSON_MAX_BYTES = 1_536;
@@ -926,7 +927,7 @@ function buildLessonsSection(
 
   const totalCount = lessons.length;
   const headerFor = (shownCount: number) =>
-    `### Lessons (.agents/lessons.md, showing ${shownCount} of ${totalCount} lessons)`;
+    `### Lessons (.agents/lessons.md, showing ${shownCount} top-ranked of ${totalCount} total)`;
 
   const keptLines: Array<string> = [];
   for (const candidate of ranked) {
@@ -975,7 +976,7 @@ function buildSkillsSection(
       skill,
       score: scoreSkillAgainstTask(skill, task, taskStems),
     }))
-    .filter((entry) => entry.score > 0 && entry.skill.body.length > 0)
+    .filter((entry) => entry.score >= SKILL_EXCERPT_MIN_SCORE && entry.skill.body.length > 0)
     .toSorted((left, right) => right.score - left.score);
 
   for (const { skill } of matchedSkills) {

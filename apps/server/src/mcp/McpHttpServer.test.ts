@@ -9,6 +9,7 @@ import {
   DeviceId,
   DeviceOperationError,
   EnvironmentId,
+  type OrchestrationV2Subagent,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   PreviewTabId,
@@ -73,6 +74,7 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
+import { taskPrompt } from "./delegatedTaskModes.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
@@ -1382,6 +1384,7 @@ it.effect("admits provider and OAuth client credentials and points only clients 
         ),
       ).pipe(
         Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(
           Layer.mock(McpSessionRegistry.McpSessionRegistry)({
             resolve: (token) =>
@@ -2106,7 +2109,7 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("lists optional tools to a deferring client only after tool_search loads them", () =>
+it.effect("lists tools by delegated role and deferred exposure", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const scopeFor = (token: string): McpInvocationContext.McpThreadInvocationScope => ({
@@ -2124,8 +2127,61 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       const scopes = new Map([
         ["deferringToken", scopeFor("deferringToken")],
         ["otherToken", scopeFor("otherToken")],
+        ["inspectorToken", scopeFor("inspectorToken")],
+        ["plannerToken", scopeFor("plannerToken")],
+        ["unknownRoleToken", scopeFor("unknownRoleToken")],
       ]);
-      const tool = (name: string, description: string) =>
+      const parentId = ThreadId.make("thread-parent");
+      const delegatedRoles = {
+        "thread-inspectorToken": "inspector",
+        "thread-plannerToken": "planner",
+      } as const;
+      const lineageReads: ThreadId[] = [];
+      const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+        getThreadRecords: (id, _fields, filter) =>
+          Effect.sync(() => {
+            lineageReads.push(id);
+            const shell = McpToolAccessTestkit.liveThreadShell(id);
+            const delegated = Object.hasOwn(delegatedRoles, id) || id === "thread-unknownRoleToken";
+            const projection = McpToolAccessTestkit.idleThreadProjection(
+              delegated
+                ? {
+                    ...shell,
+                    lineage: {
+                      rootThreadId: parentId,
+                      parentThreadId: parentId,
+                      relationshipToParent: "subagent",
+                    },
+                  }
+                : shell,
+            );
+            return {
+              ...projection,
+              subagents: Object.entries(delegatedRoles).flatMap(([child, role]) =>
+                id === parentId && filter?.subagentChildThreadIds?.includes(ThreadId.make(child))
+                  ? [
+                      {
+                        childThreadId: ThreadId.make(child),
+                        prompt: taskPrompt({ role, task: "Survey the workspace." }),
+                      } as OrchestrationV2Subagent,
+                    ]
+                  : [],
+              ),
+            };
+          }),
+      });
+      const inspectorTools = [
+        "ec_lesson_read",
+        "ec_lesson_search",
+        "ec_scratchpad",
+        "ec_ws_map",
+        "ec_ws_read",
+        "ec_ws_recent",
+        "ec_ws_search",
+        "ec_ws_symbols",
+      ];
+      const tool = <Name extends string>(name: Name, description = name as string) =>
         Tool.make(name, {
           description,
           success: Schema.Struct({}),
@@ -2133,6 +2189,17 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           failureMode: "return",
         });
       const OptionalToolkit = Toolkit.make(
+        tool("ec_lesson_read"),
+        tool("ec_lesson_search"),
+        tool("ec_scratchpad"),
+        tool("ec_ws_map"),
+        tool("ec_ws_read"),
+        tool("ec_ws_recent"),
+        tool("ec_ws_search"),
+        tool("ec_ws_symbols"),
+        tool("ec_thread_read"),
+        tool("ec_build_hint", "Checks workspace build hints."),
+        tool("component_workbench", "Renders an inline HTML workbench."),
         tool("delegate_task", "Delegates a task."),
         tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
@@ -2143,6 +2210,17 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           McpHttpServer.toolkitRegistration(
             OptionalToolkit,
             McpToolAccess.toLayer(OptionalToolkit, {
+              ec_lesson_read: reads,
+              ec_lesson_search: reads,
+              ec_scratchpad: reads,
+              ec_ws_map: reads,
+              ec_ws_read: reads,
+              ec_ws_recent: reads,
+              ec_ws_search: reads,
+              ec_ws_symbols: reads,
+              ec_thread_read: reads,
+              ec_build_hint: reads,
+              component_workbench: reads,
               delegate_task: reads,
               preview_open: reads,
               schedule_task: reads,
@@ -2152,10 +2230,24 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         ),
       ).pipe(
         Layer.provide(ServerSettings.layerTest()),
-        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(threadsLayer),
         Layer.provide(
           Layer.mock(McpSessionRegistry.McpSessionRegistry)({
             resolve: (token) => Effect.succeed(scopes.get(token)),
+          }),
+        ),
+        Layer.provide(
+          Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+            authenticate: (request) =>
+              Effect.succeed(
+                request.headers.authorization === "Bearer outsideToken"
+                  ? {
+                      ...scopeFor("outsideToken"),
+                      thread: undefined,
+                      client: { sessionId: "outside", label: "Outside client", access: "auto" },
+                    }
+                  : undefined,
+              ),
           }),
         ),
       );
@@ -2218,16 +2310,57 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
 
       const deferring = yield* session("deferringToken", true);
       const other = yield* session("otherToken", false);
-      expect(yield* deferring.listed).toEqual(["delegate_task", "tool_search"]);
-      expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
+      const plannerDeferred = [
+        "delegate_task",
+        "ec_build_hint",
+        ...inspectorTools,
+        "tool_search",
+      ].sort();
+      const plannerEager = [
+        "component_workbench",
+        "delegate_task",
+        "ec_build_hint",
+        ...inspectorTools,
+        "ec_thread_read",
+      ].sort();
+      const fullEager = [...plannerEager, "preview_open", "schedule_task"].sort();
+      expect(yield* deferring.listed).toEqual(plannerDeferred);
+      expect(yield* other.listed).toEqual(fullEager);
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).structuredContent).toEqual({});
 
       expect(
         (yield* deferring.call("tool_search", { query: "browser" })).structuredContent,
       ).toEqual({ tools: [{ name: "preview_open", description: "Opens a browser preview." }] });
-      expect(yield* deferring.listed).toEqual(["delegate_task", "preview_open", "tool_search"]);
-      expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
+      expect(yield* deferring.listed).toEqual([...plannerDeferred, "preview_open"].sort());
+      expect(yield* other.listed).toEqual(fullEager);
+
+      for (const deferred of [false, true]) {
+        const inspector = yield* session("inspectorToken", deferred);
+        const readsBeforeList = lineageReads.length;
+        expect(yield* inspector.listed).toEqual(inspectorTools);
+        expect(lineageReads.slice(readsBeforeList)).toEqual([
+          ThreadId.make("thread-inspectorToken"),
+          parentId,
+        ]);
+        expect(yield* inspector.call("schedule_task", {})).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+        });
+        const planner = yield* session("plannerToken", deferred);
+        expect(yield* planner.listed).toEqual(deferred ? plannerDeferred : plannerEager);
+        if (deferred) {
+          yield* planner.call("tool_search", { query: "workbench" });
+          expect(yield* planner.listed).toEqual([...plannerDeferred, "component_workbench"].sort());
+          yield* planner.call("tool_search", { query: "browser" });
+          expect(yield* planner.listed).toEqual([...plannerDeferred, "component_workbench"].sort());
+        }
+        const outside = yield* session("outsideToken", deferred);
+        expect(yield* outside.listed).toEqual(fullEager);
+      }
+
+      const unresolved = yield* session("unknownRoleToken", false);
+      expect(yield* unresolved.listed).toEqual(inspectorTools);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -2254,6 +2387,10 @@ const makeWorkspaceSupportLayer = (input: {
   readonly threadProjects: Readonly<Record<string, ProjectId>>;
   readonly getProjectById?: ProjectService.ProjectService["Service"]["getById"];
 }) => {
+  const threadShell = (id: ThreadId) => ({
+    ...McpToolAccessTestkit.liveThreadShell(id),
+    projectId: input.threadProjects[id] ?? ProjectId.make("project-ws-default"),
+  });
   const layerWorkspaceEntries = Layer.mock(WorkspaceEntries.WorkspaceEntries)({
     searchContents: (searchInput) =>
       Effect.fail(
@@ -2292,11 +2429,9 @@ const makeWorkspaceSupportLayer = (input: {
       }),
     ),
     Layer.mock(ThreadManagementService.ThreadManagementService)({
-      getThreadShell: (id) =>
-        Effect.succeed({
-          ...McpToolAccessTestkit.liveThreadShell(id),
-          projectId: input.threadProjects[id] ?? ProjectId.make("project-ws-default"),
-        }),
+      getThreadShell: (id) => Effect.succeed(threadShell(id)),
+      getThreadRecords: (id) =>
+        Effect.succeed(McpToolAccessTestkit.idleThreadProjection(threadShell(id))),
       getProjectThreadRecords: () =>
         Effect.succeed({
           thread: null,

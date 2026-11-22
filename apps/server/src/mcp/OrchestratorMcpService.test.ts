@@ -73,7 +73,15 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  listTeamReservations,
+  mutateTeamChecklist,
+  readTeamScratchpad,
+  reserveTeamFiles,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
@@ -2596,14 +2604,14 @@ describe("OrchestratorMcpService provider resolution", () => {
             "- browser-check (.agents/skills/browser-check/SKILL.md): Run browser preview snapshot assertions.",
           );
           assert.include(workerPrompt, "Always call preview_status before preview_open.");
-          assert.include(workerPrompt, "showing 1 of 2 lessons");
+          assert.include(workerPrompt, "showing 1 top-ranked of 2 total");
           assert.include(workerPrompt, "resolveMaxWaitTimeoutMs");
           assert.notInclude(workerPrompt, "MetroClient.ts");
 
           const inspectorPrompt = requests[1]!.task;
           assert.isTrue(inspectorPrompt.startsWith(LEAF_INSPECTOR_PROMPT_MARKER));
           assert.isTrue(isLeafInspectorPrompt(inspectorPrompt));
-          assert.include(inspectorPrompt, 'ec_scratchpad (action: "read" only)');
+          assert.include(inspectorPrompt, 'ec_scratchpad with action: "read" only');
           assert.include(inspectorPrompt, PREINJECTED_ROOT_CONTEXT_GUIDANCE);
           assert.include(inspectorPrompt, `<preinjected_workspace_context root="${primaryRoot}">`);
           assert.include(inspectorPrompt, "# Primary Workspace Instructions");
@@ -2612,7 +2620,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             "- browser-check (.agents/skills/browser-check/SKILL.md): Run browser preview snapshot assertions.",
           );
           assert.notInclude(inspectorPrompt, "Always call preview_status before preview_open.");
-          assert.include(inspectorPrompt, "showing 1 of 2 lessons");
+          assert.include(inspectorPrompt, "showing 1 top-ranked of 2 total");
           assert.include(inspectorPrompt, "resolveMaxWaitTimeoutMs");
           assert.notInclude(inspectorPrompt, "MetroClient.ts");
 
@@ -6288,5 +6296,838 @@ describe("OrchestratorMcpService thread stop", () => {
         assert.deepEqual(yield* interruptMessages(childThreadId), [stop.message]);
       }).pipe(Effect.provide(layerTest));
     }),
+  );
+});
+
+describe("OrchestratorMcpService reservations and completion receipts", () => {
+  const parentThreadId = ThreadId.make("thread:mcp-receipts-parent");
+  const childThreadId = ThreadId.make("thread:mcp-receipts-child");
+  const siblingThreadId = ThreadId.make("thread:mcp-receipts-sibling");
+  const parentRunId = RunId.make("run:mcp-receipts-parent");
+  const childRunId = RunId.make("run:mcp-receipts-child");
+  const parentNodeId = NodeId.make("node:mcp-receipts-root");
+  const projectId = ProjectId.make("project:mcp-receipts");
+  const codexInstanceId = ProviderInstanceId.make("codex");
+
+  const scope: McpInvocationScope = {
+    environmentId: EnvironmentId.make("environment:mcp-receipts"),
+    requestNamespace: "provider-session:mcp-receipts",
+    thread: {
+      threadId: parentThreadId,
+      providerSessionId: "provider-session:mcp-receipts",
+      providerInstanceId: codexInstanceId,
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  };
+
+  const readyCodexProvider = (): ServerProvider => ({
+    instanceId: codexInstanceId,
+    driver: ProviderDriverKind.make("codex"),
+    enabled: true,
+    installed: true,
+    version: "test",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-09-13T00:00:00.000Z",
+    models: [{ slug: "gpt-5.4", name: "gpt-5.4", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+  });
+
+  const singleCodexAdapterLayer = () =>
+    Layer.succeed(
+      ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+      ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+        list: () => Effect.succeed([codexInstanceId]),
+        get: (instanceId) =>
+          instanceId === codexInstanceId
+            ? Effect.succeed({
+                instanceId,
+              } as unknown as ProviderAdapter.ProviderAdapterV2["Service"])
+            : Effect.fail(
+                new ProviderAdapterRegistry.ProviderAdapterRegistryLookupError({ instanceId }),
+              ),
+      }),
+    );
+
+  const makeParentProjection = (
+    subagents: ReadonlyArray<unknown>,
+    worktreePath: string | null = null,
+  ): OrchestrationV2ThreadProjection =>
+    ({
+      thread: {
+        id: parentThreadId,
+        projectId,
+        title: "MCP parent",
+        worktreePath,
+        lineage: { rootThreadId: parentThreadId, parentThreadId: null, relationshipToParent: null },
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      },
+      runs: [
+        {
+          id: parentRunId,
+          ordinal: 1,
+          status: "running",
+          rootNodeId: parentNodeId,
+          providerInstanceId: codexInstanceId,
+          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+        },
+      ],
+      contextTransfers: [],
+      subagents: (
+        subagents as ReadonlyArray<Partial<OrchestrationV2ThreadProjection["subagents"][number]>>
+      ).map((task) => ({ prompt: "", ...task })),
+    }) as unknown as OrchestrationV2ThreadProjection;
+
+  it.effect(
+    "captures shared baseSha, auto-releases child reservations on settlement, and persists a linked completion receipt",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-receipt-shared-",
+          });
+          yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, "src", "newFile.ts"),
+            "export const one = 1;\nexport const two = 2;\n",
+          );
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-receipt-state-" }),
+            ),
+          );
+
+          const baseSha = "1111111111111111111111111111111111111111";
+          const headSha = "2222222222222222222222222222222222222222";
+          const settledRef = yield* Ref.make(false);
+          const recordedTaskRef = yield* Ref.make<{
+            readonly id: NodeId;
+            readonly prompt: string;
+          } | null>(null);
+
+          const parentShell = {
+            ...liveThreadShell(parentThreadId),
+            projectId,
+            worktreePath: workspaceRoot,
+          };
+          const makeChildShell = (id: ThreadId) => ({
+            ...liveThreadShell(id),
+            projectId,
+            worktreePath: workspaceRoot,
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent" as const,
+            },
+          });
+          const shells: Record<string, OrchestrationV2ThreadShell> = {
+            [parentThreadId]: parentShell,
+            [childThreadId]: makeChildShell(childThreadId),
+            [siblingThreadId]: makeChildShell(siblingThreadId),
+          };
+
+          const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)(
+            {
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (id) => Effect.succeed(shells[id] ?? null),
+              getThreadRecords: (threadId) =>
+                Effect.all([Ref.get(recordedTaskRef), Ref.get(settledRef)]).pipe(
+                  Effect.map(([recordedTask, isSettled]) => {
+                    if (threadId === parentThreadId) {
+                      const subagents = [
+                        ...(recordedTask === null
+                          ? []
+                          : [
+                              {
+                                id: recordedTask.id,
+                                threadId: parentThreadId,
+                                runId: parentRunId,
+                                parentNodeId,
+                                origin: "app_owned" as const,
+                                childThreadId,
+                                providerInstanceId: codexInstanceId,
+                                driver: "codex",
+                                model: "gpt-5.4",
+                                prompt: recordedTask.prompt,
+                                status: isSettled ? ("completed" as const) : ("running" as const),
+                                result: isSettled ? "Implemented feature and ran tests." : null,
+                                completionDelivery: isSettled
+                                  ? { state: "acknowledged" as const }
+                                  : undefined,
+                              },
+                            ]),
+                        {
+                          id: NodeId.make("node:mcp-receipts-sibling"),
+                          threadId: parentThreadId,
+                          origin: "app_owned" as const,
+                          childThreadId: siblingThreadId,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: taskPrompt({ role: "implementation", task: "Sibling work" }),
+                          status: "running" as const,
+                          result: null,
+                        },
+                      ];
+                      return makeParentProjection(subagents, workspaceRoot);
+                    }
+                    return {
+                      thread: {
+                        id: childThreadId,
+                        projectId,
+                        title: "Child",
+                        worktreePath: workspaceRoot,
+                        lineage: {
+                          rootThreadId: parentThreadId,
+                          parentThreadId,
+                          relationshipToParent: "subagent",
+                        },
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        runtimeMode: "full-access",
+                        interactionMode: "default",
+                      },
+                      runs: [
+                        {
+                          id: childRunId,
+                          ordinal: 1,
+                          delegatedTaskId: recordedTask?.id,
+                          status: isSettled ? "completed" : "running",
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          requestedAt: DateTime.makeUnsafe(100),
+                          startedAt: DateTime.makeUnsafe(100),
+                          completedAt: isSettled ? DateTime.makeUnsafe(250) : null,
+                        },
+                      ],
+                      contextTransfers: [],
+                      messages: [],
+                      subagents: [],
+                      providerThreads: [],
+                      providerTurns: [],
+                      nodes: [],
+                      runtimeRequests: [],
+                      turnItems: isSettled
+                        ? [
+                            {
+                              id: "turn-item:test-cmd",
+                              type: "command_execution",
+                              status: "completed",
+                              input: "vp test run src/feature.test.ts",
+                              output: "Test Files  1 passed (1)\nTests  3 passed (3)\n",
+                              exitCode: 0,
+                              startedAt: DateTime.makeUnsafe(120),
+                              completedAt: DateTime.makeUnsafe(220),
+                            },
+                            {
+                              id: "turn-item:custom-verify",
+                              type: "command_execution",
+                              status: "completed",
+                              input: "node scripts/custom-verify.mjs",
+                              output: "OK\n",
+                              exitCode: 0,
+                              startedAt: DateTime.makeUnsafe(225),
+                              completedAt: DateTime.makeUnsafe(245),
+                            },
+                          ]
+                        : [],
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }),
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const id = NodeId.make("node:mcp-receipts-task-1");
+                    yield* Ref.set(recordedTaskRef, { id, prompt: command.task });
+                    return {
+                      sequence: 1,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id,
+                              threadId: parentThreadId,
+                              origin: "app_owned",
+                              childThreadId,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              status: "running",
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 2, storedEvents: [] } as never;
+                }),
+            },
+          );
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            threadManagementLayer,
+            ServerSettings.layerTest({
+              agentRoleAssignments: {
+                coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (requestedId) =>
+                Effect.succeed(
+                  requestedId === projectId
+                    ? Option.some({
+                        id: projectId,
+                        title: "Receipt Project",
+                        workspaceRoot,
+                      } as Project)
+                    : Option.none(),
+                ),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () =>
+                Ref.get(settledRef).pipe(
+                  Effect.map((isSettled) => ({ commitSha: isSettled ? headSha : baseSha })),
+                ),
+              execute: (input) =>
+                Effect.succeed({
+                  exitCode: 0,
+                  stdout: input.args.includes("--numstat")
+                    ? "14\t3\tsrc/feature.ts\n"
+                    : input.args.includes("ls-files")
+                      ? "src/newFile.ts\n"
+                      : "",
+                  stderr: "",
+                } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [
+                {
+                  id: "item-feature",
+                  text: "Implement feature",
+                  status: "in_progress",
+                  verifyCmd: "node scripts/custom-verify.mjs",
+                },
+              ],
+            });
+
+            yield* reserveTeamFiles(scratchpadScope, {
+              ownerThreadId: childThreadId,
+              ownerLabel: "Coder",
+              checklistItemId: "item-feature",
+              root: workspaceRoot,
+              files: ["src/feature.ts"],
+              mode: "block",
+            });
+            yield* reserveTeamFiles(scratchpadScope, {
+              ownerThreadId: siblingThreadId,
+              ownerLabel: "Sibling",
+              root: workspaceRoot,
+              files: ["src/sibling.ts"],
+              mode: "warn",
+            });
+
+            const delegated = yield* service.delegateTask(scope, {
+              role: "implementation",
+              checklistItemId: "item-feature",
+              task: "Implement src/feature.ts and verify.",
+              mode: "async",
+              clientRequestId: "delegate-shared-receipt",
+            });
+            assert.equal(delegated.status, "running");
+            assert.equal(delegated.baseSha, baseSha);
+            assert.isUndefined(delegated.receipt);
+            assert.equal((yield* listTeamReservations(scratchpadScope)).length, 2);
+
+            yield* Ref.set(settledRef, true);
+            const settled = yield* service.taskStatus(scope, delegated.taskId);
+            assert.equal(settled.status, "completed");
+            assert.equal(settled.baseSha, baseSha);
+            assert.isDefined(settled.receipt);
+            assert.equal(settled.receipt?.taskId, delegated.taskId);
+            assert.equal(settled.receipt?.childThreadId, childThreadId);
+            assert.equal(settled.receipt?.checklistItemId, "item-feature");
+            assert.equal(settled.receipt?.ownerRole, "coder");
+            assert.equal(settled.receipt?.baseSha, baseSha);
+            assert.equal(settled.receipt?.headSha, headSha);
+            assert.deepEqual(settled.receipt?.files, ["src/feature.ts", "src/newFile.ts"]);
+            assert.equal(settled.receipt?.additions, 16);
+            assert.equal(settled.receipt?.deletions, 3);
+            assert.equal(settled.receipt?.status, "passed");
+            assert.deepEqual(
+              settled.receipt?.checks.map((check) => ({
+                source: check.source,
+                exitCode: check.exitCode,
+                errorCount: check.errorCount,
+              })),
+              [
+                { source: "test", exitCode: 0, errorCount: 0 },
+                { source: "verify_cmd", exitCode: 0, errorCount: 0 },
+              ],
+            );
+
+            const remainingReservations = yield* listTeamReservations(scratchpadScope);
+            assert.equal(remainingReservations.length, 1);
+            assert.equal(remainingReservations[0]?.ownerThreadId, siblingThreadId);
+
+            const teamPage = yield* readTeamScratchpad(parentThreadId);
+            assert.equal(teamPage.receipts?.length, 1);
+            assert.equal(teamPage.receipts?.[0]?.id, settled.receipt?.id);
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "captures baseSha for worktree isolation and degrades to null when shared root is not a git repository",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const gitRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-receipt-git-" });
+          const nonGitRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-receipt-nongit-" });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-receipt-worktree-state-" }),
+            ),
+          );
+
+          const worktreeBaseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+          const currentRootRef = yield* Ref.make(gitRoot);
+          const nonGitSettledRef = yield* Ref.make(false);
+          const tasksRef = yield* Ref.make<
+            ReadonlyArray<{
+              readonly id: NodeId;
+              readonly childThreadId: ThreadId;
+              readonly prompt: string;
+            }>
+          >([]);
+
+          const worktreeChildId = ThreadId.make("thread:mcp-receipts-wt-child");
+          const nonGitChildId = ThreadId.make("thread:mcp-receipts-nongit-child");
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (id) =>
+                Ref.get(currentRootRef).pipe(
+                  Effect.map((root) =>
+                    id === parentThreadId
+                      ? { ...liveThreadShell(parentThreadId), projectId, worktreePath: null }
+                      : {
+                          ...liveThreadShell(id),
+                          projectId,
+                          worktreePath: root,
+                          lineage: {
+                            rootThreadId: parentThreadId,
+                            parentThreadId,
+                            relationshipToParent: "subagent" as const,
+                          },
+                        },
+                  ),
+                ),
+              getThreadRecords: (threadId) =>
+                Effect.all([
+                  Ref.get(tasksRef),
+                  Ref.get(currentRootRef),
+                  Ref.get(nonGitSettledRef),
+                ]).pipe(
+                  Effect.map(([tasks, root, nonGitSettled]) => {
+                    if (threadId === parentThreadId) {
+                      return makeParentProjection(
+                        tasks.map((entry) => ({
+                          id: entry.id,
+                          threadId: parentThreadId,
+                          runId: parentRunId,
+                          parentNodeId,
+                          origin: "app_owned" as const,
+                          childThreadId: entry.childThreadId,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: entry.prompt,
+                          status:
+                            entry.childThreadId === nonGitChildId && nonGitSettled
+                              ? ("completed" as const)
+                              : ("running" as const),
+                          result:
+                            entry.childThreadId === nonGitChildId && nonGitSettled ? "done" : null,
+                          completionDelivery:
+                            entry.childThreadId === nonGitChildId && nonGitSettled
+                              ? { state: "acknowledged" as const }
+                              : undefined,
+                        })),
+                        null,
+                      );
+                    }
+                    const isSettledNonGit = threadId === nonGitChildId && nonGitSettled;
+                    return {
+                      thread: {
+                        id: threadId,
+                        projectId,
+                        title: "Child",
+                        worktreePath: root,
+                        lineage: {
+                          rootThreadId: parentThreadId,
+                          parentThreadId,
+                          relationshipToParent: "subagent",
+                        },
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        runtimeMode: "full-access",
+                        interactionMode: "default",
+                      },
+                      runs: [
+                        {
+                          id: RunId.make(`run:${threadId}`),
+                          ordinal: 1,
+                          status: isSettledNonGit ? "completed" : "running",
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          requestedAt: DateTime.makeUnsafe(10),
+                          startedAt: DateTime.makeUnsafe(10),
+                          completedAt: isSettledNonGit ? DateTime.makeUnsafe(20) : null,
+                        },
+                      ],
+                      contextTransfers: [],
+                      messages: [],
+                      subagents: [],
+                      providerThreads: [],
+                      providerTurns: [],
+                      nodes: [],
+                      runtimeRequests: [],
+                      turnItems: isSettledNonGit
+                        ? [
+                            {
+                              id: "turn-item:nongit-edit",
+                              type: "file_change",
+                              status: "completed",
+                              fileName: "docs/notes.md",
+                              additions: 5,
+                              deletions: 1,
+                            },
+                          ]
+                        : [],
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }),
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const existing = yield* Ref.get(tasksRef);
+                    const index = existing.length + 1;
+                    const id = NodeId.make(`node:mcp-wt-${index}`);
+                    const targetChildId = index === 1 ? worktreeChildId : nonGitChildId;
+                    yield* Ref.set(tasksRef, [
+                      ...existing,
+                      { id, childThreadId: targetChildId, prompt: command.task },
+                    ]);
+                    return {
+                      sequence: index,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id,
+                              threadId: parentThreadId,
+                              origin: "app_owned",
+                              childThreadId: targetChildId,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              status: "running",
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest(),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (requestedId) =>
+                Ref.get(currentRootRef).pipe(
+                  Effect.map((root) =>
+                    requestedId === projectId
+                      ? Option.some({
+                          id: projectId,
+                          title: "Isolation Project",
+                          workspaceRoot: root,
+                        } as Project)
+                      : Option.none(),
+                  ),
+                ),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              prepareRun: () => Effect.void as never,
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: ({ cwd }) =>
+                cwd === gitRoot
+                  ? Effect.succeed({ commitSha: worktreeBaseSha })
+                  : Effect.fail(
+                      new GitCommandError({
+                        operation: "resolveCommit",
+                        command: "git rev-parse HEAD",
+                        cwd,
+                        detail: "fatal: not a git repository",
+                      }),
+                    ),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+            const worktreeDelegated = yield* service.delegateTask(scope, {
+              isolation: "worktree",
+              task: "Implement isolated change.",
+              mode: "async",
+              clientRequestId: "delegate-worktree-base",
+            });
+            assert.equal(worktreeDelegated.baseSha, worktreeBaseSha);
+
+            yield* Ref.set(currentRootRef, nonGitRoot);
+            const nonGitDelegated = yield* service.delegateTask(scope, {
+              isolation: "shared",
+              task: "Edit docs/notes.md in non-git checkout.",
+              mode: "async",
+              clientRequestId: "delegate-nongit-base",
+            });
+            assert.isNull(nonGitDelegated.baseSha);
+
+            yield* Ref.set(nonGitSettledRef, true);
+            const nonGitSettled = yield* service.taskStatus(scope, nonGitDelegated.taskId);
+            assert.equal(nonGitSettled.status, "completed");
+            assert.isNull(nonGitSettled.baseSha);
+            assert.isDefined(nonGitSettled.receipt);
+            assert.isNull(nonGitSettled.receipt?.baseSha);
+            assert.isNull(nonGitSettled.receipt?.headSha);
+            assert.deepEqual(nonGitSettled.receipt?.files, ["docs/notes.md"]);
+            assert.equal(nonGitSettled.receipt?.additions, 5);
+            assert.equal(nonGitSettled.receipt?.deletions, 1);
+            assert.equal(nonGitSettled.receipt?.status, "partial");
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("auto-releases child file reservations when task_cancel stops a delegated task", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-cancel-release-" });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-cancel-release-state-" }),
+          ),
+        );
+        const taskId = NodeId.make("node:mcp-cancel-release-task");
+
+        const parentShell = {
+          ...liveThreadShell(parentThreadId),
+          projectId,
+          worktreePath: workspaceRoot,
+        };
+        const makeChildShell = (id: ThreadId) => ({
+          ...liveThreadShell(id),
+          projectId,
+          worktreePath: workspaceRoot,
+          lineage: {
+            rootThreadId: parentThreadId,
+            parentThreadId,
+            relationshipToParent: "subagent" as const,
+          },
+        });
+        const shells: Record<string, OrchestrationV2ThreadShell> = {
+          [parentThreadId]: parentShell,
+          [childThreadId]: makeChildShell(childThreadId),
+          [siblingThreadId]: makeChildShell(siblingThreadId),
+        };
+
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          configLayer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(shells[id] ?? null),
+            listAppOwnedChildThreadIds: () => Effect.succeed([]),
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            cancelDelegatedTask: () => Effect.void,
+            stopDelegatedTasks: () => Effect.void,
+            dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] } as never),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? makeParentProjection(
+                      [
+                        {
+                          id: taskId,
+                          threadId: parentThreadId,
+                          runId: parentRunId,
+                          parentNodeId,
+                          origin: "app_owned" as const,
+                          childThreadId,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: taskPrompt({ role: "implementation", task: "Work" }),
+                          status: "running" as const,
+                          result: null,
+                        },
+                        {
+                          id: NodeId.make("node:mcp-cancel-sibling"),
+                          threadId: parentThreadId,
+                          origin: "app_owned" as const,
+                          childThreadId: siblingThreadId,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: taskPrompt({ role: "implementation", task: "Sibling" }),
+                          status: "running" as const,
+                          result: null,
+                        },
+                      ],
+                      workspaceRoot,
+                    )
+                  : ({
+                      thread: {
+                        id: childThreadId,
+                        projectId,
+                        title: "Child",
+                        worktreePath: workspaceRoot,
+                        lineage: {
+                          rootThreadId: parentThreadId,
+                          parentThreadId,
+                          relationshipToParent: "subagent",
+                        },
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        runtimeMode: "full-access",
+                        interactionMode: "default",
+                      },
+                      runs: [
+                        {
+                          id: childRunId,
+                          ordinal: 1,
+                          delegatedTaskId: taskId,
+                          status: "running",
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          requestedAt: DateTime.makeUnsafe(10),
+                          startedAt: DateTime.makeUnsafe(10),
+                          completedAt: null,
+                        },
+                      ],
+                      contextTransfers: [],
+                      messages: [],
+                      subagents: [],
+                      providerThreads: [],
+                      providerTurns: [],
+                      nodes: [],
+                      runtimeRequests: [],
+                      turnItems: [],
+                    } as unknown as OrchestrationV2ThreadProjection),
+              ),
+          }),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+          singleCodexAdapterLayer(),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+
+          yield* reserveTeamFiles(scratchpadScope, {
+            ownerThreadId: childThreadId,
+            ownerLabel: "Coder",
+            root: workspaceRoot,
+            files: ["src/cancelled.ts"],
+            mode: "block",
+          });
+          yield* reserveTeamFiles(scratchpadScope, {
+            ownerThreadId: siblingThreadId,
+            ownerLabel: "Sibling",
+            root: workspaceRoot,
+            files: ["src/sibling.ts"],
+            mode: "warn",
+          });
+          assert.equal((yield* listTeamReservations(scratchpadScope)).length, 2);
+
+          const cancelled = yield* service.cancelTask(scope, {
+            taskId,
+            reason: "Superseded",
+            clientRequestId: "cancel-release-1",
+          });
+          assert.equal(cancelled.status, "cancel_requested");
+
+          const remaining = yield* listTeamReservations(scratchpadScope);
+          assert.equal(remaining.length, 1);
+          assert.equal(remaining[0]?.ownerThreadId, siblingThreadId);
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
   );
 });

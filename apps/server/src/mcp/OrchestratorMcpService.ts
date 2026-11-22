@@ -1,5 +1,8 @@
 import {
   CommandId,
+  type CompletionReceiptCheck,
+  type CompletionReceiptCheckSource,
+  type CompletionReceiptSummary,
   type RunId,
   isProviderAvailable,
   MessageId,
@@ -142,8 +145,10 @@ import {
   threadLinkFor,
 } from "./McpInvocationContext.ts";
 import * as Metrics from "../observability/Metrics.ts";
+import * as ServerConfig from "../config.ts";
 import { createDelegatedRootContextLoader } from "./delegatedRootContext.ts";
 import {
+  delegatedRoleFromPrompt,
   interactionModeRank,
   DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD,
   isLeafInspectorPrompt,
@@ -158,10 +163,260 @@ import {
   taskPrompt,
 } from "./delegatedTaskModes.ts";
 import { resolveCallerDelegatedRole } from "./delegatedRoleLineage.ts";
+import {
+  parseCargoVerifyDiagnostics,
+  parseOxlintVerifyDiagnostics,
+  parseTypeScriptVerifyDiagnostics,
+  parseVitestVerifyDiagnostics,
+  toWorkspaceRelativePosixPath,
+} from "../review/verificationDiagnostics.ts";
+import {
+  readFullTeamScratchpad,
+  readTeamDelegatedTaskContext,
+  recordTeamCompletionReceipt,
+  recordTeamDelegatedTaskContext,
+  releaseTeamReservationsByOwner,
+  resolveTeamThreadId,
+  type TeamDelegatedTaskContext,
+  type TeamScratchpadScope,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+
+function normalizeDelegatedOwnerRole(role: string | undefined): string | undefined {
+  switch (role) {
+    case "implementation":
+      return "coder";
+    case "design":
+      return "designer";
+    case "review":
+      return "reviewer";
+    default: {
+      const trimmed = role?.trim();
+      return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined;
+    }
+  }
+}
+
+function normalizeReceiptFileEntry(workspaceRoot: string, rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) return null;
+  const relative = toWorkspaceRelativePosixPath(workspaceRoot, trimmed);
+  if (relative !== undefined) {
+    return relative.length > 0 ? relative : null;
+  }
+  const cleaned = trimmed.replaceAll("\\", "/");
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function parseGitNumstatOutput(
+  stdout: string,
+  workspaceRoot: string,
+): {
+  readonly files: Map<string, { additions: number; deletions: number }>;
+} {
+  const files = new Map<string, { additions: number; deletions: number }>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (rawLine.length === 0) continue;
+    const firstTab = rawLine.indexOf("\t");
+    if (firstTab < 0) continue;
+    const secondTab = rawLine.indexOf("\t", firstTab + 1);
+    if (secondTab < 0) continue;
+    const rawAdded = rawLine.slice(0, firstTab).trim();
+    const rawDeleted = rawLine.slice(firstTab + 1, secondTab).trim();
+    const rawPath = rawLine.slice(secondTab + 1);
+    const normalized = normalizeReceiptFileEntry(workspaceRoot, rawPath);
+    if (normalized === null) continue;
+    const added = /^\d+$/.test(rawAdded) ? Number(rawAdded) : 0;
+    const deleted = /^\d+$/.test(rawDeleted) ? Number(rawDeleted) : 0;
+    const prev = files.get(normalized);
+    files.set(normalized, {
+      additions: (prev?.additions ?? 0) + added,
+      deletions: (prev?.deletions ?? 0) + deleted,
+    });
+  }
+  return { files };
+}
+
+function extractFallbackFilesFromTurnItems(
+  turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
+  workspaceRoot: string,
+): {
+  readonly files: ReadonlyArray<string>;
+  readonly additions: number;
+  readonly deletions: number;
+} {
+  const seen = new Set<string>();
+  let additions = 0;
+  let deletions = 0;
+  for (const item of turnItems) {
+    if (item.type === "file_change") {
+      const normalized = normalizeReceiptFileEntry(workspaceRoot, item.fileName);
+      if (normalized !== null) seen.add(normalized);
+      for (const change of item.changes ?? []) {
+        const changePath = normalizeReceiptFileEntry(workspaceRoot, change.path);
+        if (changePath !== null) seen.add(changePath);
+      }
+      additions += item.additions ?? 0;
+      deletions += item.deletions ?? 0;
+      continue;
+    }
+    if (
+      item.type === "dynamic_tool" &&
+      item.status === "completed" &&
+      item.toolName !== null &&
+      (item.toolName === "ec_ws_replace" || item.toolName.endsWith("__ec_ws_replace")) &&
+      typeof item.input === "object" &&
+      item.input !== null
+    ) {
+      const rawPath = (item.input as { readonly path?: unknown }).path;
+      if (typeof rawPath === "string") {
+        const normalized = normalizeReceiptFileEntry(workspaceRoot, rawPath);
+        if (normalized !== null) seen.add(normalized);
+      }
+    }
+  }
+  return {
+    files: [...seen].toSorted(),
+    additions,
+    deletions,
+  };
+}
+
+function classifyVerificationCommandSource(
+  command: string,
+  checklistVerifyCmd?: string,
+): CompletionReceiptCheckSource | null {
+  const trimmed = command.trim();
+  if (trimmed.length === 0) return null;
+  if (/\bcargo\s+(?:check|test|clippy|build)\b/i.test(trimmed)) return "cargo";
+  if (/\b(?:tsc|tsgo|effect-tsgo|typecheck|vue-tsc|svelte-check)\b/i.test(trimmed)) {
+    return "typecheck";
+  }
+  if (
+    /\b(?:oxlint|eslint|biome\s+(?:check|lint)|knip(?::\S+)?|(?:vp(?:\.cmd)?|pnpm|npm|yarn|bun)\s+(?:run\s+)?lint(?::\S+)?)\b/i.test(
+      trimmed,
+    )
+  ) {
+    return "lint";
+  }
+  if (
+    /\b(?:vitest|jest|pytest|go\s+test|node\s+--test|(?:vp(?:\.cmd)?|pnpm|npm|yarn|bun)\s+(?:run\s+)?test(?::\S+)?)\b/i.test(
+      trimmed,
+    )
+  ) {
+    return "test";
+  }
+  const verifyTarget = checklistVerifyCmd?.trim();
+  if (verifyTarget !== undefined && verifyTarget.length > 0 && trimmed.includes(verifyTarget)) {
+    return "verify_cmd";
+  }
+  if (
+    /\b(?:check:changed|(?:vp(?:\.cmd)?|pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:verify|check)(?::\S+)?)\b/i.test(
+      trimmed,
+    )
+  ) {
+    return "verify_cmd";
+  }
+  return null;
+}
+
+function parseCheckCounts(
+  source: CompletionReceiptCheckSource,
+  output: string,
+  workspaceRoot: string,
+  scopedFiles: ReadonlyArray<string>,
+  exitCode: number,
+): { readonly errorCount: number; readonly warningCount: number } {
+  const runParse = (files: ReadonlyArray<string> | undefined) => {
+    const input = { output, workspaceRoot, ...(files === undefined ? {} : { scopedFiles: files }) };
+    switch (source) {
+      case "typecheck":
+        return parseTypeScriptVerifyDiagnostics(input);
+      case "lint":
+        return parseOxlintVerifyDiagnostics(input);
+      case "test":
+        return parseVitestVerifyDiagnostics(input);
+      case "cargo":
+        return parseCargoVerifyDiagnostics(input);
+      case "verify_cmd": {
+        const ts = parseTypeScriptVerifyDiagnostics(input);
+        const lint = parseOxlintVerifyDiagnostics(input);
+        const test = parseVitestVerifyDiagnostics(input);
+        const cargo = parseCargoVerifyDiagnostics(input);
+        return {
+          errorCount: ts.errorCount + lint.errorCount + test.errorCount + cargo.errorCount,
+          warningCount:
+            ts.warningCount + lint.warningCount + test.warningCount + cargo.warningCount,
+        };
+      }
+    }
+  };
+  const scoped = runParse(scopedFiles.length > 0 ? scopedFiles : undefined);
+  const effective =
+    exitCode !== 0 && scoped.errorCount === 0 && scopedFiles.length > 0
+      ? runParse(undefined)
+      : scoped;
+  return {
+    errorCount: exitCode !== 0 && effective.errorCount === 0 ? 1 : effective.errorCount,
+    warningCount: effective.warningCount,
+  };
+}
+
+function extractChecksFromTurnItems(
+  turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
+  workspaceRoot: string,
+  scopedFiles: ReadonlyArray<string>,
+  checklistVerifyCmd?: string,
+): ReadonlyArray<CompletionReceiptCheck> {
+  const checks: Array<CompletionReceiptCheck> = [];
+  for (const item of turnItems) {
+    if (item.type !== "command_execution" || item.monitor === true) continue;
+    if (
+      item.status === "idle" ||
+      item.status === "pending" ||
+      item.status === "running" ||
+      item.status === "waiting"
+    ) {
+      continue;
+    }
+    const source = classifyVerificationCommandSource(item.input, checklistVerifyCmd);
+    if (source === null) continue;
+    const exitCode =
+      typeof item.exitCode === "number" && Number.isFinite(item.exitCode)
+        ? Math.trunc(item.exitCode)
+        : item.status === "failed" || item.outputIndicatesFailure === true
+          ? 1
+          : 0;
+    const durationMs =
+      item.startedAt !== null && item.completedAt !== null
+        ? Math.max(
+            0,
+            DateTime.toEpochMillis(item.completedAt) - DateTime.toEpochMillis(item.startedAt),
+          )
+        : undefined;
+    const { errorCount, warningCount } = parseCheckCounts(
+      source,
+      item.output ?? "",
+      workspaceRoot,
+      scopedFiles,
+      exitCode,
+    );
+    const summaryCommand = item.input.trim().replace(/\s+/g, " ").slice(0, 240);
+    checks.push({
+      source,
+      exitCode,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      errorCount,
+      warningCount,
+      ...(summaryCommand.length > 0 ? { summary: summaryCommand } : {}),
+    });
+  }
+  return checks;
+}
 
 const MIN_CONFIGURED_MAX_WAIT_TIMEOUT_MS = 1_000;
 
@@ -1381,10 +1636,117 @@ const make = Effect.gen(function* () {
       : DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD;
   const layerFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const layerPath = yield* Effect.serviceOption(Path.Path);
+  const layerServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const rootContextLoader = createDelegatedRootContextLoader();
   const leafInspectorDispatchReservations = yield* SynchronizedRef.make(
     new Map<ThreadId, number>(),
   );
+  const delegatedTaskContextByTaskId = new Map<NodeId, TeamDelegatedTaskContext>();
+  const completionReceiptCacheByTaskId = new Map<
+    NodeId,
+    { readonly key: string; readonly receipt: CompletionReceiptSummary }
+  >();
+  const releasedReservationsTaskKeys = new Set<string>();
+
+  const resolveTeamScopeOption = Effect.fn("OrchestratorMcpService.resolveTeamScopeOption")(
+    function* (threadId: ThreadId) {
+      const callServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+      const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+      const callPath = yield* Effect.serviceOption(Path.Path);
+      const configService = Option.orElse(callServerConfig, () => layerServerConfig);
+      const fsService = Option.orElse(callFileSystem, () => layerFileSystem);
+      const pathService = Option.orElse(callPath, () => layerPath);
+      if (Option.isNone(configService) || Option.isNone(fsService) || Option.isNone(pathService)) {
+        return Option.none<{
+          readonly scope: TeamScratchpadScope;
+          readonly provide: <A, E>(
+            effect: Effect.Effect<
+              A,
+              E,
+              | ServerConfig.ServerConfig
+              | FileSystem.FileSystem
+              | Path.Path
+              | ThreadManagementService.ThreadManagementService
+            >,
+          ) => Effect.Effect<A, E>;
+        }>();
+      }
+      const provide = <A, E>(
+        effect: Effect.Effect<
+          A,
+          E,
+          | ServerConfig.ServerConfig
+          | FileSystem.FileSystem
+          | Path.Path
+          | ThreadManagementService.ThreadManagementService
+        >,
+      ): Effect.Effect<A, E> =>
+        effect.pipe(
+          Effect.provideService(ServerConfig.ServerConfig, configService.value),
+          Effect.provideService(FileSystem.FileSystem, fsService.value),
+          Effect.provideService(Path.Path, pathService.value),
+          Effect.provideService(ThreadManagementService.ThreadManagementService, threadManagement),
+        );
+      return yield* provide(
+        Effect.gen(function* () {
+          const teamThreadId = yield* resolveTeamThreadId(threadId);
+          if (teamThreadId === null) return Option.none();
+          const scope = yield* teamScratchpadScope(teamThreadId);
+          return Option.some({ scope, provide });
+        }),
+      ).pipe(Effect.catchCause(() => Effect.succeedNone));
+    },
+  );
+
+  const resolveDelegatedTaskTargetRoot = Effect.fn(
+    "OrchestratorMcpService.resolveDelegatedTaskTargetRoot",
+  )(function* (
+    parentThread: Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath">,
+    taskText: string,
+  ) {
+    const projectOption = yield* projects
+      .getById(parentThread.projectId)
+      .pipe(Effect.catchCause(() => Effect.succeedNone));
+    const project = Option.getOrUndefined(projectOption);
+    const worktreeRoot = parentThread.worktreePath?.trim();
+    const projectRoot = project?.workspaceRoot?.trim();
+    const defaultRoot =
+      worktreeRoot !== undefined && worktreeRoot.length > 0
+        ? worktreeRoot
+        : projectRoot !== undefined && projectRoot.length > 0
+          ? projectRoot
+          : undefined;
+    if (defaultRoot === undefined) {
+      return undefined;
+    }
+
+    const settings = yield* serverSettings.getSettings.pipe(
+      Effect.catchCause(() => Effect.undefined),
+    );
+    const additionalRoots =
+      settings !== undefined
+        ? resolveProjectSettings(settings, parentThread.projectId, project).settings
+            .additionalWorkspaceRoots
+        : [];
+
+    const seen = new Set<string>();
+    const allowedRoots: Array<string> = [];
+    const addAllowedRoot = (candidate: string | undefined) => {
+      const trimmed = candidate?.trim();
+      if (trimmed === undefined || trimmed.length === 0 || !isAbsolutePath(trimmed)) return;
+      const key = normalizeProjectPathForComparison(trimmed);
+      if (seen.has(key)) return;
+      seen.add(key);
+      allowedRoots.push(trimmed);
+    };
+    addAllowedRoot(defaultRoot);
+    addAllowedRoot(projectRoot);
+    for (const candidate of additionalRoots) {
+      addAllowedRoot(candidate);
+    }
+
+    return selectMentionedAllowedRoot(taskText, defaultRoot, allowedRoots);
+  });
 
   const loadPreinjectedRootContext = Effect.fn("OrchestratorMcpService.loadPreinjectedRootContext")(
     function* (
@@ -1400,48 +1762,10 @@ const make = Effect.gen(function* () {
         return undefined;
       }
 
-      const projectOption = yield* projects
-        .getById(parentThread.projectId)
-        .pipe(Effect.catchCause(() => Effect.succeedNone));
-      const project = Option.getOrUndefined(projectOption);
-      const worktreeRoot = parentThread.worktreePath?.trim();
-      const projectRoot = project?.workspaceRoot?.trim();
-      const defaultRoot =
-        worktreeRoot !== undefined && worktreeRoot.length > 0
-          ? worktreeRoot
-          : projectRoot !== undefined && projectRoot.length > 0
-            ? projectRoot
-            : undefined;
-      if (defaultRoot === undefined) {
+      const targetRoot = yield* resolveDelegatedTaskTargetRoot(parentThread, taskText);
+      if (targetRoot === undefined) {
         return undefined;
       }
-
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.catchCause(() => Effect.undefined),
-      );
-      const additionalRoots =
-        settings !== undefined
-          ? resolveProjectSettings(settings, parentThread.projectId, project).settings
-              .additionalWorkspaceRoots
-          : [];
-
-      const seen = new Set<string>();
-      const allowedRoots: Array<string> = [];
-      const addAllowedRoot = (candidate: string | undefined) => {
-        const trimmed = candidate?.trim();
-        if (trimmed === undefined || trimmed.length === 0 || !isAbsolutePath(trimmed)) return;
-        const key = normalizeProjectPathForComparison(trimmed);
-        if (seen.has(key)) return;
-        seen.add(key);
-        allowedRoots.push(trimmed);
-      };
-      addAllowedRoot(defaultRoot);
-      addAllowedRoot(projectRoot);
-      for (const candidate of additionalRoots) {
-        addAllowedRoot(candidate);
-      }
-
-      const targetRoot = selectMentionedAllowedRoot(taskText, defaultRoot, allowedRoots);
       return yield* rootContextLoader.load({ root: targetRoot, task: builtTaskText }).pipe(
         Effect.provideService(FileSystem.FileSystem, fsService.value),
         Effect.provideService(Path.Path, pathService.value),
@@ -1449,6 +1773,253 @@ const make = Effect.gen(function* () {
       );
     },
   );
+
+  const loadDelegatedTaskContext = Effect.fn("OrchestratorMcpService.loadDelegatedTaskContext")(
+    function* (parentThreadId: ThreadId, taskId: NodeId) {
+      const cached = delegatedTaskContextByTaskId.get(taskId);
+      if (cached !== undefined) return cached;
+      const store = yield* resolveTeamScopeOption(parentThreadId);
+      if (Option.isNone(store)) return undefined;
+      const persisted = yield* store.value
+        .provide(readTeamDelegatedTaskContext(store.value.scope, taskId))
+        .pipe(Effect.catchCause(() => Effect.undefined));
+      if (persisted !== undefined) {
+        delegatedTaskContextByTaskId.set(taskId, persisted);
+      }
+      return persisted;
+    },
+  );
+
+  const releaseChildThreadReservations = Effect.fn(
+    "OrchestratorMcpService.releaseChildThreadReservations",
+  )(function* (parentThreadId: ThreadId, childThreadId: ThreadId) {
+    const store = yield* resolveTeamScopeOption(parentThreadId);
+    if (Option.isNone(store)) return;
+    yield* store.value
+      .provide(releaseTeamReservationsByOwner(store.value.scope, childThreadId))
+      .pipe(Effect.catchCause(() => Effect.void));
+  });
+
+  const finalizeTerminalTaskReceipt = Effect.fn(
+    "OrchestratorMcpService.finalizeTerminalTaskReceipt",
+  )(function* (input: {
+    readonly parentThreadId: ThreadId;
+    readonly task: OrchestrationV2Subagent;
+    readonly childThreadId: ThreadId;
+    readonly childThread: Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath">;
+    readonly status: OrchestratorMcpDelegateTaskResult["status"];
+    readonly terminalRun: OrchestrationV2Run | undefined;
+    readonly childRun: OrchestrationV2Run | undefined;
+    readonly taskRunIds: ReadonlyArray<RunId>;
+    readonly taskContext: TeamDelegatedTaskContext | undefined;
+  }) {
+    const releaseKey = `${input.task.id}:${input.terminalRun?.id ?? input.childRun?.id ?? "none"}:${input.status}`;
+    if (!releasedReservationsTaskKeys.has(releaseKey)) {
+      releasedReservationsTaskKeys.add(releaseKey);
+      yield* releaseChildThreadReservations(input.parentThreadId, input.childThreadId);
+    }
+
+    const cached = completionReceiptCacheByTaskId.get(input.task.id);
+    if (cached?.key === releaseKey) {
+      return cached.receipt;
+    }
+
+    const childWorktree = input.childThread.worktreePath?.trim();
+    const contextRoot = input.taskContext?.root?.trim();
+    const fallbackProjectRoot =
+      childWorktree && childWorktree.length > 0
+        ? undefined
+        : contextRoot && contextRoot.length > 0
+          ? undefined
+          : input.childThread.projectId !== undefined
+            ? yield* projects.getById(input.childThread.projectId).pipe(
+                Effect.map((opt) => Option.getOrUndefined(opt)?.workspaceRoot?.trim()),
+                Effect.catchCause(() => Effect.undefined),
+              )
+            : undefined;
+    const rawRoot =
+      childWorktree && childWorktree.length > 0
+        ? childWorktree
+        : contextRoot && contextRoot.length > 0
+          ? contextRoot
+          : fallbackProjectRoot && fallbackProjectRoot.length > 0
+            ? fallbackProjectRoot
+            : undefined;
+    if (rawRoot === undefined) {
+      return undefined;
+    }
+    const receiptRoot = normalizeProjectPathForDispatch(rawRoot);
+    if (receiptRoot.length === 0) {
+      return undefined;
+    }
+
+    const store = yield* resolveTeamScopeOption(input.parentThreadId);
+    const checklistItemId = input.taskContext?.checklistItemId?.trim();
+    const checklistVerifyCmd =
+      checklistItemId !== undefined && checklistItemId.length > 0 && Option.isSome(store)
+        ? yield* store.value.provide(readFullTeamScratchpad(input.parentThreadId)).pipe(
+            Effect.map(
+              (full) => full.checklist.find((item) => item.id === checklistItemId)?.verifyCmd,
+            ),
+            Effect.catchCause(() => Effect.undefined),
+          )
+        : undefined;
+
+    const headSha = yield* gitDriver.resolveCommit({ cwd: receiptRoot, revision: "HEAD" }).pipe(
+      Effect.map((resolved) => {
+        const trimmed = resolved.commitSha.trim();
+        return trimmed.length > 0 ? trimmed : null;
+      }),
+      Effect.catchCause(() => Effect.succeed(null)),
+    );
+    const rawBaseSha = input.taskContext?.baseSha?.trim();
+    const baseSha = rawBaseSha !== undefined && rawBaseSha.length > 0 ? rawBaseSha : null;
+
+    const receiptTurnItems = yield* threadManagement
+      .getThreadRecords(input.childThreadId, ["turnItems"], {
+        ...(input.taskRunIds.length > 0 ? { turnItemRunIds: input.taskRunIds } : {}),
+        turnItemTypes: ["command_execution", "file_change", "dynamic_tool"],
+      })
+      .pipe(
+        Effect.map((records) => records.turnItems),
+        Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<OrchestrationV2TurnItem>)),
+      );
+
+    let files: ReadonlyArray<string>;
+    let additions = 0;
+    let deletions = 0;
+    const gitDiff =
+      baseSha === null
+        ? null
+        : yield* gitDriver
+            .execute({
+              operation: "OrchestratorMcpService.completionReceiptDiff",
+              cwd: receiptRoot,
+              args: [
+                "-c",
+                "core.quotePath=false",
+                "--no-optional-locks",
+                "diff",
+                "--numstat",
+                "--no-renames",
+                baseSha,
+                "--",
+              ],
+              allowNonZeroExit: true,
+            })
+            .pipe(
+              Effect.flatMap((diffOut) =>
+                Number(diffOut.exitCode) !== 0
+                  ? Effect.succeed(null)
+                  : gitDriver
+                      .execute({
+                        operation: "OrchestratorMcpService.completionReceiptUntracked",
+                        cwd: receiptRoot,
+                        args: [
+                          "-c",
+                          "core.quotePath=false",
+                          "--no-optional-locks",
+                          "ls-files",
+                          "--others",
+                          "--exclude-standard",
+                        ],
+                        allowNonZeroExit: true,
+                      })
+                      .pipe(
+                        Effect.map((untrackedOut) => ({
+                          numstatStdout: diffOut.stdout,
+                          untrackedStdout:
+                            Number(untrackedOut.exitCode) === 0 ? untrackedOut.stdout : "",
+                        })),
+                        Effect.catchCause(() =>
+                          Effect.succeed({ numstatStdout: diffOut.stdout, untrackedStdout: "" }),
+                        ),
+                      ),
+              ),
+              Effect.catchCause(() => Effect.succeed(null)),
+            );
+
+    if (gitDiff !== null) {
+      const parsed = parseGitNumstatOutput(gitDiff.numstatStdout, receiptRoot);
+      const callFs = yield* Effect.serviceOption(FileSystem.FileSystem);
+      const callPath = yield* Effect.serviceOption(Path.Path);
+      const fsOpt = Option.orElse(callFs, () => layerFileSystem);
+      const pathOpt = Option.orElse(callPath, () => layerPath);
+      for (const rawUntracked of gitDiff.untrackedStdout.split(/\r?\n/)) {
+        const normalized = normalizeReceiptFileEntry(receiptRoot, rawUntracked);
+        if (normalized === null || parsed.files.has(normalized)) continue;
+        let untrackedLines = 0;
+        if (Option.isSome(fsOpt) && Option.isSome(pathOpt)) {
+          untrackedLines = yield* fsOpt.value
+            .readFileString(pathOpt.value.join(receiptRoot, normalized))
+            .pipe(
+              Effect.map((text) =>
+                text.length === 0
+                  ? 0
+                  : text.endsWith("\n")
+                    ? text.split("\n").length - 1
+                    : text.split("\n").length,
+              ),
+              Effect.catchCause(() => Effect.succeed(0)),
+            );
+        }
+        parsed.files.set(normalized, { additions: untrackedLines, deletions: 0 });
+      }
+      files = [...parsed.files.keys()].toSorted();
+      for (const stat of parsed.files.values()) {
+        additions += stat.additions;
+        deletions += stat.deletions;
+      }
+    } else {
+      const fallback = extractFallbackFilesFromTurnItems(receiptTurnItems, receiptRoot);
+      files = fallback.files;
+      additions = fallback.additions;
+      deletions = fallback.deletions;
+    }
+
+    const checks = extractChecksFromTurnItems(
+      receiptTurnItems,
+      receiptRoot,
+      files,
+      checklistVerifyCmd,
+    );
+    const receiptStatus: CompletionReceiptSummary["status"] =
+      input.status !== "completed" ||
+      checks.some((check) => check.exitCode !== 0 || check.errorCount > 0)
+        ? "failed"
+        : checks.length > 0 || files.length === 0
+          ? "passed"
+          : "partial";
+    const ownerRole =
+      input.taskContext?.ownerRole ??
+      normalizeDelegatedOwnerRole(delegatedRoleFromPrompt(input.task.prompt));
+    const completedAt = DateTime.formatIso(
+      input.terminalRun?.completedAt ?? input.task.completedAt ?? (yield* DateTime.now),
+    );
+    const receipt: CompletionReceiptSummary = {
+      id: `rcpt_${input.task.id}`,
+      taskId: input.task.id,
+      childThreadId: input.childThreadId,
+      ...(checklistItemId !== undefined && checklistItemId.length > 0 ? { checklistItemId } : {}),
+      ...(ownerRole !== undefined ? { ownerRole } : {}),
+      baseSha,
+      headSha,
+      root: receiptRoot,
+      files: [...files],
+      additions: Math.max(0, Math.trunc(additions)),
+      deletions: Math.max(0, Math.trunc(deletions)),
+      status: receiptStatus,
+      checks: [...checks],
+      completedAt,
+    };
+    completionReceiptCacheByTaskId.set(input.task.id, { key: releaseKey, receipt });
+    if (Option.isSome(store)) {
+      yield* store.value
+        .provide(recordTeamCompletionReceipt(store.value.scope, receipt))
+        .pipe(Effect.catchCause(() => Effect.void));
+    }
+    return receipt;
+  });
 
   const acquireLeafInspectorDispatchSlot = (
     parentThreadId: ThreadId,
@@ -2136,6 +2707,30 @@ const make = Effect.gen(function* () {
         instanceId: task.providerInstanceId,
         model: task.model,
       };
+    const taskRunIds = [
+      ...new Set(
+        [
+          ...(followupRuns?.map((run) => run.id) ?? []),
+          childRun?.id,
+          taskResultRun?.id,
+          terminalRun?.id,
+        ].filter((id): id is RunId => id !== undefined),
+      ),
+    ];
+    const taskContext = yield* loadDelegatedTaskContext(scope.thread.threadId, task.id);
+    const receipt = isTerminalTaskStatus(status)
+      ? yield* finalizeTerminalTaskReceipt({
+          parentThreadId: scope.thread.threadId,
+          task,
+          childThreadId: task.childThreadId,
+          childThread: childControls.thread,
+          status,
+          terminalRun,
+          childRun,
+          taskRunIds,
+          taskContext,
+        })
+      : undefined;
     const result = {
       taskId: task.id,
       childThreadId: task.childThreadId,
@@ -2177,6 +2772,12 @@ const make = Effect.gen(function* () {
           ? null
           : pendingTaskApproval(childControls, task.id, childRun),
       waitTimedOut,
+      ...(taskContext !== undefined
+        ? { baseSha: taskContext.baseSha }
+        : receipt !== undefined
+          ? { baseSha: receipt.baseSha }
+          : {}),
+      ...(receipt !== undefined ? { receipt } : {}),
     } satisfies OrchestratorMcpDelegateTaskResult;
     const response: OrchestratorMcpDelegateTaskResult =
       endsTaskWait(result) || task.completionDelivery?.state === "disposed"
@@ -3239,11 +3840,15 @@ const make = Effect.gen(function* () {
           delegateInput.interactionMode,
         );
         let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+        let capturedRoot: string | undefined;
+        let capturedBaseSha: string | null = null;
         if (delegateInput.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
           const project = yield* requireProject(parent.thread.projectId);
+          const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
+          capturedRoot = worktreeBaseCwd;
           const base = yield* gitDriver
             .resolveCommit({
-              cwd: parent.thread.worktreePath ?? project.workspaceRoot,
+              cwd: worktreeBaseCwd,
               revision: "HEAD",
             })
             .pipe(
@@ -3251,6 +3856,7 @@ const make = Effect.gen(function* () {
                 failure("invalid_request", "Unable to resolve the parent checkout commit."),
               ),
             );
+          capturedBaseSha = base.commitSha.trim() || null;
           // Launch preparation creates the worktree from the project root, so a
           // parent checkout in another repository (such as a Git folder inside
           // Scratch) would hand it a commit it cannot find.
@@ -3267,6 +3873,19 @@ const make = Effect.gen(function* () {
               );
           }
           workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
+        } else if (!isRetryOfAcceptedDelegation) {
+          capturedRoot = yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task);
+          if (capturedRoot !== undefined) {
+            capturedBaseSha = yield* gitDriver
+              .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
+              .pipe(
+                Effect.map((resolved) => {
+                  const trimmed = resolved.commitSha.trim();
+                  return trimmed.length > 0 ? trimmed : null;
+                }),
+                Effect.catchCause(() => Effect.succeed(null)),
+              );
+          }
         }
         const preinjectedRootContext = yield* loadPreinjectedRootContext(
           parent.thread,
@@ -3276,7 +3895,7 @@ const make = Effect.gen(function* () {
         // ThreadManagementService.dispatch is the chokepoint for this command
         // type's own enablement check, using the same command id and its
         // receipt-replay exemption, so no separate assert runs here.
-        return yield* threadManagement
+        const dispatched = yield* threadManagement
           .dispatch({
             type: "delegated_task.request",
             createdBy: "agent",
@@ -3306,24 +3925,25 @@ const make = Effect.gen(function* () {
                   ),
             ),
           );
+        return { dispatched, capturedRoot, capturedBaseSha };
       });
-      const result =
-        delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation
-          ? yield* Effect.acquireUseRelease(
-              acquireLeafInspectorDispatchSlot(scope.thread.threadId),
-              (acquired) =>
-                acquired
-                  ? dispatchDelegatedTask
-                  : Effect.fail(
-                      failure(
-                        "invalid_request",
-                        leafInspectorLimitMessage(maxActiveLeafInspectors),
-                      ),
-                    ),
-              (acquired) =>
-                acquired ? releaseLeafInspectorDispatchSlot(scope.thread.threadId) : Effect.void,
-            )
-          : yield* dispatchDelegatedTask;
+      const {
+        dispatched: result,
+        capturedRoot,
+        capturedBaseSha,
+      } = delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation
+        ? yield* Effect.acquireUseRelease(
+            acquireLeafInspectorDispatchSlot(scope.thread.threadId),
+            (acquired) =>
+              acquired
+                ? dispatchDelegatedTask
+                : Effect.fail(
+                    failure("invalid_request", leafInspectorLimitMessage(maxActiveLeafInspectors)),
+                  ),
+            (acquired) =>
+              acquired ? releaseLeafInspectorDispatchSlot(scope.thread.threadId) : Effect.void,
+          )
+        : yield* dispatchDelegatedTask;
       const taskEvent = result.storedEvents.find(
         (stored) =>
           stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
@@ -3336,6 +3956,27 @@ const make = Effect.gen(function* () {
       }
       const taskId = taskEvent.event.payload.id;
       const childThreadId = taskEvent.event.payload.childThreadId;
+      if (!isRetryOfAcceptedDelegation && capturedRoot !== undefined) {
+        const normalizedChecklistItemId = input.checklistItemId?.trim();
+        const normalizedOwnerRole = normalizeDelegatedOwnerRole(input.role);
+        const taskContext: TeamDelegatedTaskContext = {
+          taskId,
+          childThreadId,
+          ...(normalizedChecklistItemId !== undefined && normalizedChecklistItemId.length > 0
+            ? { checklistItemId: normalizedChecklistItemId }
+            : {}),
+          ...(normalizedOwnerRole !== undefined ? { ownerRole: normalizedOwnerRole } : {}),
+          baseSha: capturedBaseSha,
+          root: normalizeProjectPathForDispatch(capturedRoot),
+        };
+        delegatedTaskContextByTaskId.set(taskId, taskContext);
+        const store = yield* resolveTeamScopeOption(scope.thread.threadId);
+        if (Option.isSome(store)) {
+          yield* store.value
+            .provide(recordTeamDelegatedTaskContext(store.value.scope, taskContext))
+            .pipe(Effect.catchCause(() => Effect.void));
+        }
+      }
       const childRunEvent = result.storedEvents.find(
         (stored) => stored.event.type === "run.created" && stored.event.threadId === childThreadId,
       );
@@ -3556,6 +4197,7 @@ const make = Effect.gen(function* () {
         yield* stopWithinLimit;
         const cancelled = yield* cancelOrphan;
         yield* disposeCompletionDelivery;
+        yield* releaseChildThreadReservations(scope.thread.threadId, childThreadId);
         return {
           taskId: input.taskId,
           status: cancelled ? "cancelled" : current.status,
@@ -3571,7 +4213,10 @@ const make = Effect.gen(function* () {
             (run.delegatedTaskId === input.taskId || run.id === current.childRunId),
         )
       ) {
-        if (yield* cancelOrphan) return { taskId: input.taskId, status: "cancelled" };
+        if (yield* cancelOrphan) {
+          yield* releaseChildThreadReservations(scope.thread.threadId, childThreadId);
+          return { taskId: input.taskId, status: "cancelled" };
+        }
         return yield* failure(
           "task_not_cancellable",
           `Delegated task ${input.taskId} has no interruptible child run.`,
@@ -3586,6 +4231,7 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
+      yield* releaseChildThreadReservations(scope.thread.threadId, childThreadId);
       return {
         taskId: input.taskId,
         status: "cancel_requested",

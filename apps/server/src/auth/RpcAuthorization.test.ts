@@ -13,6 +13,7 @@ import {
   IssueTrackerKind,
   SecretProviderId,
   ThreadId,
+  TrimmedNonEmptyString,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSourceControlWriteScope,
@@ -689,39 +690,210 @@ describe("bot credential RPC denials", () => {
     workspaceStrategy: { type: "root" as const },
   };
 
-  it.effect.each([
-    [ORCHESTRATION_V2_WS_METHODS.forceStopThread, { threadId: ThreadId.make("thread-1") }],
-    [
-      ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
-      { threadId: ThreadId.make("thread-1"), subagentId: NodeId.make("node-1") },
-    ],
-    [ORCHESTRATION_V2_WS_METHODS.launchThread, botLaunchThreadInput],
-    [
-      ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
-      {
-        type: "thread.stop",
-        commandId: CommandId.make("cmd-1"),
-        threadId: ThreadId.make("thread-1"),
-      },
-    ],
-  ] as const)("blocks %s before the handler runs for a bot subject", ([method, payload]) =>
+  it.effect(
+    "blocks forbidden orchestration and review RPCs before handlers run for a bot subject",
+    () =>
+      Effect.gen(function* () {
+        const tested = [
+          ORCHESTRATION_V2_WS_METHODS.forceStopThread,
+          ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
+          ORCHESTRATION_V2_WS_METHODS.launchThread,
+          ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+          ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+          WS_METHODS.reviewVerifyDiff,
+          WS_METHODS.reviewCancelVerifyDiff,
+        ] as const;
+        const group = WsRpcGroup.omit(
+          ...[...WsRpcGroup.requests.keys()].filter(
+            (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+              !(tested as ReadonlyArray<string>).includes(tag),
+          ),
+        );
+        const handled: string[] = [];
+        const failIfRun = (tag: string) =>
+          Effect.sync(() => {
+            handled.push(tag);
+          }).pipe(Effect.andThen(Effect.never));
+        const handlers = Layer.mergeAll(
+          group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.forceStopThread, () =>
+            failIfRun(ORCHESTRATION_V2_WS_METHODS.forceStopThread),
+          ),
+          group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.stopWorkflow, () =>
+            failIfRun(ORCHESTRATION_V2_WS_METHODS.stopWorkflow),
+          ),
+          group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.launchThread, () =>
+            failIfRun(ORCHESTRATION_V2_WS_METHODS.launchThread),
+          ),
+          group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, () =>
+            failIfRun(ORCHESTRATION_V2_WS_METHODS.dispatchCommand),
+          ),
+          group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.releaseReservation, () =>
+            failIfRun(ORCHESTRATION_V2_WS_METHODS.releaseReservation),
+          ),
+          group.toLayerHandler(WS_METHODS.reviewVerifyDiff, () =>
+            failIfRun(WS_METHODS.reviewVerifyDiff),
+          ),
+          group.toLayerHandler(WS_METHODS.reviewCancelVerifyDiff, () =>
+            failIfRun(WS_METHODS.reviewCancelVerifyDiff),
+          ),
+        );
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            handlers.pipe(
+              Layer.provideMerge(
+                RpcAuthorization.layer([AuthOrchestrationReadScope], undefined, botSubject),
+              ),
+            ),
+          ),
+        );
+
+        const expectDenied = <A, E>(call: Effect.Effect<A, E>) =>
+          Effect.gen(function* () {
+            expect(yield* Effect.flip(call)).toMatchObject({
+              requiredPermission: AuthOrchestrationOperateScope,
+            });
+          });
+
+        yield* expectDenied(
+          client[ORCHESTRATION_V2_WS_METHODS.forceStopThread]({
+            threadId: ThreadId.make("thread-1"),
+          }),
+        );
+        yield* expectDenied(
+          client[ORCHESTRATION_V2_WS_METHODS.stopWorkflow]({
+            threadId: ThreadId.make("thread-1"),
+            subagentId: NodeId.make("node-1"),
+          }),
+        );
+        yield* expectDenied(client[ORCHESTRATION_V2_WS_METHODS.launchThread](botLaunchThreadInput));
+        yield* expectDenied(
+          client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.stop",
+            commandId: CommandId.make("cmd-1"),
+            threadId: ThreadId.make("thread-1"),
+          }),
+        );
+        yield* expectDenied(
+          client[ORCHESTRATION_V2_WS_METHODS.releaseReservation]({
+            threadId: ThreadId.make("thread-1"),
+            reservationId: TrimmedNonEmptyString.make("res-1"),
+          }),
+        );
+        yield* expectDenied(
+          client[WS_METHODS.reviewVerifyDiff]({
+            runId: TrimmedNonEmptyString.make("run-1"),
+            cwd: TrimmedNonEmptyString.make("/repo"),
+          }),
+        );
+        yield* expectDenied(
+          client[WS_METHODS.reviewCancelVerifyDiff]({
+            runId: TrimmedNonEmptyString.make("run-1"),
+          }),
+        );
+        expect(handled).toEqual([]);
+      }),
+  );
+});
+
+it.effect(
+  "requires orchestration operate scope for releaseReservation, review.verifyDiff, and review.cancelVerifyDiff",
+  () =>
     Effect.gen(function* () {
-      const handled: string[] = [];
+      const tested = [
+        ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+        WS_METHODS.reviewVerifyDiff,
+        WS_METHODS.reviewCancelVerifyDiff,
+      ] as const;
       const group = WsRpcGroup.omit(
-        ...[...WsRpcGroup.requests.keys()].filter((tag): tag is typeof method => tag !== method),
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+            !(tested as ReadonlyArray<string>).includes(tag),
+        ),
       );
-      const client = yield* RpcTest.makeClient(group).pipe(
+      const handled: string[] = [];
+      const handlers = Layer.mergeAll(
+        group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.releaseReservation, () =>
+          Effect.sync(() => {
+            handled.push(ORCHESTRATION_V2_WS_METHODS.releaseReservation);
+            return { released: false, reservation: null };
+          }),
+        ),
+        group.toLayerHandler(WS_METHODS.reviewVerifyDiff, (input) =>
+          Effect.sync(() => {
+            handled.push(WS_METHODS.reviewVerifyDiff);
+            return {
+              runId: input.runId,
+              cwd: input.cwd,
+              status: "passed" as const,
+              startedAt: "2026-11-22T00:00:00.000Z",
+              completedAt: "2026-11-22T00:00:01.000Z",
+              checks: [],
+              diagnostics: [],
+              truncated: false,
+            };
+          }),
+        ),
+        group.toLayerHandler(WS_METHODS.reviewCancelVerifyDiff, (input) =>
+          Effect.sync(() => {
+            handled.push(WS_METHODS.reviewCancelVerifyDiff);
+            return { runId: input.runId, cancelled: false };
+          }),
+        ),
+      );
+
+      const readOnly = yield* RpcTest.makeClient(group).pipe(
         Effect.provide(
-          Layer.mergeAll(
-            group.toLayerHandler(method, () => Effect.sync(() => handled.push(method))),
-            RpcAuthorization.layer([AuthOrchestrationReadScope], undefined, botSubject),
+          handlers.pipe(Layer.provideMerge(RpcAuthorization.layer([AuthOrchestrationReadScope]))),
+        ),
+      );
+      const expectOperateDenied = <A, E>(call: Effect.Effect<A, E>) =>
+        Effect.gen(function* () {
+          expect(yield* Effect.flip(call)).toMatchObject({
+            requiredPermission: AuthOrchestrationOperateScope,
+          });
+        });
+
+      yield* expectOperateDenied(
+        readOnly[ORCHESTRATION_V2_WS_METHODS.releaseReservation]({
+          threadId: ThreadId.make("thread-1"),
+          reservationId: TrimmedNonEmptyString.make("res-1"),
+        }),
+      );
+      yield* expectOperateDenied(
+        readOnly[WS_METHODS.reviewVerifyDiff]({
+          runId: TrimmedNonEmptyString.make("run-1"),
+          cwd: TrimmedNonEmptyString.make("/repo"),
+        }),
+      );
+      yield* expectOperateDenied(
+        readOnly[WS_METHODS.reviewCancelVerifyDiff]({
+          runId: TrimmedNonEmptyString.make("run-1"),
+        }),
+      );
+      expect(handled).toEqual([]);
+
+      const operator = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          handlers.pipe(
+            Layer.provideMerge(RpcAuthorization.layer([AuthOrchestrationOperateScope])),
           ),
         ),
       );
-      expect(yield* client[method](payload as never).pipe(Effect.flip)).toMatchObject({
-        requiredPermission: AuthOrchestrationOperateScope,
+      yield* operator[ORCHESTRATION_V2_WS_METHODS.releaseReservation]({
+        threadId: ThreadId.make("thread-1"),
+        reservationId: TrimmedNonEmptyString.make("res-1"),
       });
-      expect(handled).toEqual([]);
+      yield* operator[WS_METHODS.reviewVerifyDiff]({
+        runId: TrimmedNonEmptyString.make("run-1"),
+        cwd: TrimmedNonEmptyString.make("/repo"),
+      });
+      yield* operator[WS_METHODS.reviewCancelVerifyDiff]({
+        runId: TrimmedNonEmptyString.make("run-1"),
+      });
+      expect(handled).toEqual([
+        ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+        WS_METHODS.reviewVerifyDiff,
+        WS_METHODS.reviewCancelVerifyDiff,
+      ]);
     }),
-  );
-});
+);

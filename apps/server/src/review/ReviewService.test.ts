@@ -1,16 +1,24 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { ProjectId } from "@egresscode/contracts";
+import {
+  ProjectId,
+  TrimmedNonEmptyString,
+  type ReviewDiffPreviewInput,
+} from "@egresscode/contracts";
+import { symlinksSupported } from "@egresscode/shared/testing/symlinks";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import type * as VcsDriver from "../vcs/VcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
 import * as ReviewService from "./ReviewService.ts";
@@ -19,6 +27,9 @@ function layer(input: {
   readonly workspaceRoot: string;
   readonly baseDir: string;
   readonly detectCalls?: Array<{ readonly cwd: string }>;
+  readonly detectGitRepo?: boolean;
+  readonly diffPreviewCalls?: Array<ReviewDiffPreviewInput>;
+  readonly totalUnscopedFiles?: number;
   readonly worktreesDirectory?: string;
   readonly previousWorktreesDirectories?: ReadonlyArray<string>;
   readonly projectRoots?: ReadonlyArray<string> | "unavailable";
@@ -74,15 +85,41 @@ function layer(input: {
         get: () => Effect.die("unexpected VCS registry get"),
         resolve: () => Effect.die("unexpected VCS registry resolve"),
         detect: (request) =>
-          Effect.sync(() => {
+          Effect.gen(function* (): Effect.fn.Return<VcsDriverRegistry.VcsDriverHandle | null> {
             input.detectCalls?.push({ cwd: request.cwd });
-            return null;
+            if (!input.detectGitRepo) return null;
+            return {
+              kind: "git",
+              repository: {
+                kind: "git",
+                rootPath: TrimmedNonEmptyString.make(request.cwd),
+                metadataPath: null,
+                freshness: {
+                  source: "live-local",
+                  observedAt: yield* DateTime.now,
+                  expiresAt: Option.none(),
+                },
+              },
+              driver: {} as VcsDriver.VcsDriver["Service"],
+            };
           }),
       }),
     ),
     Layer.provide(
       Layer.mock(GitVcsDriver.GitVcsDriver)({
         listWorktreePaths: () => Effect.succeed([...(input.gitWorktrees ?? [])]),
+        getReviewDiffPreview: (previewInput) =>
+          Effect.gen(function* () {
+            input.diffPreviewCalls?.push(previewInput);
+            return {
+              cwd: previewInput.cwd,
+              generatedAt: yield* DateTime.now,
+              sources: [],
+              ...(input.totalUnscopedFiles !== undefined
+                ? { totalUnscopedFiles: input.totalUnscopedFiles }
+                : {}),
+            };
+          }),
       }),
     ),
     Layer.provide(
@@ -144,9 +181,13 @@ describe("ReviewService", () => {
       );
       assert.strictEqual(result.cwd, previous);
 
-      const rootLink = `${baseDir}/root-link`;
-      yield* fs.symlink("/", rootLink);
-      for (const worktreesDirectory of ["/", rootLink]) {
+      const worktreesDirectories = ["/"];
+      if (symlinksSupported) {
+        const rootLink = `${baseDir}/root-link`;
+        yield* fs.symlink("/", rootLink);
+        worktreesDirectories.push(rootLink);
+      }
+      for (const worktreesDirectory of worktreesDirectories) {
         const error = yield* Effect.gen(function* () {
           const review = yield* ReviewService.ReviewService;
           return yield* review.getDiffPreview({ cwd: outsideRoot }).pipe(Effect.flip);
@@ -234,32 +275,35 @@ describe("ReviewService", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("allows a thread's worktree linked from a managed folder to a checkout elsewhere", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
-      const managed = yield* fs.realPath(
-        yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-worktrees-" }),
-      );
-      const checkout = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-checkout-" });
-      yield* fs.symlink(checkout, `${managed}/feature`);
+  // Windows without Developer Mode or elevation cannot create directory symlinks.
+  it.effect.skipIf(!symlinksSupported)(
+    "allows a thread's worktree linked from a managed folder to a checkout elsewhere",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
+        const managed = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-worktrees-" }),
+        );
+        const checkout = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-checkout-" });
+        yield* fs.symlink(checkout, `${managed}/feature`);
 
-      const result = yield* Effect.gen(function* () {
-        const review = yield* ReviewService.ReviewService;
-        return yield* review.getDiffPreview({ cwd: checkout });
-      }).pipe(
-        Effect.provide(
-          layer({
-            workspaceRoot,
-            baseDir,
-            worktreesDirectory: managed,
-            threadWorktrees: [{ worktreePath: `${managed}/feature` }],
-          }),
-        ),
-      );
-      assert.strictEqual(result.cwd, checkout);
-    }).pipe(Effect.provide(NodeServices.layer)),
+        const result = yield* Effect.gen(function* () {
+          const review = yield* ReviewService.ReviewService;
+          return yield* review.getDiffPreview({ cwd: checkout });
+        }).pipe(
+          Effect.provide(
+            layer({
+              workspaceRoot,
+              baseDir,
+              worktreesDirectory: managed,
+              threadWorktrees: [{ worktreePath: `${managed}/feature` }],
+            }),
+          ),
+        );
+        assert.strictEqual(result.cwd, checkout);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("allows roots from the project's additionalWorkspaceRoots setting", () =>
@@ -319,6 +363,96 @@ describe("ReviewService", () => {
         const error = yield* review(outsideRoot, settingsOverrides).pipe(Effect.flip);
         assert.strictEqual(error._tag, "VcsRepositoryDetectionError");
       }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("rejects unsafe scoped diff paths before running VCS detection", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
+      const detectCalls: Array<{ readonly cwd: string }> = [];
+      const diffPreviewCalls: Array<ReviewDiffPreviewInput> = [];
+
+      const unsafePaths = [
+        "/etc/passwd",
+        "C:\\Windows\\System32\\drivers\\etc\\hosts",
+        "../outside.ts",
+        "apps/server/../../secret.ts",
+        "./whole-repo.ts",
+        ".",
+        "apps//double-slash.ts",
+        "apps/trailing-slash/",
+        ":(exclude)apps/server/src/index.ts",
+        "apps/server/src/\0nul.ts",
+        "apps/server/src/line\nbreak.ts",
+      ];
+
+      for (const badPath of unsafePaths) {
+        const error = yield* Effect.gen(function* () {
+          const service = yield* ReviewService.ReviewService;
+          return yield* service
+            .getDiffPreview({
+              cwd: workspaceRoot,
+              paths: [badPath as typeof TrimmedNonEmptyString.Type],
+            })
+            .pipe(Effect.flip);
+        }).pipe(
+          Effect.provide(
+            layer({
+              workspaceRoot,
+              baseDir,
+              detectCalls,
+              detectGitRepo: true,
+              diffPreviewCalls,
+            }),
+          ),
+        );
+
+        assert.strictEqual(error._tag, "VcsRepositoryDetectionError");
+        assert.strictEqual(error.operation, "ReviewService.getDiffPreview");
+      }
+
+      assert.deepStrictEqual(detectCalls, []);
+      assert.deepStrictEqual(diffPreviewCalls, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("normalizes and deduplicates scoped diff paths before forwarding to GitVcsDriver", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
+      const diffPreviewCalls: Array<ReviewDiffPreviewInput> = [];
+
+      const result = yield* Effect.gen(function* () {
+        const service = yield* ReviewService.ReviewService;
+        return yield* service.getDiffPreview({
+          cwd: workspaceRoot,
+          paths: [
+            TrimmedNonEmptyString.make("apps\\server\\src\\review\\ReviewService.ts"),
+            TrimmedNonEmptyString.make("apps/server/src/review/ReviewService.ts"),
+            TrimmedNonEmptyString.make("packages\\contracts\\src\\review.ts"),
+          ],
+        });
+      }).pipe(
+        Effect.provide(
+          layer({
+            workspaceRoot,
+            baseDir,
+            detectGitRepo: true,
+            diffPreviewCalls,
+            totalUnscopedFiles: 4,
+          }),
+        ),
+      );
+
+      assert.strictEqual(result.totalUnscopedFiles, 4);
+      assert.strictEqual(diffPreviewCalls.length, 1);
+      assert.deepStrictEqual(diffPreviewCalls[0]?.paths, [
+        "apps/server/src/review/ReviewService.ts",
+        "packages/contracts/src/review.ts",
+      ]);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -94,16 +94,23 @@ export interface T3McpToolDefinition {
   readonly displayName: string;
   readonly labels: readonly [action: string, running: string, completed: string, detail: string];
   readonly icon: "eccode" | "browser" | "device" | "pull-request";
-  readonly summaryAction: T3McpToolSummaryAction;
+  readonly summaryAction: T3McpToolSummaryAction | GenericMcpToolSummaryAction;
 }
+
+type GenericMcpToolSummaryAction = "code-search" | "read" | "edit" | "search" | "other";
 
 function tool(
   labels: T3McpToolDefinition["labels"],
-  summaryAction: T3McpToolSummaryAction,
-  icon: T3McpToolDefinition["icon"] = "eccode",
+  summaryAction: T3McpToolDefinition["summaryAction"],
+  icon: T3McpToolDefinition["icon"] | "code-search" | "read" | "edit" = "eccode",
   displayName = `${labels[0]} ${labels[3]}`,
 ): T3McpToolDefinition {
-  return { displayName, labels, icon, summaryAction };
+  return {
+    displayName,
+    labels,
+    icon: icon === "read" || icon === "code-search" || icon === "edit" ? "eccode" : icon,
+    summaryAction,
+  };
 }
 
 // Codex registers "eccode-direct" for T3 tools kept out of Code Mode.
@@ -158,6 +165,7 @@ const MCP_WRAPPER_KEYS = new Set([
   "toolSummary",
   "toolAction",
 ]);
+const NAMED_MCP_WRAPPER_KEYS = new Set(["arguments", "toolSummary", "toolAction"]);
 
 function plainRecord(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
@@ -183,12 +191,26 @@ export function unwrapMcpWrapperToolCall(input: {
 }): { serverName: string; toolName: string; argumentsRecord: Record<string, unknown> } | undefined {
   const name = input.toolName?.trim();
   const title = input.title?.trim();
-  const identity = name && name !== "Tool" ? name : title;
-  if (identity && identity !== "Tool" && !MCP_WRAPPER_NAME.test(identity)) return undefined;
+  const identity = name && !/^(?:tool|running tool|tool call|terminal)$/i.test(name) ? name : title;
   const args = plainRecord(input.args);
   const serverName = typeof args?.ServerName === "string" ? args.ServerName.trim() : "";
   const toolName = typeof args?.ToolName === "string" ? args.ToolName.trim() : "";
-  if (!serverName || !toolName) return undefined;
+  if (!serverName && !toolName && args && Object.hasOwn(args, "arguments")) {
+    const namedIdentity = identity && MCP_WRAPPER_NAME.test(identity) ? title : identity;
+    const namedTool = resolveT3McpToolId(namedIdentity?.replace(/^Running\s+/i, ""));
+    const value = args.arguments;
+    const record = typeof value === "string" ? parseRecord(value) : plainRecord(value);
+    return namedTool && record
+      ? { serverName: "eccode", toolName: namedTool, argumentsRecord: record }
+      : undefined;
+  }
+  if (
+    !serverName ||
+    !toolName ||
+    (identity && identity !== "Tool" && !MCP_WRAPPER_NAME.test(identity))
+  ) {
+    return undefined;
+  }
   const argsValue = args?.Arguments;
   const record =
     (typeof argsValue === "string" ? parseRecord(argsValue) : plainRecord(argsValue)) ?? {};
@@ -204,7 +226,9 @@ export function unwrapMcpWrapperToolDetail(input: {
   detail?: string | null | undefined;
 }): ReturnType<typeof unwrapMcpWrapperToolCall> {
   const args = input.detail == null ? undefined : parseRecord(input.detail);
-  if (!args || Object.keys(args).some((key) => !MCP_WRAPPER_KEYS.has(key))) return undefined;
+  if (!args) return undefined;
+  const keys = Object.hasOwn(args, "arguments") ? NAMED_MCP_WRAPPER_KEYS : MCP_WRAPPER_KEYS;
+  if (Object.keys(args).some((key) => !keys.has(key))) return undefined;
   return unwrapMcpWrapperToolCall({ ...input, args });
 }
 
@@ -453,6 +477,27 @@ const EC_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   computer_scroll: tool(["Scroll", "Scrolling", "Scrolled", "the desktop"], "browser"),
   ec_scratchpad: tool(["Update", "Updating", "Updated", "the scratchpad"], "thread-update"),
   ec_checklist: tool(["Update", "Updating", "Updated", "the checklist"], "thread-update"),
+  ec_ws_map: tool(["Map", "Mapping", "Mapped", "the workspace"], "code-search", "code-search"),
+  ec_ws_search: tool(
+    ["Search", "Searching", "Searched", "workspace code"],
+    "code-search",
+    "code-search",
+  ),
+  ec_ws_symbols: tool(
+    ["Search", "Searching", "Searched", "workspace symbols"],
+    "code-search",
+    "code-search",
+  ),
+  ec_ws_read: tool(["Read", "Reading", "Read", "workspace files"], "read", "read"),
+  ec_ws_replace: tool(["Edit", "Editing", "Edited", "workspace files"], "edit", "edit"),
+  ec_ws_recent: tool(["List", "Listing", "Listed", "recent workspace files"], "read", "read"),
+  ec_lesson_read: tool(["Read", "Reading", "Read", "workspace lessons"], "read"),
+  ec_lesson_search: tool(["Search", "Searching", "Searched", "workspace lessons"], "search"),
+  ec_lesson_add: tool(["Record", "Recording", "Recorded", "a workspace lesson"], "edit"),
+  ec_build_hint: tool(["Check", "Checking", "Checked", "workspace build hints"], "other"),
+  ec_verify_diff: tool(["Verify", "Verifying", "Verified", "the diff"], "other"),
+  component_workbench: tool(["Open", "Opening", "Opened", "the component workbench"], "other"),
+  tool_search: tool(["Search", "Searching", "Searched", "MCP tools"], "search"),
   run_scheduled_task_now: tool(
     ["Run", "Running", "Requested a run of", "a scheduled task"],
     "schedule-run",
@@ -653,7 +698,17 @@ export function resolveT3McpSummaryAction(
   if (definition === null) return null;
   const summarize = ACTION_SUMMARIES[resolveT3McpToolName(toolName!) ?? ""];
   const fields = asSummaryInput(input);
-  return (fields && summarize?.(fields)) ?? definition.summaryAction;
+  const action = (fields && summarize?.(fields)) ?? definition.summaryAction;
+  switch (action) {
+    case "code-search":
+    case "read":
+    case "edit":
+    case "search":
+    case "other":
+      return null;
+    default:
+      return action;
+  }
 }
 
 export function resolveT3McpToolPresentation(

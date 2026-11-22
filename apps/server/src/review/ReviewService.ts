@@ -41,7 +41,7 @@ export class ReviewService extends Context.Service<
       input: ReviewDiffFileContentsInput,
     ) => Effect.Effect<ReviewDiffFileContentsResult, ReviewDiffPreviewError>;
   }
->()("t3/review/ReviewService") {}
+>()("ec/review/ReviewService") {}
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -115,16 +115,32 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     yield* assertWorkspaceBoundCwd("ReviewService.getDiffPreview", input.cwd);
 
-    const handle = yield* vcsRegistry.detect({ cwd: input.cwd, requestedKind: "auto" });
+    let normalizedInput = input;
+    if (input.paths !== undefined) {
+      const normalized = GitVcsDriver.normalizeScopedReviewPaths(input.paths);
+      if (!normalized.ok) {
+        return yield* new VcsRepositoryDetectionError({
+          operation: "ReviewService.getDiffPreview",
+          cwd: input.cwd,
+          detail: `Invalid scoped diff path "${normalized.invalidPath}": ${normalized.reason}`,
+        });
+      }
+      normalizedInput = {
+        ...input,
+        paths: normalized.paths,
+      };
+    }
+
+    const handle = yield* vcsRegistry.detect({ cwd: normalizedInput.cwd, requestedKind: "auto" });
     if (!handle) {
       return {
-        cwd: input.cwd,
+        cwd: normalizedInput.cwd,
         generatedAt: yield* DateTime.now,
         sources: [],
       };
     }
 
-    return yield* git.getReviewDiffPreview(input);
+    return yield* git.getReviewDiffPreview(normalizedInput);
   });
 
   const getDiffFileContents: ReviewService["Service"]["getDiffFileContents"] = Effect.fn(

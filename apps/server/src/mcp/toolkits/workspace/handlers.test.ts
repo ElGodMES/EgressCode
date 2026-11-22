@@ -15,6 +15,7 @@ import {
   VcsProcessSpawnError,
 } from "@egresscode/contracts";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -23,18 +24,28 @@ import * as Path from "effect/Path";
 import { Tool } from "effect/ai";
 import { ChildProcessSpawner } from "effect/process";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import {
+  releaseTeamReservation,
+  reserveTeamFiles,
+  teamScratchpadScope,
+} from "../../../teamScratchpadStore.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as KnownWorkspaces from "../../../workspace/KnownWorkspaces.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "../../../workspace/WorkspacePaths.ts";
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
-import { LEAF_INSPECTOR_PROMPT_MARKER, PLANNER_PROMPT_MARKER } from "../../delegatedTaskModes.ts";
+import {
+  LEAF_INSPECTOR_PROMPT_MARKER,
+  PLANNER_PROMPT_MARKER,
+  taskPrompt,
+} from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
@@ -74,6 +85,7 @@ const makeLayer = (input: {
   readonly workspaceSearchContents?: WorkspaceEntries.WorkspaceEntries["Service"]["searchContents"];
   readonly mutationGate?: Effect.Effect<void>;
   readonly mutationQueue?: Effect.Effect<void>;
+  readonly configLayer?: Layer.Layer<ServerConfig.ServerConfig>;
 }) => {
   const baseParentShell = { ...liveThreadShell(parentThreadId), projectId };
   const shells =
@@ -94,17 +106,31 @@ const makeLayer = (input: {
           },
         });
   const subagentsByParent =
-    input.delegatedRole === undefined || input.callerId === undefined
-      ? []
-      : [
+    input.delegatedRole !== undefined && input.callerId !== undefined
+      ? [
           {
+            origin: "app_owned" as const,
             childThreadId: input.callerId,
             prompt:
               input.delegatedRole === "inspector"
                 ? `${LEAF_INSPECTOR_PROMPT_MARKER}\nInspect symbols.`
                 : `${PLANNER_PROMPT_MARKER}\nPlan symbols.`,
           },
-        ];
+        ]
+      : Object.values(shells)
+          .filter(
+            (shell) =>
+              shell.lineage.relationshipToParent === "subagent" &&
+              shell.lineage.parentThreadId === parentThreadId,
+          )
+          .map((shell) => ({
+            origin: "app_owned" as const,
+            childThreadId: shell.id,
+            prompt: taskPrompt({ task: "Edit workspace", role: "implementation" }),
+          }));
+  const layerServerConfig =
+    input.configLayer ??
+    ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "t3-ws-mcp-test-" });
   const layerWorkspaceEntries = Layer.mock(WorkspaceEntries.WorkspaceEntries)({
     searchContents:
       input.workspaceSearchContents ??
@@ -124,7 +150,7 @@ const makeLayer = (input: {
         WorkspacePaths.layer,
         layerWorkspaceEntries,
         Layer.mock(KnownWorkspaces.KnownWorkspaces)({ assertContains: () => Effect.void }),
-        ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "t3-ws-mcp-test-" }),
+        layerServerConfig,
         input.mutationGate === undefined
           ? Layer.empty
           : Layer.succeed(WorkspaceFileSystem.WorkspaceFileMutationGate, input.mutationGate),
@@ -137,6 +163,7 @@ const makeLayer = (input: {
   return McpToolAccess.HandlersLayer.layer(WorkspaceHandlers.layer).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
+        layerServerConfig,
         layerWorkspaceFileSystem,
         Layer.succeed(
           VcsProcess.VcsProcess,
@@ -946,6 +973,17 @@ it.effect("ec_ws_search accepts pattern, glob, and limit", () =>
       );
       yield* fs.writeFileString(path.join(workspaceRoot, "src", "windows_printer.rs"), "keep me\n");
       yield* fs.writeFileString(path.join(workspaceRoot, "src", "other.rs"), "keep me\nPw no\n");
+      yield* fs.makeDirectory(path.join(workspaceRoot, "src", "nested"), { recursive: true });
+      yield* fs.writeFileString(path.join(workspaceRoot, "root.ts"), "glob needle\n");
+      yield* fs.writeFileString(path.join(workspaceRoot, "src", "file.ts"), "glob needle\n");
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "src", "nested", "file.ts"),
+        "glob needle\n",
+      );
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "src", "nested", "view.tsx"),
+        "glob needle\n",
+      );
 
       yield* Effect.gen(function* () {
         const zpl = expectText(
@@ -978,6 +1016,21 @@ it.effect("ec_ws_search accepts pattern, glob, and limit", () =>
         const capped = expectText(yield* call("ec_ws_search", { query: "keep me", limit: 1 }));
         expect(capped.split("\n")[0]).toBe("1/3 hits, truncated, next_cursor=1");
         expect(capped.split("\n").filter((line) => /^\d+:\d+\| /.test(line))).toHaveLength(1);
+
+        for (const [glob, expectedFiles] of [
+          ["*.ts", ["root.ts", "src/file.ts", "src/nested/file.ts"]],
+          ["*.{ts,tsx}", ["root.ts", "src/file.ts", "src/nested/file.ts", "src/nested/view.tsx"]],
+          ["src/*.ts", ["src/file.ts"]],
+          ["./*.ts", ["root.ts"]],
+          ["**/file.ts", ["src/file.ts", "src/nested/file.ts"]],
+          ["src\\*.ts", ["src/file.ts"]],
+        ] as const) {
+          const result = expectText(yield* call("ec_ws_search", { query: "glob needle", glob }));
+          const files = result
+            .split("\n")
+            .flatMap((line) => /^(.+) \((?:typescript|tsx)\)$/.exec(line)?.[1] ?? []);
+          expect(files.sort(), glob).toEqual(expectedFiles);
+        }
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
@@ -3245,4 +3298,162 @@ it.effect("plain-text workspace outputs materially shrink payloads compared to l
       }).pipe(Effect.provide(layer));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_replace warns on warn-mode peer reservations, blocks block-mode peer reservations without self-blocking, and allows edits after release or TTL expiry",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-res-" });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-ws-replace-res-state-" }),
+          ),
+        );
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src", "auth"), { recursive: true });
+        const loginFile = path.join(workspaceRoot, "src", "auth", "login.ts");
+        yield* fs.writeFileString(loginFile, "export const step = 'initial';\n");
+
+        const shells: Record<string, OrchestrationV2ThreadShell> = {
+          [parentThreadId]: {
+            ...liveThreadShell(parentThreadId),
+            projectId,
+            title: "Orchestrator",
+          },
+          [childThreadId]: {
+            ...liveThreadShell(childThreadId),
+            projectId,
+            title: "Coder A",
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent",
+            },
+          },
+          [siblingThreadId]: {
+            ...liveThreadShell(siblingThreadId),
+            projectId,
+            title: "Coder B",
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent",
+            },
+          },
+        };
+
+        const layerFor = (callerId: ThreadId) =>
+          makeLayer({
+            callerId,
+            subagent: callerId !== parentThreadId,
+            workspaceRoot,
+            shells,
+            configLayer,
+          });
+
+        yield* TestClock.adjust(Duration.millis(Date.UTC(2026, 10, 18, 18, 0, 0)));
+
+        const scope = yield* teamScratchpadScope(parentThreadId).pipe(Effect.provide(configLayer));
+
+        // 1. Block-mode reservation by Coder A: Coder A can edit without warning; Coder B gets capability_denied and file is untouched.
+        const blockRes = yield* reserveTeamFiles(scope, {
+          ownerThreadId: childThreadId,
+          ownerLabel: "Coder A",
+          root: workspaceRoot,
+          files: ["src/auth"],
+          mode: "block",
+          ttlMinutes: 10,
+        }).pipe(Effect.provide(configLayer));
+
+        const selfEdit = expectText(
+          yield* call("ec_ws_replace", {
+            path: "src/auth/login.ts",
+            line: 1,
+            old: "'initial'",
+            new: "'by-owner'",
+          }).pipe(Effect.provide(layerFor(childThreadId))),
+        );
+        expect(selfEdit).toContain("OK src/auth/login.ts (1 replacement");
+        expect(selfEdit).not.toContain("WARN reservation");
+        expect(yield* fs.readFileString(loginFile)).toBe("export const step = 'by-owner';\n");
+
+        const blockedPeer = yield* call("ec_ws_replace", {
+          path: "src/auth/login.ts",
+          line: 1,
+          old: "'by-owner'",
+          new: "'blocked-peer'",
+        }).pipe(Effect.provide(layerFor(siblingThreadId)));
+        expect(blockedPeer).toMatchObject({ code: "capability_denied" });
+        const blockedMessage = String((blockedPeer as { message: string }).message);
+        expect(blockedMessage).toContain("Coder A");
+        expect(blockedMessage).toContain(childThreadId);
+        expect(blockedMessage).toContain("block");
+        expect(blockedMessage).toContain("src/auth/login.ts");
+        expect(blockedMessage).toContain(blockRes.reservation.id);
+        expect(yield* fs.readFileString(loginFile)).toBe("export const step = 'by-owner';\n");
+
+        // 2. Downgrade to warn mode: Coder B can edit and receives structured warning naming owner, mode, path, and reservation id.
+        const warnRes = yield* reserveTeamFiles(scope, {
+          ownerThreadId: childThreadId,
+          ownerLabel: "Coder A",
+          reservationId: blockRes.reservation.id,
+          root: workspaceRoot,
+          files: ["src/auth"],
+          mode: "warn",
+          ttlMinutes: 5,
+        }).pipe(Effect.provide(configLayer));
+
+        const warnedPeer = expectText(
+          yield* call("ec_ws_replace", {
+            path: "src/auth/login.ts",
+            line: 1,
+            old: "'by-owner'",
+            new: "'warned-peer'",
+          }).pipe(Effect.provide(layerFor(siblingThreadId))),
+        );
+        expect(warnedPeer).toContain("OK src/auth/login.ts (1 replacement");
+        expect(warnedPeer).toContain(
+          `WARN reservation '${warnRes.reservation.id}' (mode=warn) on src/auth/login.ts: owned by Coder A (${childThreadId})`,
+        );
+        expect(yield* fs.readFileString(loginFile)).toBe("export const step = 'warned-peer';\n");
+
+        // 3. TTL expiry clears warning; explicit release also clears block reservation.
+        yield* TestClock.adjust(Duration.minutes(6));
+        const afterExpiry = expectText(
+          yield* call("ec_ws_replace", {
+            path: "src/auth/login.ts",
+            line: 1,
+            old: "'warned-peer'",
+            new: "'after-expiry'",
+          }).pipe(Effect.provide(layerFor(siblingThreadId))),
+        );
+        expect(afterExpiry).not.toContain("WARN reservation");
+
+        const secondBlock = yield* reserveTeamFiles(scope, {
+          ownerThreadId: childThreadId,
+          ownerLabel: "Coder A",
+          root: workspaceRoot,
+          files: ["src/auth/login.ts"],
+          mode: "block",
+        }).pipe(Effect.provide(configLayer));
+        yield* releaseTeamReservation(scope, {
+          callerThreadId: childThreadId,
+          reservationId: secondBlock.reservation.id,
+        }).pipe(Effect.provide(configLayer));
+
+        const afterRelease = expectText(
+          yield* call("ec_ws_replace", {
+            path: "src/auth/login.ts",
+            line: 1,
+            old: "'after-expiry'",
+            new: "'after-release'",
+          }).pipe(Effect.provide(layerFor(siblingThreadId))),
+        );
+        expect(afterRelease).toContain("OK src/auth/login.ts (1 replacement");
+        expect(afterRelease).not.toContain("WARN reservation");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );

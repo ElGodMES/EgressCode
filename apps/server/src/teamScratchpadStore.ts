@@ -1,12 +1,25 @@
 import {
-  OrchestratorMcpFailure,
-  type OrchestrationV2ThreadShell,
+  CompletionReceiptSummary,
+  type NodeId,
+  OrchestrationV2FileReservation,
+  type OrchestrationV2FileReservationMode,
   type OrchestrationV2GetThreadScratchpadInput,
+  type OrchestrationV2ReleaseReservationInput,
+  type OrchestrationV2ReleaseReservationOutput,
+  type OrchestrationV2ScratchpadEntry,
   type OrchestrationV2ThreadScratchpad,
+  type OrchestrationV2ThreadShell,
+  OrchestratorMcpFailure,
   type ThreadId,
 } from "@egresscode/contracts";
 import { isWindowsRenameLock } from "@egresscode/shared/atomicWrite";
 import * as HostProcess from "@egresscode/shared/HostProcess";
+import {
+  isAbsolutePath,
+  normalizeProjectPathForComparison,
+  normalizeProjectPathForDispatch,
+  resolveWorkspaceFilePath,
+} from "@egresscode/shared/path";
 import {
   addChecklistItem,
   appendScratchpadNote,
@@ -38,6 +51,7 @@ import {
   type ChecklistItemInput,
   type ChecklistItemMetadata,
   type ChecklistItemStatus,
+  type ScratchpadNoteEntry,
 } from "@egresscode/shared/scratchpad";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -55,9 +69,15 @@ import * as Schema from "effect/Schema";
 import * as ServerConfig from "./config.ts";
 import { unavailable } from "./mcp/threadAccess.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import { toWorkspaceRelativePosixPath } from "./review/verificationDiagnostics.ts";
 
 export const TEAM_SCRATCHPAD_ROOT_DIR = "scratchpads";
 export const TEAM_CHECKLIST_FILE_NAME = "checklist.md";
+export const TEAM_RESERVATIONS_FILE_NAME = "reservations.json";
+export const TEAM_RECEIPTS_FILE_NAME = "receipts.json";
+const TEAM_DELEGATED_TASKS_FILE_NAME = "delegated-tasks.json";
+const MAX_TEAM_RECEIPTS = 100;
+const MAX_TEAM_DELEGATED_TASKS = 200;
 
 const MAX_LINEAGE_DEPTH = 8;
 const TEAM_DIR_SLUG_MAX = 48;
@@ -131,6 +151,8 @@ export interface TeamScratchpadScope {
   readonly dir: string;
   readonly scratchpadPath: string;
   readonly checklistPath: string;
+  readonly reservationsPath: string;
+  readonly receiptsPath: string;
 }
 
 /** The file pair a top-level team thread shares with its delegated descendants. */
@@ -149,6 +171,8 @@ export const teamScratchpadScope = Effect.fn("TeamScratchpadStore.teamScratchpad
     dir,
     scratchpadPath: path.join(dir, SCRATCHPAD_FILE_NAME),
     checklistPath: path.join(dir, TEAM_CHECKLIST_FILE_NAME),
+    reservationsPath: path.join(dir, TEAM_RESERVATIONS_FILE_NAME),
+    receiptsPath: path.join(dir, TEAM_RECEIPTS_FILE_NAME),
   } satisfies TeamScratchpadScope;
 });
 
@@ -975,6 +999,37 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
   },
 );
 
+const LEADING_HEADING_REGEX = /^#{1,4}\s+(?<heading>.+?)\s*$/u;
+const LEADING_AUTHOR_BRACKET_REGEX = /^\[[^\]\r\n]{1,64}\]\s*(?<rest>[\s\S]*)$/u;
+
+function extractScratchpadEntryHeading(text: string): string | undefined {
+  const trimmed = text.trim();
+  const lineBreak = trimmed.indexOf("\n");
+  const firstLine = (lineBreak === -1 ? trimmed : trimmed.slice(0, lineBreak)).trim();
+  const rawHeading = LEADING_HEADING_REGEX.exec(firstLine)?.groups?.heading?.trim();
+  if (rawHeading === undefined || rawHeading.length === 0) return undefined;
+  const bracketRest = LEADING_AUTHOR_BRACKET_REGEX.exec(rawHeading)?.groups?.rest?.trim();
+  if (bracketRest !== undefined) {
+    return bracketRest.length > 0 ? bracketRest : undefined;
+  }
+  return rawHeading;
+}
+
+function toWireScratchpadEntry(
+  source: ScratchpadNoteEntry,
+  text: string,
+): OrchestrationV2ScratchpadEntry {
+  const heading = extractScratchpadEntryHeading(text);
+  return {
+    text,
+    ...(source.timestamp !== undefined ? { timestamp: source.timestamp } : {}),
+    ...(source.timestampMs !== undefined ? { timestampMs: source.timestampMs } : {}),
+    ...(source.author !== undefined ? { author: source.author } : {}),
+    ...(heading !== undefined ? { heading } : {}),
+    structured: source.structured,
+  };
+}
+
 function scratchpadPage(
   raw: string,
   input: Omit<OrchestrationV2GetThreadScratchpadInput, "threadId">,
@@ -1024,9 +1079,11 @@ function scratchpadPage(
     }
   }
   const page: Array<string> = [];
+  const pageEntries: Array<OrchestrationV2ScratchpadEntry> = [];
   let available = maxBytes;
   while (end > 0 && page.length < limit) {
-    const entry = entries[end - 1]!.text;
+    const sourceEntry = entries[end - 1]!;
+    const entry = sourceEntry.text;
     const text =
       remaining === 0 ? entry : Buffer.from(entry).subarray(0, remaining).toString("utf8");
     const bytes = utf8ByteLength(text);
@@ -1037,22 +1094,716 @@ function scratchpadPage(
           return { error: "Increase maxBytes to fit the next UTF-8 character." };
         }
         page.push(tail);
+        pageEntries.push(toWireScratchpadEntry(sourceEntry, tail));
         remaining = bytes - utf8ByteLength(tail);
       }
       break;
     }
     page.push(text);
+    pageEntries.push(toWireScratchpadEntry(sourceEntry, text));
     end -= 1;
     remaining = 0;
     available -= bytes + 2;
   }
   return {
     notes: page.reverse().join("\n\n"),
+    entries: pageEntries.reverse(),
     truncated: end > 0,
     totalBytes: utf8ByteLength(notes),
     nextCursor: end > 0 ? `${revision}:${end}:${remaining}` : null,
   };
 }
+
+const decodeReservationOption = Schema.decodeUnknownOption(OrchestrationV2FileReservation);
+const decodeReceiptOption = Schema.decodeUnknownOption(CompletionReceiptSummary);
+
+function decodeReservationsJson(raw: string): ReadonlyArray<OrchestrationV2FileReservation> {
+  if (raw.trim().length === 0) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  const candidates = Array.isArray(parsed)
+    ? parsed
+    : typeof parsed === "object" &&
+        parsed !== null &&
+        Array.isArray((parsed as { readonly reservations?: unknown }).reservations)
+      ? (parsed as { readonly reservations: ReadonlyArray<unknown> }).reservations
+      : [];
+  const decoded: Array<OrchestrationV2FileReservation> = [];
+  for (const item of candidates) {
+    const option = decodeReservationOption(item);
+    if (Option.isSome(option)) decoded.push(option.value);
+  }
+  return decoded;
+}
+
+function encodeReservationsJson(
+  reservations: ReadonlyArray<OrchestrationV2FileReservation>,
+): string {
+  return reservations.length === 0
+    ? ""
+    : `${JSON.stringify({ version: 1, reservations }, null, 2)}\n`;
+}
+
+function decodeReceiptsJson(raw: string): ReadonlyArray<CompletionReceiptSummary> {
+  if (raw.trim().length === 0) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  const candidates = Array.isArray(parsed)
+    ? parsed
+    : typeof parsed === "object" &&
+        parsed !== null &&
+        Array.isArray((parsed as { readonly receipts?: unknown }).receipts)
+      ? (parsed as { readonly receipts: ReadonlyArray<unknown> }).receipts
+      : [];
+  const decoded: Array<CompletionReceiptSummary> = [];
+  for (const item of candidates) {
+    const option = decodeReceiptOption(item);
+    if (Option.isSome(option)) decoded.push(option.value);
+  }
+  return decoded;
+}
+
+function encodeReceiptsJson(receipts: ReadonlyArray<CompletionReceiptSummary>): string {
+  return receipts.length === 0 ? "" : `${JSON.stringify({ version: 1, receipts }, null, 2)}\n`;
+}
+
+function isReservationExpired(reservation: OrchestrationV2FileReservation, nowMs: number): boolean {
+  if (reservation.expiresAt === null) return false;
+  const expiresMs = Date.parse(reservation.expiresAt);
+  return !Number.isFinite(expiresMs) || expiresMs <= nowMs;
+}
+
+function activeReservationsAt(
+  reservations: ReadonlyArray<OrchestrationV2FileReservation>,
+  nowMs: number,
+): ReadonlyArray<OrchestrationV2FileReservation> {
+  return reservations.filter(
+    (reservation) => reservation.releasedAt === null && !isReservationExpired(reservation, nowMs),
+  );
+}
+
+function normalizeReservationRoot(
+  root: string,
+): { readonly ok: true; readonly root: string } | { readonly ok: false; readonly message: string } {
+  const trimmed = root.trim();
+  if (trimmed.length === 0 || !isAbsolutePath(trimmed)) {
+    return { ok: false, message: "Reservation path must be an absolute workspace folder path." };
+  }
+  return { ok: true, root: normalizeProjectPathForDispatch(trimmed) };
+}
+
+function normalizeReservationFiles(
+  normalizedRoot: string,
+  files: ReadonlyArray<string>,
+):
+  | { readonly ok: true; readonly files: ReadonlyArray<string> }
+  | { readonly ok: false; readonly message: string } {
+  if (files.length === 0) {
+    return { ok: false, message: "Pass at least one file or folder path to reserve." };
+  }
+  const normalized: Array<string> = [];
+  const seen = new Set<string>();
+  for (const rawEntry of files) {
+    const trimmed = rawEntry.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("~")) {
+      return { ok: false, message: "Reservation entries must be valid file or folder paths." };
+    }
+    let normalizedEntry: string;
+    if (isAbsolutePath(trimmed)) {
+      const relative = toWorkspaceRelativePosixPath(normalizedRoot, trimmed);
+      normalizedEntry =
+        relative === undefined
+          ? normalizeProjectPathForDispatch(trimmed).replaceAll("\\", "/")
+          : relative === ""
+            ? "."
+            : relative;
+    } else {
+      const resolved = resolveWorkspaceFilePath(trimmed, normalizedRoot);
+      const relative = toWorkspaceRelativePosixPath(normalizedRoot, resolved);
+      if (relative === undefined) {
+        return {
+          ok: false,
+          message: `Reservation path '${trimmed}' escapes root '${normalizedRoot}'.`,
+        };
+      }
+      normalizedEntry = relative === "" ? "." : relative;
+    }
+    if (!seen.has(normalizedEntry)) {
+      seen.add(normalizedEntry);
+      normalized.push(normalizedEntry);
+    }
+  }
+  return { ok: true, files: normalized };
+}
+
+function resolveReservationComparisonPath(root: string, entry: string): string {
+  const resolved =
+    entry === "." ? root : isAbsolutePath(entry) ? entry : resolveWorkspaceFilePath(entry, root);
+  return normalizeProjectPathForComparison(resolved);
+}
+
+function comparisonPathsOverlap(left: string, right: string): boolean {
+  const sep = left.includes("\\") || right.includes("\\") ? "\\" : "/";
+  const otherSep = sep === "\\" ? "/" : "\\";
+  const a = left.replaceAll(otherSep, sep);
+  const b = right.replaceAll(otherSep, sep);
+  if (a === b) return true;
+  const aPrefix = a.endsWith(sep) ? a : `${a}${sep}`;
+  const bPrefix = b.endsWith(sep) ? b : `${b}${sep}`;
+  return b.startsWith(aPrefix) || a.startsWith(bPrefix);
+}
+
+export interface TeamReservationOverlap {
+  readonly reservation: OrchestrationV2FileReservation;
+  readonly overlappingPaths: ReadonlyArray<string>;
+}
+
+function computeReservationOverlaps(
+  reservations: ReadonlyArray<OrchestrationV2FileReservation>,
+  input: {
+    readonly root: string;
+    readonly files: ReadonlyArray<string>;
+    readonly excludeOwnerThreadId?: ThreadId | undefined;
+  },
+): ReadonlyArray<TeamReservationOverlap> {
+  const targetEntries = input.files.map((file) => ({
+    label: file,
+    comparison: resolveReservationComparisonPath(input.root, file),
+  }));
+  const overlaps: Array<TeamReservationOverlap> = [];
+  for (const reservation of reservations) {
+    if (reservation.releasedAt !== null) continue;
+    if (
+      input.excludeOwnerThreadId !== undefined &&
+      reservation.ownerThreadId === input.excludeOwnerThreadId
+    ) {
+      continue;
+    }
+    const reservationComparisons = reservation.files.map((file) => ({
+      label: file,
+      comparison: resolveReservationComparisonPath(reservation.root, file),
+    }));
+    const matchedPaths: Array<string> = [];
+    for (const target of targetEntries) {
+      for (const candidate of reservationComparisons) {
+        if (comparisonPathsOverlap(target.comparison, candidate.comparison)) {
+          const display = target.label === "." ? candidate.label : target.label;
+          if (!matchedPaths.includes(display)) matchedPaths.push(display);
+        }
+      }
+    }
+    if (matchedPaths.length > 0) {
+      overlaps.push({ reservation, overlappingPaths: matchedPaths });
+    }
+  }
+  return overlaps;
+}
+
+function generateReservationId(
+  existing: ReadonlyArray<OrchestrationV2FileReservation>,
+  ownerThreadId: ThreadId,
+  root: string,
+  files: ReadonlyArray<string>,
+  nowMs: number,
+): string {
+  const usedIds = new Set(existing.map((reservation) => reservation.id));
+  for (let salt = 0; salt < 64; salt += 1) {
+    const candidate = `res_${scratchpadContentHash(
+      `${ownerThreadId}:${root}:${files.join("\0")}:${nowMs}:${salt}`,
+    )}`;
+    if (!usedIds.has(candidate)) return candidate;
+  }
+  return `res_${nowMs.toString(36)}`;
+}
+
+export const listTeamReservations = Effect.fn("TeamScratchpadStore.listTeamReservations")(
+  function* (scope: TeamScratchpadScope) {
+    yield* assertConfinedTeamFile(scope.dir, scope.reservationsPath);
+    const current = yield* readScratchpadFile(scope.reservationsPath).pipe(
+      Effect.mapError((cause) => toStoreFailure("read", scope.reservationsPath, cause)),
+    );
+    if (!current.exists || current.raw.trim().length === 0) return [];
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const decoded = decodeReservationsJson(current.raw);
+    const active = activeReservationsAt(decoded, nowMs);
+    if (active.length === decoded.length) return active;
+
+    return yield* withTeamFileMutation(scope.dir, scope.reservationsPath, (authoritative) =>
+      Effect.gen(function* () {
+        const checkMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const authoritativeDecoded = decodeReservationsJson(authoritative.raw);
+        const authoritativeActive = activeReservationsAt(authoritativeDecoded, checkMs);
+        return {
+          nextContent:
+            authoritativeActive.length === authoritativeDecoded.length &&
+            authoritativeDecoded.length > 0
+              ? undefined
+              : encodeReservationsJson(authoritativeActive),
+          result: authoritativeActive,
+        };
+      }),
+    );
+  },
+);
+
+export const findOverlappingTeamReservations = Effect.fn(
+  "TeamScratchpadStore.findOverlappingTeamReservations",
+)(function* (
+  scope: TeamScratchpadScope,
+  input: {
+    readonly root: string;
+    readonly files: ReadonlyArray<string>;
+    readonly excludeOwnerThreadId?: ThreadId | undefined;
+  },
+) {
+  const rootCheck = normalizeReservationRoot(input.root);
+  if (!rootCheck.ok) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: rootCheck.message,
+    });
+  }
+  const filesCheck = normalizeReservationFiles(rootCheck.root, input.files);
+  if (!filesCheck.ok) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: filesCheck.message,
+    });
+  }
+  const active = yield* listTeamReservations(scope);
+  return computeReservationOverlaps(active, {
+    root: rootCheck.root,
+    files: filesCheck.files,
+    excludeOwnerThreadId: input.excludeOwnerThreadId,
+  });
+});
+
+interface ReserveTeamFilesInput {
+  readonly ownerThreadId: ThreadId;
+  readonly ownerLabel?: string | undefined;
+  readonly checklistItemId?: string | undefined;
+  readonly reservationId?: string | undefined;
+  readonly root: string;
+  readonly files: ReadonlyArray<string>;
+  readonly mode?: OrchestrationV2FileReservationMode | undefined;
+  readonly ttlMinutes?: number | undefined;
+}
+
+export const reserveTeamFiles = Effect.fn("TeamScratchpadStore.reserveTeamFiles")(function* (
+  scope: TeamScratchpadScope,
+  input: ReserveTeamFilesInput,
+) {
+  const rootCheck = normalizeReservationRoot(input.root);
+  if (!rootCheck.ok) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: rootCheck.message,
+    });
+  }
+  const filesCheck = normalizeReservationFiles(rootCheck.root, input.files);
+  if (!filesCheck.ok) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: filesCheck.message,
+    });
+  }
+  if (
+    input.ttlMinutes !== undefined &&
+    (!Number.isFinite(input.ttlMinutes) || input.ttlMinutes < 1 || input.ttlMinutes > 1_440)
+  ) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "Reservation ttlMinutes must be between 1 and 1440.",
+    });
+  }
+
+  return yield* withTeamFileMutation(scope.dir, scope.reservationsPath, (current) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const nowMs = DateTime.toEpochMillis(now);
+      const nowIso = DateTime.formatIso(now);
+      const expiresAt =
+        input.ttlMinutes === undefined
+          ? null
+          : DateTime.formatIso(DateTime.add(now, { minutes: Math.trunc(input.ttlMinutes) }));
+      const active = activeReservationsAt(decodeReservationsJson(current.raw), nowMs);
+      const requestedId = input.reservationId?.trim();
+
+      let existing: OrchestrationV2FileReservation | undefined;
+      if (requestedId !== undefined && requestedId.length > 0) {
+        existing = active.find((candidate) => candidate.id === requestedId);
+        if (existing !== undefined && existing.ownerThreadId !== input.ownerThreadId) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Reservation '${existing.id}' is owned by thread ${existing.ownerThreadId}.`,
+          });
+        }
+      } else {
+        existing = active.find(
+          (candidate) =>
+            candidate.ownerThreadId === input.ownerThreadId &&
+            normalizeProjectPathForComparison(candidate.root) ===
+              normalizeProjectPathForComparison(rootCheck.root) &&
+            candidate.files.length === filesCheck.files.length &&
+            candidate.files.every((file) => filesCheck.files.includes(file)),
+        );
+      }
+
+      const id =
+        existing?.id ??
+        (requestedId !== undefined && requestedId.length > 0
+          ? requestedId
+          : generateReservationId(
+              active,
+              input.ownerThreadId,
+              rootCheck.root,
+              filesCheck.files,
+              nowMs,
+            ));
+      const trimmedOwnerLabel = input.ownerLabel?.trim();
+      const trimmedChecklistItemId = input.checklistItemId?.trim();
+      const reservation: OrchestrationV2FileReservation = {
+        id,
+        teamThreadId: scope.teamThreadId,
+        ownerThreadId: input.ownerThreadId,
+        ...(trimmedOwnerLabel
+          ? { ownerLabel: trimmedOwnerLabel }
+          : existing?.ownerLabel !== undefined
+            ? { ownerLabel: existing.ownerLabel }
+            : {}),
+        ...(trimmedChecklistItemId
+          ? { checklistItemId: trimmedChecklistItemId }
+          : existing?.checklistItemId !== undefined
+            ? { checklistItemId: existing.checklistItemId }
+            : {}),
+        root: rootCheck.root,
+        files: [...filesCheck.files],
+        mode: input.mode ?? "warn",
+        createdAt: existing?.createdAt ?? nowIso,
+        expiresAt,
+        releasedAt: null,
+      };
+
+      const nextActive = [...active.filter((candidate) => candidate.id !== id), reservation];
+      const overlaps = computeReservationOverlaps(nextActive, {
+        root: rootCheck.root,
+        files: filesCheck.files,
+        excludeOwnerThreadId: input.ownerThreadId,
+      });
+      return {
+        nextContent: encodeReservationsJson(nextActive),
+        result: {
+          reservation,
+          overlaps,
+        },
+      };
+    }),
+  );
+});
+
+interface ReleaseTeamReservationInput {
+  readonly callerThreadId: ThreadId;
+  readonly allowAnyOwner?: boolean | undefined;
+  readonly reservationId?: string | undefined;
+  readonly root?: string | undefined;
+  readonly files?: ReadonlyArray<string> | undefined;
+}
+
+export const releaseTeamReservation = Effect.fn("TeamScratchpadStore.releaseTeamReservation")(
+  function* (scope: TeamScratchpadScope, input: ReleaseTeamReservationInput) {
+    const requestedId = input.reservationId?.trim();
+    const hasReservationId = requestedId !== undefined && requestedId.length > 0;
+    const hasFiles =
+      input.root !== undefined && input.files !== undefined && input.files.length > 0;
+    if (!hasReservationId && !hasFiles) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "Pass 'reservationId' or both 'path' and 'files' to release a reservation.",
+      });
+    }
+
+    const normalizedScope = hasFiles
+      ? (() => {
+          const rootCheck = normalizeReservationRoot(input.root!);
+          if (!rootCheck.ok) return rootCheck;
+          const filesCheck = normalizeReservationFiles(rootCheck.root, input.files!);
+          if (!filesCheck.ok) return filesCheck;
+          return { ok: true as const, root: rootCheck.root, files: filesCheck.files };
+        })()
+      : null;
+    if (normalizedScope !== null && !normalizedScope.ok) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: normalizedScope.message,
+      });
+    }
+
+    return yield* withTeamFileMutation(scope.dir, scope.reservationsPath, (current) =>
+      Effect.gen(function* () {
+        if (!current.exists || current.raw.trim().length === 0) {
+          return {
+            result: {
+              released: false,
+              reservation: null as OrchestrationV2FileReservation | null,
+            },
+          };
+        }
+        const now = yield* DateTime.now;
+        const nowMs = DateTime.toEpochMillis(now);
+        const nowIso = DateTime.formatIso(now);
+        const decoded = decodeReservationsJson(current.raw);
+        const active = activeReservationsAt(decoded, nowMs);
+        const canReleaseAny =
+          input.allowAnyOwner === true || input.callerThreadId === scope.teamThreadId;
+
+        if (hasReservationId) {
+          const target = active.find((candidate) => candidate.id === requestedId);
+          if (target === undefined) {
+            return {
+              nextContent:
+                active.length === decoded.length ? undefined : encodeReservationsJson(active),
+              result: {
+                released: false,
+                reservation: null as OrchestrationV2FileReservation | null,
+              },
+            };
+          }
+          if (!canReleaseAny && target.ownerThreadId !== input.callerThreadId) {
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: `Only the owning thread (${target.ownerThreadId}) or team orchestrator can release reservation '${target.id}'.`,
+            });
+          }
+          const nextActive = active.filter((candidate) => candidate.id !== target.id);
+          return {
+            nextContent: encodeReservationsJson(nextActive),
+            result: {
+              released: true,
+              reservation: { ...target, releasedAt: nowIso },
+            },
+          };
+        }
+
+        const targetComparisons = normalizedScope!.files.map((file) =>
+          resolveReservationComparisonPath(normalizedScope!.root, file),
+        );
+        let released = false;
+        let firstReleased: OrchestrationV2FileReservation | null = null;
+        const nextActive: Array<OrchestrationV2FileReservation> = [];
+        for (const candidate of active) {
+          if (!canReleaseAny && candidate.ownerThreadId !== input.callerThreadId) {
+            nextActive.push(candidate);
+            continue;
+          }
+          const remainingFiles = candidate.files.filter((file) => {
+            const candidateComp = resolveReservationComparisonPath(candidate.root, file);
+            return !targetComparisons.some((targetComp) =>
+              comparisonPathsOverlap(targetComp, candidateComp),
+            );
+          });
+          if (remainingFiles.length === candidate.files.length) {
+            nextActive.push(candidate);
+            continue;
+          }
+          released = true;
+          if (remainingFiles.length === 0) {
+            firstReleased ??= { ...candidate, releasedAt: nowIso };
+          } else {
+            const narrowed: OrchestrationV2FileReservation = {
+              ...candidate,
+              files: remainingFiles,
+            };
+            firstReleased ??= narrowed;
+            nextActive.push(narrowed);
+          }
+        }
+        return {
+          nextContent:
+            !released && active.length === decoded.length
+              ? undefined
+              : encodeReservationsJson(nextActive),
+          result: {
+            released,
+            reservation: firstReleased,
+          },
+        };
+      }),
+    );
+  },
+);
+
+export const releaseTeamThreadReservation = Effect.fn(
+  "TeamScratchpadStore.releaseTeamThreadReservation",
+)(function* (input: OrchestrationV2ReleaseReservationInput) {
+  const teamThreadId = yield* resolveTeamThreadId(input.threadId);
+  if (teamThreadId === null) {
+    return {
+      released: false,
+      reservation: null,
+    } satisfies OrchestrationV2ReleaseReservationOutput;
+  }
+  const scope = yield* teamScratchpadScope(teamThreadId);
+  const outcome = yield* releaseTeamReservation(scope, {
+    callerThreadId: input.threadId,
+    allowAnyOwner: true,
+    reservationId: input.reservationId,
+  });
+  return {
+    released: outcome.released,
+    reservation: outcome.reservation,
+  } satisfies OrchestrationV2ReleaseReservationOutput;
+});
+
+export const releaseTeamReservationsByOwner = Effect.fn(
+  "TeamScratchpadStore.releaseTeamReservationsByOwner",
+)(function* (scope: TeamScratchpadScope, ownerThreadId: ThreadId) {
+  yield* assertConfinedTeamFile(scope.dir, scope.reservationsPath);
+  const precheck = yield* readScratchpadFile(scope.reservationsPath).pipe(
+    Effect.mapError((cause) => toStoreFailure("read", scope.reservationsPath, cause)),
+  );
+  if (!precheck.exists || precheck.raw.trim().length === 0) {
+    return { releasedCount: 0 };
+  }
+  return yield* withTeamFileMutation(scope.dir, scope.reservationsPath, (current) =>
+    Effect.gen(function* () {
+      if (!current.exists || current.raw.trim().length === 0) {
+        return { result: { releasedCount: 0 } };
+      }
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const decoded = decodeReservationsJson(current.raw);
+      const active = activeReservationsAt(decoded, nowMs);
+      const kept = active.filter((candidate) => candidate.ownerThreadId !== ownerThreadId);
+      const releasedCount = active.length - kept.length;
+      if (releasedCount === 0 && active.length === decoded.length) {
+        return { result: { releasedCount: 0 } };
+      }
+      return {
+        nextContent: encodeReservationsJson(kept),
+        result: { releasedCount },
+      };
+    }),
+  );
+});
+
+export const listTeamCompletionReceipts = Effect.fn(
+  "TeamScratchpadStore.listTeamCompletionReceipts",
+)(function* (scope: TeamScratchpadScope) {
+  yield* assertConfinedTeamFile(scope.dir, scope.receiptsPath);
+  const current = yield* readScratchpadFile(scope.receiptsPath).pipe(
+    Effect.mapError((cause) => toStoreFailure("read", scope.receiptsPath, cause)),
+  );
+  if (!current.exists || current.raw.trim().length === 0) return [];
+  return decodeReceiptsJson(current.raw);
+});
+
+export const recordTeamCompletionReceipt = Effect.fn(
+  "TeamScratchpadStore.recordTeamCompletionReceipt",
+)(function* (scope: TeamScratchpadScope, receipt: CompletionReceiptSummary) {
+  return yield* withTeamFileMutation(scope.dir, scope.receiptsPath, (current) =>
+    Effect.sync(() => {
+      const existing = decodeReceiptsJson(current.raw);
+      const next = [
+        receipt,
+        ...existing.filter(
+          (candidate) => candidate.taskId !== receipt.taskId && candidate.id !== receipt.id,
+        ),
+      ].slice(0, MAX_TEAM_RECEIPTS);
+      return {
+        nextContent: encodeReceiptsJson(next),
+        result: receipt,
+      };
+    }),
+  );
+});
+
+export interface TeamDelegatedTaskContext {
+  readonly taskId: NodeId;
+  readonly childThreadId: ThreadId | null;
+  readonly checklistItemId?: string | undefined;
+  readonly ownerRole?: string | undefined;
+  readonly baseSha: string | null;
+  readonly root: string;
+}
+
+const TeamDelegatedTaskContextSchema = Schema.Struct({
+  taskId: Schema.String,
+  childThreadId: Schema.NullOr(Schema.String),
+  checklistItemId: Schema.optionalKey(Schema.String),
+  ownerRole: Schema.optionalKey(Schema.String),
+  baseSha: Schema.NullOr(Schema.String),
+  root: Schema.String,
+});
+const decodeDelegatedTaskContextOption = Schema.decodeUnknownOption(TeamDelegatedTaskContextSchema);
+
+function decodeDelegatedTasksJson(raw: string): ReadonlyArray<TeamDelegatedTaskContext> {
+  if (raw.trim().length === 0) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  const candidates = Array.isArray(parsed)
+    ? parsed
+    : typeof parsed === "object" &&
+        parsed !== null &&
+        Array.isArray((parsed as { readonly tasks?: unknown }).tasks)
+      ? (parsed as { readonly tasks: ReadonlyArray<unknown> }).tasks
+      : [];
+  const decoded: Array<TeamDelegatedTaskContext> = [];
+  for (const item of candidates) {
+    const option = decodeDelegatedTaskContextOption(item);
+    if (Option.isSome(option)) {
+      decoded.push(option.value as TeamDelegatedTaskContext);
+    }
+  }
+  return decoded;
+}
+
+function encodeDelegatedTasksJson(tasks: ReadonlyArray<TeamDelegatedTaskContext>): string {
+  return tasks.length === 0 ? "" : `${JSON.stringify({ version: 1, tasks }, null, 2)}\n`;
+}
+
+export const recordTeamDelegatedTaskContext = Effect.fn(
+  "TeamScratchpadStore.recordTeamDelegatedTaskContext",
+)(function* (scope: TeamScratchpadScope, entry: TeamDelegatedTaskContext) {
+  const path = yield* Path.Path;
+  const filePath = path.join(scope.dir, TEAM_DELEGATED_TASKS_FILE_NAME);
+  return yield* withTeamFileMutation(scope.dir, filePath, (current) =>
+    Effect.sync(() => {
+      const existing = decodeDelegatedTasksJson(current.raw);
+      const next = [
+        entry,
+        ...existing.filter((candidate) => candidate.taskId !== entry.taskId),
+      ].slice(0, MAX_TEAM_DELEGATED_TASKS);
+      return {
+        nextContent: encodeDelegatedTasksJson(next),
+        result: entry,
+      };
+    }),
+  );
+});
+
+export const readTeamDelegatedTaskContext = Effect.fn(
+  "TeamScratchpadStore.readTeamDelegatedTaskContext",
+)(function* (scope: TeamScratchpadScope, taskId: NodeId) {
+  const path = yield* Path.Path;
+  const filePath = path.join(scope.dir, TEAM_DELEGATED_TASKS_FILE_NAME);
+  yield* assertConfinedTeamFile(scope.dir, filePath);
+  const current = yield* readScratchpadFile(filePath).pipe(
+    Effect.mapError((cause) => toStoreFailure("read", filePath, cause)),
+  );
+  if (!current.exists || current.raw.trim().length === 0) return undefined;
+  return decodeDelegatedTasksJson(current.raw).find((candidate) => candidate.taskId === taskId);
+});
 
 export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratchpad")(function* (
   threadId: ThreadId,
@@ -1065,6 +1816,9 @@ export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratch
       exists: false,
       notes: "",
       checklist: [],
+      entries: [],
+      reservations: [],
+      receipts: [],
       truncated: false,
       totalBytes: 0,
       nextCursor: null,
@@ -1081,10 +1835,19 @@ export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratch
     });
   }
   const checklist = parseScratchpad(checklistFile.raw).checklist;
+  const reservations = yield* listTeamReservations(scope);
+  const receipts = yield* listTeamCompletionReceipts(scope);
   return {
     teamThreadId,
-    exists: page.totalBytes > 0 || checklist.length > 0,
-    ...page,
+    exists:
+      page.totalBytes > 0 || checklist.length > 0 || reservations.length > 0 || receipts.length > 0,
+    notes: page.notes,
+    entries: [...page.entries],
+    reservations: [...reservations],
+    receipts: [...receipts],
+    truncated: page.truncated,
+    totalBytes: page.totalBytes,
+    nextCursor: page.nextCursor,
     checklist: formatChecklistItems(checklist),
   } satisfies OrchestrationV2ThreadScratchpad;
 });

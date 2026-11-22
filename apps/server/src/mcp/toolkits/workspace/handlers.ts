@@ -11,9 +11,16 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type { Tool } from "effect/ai";
 
+import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import {
+  findOverlappingTeamReservations,
+  resolveTeamThreadId,
+  type TeamReservationOverlap,
+  teamScratchpadScope,
+} from "../../../teamScratchpadStore.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
@@ -846,15 +853,22 @@ const expandGlobBraces = (pattern: string): ReadonlyArray<string> => {
 };
 
 const globToRegExp = (glob: string): RegExp => {
-  const source = expandGlobBraces(glob)
-    .map((alternative) => {
+  const normalizedGlob = glob.replaceAll("\\", "/");
+  const source = expandGlobBraces(normalizedGlob)
+    .map((rawAlternative) => {
+      const hasPathSeparator = rawAlternative.includes("/");
+      const pattern = rawAlternative.replace(/^(?:\.\/|\/)+/, "");
       let out = "";
-      for (let index = 0; index < alternative.length; index += 1) {
-        const char = alternative[index]!;
-        if (char === "*" && alternative[index + 1] === "*") {
+      for (let index = 0; index < pattern.length; index += 1) {
+        const char = pattern[index]!;
+        if (pattern.startsWith("**/", index)) {
+          out += "(?:.*/)?";
+          index += 2;
+          continue;
+        }
+        if (char === "*" && pattern[index + 1] === "*") {
           out += ".*";
           index += 1;
-          if (alternative[index + 1] === "/") index += 1;
           continue;
         }
         if (char === "*") {
@@ -867,7 +881,7 @@ const globToRegExp = (glob: string): RegExp => {
         }
         out += /[.+^${}()|[\]\\]/.test(char) ? `\\${char}` : char;
       }
-      return out;
+      return hasPathSeparator ? out : `(?:.*/)?${out}`;
     })
     .join("|");
   return new RegExp(`^(?:${source})$`);
@@ -2438,6 +2452,40 @@ const handlers = {
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_replace>) =>
       Effect.gen(function* () {
         const root = yield* resolveSelectedWorkspaceRoot(input.root);
+        let overlaps: ReadonlyArray<TeamReservationOverlap> = [];
+        if (!isAbsolutePath(input.path)) {
+          const targetScope = yield* resolveInsideWorkspace(root, input.path);
+          if (targetScope.relative.length > 0) {
+            const invocation = yield* McpInvocationContext.McpInvocationContext;
+            const callerId = invocation.thread?.threadId;
+            const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+            if (callerId !== undefined && Option.isSome(serverConfig)) {
+              const teamThreadId = yield* resolveTeamThreadId(callerId);
+              if (teamThreadId !== null) {
+                overlaps = yield* teamScratchpadScope(teamThreadId).pipe(
+                  Effect.flatMap((teamScope) =>
+                    findOverlappingTeamReservations(teamScope, {
+                      root,
+                      files: [targetScope.relative],
+                      excludeOwnerThreadId: callerId,
+                    }),
+                  ),
+                  Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+                );
+              }
+            }
+          }
+          const blocking = overlaps.find((item) => item.reservation.mode === "block");
+          if (blocking !== undefined) {
+            const ownerDisplay = blocking.reservation.ownerLabel
+              ? `${blocking.reservation.ownerLabel} (${blocking.reservation.ownerThreadId})`
+              : blocking.reservation.ownerThreadId;
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: `File '${targetScope.relative}' is reserved in 'block' mode by ${ownerDisplay} (reservation '${blocking.reservation.id}'). Coordinate with the owner or wait until the reservation is released.`,
+            });
+          }
+        }
         const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
         const result = yield* files
           .replaceText({
@@ -2464,13 +2512,21 @@ const handlers = {
                     : invalidRequest(error.message),
             ),
           );
-        return formatReplaceResult({
+        const formatted = formatReplaceResult({
           path: result.relativePath,
           line: result.line,
           before: result.before,
           after: result.after,
           changed: result.changed,
         });
+        if (overlaps.length === 0) return formatted;
+        const warnings = overlaps.map(({ reservation }) => {
+          const ownerDisplay = reservation.ownerLabel
+            ? `${reservation.ownerLabel} (${reservation.ownerThreadId})`
+            : reservation.ownerThreadId;
+          return `WARN reservation '${reservation.id}' (mode=warn) on ${result.relativePath}: owned by ${ownerDisplay}`;
+        });
+        return `${formatted}\n${warnings.join("\n")}`;
       }),
   ),
   ec_ws_recent: McpToolAccess.readsAsCaller(

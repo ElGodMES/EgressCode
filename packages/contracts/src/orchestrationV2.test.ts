@@ -5,16 +5,22 @@ import * as Schema from "effect/Schema";
 import { NodeId, RunAttemptId, TrimmedNonEmptyString } from "./index.ts";
 import {
   latestProviderTurnForAttempt,
+  CompletionReceiptSummary,
+  ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2CheckpointFileSummary,
+  OrchestrationV2FileReservation,
   OrchestrationV2InternalCommand,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
+  OrchestrationV2ReleaseReservationInput,
+  OrchestrationV2ReleaseReservationOutput,
   OrchestrationV2RpcSchemas,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShellJson,
   OrchestrationV2SubagentJson,
   OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadScratchpad,
   OrchestrationV2ThreadScratchpadItem,
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
@@ -715,6 +721,99 @@ describe("background work kinds from older or newer servers", () => {
         pendingBackgroundTasks: [{ taskId: "", kind: "command" }],
       }),
     ).toThrow();
+  });
+});
+
+const decodeFileReservation = Schema.decodeSync(OrchestrationV2FileReservation);
+const decodeCompletionReceiptSummary = Schema.decodeSync(CompletionReceiptSummary);
+const decodeUnknownCompletionReceiptSummary = Schema.decodeUnknownSync(CompletionReceiptSummary);
+const decodeThreadScratchpad = Schema.decodeSync(OrchestrationV2ThreadScratchpad);
+const encodeThreadScratchpad = Schema.encodeSync(OrchestrationV2ThreadScratchpad);
+const decodeReleaseReservationInput = Schema.decodeSync(OrchestrationV2ReleaseReservationInput);
+const decodeReleaseReservationOutput = Schema.decodeSync(OrchestrationV2ReleaseReservationOutput);
+
+describe("mission control scratchpad contracts", () => {
+  const receipt = {
+    id: "receipt-1",
+    taskId: "task-1",
+    childThreadId: "thread-child-1",
+    checklistItemId: "p3-1",
+    baseSha: "abc123",
+    headSha: "def456",
+    root: "/repo",
+    files: ["src/a.ts"],
+    additions: 3,
+    deletions: 1,
+    status: "passed",
+    checks: [{ source: "typecheck", exitCode: 0, errorCount: 0, warningCount: 0 }],
+    completedAt: "2026-12-01T00:00:00.000Z",
+  } as const;
+  const reservation = {
+    id: "res-1",
+    teamThreadId: "thread-team",
+    ownerThreadId: "thread-owner",
+    checklistItemId: "p3-1",
+    root: "/repo",
+    files: ["src/a.ts"],
+    mode: "warn",
+    createdAt: "2026-12-01T00:00:00.000Z",
+    expiresAt: null,
+    releasedAt: null,
+  } as const;
+
+  it("keeps v1 scratchpad payloads decodable and round-trips the new optional fields", () => {
+    const v1 = {
+      teamThreadId: "thread-team",
+      exists: true,
+      notes: "notes",
+      checklist: [],
+    } as const;
+    expect(decodeThreadScratchpad(v1)).toEqual(v1);
+    const entry = {
+      text: "### [Coder] Progress\n\nShipped p3-1.",
+      timestamp: "2026-12-01T10:00:00.000Z",
+      timestampMs: 1_764_600_000_000,
+      author: "Coder",
+      heading: "Progress",
+      structured: true,
+    };
+    const v2 = { ...v1, entries: [entry], reservations: [reservation], receipts: [receipt] };
+    expect(encodeThreadScratchpad(decodeThreadScratchpad(v2))).toEqual(v2);
+  });
+
+  it("decodes reservations and receipts with the expected shapes", () => {
+    expect(decodeFileReservation(reservation).mode).toBe("warn");
+    expect(() => decodeFileReservation({ ...reservation, id: " " })).toThrow();
+    expect(decodeCompletionReceiptSummary(receipt).status).toBe("passed");
+    expect(() =>
+      decodeUnknownCompletionReceiptSummary({
+        ...receipt,
+        checks: [{ source: "mystery", exitCode: 0, errorCount: 0, warningCount: 0 }],
+      }),
+    ).toThrow();
+  });
+
+  it("registers releaseReservation with trimmed ids and a nullable reservation output", () => {
+    expect(ORCHESTRATION_V2_WS_METHODS.releaseReservation).toBe("orchestration.releaseReservation");
+    expect(OrchestrationV2RpcSchemas.releaseReservation.input).toBe(
+      OrchestrationV2ReleaseReservationInput,
+    );
+    expect(OrchestrationV2RpcSchemas.releaseReservation.output).toBe(
+      OrchestrationV2ReleaseReservationOutput,
+    );
+    expect(
+      decodeReleaseReservationInput({ threadId: "thread-1", reservationId: " res-1 " })
+        .reservationId,
+    ).toBe("res-1");
+    expect(() =>
+      decodeReleaseReservationInput({ threadId: "thread-1", reservationId: " " }),
+    ).toThrow();
+    expect(decodeReleaseReservationOutput({ released: true, reservation }).reservation?.id).toBe(
+      "res-1",
+    );
+    expect(
+      decodeReleaseReservationOutput({ released: false, reservation: null }).reservation,
+    ).toBeNull();
   });
 });
 

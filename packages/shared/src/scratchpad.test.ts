@@ -265,6 +265,6 @@ describe("scratchpad", () => {
     });
     const defaultBounded = readScratchpadNotes(huge.content);
     expect(defaultBounded.truncated).toBe(true);
-    expect(utf8ByteLength(defaultBounded.notes)).toBe(DEFAULT_SCRATCHPAD_READ_MAX_BYTES);
+    expect(utf8ByteLength(defaultBounded.notes)).toBe(32_768);
   });
 });

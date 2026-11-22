@@ -179,6 +179,7 @@ it.effect("an answered question reports already answered instead of not found", 
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: () => Effect.succeed(shell),
+            getThreadRecords: () => Effect.succeed(projection),
             getProjectThreadRecords: () =>
               Effect.succeed({
                 ...projection,
@@ -255,6 +256,7 @@ it.effect("a pending question read keeps option previews", () => {
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: () => Effect.succeed(shell),
+            getThreadRecords: () => Effect.succeed(projection),
             getProjectThreadRecords: () =>
               Effect.succeed({
                 ...projection,
@@ -340,6 +342,7 @@ it.effect("ec_pending_request hides and refuses usage_limit_choice requests", ()
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: () => Effect.succeed(shell),
+            getThreadRecords: () => Effect.succeed(projection),
             getProjectThreadRecords: () =>
               Effect.succeed({
                 ...projection,
@@ -494,6 +497,10 @@ it.effect("returns an HTML render reference that Codex and Claude tool rows both
                 runtimeMode: id === fullAccessThreadId ? "full-access" : "approval-required",
                 interactionMode: "default",
               } as OrchestrationV2ThreadShell),
+            getThreadRecords: (id) =>
+              Effect.succeed(
+                McpToolAccessTestkit.idleThreadProjection(McpToolAccessTestkit.liveThreadShell(id)),
+              ),
           }),
         ),
       ),
@@ -531,6 +538,10 @@ it.effect("records only failed calls of tools that hand off no work", () => {
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            getThreadRecords: (id) =>
+              Effect.succeed(
+                McpToolAccessTestkit.idleThreadProjection(McpToolAccessTestkit.liveThreadShell(id)),
+              ),
             getProjectThreadRecords: ({ threadId: id }) =>
               Effect.succeed(
                 McpToolAccessTestkit.idleThreadProjection(McpToolAccessTestkit.liveThreadShell(id)),
@@ -679,6 +690,10 @@ it.effect("rejects an unknown organize target instead of archiving the calling t
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            getThreadRecords: (id) =>
+              Effect.succeed(
+                McpToolAccessTestkit.idleThreadProjection(McpToolAccessTestkit.liveThreadShell(id)),
+              ),
             getProjectThreadRecords: ({ threadId: id }) =>
               Effect.succeed(
                 McpToolAccessTestkit.idleThreadProjection(McpToolAccessTestkit.liveThreadShell(id)),
@@ -716,6 +731,10 @@ it.effect("keeps unexpected handler defects private through the production regis
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: () => Effect.die(new Error("private-storage-path")),
+            getThreadRecords: (id) =>
+              Effect.succeed(
+                McpToolAccessTestkit.idleThreadProjection(McpToolAccessTestkit.liveThreadShell(id)),
+              ),
           }),
         ),
       ),
@@ -1661,6 +1680,10 @@ it.effect.each([
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            getThreadRecords: (id) =>
+              Effect.succeed(
+                McpToolAccessTestkit.idleThreadProjection(McpToolAccessTestkit.liveThreadShell(id)),
+              ),
             getProjectThreadRecords: () =>
               Effect.succeed({
                 ...McpToolAccessTestkit.idleThreadProjection(

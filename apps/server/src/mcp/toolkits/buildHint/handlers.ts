@@ -1,4 +1,5 @@
 import {
+  type OrchestrationV2FileReservation,
   OrchestratorMcpFailure,
   type OrchestrationV2Run,
   type OrchestrationV2ShellThreadStatus,
@@ -12,12 +13,24 @@ import {
 } from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import type { Tool } from "effect/ai";
 
+import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import {
+  findOverlappingTeamReservations,
+  releaseTeamReservation,
+  reserveTeamFiles,
+  resolveTeamThreadId,
+  type TeamReservationOverlap,
+  teamScratchpadScope,
+} from "../../../teamScratchpadStore.ts";
+import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { unavailable } from "../../threadAccess.ts";
@@ -163,6 +176,8 @@ const toolInputFilePaths = (input: unknown): ReadonlyArray<string> => {
 
 const declaredBuildHintFiles = (input: unknown): ReadonlyArray<string> => {
   if (typeof input !== "object" || input === null) return [];
+  const action = stringField(input, "action");
+  if (action !== null && action !== "check") return [];
   const base = stringField(input, "path");
   const files = Reflect.get(input, "files");
   if (base === null || !isAbsolutePath(base) || !Array.isArray(files)) return [];
@@ -354,27 +369,67 @@ const currentRunFileOverlap = Effect.fn("BuildHintHandlers.currentRunFileOverlap
   return null;
 });
 
-const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
-  input: Tool.Parameters<typeof BuildHintToolkit.tools.ec_build_hint>,
+const filterPeerReservations = Effect.fn("BuildHintHandlers.filterPeerReservations")(function* (
+  overlaps: ReadonlyArray<TeamReservationOverlap>,
+  callerId: ThreadId,
 ) {
-  const scope = yield* McpInvocationContext.McpInvocationContext;
-  const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "Build hint");
-  const callerId = threadScope.thread.threadId;
-
-  const trimmed = input.path.trim();
-  if (trimmed.length === 0 || !isAbsolutePath(trimmed)) {
-    return yield* invalidRequest("Build hint path must be an absolute path.");
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const peerReservations: Array<OrchestrationV2FileReservation> = [];
+  for (const overlap of overlaps) {
+    const ownerShell = yield* threads
+      .getThreadShell(overlap.reservation.ownerThreadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (ownerShell !== null && (yield* isCallerChild(ownerShell, callerId))) continue;
+    peerReservations.push(overlap.reservation);
   }
+  return peerReservations;
+});
 
-  const declared: string[] = [];
-  for (const entry of input.files) {
-    const resolved = resolveHintPath(trimmed, entry);
-    if (resolved === null) {
-      return yield* invalidRequest("Build hint files must be file or folder paths.");
+const withOptionalReservationStore = Effect.fn("BuildHintHandlers.withOptionalReservationStore")(
+  function* <A>(
+    callerId: ThreadId,
+    required: boolean,
+    run: (
+      teamScope: Effect.Success<ReturnType<typeof teamScratchpadScope>>,
+    ) => Effect.Effect<
+      A,
+      OrchestratorMcpFailure,
+      ServerConfig.ServerConfig | FileSystem.FileSystem | Path.Path
+    >,
+  ) {
+    const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const pathService = yield* Effect.serviceOption(Path.Path);
+    if (Option.isNone(serverConfig) || Option.isNone(fileSystem) || Option.isNone(pathService)) {
+      if (!required) return null;
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: "Team reservation store is unavailable in this environment.",
+      });
     }
-    declared.push(normalizeProjectPathForComparison(resolved));
-  }
+    const teamThreadId = yield* resolveTeamThreadId(callerId);
+    if (teamThreadId === null) {
+      if (!required) return null;
+      return yield* new OrchestratorMcpFailure({
+        code: "thread_not_found",
+        message: "The calling thread was not found.",
+      });
+    }
+    return yield* teamScratchpadScope(teamThreadId).pipe(
+      Effect.flatMap(run),
+      Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+      Effect.provideService(FileSystem.FileSystem, fileSystem.value),
+      Effect.provideService(Path.Path, pathService.value),
+    );
+  },
+);
 
+const scanLiveBuildHints = Effect.fn("BuildHintHandlers.scanLiveBuildHints")(function* (
+  scope: McpInvocationContext.McpInvocationScope,
+  callerId: ThreadId,
+  trimmedPath: string,
+  declared: ReadonlyArray<string>,
+) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const listed = yield* threads
     .listProjectThreads({ includeSubagents: true })
@@ -397,15 +452,119 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
       link: McpInvocationContext.threadLinkFor(scope, shell.id, shell.title),
       title: shell.title,
       status: shell.status,
-      root: pickMatchedRoot(trimmed, candidates) ?? overlap,
+      root: pickMatchedRoot(trimmedPath, candidates) ?? overlap,
     });
   }
 
-  return { clear: hints.length === 0, hints };
+  return hints;
+});
+
+const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
+  input: Tool.Parameters<typeof BuildHintToolkit.tools.ec_build_hint>,
+) {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "Build hint");
+  const callerId = threadScope.thread.threadId;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const action = input.action ?? "check";
+
+  if (action !== "check") {
+    const callerShell = yield* threads.getThreadShell(callerId).pipe(Effect.mapError(unavailable));
+    const role = yield* resolveCallerDelegatedRole(scope, threads, callerShell ?? undefined);
+    if (role === "inspector" || role === "planner") {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: `The delegated ${role} role cannot ${action} file reservations via ec_build_hint.`,
+      });
+    }
+
+    if (action === "release") {
+      const outcome = yield* withOptionalReservationStore(callerId, true, (teamScope) =>
+        releaseTeamReservation(teamScope, {
+          callerThreadId: callerId,
+          reservationId: input.reservationId,
+          root: input.path,
+          files: input.files,
+        }),
+      );
+      return {
+        clear: true,
+        hints: [],
+        released: outcome!.released,
+        reservation: outcome!.reservation,
+      };
+    }
+  }
+
+  const trimmed = input.path?.trim() ?? "";
+  if (trimmed.length === 0 || !isAbsolutePath(trimmed)) {
+    return yield* invalidRequest("Build hint path must be an absolute path.");
+  }
+  if (input.files === undefined || input.files.length === 0) {
+    return yield* invalidRequest("Pass at least one entry in 'files'.");
+  }
+
+  const declared: string[] = [];
+  for (const entry of input.files) {
+    const resolved = resolveHintPath(trimmed, entry);
+    if (resolved === null) {
+      return yield* invalidRequest("Build hint files must be file or folder paths.");
+    }
+    declared.push(normalizeProjectPathForComparison(resolved));
+  }
+
+  const hints = yield* scanLiveBuildHints(scope, callerId, trimmed, declared);
+
+  if (action === "reserve") {
+    const callerShell = yield* threads
+      .getThreadShell(callerId)
+      .pipe(Effect.orElseSucceed(() => null));
+    const reserved = yield* withOptionalReservationStore(callerId, true, (teamScope) =>
+      reserveTeamFiles(teamScope, {
+        ownerThreadId: callerId,
+        ownerLabel: callerShell?.title,
+        checklistItemId: input.checklistItemId,
+        reservationId: input.reservationId,
+        root: trimmed,
+        files: input.files!,
+        mode: input.mode,
+        ttlMinutes: input.ttlMinutes,
+      }),
+    );
+    const peerReservations = yield* filterPeerReservations(reserved!.overlaps, callerId);
+    return {
+      clear: hints.length === 0 && peerReservations.length === 0,
+      hints,
+      reservation: reserved!.reservation,
+      reservations: peerReservations,
+    };
+  }
+
+  const overlaps = yield* withOptionalReservationStore(callerId, false, (teamScope) =>
+    findOverlappingTeamReservations(teamScope, {
+      root: trimmed,
+      files: input.files!,
+      excludeOwnerThreadId: callerId,
+    }),
+  );
+  const peerReservations =
+    overlaps === null ? [] : yield* filterPeerReservations(overlaps, callerId);
+
+  return {
+    clear: hints.length === 0 && peerReservations.length === 0,
+    hints,
+    ...(peerReservations.length > 0 || input.action === "check"
+      ? { reservations: peerReservations }
+      : {}),
+  };
 });
 
 const handlers = {
-  ec_build_hint: McpToolAccess.readsAsCaller((input) => buildHint(input)),
+  ec_build_hint: McpToolAccess.either(
+    (input) => (input.action ?? "check") === "check",
+    McpToolAccess.readsAsCaller((input) => buildHint(input)),
+    McpToolAccess.actsAsCaller((input) => buildHint(input)),
+  ),
 } satisfies McpToolAccess.Handlers<typeof BuildHintToolkit.tools>;
 
 export const layer = McpToolAccess.toLayer(BuildHintToolkit, handlers);

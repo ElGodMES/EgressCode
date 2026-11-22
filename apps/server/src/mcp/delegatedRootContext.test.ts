@@ -249,7 +249,7 @@ describe("delegatedRootContext", () => {
           });
 
           expect(rendered).toBeDefined();
-          expect(rendered).toContain("showing 3 of 5 lessons");
+          expect(rendered).toContain("showing 3 top-ranked of 5 total");
           expect(rendered).toContain("SynchronizedRef.modifyEffect");
           expect(rendered).toContain("[newer-tie]");
           expect(rendered).toContain("[older-tie]");
@@ -279,7 +279,9 @@ describe("delegatedRootContext", () => {
             task: "Edit apps/server/src/mcp/delegatedTaskModes.ts",
           });
           expect(capped).toBeDefined();
-          expect(capped).toContain(`showing ${DELEGATED_ROOT_LESSONS_MAX_ENTRIES} of 20 lessons`);
+          expect(capped).toContain(
+            `showing ${DELEGATED_ROOT_LESSONS_MAX_ENTRIES} top-ranked of 20 total`,
+          );
           expect(capped).toContain("[m20]");
           expect(capped).not.toContain("[m05]");
           const lessonsSection = capped!
@@ -357,6 +359,15 @@ describe("delegatedRootContext", () => {
           expect(unrelatedTask).not.toContain("#### Skill Excerpt:");
           expect(unrelatedTask).not.toContain("Browser Verification Workflow");
           expect(unrelatedTask).not.toContain("Mobile Verification Workflow");
+
+          const weakDomainMatch = yield* loader.load({
+            root,
+            task: "Android Metro",
+          });
+          expect(weakDomainMatch).toContain(
+            "- test-t3-mobile (.agents/skills/test-t3-mobile/SKILL.md)",
+          );
+          expect(weakDomainMatch).not.toContain("#### Skill Excerpt:");
 
           const domainMatchedMobile = yield* loader.load({
             root,

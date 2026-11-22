@@ -23,11 +23,14 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SheetHeader } from "../../components/ui/SheetHeader";
 import { AppText as Text } from "../../components/ui/AppText";
+import { scopedThreadKey } from "../../lib/scopedEntities";
 import { environmentThreadDetails } from "../../state/threads";
 import { useEnvironments } from "../../state/environments";
+import { pinReviewTaskDiff, type ReviewTaskPinInput } from "../review/reviewState";
 import { SubagentRow } from "./SubagentRow";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
 import { SubagentStopButton } from "./SubagentStopButton";
+import { ThreadMissionControlSection } from "./ThreadMissionControlSection";
 import { ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { subagentThreadTarget } from "./threadAgentsPresentation";
@@ -88,6 +91,28 @@ export function ThreadAgentsSheet({ route }: StaticScreenProps<AgentsTarget>) {
     );
   };
 
+  const openPinnedTaskDiff = (input: ReviewTaskPinInput) => {
+    void Haptics.selectionAsync();
+    const threadKey = scopedThreadKey(target.environmentId, target.threadId);
+    if (pinReviewTaskDiff(threadKey, input) === null) {
+      return;
+    }
+    navigation.dispatch(
+      StackActions.replace("ThreadReview", {
+        environmentId: target.environmentId,
+        threadId: target.threadId,
+      }),
+    );
+  };
+
+  const missionControl = (
+    <ThreadMissionControlSection
+      environmentId={target.environmentId}
+      threadId={target.threadId}
+      onOpenPinnedTaskDiff={openPinnedTaskDiff}
+    />
+  );
+
   const content = (
     <ScrollView
       nestedScrollEnabled
@@ -98,33 +123,39 @@ export function ThreadAgentsSheet({ route }: StaticScreenProps<AgentsTarget>) {
       contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
     >
       {subagents.length === 0 ? (
-        <Text className="pt-6 text-center text-sm text-foreground-muted">
-          <T>No agents in this turn.</T>
-        </Text>
+        <>
+          {missionControl}
+          <Text className="pt-6 text-center text-sm text-foreground-muted">
+            <T>No agents in this turn.</T>
+          </Text>
+        </>
       ) : (
-        subagents.map((subagent) => {
-          const group = workflowGroups.get(subagent.id);
-          return group === undefined ? (
-            <View key={subagent.id} className="border-b border-border">
-              <AgentRow
-                subagent={subagent}
+        <>
+          {subagents.map((subagent) => {
+            const group = workflowGroups.get(subagent.id);
+            return group === undefined ? (
+              <View key={subagent.id} className="border-b border-border">
+                <AgentRow
+                  subagent={subagent}
+                  environmentId={target.environmentId}
+                  tickSeconds={hasLiveAgent}
+                  onOpen={openChildThread}
+                />
+              </View>
+            ) : (
+              <ThreadWorkflowGroup
+                key={subagent.id}
                 environmentId={target.environmentId}
-                tickSeconds={hasLiveAgent}
-                onOpen={openChildThread}
+                subagent={subagent}
+                group={group}
+                onOpen={(threadId) =>
+                  openChildThread({ environmentId: target.environmentId, threadId })
+                }
               />
-            </View>
-          ) : (
-            <ThreadWorkflowGroup
-              key={subagent.id}
-              environmentId={target.environmentId}
-              subagent={subagent}
-              group={group}
-              onOpen={(threadId) =>
-                openChildThread({ environmentId: target.environmentId, threadId })
-              }
-            />
-          );
-        })
+            );
+          })}
+          {missionControl}
+        </>
       )}
     </ScrollView>
   );

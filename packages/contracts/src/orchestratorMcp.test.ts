@@ -87,6 +87,66 @@ describe("orchestrator MCP contracts", () => {
     ).toThrow();
   });
 
+  it("decodes checklist links and completion receipts on delegated tasks", () => {
+    const receipt = {
+      id: "receipt-1",
+      taskId: "node-task-1",
+      childThreadId: "thread-child-1",
+      checklistItemId: "p3-1",
+      baseSha: "ac4e9c85",
+      headSha: "dc0fa803",
+      root: "/repo",
+      files: ["packages/contracts/src/review.ts"],
+      additions: 40,
+      deletions: 2,
+      status: "passed",
+      checks: [
+        { source: "typecheck", exitCode: 0, errorCount: 0, warningCount: 0 },
+        { source: "test", exitCode: 0, durationMs: 900, errorCount: 0, warningCount: 0 },
+      ],
+      completedAt: "2026-12-01T00:00:00.000Z",
+    } as const;
+    const request = decodeUnknownDelegateTaskInput({
+      task: "Implement the contracts.",
+      checklistItemId: "p3-1",
+    });
+    expect(request.checklistItemId).toBe("p3-1");
+    expect(() =>
+      decodeUnknownDelegateTaskInput({ task: "x", checklistItemId: "a".repeat(65) }),
+    ).toThrow();
+
+    const result = decodeDelegateTaskResult({
+      taskId: "node-task-1",
+      childThreadId: "thread-child-1",
+      childRunId: "run-child-1",
+      childNodeId: "node-task-1",
+      status: "completed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+      providerInstanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+      summary: "Done.",
+      resultContextTransferId: "context-transfer-result-1",
+      latestTerminalRunId: "run-child-1",
+      latestTerminalStatus: "completed",
+      latestTerminalSummary: "Done.",
+      latestTerminalResultContextTransferId: "context-transfer-result-1",
+      hasPendingQuestion: false,
+      pendingApproval: null,
+      waitTimedOut: false,
+      baseSha: "ac4e9c85",
+      receipt,
+    });
+    expect(result.baseSha).toBe("ac4e9c85");
+    expect(result.receipt?.files).toEqual(["packages/contracts/src/review.ts"]);
+
+    // Results from older environments omit both fields entirely.
+    const { baseSha: _b, receipt: _r, ...legacy } = result;
+    const decodedLegacy = decodeDelegateTaskResult(legacy);
+    expect(decodedLegacy.baseSha).toBeUndefined();
+    expect(decodedLegacy.receipt).toBeUndefined();
+  });
+
   it("decodes a running-task next written by another version", () => {
     const next = "Completion wakes this thread, so end your turn. Do not wait on it or poll it.";
     expect(

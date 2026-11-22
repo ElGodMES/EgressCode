@@ -14,6 +14,7 @@ import { ChildProcessSpawner } from "effect/process";
 
 import {
   GitCommandError,
+  TrimmedNonEmptyString,
   VcsCheckpointStorageError,
   VcsProcessExitError,
   VcsUnsupportedOperationError,
@@ -320,6 +321,79 @@ export interface GitRemoteStatusOptions {
   readonly refreshUpstream?: boolean;
 }
 
+type NormalizedScopedReviewPaths =
+  | {
+      readonly ok: true;
+      readonly paths: ReadonlyArray<typeof TrimmedNonEmptyString.Type>;
+    }
+  | {
+      readonly ok: false;
+      readonly invalidPath: string;
+      readonly reason: string;
+    };
+
+export function normalizeScopedReviewPaths(
+  paths: ReadonlyArray<string>,
+): NormalizedScopedReviewPaths {
+  const unique = new Set<typeof TrimmedNonEmptyString.Type>();
+  for (const rawPath of paths) {
+    if (rawPath.includes("\0") || rawPath.includes("\r") || rawPath.includes("\n")) {
+      return {
+        ok: false,
+        invalidPath: rawPath,
+        reason: "Paths must not contain NUL or newline characters.",
+      };
+    }
+    const trimmed = rawPath.trim();
+    if (trimmed.length === 0) {
+      return {
+        ok: false,
+        invalidPath: rawPath,
+        reason: "Paths must be non-empty.",
+      };
+    }
+    if (trimmed.startsWith(":")) {
+      return {
+        ok: false,
+        invalidPath: rawPath,
+        reason: "Git pathspec magic prefixes are not allowed.",
+      };
+    }
+    if (trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[a-zA-Z]:/.test(trimmed)) {
+      return {
+        ok: false,
+        invalidPath: rawPath,
+        reason: "Paths must be workspace-relative, not absolute.",
+      };
+    }
+    const normalized = trimmed.replaceAll("\\", "/");
+    const segments = normalized.split("/");
+    if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
+      return {
+        ok: false,
+        invalidPath: rawPath,
+        reason: "Paths must not contain '.', '..', or empty path segments.",
+      };
+    }
+    unique.add(TrimmedNonEmptyString.make(normalized));
+  }
+  return { ok: true, paths: [...unique] };
+}
+
+export function matchesScopedReviewPath(
+  candidatePath: string,
+  scopedPaths: ReadonlyArray<string>,
+): boolean {
+  const normalized = candidatePath.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (normalized.length === 0) return false;
+  for (const scope of scopedPaths) {
+    if (normalized === scope || normalized.startsWith(`${scope}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Set by background discovery so its Git commands run in their own small lane, not the user's. */
 export const BackgroundGitWork = Context.Reference<boolean>("t3/vcs/BackgroundGitWork", {
   defaultValue: () => false,
@@ -375,6 +449,16 @@ export class GitVcsDriver extends Context.Service<
     readonly getReviewDiffFileContents: (
       input: ReviewDiffFileContentsInput,
     ) => Effect.Effect<ReviewDiffFileContentsResult, GitCommandError>;
+    readonly listReviewChangedPaths: (input: {
+      readonly cwd: string;
+      readonly baseRef?: string;
+    }) => Effect.Effect<
+      {
+        readonly worktreeRoot: string | null;
+        readonly files: ReadonlyArray<string>;
+      },
+      GitCommandError
+    >;
     readonly readConfigValue: (
       cwd: string,
       key: string,
@@ -476,7 +560,7 @@ export class GitVcsDriver extends Context.Service<
     readonly invalidateRefs: (cwd: string) => Effect.Effect<void>;
     readonly listLocalBranchNames: (cwd: string) => Effect.Effect<string[], GitCommandError>;
   }
->()("t3/vcs/GitVcsDriver") {}
+>()("ec/vcs/GitVcsDriver") {}
 
 const WORKSPACE_FILES_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const FLAGGED_INDEX_ENTRIES_MAX_BYTES = 1024 * 1024;

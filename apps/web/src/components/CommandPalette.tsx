@@ -81,6 +81,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlugIcon,
+  ShieldCheckIcon,
   SquarePenIcon,
   TextSearchIcon,
   UserPlusIcon,
@@ -182,6 +183,11 @@ import {
   useCommandPaletteMount,
   useCommandPaletteStore,
 } from "../commandPaletteStore";
+import {
+  selectThreadDiffPanelSelection,
+  useDiffPanelSessionStore,
+  useDiffPanelStore,
+} from "../diffPanelStore";
 import {
   PULL_REQUESTS_PANEL_REF,
   selectActiveRightPanel,
@@ -508,6 +514,9 @@ function OpenCommandPaletteDialog(props: {
     useHandleNewThread();
   const activeThreadRef =
     activeThread === null ? null : scopeThreadRef(activeThread.environmentId, activeThread.id);
+  const activeThreadDiffSelection = useDiffPanelStore((state) =>
+    selectThreadDiffPanelSelection(state.byThreadKey, activeThreadRef),
+  );
   const isExporting = useSyncExternalStore(
     subscribeToThreadExports,
     () => activeThreadRef !== null && isThreadExportInFlight(activeThreadRef),
@@ -1496,6 +1505,32 @@ function OpenCommandPaletteDialog(props: {
   if (activeThreadRef !== null && activeThread !== null) {
     const { title } = activeThread;
     actionItems.push(
+      {
+        kind: "action",
+        value: "action:verify-this-diff",
+        title: gt("Verify this diff"),
+        icon: <ShieldCheckIcon className={ITEM_ICON_CLASS} />,
+        searchTerms: ["verify", "diff", "checks", "typecheck", "lint", "test", "diagnostics"],
+        run: async () => {
+          useDiffPanelSessionStore.getState().requestVerifyDiff(activeThreadRef);
+          useRightPanelStore.getState().open(activeThreadRef, "diff");
+        },
+      },
+      ...(activeThreadDiffSelection.kind === "task-pin"
+        ? [
+            {
+              kind: "action" as const,
+              value: "action:show-full-workspace-diff",
+              title: gt("Show full workspace diff"),
+              icon: <PinOffIcon className={ITEM_ICON_CLASS} />,
+              searchTerms: ["diff", "unpin", "full", "workspace", "task", "reset"],
+              run: async () => {
+                useDiffPanelStore.getState().clearTaskPin(activeThreadRef);
+                useRightPanelStore.getState().open(activeThreadRef, "diff");
+              },
+            },
+          ]
+        : []),
       {
         kind: "action",
         value: "action:export-thread-markdown",

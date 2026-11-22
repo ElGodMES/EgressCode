@@ -132,6 +132,8 @@ export const DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD = 3;
 
 const INSPECTOR_STANDING_PREAMBLE = `Call ec_lesson_read for the root named in the task, or the thread workspace when none is named, and read that root's AGENTS.md for context only; you may also call ec_scratchpad with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_checklist, or ec_scratchpad (append/write/clear). Do not edit files or start builds.`;
 
+const INSPECTOR_PREINJECTED_STANDING_PREAMBLE = `You may call ec_scratchpad with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_checklist, or ec_scratchpad (append/write/clear). Do not edit files or start builds.`;
+
 const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only). Use ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, ec_lesson_read, ec_lesson_search, and ec_scratchpad (action: "read" only). You may run at most one bounded shell command when ec_ws_* cannot answer. Never call delegate_task, task_status, task_cancel, orchestrator_capabilities, ec_thread_launch, create_threads, ec_thread_send, ec_scratchpad (append/write/clear), ec_checklist, ec_lesson_add, ec_build_hint, preview_*, device_*, or any tool that writes. Do not delegate further.`;
 
 const LEAF_INSPECTOR_HANDOFF = `Finish with a synthesized evidence brief for the parent (not raw search dumps): up to 5 findings, each with absolute path:line, a one-line evidence quote, and what was checked; then unresolved questions and coverage limits (roots/paths searched, truncation, index fallback). Keep verbose tool output in this child context only.`;
@@ -235,15 +237,19 @@ export function leafInspectorTaskPrompt(
   task: string,
   options?: DelegatedTaskPromptOptions,
 ): string {
+  const contextBlock = formatPreinjectedContextBlock(options);
+  const preamble = contextBlock
+    ? INSPECTOR_PREINJECTED_STANDING_PREAMBLE
+    : INSPECTOR_STANDING_PREAMBLE;
   return `${LEAF_INSPECTOR_PROMPT_MARKER}
 
 Act as the Inspector leaf sub-agent for this task.
 
 ${LEAF_INSPECTOR_TOOL_GUARDRAIL}
 
-${INSPECTOR_STANDING_PREAMBLE}
+${preamble}
 
-${LEAF_INSPECTOR_HANDOFF}${formatPreinjectedContextBlock(options)}
+${LEAF_INSPECTOR_HANDOFF}${contextBlock}
 
 ${task}`;
 }

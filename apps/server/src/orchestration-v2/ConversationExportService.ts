@@ -174,6 +174,73 @@ function turnMetadata(
   };
 }
 
+function jsonStringUtf8Bytes(value: string): number {
+  let bytes = Buffer.byteLength(value, "utf8") + 2;
+  const firstEscape = value.search(/[\u0000-\u001f"\\\ud800-\udfff]/);
+  if (firstEscape === -1) return bytes;
+  for (let index = firstEscape; index < value.length; index++) {
+    const unit = value.charCodeAt(index);
+    if (unit < 32) {
+      bytes += unit === 8 || unit === 9 || unit === 10 || unit === 12 || unit === 13 ? 1 : 5;
+    } else if (unit === 34 || unit === 92) {
+      bytes += 1;
+    } else if (unit >= 0xd800 && unit <= 0xdfff) {
+      const next = value.charCodeAt(index + 1);
+      if (unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        index++;
+      } else {
+        // JSON emits six ASCII bytes for a lone surrogate; UTF-8 counts it as three.
+        bytes += 3;
+      }
+    }
+  }
+  return bytes;
+}
+
+function estimateJsonUtf8Bytes(value: unknown, key = ""): number {
+  if (DateTime.isDateTime(value)) {
+    return jsonStringUtf8Bytes(DateTime.formatIso(value));
+  }
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "toJSON" in value &&
+    typeof value.toJSON === "function"
+  ) {
+    value = value.toJSON(key);
+  }
+  if (value === null) return 4;
+  switch (typeof value) {
+    case "boolean":
+      return value ? 4 : 5;
+    case "number":
+      return Number.isFinite(value) ? String(value).length : 4;
+    case "string":
+      return jsonStringUtf8Bytes(value);
+    case "undefined":
+    case "function":
+    case "symbol":
+      return 0;
+    case "bigint":
+      throw new TypeError("Cannot serialize a BigInt");
+  }
+  if (Array.isArray(value)) {
+    let bytes = 2 + Math.max(0, value.length - 1);
+    for (let index = 0; index < value.length; index++) {
+      bytes += estimateJsonUtf8Bytes(value[index], String(index)) || 4;
+    }
+    return bytes;
+  }
+  let bytes = 2;
+  const properties = value as Record<string, unknown>;
+  for (const property of Object.keys(properties)) {
+    const size = estimateJsonUtf8Bytes(properties[property], property);
+    if (size === 0) continue;
+    bytes += Number(bytes > 2) + jsonStringUtf8Bytes(property) + 1 + size;
+  }
+  return bytes;
+}
+
 const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -193,7 +260,7 @@ const make = Effect.gen(function* () {
     const visited = new Set<ThreadId>();
 
     const charge = (value: unknown, adjustment = 0) => {
-      bytes += Buffer.byteLength(JSON.stringify(value), "utf8") + adjustment;
+      bytes += estimateJsonUtf8Bytes(value) + adjustment;
       return bytes > CONVERSATION_EXPORT_MAX_BYTES
         ? Effect.fail(new ThreadExportTooLargeError({ threadId }))
         : Effect.void;

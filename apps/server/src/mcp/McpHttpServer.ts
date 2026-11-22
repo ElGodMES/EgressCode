@@ -57,6 +57,7 @@ import { advertisedJsonSchema, UnadvertisedAliases } from "./advertisedJsonSchem
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
+import { resolveCallerDelegatedRole, type DelegatedLineageRole } from "./delegatedRoleLineage.ts";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@egresscode/provider-core/server/mcpSession";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
@@ -100,7 +101,17 @@ import {
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
-import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
+import {
+  ComponentWorkbenchTool,
+  ComponentWorkbenchToolkit,
+  HtmlPreviewTool,
+  HtmlPreviewToolkit,
+  HtmlRenderToolkit,
+} from "./toolkits/html/tools.ts";
+import * as ReviewHandlers from "./toolkits/review/handlers.ts";
+import { ReviewToolkit } from "./toolkits/review/tools.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ComponentWorkbenchService from "../workbench/ComponentWorkbenchService.ts";
 import * as ComputerHandlers from "./toolkits/computer/handlers.ts";
 import {
   ComputerActionToolkit,
@@ -1099,6 +1110,8 @@ const isDeviceToolError = Schema.is(DeviceToolError);
 const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(function* () {
   const htmlRender = yield* HtmlRender.HtmlRender;
   const threads = yield* ThreadManagementService.ThreadManagementService;
+  const config = yield* ServerConfig.ServerConfig;
+  const fileSystem = yield* FileSystem.FileSystem;
   const built = yield* decodeAsAdvertised(HtmlPreviewToolkit);
   yield* registerImageTool(
     HtmlPreviewTool,
@@ -1110,6 +1123,8 @@ const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(funct
       effect.pipe(
         Effect.provideService(HtmlRender.HtmlRender, htmlRender),
         Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+        Effect.provideService(ServerConfig.ServerConfig, config),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
       ),
     "preview",
 
@@ -1119,6 +1134,37 @@ const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(funct
         : "HTML preview failed.",
   );
 });
+
+const registerComponentWorkbench = Effect.fn("McpHttpServer.registerComponentWorkbench")(
+  function* () {
+    const workbench = yield* ComponentWorkbenchService.ComponentWorkbenchService;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const projects = yield* ProjectService.ProjectService;
+    const config = yield* ServerConfig.ServerConfig;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const built = yield* decodeAsAdvertised(ComponentWorkbenchToolkit);
+    yield* registerImageTool(
+      ComponentWorkbenchTool,
+      (payload) =>
+        built
+          .handle("component_workbench", payload)
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+      (effect) =>
+        effect.pipe(
+          Effect.provideService(ComponentWorkbenchService.ComponentWorkbenchService, workbench),
+          Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+          Effect.provideService(ProjectService.ProjectService, projects),
+          Effect.provideService(ServerConfig.ServerConfig, config),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+        ),
+      "workbench",
+      (error) =>
+        isOrchestratorMcpFailure(error) || AiError.isAiError(error)
+          ? error.message
+          : "Component workbench failed.",
+    );
+  },
+);
 
 /**
  * Tools that hand work to another thread's agent: they create it, message it,
@@ -1440,6 +1486,11 @@ export const layerHtmlToolkit = Layer.mergeAll(
   imageToolRegistration(registerHtmlPreview(), HtmlHandlers.layerPreview),
 ).pipe(Layer.provide(HtmlRender.layer));
 
+const layerComponentWorkbenchToolkit = imageToolRegistration(
+  registerComponentWorkbench(),
+  HtmlHandlers.layerWorkbench,
+);
+
 const layerPreviewStandardToolkitRegistration = toolkitRegistration(
   PreviewStandardToolkit,
   PreviewHandlers.layerStandard,
@@ -1522,6 +1573,8 @@ const layerScratchpadToolkit = toolkitRegistration(ScratchpadToolkit, Scratchpad
 const layerLessonToolkit = toolkitRegistration(LessonToolkit, LessonHandlers.layer);
 
 const layerBuildHintToolkit = toolkitRegistration(BuildHintToolkit, BuildHintHandlers.layer);
+
+const layerReviewToolkit = toolkitRegistration(ReviewToolkit, ReviewHandlers.layer);
 
 const INTERNAL_TOOL_ERROR_MESSAGE = "Tool execution failed due to an internal server error.";
 
@@ -1737,8 +1790,10 @@ export const layerTools = Layer.mergeAll(
   layerScratchpadToolkit,
   layerLessonToolkit,
   layerBuildHintToolkit,
+  layerReviewToolkit,
   layerWorkspaceToolkit,
   layerHtmlToolkit,
+  layerComponentWorkbenchToolkit,
   layerMessageToolkit,
 );
 
@@ -1756,17 +1811,47 @@ const layerToolExposure = Layer.effect(
 
 /**
  * A provider session that sends `MCP_TOOL_EXPOSURE_HEADER: deferred` lists only
- * the direct tools and what its `tool_search` calls loaded. Calls are never
- * gated, and every other client lists everything but `tool_search`.
+ * the direct tools and what its `tool_search` calls loaded, within its role's list.
+ * Calls reach McpToolAccess for authorization.
  */
 const layerDeferredListing = McpServer.visibility(
   Effect.gen(function* () {
     const exposure = yield* McpToolExposure.McpToolExposure;
+    const threadsAtRegistration = yield* Effect.serviceOption(
+      ThreadManagementService.ThreadManagementService,
+    );
+    const roleByScope = new WeakMap<
+      McpInvocationContext.McpInvocationScope,
+      Effect.Effect<DelegatedLineageRole | undefined>
+    >();
     // Untraced: it runs once per tool on every list request.
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
-      const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
+      const scope = Option.getOrUndefined(
+        yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+      );
+      let role: DelegatedLineageRole | undefined;
+      if (scope?.thread !== undefined) {
+        let cachedRole = roleByScope.get(scope);
+        if (cachedRole === undefined) {
+          cachedRole = yield* Effect.cached(
+            Effect.gen(function* () {
+              const threadsAtCall = yield* Effect.serviceOption(
+                ThreadManagementService.ThreadManagementService,
+              );
+              const threads = Option.orElse(threadsAtCall, () => threadsAtRegistration);
+              if (Option.isNone(threads)) return "inspector" as const;
+              return yield* resolveCallerDelegatedRole(scope, threads.value).pipe(
+                Effect.orElseSucceed(() => "inspector" as const),
+              );
+            }),
+          );
+          roleByScope.set(scope, cachedRole);
+        }
+        role = yield* cachedRole;
+      }
+      if (!McpToolAccess.isToolListedForDelegatedRole(role, target)) return false;
+      const providerSessionId = scope?.thread?.providerSessionId;
       if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
         return target !== McpToolExposure.TOOL_SEARCH;
       }
