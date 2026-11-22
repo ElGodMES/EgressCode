@@ -2,7 +2,9 @@ import { modelSelectionsEqual } from "@egresscode/shared/model";
 import { projectComposerContextForProvider } from "@egresscode/shared/composerContextReferences";
 import {
   CommandId,
+  DEFAULT_AGENT_ROLES,
   latestProviderTurnForAttempt,
+  normalizeAgentRoles,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
@@ -18,6 +20,8 @@ import {
   NodeId,
   ThreadId,
 } from "@egresscode/contracts";
+import { initialAgentTeamRequest } from "@egresscode/shared/agentTeamSend";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -30,6 +34,13 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import {
+  createDelegatedRootContextLoader,
+  loadPreinjectedRootContext,
+  resolveWorkspaceTargetRoot,
+} from "../mcp/delegatedRootContext.ts";
+import { resolveTeamThreadIdFromLookup, teamScratchpadScope } from "../teamScratchpadStore.ts";
+import { settleProjectedTeamDelegatedTask } from "../teamTaskLifecycle.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -241,7 +252,10 @@ export const layer: Layer.Layer<
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const serverConfig = yield* ServerConfig.ServerConfig;
     const projects = yield* ProjectService.ProjectService;
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const rootContextLoader = createDelegatedRootContextLoader();
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
@@ -575,6 +589,40 @@ export const layer: Layer.Layer<
           ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
           : undefined;
       const providerMessage = unsentResumeMessage ?? message;
+      const delegatedCompletion =
+        message.delegatedCompletion ?? providerMessage.delegatedCompletion;
+      if (delegatedCompletion !== undefined) {
+        // The turn-start projection only includes provider-native subagents.
+        const { subagents } = yield* projectionStore.getThreadRecords(
+          input.threadId,
+          ["subagents"],
+          {
+            subagentIds: delegatedCompletion.taskIds,
+          },
+        );
+        const teamThreadId = yield* resolveTeamThreadIdFromLookup(
+          input.threadId,
+          projectionStore.getThreadShell,
+        );
+        if (teamThreadId !== null) {
+          const scope = yield* teamScratchpadScope(teamThreadId);
+          yield* Effect.forEach(
+            subagents,
+            (task) =>
+              settleProjectedTeamDelegatedTask(
+                scope,
+                task,
+                task.childThreadId === null
+                  ? undefined
+                  : projectionStore.getThreadRecords(task.childThreadId, [
+                      "runs",
+                      "contextTransfers",
+                    ]),
+              ),
+            { discard: true },
+          );
+        }
+      }
       const settleStartFailure = Effect.fn("ProviderTurnStartService.settleStartFailure")(
         function* (failed: {
           readonly signal: string;
@@ -938,7 +986,70 @@ export const layer: Layer.Layer<
         providerTurns: projection.providerTurns,
         attempts: projection.attempts,
       });
-      const promptNote = [restartNote, modelSwitchNote].filter((part) => part !== "").join("\n\n");
+      let teamContext: string | undefined;
+      const targetRun = resumeSource ?? run;
+      const firstUserMessage = projection.messages.find((candidate) => candidate.role === "user");
+      const firstRun = projection.runs.reduce<OrchestrationV2Run | undefined>(
+        (earliest, candidate) =>
+          earliest === undefined || candidate.ordinal < earliest.ordinal ? candidate : earliest,
+        undefined,
+      );
+      if (
+        projection.thread.lineage.parentThreadId === null &&
+        projection.thread.lineage.relationshipToParent !== "subagent" &&
+        !goalCommand &&
+        !isCompactionCommandMessage(providerMessage) &&
+        providerMessage.role === "user" &&
+        firstUserMessage?.id === providerMessage.id &&
+        firstRun?.id === targetRun.id &&
+        projection.providerTurns.length === 0
+      ) {
+        const project = yield* projects.getById(projection.thread.projectId).pipe(
+          Effect.map(Option.getOrUndefined),
+          Effect.orElseSucceed(() => undefined),
+        );
+        const settings = yield* serverSettings.getSettings.pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        const resolvedProjectSettings =
+          settings === undefined
+            ? undefined
+            : resolveProjectSettings(settings, projection.thread.projectId, project).settings;
+        const effectiveRoles = normalizeAgentRoles(
+          projection.thread.agentRoles ??
+            resolvedProjectSettings?.agentRoles ??
+            DEFAULT_AGENT_ROLES,
+        );
+        const defaultOrchestratorPrompt = DEFAULT_AGENT_ROLES.find(
+          (role) => role.id === "orchestrator",
+        )?.prompt;
+        const configuredOrchestratorPrompt = effectiveRoles.find(
+          (role) => role.id === "orchestrator",
+        )?.prompt;
+        const teamRequest = initialAgentTeamRequest(providerMessage.text, {
+          hasLaunchAssignments: projection.thread.agentRoleAssignments?.orchestrator !== undefined,
+          customOrchestratorPrompt:
+            configuredOrchestratorPrompt !== defaultOrchestratorPrompt
+              ? configuredOrchestratorPrompt
+              : undefined,
+        });
+        if (teamRequest !== undefined) {
+          const root = resolveWorkspaceTargetRoot({
+            task: teamRequest,
+            worktreeRoot: projection.thread.worktreePath,
+            projectRoot: project?.workspaceRoot,
+            additionalRoots: resolvedProjectSettings?.additionalWorkspaceRoots,
+          });
+          const teamScope = yield* teamScratchpadScope(projection.thread.id);
+          teamContext = yield* loadPreinjectedRootContext(rootContextLoader, {
+            root,
+            task: teamRequest,
+            role: "orchestrator",
+            teamScope,
+          });
+        }
+      }
+      const promptNote = [restartNote, modelSwitchNote, teamContext].filter(Boolean).join("\n\n");
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
@@ -2074,6 +2185,9 @@ export const layer: Layer.Layer<
               );
             }
           }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(ServerConfig.ServerConfig, serverConfig),
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) =>

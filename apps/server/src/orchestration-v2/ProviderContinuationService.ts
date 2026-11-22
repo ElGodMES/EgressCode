@@ -21,13 +21,11 @@ const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
 
 function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
   const taskList = taskIds.join(", ");
-  const statusInstruction =
+  const outcome =
     taskIds.length === 1
-      ? `Use task_status with taskId ${taskList} to read the result.`
-      : `Use task_status with each taskId to read the results.`;
-  return taskIds.length === 1
-    ? `Delegated task ${taskList} reached a terminal state. ${statusInstruction} Record findings in ec_scratchpad (action: "append") and update ec_checklist. If pending tasks remain in ec_checklist, dispatch the next task with delegate_task to the assigned teammate. Do NOT declare the overall work done until all checklist items are completed and verified by Reviewer.`
-    : `Delegated tasks ${taskList} reached terminal states. ${statusInstruction} Record findings in ec_scratchpad (action: "append") and update ec_checklist. If pending tasks remain in ec_checklist, dispatch the next task with delegate_task to the assigned teammate. Do NOT declare the overall work done until all checklist items are completed and verified by Reviewer.`;
+      ? `Delegated task ${taskList} reached a terminal state.`
+      : `Delegated tasks ${taskList} reached terminal states.`;
+  return `${outcome} Linked checklist items are settled, and requested summaries are in ec_scratchpad when available. Use task_status when recordToScratchpad was omitted or you need full details. If pending tasks remain in ec_checklist, dispatch the next task to the assigned teammate. Finish only when the checklist is complete and Reviewer has verified the work.`;
 }
 
 function currentDelegatedCompletionDelivery(

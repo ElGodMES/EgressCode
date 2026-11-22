@@ -267,4 +267,65 @@ describe("scratchpad", () => {
     expect(defaultBounded.truncated).toBe(true);
     expect(utf8ByteLength(defaultBounded.notes)).toBe(32_768);
   });
+
+  it("round-trips delegation claim tokens and preserves claim only while in_progress", () => {
+    const added = addChecklistItem([], {
+      id: "chk_claim",
+      text: "Implement endpoint",
+      status: "in_progress",
+      owner: "Coder",
+      claim: "command:mcp:ns:delegate-task:req-->1",
+    });
+    expect(added.ok).toBe(true);
+    if (!added.ok) return;
+
+    const serialized = serializeScratchpad({ checklist: added.items, notes: "" });
+    expect(verifyChecklistRoundTrip(serialized, added.items)).toBe(true);
+
+    const parsed = parseScratchpad(serialized);
+    expect(parsed.checklist[0]?.claim).toBe("command:mcp:ns:delegate-task:req-->1");
+
+    const redundantInProgress = patchChecklistItem(parsed.checklist, {
+      id: "chk_claim",
+      status: "in_progress",
+    });
+    expect(redundantInProgress.ok).toBe(true);
+    if (!redundantInProgress.ok) return;
+    expect(redundantInProgress.item.claim).toBe("command:mcp:ns:delegate-task:req-->1");
+
+    const resetPending = patchChecklistItem(redundantInProgress.items, {
+      id: "chk_claim",
+      status: "pending",
+    });
+    expect(resetPending.ok).toBe(true);
+    if (!resetPending.ok) return;
+    expect(resetPending.item.claim).toBeUndefined();
+  });
+
+  it("round-trips structured note idempotency keys and preserves verbatim outer whitespace", () => {
+    const verbatimBody = "  indented first line\nsecond line with trailing spaces   \n";
+    const appended = appendScratchpadNote("", {
+      author: "Coder",
+      heading: "Verbatim report",
+      note: verbatimBody,
+      timestamp: "2026-11-22T12:00:00.000Z",
+      idempotencyKey: "node:task-1:run:1:completed",
+      preserveVerbatim: true,
+    });
+
+    expect(appended.entries).toHaveLength(1);
+    expect(appended.entries[0]?.idempotencyKey).toBe("node:task-1:run:1:completed");
+    expect(appended.entries[0]?.text).toBe(`### [Coder] Verbatim report\n${verbatimBody}`);
+
+    const second = appendScratchpadNote(appended.content, {
+      author: "Reviewer",
+      heading: "Follow-up",
+      note: "Verified.",
+      timestamp: "2026-11-22T12:01:00.000Z",
+      idempotencyKey: "node:task-2:run:1:completed",
+    });
+    expect(second.entries).toHaveLength(2);
+    expect(second.entries[0]?.text).toBe(`### [Coder] Verbatim report\n${verbatimBody}`);
+    expect(second.entries[1]?.idempotencyKey).toBe("node:task-2:run:1:completed");
+  });
 });

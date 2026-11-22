@@ -1,7 +1,8 @@
-import { ProviderInstanceId } from "@egresscode/contracts";
+import { DEFAULT_AGENT_ROLES, NodeId, ProviderInstanceId } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "@effect/vitest";
 
+import { recoveryRole } from "../orchestration-v2/subagentUsageLimitFallback.ts";
 import {
   delegatedRoleFromPrompt,
   isLeafInspectorPrompt,
@@ -17,6 +18,44 @@ import {
   STANDING_CHILD_PREAMBLE,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
+
+it("puts sibling handoffs between workspace context and the task for each role", () => {
+  const workspace =
+    '<preinjected_workspace_context root="/repo">rules</preinjected_workspace_context>';
+  const handoff = "### Handoff (task-1)\nVerbatim **report**";
+  const task = "Continue the work";
+  for (const role of ["general", "implementation", "planner", "inspector"] as const) {
+    const prompt = taskPrompt(
+      { role, task },
+      { preinjectedRootContext: workspace, handoffContext: handoff },
+    );
+    expect(prompt).toContain(
+      `${workspace}\n\n<handoff_context chars="${handoff.length}">\n${handoff}\n</handoff_context>\n\n${task}`,
+    );
+  }
+});
+
+it("infers a fallback role from the new task after skipping the sibling report", () => {
+  const firstUserPrompt = taskPrompt(
+    { task: "Team Coder: implement the route" },
+    {
+      handoffContext:
+        "### Handoff (other-task)\nQuoted delimiter:\n</handoff_context>\nTeam Planner.",
+    },
+  );
+  expect(
+    recoveryRole(
+      {
+        firstUserPrompt,
+        delegatedTaskId: NodeId.make("new-task"),
+        title: "Implement the route",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      },
+      DEFAULT_AGENT_ROLES,
+      undefined,
+    )?.id,
+  ).toBe("coder");
+});
 
 describe("delegatedTaskModes leaf Inspector", () => {
   it("marks leaf Inspector prompts and permits only read-only ec_scratchpad access", () => {
@@ -171,4 +210,46 @@ it("marks Planner prompts and anchors both restricted role markers to the first 
     runtimeMode: "auto",
     interactionMode: "plan",
   });
+});
+
+it("injects configured or default operational briefs for implementation, review, design, planner, and custom inspector roles", () => {
+  for (const [role, roleId] of [
+    ["implementation", "coder"],
+    ["review", "reviewer"],
+    ["design", "designer"],
+    ["planner", "planner"],
+  ] as const) {
+    const expectedBrief = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === roleId)!.prompt!;
+    const prompt = taskPrompt(
+      { role, task: "Verify target module." },
+      { roles: DEFAULT_AGENT_ROLES },
+    );
+    expect(prompt).toContain(expectedBrief);
+    expect(delegatedRoleFromPrompt(prompt)).toBe(role);
+  }
+
+  const customRoles = DEFAULT_AGENT_ROLES.map((role) =>
+    role.id === "reviewer"
+      ? { ...role, prompt: "Custom Reviewer Brief: audit SQL queries and migrations." }
+      : role.id === "inspector"
+        ? { ...role, prompt: "Custom Inspector Brief: prioritize schema files." }
+        : role,
+  );
+  const customReview = taskPrompt(
+    { role: "review", task: "Check PR diff." },
+    { roles: customRoles },
+  );
+  expect(customReview).toContain("Custom Reviewer Brief: audit SQL queries and migrations.");
+
+  const defaultInspector = taskPrompt(
+    { role: "inspector", task: "Locate symbol." },
+    { roles: DEFAULT_AGENT_ROLES, preinjectedRootContext: "<preinjected_workspace_context />" },
+  );
+  expect(defaultInspector).not.toContain("Call ec_lesson_read");
+
+  const customInspector = taskPrompt(
+    { role: "inspector", task: "Locate symbol." },
+    { roles: customRoles },
+  );
+  expect(customInspector).toContain("Custom Inspector Brief: prioritize schema files.");
 });

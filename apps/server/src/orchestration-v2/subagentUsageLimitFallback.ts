@@ -48,7 +48,13 @@ function stripDelegatedPromptBoilerplate(message: string | null | undefined): st
       .replace(/^<preinjected_workspace_context\b[\s\S]*?<\/preinjected_workspace_context>/, "")
       .trimStart();
   }
-  return rest;
+  const frame = /^<handoff_context chars="(\d+)">\n/.exec(rest);
+  if (frame !== null) {
+    const closing = "\n</handoff_context>";
+    const end = frame[0].length + Number(frame[1]);
+    return rest.startsWith(closing, end) ? rest.slice(end + closing.length).trimStart() : "";
+  }
+  return rest.replace(/^<handoff_context>\r?\n[\s\S]*?\r?\n<\/handoff_context>/, "").trimStart();
 }
 
 function findRoleByIdOrLabel(

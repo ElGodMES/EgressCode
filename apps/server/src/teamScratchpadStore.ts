@@ -9,11 +9,13 @@ import {
   type OrchestrationV2ScratchpadEntry,
   type OrchestrationV2ThreadScratchpad,
   type OrchestrationV2ThreadShell,
+  type RunId,
   OrchestratorMcpFailure,
   type ThreadId,
 } from "@egresscode/contracts";
 import { isWindowsRenameLock } from "@egresscode/shared/atomicWrite";
 import * as HostProcess from "@egresscode/shared/HostProcess";
+import * as KeyedLock from "@egresscode/shared/KeyedLock";
 import {
   isAbsolutePath,
   normalizeProjectPathForComparison,
@@ -644,6 +646,7 @@ export interface TeamChecklistMutationInput extends ChecklistItemMetadata {
   readonly text?: string | undefined;
   readonly status?: ChecklistItemStatus | undefined;
   readonly owner?: string | undefined;
+  readonly claim?: string | null | undefined;
   readonly onlyCompleted?: boolean | undefined;
   readonly expectedRevision?: string | undefined;
 }
@@ -691,10 +694,19 @@ const buildItemsWithStableIds = (
 export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChecklist")(function* (
   scope: TeamScratchpadScope,
   input: TeamChecklistMutationInput,
+  shouldUpdate?: (item: ChecklistItem) => boolean,
 ) {
   return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
     Effect.gen(function* () {
       const existing = parseScratchpad(current.raw);
+      if (shouldUpdate !== undefined) {
+        const item = existing.checklist.find((candidate) => candidate.id === input.id);
+        if (item === undefined || !shouldUpdate(item)) {
+          return {
+            result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+          };
+        }
+      }
       const revisionError = checkChecklistRevision({
         action: input.action,
         requireWhenPopulated: input.action === "set" || input.action === "clear",
@@ -719,6 +731,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           ...input,
           id: undefined,
           text: input.text,
+          claim: input.claim ?? undefined,
         });
         if (!added.ok) {
           return yield* new ScratchpadValidationError({ message: added.error });
@@ -772,6 +785,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
                     ...input,
                     id: undefined,
                     text: input.text,
+                    claim: input.claim ?? undefined,
                   },
                 ]
               : [];
@@ -830,6 +844,130 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
     }),
   );
 });
+
+export const claimChecklistItemForDelegation = Effect.fn(
+  "TeamScratchpadStore.claimChecklistItemForDelegation",
+)(function* (
+  scope: TeamScratchpadScope,
+  input: {
+    readonly id: string;
+    readonly claimToken: string;
+    readonly repairOnly?: boolean | undefined;
+  },
+) {
+  return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
+    Effect.gen(function* () {
+      const existing = parseScratchpad(current.raw);
+      const item = existing.checklist.find((candidate) => candidate.id === input.id);
+      if (item === undefined) {
+        if (input.repairOnly) {
+          return {
+            result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+          };
+        }
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `Checklist item ${input.id} does not exist.`,
+        });
+      }
+      if (item.status === "in_progress" && item.claim === input.claimToken) {
+        return {
+          result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+        };
+      }
+      if (input.repairOnly) {
+        if (item.status !== "pending" || item.claim !== undefined) {
+          return {
+            result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+          };
+        }
+      } else if (item.status !== "pending") {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message:
+            item.status === "completed"
+              ? `Checklist item ${input.id} is already completed.`
+              : `Checklist item ${input.id} is already in progress.`,
+        });
+      }
+      const patched = patchChecklistItem(existing.checklist, {
+        id: input.id,
+        status: "in_progress",
+        claim: input.claimToken,
+      });
+      if (!patched.ok) {
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: patched.error,
+        });
+      }
+      const content = serializeScratchpad({
+        checklist: patched.items,
+        notes: existing.rawNotes,
+      });
+      if (!verifyChecklistRoundTrip(content, patched.items)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "Checklist serialization round-trip verification failed; aborted write.",
+        });
+      }
+      return {
+        nextContent: content,
+        result: buildChecklistResult(scope.checklistPath, content, patched.items),
+      };
+    }),
+  );
+});
+
+export const releaseChecklistItemClaim = Effect.fn("TeamScratchpadStore.releaseChecklistItemClaim")(
+  function* (
+    scope: TeamScratchpadScope,
+    input: {
+      readonly id: string;
+      readonly claimToken: string;
+    },
+  ) {
+    return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
+      Effect.gen(function* () {
+        const existing = parseScratchpad(current.raw);
+        const item = existing.checklist.find((candidate) => candidate.id === input.id);
+        if (
+          item === undefined ||
+          item.status !== "in_progress" ||
+          item.claim !== input.claimToken
+        ) {
+          return {
+            result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+          };
+        }
+        const patched = patchChecklistItem(existing.checklist, {
+          id: input.id,
+          status: "pending",
+          claim: null,
+        });
+        if (!patched.ok) {
+          return {
+            result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+          };
+        }
+        const content = serializeScratchpad({
+          checklist: patched.items,
+          notes: existing.rawNotes,
+        });
+        if (!verifyChecklistRoundTrip(content, patched.items)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Checklist serialization round-trip verification failed; aborted write.",
+          });
+        }
+        return {
+          nextContent: content,
+          result: buildChecklistResult(scope.checklistPath, content, patched.items),
+        };
+      }),
+    );
+  },
+);
 
 export interface TeamScratchpadReadInput {
   readonly limit?: number | undefined;
@@ -898,6 +1036,8 @@ export interface TeamScratchpadMutationInput {
   readonly author?: string | undefined;
   readonly heading?: string | undefined;
   readonly expectedRevision?: string | undefined;
+  readonly idempotencyKey?: string | undefined;
+  readonly preserveVerbatim?: boolean | undefined;
 }
 
 const scratchpadTooLarge = () =>
@@ -957,8 +1097,20 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
           return yield* scratchpadTooLarge();
         }
         if (input.action === "append") {
-          const note = input.note?.trim() ?? "";
-          if (note.length === 0) {
+          const trimmedIdempotencyKey = input.idempotencyKey?.trim();
+          if (
+            trimmedIdempotencyKey &&
+            parseScratchpad(current.raw).entries.some(
+              (entry) => entry.idempotencyKey === trimmedIdempotencyKey,
+            )
+          ) {
+            return {
+              result: scratchpadMetadata(scope.scratchpadPath, current.raw),
+            };
+          }
+          const rawNote = input.note ?? "";
+          const note = input.preserveVerbatim ? rawNote : rawNote.trim();
+          if (rawNote.trim().length === 0) {
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",
               message: "Pass a non-empty 'note' when calling ec_scratchpad with action 'append'.",
@@ -970,6 +1122,8 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
             author: input.author,
             heading: input.heading,
             timestamp,
+            idempotencyKey: trimmedIdempotencyKey,
+            preserveVerbatim: input.preserveVerbatim,
           });
           const content = pruneOldScratchpadNotes(updated);
           if (content === null || utf8ByteLength(content) > MAX_TEAM_SCRATCHPAD_FILE_BYTES) {
@@ -1727,19 +1881,38 @@ export const recordTeamCompletionReceipt = Effect.fn(
 export interface TeamDelegatedTaskContext {
   readonly taskId: NodeId;
   readonly childThreadId: ThreadId | null;
+  readonly commandId?: string | undefined;
+  readonly claimToken?: string | undefined;
+  readonly registrationState?: "intent" | "bound" | undefined;
   readonly checklistItemId?: string | undefined;
   readonly ownerRole?: string | undefined;
   readonly baseSha: string | null;
-  readonly root: string;
+  readonly root?: string | undefined;
+  readonly recordToScratchpad?:
+    | {
+        readonly heading: string;
+        readonly author?: string | undefined;
+      }
+    | undefined;
+  readonly checklistSettledKey?: string | undefined;
+  readonly scratchpadRecordedKey?: string | undefined;
 }
 
 const TeamDelegatedTaskContextSchema = Schema.Struct({
   taskId: Schema.String,
   childThreadId: Schema.NullOr(Schema.String),
+  commandId: Schema.optionalKey(Schema.String),
+  claimToken: Schema.optionalKey(Schema.String),
+  registrationState: Schema.optionalKey(Schema.Literals(["intent", "bound"])),
   checklistItemId: Schema.optionalKey(Schema.String),
   ownerRole: Schema.optionalKey(Schema.String),
   baseSha: Schema.NullOr(Schema.String),
-  root: Schema.String,
+  root: Schema.optionalKey(Schema.String),
+  recordToScratchpad: Schema.optionalKey(
+    Schema.Struct({ heading: Schema.String, author: Schema.optionalKey(Schema.String) }),
+  ),
+  checklistSettledKey: Schema.optionalKey(Schema.String),
+  scratchpadRecordedKey: Schema.optionalKey(Schema.String),
 });
 const decodeDelegatedTaskContextOption = Schema.decodeUnknownOption(TeamDelegatedTaskContextSchema);
 
@@ -1772,6 +1945,28 @@ function encodeDelegatedTasksJson(tasks: ReadonlyArray<TeamDelegatedTaskContext>
   return tasks.length === 0 ? "" : `${JSON.stringify({ version: 1, tasks }, null, 2)}\n`;
 }
 
+function isUnsettledDelegatedTaskContext(entry: TeamDelegatedTaskContext): boolean {
+  if (entry.registrationState === "intent") return true;
+  if (entry.checklistItemId === undefined && entry.recordToScratchpad === undefined) {
+    return false;
+  }
+  if (entry.checklistItemId !== undefined && entry.checklistSettledKey === undefined) {
+    return true;
+  }
+  return entry.scratchpadRecordedKey === undefined;
+}
+
+function pruneDelegatedTaskContexts(
+  entries: ReadonlyArray<TeamDelegatedTaskContext>,
+): ReadonlyArray<TeamDelegatedTaskContext> {
+  let settledCount = 0;
+  return entries.filter((candidate) => {
+    if (isUnsettledDelegatedTaskContext(candidate)) return true;
+    settledCount += 1;
+    return settledCount <= MAX_TEAM_DELEGATED_TASKS;
+  });
+}
+
 export const recordTeamDelegatedTaskContext = Effect.fn(
   "TeamScratchpadStore.recordTeamDelegatedTaskContext",
 )(function* (scope: TeamScratchpadScope, entry: TeamDelegatedTaskContext) {
@@ -1780,10 +1975,14 @@ export const recordTeamDelegatedTaskContext = Effect.fn(
   return yield* withTeamFileMutation(scope.dir, filePath, (current) =>
     Effect.sync(() => {
       const existing = decodeDelegatedTasksJson(current.raw);
-      const next = [
+      const next = pruneDelegatedTaskContexts([
         entry,
-        ...existing.filter((candidate) => candidate.taskId !== entry.taskId),
-      ].slice(0, MAX_TEAM_DELEGATED_TASKS);
+        ...existing.filter(
+          (candidate) =>
+            candidate.taskId !== entry.taskId &&
+            (entry.commandId === undefined || candidate.commandId !== entry.commandId),
+        ),
+      ]);
       return {
         nextContent: encodeDelegatedTasksJson(next),
         result: entry,
@@ -1792,9 +1991,38 @@ export const recordTeamDelegatedTaskContext = Effect.fn(
   );
 });
 
+export const removeUncommittedTeamDelegatedTaskIntent = Effect.fn(
+  "TeamScratchpadStore.removeUncommittedTeamDelegatedTaskIntent",
+)(function* (
+  scope: TeamScratchpadScope,
+  input: { readonly taskId: NodeId; readonly commandId: string },
+) {
+  const path = yield* Path.Path;
+  const filePath = path.join(scope.dir, TEAM_DELEGATED_TASKS_FILE_NAME);
+  return yield* withTeamFileMutation(scope.dir, filePath, (current) =>
+    Effect.sync(() => {
+      const existing = decodeDelegatedTasksJson(current.raw);
+      const next = existing.filter(
+        (candidate) =>
+          !(
+            candidate.registrationState === "intent" &&
+            (candidate.taskId === input.taskId || candidate.commandId === input.commandId)
+          ),
+      );
+      if (next.length === existing.length) {
+        return { result: undefined };
+      }
+      return {
+        nextContent: encodeDelegatedTasksJson(next),
+        result: undefined,
+      };
+    }),
+  );
+});
+
 export const readTeamDelegatedTaskContext = Effect.fn(
   "TeamScratchpadStore.readTeamDelegatedTaskContext",
-)(function* (scope: TeamScratchpadScope, taskId: NodeId) {
+)(function* (scope: TeamScratchpadScope, taskId: NodeId, commandId?: string) {
   const path = yield* Path.Path;
   const filePath = path.join(scope.dir, TEAM_DELEGATED_TASKS_FILE_NAME);
   yield* assertConfinedTeamFile(scope.dir, filePath);
@@ -1802,8 +2030,148 @@ export const readTeamDelegatedTaskContext = Effect.fn(
     Effect.mapError((cause) => toStoreFailure("read", filePath, cause)),
   );
   if (!current.exists || current.raw.trim().length === 0) return undefined;
-  return decodeDelegatedTasksJson(current.raw).find((candidate) => candidate.taskId === taskId);
+  return decodeDelegatedTasksJson(current.raw).find(
+    (candidate) =>
+      candidate.taskId === taskId || (commandId !== undefined && candidate.commandId === commandId),
+  );
 });
+
+const delegatedTaskLocks = Effect.runSync(KeyedLock.make<string>());
+
+export const withTeamDelegatedTaskRegistration = <A, E, R>(
+  scope: TeamScratchpadScope,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> => delegatedTaskLocks.withLock(`${scope.dir}:register`, effect);
+
+export function delegatedTaskTerminalStatus(status: string) {
+  switch (status) {
+    case "completed":
+    case "failed":
+    case "cancelled":
+    case "interrupted":
+      return status;
+    default:
+      return undefined;
+  }
+}
+
+export function hasDelegatedFinalSummary(summary: string | null | undefined): summary is string {
+  const report = summary?.replace(
+    /^Requested model [^\n]+; the provider reported running [^\n]+\.\n\n/,
+    "",
+  );
+  return (
+    Boolean(report?.trim()) &&
+    report?.startsWith("Child task completed without an assistant result.") === false
+  );
+}
+
+function boundedTaskNote(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= maxBytes) return text;
+  const suffix = `\n[... truncated from ${bytes.length} to ${maxBytes} UTF-8 bytes ...]`;
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  if (maxBytes <= suffixBytes) {
+    return new TextDecoder().decode(bytes.subarray(0, Math.max(0, maxBytes)), { stream: true });
+  }
+  const prefix = new TextDecoder().decode(bytes.subarray(0, maxBytes - suffixBytes), {
+    stream: true,
+  });
+  return `${prefix}${suffix}`;
+}
+
+export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeamDelegatedTask")(
+  function* (
+    scope: TeamScratchpadScope,
+    input: {
+      readonly taskId: NodeId;
+      readonly terminalRunId: RunId | null | undefined;
+      readonly terminalStatus: NonNullable<ReturnType<typeof delegatedTaskTerminalStatus>>;
+      readonly verbatimSummary?: string | null | undefined;
+    },
+  ) {
+    const { taskId, terminalRunId, terminalStatus, verbatimSummary } = input;
+    yield* delegatedTaskLocks.withLock(
+      `${scope.dir}:settle:${taskId}`,
+      Effect.gen(function* () {
+        let context = yield* withTeamDelegatedTaskRegistration(
+          scope,
+          readTeamDelegatedTaskContext(scope, taskId),
+        );
+        if (context === undefined) return;
+        const { checklistItemId, recordToScratchpad, ownerRole, claimToken } = context;
+        if (checklistItemId === undefined && recordToScratchpad === undefined) return;
+        const settlementKey = `${taskId}:${terminalRunId ?? "none"}:${terminalStatus}`;
+        const completed = terminalStatus === "completed";
+        if (checklistItemId !== undefined && context.checklistSettledKey !== settlementKey) {
+          yield* mutateTeamChecklist(
+            scope,
+            {
+              action: "update_item",
+              id: checklistItemId,
+              status: completed ? "completed" : "pending",
+              claim: null,
+            },
+            (item) =>
+              claimToken !== undefined
+                ? item.status === "in_progress" && item.claim === claimToken
+                : item.claim === undefined &&
+                  (completed ? item.status !== "completed" : item.status === "in_progress"),
+          );
+          context = yield* recordTeamDelegatedTaskContext(scope, {
+            ...context,
+            checklistSettledKey: settlementKey,
+          });
+        }
+        if (context.scratchpadRecordedKey === settlementKey) return;
+        const summary = verbatimSummary ?? "";
+        if (completed && (recordToScratchpad === undefined || !hasDelegatedFinalSummary(summary))) {
+          yield* recordTeamDelegatedTaskContext(scope, {
+            ...context,
+            scratchpadRecordedKey: settlementKey,
+          });
+          return;
+        }
+        const failureDetails = [
+          `taskId: ${taskId}`,
+          ...(checklistItemId === undefined ? [] : [`checklistItemId: ${checklistItemId}`]),
+          `status: ${terminalStatus}`,
+          "",
+          summary,
+        ].join("\n");
+        const heading = completed
+          ? recordToScratchpad?.heading
+          : recordToScratchpad === undefined
+            ? `Task ${terminalStatus} (${checklistItemId ?? taskId})`
+            : `${recordToScratchpad.heading} [${terminalStatus}]`;
+        yield* Effect.uninterruptible(
+          mutateTeamScratchpad(scope, {
+            action: "append",
+            heading,
+            author: recordToScratchpad?.author ?? ownerRole ?? (completed ? "teammate" : "system"),
+            note: completed
+              ? boundedTaskNote(summary, 65_536)
+              : boundedTaskNote(failureDetails, 8_192),
+            idempotencyKey: settlementKey,
+            preserveVerbatim: true,
+          }).pipe(
+            Effect.andThen(
+              recordTeamDelegatedTaskContext(scope, {
+                ...context,
+                scratchpadRecordedKey: settlementKey,
+              }),
+            ),
+          ),
+        );
+      }),
+    );
+  },
+  Effect.mapError((error) =>
+    error._tag === "ScratchpadValidationError"
+      ? new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message })
+      : error,
+  ),
+);
 
 export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratchpad")(function* (
   threadId: ThreadId,

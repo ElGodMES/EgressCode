@@ -1,8 +1,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@egresscode/contracts";
+import { DEFAULT_AGENT_ROLES, ProviderInstanceId } from "@egresscode/contracts";
 import { McpProviderSessions } from "@egresscode/provider-core/server/McpProviderSessions";
+import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { McpServer } from "effect/ai";
@@ -55,6 +56,41 @@ import { DocumentText } from "./DocumentText.ts";
 import { EnvironmentThemeService } from "../environmentTheme.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
+
+it("keeps the default five-teammate first-turn lead prompt within 4,200 UTF-8 bytes", () => {
+  const instanceId = ProviderInstanceId.make("codex");
+  const orchestrator = { instanceId, model: "gpt-5.4" };
+  const planner = { instanceId, model: "gpt-5.4" };
+  const coder = {
+    instanceId,
+    model: "gpt-5.4",
+    options: [{ id: "reasoningEffort", value: "high" }],
+  };
+  const reviewer = {
+    instanceId,
+    model: "gpt-5.4",
+    options: [{ id: "reasoningEffort", value: "medium" }],
+  };
+  const designer = { instanceId, model: "gpt-5.4" };
+  const inspector = { instanceId, model: "gpt-5.4-mini" };
+  const roleAssignments = { orchestrator, planner, coder, reviewer, designer, inspector };
+  const result = buildAgentTeamLeadPrompt({
+    selections: Object.values(roleAssignments),
+    roleAssignments,
+    roles: DEFAULT_AGENT_ROLES,
+    isFollowUp: false,
+    providerFor: () => ({
+      instanceId,
+      displayName: "Codex",
+      enabled: true,
+      isAvailable: true,
+      status: "ready",
+    }),
+  });
+
+  expect(result?.leadPrompt).toContain("Inspector");
+  expect(Buffer.byteLength(result!.leadPrompt)).toBeLessThanOrEqual(4_200);
+});
 
 // Registration only stores tool definitions, so the handlers' services are never called.
 const toolHandlerServices = Layer.mergeAll(
@@ -167,6 +203,7 @@ it.effect("agent context matches the committed budget", () =>
       ),
     };
 
+    expect(measured.mcpToolListJsonBytes).toBeLessThanOrEqual(73_115);
     expect(
       measured,
       "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",

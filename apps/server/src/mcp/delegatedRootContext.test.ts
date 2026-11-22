@@ -15,10 +15,187 @@ import {
   DELEGATED_ROOT_LESSONS_MAX_ENTRIES,
   DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES,
   DELEGATED_ROOT_TRUNCATION_MARKER,
+  resolveWorkspaceTargetRoot,
   utf8ByteLength,
 } from "./delegatedRootContext.ts";
 
+describe("resolveWorkspaceTargetRoot", () => {
+  it("prefers the worktree by default and falls back to the project", () => {
+    expect(
+      resolveWorkspaceTargetRoot({
+        task: "Inspect src",
+        worktreeRoot: " /work ",
+        projectRoot: "/repo",
+      }),
+    ).toBe("/work");
+    expect(resolveWorkspaceTargetRoot({ task: "Inspect src", projectRoot: " /repo " })).toBe(
+      "/repo",
+    );
+    expect(
+      resolveWorkspaceTargetRoot({ task: "Inspect /extra", additionalRoots: ["/extra"] }),
+    ).toBeUndefined();
+  });
+
+  it("selects the earliest allowed mention and prefers the more specific root at that position", () => {
+    const roots = { worktreeRoot: "/work", projectRoot: "/repo", additionalRoots: ["/repo/extra"] };
+    expect(
+      resolveWorkspaceTargetRoot({ ...roots, task: "Compare /repo/extra/src and /work" }),
+    ).toBe("/repo/extra");
+    expect(
+      resolveWorkspaceTargetRoot({ ...roots, task: "Compare /repo and /repo/extra/src" }),
+    ).toBe("/repo");
+  });
+
+  it("normalizes Windows allowlist entries and ignores disallowed or relative paths", () => {
+    const roots = {
+      projectRoot: "C:\\Repo",
+      additionalRoots: [" C:\\Program Files\\Extra\\ ", "c:/program files/extra", "relative/root"],
+    };
+    expect(
+      resolveWorkspaceTargetRoot({ ...roots, task: 'Inspect "c:/program files/extra/src"' }),
+    ).toBe("C:\\Program Files\\Extra\\");
+    expect(
+      resolveWorkspaceTargetRoot({ ...roots, task: "Ignore C:/Repo-other and relative/root" }),
+    ).toBe("C:\\Repo");
+  });
+});
+
 describe("delegatedRootContext", () => {
+  it.effect("fits the repository's core operational guidance in the AGENTS.md excerpt", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repository = path.resolve(import.meta.dirname, "../../../..");
+        const agents = (yield* fs.readFileString(path.join(repository, "AGENTS.md"))).replace(
+          /\r\n/g,
+          "\n",
+        );
+        const operationalGuidance = agents
+          .split("\n## Dev Servers & Isolated State\n")[0]!
+          .trimEnd();
+        expect(utf8ByteLength(operationalGuidance)).toBeLessThan(DELEGATED_ROOT_AGENTS_MAX_BYTES);
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-repository-" });
+        yield* fs.writeFileString(path.join(root, "AGENTS.md"), agents);
+        const context = yield* createDelegatedRootContextLoader().load({
+          root,
+          task: "Verify workspace",
+        });
+        expect(context).toContain(`### AGENTS.md\n${operationalGuidance}\n`);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("prioritizes operational headings and reports omitted source ranges", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-outline-" });
+        const file = path.join(root, "AGENTS.md");
+        const source = [
+          "# Guide",
+          "",
+          "## Product Story",
+          "```bash",
+          "# bash comment",
+          "## Fake Rules",
+          "```",
+          ...Array.from({ length: 41 }, () => "Narrative ".repeat(22)),
+          "## Taste",
+          "~~~md",
+          "## Fake Commands",
+          "~~~",
+          ...Array.from({ length: 30 }, () => "Craft ".repeat(38)),
+          "## Commands",
+          "Run the package command.",
+          "## Architecture",
+          "Keep the server authoritative.",
+          "## Testing",
+          "Drain the worker.",
+          "## Rules",
+          "Keep changes scoped.",
+          "",
+        ].join("\r\n");
+        yield* fs.writeFileString(file, source);
+        const loader = createDelegatedRootContextLoader();
+        const rendered = (yield* loader.load({ root, task: "Update this workspace" }))!;
+        const [body, toc] = rendered.split(DELEGATED_ROOT_TRUNCATION_MARKER);
+        expect(body).toContain(
+          "## Commands\nRun the package command.\n## Architecture\nKeep the server authoritative.\n" +
+            "## Testing\nDrain the worker.\n## Rules\nKeep changes scoped.",
+        );
+        expect(body).not.toContain("## Product Story");
+        expect(body).not.toContain("## Taste");
+        expect(toc).toContain("- ## Product Story (L3-48)\n- ## Taste (L49-82)");
+        expect(toc).not.toContain("Fake");
+
+        const shortSource = "# Guide\n\n## Commands\n~~~md\n## Fake Rules\n~~~\n";
+        yield* fs.writeFileString(file, shortSource);
+        expect(yield* loader.load({ root, task: "Update this workspace" })).toContain(
+          `### AGENTS.md\n${shortSource}\n</preinjected_workspace_context>`,
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("selects nested subsections and retains complete lines of oversized rules", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-partial-" });
+        const file = path.join(root, "AGENTS.md");
+        const longLine = "é".repeat(DELEGATED_ROOT_AGENTS_MAX_BYTES);
+        yield* fs.writeFileString(
+          file,
+          `# Guide\n## Rules\n### Large subsection\n${longLine}\n### Small subsection\nKeep this.\n`,
+        );
+        const loader = createDelegatedRootContextLoader();
+        const nested = (yield* loader.load({ root, task: "Update this workspace" }))!;
+        expect(nested).toContain("## Rules\n### Small subsection\nKeep this.");
+        expect(nested).toContain("- ### Large subsection (L3-4)");
+
+        yield* fs.writeFileString(
+          file,
+          `# Guide\n## Rules\nKeep this first rule.\n${longLine}\nKeep reading here.\n`,
+        );
+        const partial = (yield* loader.load({ root, task: "Update this workspace" }))!;
+        expect(partial).toContain("## Rules\nKeep this first rule.");
+        expect(partial).toContain("- ## Rules (L4-5)");
+        expect(partial).not.toContain("Keep reading here.");
+        expect(
+          utf8ByteLength(partial.split("### AGENTS.md\n")[1]!.split("\n</")[0]!),
+        ).toBeLessThanOrEqual(DELEGATED_ROOT_AGENTS_MAX_BYTES);
+
+        yield* fs.writeFileString(
+          file,
+          `# Guide\n## Rules\n### Nested rules\nKeep this nested rule.\n${longLine}\n`,
+        );
+        const nestedPartial = yield* loader.load({ root, task: "Update this workspace" });
+        expect(nestedPartial).toContain("## Rules\n### Nested rules\nKeep this nested rule.");
+        expect(nestedPartial).toContain("- ### Nested rules (L5-5)");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("uses the plain prefix when an oversized guide has only H3 headings", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const prefix = "# Guide\n### Rules\nKeep this line.\n```md\n## Fenced heading\n```\n";
+      yield* fs.writeFileString(
+        path.join(root, "AGENTS.md"),
+        `${prefix}${"x".repeat(DELEGATED_ROOT_AGENTS_MAX_BYTES)}\n### Later\nOmit this.`,
+      );
+      const rendered = yield* createDelegatedRootContextLoader().load({ root, task: "Update it" });
+      expect(rendered).toContain(prefix);
+      expect(rendered).toContain(DELEGATED_ROOT_TRUNCATION_MARKER);
+      expect(rendered).not.toContain("Omitted AGENTS.md sections");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
     "returns undefined when root docs are absent and catches unexpected filesystem errors",
     () =>
@@ -155,6 +332,8 @@ describe("delegatedRootContext", () => {
               '  <!-- ec_lesson: {"roles":["coder"],"paths":["apps/server/**/registry.ts"],"severity":"high"} -->',
               "- [inspector-path] Read the active admission state.",
               '  <!-- ec_lesson: {"roles":["inspector"],"paths":["apps/server"],"severity":"high"} -->',
+              "- [lead-global] Coordinate independent work.",
+              '  <!-- ec_lesson: {"roles":["orchestrator"],"severity":"high"} -->',
               "## 2026-11-22",
               `- [unrelated-high] ${matching}`,
               '  <!-- ec_lesson: {"paths":["apps/mobile"],"severity":"high"} -->',
@@ -176,6 +355,15 @@ describe("delegatedRootContext", () => {
           expect(coder).not.toContain("[inspector-path]");
           expect(coder).not.toContain("[unrelated-high]");
           expect(coder).not.toContain("[coder-low]");
+          expect(coder).not.toContain("[lead-global]");
+          const orchestrator = yield* loader.load({
+            root,
+            task: `Act as the implementation sub-agent for this task.\n${task}`,
+            role: "orchestrator",
+          });
+          expect(orchestrator).toContain("[lead-global]");
+          expect(orchestrator).not.toContain("[coder-global]");
+          expect(orchestrator).not.toContain("[inspector-path]");
           const inspector = yield* loader.load({
             root,
             task: `[[egresscode:leaf-inspector:v1]]\n${task}`,

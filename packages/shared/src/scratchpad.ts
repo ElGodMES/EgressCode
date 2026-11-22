@@ -27,6 +27,7 @@ export interface ChecklistItem extends ChecklistItemMetadata {
   readonly text: string;
   readonly status: ChecklistItemStatus;
   readonly owner?: string | undefined;
+  readonly claim?: string | undefined;
 }
 
 export interface ChecklistItemInput extends ChecklistItemMetadata {
@@ -34,10 +35,12 @@ export interface ChecklistItemInput extends ChecklistItemMetadata {
   readonly text: string;
   readonly status?: ChecklistItemStatus | undefined;
   readonly owner?: string | undefined;
+  readonly claim?: string | undefined;
 }
 
-type ChecklistItemPatch = Omit<ChecklistItemInput, "text"> & {
+type ChecklistItemPatch = Omit<ChecklistItemInput, "text" | "claim"> & {
   readonly text?: string | undefined;
+  readonly claim?: string | null | undefined;
 };
 
 export interface ScratchpadNoteEntry {
@@ -45,6 +48,7 @@ export interface ScratchpadNoteEntry {
   readonly timestamp?: string | undefined;
   readonly timestampMs?: number | undefined;
   readonly author?: string | undefined;
+  readonly idempotencyKey?: string | undefined;
   readonly structured: boolean;
 }
 
@@ -71,7 +75,7 @@ export interface ReadScratchpadNotesResult {
 const CHECKLIST_ITEM_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 
 const CHECKBOX_LINE_REGEX =
-  /^\s*[-*]\s+\[(?<marker>[ xX/~-])\]\s+(?:<!--\s*ec-item:v1\s+id=(?<id>[A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s+owner=(?<ownerFlag>0))?(?:\s+meta=(?<meta>[^\r\n]+?))?\s*-->\s+)?(?<rest>.+?)\s*$/u;
+  /^\s*[-*]\s+\[(?<marker>[ xX/~-])\]\s+(?:<!--\s*ec-item:v1\s+id=(?<id>[A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s+owner=(?<ownerFlag>0))?(?:\s+claim=(?<claim>"(?:[^"\\]|\\.)*"))?(?:\s+meta=(?<meta>[^\r\n]+?))?\s*-->\s+)?(?<rest>.+?)\s*$/u;
 
 const OWNER_PREFIX_REGEX = /^\[(?<owner>[^\]\r\n]{1,48})\]\s+(?<text>.+)$/u;
 
@@ -81,7 +85,7 @@ const LEGACY_ENTRY_HEADING_REGEX = /^###\s+(?:\[(?<author>[^\]\r\n]{1,64})\](?:\
 const CODE_FENCE_REGEX = /^\s*(?<fence>`{3,}|~{3,})/u;
 
 const NOTE_MARKER_LINE_REGEX =
-  /^<!--\s*ec-note:v1\s+ts=(?<ts>[^\s>]+)(?:\s+author=(?<author>"(?:[^"\\]|\\.)*"))?\s+len=(?<len>\d+)\s*-->$/u;
+  /^<!--\s*ec-note:v1\s+ts=(?<ts>[^\s>]+)(?:\s+author=(?<author>"(?:[^"\\]|\\.)*"))?(?:\s+key=(?<key>"(?:[^"\\]|\\.)*"))?\s+len=(?<len>\d+)\s*-->$/u;
 
 const UTC_ISO_INSTANT_REGEX =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
@@ -290,6 +294,7 @@ export function verifyChecklistRoundTrip(
       actual.text !== expected.text ||
       actual.status !== expected.status ||
       actual.owner !== expected.owner ||
+      actual.claim !== expected.claim ||
       JSON.stringify(normalizeChecklistMetadata(actual)) !==
         JSON.stringify(normalizeChecklistMetadata(expected))
     ) {
@@ -328,11 +333,13 @@ export function normalizeChecklistItems(
       const id = item.id?.trim();
       const text = item.text.trim();
       const owner = item.owner?.trim();
+      const claim = item.claim?.trim();
       return {
         ...(id && isValidChecklistItemId(id) ? { id } : {}),
         text,
         status: item.status ?? ("pending" as const),
         ...(owner ? { owner } : {}),
+        ...(claim ? { claim } : {}),
         ...normalizeChecklistMetadata(item),
       };
     })
@@ -384,15 +391,28 @@ function isTopScratchpadHeading(line: string): boolean {
   return /^#\s+scratchpad\s*$/iu.test(line.trim());
 }
 
-function encodeMarkerAuthor(author: string): string {
-  // Escape '-' so user author strings can never close an HTML comment (`-->`).
-  return JSON.stringify(author).replace(/-/g, "\\u002d");
+function encodeMarkerString(value: string): string {
+  // Escape '-' so marker strings can never close an HTML comment (`-->`).
+  return JSON.stringify(value).replace(/-/g, "\\u002d");
+}
+
+function decodeMarkerString(encoded: string | undefined): string | undefined | null {
+  if (encoded === undefined) return undefined;
+  try {
+    const decoded: unknown = JSON.parse(encoded);
+    if (typeof decoded !== "string") return null;
+    const trimmed = decoded.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  } catch {
+    return null;
+  }
 }
 
 function parseNoteMarkerLine(line: string): {
   readonly timestamp: string;
   readonly timestampMs: number;
   readonly author?: string | undefined;
+  readonly idempotencyKey?: string | undefined;
   readonly length: number;
 } | null {
   const match = NOTE_MARKER_LINE_REGEX.exec(line);
@@ -402,21 +422,15 @@ function parseNoteMarkerLine(line: string): {
   if (timestampMs === null) return null;
   const length = Number.parseInt(match.groups.len, 10);
   if (!Number.isSafeInteger(length) || length < 0) return null;
-  let author: string | undefined;
-  if (match.groups.author !== undefined) {
-    try {
-      const decoded: unknown = JSON.parse(match.groups.author);
-      if (typeof decoded !== "string") return null;
-      const trimmed = decoded.trim();
-      author = trimmed.length > 0 ? trimmed : undefined;
-    } catch {
-      return null;
-    }
-  }
+  const author = decodeMarkerString(match.groups.author);
+  if (author === null) return null;
+  const idempotencyKey = decodeMarkerString(match.groups.key);
+  if (idempotencyKey === null) return null;
   return {
     timestamp,
     timestampMs,
     ...(author !== undefined ? { author } : {}),
+    ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
     length,
   };
 }
@@ -493,6 +507,7 @@ function parseCheckboxLine(line: string): ChecklistItemInput | null {
   }
   const explicitId = checkbox.groups.id;
   const ownerSuppressed = checkbox.groups.ownerFlag === "0";
+  const claim = decodeMarkerString(checkbox.groups.claim) ?? undefined;
   const rest = checkbox.groups.rest.trim();
   let owner: string | undefined;
   let text = rest;
@@ -512,6 +527,7 @@ function parseCheckboxLine(line: string): ChecklistItemInput | null {
     text,
     status: markerToStatus(checkbox.groups.marker),
     ...(owner !== undefined ? { owner } : {}),
+    ...(claim !== undefined ? { claim } : {}),
     ...parseChecklistMetadata(checkbox.groups.meta),
   };
 }
@@ -603,6 +619,9 @@ export function parseScratchpad(markdown: string): ParsedScratchpad {
             timestamp: marker.timestamp,
             timestampMs: marker.timestampMs,
             ...(marker.author !== undefined ? { author: marker.author } : {}),
+            ...(marker.idempotencyKey !== undefined
+              ? { idempotencyKey: marker.idempotencyKey }
+              : {}),
             structured: true,
           });
           pos = bodyEnd === normalized.length ? normalized.length + 1 : bodyEnd + 1;
@@ -657,7 +676,7 @@ export function parseScratchpad(markdown: string): ParsedScratchpad {
   flushLegacyNotes();
 
   const notes = entries.map((entry) => entry.text).join("\n\n");
-  const rawNotes = rawNoteChunks.join("\n\n").trim();
+  const rawNotes = rawNoteChunks.join("\n\n");
 
   return {
     checklist: normalizeChecklistItems(checklistRaw),
@@ -675,8 +694,10 @@ function serializeChecklistLine(item: ChecklistItem): string {
     .replaceAll("\u2028", "\\u2028")
     .replaceAll("\u2029", "\\u2029");
   const ownerFlag = needsOwnerSuppression ? " owner=0" : "";
+  const claimAttribute = item.claim ? ` claim=${encodeMarkerString(item.claim)}` : "";
   const metaAttribute = metadata === "{}" ? "" : " meta=" + metadata;
-  const idComment = "<!-- ec-item:v1 id=" + item.id + ownerFlag + metaAttribute + " -->";
+  const idComment =
+    "<!-- ec-item:v1 id=" + item.id + ownerFlag + claimAttribute + metaAttribute + " -->";
   const ownerPrefix = item.owner ? `[${item.owner}] ` : "";
   return `- [${marker}] ${idComment} ${ownerPrefix}${item.text}`;
 }
@@ -686,8 +707,11 @@ export function serializeScratchpad(input: {
   readonly notes: string;
 }): string {
   const checklist = normalizeChecklistItems(input.checklist);
-  const notes = input.notes.replace(/\r\n/g, "\n").trim();
-  if (checklist.length === 0 && notes.length === 0) {
+  const normalizedNotes = input.notes.replace(/\r\n/g, "\n");
+  const notes = normalizedNotes.includes("<!-- ec-note:v1 ")
+    ? normalizedNotes.replace(/^\s+/, "")
+    : normalizedNotes.trim();
+  if (checklist.length === 0 && notes.trim().length === 0) {
     return "";
   }
 
@@ -696,7 +720,7 @@ export function serializeScratchpad(input: {
     const itemLines = checklist.map(serializeChecklistLine);
     sections.push(`## Checklist\n\n${itemLines.join("\n")}`);
   }
-  if (notes.length > 0) {
+  if (notes.trim().length > 0) {
     sections.push(`## Notes\n\n${notes}`);
   }
   return `${sections.join("\n\n")}\n`;
@@ -709,11 +733,14 @@ export function appendScratchpadNote(
     readonly author?: string | undefined;
     readonly heading?: string | undefined;
     readonly timestamp?: string | undefined;
+    readonly idempotencyKey?: string | undefined;
+    readonly preserveVerbatim?: boolean | undefined;
   },
 ): ParsedScratchpad & { readonly content: string } {
   const parsed = parseScratchpad(existingMarkdown);
-  const trimmedNote = input.note.replace(/\r\n/g, "\n").trim();
-  if (trimmedNote.length === 0) {
+  const normalizedNote = input.note.replace(/\r\n/g, "\n");
+  const bodyNote = input.preserveVerbatim ? normalizedNote : normalizedNote.trim();
+  if (normalizedNote.trim().length === 0) {
     const content = serializeScratchpad({
       checklist: parsed.checklist,
       notes: parsed.rawNotes,
@@ -723,6 +750,7 @@ export function appendScratchpadNote(
 
   const author = input.author?.trim();
   const heading = input.heading?.trim();
+  const idempotencyKey = input.idempotencyKey?.trim();
   const headerPrefix =
     author && heading
       ? `### [${author}] ${heading}`
@@ -731,13 +759,13 @@ export function appendScratchpadNote(
         : heading
           ? `### ${heading}`
           : null;
-  const formattedEntry = headerPrefix ? `${headerPrefix}\n${trimmedNote}` : trimmedNote;
+  const formattedEntry = headerPrefix ? `${headerPrefix}\n${bodyNote}` : bodyNote;
 
   const timestamp = input.timestamp?.trim();
   const timestampMs = timestamp !== undefined ? parseUtcIsoTimestamp(timestamp) : null;
   const serializedEntry =
     timestamp !== undefined && timestampMs !== null
-      ? `<!-- ec-note:v1 ts=${timestamp}${author ? ` author=${encodeMarkerAuthor(author)}` : ""} len=${formattedEntry.length} -->\n${formattedEntry}`
+      ? `<!-- ec-note:v1 ts=${timestamp}${author ? ` author=${encodeMarkerString(author)}` : ""}${idempotencyKey ? ` key=${encodeMarkerString(idempotencyKey)}` : ""} len=${formattedEntry.length} -->\n${formattedEntry}`
       : formattedEntry;
 
   const nextRawNotes =
@@ -847,11 +875,13 @@ export function addChecklistItem(
     id = generateChecklistItemId(existingIds);
   }
   const trimmedOwner = input.owner?.trim();
+  const trimmedClaim = input.claim?.trim();
   const item: ChecklistItem = {
     id,
     text: input.text.trim(),
     status: input.status ?? "pending",
     ...(trimmedOwner ? { owner: trimmedOwner } : {}),
+    ...(trimmedClaim ? { claim: trimmedClaim } : {}),
     ...normalizeChecklistMetadata(input),
   };
   const items = [...existingItems, item];
@@ -901,11 +931,21 @@ export function patchChecklistItem(
 
   const previous = existingItems[matchedIndex]!;
   const owner = input.owner?.trim() ?? previous.owner;
+  const nextStatus = input.status ?? previous.status;
+  const claim =
+    input.claim === null
+      ? undefined
+      : input.claim !== undefined
+        ? input.claim.trim() || undefined
+        : nextStatus === "in_progress"
+          ? previous.claim
+          : undefined;
   const item: ChecklistItem = {
     id: previous.id,
     text: input.text?.trim() ?? previous.text,
-    status: input.status ?? previous.status,
+    status: nextStatus,
     ...(owner ? { owner } : {}),
+    ...(claim ? { claim } : {}),
     ...normalizeChecklistMetadata(input, previous),
   };
   const items = [...existingItems];

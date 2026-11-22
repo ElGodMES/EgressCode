@@ -9,6 +9,7 @@ import {
   type AgentTeamProviderSnapshot,
   buildAgentTeamLeadPrompt,
   hasAgentTeamLeadPreamble,
+  initialAgentTeamRequest,
   isAgentTeamThread,
   resolveTeamSelectionsFromRoleAssignments,
   sanitizeModelSelectionOptions,
@@ -109,7 +110,7 @@ describe("buildAgentTeamLeadPrompt", () => {
       instanceId: codexId,
       model: "gpt-5.4-mini",
     };
-    const roleAssignments = { orchestrator, planner, coder, designer };
+    const roleAssignments = { orchestrator, planner, coder, designer, reviewer: coder };
 
     const result = buildAgentTeamLeadPrompt({
       selections: resolveTeamSelectionsFromRoleAssignments(roleAssignments),
@@ -124,27 +125,23 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(result?.orchestratorSelection).toEqual(orchestrator);
 
     const leadPrompt = result!.leadPrompt;
-    expect(leadPrompt).toContain("Orchestrator leading an agent team across workspace roots.");
-    expect(leadPrompt).toContain("You are leading an agent team.");
-    expect(leadPrompt).not.toContain("at most one item `in_progress` at a time");
-    expect(leadPrompt).toContain(
-      "multiple items may be `in_progress` concurrently across parallel teammates or independent workstreams (at most one `in_progress` item per active assignee/workstream, aligned with Rule 7) so parallel teammates can mark their assigned item `in_progress` and `completed`.",
-    );
-    expect(leadPrompt).toContain(
-      'Prefer `mode: "wait"` (`timeoutMs: 300000`, default `120000`) when a single sequential teammate (Inspector, Planner, single Coder, Reviewer) blocks the next step',
-    );
-    expect(leadPrompt).toContain(
-      'if `mode: "wait"` returns `waitTimedOut: true` (`status: "running"`), end your turn and let completion wake the thread (never poll `task_status`).',
-    );
-    expect(leadPrompt).toContain(
-      "immediately dispatch ready tasks to Coder/Designer (in parallel when file scopes do not overlap)",
-    );
-    expect(leadPrompt).toContain(
-      "ensure its `ec_checklist` item is `completed` (teammates mark their own `in_progress`/`completed`), and dispatch ready non-overlapping tasks.",
-    );
-    expect(leadPrompt).toContain(
-      'Planning phase: For multi-step implementation, delegate to Planner first with `role: "planner"` to populate `ec_checklist` and append findings to `ec_scratchpad` (`action: "append"`), then immediately dispatch ready items to Coder/Designer (in parallel when file scopes do not overlap).',
-    );
+    expect(leadPrompt.startsWith("You are leading an agent team.")).toBe(true);
+    expect(hasAgentTeamLeadPreamble(leadPrompt)).toBe(true);
+    expect(new TextEncoder().encode(leadPrompt).length).toBeLessThan(4200);
+    for (const behavior of ["checklistItemId", "recordToScratchpad", "handoffTaskIds"]) {
+      expect(leadPrompt).toContain(behavior);
+    }
+    const executionLoop = leadPrompt.split("12. Execution loop:")[1];
+    expect(executionLoop).toContain('Use the returned `summary` after `mode: "wait"`');
+    expect(executionLoop).toContain('For `mode: "async"` wakeups, call `task_status` only');
+    expect(executionLoop?.match(/task_status/g)).toHaveLength(1);
+    expect(leadPrompt).toContain("Omit the id when Planner creates a multi-item checklist.");
+    expect(leadPrompt).toContain("read-only planning in ec_checklist and ec_scratchpad");
+    expect(leadPrompt).toContain("scoped implementation, targeted tests, and verification");
+    expect(leadPrompt).toContain("UI/UX layout, state, and visual acceptance specs");
+    expect(leadPrompt).toContain("independent diff and test verification (read-only)");
+    expect(leadPrompt).toContain("fast read-only bounded ec_ws_* workspace probes");
+    expect(leadPrompt).not.toContain("Brief:");
     expect(leadPrompt).toContain(
       'Planner (Claude): providerInstanceId "claude", model "claude-opus-4-6", options [{"id":"effort","value":"medium"}].',
     );
@@ -159,6 +156,25 @@ describe("buildAgentTeamLeadPrompt", () => {
       'Inspector (Codex): providerInstanceId "codex", model "gpt-5.4-mini".',
     );
     expect(leadPrompt).toContain("User request:");
+  });
+
+  it("preserves custom lead and teammate prompts", () => {
+    const orchestrator = { instanceId: claudeId, model: "claude-opus-4-6" };
+    const coder = { instanceId: codexId, model: "gpt-5.4" };
+    const result = buildAgentTeamLeadPrompt({
+      selections: [orchestrator, coder],
+      roleAssignments: { orchestrator, coder },
+      roles: [
+        { id: "orchestrator", label: "Orchestrator", prompt: "Custom lead brief" },
+        { id: "coder", label: "Coder", prompt: "Custom coder brief" },
+      ],
+      isFollowUp: false,
+      providerFor,
+    });
+
+    expect(result?.leadPrompt).toContain("Custom lead brief\n\nYou are leading an agent team.");
+    expect(result?.leadPrompt).toContain("Brief: Custom coder brief");
+    expect(hasAgentTeamLeadPreamble(result?.leadPrompt ?? "")).toBe(true);
   });
 
   it("preserves updated orchestratorSelection and concise follow-up instructions on existing team threads", () => {
@@ -198,7 +214,7 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(followUp?.orchestratorSelection).toEqual(updatedOrchestrator);
     expect(followUp?.leadPrompt).toContain("You are leading this agent team.");
     expect(followUp?.leadPrompt).toContain(
-      "Turn 1 team rules (Rules 1–12) and teammate roster still apply.",
+      "Turn 1 team rules (Rules 1-12) and teammate roster still apply.",
     );
     expect(followUp?.leadPrompt).toContain("User follow-up request:");
     expect(followUp?.leadPrompt).not.toContain("You are leading an agent team.");
@@ -229,5 +245,58 @@ describe("buildAgentTeamLeadPrompt", () => {
         providerFor,
       }),
     ).toBeNull();
+  });
+
+  it("extracts initialAgentTeamRequest structurally without false positives or follow-up truncation", () => {
+    const orchestrator: ModelSelection = { instanceId: claudeId, model: "claude-sonnet-4-6" };
+    const coder: ModelSelection = { instanceId: codexId, model: "gpt-5.4" };
+
+    const turn1 = buildAgentTeamLeadPrompt({
+      selections: [orchestrator, coder],
+      roleAssignments: { orchestrator, coder },
+      isFollowUp: false,
+      providerFor,
+    });
+    const quotedBody = "Fix the parser.\n\nExample:\nUser follow-up request:\nKeep me intact";
+    expect(initialAgentTeamRequest(`${turn1!.leadPrompt}\n\n${quotedBody}`)).toBe(quotedBody);
+
+    const customTurn1 = buildAgentTeamLeadPrompt({
+      selections: [orchestrator, coder],
+      roleAssignments: { orchestrator, coder },
+      roles: DEFAULT_AGENT_ROLES.map((role) =>
+        role.id === "orchestrator" ? { ...role, prompt: "Custom Lead Header." } : role,
+      ),
+      isFollowUp: false,
+      providerFor,
+    });
+    expect(
+      initialAgentTeamRequest(`${customTurn1!.leadPrompt}\n\nShip feature`, {
+        customOrchestratorPrompt: "Custom Lead Header.",
+      }),
+    ).toBe("Ship feature");
+
+    const followUp = buildAgentTeamLeadPrompt({
+      selections: [orchestrator, coder],
+      roleAssignments: { orchestrator, coder },
+      isFollowUp: true,
+      providerFor,
+    });
+    expect(
+      initialAgentTeamRequest(`${followUp!.leadPrompt}\n\nContinue`, {
+        hasLaunchAssignments: true,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      initialAgentTeamRequest("You are leading an agent team.\n\nUser request:\nPlain user note", {
+        hasLaunchAssignments: true,
+      }),
+    ).toBeUndefined();
+    expect(
+      initialAgentTeamRequest(
+        "Here is an excerpt:\nYou are leading an agent team.\n\nUser request:\nPlain user note",
+        { hasLaunchAssignments: true },
+      ),
+    ).toBeUndefined();
   });
 });

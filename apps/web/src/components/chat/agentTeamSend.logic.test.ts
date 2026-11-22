@@ -118,51 +118,12 @@ describe("Agent Team Send Plan", () => {
 
     expect(plan).not.toBeNull();
     expect(plan?.selection.instanceId).toBe(claudeInstanceId);
-    expect(plan?.leadPrompt).toContain("Orchestrator brief");
-    expect(plan?.leadPrompt).toContain("You are leading an agent team");
-    expect(plan?.leadPrompt).toContain(
-      "Do NOT declare the request completed after the first interaction",
-    );
-    expect(plan?.leadPrompt).toContain(
-      "ALL checklist items are completed and verified by Reviewer",
-    );
-    expect(plan?.leadPrompt).toContain("Teammates:");
+    expect(plan?.leadPrompt).toContain("Orchestrator brief\n\nYou are leading an agent team.");
+    expect(isAgentTeamThread([{ text: plan!.leadPrompt }])).toBe(true);
     expect(plan?.leadPrompt).toContain('Coder (Codex): providerInstanceId "codex-inst"');
-    expect(plan?.leadPrompt).toContain(
-      'Reviewer (Reviewer Prov): providerInstanceId "reviewer-inst"',
-    );
+    expect(plan?.leadPrompt).toContain("Brief: Coder brief");
+    expect(plan?.leadPrompt).toContain("Brief: Reviewer brief");
     expect(plan?.leadPrompt).toContain("User request:");
-
-    // Five hardening rules in initial plan
-    expect(plan?.leadPrompt).toContain("without calling `orchestrator_capabilities`");
-    expect(plan?.leadPrompt).toContain("Route read-only probes");
-    expect(plan?.leadPrompt).toContain("ec_ws_map");
-    expect(plan?.leadPrompt).toContain("ec_ws_recent");
-    expect(plan?.leadPrompt).toContain("batch any remaining shell checks into one command");
-    expect(plan?.leadPrompt).toContain("Parallel Independent Work:");
-    expect(plan?.leadPrompt).toContain(
-      "Inspection-only tasks (Designer UI review, codebase surveys, read-only verification) may run parallel to the Planner",
-    );
-    expect(plan?.leadPrompt).toContain("Bounded Review Loop:");
-    expect(plan?.leadPrompt).toContain("Reviewer↔Coder fix cycles cap at 2 rounds");
-    expect(plan?.leadPrompt).toContain("Approval Boundary:");
-    expect(plan?.leadPrompt).toContain(
-      "No teammate may take an irreversible or externally visible action",
-    );
-    expect(plan?.leadPrompt).toContain("Verbatim Relay:");
-    expect(plan?.leadPrompt).toContain(
-      "When handing artifacts between teammates, relay file paths, diffs, error text, and test output verbatim",
-    );
-    expect(plan?.leadPrompt).toContain("Clarification Round:");
-    expect(plan?.leadPrompt).toContain(
-      "The Coder may request exactly one clarification round-trip through the orchestrator when design guidance is ambiguous",
-    );
-    expect(plan?.leadPrompt).toContain("Lesson & Skills:");
-    expect(plan?.leadPrompt).toContain("ec_lesson_read");
-    expect(plan?.leadPrompt).toContain("AGENTS.md");
-    expect(plan?.leadPrompt).toContain(".agents/skills");
-    expect(plan?.leadPrompt).toContain("Build Coordination:");
-    expect(plan?.leadPrompt).toContain("ec_build_hint");
   });
 
   it("includes the current roster without repeating the initial rules on follow-ups", () => {
@@ -178,9 +139,11 @@ describe("Agent Team Send Plan", () => {
     expect(plan).not.toBeNull();
     expect(plan?.selection.instanceId).toBe(claudeInstanceId);
     expect(plan?.leadPrompt).toContain("You are leading this agent team.");
-    expect(plan?.leadPrompt).toContain("Read `ec_checklist` and `ec_scratchpad` first");
     expect(plan?.leadPrompt).toContain(
-      "Turn 1 team rules (Rules 1–12) and teammate roster still apply",
+      "Read `ec_checklist` and `ec_scratchpad` if current state is missing",
+    );
+    expect(plan?.leadPrompt).toContain(
+      "Turn 1 team rules (Rules 1-12) and teammate roster still apply",
     );
     expect(plan?.leadPrompt).toContain("User follow-up request:");
     expect(plan?.leadPrompt).toContain("Teammates:");
@@ -315,10 +278,8 @@ describe("Agent Team Send Plan", () => {
       roles: DEFAULT_AGENT_ROLES,
     });
     expect(plan?.leadPrompt).toContain("Route read-only probes");
-    expect(plan?.leadPrompt).toContain("to Inspector in a single `delegate_task`");
-    expect(plan?.leadPrompt).toContain(
-      "For read-only probes and pre-plan codebase exploration, skip Planner and delegate to Inspector with the `ec_ws_*` bounded-read tools",
-    );
+    expect(plan?.leadPrompt).toContain('`role: "inspector"`, `mode: "wait"`');
+    expect(plan?.leadPrompt).toContain("For multi-step implementation, delegate to Planner first");
   });
 
   it("syncs stale legacy agentRoles prompts to compressed defaults and appends Inspector", () => {
@@ -368,6 +329,15 @@ describe("Agent Team Send Plan", () => {
       const expected = DEFAULT_AGENT_ROLES.find((d) => d.id === role.id);
       expect(role.prompt).toBe(expected?.prompt);
     }
+    const plan = buildAgentTeamSendPlan({
+      selections: mockSelections,
+      providerInstanceEntries: mockEntries,
+      messageText: "Find the changed contracts",
+      roleAssignments: mockAssignments,
+      roles: legacyRoles,
+    });
+    expect(plan?.leadPrompt.startsWith("You are leading an agent team.")).toBe(true);
+    expect(plan?.leadPrompt).not.toContain("Brief:");
   });
 
   it("identifies agent team threads from messages", () => {
@@ -389,7 +359,7 @@ describe("Agent Team Send Plan", () => {
     expect(isAgentTeamThread(undefined)).toBe(false);
   });
 
-  it("routes codebase exploration through Inspector and ec_ws_* while keeping Rules 7–12 byte-for-byte", () => {
+  it("omits the built-in orchestrator preamble and renders compact default teammate descriptions", () => {
     const plan = buildAgentTeamSendPlan({
       selections: mockSelections,
       providerInstanceEntries: mockEntries,
@@ -397,31 +367,14 @@ describe("Agent Team Send Plan", () => {
       roleAssignments: mockAssignments,
       roles: DEFAULT_AGENT_ROLES,
     });
-    expect(plan).not.toBeNull();
-    expect(plan?.leadPrompt).toContain("Route read-only probes and codebase exploration");
-    expect(plan?.leadPrompt).toContain("Inspector");
-    for (const tool of [
-      "ec_ws_map",
-      "ec_ws_search",
-      "ec_ws_symbols",
-      "ec_ws_read",
-      "ec_ws_recent",
-    ] as const) {
-      expect(plan?.leadPrompt).toContain(tool);
-    }
-    expect(plan?.leadPrompt).toContain(
-      "Do NOT declare the request completed after the first interaction",
-    );
+    expect(plan?.leadPrompt.startsWith("You are leading an agent team.")).toBe(true);
+    expect(isAgentTeamThread([{ text: plan!.leadPrompt }])).toBe(true);
+    expect(plan?.leadPrompt).toContain("scoped implementation, targeted tests, and verification");
+    expect(plan?.leadPrompt).toContain("independent diff and test verification (read-only)");
+    expect(plan?.leadPrompt).not.toContain("Brief:");
     expect(plan?.leadPrompt).toContain(
       "ALL checklist items are completed and verified by Reviewer",
     );
-    const rulesStart = plan!.leadPrompt.indexOf("7. Parallel Independent Work:");
-    const rulesEndMarker = "you may answer directly without delegating.";
-    const rulesEnd = plan!.leadPrompt.indexOf(rulesEndMarker);
-    expect(rulesStart).toBeGreaterThanOrEqual(0);
-    expect(rulesEnd).toBeGreaterThan(rulesStart);
-    const rulesSlice = plan!.leadPrompt.slice(rulesStart, rulesEnd + rulesEndMarker.length);
-    expect(Buffer.byteLength(rulesSlice, "utf8")).toBe(2085);
   });
 
   it("resolves team selections from role assignments", () => {

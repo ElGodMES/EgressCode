@@ -19,9 +19,10 @@ it("states ec_thread_read and delegate_task limits in the parameter descriptions
   const delegateTaskSchema = Tool.getJsonSchema(OrchestratorToolkit.tools.delegate_task) as {
     readonly properties: Readonly<Record<string, { readonly description?: string }>>;
   };
-  expect(delegateTaskSchema.properties.timeoutMs?.description).toBe(
-    "Mode 'wait' only. At most 300 s. Timeout keeps child running.",
-  );
+  const timeoutDescription = delegateTaskSchema.properties.timeoutMs?.description;
+  expect(timeoutDescription).toMatch(/wait only/i);
+  expect(timeoutDescription).toContain("300 s");
+  expect(timeoutDescription).toMatch(/timeout leaves child running/i);
 });
 
 it("refuses a ec_thread_update whose fields do not fit its action", () => {

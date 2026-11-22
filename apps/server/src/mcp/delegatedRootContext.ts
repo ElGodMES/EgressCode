@@ -1,10 +1,23 @@
-import { normalizeProjectPathForComparison } from "@egresscode/shared/path";
+import {
+  isAbsolutePath,
+  isWindowsAbsolutePath,
+  normalizeProjectPathForComparison,
+  normalizeProjectPathForDispatch,
+} from "@egresscode/shared/path";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
-import { delegatedRoleFromPrompt } from "./delegatedTaskModes.ts";
+import {
+  readTeamChecklist,
+  readTeamScratchpadNotes,
+  type TeamScratchpadScope,
+} from "../teamScratchpadStore.ts";
+import {
+  delegatedRoleFromPrompt,
+  PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+} from "./delegatedTaskModes.ts";
 import {
   isLessonRole,
   lessonMatchesPaths,
@@ -29,6 +42,9 @@ const SKILL_EXCERPT_MIN_SCORE = 30;
 const DEFAULT_MAX_CACHED_ROOTS = 16;
 const SKILL_DESCRIPTION_MAX_CHARS = 320;
 const SINGLE_LESSON_MAX_BYTES = 1_536;
+const AGENTS_OUTLINE_RESERVE_BYTES = 600;
+const OPERATIONAL_HEADING_RE =
+  /\b(?:command|quick ref|script|build|test|verif|check|lint|rule|safety|guardrail|hurt yourself|convention|invariant|surface|architect|how it works|where code lives|monorepo|repo|package|layout|map|structure|setup|workflow|eval)/i;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -121,10 +137,182 @@ interface CachedSkillDoc {
 
 interface CachedRootSnapshot {
   readonly agentsStamp: FileStamp | null;
-  readonly agentsRaw: string | null;
+  readonly agents: AgentsDocument | null;
   readonly lessonsStamp: FileStamp | null;
   readonly lessons: ReadonlyArray<ParsedRootLesson>;
   readonly skills: ReadonlyArray<CachedSkillDoc>;
+}
+
+interface AgentsHeading {
+  readonly start: number;
+  readonly title: string;
+}
+
+interface AgentsRange extends AgentsHeading {
+  readonly end: number;
+}
+
+interface AgentsSection extends AgentsRange {
+  readonly tier: 0 | 1 | 2;
+  readonly subsections: ReadonlyArray<AgentsHeading>;
+}
+
+interface AgentsDocument {
+  readonly text: string;
+  readonly lines: ReadonlyArray<string>;
+  readonly sections: ReadonlyArray<AgentsSection>;
+  readonly byteOffsets: ReadonlyArray<number>;
+  readonly openFenceEnds: ReadonlySet<number>;
+}
+
+function parseAgentsDocument(raw: string): AgentsDocument {
+  const text = raw.replace(/\r\n/g, "\n");
+  const lines = text.replace(/\n$/, "").split("\n");
+  const byteOffsets = [0];
+  const openFenceEnds = new Set<number>();
+  const sections: Array<AgentsSection> = [];
+  let current: { start: number; title: string; tier: 0 | 1 | 2; subsections: AgentsHeading[] } = {
+    start: 0,
+    title: "Preamble",
+    tier: 0,
+    subsections: [],
+  };
+  let fence: string | undefined;
+  let hasSections = false;
+  for (const [index, line] of lines.entries()) {
+    byteOffsets.push(byteOffsets[index]! + utf8ByteLength(line) + 1);
+    const delimiter = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence !== undefined) {
+      if (
+        delimiter !== null &&
+        delimiter[1]!.startsWith(fence) &&
+        delimiter[2]!.trim().length === 0
+      ) {
+        fence = undefined;
+      } else {
+        openFenceEnds.add(index + 1);
+      }
+      continue;
+    }
+    if (delimiter !== null) {
+      fence = delimiter[1]!;
+      openFenceEnds.add(index + 1);
+      continue;
+    }
+    const heading = /^ {0,3}(#{2,3})[ \t]+(.+?)\s*$/.exec(line);
+    if (heading === null) continue;
+    const title = `${heading[1]} ${heading[2]!.replace(/[ \t]+#+$/, "")}`;
+    if (heading[1] === "###") {
+      current.subsections.push({ start: index, title });
+      continue;
+    }
+    hasSections = true;
+    if (current.start < index) sections.push({ ...current, end: index });
+    current = {
+      start: index,
+      title,
+      tier: OPERATIONAL_HEADING_RE.test(heading[2]!) ? 1 : 2,
+      subsections: [],
+    };
+  }
+  if (hasSections) sections.push({ ...current, end: lines.length });
+  return { text, lines, sections, byteOffsets, openFenceEnds };
+}
+
+function renderOmittedAgentsOutline(omitted: ReadonlyArray<AgentsRange>, maxBytes: number): string {
+  const header = `${DELEGATED_ROOT_TRUNCATION_MARKER}\n\n#### Omitted AGENTS.md sections`;
+  const entries = omitted.map(({ title, start, end }) => `\n- ${title} (L${start + 1}-${end})`);
+  const full = header + entries.join("");
+  if (utf8ByteLength(full) <= maxBytes) return full;
+  const overflow = "\n- Read AGENTS.md for additional omitted headings.";
+  let outline = header;
+  for (const entry of entries) {
+    if (utf8ByteLength(outline + entry + overflow) > maxBytes) break;
+    outline += entry;
+  }
+  return utf8ByteLength(outline + overflow) <= maxBytes
+    ? outline + overflow
+    : DELEGATED_ROOT_TRUNCATION_MARKER;
+}
+
+function renderAgentsDocument(document: AgentsDocument, maxBytes: number): string {
+  if (utf8ByteLength(document.text) <= maxBytes) return document.text;
+  if (document.sections.length === 0) {
+    return truncateUtf8OnLineBoundary(document.text, maxBytes).text;
+  }
+
+  const outlineBudget = Math.min(
+    AGENTS_OUTLINE_RESERVE_BYTES,
+    utf8ByteLength(renderOmittedAgentsOutline(document.sections, AGENTS_OUTLINE_RESERVE_BYTES)),
+  );
+  let remaining = Math.max(0, maxBytes - outlineBudget - 2);
+  const selected: Array<AgentsRange> = [];
+  const omitted: Array<AgentsRange> = [];
+  const oversizedOperational: Array<AgentsRange> = [];
+  const rangeBytes = (start: number, end: number) =>
+    document.byteOffsets[end]! - document.byteOffsets[start]!;
+  const select = (range: AgentsRange) => {
+    const bytes = rangeBytes(range.start, range.end);
+    if (bytes > remaining || document.openFenceEnds.has(range.end)) return false;
+    selected.push(range);
+    remaining -= bytes;
+    return true;
+  };
+
+  const selectSection = (section: AgentsSection) => {
+    if (select(section)) return true;
+    if (section.subsections.length === 0) {
+      if (section.tier < 2) oversizedOperational.push(section);
+      omitted.push(section);
+      return false;
+    }
+    const parts = [section, ...section.subsections]
+      .map(({ start, title }, index) => ({
+        start,
+        title,
+        end: section.subsections[index]?.start ?? section.end,
+      }))
+      .filter(({ start, end }) => start < end);
+    const skipped = parts.filter((part) => !select(part));
+    const omittedParts = skipped.length === parts.length ? [section] : skipped;
+    omitted.push(...omittedParts);
+    if (section.tier < 2) oversizedOperational.push(...omittedParts);
+    return parts.some(
+      (part) =>
+        !skipped.includes(part) &&
+        document.lines.slice(part.start + 1, part.end).some((line) => line.trim().length > 0),
+    );
+  };
+
+  let keptOperational = false;
+  for (const section of document.sections) {
+    if (section.tier === 2) continue;
+    if (selectSection(section) && section.tier === 1) keptOperational = true;
+  }
+  if (!keptOperational) {
+    for (const range of oversizedOperational) {
+      let end = range.start;
+      for (let cursor = range.start + 1; cursor <= range.end; cursor += 1) {
+        if (rangeBytes(range.start, cursor) > remaining) break;
+        if (!document.openFenceEnds.has(cursor)) end = cursor;
+      }
+      if (end === range.start || !select({ ...range, end })) continue;
+      omitted[omitted.indexOf(range)] = { ...range, start: end };
+      break;
+    }
+  }
+  for (const section of document.sections) {
+    if (section.tier === 2) selectSection(section);
+  }
+
+  const body = selected
+    .sort((left, right) => left.start - right.start)
+    .map(({ start, end }) => document.lines.slice(start, end).join("\n"))
+    .join("\n")
+    .trimEnd();
+  const prefix = body.length > 0 ? `${body}\n\n` : "";
+  omitted.sort((left, right) => left.start - right.start);
+  return prefix + renderOmittedAgentsOutline(omitted, maxBytes - utf8ByteLength(prefix));
 }
 
 interface TextSignals {
@@ -829,6 +1017,59 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function findAllowedRootMentionIndex(task: string, root: string): number | undefined {
+  const normalized = normalizeProjectPathForDispatch(root);
+  const windows = isWindowsAbsolutePath(normalized);
+  const pattern = windows
+    ? normalized
+        .replace(/[/\\]+$/, "")
+        .split(/[/\\]+/)
+        .map(escapeRegExp)
+        .join("[/\\\\]+")
+    : escapeRegExp(normalized);
+  const separators = windows ? "/\\\\" : "/";
+  const boundary = new RegExp(
+    `(?:^|[\\s=\`"'(,[{<;:])(${pattern})(?=$|[\\s\`"'.,;:!?)\\]}>${separators}])`,
+    windows ? "i" : "",
+  );
+  const match = boundary.exec(task);
+  return match === null ? undefined : match.index + match[0].length - match[1]!.length;
+}
+
+export function resolveWorkspaceTargetRoot(input: {
+  readonly task: string;
+  readonly worktreeRoot?: string | null | undefined;
+  readonly projectRoot?: string | null | undefined;
+  readonly additionalRoots?: ReadonlyArray<string> | undefined;
+}): string | undefined {
+  const worktreeRoot = input.worktreeRoot?.trim();
+  const projectRoot = input.projectRoot?.trim();
+  const defaultRoot = worktreeRoot || projectRoot;
+  if (!defaultRoot) return undefined;
+
+  const seen = new Set<string>();
+  let bestRoot = defaultRoot;
+  let bestIndex = Number.POSITIVE_INFINITY;
+  let bestLength = 0;
+  for (const candidate of [defaultRoot, projectRoot, ...(input.additionalRoots ?? [])]) {
+    const root = candidate?.trim();
+    if (!root || !isAbsolutePath(root)) continue;
+    const key = normalizeProjectPathForComparison(root);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const index = findAllowedRootMentionIndex(input.task, root);
+    if (
+      index !== undefined &&
+      (index < bestIndex || (index === bestIndex && root.length > bestLength))
+    ) {
+      bestRoot = root;
+      bestIndex = index;
+      bestLength = root.length;
+    }
+  }
+  return bestRoot;
+}
+
 function containsTokenBoundary(haystackLower: string, needleLower: string): boolean {
   if (needleLower.length === 0) return false;
   const re = new RegExp(`(?:^|[^a-z0-9_-])${escapeRegExp(needleLower)}(?:$|[^a-z0-9_-])`, "i");
@@ -1006,7 +1247,7 @@ function escapeXmlAttribute(value: string): string {
 function renderPreinjectedContext(
   root: string,
   snapshot: CachedRootSnapshot,
-  task: string,
+  { task, role }: DelegatedRootContextLoadInput,
 ): string | undefined {
   const openTag = `<preinjected_workspace_context root="${escapeXmlAttribute(root)}">\n`;
   const closeTag = "\n</preinjected_workspace_context>";
@@ -1026,7 +1267,7 @@ function renderPreinjectedContext(
     );
   }
   const delegatedRole = delegatedRoleFromPrompt(task);
-  const role =
+  const inferredRole =
     delegatedRole === "implementation"
       ? "coder"
       : delegatedRole === "review"
@@ -1041,7 +1282,7 @@ function renderPreinjectedContext(
     snapshot.lessons,
     taskSignals,
     taskPaths,
-    role,
+    role ?? inferredRole,
     DELEGATED_ROOT_LESSONS_MAX_BYTES,
   );
 
@@ -1052,7 +1293,7 @@ function renderPreinjectedContext(
   const tailBytes = tailText.length > 0 ? utf8ByteLength(tailText) : 0;
 
   let agentsSection: string | null = null;
-  if (snapshot.agentsRaw !== null && snapshot.agentsRaw.trim().length > 0) {
+  if (snapshot.agents !== null && snapshot.agents.text.trim().length > 0) {
     const agentsHeader = "### AGENTS.md\n";
     const joinerBytes = tailBytes > 0 ? 2 : 0;
     const availableForAgentsBody = Math.min(
@@ -1060,8 +1301,7 @@ function renderPreinjectedContext(
       innerBudget - tailBytes - joinerBytes - utf8ByteLength(agentsHeader),
     );
     if (availableForAgentsBody > utf8ByteLength(DELEGATED_ROOT_TRUNCATION_MARKER)) {
-      const sliced = truncateUtf8OnLineBoundary(snapshot.agentsRaw, availableForAgentsBody);
-      agentsSection = `${agentsHeader}${sliced.text}`;
+      agentsSection = agentsHeader + renderAgentsDocument(snapshot.agents, availableForAgentsBody);
     }
   }
 
@@ -1093,12 +1333,66 @@ const statRegularFile = (fileSystem: FileSystem.FileSystem, targetPath: string) 
 const readOptionalFileString = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
   fileSystem.readFileString(targetPath).pipe(Effect.catchCause(() => Effect.succeed(null)));
 
-export interface DelegatedRootContextLoader {
-  readonly load: (input: {
-    readonly root: string;
-    readonly task: string;
-  }) => Effect.Effect<string | undefined, never, FileSystem.FileSystem | Path.Path>;
+interface DelegatedRootContextLoadInput {
+  readonly root: string;
+  readonly task: string;
+  readonly role?: LessonRole | undefined;
 }
+
+export interface DelegatedRootContextLoader {
+  readonly load: (
+    input: DelegatedRootContextLoadInput,
+  ) => Effect.Effect<string | undefined, never, FileSystem.FileSystem | Path.Path>;
+}
+
+export const loadPreinjectedRootContext = Effect.fn(
+  "DelegatedRootContext.loadPreinjectedRootContext",
+)(function* (
+  loader: DelegatedRootContextLoader,
+  input: Omit<DelegatedRootContextLoadInput, "root"> & {
+    readonly root: string | undefined;
+    readonly teamScope?: TeamScratchpadScope;
+  },
+) {
+  const workspaceContext =
+    input.root === undefined ? undefined : yield* loader.load({ ...input, root: input.root });
+  if (input.teamScope === undefined) return workspaceContext;
+
+  const workspace =
+    workspaceContext ??
+    (input.root === undefined
+      ? undefined
+      : `<preinjected_workspace_context root="${escapeXmlAttribute(input.root)}" />`);
+
+  const [checklist, scratchpad] = yield* Effect.all(
+    [
+      readTeamChecklist(input.teamScope),
+      readTeamScratchpadNotes(input.teamScope, { limit: 10, maxBytes: 4_096 }),
+    ],
+    { concurrency: 2 },
+  );
+  const items = checklist.items.map(
+    (item) => `- [${item.status}] ${item.id}${item.owner ? ` (${item.owner})` : ""} ${item.text}`,
+  );
+  const sections = [
+    items.length === 0
+      ? ""
+      : `Checklist:\n${truncateUtf8OnLineBoundary(items.join("\n"), 4_096, "[...more checklist items via ec_checklist]").text}`,
+    scratchpad.notes.trim().length === 0 ? "" : `Scratchpad:\n${scratchpad.notes}`,
+  ].filter(Boolean);
+  const state =
+    sections.length === 0
+      ? '<preinjected_team_state checklist="empty" scratchpad="empty" />'
+      : `<preinjected_team_state>\n${sections.join("\n\n")}\n</preinjected_team_state>`;
+  return [
+    workspace === undefined ? "" : PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+    workspace,
+    "Team state is included below. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries.",
+    state,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+});
 
 export function createDelegatedRootContextLoader(options?: {
   readonly maxCachedRoots?: number | undefined;
@@ -1117,12 +1411,13 @@ export function createDelegatedRootContextLoader(options?: {
     const skillsDir = path.join(root, ".agents", "skills");
 
     const agentsStamp = yield* statRegularFile(fileSystem, agentsPath);
-    const agentsRaw =
-      previous !== undefined && sameStamp(previous.agentsStamp, agentsStamp)
-        ? previous.agentsRaw
-        : agentsStamp !== null
-          ? yield* readOptionalFileString(fileSystem, agentsPath)
-          : null;
+    let agents: AgentsDocument | null = null;
+    if (previous !== undefined && sameStamp(previous.agentsStamp, agentsStamp)) {
+      agents = previous.agents;
+    } else if (agentsStamp !== null) {
+      const raw = yield* readOptionalFileString(fileSystem, agentsPath);
+      if (raw !== null) agents = parseAgentsDocument(raw);
+    }
 
     const lessonsStamp = yield* statRegularFile(fileSystem, lessonsPath);
     let lessons: ReadonlyArray<ParsedRootLesson>;
@@ -1168,8 +1463,8 @@ export function createDelegatedRootContextLoader(options?: {
     }
 
     const snapshot: CachedRootSnapshot = {
-      agentsStamp: agentsRaw === null ? null : agentsStamp,
-      agentsRaw,
+      agentsStamp: agents === null ? null : agentsStamp,
+      agents,
       lessonsStamp,
       lessons,
       skills,
@@ -1186,14 +1481,13 @@ export function createDelegatedRootContextLoader(options?: {
     return snapshot;
   });
 
-  const load = Effect.fn("DelegatedRootContext.load")(function* (input: {
-    readonly root: string;
-    readonly task: string;
-  }) {
+  const load = Effect.fn("DelegatedRootContext.load")(function* (
+    input: DelegatedRootContextLoadInput,
+  ) {
     const trimmedRoot = input.root.trim();
     if (trimmedRoot.length === 0) return undefined;
     return yield* loadSnapshot(trimmedRoot).pipe(
-      Effect.map((snapshot) => renderPreinjectedContext(trimmedRoot, snapshot, input.task)),
+      Effect.map((snapshot) => renderPreinjectedContext(trimmedRoot, snapshot, input)),
       Effect.catchCause(() => Effect.undefined),
     );
   });

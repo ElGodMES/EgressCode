@@ -21,8 +21,10 @@ import {
   ThreadId,
   ProjectId,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
   OrchestrationV2DomainEvent,
 } from "@egresscode/contracts";
+import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -38,6 +40,14 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import {
+  mutateTeamChecklist,
+  mutateTeamScratchpad,
+  readTeamChecklist,
+  readTeamScratchpadNotes,
+  recordTeamDelegatedTaskContext,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -92,10 +102,13 @@ const normalize = (target: string) => {
   }
   return `/${parts.join("/")}`;
 };
-const layerWorktreeLocation = (worktreesDir = managedWorktreesDir) =>
+const layerWorktreeLocation = (worktreesDir = managedWorktreesDir, stateDir?: string) =>
   Layer.mergeAll(
     Path.layer,
-    Layer.mock(ServerConfig.ServerConfig)({ worktreesDir } as ServerConfig.ServerConfig["Service"]),
+    Layer.mock(ServerConfig.ServerConfig)({
+      worktreesDir,
+      stateDir,
+    } as ServerConfig.ServerConfig["Service"]),
     ServerSettings.layerTest(),
   );
 
@@ -454,6 +467,9 @@ function makeLocalCommandHarness(input: {
   readonly worktreePath?: string;
   readonly worktreesDir?: string;
   readonly workspaceRoot?: string;
+  readonly stateDir?: string;
+  readonly teamTasks?: OrchestrationV2ThreadProjection["subagents"];
+  readonly beforeTeamTurn?: Effect.Effect<void>;
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
   readonly fileSystem?: FileSystem.FileSystem;
   readonly previousNativeSession?: boolean;
@@ -1246,7 +1262,7 @@ function makeLocalCommandHarness(input: {
                     ),
                   ),
                 )
-              : input.modelSwitch !== undefined
+              : input.modelSwitch !== undefined || input.stateDir !== undefined
                 ? Effect.succeed({
                     driver: providerThread.driver,
                     providerSession,
@@ -1270,14 +1286,18 @@ function makeLocalCommandHarness(input: {
       input: RunExecutionService.RunExecutionServiceV2StartRootRunInput,
     ) => Effect.Effect<void, RunExecutionService.RunExecutionServiceV2Error>
   >((runInput) =>
-    input.sideChat !== undefined || input.modelSwitch !== undefined
-      ? (runInput.resume
-          ? runInput.session.resumeTurn!({
-              ...runInput,
-              messageId: runInput.message.messageId,
-            } as never)
-          : runInput.session.startTurn(runInput as never)
-        ).pipe(Effect.orDie)
+    input.sideChat !== undefined || input.modelSwitch !== undefined || input.stateDir !== undefined
+      ? (input.beforeTeamTurn ?? Effect.void).pipe(
+          Effect.andThen(
+            runInput.resume
+              ? runInput.session.resumeTurn!({
+                  ...runInput,
+                  messageId: runInput.message.messageId,
+                } as never)
+              : runInput.session.startTurn(runInput as never),
+          ),
+          Effect.orDie,
+        )
       : input.failReadsAfterRunning === true || input.previousTurn !== undefined
         ? Effect.suspend(() =>
             providerBusy ? Effect.die("The previous provider turn is still running.") : Effect.void,
@@ -1338,8 +1358,19 @@ function makeLocalCommandHarness(input: {
   const createWorktree = vi.fn<GitWorkflow.GitWorkflowService["Service"]["createWorktree"]>(() =>
     Effect.succeed({} as never),
   );
-  const getThreadRecords = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"]>((id) =>
-    Effect.succeed(id === parentThreadId ? parentRecords : projection),
+  const getThreadRecords = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"]>(
+    (id, _fields, filter) =>
+      Effect.succeed(
+        id === parentThreadId
+          ? parentRecords
+          : filter?.subagentIds === undefined
+            ? projection
+            : {
+                ...projection,
+                subagents:
+                  input.teamTasks?.filter((task) => filter.subagentIds?.includes(task.id)) ?? [],
+              },
+      ),
   );
   const getTurnStartContext = vi.fn(() =>
     Effect.succeed({
@@ -1420,7 +1451,7 @@ function makeLocalCommandHarness(input: {
         Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)(
           input.allowRecoveryHandoff === true ? { allocate: () => Effect.succeed(1) } : {},
         ),
-        layerWorktreeLocation(input.worktreesDir),
+        layerWorktreeLocation(input.worktreesDir, input.stateDir),
         input.fileSystem === undefined
           ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
           : Layer.succeed(FileSystem.FileSystem, input.fileSystem),
@@ -1439,6 +1470,11 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getThreadRecords,
+          getThreadShell: () =>
+            Effect.succeed({
+              ...projection.thread,
+              deletedAt: null,
+            } as OrchestrationV2ThreadShell),
           getTurnStartContext,
           getRuntimeRecoveryProjection,
           getRun,
@@ -1528,6 +1564,180 @@ function makeLocalCommandHarness(input: {
     }).pipe(Effect.provide(layer)),
   };
 }
+
+effectIt.effect.each([
+  "empty",
+  "populated",
+  "quoted follow-up",
+  "follow-up",
+  "completed turn",
+  "interrupted turn",
+  "plain lead line",
+  "non-team",
+] as const)("injects team context only when eligible (%s)", (scenario) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-team-start-" });
+    yield* fileSystem.writeFileString(
+      path.join(root, "AGENTS.md"),
+      "# Commands\n\nRun the workspace checks.",
+    );
+    const leadInstance = ProviderInstanceId.make("codex");
+    const coderInstance = ProviderInstanceId.make("claude");
+    const builtLead = buildAgentTeamLeadPrompt({
+      selections: [
+        { instanceId: leadInstance, model: "gpt-5.4" },
+        { instanceId: coderInstance, model: "claude-sonnet-4-6" },
+      ],
+      roleAssignments: {
+        orchestrator: { instanceId: leadInstance, model: "gpt-5.4" },
+        coder: { instanceId: coderInstance, model: "claude-sonnet-4-6" },
+      },
+      isFollowUp: scenario === "follow-up",
+      providerFor: (instanceId) => ({
+        instanceId,
+        displayName: instanceId,
+        enabled: true,
+        isAvailable: true,
+        status: "ready",
+      }),
+    })!;
+    const userBody =
+      scenario === "quoted follow-up"
+        ? "Implement the change.\n\nQuoted note:\nUser follow-up request:\nStill Turn 1"
+        : "Implement the change";
+    const text =
+      scenario === "non-team"
+        ? "Ordinary request"
+        : scenario === "plain lead line"
+          ? "You are leading an agent team.\n\nUser request:\nImplement the change"
+          : `${builtLead.leadPrompt}\n\n${userBody}`;
+    const harness = makeLocalCommandHarness({
+      text,
+      fileSystem,
+      workspaceRoot: root,
+      stateDir: root,
+      ...(scenario === "completed turn"
+        ? {
+            previousTurn: { runStatus: "completed", turnStatus: "completed" },
+          }
+        : scenario === "interrupted turn"
+          ? {
+              previousTurn: { runStatus: "interrupted", turnStatus: "interrupted" },
+            }
+          : {}),
+    });
+    const stored = harness.projection().messages.at(-1);
+    if (scenario === "populated") {
+      const scope = yield* teamScratchpadScope(harness.projection().thread.id).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir: root,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+      yield* mutateTeamChecklist(scope, { action: "add_item", text: "Implement the route" });
+      yield* mutateTeamScratchpad(scope, {
+        action: "append",
+        heading: "Notes",
+        note: "Preserve the response shape.",
+      });
+    }
+    yield* harness.start;
+    const turn = harness.startTurn.mock.calls[0]?.[0];
+    const sent = turn?.message;
+    expect(sent?.text).toContain(text);
+    expect(harness.projection().messages.find((message) => message.id === stored?.id)?.text).toBe(
+      text,
+    );
+    if (scenario === "empty" || scenario === "populated" || scenario === "quoted follow-up") {
+      expect(sent?.text).toContain('<preinjected_workspace_context root="');
+      expect(sent?.text).toContain("Run the workspace checks.");
+      expect(turn?.inlineContextLength).toBe((sent?.text.length ?? 0) - text.length);
+      if (scenario === "populated") {
+        expect(sent?.text).toContain("<preinjected_team_state>\n");
+        expect(sent?.text).toContain("Implement the route");
+        expect(sent?.text).toContain("Preserve the response shape.");
+      } else {
+        expect(sent?.text).toContain(
+          '<preinjected_team_state checklist="empty" scratchpad="empty" />',
+        );
+      }
+    } else {
+      expect(sent?.text).not.toContain('<preinjected_workspace_context root="');
+      expect(sent?.text).not.toContain("</preinjected_workspace_context>");
+      expect(sent?.text).not.toContain('<preinjected_team_state checklist="');
+      expect(sent?.text).not.toContain("</preinjected_team_state>");
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect("settles an async delegation before the woken provider turn starts", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-team-wake-" });
+    const taskId = NodeId.make("background-coder");
+    const childThreadId = ThreadId.make("background-child");
+    const parentThreadId = ThreadId.make("thread-native-account-command");
+    const scope = yield* teamScratchpadScope(parentThreadId).pipe(
+      Effect.provideService(ServerConfig.ServerConfig, {
+        stateDir: root,
+      } as ServerConfig.ServerConfig["Service"]),
+    );
+    const checklist = yield* mutateTeamChecklist(scope, {
+      action: "add_item",
+      text: "Implement the route",
+      status: "in_progress",
+    });
+    const checklistItemId = checklist.items[0]!.id;
+    yield* recordTeamDelegatedTaskContext(scope, {
+      taskId,
+      childThreadId,
+      checklistItemId,
+      baseSha: null,
+      recordToScratchpad: { heading: "Route report" },
+    });
+    const summary = "Implemented the route.\n\nValidated the response.";
+    const harness = makeLocalCommandHarness({
+      text: "Delegated task completed.",
+      fileSystem,
+      workspaceRoot: root,
+      stateDir: root,
+      teamTasks: [
+        {
+          id: taskId,
+          threadId: parentThreadId,
+          childThreadId,
+          origin: "app_owned",
+          status: "completed",
+          result: summary,
+        } as OrchestrationV2ThreadProjection["subagents"][number],
+      ],
+      beforeTeamTurn: Effect.gen(function* () {
+        expect((yield* readTeamChecklist(scope)).items[0]?.status).toBe("completed");
+        expect((yield* readTeamScratchpadNotes(scope)).notes).toContain(summary);
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.orDie,
+      ),
+    });
+    const projection = harness.projection();
+    harness.setProjection({
+      ...projection,
+      messages: projection.messages.map((message) => ({
+        ...message,
+        delegatedCompletion: {
+          generation: 1,
+          parentRunId: RunId.make("original-run"),
+          taskIds: [taskId],
+        },
+      })),
+    });
+    yield* harness.start;
+    expect(harness.startTurn).toHaveBeenCalledOnce();
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 function layerStartEffectWorker(
   harness: ReturnType<typeof makeLocalCommandHarness>,

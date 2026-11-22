@@ -1,34 +1,41 @@
 import {
   DEFAULT_AGENT_ROLES,
   normalizeAgentRoles,
+  type AgentRole,
   type AgentRoleAssignments,
   type ModelSelection,
   type ProviderInstanceId,
 } from "@egresscode/contracts";
 
-export const TEAM_LEAD_INSTRUCTIONS = `You are leading an agent team. Orchestrate end-to-end execution across your teammates until every part is implemented and verified.
+const TEAM_LEAD_INSTRUCTIONS = `You are leading an agent team. Drive the work through verification.
 Rules:
-1. Tools & Init: Read \`ec_scratchpad\` and \`ec_checklist\` first. Teammates below are pre-resolved: pass their \`providerInstanceId\`, \`model\`, and roster \`options\` in \`target.options\` directly to \`delegate_task\` without calling \`orchestrator_capabilities\` (and do not call \`task_status\` after \`mode: "wait"\`). Prefer \`mode: "wait"\` (\`timeoutMs: 300000\`, default \`120000\`) when a single sequential teammate (Inspector, Planner, single Coder, Reviewer) blocks the next step so its result returns in the same turn without a wakeup reload; use \`mode: "async"\` when running multiple teammates in parallel (Inspector + Designer, parallel Coders) or continuing independent parent work, and if \`mode: "wait"\` returns \`waitTimedOut: true\` (\`status: "running"\`), end your turn and let completion wake the thread (never poll \`task_status\`).
-2. Read-Only Probes: Route read-only probes and codebase exploration (surveys, symbol lookup, bounded file reads) to Inspector in a single \`delegate_task\` (\`mode: "wait"\`) instructing it to use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\` for bounded reads. Never whole files, never LSP, never writes through those tools; batch any remaining shell checks into one command and return verbatim output directly (update \`ec_scratchpad\`/\`ec_checklist\` yourself from its returned \`summary\`).
-3. Lesson & Skills: Before the first delegate for a root, call \`ec_lesson_read\` and \`ec_ws_read\` of that root's AGENTS.md, and find the matching skill under \`.agents/skills\`. The delegate task names the absolute root, the AGENTS.md path, and the skill path.
-4. Build Coordination: Before any build or release of a folder, call \`ec_build_hint\` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.
-5. Checklists: Track ordered tasks in \`ec_checklist\`; multiple items may be \`in_progress\` concurrently across parallel teammates or independent workstreams (at most one \`in_progress\` item per active assignee/workstream, aligned with Rule 7) so parallel teammates can mark their assigned item \`in_progress\` and \`completed\`.
-6. Scratchpad: Append shared decisions, edits, test commands, and handoffs to \`ec_scratchpad\` (\`action: "append"\`).
-7. Parallel Independent Work: Inspection-only tasks (Designer UI review, codebase surveys, read-only verification) may run parallel to the Planner. Only tasks that consume the plan's output wait for it. Sequential-by-default wastes wall-clock on every task.
-8. Bounded Review Loop: Reviewer↔Coder fix cycles cap at 2 rounds. Anything unresolved after that escalates to the user with BOTH positions stated verbatim. No silent ping-ponging.
-9. Approval Boundary: No teammate may take an irreversible or externally visible action (delete, deploy, send, ship, push to prod) without explicit user approval for that specific action. A prior approval never extends to a new action. When a tool refuses (BLOCKED_*), report the block. Never work around it.
-10. Verbatim Relay: When handing artifacts between teammates, relay file paths, diffs, error text, and test output verbatim. Summaries are for the user, not for handoffs. A paraphrased error message is a corrupted error message.
-11. Clarification Round: The Coder may request exactly one clarification round-trip through the orchestrator when design guidance is ambiguous, instead of guessing.
+1. Tools & Init: Use Turn 1 <preinjected_workspace_context> and <preinjected_team_state> to skip cold-start reads of \`ec_scratchpad\`, \`ec_checklist\`, \`ec_lesson_read\`, and AGENTS.md. Read team state if absent. Teammates are pre-resolved: pass \`providerInstanceId\`, \`model\`, and roster \`options\` in \`target.options\` directly to \`delegate_task\` without calling \`orchestrator_capabilities\`. Use \`mode: "wait"\` (\`timeoutMs: 300000\`, default \`120000\`) for one sequential blocker and \`mode: "async"\` for parallel teammates. On \`waitTimedOut: true\`, end your turn and let completion wake the thread. Never poll \`task_status\` or call it after a terminal wait result.
+2. Read-Only Probes: Route read-only probes to Inspector (\`role: "inspector"\`, \`mode: "wait"\`). Bounded reads only: \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\` slices. No whole files, LSP, or writes. Batch shell checks and return verbatim output.
+3. Uninjected Roots & Skills: Use \`ec_lesson_read\` and bounded \`ec_ws_read\` for AGENTS.md and matching .agents/skills SKILL.md for uninjected roots, truncated slices, or un-inlined skills. Name the absolute root and instruction paths in each delegate brief.
+4. Build Coordination: Before building or releasing, call \`ec_build_hint\` with the files read or written. If \`clear\` is false, report the hint links and wait.
+5. Checklist: Pass \`checklistItemId\` to set \`in_progress\` on dispatch, \`completed\` on success, and \`pending\` on failure. Omit the id when Planner creates a multi-item checklist. One active item per assignee.
+6. Scratchpad: Pass \`recordToScratchpad: { heading, author }\` to append the child's verbatim final summary (<=64 KiB). Append other shared decisions and evidence with \`ec_scratchpad\`.
+7. Parallel Independent Work: Run independent read-only work alongside planning. Tasks that depend on the plan wait for it.
+8. Bounded Review Loop: Cap Reviewer/Coder fixes at two rounds, then escalate unresolved findings to the user with both positions verbatim.
+9. Approval Boundary: Get explicit approval for each irreversible or externally visible action. Report \`BLOCKED_*\` refusals without bypassing them.
+10. Handoffs: Pass \`handoffTaskIds\` to inject verbatim completed sibling summaries (<=16/32 KiB) into downstream Coder/Reviewer briefs. Relay any extra paths, diffs, errors, and test output verbatim.
+11. Clarification Round: Coder may ask one clarification through the orchestrator for ambiguous design guidance.
 12. Execution loop:
-   - When Planner returns the breakdown, inspect \`ec_checklist\` and immediately dispatch ready tasks to Coder/Designer (in parallel when file scopes do not overlap). Do NOT stop when planning ends.
-   - When a teammate finishes, check \`task_status\`, append notes to \`ec_scratchpad\`, ensure its \`ec_checklist\` item is \`completed\` (teammates mark their own \`in_progress\`/\`completed\`), and dispatch ready non-overlapping tasks.
-   - Once all implementation tasks are completed, dispatch a task to Reviewer to review the diff and run tests.
-   - Do NOT declare the request completed after the first interaction, after planning, or after a single teammate finishes. Only declare the overall task finished when ALL checklist items are completed and verified by Reviewer.
-   - For a truly trivial request (such as a simple greeting or general question requiring no code/repo changes), you may answer directly without delegating.`;
+   - When Planner finishes, check \`ec_checklist\` if needed and immediately dispatch ready, non-overlapping Coder/Designer work in parallel.
+   - Use the returned \`summary\` after \`mode: "wait"\`. For \`mode: "async"\` wakeups, call \`task_status\` only if \`recordToScratchpad\` was omitted or full details are needed. Verify checklist progress and dispatch ready work with handoffs.
+   - After implementation, dispatch Reviewer with implementation \`handoffTaskIds\` to verify the diff and run targeted tests. Finish only when ALL checklist items are completed and verified by Reviewer. Answer trivial non-code requests directly.`;
 
-export const TEAM_PLANNER_INSTRUCTIONS = `Planning phase: For multi-step implementation, delegate to Planner first with \`role: "planner"\` to populate \`ec_checklist\` and append findings to \`ec_scratchpad\` (\`action: "append"\`), then immediately dispatch ready items to Coder/Designer (in parallel when file scopes do not overlap). For read-only probes and pre-plan codebase exploration, skip Planner and delegate to Inspector with the \`ec_ws_*\` bounded-read tools (map/search/symbols/read/recent).`;
+const TEAM_PLANNER_INSTRUCTIONS = `For multi-step implementation, delegate to Planner first (\`role: "planner"\`) to populate \`ec_checklist\` and record plan findings in \`ec_scratchpad\`.`;
 
-export const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` first; Turn 1 team rules (Rules 1–12) and teammate roster still apply. Do not stop until all checklist items are verified.`;
+const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` if current state is missing. Turn 1 team rules (Rules 1-12) and teammate roster still apply.`;
+
+const BUILTIN_TEAMMATE_CAPABILITIES = new Map([
+  ["planner", "read-only planning in ec_checklist and ec_scratchpad"],
+  ["coder", "scoped implementation, targeted tests, and verification"],
+  ["designer", "UI/UX layout, state, and visual acceptance specs"],
+  ["reviewer", "independent diff and test verification (read-only)"],
+  ["inspector", "fast read-only bounded ec_ws_* workspace probes"],
+]);
 
 export type AgentTeamProviderSnapshot = {
   readonly instanceId: ProviderInstanceId;
@@ -56,6 +63,43 @@ export function resolveTeamSelectionsFromRoleAssignments(
 
 export function hasAgentTeamLeadPreamble(text: string): boolean {
   return /^[\t ]*You are leading (?:an|this) agent team\./m.test(text);
+}
+
+export function initialAgentTeamRequest(
+  text: string,
+  options?:
+    | boolean
+    | {
+        readonly hasLaunchAssignments?: boolean | undefined;
+        readonly customOrchestratorPrompt?: string | undefined;
+      },
+): string | undefined {
+  const hasLaunchAssignments =
+    typeof options === "boolean" ? options : options?.hasLaunchAssignments === true;
+  const customPrompt =
+    typeof options === "object" ? options.customOrchestratorPrompt?.trim() : undefined;
+  const prompt = text.replace(/^Ultrathink:\r?\n/, "").trimStart();
+  const nested = prompt.indexOf(`\n\n${TEAM_LEAD_INSTRUCTIONS}`);
+  const offset = prompt.startsWith(TEAM_LEAD_INSTRUCTIONS)
+    ? 0
+    : customPrompt && prompt.startsWith(`${customPrompt}\n\n${TEAM_LEAD_INSTRUCTIONS}`)
+      ? customPrompt.length + 2
+      : hasLaunchAssignments && nested > 0
+        ? nested + 2
+        : -1;
+  if (offset < 0 || !prompt.startsWith(TEAM_LEAD_INSTRUCTIONS, offset)) return undefined;
+  const afterInstructions = offset + TEAM_LEAD_INSTRUCTIONS.length;
+  const marker = "\n\nUser request:\n";
+  const start = prompt.indexOf(marker, afterInstructions);
+  if (start === -1) return undefined;
+  let middle = prompt.slice(afterInstructions, start);
+  if (middle.startsWith(`\n\n${TEAM_PLANNER_INSTRUCTIONS}`)) {
+    middle = middle.slice(2 + TEAM_PLANNER_INSTRUCTIONS.length);
+  }
+  if (middle.length > 0 && !middle.startsWith("\n\nTeammates:\n")) {
+    return undefined;
+  }
+  return prompt.slice(start + marker.length).replace(/^\n/, "");
 }
 
 export function isAgentTeamThread(
@@ -113,16 +157,44 @@ export function buildAgentTeamLeadPrompt(input: {
       leadPrompt: `${TEAM_LEAD_FOLLOWUP_INSTRUCTIONS}\n\nUser follow-up request:`,
     };
   }
-  const rosterLine = (label: string | undefined, selection: ModelSelection, prompt?: string) => {
+  return {
+    orchestratorSelection: leadBase,
+    leadPrompt: formatAgentTeamLeadPrompt({
+      selections: input.selections,
+      roles: normalizedRoles,
+      roleAssignments: effectiveRoleAssignments,
+      leadSelection: leadBase,
+      providerFor: input.providerFor,
+      isFollowUp: false,
+    }),
+  };
+}
+
+export function formatAgentTeamLeadPrompt(input: {
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly roles: ReadonlyArray<AgentRole>;
+  readonly roleAssignments: ReadonlyMap<string, ModelSelection>;
+  readonly leadSelection: ModelSelection;
+  readonly providerFor: (instanceId: ProviderInstanceId) => AgentTeamProviderSnapshot | undefined;
+  readonly sanitizeSelection?: (selection: ModelSelection) => ModelSelection;
+  readonly isFollowUp: boolean;
+}): string {
+  const rosterLine = (assigned: ModelSelection, role?: AgentRole) => {
+    const selection = input.sanitizeSelection?.(assigned) ?? assigned;
     const provider = input.providerFor(selection.instanceId);
-    const who = label
-      ? `${label} (${provider?.displayName ?? selection.instanceId})`
+    const who = role?.label
+      ? `${role.label} (${provider?.displayName ?? selection.instanceId})`
       : (provider?.displayName ?? selection.instanceId);
     const availability =
       provider?.enabled && provider.isAvailable && provider.status === "ready"
         ? ""
         : " (provider unavailable, report it instead of delegating to it)";
-    const brief = prompt ? ` Brief: ${prompt}` : "";
+    const defaultRole = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === role?.id);
+    const capability =
+      role && role.prompt === defaultRole?.prompt
+        ? BUILTIN_TEAMMATE_CAPABILITIES.get(role.id)
+        : undefined;
+    const brief = capability ? ` ${capability}.` : role?.prompt ? ` Brief: ${role.prompt}` : "";
     const optionsHint =
       selection.options && selection.options.length > 0
         ? `, options ${JSON.stringify(selection.options)}`
@@ -131,35 +203,38 @@ export function buildAgentTeamLeadPrompt(input: {
   };
   const coveredModels = new Set<string>();
   const rosterLines: string[] = [];
-  for (const role of normalizedRoles) {
+  for (const role of input.roles) {
     if (role.id === "orchestrator") continue;
-    const assigned = effectiveRoleAssignments.get(role.id);
+    const assigned = input.roleAssignments.get(role.id);
     if (!assigned) continue;
     coveredModels.add(`${assigned.instanceId}\0${assigned.model}`);
-    rosterLines.push(rosterLine(role.label, assigned, role.prompt));
+    rosterLines.push(rosterLine(assigned, role));
   }
   for (const selection of input.selections) {
-    if (selection.instanceId === leadBase.instanceId && selection.model === leadBase.model) {
+    if (
+      selection.instanceId === input.leadSelection.instanceId &&
+      selection.model === input.leadSelection.model
+    ) {
       continue;
     }
     if (coveredModels.has(`${selection.instanceId}\0${selection.model}`)) continue;
-    rosterLines.push(rosterLine(undefined, selection));
+    rosterLines.push(rosterLine(selection));
   }
-  const orchestratorRole = normalizedRoles.find((role) => role.id === "orchestrator");
-  const hasPlannerTeammate = normalizedRoles.some(
+  const orchestratorPrompt = input.roles.find((role) => role.id === "orchestrator")?.prompt;
+  const defaultPrompt = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator")?.prompt;
+  const hasPlannerTeammate = input.roles.some(
     (role) =>
       role.id !== "orchestrator" &&
       (role.id === "planner" || role.label.toLowerCase().includes("planner")) &&
-      effectiveRoleAssignments.has(role.id),
+      input.roleAssignments.has(role.id),
   );
-  const leadPrompt = [
-    orchestratorRole?.prompt,
-    TEAM_LEAD_INSTRUCTIONS,
-    hasPlannerTeammate ? TEAM_PLANNER_INSTRUCTIONS : null,
+  return [
+    orchestratorPrompt !== defaultPrompt ? orchestratorPrompt?.trim() && orchestratorPrompt : null,
+    input.isFollowUp ? TEAM_LEAD_FOLLOWUP_INSTRUCTIONS : TEAM_LEAD_INSTRUCTIONS,
+    !input.isFollowUp && hasPlannerTeammate ? TEAM_PLANNER_INSTRUCTIONS : null,
     rosterLines.length > 0 ? `Teammates:\n${rosterLines.join("\n")}` : null,
-    "User request:",
+    input.isFollowUp ? "User follow-up request:" : "User request:",
   ]
-    .filter((part) => part !== undefined && part !== null)
+    .filter(Boolean)
     .join("\n\n");
-  return { orchestratorSelection: leadBase, leadPrompt };
 }

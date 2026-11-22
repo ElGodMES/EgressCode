@@ -1,8 +1,11 @@
 import {
+  type AgentRole,
   CommandId,
   type CompletionReceiptCheck,
   type CompletionReceiptCheckSource,
   type CompletionReceiptSummary,
+  DEFAULT_AGENT_ROLES,
+  normalizeAgentRoles,
   type RunId,
   isProviderAvailable,
   MessageId,
@@ -75,12 +78,7 @@ import * as HostProcess from "@egresscode/shared/HostProcess";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@egresscode/shared/model";
 import { backgroundWorkHoldsCompletion } from "@egresscode/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@egresscode/shared/orchestrationV2ThreadError";
-import {
-  isAbsolutePath,
-  isWindowsAbsolutePath,
-  normalizeProjectPathForComparison,
-  normalizeProjectPathForDispatch,
-} from "@egresscode/shared/path";
+import { normalizeProjectPathForDispatch } from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { sanitizeModelSelectionOptions } from "@egresscode/shared/agentTeamSend";
 import { formatThreadLink } from "@egresscode/shared/threadLinks";
@@ -146,11 +144,21 @@ import {
 } from "./McpInvocationContext.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
-import { createDelegatedRootContextLoader } from "./delegatedRootContext.ts";
+import {
+  createDelegatedRootContextLoader,
+  loadPreinjectedRootContext,
+  resolveWorkspaceTargetRoot,
+} from "./delegatedRootContext.ts";
+import {
+  delegatedTaskRun,
+  settleProjectedTeamDelegatedTask,
+  taskResultTransfer,
+} from "../teamTaskLifecycle.ts";
 import {
   delegatedRoleFromPrompt,
   interactionModeRank,
   DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD,
+  formatHandoffContext,
   isLeafInspectorPrompt,
   leafInspectorLimitMessage,
   leafInspectorDelegationModes,
@@ -170,16 +178,25 @@ import {
   parseVitestVerifyDiagnostics,
   toWorkspaceRelativePosixPath,
 } from "../review/verificationDiagnostics.ts";
+import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import {
+  claimChecklistItemForDelegation,
+  delegatedTaskTerminalStatus,
+  hasDelegatedFinalSummary,
   readFullTeamScratchpad,
+  readTeamChecklist,
   readTeamDelegatedTaskContext,
   recordTeamCompletionReceipt,
   recordTeamDelegatedTaskContext,
+  releaseChecklistItemClaim,
   releaseTeamReservationsByOwner,
+  removeUncommittedTeamDelegatedTaskIntent,
   resolveTeamThreadId,
   type TeamDelegatedTaskContext,
   type TeamScratchpadScope,
+  settleTeamDelegatedTask,
   teamScratchpadScope,
+  withTeamDelegatedTaskRegistration,
 } from "../teamScratchpadStore.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -431,49 +448,6 @@ function resolveMaxWaitTimeoutMs(env: NodeJS.ProcessEnv): number {
     : ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS;
 }
 
-function escapeRegExpLiteral(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function findAllowedRootMentionIndex(taskText: string, root: string): number | null {
-  const normalized = normalizeProjectPathForDispatch(root);
-  if (normalized.length === 0) return null;
-  const pattern = isWindowsAbsolutePath(normalized)
-    ? normalized
-        .split(/[/\\]+/)
-        .filter((part) => part.length > 0)
-        .map(escapeRegExpLiteral)
-        .join("[/\\\\]+")
-    : escapeRegExpLiteral(normalized);
-  const flags = isWindowsAbsolutePath(normalized) ? "i" : "";
-  const boundary = isWindowsAbsolutePath(normalized)
-    ? new RegExp(`(?:^|[\\s=\`"'(,[{<;:])(${pattern})(?=$|[\\s\`"'.,;:!?)\\]}>/\\\\])`, flags)
-    : new RegExp(`(?:^|[\\s=\`"'(,[{<;:])(${pattern})(?=$|[\\s\`"'.,;:!?)\\]}>/])`, flags);
-  const match = boundary.exec(taskText);
-  if (match === null) return null;
-  return match.index + match[0].length - match[1]!.length;
-}
-
-function selectMentionedAllowedRoot(
-  taskText: string,
-  defaultRoot: string,
-  allowedRoots: ReadonlyArray<string>,
-): string {
-  if (allowedRoots.length <= 1) return defaultRoot;
-  let bestRoot: string | null = null;
-  let bestIndex = Number.POSITIVE_INFINITY;
-  let bestLength = -1;
-  for (const candidate of allowedRoots) {
-    const index = findAllowedRootMentionIndex(taskText, candidate);
-    if (index === null) continue;
-    if (index < bestIndex || (index === bestIndex && candidate.length > bestLength)) {
-      bestRoot = candidate;
-      bestIndex = index;
-      bestLength = candidate.length;
-    }
-  }
-  return bestRoot ?? defaultRoot;
-}
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
 const TASK_WAKE_EVENTS = [
@@ -868,26 +842,6 @@ function taskStatusForRun(
   }
 }
 
-function delegatedTaskRun(
-  childProjection: Pick<OrchestrationV2ThreadProjection, "runs" | "contextTransfers">,
-  task: OrchestrationV2Subagent,
-): OrchestrationV2Run | undefined {
-  const taskRun = childProjection.runs.find((run) => run.delegatedTaskId === task.id);
-  if (taskRun !== undefined) return taskRun;
-  const spawnTransfer = childProjection.contextTransfers.find(
-    (transfer) =>
-      transfer.type === "subagent_spawn" &&
-      transfer.sourceThreadId === task.threadId &&
-      transfer.targetThreadId === task.childThreadId,
-  );
-  if (spawnTransfer === undefined) {
-    return childProjection.runs[0];
-  }
-  return spawnTransfer.targetRunId === null
-    ? undefined
-    : childProjection.runs.find((run) => run.id === spawnTransfer.targetRunId);
-}
-
 function hasPendingChildRuns(
   childProjection: Pick<OrchestrationV2ThreadProjection, "runs">,
   delegatedRun: OrchestrationV2Run | undefined,
@@ -1006,31 +960,6 @@ function directAppOwnedChildTasks(
 }
 
 // The child's transfers include the results it sent, so the parent's transfers are never read.
-function taskResultTransfer(
-  parentThreadId: ThreadId,
-  child: Pick<OrchestrationV2ThreadProjection, "runs" | "contextTransfers">,
-  task: OrchestrationV2Subagent,
-) {
-  const originalRun = delegatedTaskRun(child, task);
-  const resultRunIds = new Set(
-    child.runs
-      .filter(
-        (run) =>
-          run.delegatedTaskId === task.id ||
-          (originalRun?.delegatedTaskId === undefined && run.delegatedTaskId === undefined),
-      )
-      .map((run) => run.id),
-  );
-  if (originalRun !== undefined) resultRunIds.add(originalRun.id);
-  return child.contextTransfers.find(
-    (transfer) =>
-      transfer.type === "subagent_result" &&
-      transfer.sourceThreadId === task.childThreadId &&
-      transfer.targetThreadId === parentThreadId &&
-      ((transfer.sourcePoint.runId !== undefined && resultRunIds.has(transfer.sourcePoint.runId)) ||
-        (transfer.sourcePoint.runId === undefined && originalRun?.delegatedTaskId === undefined)),
-  );
-}
 
 function pageIncludesTerminalTaskResult(input: {
   readonly parentThreadId: ThreadId;
@@ -1708,71 +1637,75 @@ const make = Effect.gen(function* () {
       .getById(parentThread.projectId)
       .pipe(Effect.catchCause(() => Effect.succeedNone));
     const project = Option.getOrUndefined(projectOption);
-    const worktreeRoot = parentThread.worktreePath?.trim();
-    const projectRoot = project?.workspaceRoot?.trim();
-    const defaultRoot =
-      worktreeRoot !== undefined && worktreeRoot.length > 0
-        ? worktreeRoot
-        : projectRoot !== undefined && projectRoot.length > 0
-          ? projectRoot
-          : undefined;
-    if (defaultRoot === undefined) {
-      return undefined;
-    }
-
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.catchCause(() => Effect.undefined),
     );
-    const additionalRoots =
-      settings !== undefined
-        ? resolveProjectSettings(settings, parentThread.projectId, project).settings
-            .additionalWorkspaceRoots
-        : [];
-
-    const seen = new Set<string>();
-    const allowedRoots: Array<string> = [];
-    const addAllowedRoot = (candidate: string | undefined) => {
-      const trimmed = candidate?.trim();
-      if (trimmed === undefined || trimmed.length === 0 || !isAbsolutePath(trimmed)) return;
-      const key = normalizeProjectPathForComparison(trimmed);
-      if (seen.has(key)) return;
-      seen.add(key);
-      allowedRoots.push(trimmed);
-    };
-    addAllowedRoot(defaultRoot);
-    addAllowedRoot(projectRoot);
-    for (const candidate of additionalRoots) {
-      addAllowedRoot(candidate);
-    }
-
-    return selectMentionedAllowedRoot(taskText, defaultRoot, allowedRoots);
+    return resolveWorkspaceTargetRoot({
+      task: taskText,
+      worktreeRoot: parentThread.worktreePath,
+      projectRoot: project?.workspaceRoot,
+      additionalRoots:
+        settings === undefined
+          ? undefined
+          : resolveProjectSettings(settings, parentThread.projectId, project).settings
+              .additionalWorkspaceRoots,
+    });
   });
 
-  const loadPreinjectedRootContext = Effect.fn("OrchestratorMcpService.loadPreinjectedRootContext")(
-    function* (
-      parentThread: Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath">,
-      taskText: string,
-      builtTaskText: string,
-    ) {
-      const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
-      const callPath = yield* Effect.serviceOption(Path.Path);
-      const fsService = Option.orElse(callFileSystem, () => layerFileSystem);
-      const pathService = Option.orElse(callPath, () => layerPath);
-      if (Option.isNone(fsService) || Option.isNone(pathService)) {
-        return undefined;
-      }
+  const loadChildRootContext = Effect.fn("OrchestratorMcpService.loadChildRootContext")(function* (
+    parentThread: Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath">,
+    taskText: string,
+    builtTaskText: string,
+  ) {
+    const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const callPath = yield* Effect.serviceOption(Path.Path);
+    const fsService = Option.orElse(callFileSystem, () => layerFileSystem);
+    const pathService = Option.orElse(callPath, () => layerPath);
+    if (Option.isNone(fsService) || Option.isNone(pathService)) {
+      return undefined;
+    }
 
-      const targetRoot = yield* resolveDelegatedTaskTargetRoot(parentThread, taskText);
-      if (targetRoot === undefined) {
-        return undefined;
-      }
-      return yield* rootContextLoader.load({ root: targetRoot, task: builtTaskText }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fsService.value),
-        Effect.provideService(Path.Path, pathService.value),
-        Effect.catchCause(() => Effect.undefined),
+    const targetRoot = yield* resolveDelegatedTaskTargetRoot(parentThread, taskText);
+    if (targetRoot === undefined) {
+      return undefined;
+    }
+    return yield* loadPreinjectedRootContext(rootContextLoader, {
+      root: targetRoot,
+      task: builtTaskText,
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fsService.value),
+      Effect.provideService(Path.Path, pathService.value),
+      Effect.catchCause(() => Effect.undefined),
+    );
+  });
+
+  const settleProjectedTask = Effect.fn("OrchestratorMcpService.settleProjectedTask")(function* (
+    task: OrchestrationV2Subagent,
+    child?: Pick<OrchestrationV2ThreadProjection, "runs" | "contextTransfers">,
+    fallbackSummary?: string | null,
+  ) {
+    if (delegatedTaskTerminalStatus(task.status) === undefined) return;
+    const store = yield* resolveTeamScopeOption(task.threadId);
+    if (Option.isNone(store)) return;
+    yield* store.value
+      .provide(
+        settleProjectedTeamDelegatedTask(
+          store.value.scope,
+          task,
+          child !== undefined
+            ? Effect.succeed(child)
+            : task.childThreadId === null
+              ? undefined
+              : threadManagement.getThreadRecords(task.childThreadId, ["runs", "contextTransfers"]),
+          fallbackSummary,
+        ),
+      )
+      .pipe(
+        Effect.mapError((error) =>
+          error._tag === "OrchestratorMcpFailure" ? error : threadManagementFailure(error),
+        ),
       );
-    },
-  );
+  });
 
   const loadDelegatedTaskContext = Effect.fn("OrchestratorMcpService.loadDelegatedTaskContext")(
     function* (parentThreadId: ThreadId, taskId: NodeId) {
@@ -1781,7 +1714,12 @@ const make = Effect.gen(function* () {
       const store = yield* resolveTeamScopeOption(parentThreadId);
       if (Option.isNone(store)) return undefined;
       const persisted = yield* store.value
-        .provide(readTeamDelegatedTaskContext(store.value.scope, taskId))
+        .provide(
+          withTeamDelegatedTaskRegistration(
+            store.value.scope,
+            readTeamDelegatedTaskContext(store.value.scope, taskId),
+          ),
+        )
         .pipe(Effect.catchCause(() => Effect.undefined));
       if (persisted !== undefined) {
         delegatedTaskContextByTaskId.set(taskId, persisted);
@@ -2718,6 +2656,27 @@ const make = Effect.gen(function* () {
       ),
     ];
     const taskContext = yield* loadDelegatedTaskContext(scope.thread.threadId, task.id);
+    if (
+      isTerminalTaskStatus(status) &&
+      (taskContext?.checklistItemId !== undefined || taskContext?.recordToScratchpad !== undefined)
+    ) {
+      if (task.result !== null || task.status === status) {
+        yield* settleProjectedTask(task, childControls, derivedResult);
+      } else {
+        const store = yield* resolveTeamScopeOption(scope.thread.threadId);
+        if (Option.isSome(store)) {
+          const resultRun = taskResultRun ?? terminalRun ?? childRun;
+          yield* store.value.provide(
+            settleTeamDelegatedTask(store.value.scope, {
+              taskId,
+              terminalRunId: task.cancelledRunId ?? resultRun?.id,
+              terminalStatus: status,
+              verbatimSummary: derivedResult,
+            }),
+          );
+        }
+      }
+    }
     const receipt = isTerminalTaskStatus(status)
       ? yield* finalizeTerminalTaskReceipt({
           parentThreadId: scope.thread.threadId,
@@ -2899,10 +2858,72 @@ const make = Effect.gen(function* () {
     return result;
   });
 
-  /**
-   * A task that runs in a linked environment, answered from its row here:
-   * the follower records its result once its thread there ends.
-   */
+  const loadHandoffContext = Effect.fn("OrchestratorMcpService.loadHandoffContext")(function* (
+    scope: McpThreadInvocationScope,
+    handoffTaskIds: ReadonlyArray<NodeId> | undefined,
+  ) {
+    if (handoffTaskIds === undefined || handoffTaskIds.length === 0) return undefined;
+    const ids = [...new Set(handoffTaskIds)];
+    const tasks = yield* loadTasks(scope.thread.threadId, ids);
+    const summaries = [];
+    for (const id of ids) {
+      const task = tasks.find(
+        (candidate) =>
+          candidate.id === id &&
+          candidate.threadId === scope.thread.threadId &&
+          candidate.origin === "app_owned",
+      );
+      const summary =
+        task?.status === "completed"
+          ? (task.result ??
+            (yield* readTask(scope, id).pipe(
+              Effect.map((result) => result.summary),
+              Effect.catchIf(
+                (error) => error.code === "task_not_found" || error.code === "thread_not_found",
+                () => Effect.succeed(null),
+              ),
+            )))
+          : undefined;
+      if (!hasDelegatedFinalSummary(summary)) {
+        return yield* failure(
+          "invalid_request",
+          `Handoff task ${id} must be a completed sibling with a final summary.`,
+        );
+      }
+      summaries.push({ id, summary });
+    }
+
+    const headings = summaries.map(({ id }) => `### Handoff (${id})\n`);
+    let remaining = 32_768 - Buffer.byteLength(formatHandoffContext(headings.join("\n\n"))) - 8;
+    const sections = summaries.map(({ summary }, index) => {
+      const limit = Math.max(
+        0,
+        Math.min(16_384, Math.floor(remaining / (summaries.length - index))),
+      );
+      const bytes = Buffer.from(summary, "utf8");
+      const marker = `\n[... handoff truncated from ${bytes.length} to ${limit} UTF-8 bytes; call ec_thread_read for full output ...]`;
+      const markerBytes = Buffer.byteLength(marker, "utf8");
+      const bounded =
+        bytes.length <= limit
+          ? summary
+          : limit <= markerBytes
+            ? new TextDecoder().decode(bytes.subarray(0, limit), { stream: true })
+            : (() => {
+                const bodyBudget = limit - markerBytes;
+                const lastNewline = bytes.lastIndexOf(10, bodyBudget);
+                const prefix =
+                  lastNewline > 0
+                    ? bytes.subarray(0, lastNewline).toString("utf8").replace(/\r$/, "")
+                    : new TextDecoder().decode(bytes.subarray(0, bodyBudget), { stream: true });
+                return `${prefix}${marker}`;
+              })();
+      remaining -= Buffer.byteLength(bounded, "utf8");
+      return headings[index] + bounded;
+    });
+    return sections.join("\n\n");
+  });
+
+  // The follower records the result here when the linked thread ends.
   const readRemoteTask = Effect.fn("OrchestratorMcpService.readRemoteTask")(function* (
     scope: McpThreadInvocationScope,
     task: OrchestrationV2Subagent,
@@ -2922,6 +2943,7 @@ const make = Effect.gen(function* () {
           ? task.status
           : "completed";
     const terminal = isTerminalTaskStatus(status);
+    if (terminal) yield* settleProjectedTask(task);
     const alreadyDelivered =
       suppressDeliveredResult &&
       terminal &&
@@ -3172,6 +3194,30 @@ const make = Effect.gen(function* () {
     }
     return task;
   });
+
+  const domainEvents = threadManagement.streamDomainEvents;
+  if (Stream.isStream(domainEvents)) {
+    yield* domainEvents.pipe(
+      Stream.runForEach((event) =>
+        event.type === "subagent.updated" &&
+        event.payload.origin === "app_owned" &&
+        delegatedTaskTerminalStatus(event.payload.status) !== undefined
+          ? settleProjectedTask(event.payload).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("orchestrator-mcp.task-settlement-failed", {
+                  taskId: event.payload.id,
+                  cause,
+                }),
+              ),
+            )
+          : Effect.void,
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("orchestrator-mcp.task-settlement-stream-failed", { cause }),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    );
+  }
 
   return OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
@@ -3721,16 +3767,299 @@ const make = Effect.gen(function* () {
       const callerRole = yield* resolveCallerDelegatedRole(scope, threadManagement, parent.thread);
       const denial = restrictedDelegateTaskDenial(callerRole, input);
       if (denial !== undefined) return yield* denial;
+      const checklistItemId = input.checklistItemId?.trim() || undefined;
+      const needsTeamLifecycle =
+        checklistItemId !== undefined || input.recordToScratchpad !== undefined;
+      const ownerRole = normalizeDelegatedOwnerRole(input.role);
+      const validateChecklistItem = Effect.fn(
+        "OrchestratorMcpService.validateDelegatedChecklistItem",
+      )(function* (
+        store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
+        claimToken: string,
+      ) {
+        if (checklistItemId === undefined || Option.isNone(store)) return;
+        const checklist = yield* store.value.provide(readTeamChecklist(store.value.scope));
+        const item = checklist.items.find((candidate) => candidate.id === checklistItemId);
+        if (item === undefined) {
+          return yield* failure(
+            "invalid_request",
+            `Checklist item ${checklistItemId} does not exist.`,
+          );
+        }
+        if (item.status === "in_progress" && item.claim === claimToken) return;
+        if (item.status !== "pending") {
+          return yield* failure(
+            "invalid_request",
+            item.status === "completed"
+              ? `Checklist item ${checklistItemId} is already completed.`
+              : `Checklist item ${checklistItemId} is already in progress.`,
+          );
+        }
+      });
+      const preparePreDispatchTeamRegistration = Effect.fn(
+        "OrchestratorMcpService.preparePreDispatchTeamRegistration",
+      )(function* (
+        store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
+        registration: {
+          readonly plannedTaskId: NodeId;
+          readonly plannedChildThreadId: ThreadId | null;
+          readonly commandId: string;
+          readonly claimToken: string;
+          readonly root?: string | undefined;
+          readonly baseSha: string | null;
+        },
+      ) {
+        if (Option.isNone(store)) return;
+        const normalizedRoot =
+          registration.root === undefined
+            ? undefined
+            : normalizeProjectPathForDispatch(registration.root);
+        if (normalizedRoot === undefined && !needsTeamLifecycle) return;
+        if (checklistItemId !== undefined) {
+          yield* store.value.provide(
+            claimChecklistItemForDelegation(store.value.scope, {
+              id: checklistItemId,
+              claimToken: registration.claimToken,
+            }),
+          );
+        }
+        const intentContext: TeamDelegatedTaskContext = {
+          taskId: registration.plannedTaskId,
+          childThreadId: registration.plannedChildThreadId,
+          commandId: registration.commandId,
+          claimToken: registration.claimToken,
+          registrationState: "intent",
+          checklistItemId,
+          ownerRole,
+          baseSha: registration.baseSha,
+          recordToScratchpad: input.recordToScratchpad,
+          root: normalizedRoot,
+        };
+        yield* store.value
+          .provide(recordTeamDelegatedTaskContext(store.value.scope, intentContext))
+          .pipe(
+            Effect.tapError(() =>
+              checklistItemId === undefined
+                ? Effect.void
+                : store.value
+                    .provide(
+                      releaseChecklistItemClaim(store.value.scope, {
+                        id: checklistItemId,
+                        claimToken: registration.claimToken,
+                      }),
+                    )
+                    .pipe(Effect.ignore),
+            ),
+          );
+      });
+      const rollbackUncommittedTeamRegistration = Effect.fn(
+        "OrchestratorMcpService.rollbackUncommittedTeamRegistration",
+      )(function* (
+        store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
+        registration: {
+          readonly plannedTaskId: NodeId;
+          readonly commandId: string;
+          readonly claimToken: string;
+        },
+      ) {
+        if (Option.isNone(store)) return;
+        yield* store.value
+          .provide(
+            removeUncommittedTeamDelegatedTaskIntent(store.value.scope, {
+              taskId: registration.plannedTaskId,
+              commandId: registration.commandId,
+            }),
+          )
+          .pipe(Effect.ignore);
+        if (checklistItemId !== undefined) {
+          yield* store.value
+            .provide(
+              releaseChecklistItemClaim(store.value.scope, {
+                id: checklistItemId,
+                claimToken: registration.claimToken,
+              }),
+            )
+            .pipe(Effect.ignore);
+        }
+      });
+      const finalizePostDispatchTeamRegistration = Effect.fn(
+        "OrchestratorMcpService.finalizePostDispatchTeamRegistration",
+      )(function* (
+        store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
+        registration: {
+          readonly accepted: boolean;
+          readonly taskId: NodeId;
+          readonly childThreadId: ThreadId | null;
+          readonly commandId: string;
+          readonly claimToken: string;
+          readonly root?: string | undefined;
+          readonly baseSha: string | null;
+        },
+      ) {
+        const normalizedRoot =
+          registration.root === undefined
+            ? undefined
+            : normalizeProjectPathForDispatch(registration.root);
+        if (Option.isNone(store)) {
+          if (normalizedRoot !== undefined) {
+            delegatedTaskContextByTaskId.set(registration.taskId, {
+              taskId: registration.taskId,
+              childThreadId: registration.childThreadId,
+              commandId: registration.commandId,
+              claimToken: registration.claimToken,
+              registrationState: "bound",
+              baseSha: registration.baseSha,
+              root: normalizedRoot,
+            });
+          }
+          return;
+        }
+        const existing = yield* store.value.provide(
+          readTeamDelegatedTaskContext(
+            store.value.scope,
+            registration.taskId,
+            registration.commandId,
+          ),
+        );
+        const effectiveClaimToken = existing?.claimToken ?? registration.claimToken;
+        if (
+          registration.accepted &&
+          checklistItemId !== undefined &&
+          existing?.checklistSettledKey === undefined
+        ) {
+          const projectedTasks = yield* loadTasks(scope.thread.threadId, [
+            registration.taskId,
+          ]).pipe(Effect.orElseSucceed(() => []));
+          const alreadyTerminal = projectedTasks.some(
+            (candidate) =>
+              candidate.id === registration.taskId &&
+              delegatedTaskTerminalStatus(candidate.status) !== undefined,
+          );
+          if (!alreadyTerminal) {
+            yield* store.value.provide(
+              claimChecklistItemForDelegation(store.value.scope, {
+                id: checklistItemId,
+                claimToken: effectiveClaimToken,
+                repairOnly: true,
+              }),
+            );
+          }
+        }
+        const mergedRoot = existing?.root ?? normalizedRoot;
+        if (existing === undefined && mergedRoot === undefined && !needsTeamLifecycle) return;
+        const boundContext: TeamDelegatedTaskContext = {
+          taskId: registration.taskId,
+          childThreadId: registration.childThreadId,
+          commandId: registration.commandId,
+          claimToken: effectiveClaimToken,
+          registrationState: "bound",
+          checklistItemId: existing?.checklistItemId ?? checklistItemId,
+          ownerRole: existing?.ownerRole ?? ownerRole,
+          baseSha: existing?.baseSha ?? registration.baseSha,
+          recordToScratchpad: existing?.recordToScratchpad ?? input.recordToScratchpad,
+          root: mergedRoot,
+          checklistSettledKey: existing?.checklistSettledKey,
+          scratchpadRecordedKey: existing?.scratchpadRecordedKey,
+        };
+        if (
+          existing === undefined ||
+          existing.registrationState !== "bound" ||
+          existing.taskId !== registration.taskId ||
+          existing.childThreadId !== registration.childThreadId
+        ) {
+          yield* store.value.provide(
+            recordTeamDelegatedTaskContext(store.value.scope, boundContext),
+          );
+        }
+        delegatedTaskContextByTaskId.set(registration.taskId, boundContext);
+      });
       const environmentId =
         input.target === undefined
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
         // The task's child runs as an ordinary thread there; this thread keeps the task.
-        const { taskId } = yield* remoteDelegation.delegate(scope, {
-          ...input,
-          target: { ...input.target, environmentId },
+        const target = { ...input.target, environmentId };
+        const store = !needsTeamLifecycle
+          ? Option.none()
+          : yield* resolveTeamScopeOption(scope.thread.threadId);
+        if (needsTeamLifecycle && Option.isNone(store)) {
+          return yield* failure(
+            "invalid_request",
+            "checklistItemId and recordToScratchpad require a configured team scratchpad store.",
+          );
+        }
+        const remoteKey = yield* requestKey(input.clientRequestId);
+        const remoteCommandId = CommandId.make(
+          `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(remoteKey)}`,
+        );
+        const plannedRemoteTaskId = IdAllocator.derive.delegatedTaskNode({
+          commandId: remoteCommandId,
         });
+        const isRetryOfAcceptedRemote =
+          input.clientRequestId !== undefined &&
+          (yield* threadManagement.hasReceipt(remoteCommandId));
+        const handoffContext = isRetryOfAcceptedRemote
+          ? undefined
+          : yield* loadHandoffContext(scope, input.handoffTaskIds);
+        const dispatch = Effect.gen(function* () {
+          const acceptedRemote =
+            isRetryOfAcceptedRemote ||
+            (input.clientRequestId !== undefined &&
+              Option.isSome(store) &&
+              (yield* threadManagement.hasReceipt(remoteCommandId)));
+          if (!acceptedRemote) {
+            yield* validateChecklistItem(store, remoteCommandId);
+            yield* preparePreDispatchTeamRegistration(store, {
+              plannedTaskId: plannedRemoteTaskId,
+              plannedChildThreadId: null,
+              commandId: remoteCommandId,
+              claimToken: remoteCommandId,
+              baseSha: null,
+            });
+          }
+          const { taskId } = yield* remoteDelegation
+            .delegate(scope, {
+              ...input,
+              ...(needsTeamLifecycle && input.clientRequestId === undefined
+                ? { clientRequestId: remoteKey }
+                : {}),
+              task:
+                handoffContext === undefined
+                  ? input.task
+                  : `${formatHandoffContext(handoffContext)}\n\n${input.task}`,
+              target,
+            })
+            .pipe(
+              Effect.tapError(() =>
+                Effect.gen(function* () {
+                  if (acceptedRemote || Option.isNone(store)) return;
+                  const committed = yield* threadManagement
+                    .hasReceipt(remoteCommandId)
+                    .pipe(Effect.orElseSucceed(() => false));
+                  if (!committed) {
+                    yield* rollbackUncommittedTeamRegistration(store, {
+                      plannedTaskId: plannedRemoteTaskId,
+                      commandId: remoteCommandId,
+                      claimToken: remoteCommandId,
+                    });
+                  }
+                }),
+              ),
+            );
+          yield* finalizePostDispatchTeamRegistration(store, {
+            accepted: acceptedRemote,
+            taskId,
+            childThreadId: null,
+            commandId: remoteCommandId,
+            claimToken: remoteCommandId,
+            baseSha: null,
+          });
+          return taskId;
+        });
+        const taskId = yield* Option.isSome(store)
+          ? withTeamDelegatedTaskRegistration(store.value.scope, dispatch)
+          : dispatch;
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
           : readTask(scope, taskId, false, true);
@@ -3752,13 +4081,20 @@ const make = Effect.gen(function* () {
       let delegateInput =
         input.role === "planner" ? { ...input, ...plannerDelegationModes(input) } : input;
       let defaultRoleSelection: ModelSelection | undefined;
+      let effectiveRoles: ReadonlyArray<AgentRole> | undefined;
       if (input.role !== undefined && input.role !== "general") {
         const settings = yield* serverSettings.getSettings.pipe(
           Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
         );
+        const resolvedProjectSettings = resolveProjectSettings(
+          settings,
+          parent.thread.projectId,
+        ).settings;
+        effectiveRoles = normalizeAgentRoles(
+          parent.thread.agentRoles ?? resolvedProjectSettings.agentRoles ?? DEFAULT_AGENT_ROLES,
+        );
         const assignments =
-          parent.thread.agentRoleAssignments ??
-          resolveProjectSettings(settings, parent.thread.projectId).settings.agentRoleAssignments;
+          parent.thread.agentRoleAssignments ?? resolvedProjectSettings.agentRoleAssignments;
         const roleAliases = { implementation: "coder", design: "designer", review: "reviewer" };
         const role = input.role;
         const alias =
@@ -3822,13 +4158,35 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const store = yield* resolveTeamScopeOption(scope.thread.threadId);
+      if (needsTeamLifecycle && Option.isNone(store)) {
+        return yield* failure(
+          "invalid_request",
+          "checklistItemId and recordToScratchpad require a configured team scratchpad store.",
+        );
+      }
+      const handoffContext = isRetryOfAcceptedDelegation
+        ? undefined
+        : yield* loadHandoffContext(scope, delegateInput.handoffTaskIds);
       const dispatchDelegatedTask = Effect.gen(function* () {
+        const plannedTaskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+        const plannedChildThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
+        const accepted =
+          isRetryOfAcceptedDelegation ||
+          (Option.isSome(store) && (yield* threadManagement.hasReceipt(commandId)));
+        const existingContext =
+          accepted && Option.isSome(store)
+            ? yield* store.value.provide(
+                readTeamDelegatedTaskContext(store.value.scope, plannedTaskId, commandId),
+              )
+            : undefined;
+        if (!accepted) yield* validateChecklistItem(store, commandId);
         const target = yield* resolveTargetRechecking({
           parent,
           target: delegateInput.target,
           providers,
           defaultRoleSelection,
-          skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
+          skipProjectEnablementFilter: accepted,
         });
         const runtimeMode = yield* resolveRuntimeMode(
           parent.thread.runtimeMode,
@@ -3842,7 +4200,7 @@ const make = Effect.gen(function* () {
         let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
         let capturedRoot: string | undefined;
         let capturedBaseSha: string | null = null;
-        if (delegateInput.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
+        if (delegateInput.isolation === "worktree" && !accepted) {
           const project = yield* requireProject(parent.thread.projectId);
           const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
           capturedRoot = worktreeBaseCwd;
@@ -3873,8 +4231,16 @@ const make = Effect.gen(function* () {
               );
           }
           workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
-        } else if (!isRetryOfAcceptedDelegation) {
-          capturedRoot = yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task);
+        } else if (!accepted || existingContext === undefined) {
+          capturedRoot =
+            delegateInput.isolation === "worktree"
+              ? (parent.thread.worktreePath ??
+                Option.getOrUndefined(
+                  yield* projects
+                    .getById(parent.thread.projectId)
+                    .pipe(Effect.catchCause(() => Effect.succeedNone)),
+                )?.workspaceRoot)
+              : yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task);
           if (capturedRoot !== undefined) {
             capturedBaseSha = yield* gitDriver
               .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
@@ -3887,96 +4253,123 @@ const make = Effect.gen(function* () {
               );
           }
         }
-        const preinjectedRootContext = yield* loadPreinjectedRootContext(
-          parent.thread,
-          delegateInput.task,
-          taskPrompt(delegateInput),
+        const preinjectedRootContext = accepted
+          ? undefined
+          : yield* loadChildRootContext(
+              parent.thread,
+              delegateInput.task,
+              taskPrompt(delegateInput),
+            );
+        return yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            if (!accepted) {
+              yield* preparePreDispatchTeamRegistration(store, {
+                plannedTaskId,
+                plannedChildThreadId,
+                commandId,
+                claimToken: commandId,
+                root: capturedRoot,
+                baseSha: capturedBaseSha,
+              });
+            }
+            // ThreadManagementService.dispatch is the chokepoint for this command
+            // type's own enablement check, using the same command id and its
+            // receipt-replay exemption, so no separate assert runs here.
+            const dispatched = yield* threadManagement
+              .dispatch({
+                type: "delegated_task.request",
+                createdBy: "agent",
+                creationSource: "mcp",
+                commandId,
+                parentThreadId: scope.thread.threadId,
+                parentRunId: parentRun.id,
+                parentNodeId,
+                task: taskPrompt(delegateInput, {
+                  preinjectedRootContext,
+                  handoffContext,
+                  roles: effectiveRoles,
+                }),
+                ...(delegateInput.title === undefined ? {} : { title: delegateInput.title }),
+                modelSelection: target.modelSelection,
+                runtimeMode,
+                interactionMode,
+                ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+                // Async delegations wake the parent on every child terminal; wait
+                // delegations deliver through the blocking tool call until `awaitTask`
+                // gives up the wait (timeout, cancelled call) and upgrades the wake.
+                completionWake: delegateInput.mode === "wait" ? "settled_only" : "always",
+              })
+              .pipe(
+                Effect.tapError(() =>
+                  Effect.gen(function* () {
+                    if (accepted || Option.isNone(store)) return;
+                    const committed = yield* threadManagement
+                      .hasReceipt(commandId)
+                      .pipe(Effect.orElseSucceed(() => false));
+                    if (!committed) {
+                      yield* rollbackUncommittedTeamRegistration(store, {
+                        plannedTaskId,
+                        commandId,
+                        claimToken: commandId,
+                      });
+                    }
+                  }),
+                ),
+                Effect.mapError((error) =>
+                  error._tag === "ThreadManagementProviderInstanceDisabledError"
+                    ? threadManagementFailure(error)
+                    : failure(
+                        "orchestration_error",
+                        `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                      ),
+                ),
+              );
+            const taskEvent = dispatched.storedEvents.find(
+              (stored) =>
+                stored.event.type === "subagent.updated" &&
+                stored.event.payload.origin === "app_owned",
+            );
+            if (taskEvent?.event.type !== "subagent.updated") {
+              return yield* failure(
+                "orchestration_error",
+                "Delegated task command did not produce a task projection.",
+              );
+            }
+            const taskId = taskEvent.event.payload.id;
+            const childThreadId = taskEvent.event.payload.childThreadId;
+            yield* finalizePostDispatchTeamRegistration(store, {
+              accepted,
+              taskId,
+              childThreadId,
+              commandId,
+              claimToken: commandId,
+              root: capturedRoot,
+              baseSha: capturedBaseSha,
+            });
+            return { dispatched, taskId, childThreadId };
+          }),
         );
-        // ThreadManagementService.dispatch is the chokepoint for this command
-        // type's own enablement check, using the same command id and its
-        // receipt-replay exemption, so no separate assert runs here.
-        const dispatched = yield* threadManagement
-          .dispatch({
-            type: "delegated_task.request",
-            createdBy: "agent",
-            creationSource: "mcp",
-            commandId,
-            parentThreadId: scope.thread.threadId,
-            parentRunId: parentRun.id,
-            parentNodeId,
-            task: taskPrompt(delegateInput, { preinjectedRootContext }),
-            ...(delegateInput.title === undefined ? {} : { title: delegateInput.title }),
-            modelSelection: target.modelSelection,
-            runtimeMode,
-            interactionMode,
-            ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-            // Async delegations wake the parent on every child terminal; wait
-            // delegations deliver through the blocking tool call until `awaitTask`
-            // gives up the wait (timeout, cancelled call) and upgrades the wake.
-            completionWake: delegateInput.mode === "wait" ? "settled_only" : "always",
-          })
-          .pipe(
-            Effect.mapError((error) =>
-              error._tag === "ThreadManagementProviderInstanceDisabledError"
-                ? threadManagementFailure(error)
-                : failure(
-                    "orchestration_error",
-                    `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                  ),
-            ),
-          );
-        return { dispatched, capturedRoot, capturedBaseSha };
       });
+      const registeredDispatch = Option.isSome(store)
+        ? withTeamDelegatedTaskRegistration(store.value.scope, dispatchDelegatedTask)
+        : dispatchDelegatedTask;
       const {
         dispatched: result,
-        capturedRoot,
-        capturedBaseSha,
+        taskId,
+        childThreadId,
       } = delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation
         ? yield* Effect.acquireUseRelease(
             acquireLeafInspectorDispatchSlot(scope.thread.threadId),
             (acquired) =>
               acquired
-                ? dispatchDelegatedTask
+                ? registeredDispatch
                 : Effect.fail(
                     failure("invalid_request", leafInspectorLimitMessage(maxActiveLeafInspectors)),
                   ),
             (acquired) =>
               acquired ? releaseLeafInspectorDispatchSlot(scope.thread.threadId) : Effect.void,
           )
-        : yield* dispatchDelegatedTask;
-      const taskEvent = result.storedEvents.find(
-        (stored) =>
-          stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
-      );
-      if (taskEvent?.event.type !== "subagent.updated") {
-        return yield* failure(
-          "orchestration_error",
-          "Delegated task command did not produce a task projection.",
-        );
-      }
-      const taskId = taskEvent.event.payload.id;
-      const childThreadId = taskEvent.event.payload.childThreadId;
-      if (!isRetryOfAcceptedDelegation && capturedRoot !== undefined) {
-        const normalizedChecklistItemId = input.checklistItemId?.trim();
-        const normalizedOwnerRole = normalizeDelegatedOwnerRole(input.role);
-        const taskContext: TeamDelegatedTaskContext = {
-          taskId,
-          childThreadId,
-          ...(normalizedChecklistItemId !== undefined && normalizedChecklistItemId.length > 0
-            ? { checklistItemId: normalizedChecklistItemId }
-            : {}),
-          ...(normalizedOwnerRole !== undefined ? { ownerRole: normalizedOwnerRole } : {}),
-          baseSha: capturedBaseSha,
-          root: normalizeProjectPathForDispatch(capturedRoot),
-        };
-        delegatedTaskContextByTaskId.set(taskId, taskContext);
-        const store = yield* resolveTeamScopeOption(scope.thread.threadId);
-        if (Option.isSome(store)) {
-          yield* store.value
-            .provide(recordTeamDelegatedTaskContext(store.value.scope, taskContext))
-            .pipe(Effect.catchCause(() => Effect.void));
-        }
-      }
+        : yield* registeredDispatch;
       const childRunEvent = result.storedEvents.find(
         (stored) => stored.event.type === "run.created" && stored.event.threadId === childThreadId,
       );
@@ -4020,6 +4413,14 @@ const make = Effect.gen(function* () {
         "task_cancel",
       );
       const childThreadId = current.childThreadId;
+      const settleCancellation = Effect.gen(function* () {
+        const context = yield* loadDelegatedTaskContext(scope.thread.threadId, input.taskId);
+        if (context?.checklistItemId === undefined && context?.recordToScratchpad === undefined)
+          return;
+        const tasks = yield* loadTasks(scope.thread.threadId, [input.taskId]);
+        const task = tasks.find((candidate) => candidate.id === input.taskId);
+        if (task !== undefined) yield* settleProjectedTask(task);
+      });
       if (childThreadId === null) {
         // The task runs in a linked environment: its thread there is stopped through the link.
         const subagents = yield* loadTasks(scope.thread.threadId, [input.taskId]);
@@ -4035,7 +4436,9 @@ const make = Effect.gen(function* () {
             `Delegated task ${input.taskId} does not belong to thread ${scope.thread.threadId}.`,
           );
         }
-        return yield* remoteDelegation.cancel(scope, remoteTask, input);
+        const cancelled = yield* remoteDelegation.cancel(scope, remoteTask, input);
+        yield* settleCancellation;
+        return cancelled;
       }
       const key = yield* requestKey(input.clientRequestId);
       const parentProjection = yield* loadThreadRecords(scope.thread.threadId, []);
@@ -4196,6 +4599,7 @@ const make = Effect.gen(function* () {
         // The child can still run work for another turn, so it is stopped either way.
         yield* stopWithinLimit;
         const cancelled = yield* cancelOrphan;
+        if (cancelled) yield* settleCancellation;
         yield* disposeCompletionDelivery;
         yield* releaseChildThreadReservations(scope.thread.threadId, childThreadId);
         return {
@@ -4214,6 +4618,7 @@ const make = Effect.gen(function* () {
         )
       ) {
         if (yield* cancelOrphan) {
+          yield* settleCancellation;
           yield* releaseChildThreadReservations(scope.thread.threadId, childThreadId);
           return { taskId: input.taskId, status: "cancelled" };
         }
@@ -4223,6 +4628,7 @@ const make = Effect.gen(function* () {
         );
       }
       yield* stopWithinLimit;
+      yield* settleCancellation;
       yield* disposeCompletionDelivery.pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("orchestrator-mcp.cancel-task.delivery-dispose-failed", {

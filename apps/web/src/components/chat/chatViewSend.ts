@@ -38,11 +38,9 @@ import {
 } from "../../composerDraftStore";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@egresscode/shared/composerContextReferences";
 import {
+  formatAgentTeamLeadPrompt,
   resolveTeamSelectionsFromRoleAssignments,
   sanitizeModelSelectionOptions,
-  TEAM_LEAD_FOLLOWUP_INSTRUCTIONS,
-  TEAM_LEAD_INSTRUCTIONS,
-  TEAM_PLANNER_INSTRUCTIONS,
 } from "@egresscode/shared/agentTeamSend";
 import { createModelSelection } from "@egresscode/shared/model";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -552,54 +550,15 @@ export function buildAgentTeamSendPlan(input: {
     modelOptions: leadBase.options,
     promptInjectionState: getComposerPromptInjectionState(input.messageText),
   });
-  const rosterLine = (label: string | undefined, selection: ModelSelection, prompt?: string) => {
-    const provider = providerFor(selection.instanceId);
-    const who = label
-      ? `${label} (${provider?.displayName ?? selection.instanceId})`
-      : (provider?.displayName ?? selection.instanceId);
-    const availability =
-      provider?.enabled && provider.isAvailable && provider.status === "ready"
-        ? ""
-        : " (provider unavailable, report it instead of delegating to it)";
-    const brief = prompt ? ` Brief: ${prompt}` : "";
-    const optionsHint =
-      selection.options && selection.options.length > 0
-        ? `, options ${JSON.stringify(selection.options)}`
-        : "";
-    return `- ${who}: providerInstanceId "${selection.instanceId}", model "${selection.model}"${optionsHint}.${brief}${availability}`;
-  };
-  const coveredModels = new Set<string>();
-  const rosterLines: string[] = [];
-  for (const role of normalizedRoles) {
-    if (role.id === "orchestrator") continue;
-    const assigned = effectiveRoleAssignments.get(role.id);
-    if (!assigned) continue;
-    coveredModels.add(`${assigned.instanceId}\0${assigned.model}`);
-    rosterLines.push(rosterLine(role.label, sanitizeSelection(assigned), role.prompt));
-  }
-  for (const selection of input.selections) {
-    if (selection.instanceId === leadBase.instanceId && selection.model === leadBase.model) {
-      continue;
-    }
-    if (coveredModels.has(`${selection.instanceId}\0${selection.model}`)) continue;
-    rosterLines.push(rosterLine(undefined, sanitizeSelection(selection)));
-  }
-  const orchestratorRole = normalizedRoles.find((role) => role.id === "orchestrator");
-  const hasPlannerTeammate = normalizedRoles.some(
-    (role) =>
-      role.id !== "orchestrator" &&
-      (role.id === "planner" || role.label.toLowerCase().includes("planner")) &&
-      effectiveRoleAssignments.has(role.id),
-  );
-  const leadPrompt = [
-    orchestratorRole?.prompt,
-    input.isFollowUp ? TEAM_LEAD_FOLLOWUP_INSTRUCTIONS : TEAM_LEAD_INSTRUCTIONS,
-    !input.isFollowUp && hasPlannerTeammate ? TEAM_PLANNER_INSTRUCTIONS : null,
-    rosterLines.length > 0 ? `Teammates:\n${rosterLines.join("\n")}` : null,
-    input.isFollowUp ? "User follow-up request:" : "User request:",
-  ]
-    .filter((part) => part !== undefined && part !== null)
-    .join("\n\n");
+  const leadPrompt = formatAgentTeamLeadPrompt({
+    selections: input.selections,
+    roles: normalizedRoles,
+    roleAssignments: effectiveRoleAssignments,
+    leadSelection: leadBase,
+    providerFor,
+    sanitizeSelection,
+    isFollowUp: input.isFollowUp ?? false,
+  });
   return {
     selection: createModelSelection(
       leadBase.instanceId,

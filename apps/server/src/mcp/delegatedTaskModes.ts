@@ -1,5 +1,6 @@
 import {
   type AgentRole,
+  DEFAULT_AGENT_ROLES,
   type ModelSelection,
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskInput,
@@ -142,6 +143,8 @@ export const PREINJECTED_ROOT_CONTEXT_GUIDANCE = `Workspace context for the targ
 
 export interface DelegatedTaskPromptOptions {
   readonly preinjectedRootContext?: string | undefined;
+  readonly handoffContext?: string | undefined;
+  readonly roles?: ReadonlyArray<AgentRole> | undefined;
 }
 
 export function isLeafInspectorPrompt(prompt: string): boolean {
@@ -233,17 +236,50 @@ function formatPreinjectedContextBlock(options: DelegatedTaskPromptOptions | und
     : "";
 }
 
+export function formatHandoffContext(handoffContext: string): string {
+  return `<handoff_context chars="${handoffContext.length}">\n${handoffContext}\n</handoff_context>`;
+}
+
+function formatDelegatedPromptContext(options: DelegatedTaskPromptOptions | undefined): string {
+  const workspace = formatPreinjectedContextBlock(options);
+  return options?.handoffContext === undefined
+    ? workspace
+    : `${workspace}\n\n${formatHandoffContext(options.handoffContext)}`;
+}
+
+function resolveDelegatedRoleBrief(
+  role: string | undefined,
+  task: string,
+  options: DelegatedTaskPromptOptions | undefined,
+): string | undefined {
+  if (options?.roles === undefined || role === undefined || role === "general") {
+    return undefined;
+  }
+  const matched = findDelegatedRole(options.roles, role.toLowerCase());
+  const prompt = matched?.prompt?.trim();
+  if (!prompt) return undefined;
+  if (role === "inspector") {
+    const defaultInspectorPrompt = DEFAULT_AGENT_ROLES.find(
+      (candidate) => candidate.id === "inspector",
+    )?.prompt?.trim();
+    if (prompt === defaultInspectorPrompt) return undefined;
+  }
+  return task.includes(prompt) ? undefined : prompt;
+}
+
 export function leafInspectorTaskPrompt(
   task: string,
   options?: DelegatedTaskPromptOptions,
 ): string {
-  const contextBlock = formatPreinjectedContextBlock(options);
-  const preamble = contextBlock
+  const contextBlock = formatDelegatedPromptContext(options);
+  const preamble = options?.preinjectedRootContext?.trim()
     ? INSPECTOR_PREINJECTED_STANDING_PREAMBLE
     : INSPECTOR_STANDING_PREAMBLE;
+  const customBrief = resolveDelegatedRoleBrief("inspector", task, options);
+  const briefSection = customBrief === undefined ? "" : `\n\n${customBrief}`;
   return `${LEAF_INSPECTOR_PROMPT_MARKER}
 
-Act as the Inspector leaf sub-agent for this task.
+Act as the Inspector leaf sub-agent for this task.${briefSection}
 
 ${LEAF_INSPECTOR_TOOL_GUARDRAIL}
 
@@ -255,13 +291,16 @@ ${task}`;
 }
 
 function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): string {
+  const brief =
+    resolveDelegatedRoleBrief("planner", task, options) ??
+    'Plan in the read-only workspace. Use delegate_task with role: "inspector" for bounded local workspace surveys. Record the plan in ec_checklist and append findings to ec_scratchpad.';
   return `${PLANNER_PROMPT_MARKER}
 
 Act as the planner sub-agent for this task.
 
-Plan in the read-only workspace. Use delegate_task with role: "inspector" for bounded local workspace surveys. Record the plan in ec_checklist and append findings to ec_scratchpad.
+${brief}
 
-${STANDING_CHILD_PREAMBLE}${formatPreinjectedContextBlock(options)}
+${STANDING_CHILD_PREAMBLE}${formatDelegatedPromptContext(options)}
 
 ${task}`;
 }
@@ -273,8 +312,11 @@ export function taskPrompt(
 ): string {
   if (input.role === "inspector") return leafInspectorTaskPrompt(input.task, options);
   if (input.role === "planner") return plannerTaskPrompt(input.task, options);
-  const preinjectedBlock = formatPreinjectedContextBlock(options);
-  return input.role === undefined || input.role === "general"
-    ? `${STANDING_CHILD_PREAMBLE}${preinjectedBlock}\n\n${input.task}`
-    : `Act as the ${input.role} sub-agent for this task.\n\n${STANDING_CHILD_PREAMBLE}${preinjectedBlock}\n\n${input.task}`;
+  const preinjectedBlock = formatDelegatedPromptContext(options);
+  if (input.role === undefined || input.role === "general") {
+    return `${STANDING_CHILD_PREAMBLE}${preinjectedBlock}\n\n${input.task}`;
+  }
+  const roleBrief = resolveDelegatedRoleBrief(input.role, input.task, options);
+  const roleBriefSection = roleBrief === undefined ? "" : `${roleBrief}\n\n`;
+  return `Act as the ${input.role} sub-agent for this task.\n\n${roleBriefSection}${STANDING_CHILD_PREAMBLE}${preinjectedBlock}\n\n${input.task}`;
 }

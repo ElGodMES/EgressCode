@@ -569,20 +569,22 @@ describe("ServerSettings agentRoles across versions", () => {
 
   it("guides ec_ws_replace for editing roles while keeping Inspector and read-only roles free of writes", () => {
     const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
-    const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator");
     expect(coder?.prompt).toContain("ec_ws_replace");
-    expect(orchestrator?.prompt).toContain("ec_ws_replace");
-    expect(orchestrator?.prompt).toContain(
-      '`mode: "wait"` (`timeoutMs: 300000`, default `120000`)',
-    );
-    expect(orchestrator?.prompt).toContain("`waitTimedOut: true`");
     for (const readOnlyId of ["planner", "designer", "reviewer", "inspector"] as const) {
       const role = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === readOnlyId);
       expect(role?.prompt).not.toContain("ec_ws_replace");
     }
+  });
+
+  it("migrates the previous orchestrator default to the short Settings summary and preserves custom prompts", () => {
+    const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator");
+    expect(orchestrator?.prompt).toContain(
+      "Orchestrator leading an agent team across workspace roots",
+    );
+    expect(orchestrator?.prompt?.length).toBeLessThan(200);
 
     const previousOrchestratorPrompt =
-      "Orchestrator leading an agent team across workspace roots. Route read-only codebase exploration and surveys to Inspector via `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` (bounded reads only: no whole files, no LSP, no writes). Before the first delegate for a root, call `ec_lesson_read` (or `ec_lesson_search` for targeted lookups) and read that root's AGENTS.md; name the absolute root, AGENTS.md path, and matching `.agents/skills` path in each delegate brief. For small single-line fixes you apply yourself, prefer `ec_ws_replace` over shell scripts or whole-file rewrites. After a recurring user correction, failed approach, or review finding, call `ec_lesson_add` on that root; a clean success writes no lesson. Before any build or release in a folder, call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Give each delegate a self-contained brief with target root and verification criteria, have Reviewer verify changes, and drive every `ec_checklist` item to completion before declaring the task done.";
+      'Orchestrator leading an agent team across workspace roots. Route read-only codebase exploration and surveys to Inspector via `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` (bounded reads only: no whole files, no LSP, no writes). Before the first delegate for a root, call `ec_lesson_read` (or `ec_lesson_search` for targeted lookups) and read that root\'s AGENTS.md; name the absolute root, AGENTS.md path, and matching `.agents/skills` path in each delegate brief. For small single-line fixes you apply yourself, prefer `ec_ws_replace` over shell scripts or whole-file rewrites. Prefer `delegate_task` `mode: "wait"` (`timeoutMs: 300000`, default `120000`) when a single sequential teammate (Inspector, Planner, single Coder, Reviewer) blocks the next step so its result returns in the same turn without a wakeup reload; use `mode: "async"` when running multiple teammates in parallel (Inspector + Designer, parallel Coders) or continuing independent parent work, and if `mode: "wait"` returns `waitTimedOut: true` (`status: "running"`), end your turn and let completion wake the thread (never poll `task_status`). After a recurring user correction, failed approach, or review finding, call `ec_lesson_add` on that root; a clean success writes no lesson. Before any build or release in a folder, call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Give each delegate a self-contained brief with target root and verification criteria, have Reviewer verify changes, and drive every `ec_checklist` item to completion before declaring the task done.';
     const customOrchestratorPrompt = "Custom Orchestrator brief that must not be overwritten.";
     expect(
       normalizeAgentRoles([

@@ -147,6 +147,41 @@ describe("orchestrator MCP contracts", () => {
     expect(decodedLegacy.receipt).toBeUndefined();
   });
 
+  it("decodes delegated scratchpad recording and validates its bounds", () => {
+    const task = "Review the changes.";
+    const recordToScratchpad = { heading: "h".repeat(160), author: "a".repeat(64) };
+    expect(decodeUnknownDelegateTaskInput({ task, recordToScratchpad })).toMatchObject({
+      recordToScratchpad,
+    });
+    expect(
+      decodeUnknownDelegateTaskInput({ task, recordToScratchpad: { heading: "Review" } }),
+    ).toMatchObject({ recordToScratchpad: { heading: "Review" } });
+    for (const invalid of [
+      { heading: "" },
+      { heading: "h".repeat(161) },
+      { heading: "Review", author: "" },
+      { heading: "Review", author: "a".repeat(65) },
+    ]) {
+      expect(() => decodeUnknownDelegateTaskInput({ task, recordToScratchpad: invalid })).toThrow();
+    }
+  });
+
+  it("decodes one to eight sibling task ids, including long encoded ids", () => {
+    const task = "Continue the implementation.";
+    const encodedId =
+      "node:delegated-task:command%3Amcp%3A66873745-c667-4010-8ffb-749bc2421e4d%3Adelegate-task%3Aphase-a-inspector-workspace-survey%3Acontracts-and-prompts-1";
+    const handoffTaskIds = [
+      encodedId,
+      ...Array.from({ length: 7 }, (_, index) => `node-task-${index}`),
+    ];
+    expect(decodeUnknownDelegateTaskInput({ task, handoffTaskIds })).toMatchObject({
+      handoffTaskIds,
+    });
+    for (const invalid of [[], [""], [...handoffTaskIds, "node-task-extra"]]) {
+      expect(() => decodeUnknownDelegateTaskInput({ task, handoffTaskIds: invalid })).toThrow();
+    }
+  });
+
   it("decodes a running-task next written by another version", () => {
     const next = "Completion wakes this thread, so end your turn. Do not wait on it or poll it.";
     expect(
