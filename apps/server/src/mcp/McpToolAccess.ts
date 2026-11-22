@@ -425,6 +425,7 @@ const inspectorTools = new Set([
   "ec_ws_symbols",
   "ec_ws_read",
   "ec_ws_recent",
+  "ec_diff",
   "ec_lesson_read",
   "ec_lesson_search",
   "ec_project_list",

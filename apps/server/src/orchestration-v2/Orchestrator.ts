@@ -149,6 +149,10 @@ import {
   isBufferedProviderNotification,
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
+import {
+  INITIAL_SUBAGENT_TOKEN_BUDGET_STATE,
+  makeSubagentTokenBudgetGuard,
+} from "./SubagentTokenBudgetGuard.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import {
   decideGuestMessageSend,
@@ -9755,6 +9759,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
+        ...(command.resumedFromTaskId === undefined
+          ? {}
+          : { resumedFromTaskId: command.resumedFromTaskId }),
+        ...(command.tokenBudget === undefined
+          ? {}
+          : {
+              tokenBudget: command.tokenBudget,
+              tokenBudgetState: INITIAL_SUBAGENT_TOKEN_BUDGET_STATE,
+            }),
         status: "running",
         result: null,
         startedAt: now,
@@ -17091,6 +17104,71 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             Effect.logWarning("Failed to deliver deferred steering", { cause }),
           ),
           (effect, stored) => threadReactions.run(stored.event.threadId, effect),
+        ),
+      ),
+      Effect.forkScoped,
+    );
+
+  const subagentTokenBudgetGuard = makeSubagentTokenBudgetGuard({
+    appOwnedSubagentParentThreadId,
+    withParentLock: (parentThreadId, effect) => threadDispatch.withLock(parentThreadId, effect),
+    loadParentSubagents: (parentThreadId, childThreadId) =>
+      projectionStore
+        .getThreadRecords(parentThreadId, ["subagents"], {
+          subagentChildThreadIds: [childThreadId],
+        })
+        .pipe(Effect.map((records) => records.subagents)),
+    loadChildTokenRecords: (childThreadId) =>
+      projectionStore.getThreadRecords(childThreadId, [
+        "runs",
+        "messages",
+        "attempts",
+        "providerTurns",
+      ]),
+    writeSubagentUpdated: (parentThreadId, updatedTask, now) =>
+      writeSystemEvents([
+        {
+          type: "subagent.updated",
+          threadId: parentThreadId,
+          ...(updatedTask.runId === null ? {} : { runId: updatedTask.runId }),
+          nodeId: updatedTask.id,
+          driver: updatedTask.driver,
+          providerInstanceId: updatedTask.providerInstanceId,
+          occurredAt: now,
+          payload: updatedTask,
+        },
+      ]),
+    interruptChild: ({ commandId, childThreadId, reason }) =>
+      dispatchWithReceipt({
+        type: "thread.stop",
+        commandId,
+        threadId: childThreadId,
+        stopDelegatedTasks: true,
+        reason,
+      }).pipe(Effect.asVoid),
+  });
+
+  yield* eventSink
+    .stream({ afterSequence: terminalEventsAfterSequence, eventType: "provider-turn.updated" })
+    .pipe(
+      Stream.filter(
+        (stored) =>
+          stored.event.type === "provider-turn.updated" &&
+          (stored.event.payload.tokenUsage !== undefined ||
+            stored.event.payload.turnTokenUsage !== undefined),
+      ),
+      Stream.runForEach((stored) =>
+        threadReactions.run(
+          stored.event.threadId,
+          subagentTokenBudgetGuard.handleProviderTurnUpdated(stored).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to evaluate subagent token budget", {
+                threadId: stored.event.threadId,
+                sequence: stored.sequence,
+                cause,
+              }),
+            ),
+          ),
         ),
       ),
       Effect.forkScoped,

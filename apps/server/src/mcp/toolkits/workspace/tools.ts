@@ -255,4 +255,39 @@ export const WorkspaceToolkit = Toolkit.make(
     },
     success: Schema.String,
   }),
+  workspaceTool("ec_diff", {
+    title: "Show workspace git diff",
+    description:
+      "Workspace git diff (working tree, staged, or baseRef). Paginates via cursor/maxLines. Read-only.",
+    parameters: {
+      root: WorkspaceRoot,
+      paths: Schema.optional(
+        Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)))
+          .check(Schema.isMaxLength(200))
+          .annotate({ description: "Relative paths (max 200)." }),
+      ),
+      baseRef: Schema.optional(
+        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)).annotate({
+          description: "Base git ref/SHA (not with staged).",
+        }),
+      ),
+      baseSha: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
+      staged: Schema.optional(Schema.Boolean.annotate({ description: "Staged changes only." })),
+      statOnly: Schema.optional(
+        Schema.Boolean.annotate({ description: "Show --stat summary only." }),
+      ),
+      cursor: Schema.optional(
+        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)).annotate({
+          description: "Pagination cursor (next_cursor).",
+        }),
+      ),
+      maxLines: Schema.optional(
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(1),
+          Schema.isLessThanOrEqualTo(500),
+        ).annotate({ description: "Max lines (default 200, max 500)." }),
+      ),
+    },
+    success: Schema.String,
+  }).annotate(UnadvertisedAliases, new Set(["baseSha"])),
 );

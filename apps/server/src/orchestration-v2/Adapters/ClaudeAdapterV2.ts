@@ -2483,6 +2483,7 @@ export const CLAUDE_READ_ONLY_EC_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__t3-code__ec_ws_symbols",
   "mcp__t3-code__ec_ws_read",
   "mcp__t3-code__ec_ws_recent",
+  "mcp__t3-code__ec_diff",
   "mcp__t3-code__send_to_user",
 ];
 

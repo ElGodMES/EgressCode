@@ -186,12 +186,23 @@ it.effect(
 
       expect(exposure.isListed("s-planner", "tool_search", "planner")).toBe(true);
       expect(exposure.isListed("s-planner", "pull_request_read", "planner")).toBe(false);
+      expect(exposure.isListed("s-planner", "ec_diff", "planner")).toBe(false);
+      expect(exposure.isListed("s-planner", "ec_verify", "planner")).toBe(false);
       expect(exposure.isListed("s-reviewer", "tool_search", "reviewer")).toBe(true);
+      expect(exposure.isListed("s-reviewer", "ec_diff", "reviewer")).toBe(true);
       expect(exposure.isListed("s-reviewer", "ec_verify_diff", "reviewer")).toBe(true);
+      expect(exposure.isListed("s-reviewer", "ec_verify", "reviewer")).toBe(false);
       expect(exposure.isListed("s-reviewer", "pull_request_read", "reviewer")).toBe(false);
       expect(exposure.isListed("s-inspector", "tool_search", "inspector")).toBe(false);
+      expect(exposure.isListed("s-inspector", "ec_diff", "inspector")).toBe(false);
+      expect(exposure.isListed("s-inspector", "ec_verify", "inspector")).toBe(false);
+      expect(exposure.isListed("s-coder", "ec_diff", "coder")).toBe(true);
+      expect(exposure.isListed("s-coder", "ec_verify", "coder")).toBe(true);
 
-      yield* exposure.search("s-planner", "pull_request_read component_workbench preview_open");
+      yield* exposure.search(
+        "s-planner",
+        "pull_request_read component_workbench preview_open ec_diff ec_verify",
+      );
       expect(listChanges).toBe(1);
       expect(
         McpToolAccess.isToolListedForDelegatedRole("planner", "pull_request_read") &&
@@ -202,16 +213,27 @@ it.effect(
           exposure.isListed("s-planner", "component_workbench", "planner"),
       ).toBe(true);
       expect(
+        McpToolAccess.isToolListedForDelegatedRole("planner", "ec_diff") &&
+          exposure.isListed("s-planner", "ec_diff", "planner"),
+      ).toBe(true);
+      expect(
+        McpToolAccess.isToolListedForDelegatedRole("planner", "ec_verify") &&
+          exposure.isListed("s-planner", "ec_verify", "planner"),
+      ).toBe(false);
+      expect(
         McpToolAccess.isToolListedForDelegatedRole("planner", "preview_open") &&
           exposure.isListed("s-planner", "preview_open", "planner"),
       ).toBe(false);
 
-      yield* exposure.search("s-reviewer", "pull_request_read ci_logs preview_open");
+      yield* exposure.search("s-reviewer", "pull_request_read ci_logs preview_open ec_verify");
       expect(exposure.isListed("s-reviewer", "pull_request_read", "reviewer")).toBe(true);
       expect(exposure.isListed("s-reviewer", "ci_logs", "reviewer")).toBe(true);
       expect(exposure.isListed("s-reviewer", "preview_open", "reviewer")).toBe(true);
+      expect(exposure.isListed("s-reviewer", "ec_verify", "reviewer")).toBe(true);
 
-      yield* exposure.search("s-inspector", "pull_request_read");
+      yield* exposure.search("s-inspector", "pull_request_read ec_diff ec_verify");
       expect(exposure.isListed("s-inspector", "pull_request_read", "inspector")).toBe(false);
+      expect(exposure.isListed("s-inspector", "ec_diff", "inspector")).toBe(false);
+      expect(exposure.isListed("s-inspector", "ec_verify", "inspector")).toBe(false);
     }).pipe(Effect.provide(layerAdvertisedTools)),
 );

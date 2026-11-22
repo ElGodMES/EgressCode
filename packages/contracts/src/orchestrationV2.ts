@@ -57,7 +57,7 @@ import {
   OrchestrationGetTurnDiffResult,
 } from "./checkpointDiff.ts";
 import { ModelSelection } from "./modelSelection.ts";
-import { AgentRoleAssignments, AgentRolesSetting } from "./settings.ts";
+import { AgentRoleAssignments, AgentRolesSetting, SubagentTokenBudget } from "./settings.ts";
 import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
 import {
   ThreadLinkedPullRequest,
@@ -931,6 +931,14 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
+export const OrchestrationV2SubagentTokenBudgetState = Schema.Struct({
+  usedTokens: NonNegativeInt,
+  softWarningIssued: Schema.Boolean,
+  hardLimitTriggered: Schema.Boolean,
+});
+export type OrchestrationV2SubagentTokenBudgetState =
+  typeof OrchestrationV2SubagentTokenBudgetState.Type;
+
 export const OrchestrationV2Subagent = Schema.Struct({
   id: NodeId,
   threadId: ThreadId,
@@ -953,6 +961,9 @@ export const OrchestrationV2Subagent = Schema.Struct({
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   // The run whose unfinished task was cancelled, committed with its Stop.
   cancelledRunId: Schema.optional(RunId),
+  resumedFromTaskId: Schema.optional(NodeId),
+  tokenBudget: Schema.optional(SubagentTokenBudget),
+  tokenBudgetState: Schema.optional(OrchestrationV2SubagentTokenBudgetState),
   status: Schema.Literals([
     "idle",
     "pending",
@@ -3595,6 +3606,8 @@ export const OrchestrationV2Command = Schema.Union([
     workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
     // Defaults to settled_only; fire-and-forget wakes require always.
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
+    resumedFromTaskId: Schema.optional(NodeId),
+    tokenBudget: Schema.optional(SubagentTokenBudget),
     createdAt: Schema.optional(Schema.DateTimeUtc),
   }),
   Schema.Struct({

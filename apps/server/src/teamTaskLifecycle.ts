@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import {
   delegatedTaskTerminalStatus,
   readTeamDelegatedTaskContext,
+  releaseTeamReservationsByOwner,
   settleTeamDelegatedTask,
   withTeamDelegatedTaskRegistration,
   type TeamScratchpadScope,
@@ -62,7 +63,7 @@ export function taskResultTransfer(
 
 export const settleProjectedTeamDelegatedTask = Effect.fn(
   "TeamTaskLifecycle.settleProjectedTeamDelegatedTask",
-)(function* <E, R>(
+)(function* <E = never, R = never>(
   scope: TeamScratchpadScope,
   task: OrchestrationV2Subagent,
   loadChild:
@@ -72,6 +73,11 @@ export const settleProjectedTeamDelegatedTask = Effect.fn(
 ) {
   const terminalStatus = delegatedTaskTerminalStatus(task.status);
   if (task.origin !== "app_owned" || terminalStatus === undefined) return;
+  if (task.childThreadId !== null) {
+    yield* releaseTeamReservationsByOwner(scope, task.childThreadId).pipe(
+      Effect.catchCause(() => Effect.void),
+    );
+  }
   const context = yield* withTeamDelegatedTaskRegistration(
     scope,
     readTeamDelegatedTaskContext(scope, task.id),

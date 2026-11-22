@@ -8,6 +8,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import {
+  buildOrchestratorToolSignaturesSection,
   createDelegatedRootContextLoader,
   DELEGATED_ROOT_AGENTS_MAX_BYTES,
   DELEGATED_ROOT_CONTEXT_MAX_BYTES,
@@ -15,6 +16,7 @@ import {
   DELEGATED_ROOT_LESSONS_MAX_ENTRIES,
   DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES,
   DELEGATED_ROOT_TRUNCATION_MARKER,
+  ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
   resolveWorkspaceTargetRoot,
   utf8ByteLength,
 } from "./delegatedRootContext.ts";
@@ -666,6 +668,77 @@ describe("delegatedRootContext", () => {
             .pipe(Effect.provide(layer));
           expect(afterMtimeUpdate).toContain("[b2] Revised lesson on FooService.ts.");
           expect(afterMtimeUpdate).not.toContain("[a1]");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "injects compact eccode tool signatures for orchestrator Turn 1 only and stays within the 10 KiB cap",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-orch-sigs-" });
+          const skillsDir = path.join(root, ".agents", "skills", "browser-preview");
+          yield* fs.makeDirectory(skillsDir, { recursive: true });
+          const largeAgents = Array.from(
+            { length: 220 },
+            (_, idx) => `Rule ${String(idx + 1).padStart(3, "0")}: Keep orchestration pure.`,
+          ).join("\n");
+          yield* fs.writeFileString(path.join(root, "AGENTS.md"), `${largeAgents}\n`);
+          const largeLessons = Array.from(
+            { length: 24 },
+            (_, idx) =>
+              `- [orch${String(idx + 1).padStart(2, "0")}] Orchestrator invariant ${idx + 1} for apps/server/src/mcp/delegatedRootContext.ts.`,
+          ).join("\n");
+          yield* fs.writeFileString(path.join(root, ".agents", "lessons.md"), `${largeLessons}\n`);
+          yield* fs.writeFileString(
+            path.join(skillsDir, "SKILL.md"),
+            "---\nname: browser-preview\ndescription: Browser verification workflow.\n---\nStep 1.\n",
+          );
+
+          const loader = createDelegatedRootContextLoader();
+          const orchestrator = yield* loader.load({
+            root,
+            task: "Coordinate apps/server/src/mcp/delegatedRootContext.ts",
+            role: "orchestrator",
+          });
+          expect(orchestrator).toBeDefined();
+          expect(utf8ByteLength(orchestrator!)).toBeLessThanOrEqual(
+            DELEGATED_ROOT_CONTEXT_MAX_BYTES,
+          );
+          const expectedSignatures = buildOrchestratorToolSignaturesSection();
+          expect(orchestrator).toContain(expectedSignatures);
+          for (const toolName of ORCHESTRATOR_PREINJECTED_TOOL_NAMES) {
+            expect(orchestrator).toContain(`- \`${toolName}(`);
+          }
+          expect(orchestrator).toContain("delegate_task(task:string,");
+          expect(orchestrator).toContain("clientRequestId?:string");
+          expect(orchestrator).toContain(
+            'ec_verify(mode:"test"|"typecheck"|"lint"|"check_changed",',
+          );
+          const ecDiffLine = orchestrator!
+            .split("\n")
+            .find((line) => line.startsWith("- `ec_diff("));
+          expect(ecDiffLine).toBeDefined();
+          expect(ecDiffLine).toContain("baseRef?:string");
+          expect(ecDiffLine).not.toContain("baseSha");
+
+          const coder = yield* loader.load({
+            root,
+            task: "Act as the implementation sub-agent for this task.\nUpdate delegatedRootContext.ts",
+            role: "coder",
+          });
+          expect(coder).toBeDefined();
+          expect(coder).not.toContain("### eccode Tool Signatures");
+
+          const inspector = yield* loader.load({
+            root,
+            task: "[[egresscode:leaf-inspector:v1]]\nInspect delegatedRootContext.ts",
+          });
+          expect(inspector).toBeDefined();
+          expect(inspector).not.toContain("### eccode Tool Signatures");
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

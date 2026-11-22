@@ -7,9 +7,11 @@ import {
   type OrchestrationV2Subagent,
   type OrchestratorMcpTaskRole,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ReviewVerificationError,
   type ReviewVerifyDiffInput,
+  type ScopedVerifyInput,
   ThreadId,
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
@@ -22,6 +24,8 @@ import * as Stream from "effect/Stream";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ReviewVerificationService from "../../../review/ReviewVerificationService.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
+import { ACP_INLINE_CAP_BYTES } from "../../acpCallers.ts";
 import { taskPrompt } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -62,17 +66,30 @@ const shellFor = (threadId: ThreadId) => {
   };
 };
 
-const scopeFor = (threadId: ThreadId): McpInvocationContext.McpInvocationScope => ({
+const scopeFor = (
+  threadId: ThreadId,
+  providerInstanceId: ProviderInstanceId = ProviderInstanceId.make("codex"),
+): McpInvocationContext.McpInvocationScope => ({
   environmentId: EnvironmentId.make("environment"),
   requestNamespace: `provider:${threadId}`,
   thread: {
     threadId,
     providerSessionId: `provider:${threadId}`,
-    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerInstanceId,
   },
   client: undefined,
   capabilities: new Set(["orchestration"]),
   issuedAt: 0,
+});
+
+const mockSettings = ServerSettings.ServerSettingsService.layerTest({
+  providerInstances: {
+    [ProviderInstanceId.make("devin")]: {
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Devin",
+      enabled: true,
+    },
+  },
 });
 
 const mockThreadManagement = Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -131,6 +148,7 @@ it.effect.each([
         McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
         mockThreadManagement,
         mockProject,
+        mockSettings,
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.mock(ReviewVerificationService.ReviewVerificationService)({
@@ -200,6 +218,7 @@ it.effect("ec_verify_diff maps ReviewVerificationError into OrchestratorMcpFailu
       McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
       mockThreadManagement,
       mockProject,
+      mockSettings,
       NodeServices.layer,
       NodeCrypto.layer,
       Layer.mock(ReviewVerificationService.ReviewVerificationService)({
@@ -274,6 +293,7 @@ it.effect.each([
           Effect.succeed(idleThreadProjection({ ...shellFor(threadId), ...shellOverrides })),
       }),
       mockProject,
+      mockSettings,
       NodeServices.layer,
       NodeCrypto.layer,
       Layer.mock(ReviewVerificationService.ReviewVerificationService)({
@@ -327,6 +347,7 @@ it.effect("ec_verify_diff enforces thread-bound workspace containment for explic
       McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
       mockThreadManagement,
       mockProject,
+      mockSettings,
       NodeServices.layer,
       NodeCrypto.layer,
       Layer.mock(ReviewVerificationService.ReviewVerificationService)({
@@ -376,5 +397,275 @@ it.effect("ec_verify_diff enforces thread-bound workspace containment for explic
     expect(Result.isSuccess(allowed)).toBe(true);
     expect(seen).toHaveLength(1);
     expect(seen[0]?.cwd).toMatch(/verify-repo[\\/]apps[\\/]server$/);
+  }),
+);
+
+it.effect.each([
+  [orchestratorThreadId, true],
+  [coderThreadId, true],
+  [designerThreadId, true],
+  [reviewerThreadId, true],
+  [plannerThreadId, false],
+  [inspectorThreadId, false],
+] as const)(
+  "ec_verify role gate for %s allows=%s and defaults cwd to thread workspaceRoot",
+  ([callerThreadId, allowed]) =>
+    Effect.gen(function* () {
+      const seen: Array<ScopedVerifyInput> = [];
+      const layer = Layer.mergeAll(
+        McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+        mockThreadManagement,
+        mockProject,
+        mockSettings,
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+          verify: (input) =>
+            Effect.sync(() => {
+              seen.push(input);
+              return {
+                passed: true,
+                exitCode: 0,
+                durationMs: 12,
+                command: "vp test run apps/server/src/ws.test.ts",
+                counts: { total: 1, passed: 1, failed: 0, skipped: 0, errors: 0, warnings: 0 },
+                failures: [],
+                truncated: false,
+              };
+            }),
+        }),
+      );
+
+      const outcome = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify", {
+            mode: "test",
+            files: [TrimmedNonEmptyString.make("apps/server/src/ws.test.ts")],
+            testName: TrimmedNonEmptyString.make("handles ping"),
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(callerThreadId)),
+      );
+
+      if (!allowed) {
+        expect(Result.isFailure(outcome)).toBe(true);
+        if (Result.isFailure(outcome)) {
+          expect(outcome.failure).toMatchObject({ code: "capability_denied" });
+        }
+        expect(seen).toHaveLength(0);
+      } else {
+        expect(Result.isSuccess(outcome)).toBe(true);
+        if (Result.isSuccess(outcome)) {
+          expect(seen).toHaveLength(1);
+          expect(seen[0]).toMatchObject({
+            mode: "test",
+            cwd: "/workspace/verify-repo",
+            files: ["apps/server/src/ws.test.ts"],
+            testName: "handles ping",
+          });
+          expect(seen[0]?.maxBytes).toBeUndefined();
+          expect(outcome.success.result).toMatchObject({ passed: true, exitCode: 0 });
+        }
+      }
+    }),
+);
+
+it.effect("ec_verify applies ACP_INLINE_CAP_BYTES for ACP callers and maps errors", () =>
+  Effect.gen(function* () {
+    const seen: Array<ScopedVerifyInput> = [];
+
+    const runWith = (
+      providerInstanceId: ProviderInstanceId,
+      params: { readonly mode: "lint"; readonly cursor?: typeof TrimmedNonEmptyString.Type },
+    ) => {
+      const layer = Layer.mergeAll(
+        McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (threadId) =>
+            Effect.succeed({ ...shellFor(threadId), providerInstanceId }),
+          getThreadRecords: (threadId, _fields, filter) =>
+            Effect.succeed({
+              ...idleThreadProjection({ ...shellFor(threadId), providerInstanceId }),
+              subagents:
+                threadId === orchestratorThreadId
+                  ? delegatedRoles.flatMap(({ childThreadId, role }, index) =>
+                      filter?.subagentChildThreadIds?.includes(childThreadId)
+                        ? [
+                            {
+                              id: NodeId.make(`task-${index}`),
+                              threadId: orchestratorThreadId,
+                              childThreadId,
+                              origin: "app_owned",
+                              prompt: taskPrompt({ role, task: "Verify changes." }),
+                            } as OrchestrationV2Subagent,
+                          ]
+                        : [],
+                    )
+                  : [],
+            }),
+        }),
+        mockProject,
+        mockSettings,
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+          verify: (input) =>
+            input.cursor === "bad"
+              ? Effect.fail(
+                  new ReviewVerificationError({
+                    operation: "ReviewVerificationService.verify.invalidInput",
+                    detail: 'Invalid pagination cursor "bad".',
+                  }),
+                )
+              : Effect.sync(() => {
+                  seen.push(input);
+                  return {
+                    passed: true,
+                    exitCode: 0,
+                    durationMs: 5,
+                    command: "vp lint --format json",
+                    counts: { total: 0, passed: 0, failed: 0, skipped: 0, errors: 0, warnings: 0 },
+                    failures: [],
+                    truncated: false,
+                  };
+                }),
+        }),
+      );
+      return Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify", params)
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(coderThreadId, providerInstanceId),
+        ),
+      );
+    };
+
+    const acpDirect = yield* runWith(ProviderInstanceId.make("antigravity"), { mode: "lint" });
+    const acpConfigured = yield* runWith(ProviderInstanceId.make("devin"), { mode: "lint" });
+    const invalid = yield* runWith(ProviderInstanceId.make("codex"), {
+      mode: "lint",
+      cursor: TrimmedNonEmptyString.make("bad"),
+    });
+
+    expect(Result.isSuccess(acpDirect)).toBe(true);
+    expect(Result.isSuccess(acpConfigured)).toBe(true);
+    expect(seen).toHaveLength(2);
+    expect(seen[0]?.maxBytes).toBe(ACP_INLINE_CAP_BYTES);
+    expect(seen[1]?.maxBytes).toBe(ACP_INLINE_CAP_BYTES);
+    expect(Result.isFailure(invalid)).toBe(true);
+    if (Result.isFailure(invalid)) {
+      expect(invalid.failure).toMatchObject({
+        code: "invalid_request",
+        message: 'Invalid pagination cursor "bad".',
+      });
+    }
+  }),
+);
+
+it.effect("ec_verify enforces full-access mode and workspace cwd containment", () =>
+  Effect.gen(function* () {
+    const seen: Array<ScopedVerifyInput> = [];
+    const baseLayer = Layer.mergeAll(
+      McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+      mockThreadManagement,
+      mockProject,
+      mockSettings,
+      NodeServices.layer,
+      NodeCrypto.layer,
+      Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+        verify: (input) =>
+          Effect.sync(() => {
+            seen.push(input);
+            return {
+              passed: true,
+              exitCode: 0,
+              durationMs: 1,
+              command: "vp run typecheck",
+              counts: { total: 0, passed: 0, failed: 0, skipped: 0, errors: 0, warnings: 0 },
+              failures: [],
+              truncated: false,
+            };
+          }),
+      }),
+    );
+
+    const escaped = yield* Effect.gen(function* () {
+      const built = yield* ReviewToolkit;
+      return yield* built
+        .handle("ec_verify", {
+          mode: "typecheck",
+          cwd: TrimmedNonEmptyString.make("../outside"),
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.run(Sink.last()),
+          Effect.flatMap(Effect.fromOption),
+          Effect.result,
+        );
+    }).pipe(
+      Effect.provide(baseLayer),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(coderThreadId)),
+    );
+    expect(Result.isFailure(escaped)).toBe(true);
+    if (Result.isFailure(escaped)) {
+      expect(escaped.failure).toMatchObject({ code: "capability_denied" });
+    }
+
+    const planLayer = Layer.mergeAll(
+      McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: (threadId) =>
+          Effect.succeed({ ...shellFor(threadId), interactionMode: "plan" as const }),
+        getThreadRecords: (threadId) =>
+          Effect.succeed(
+            idleThreadProjection({ ...shellFor(threadId), interactionMode: "plan" as const }),
+          ),
+      }),
+      mockProject,
+      mockSettings,
+      NodeServices.layer,
+      NodeCrypto.layer,
+      Layer.mock(ReviewVerificationService.ReviewVerificationService)({}),
+    );
+    const planDenied = yield* Effect.gen(function* () {
+      const built = yield* ReviewToolkit;
+      return yield* built
+        .handle("ec_verify", { mode: "typecheck" })
+        .pipe(
+          Stream.unwrap,
+          Stream.run(Sink.last()),
+          Effect.flatMap(Effect.fromOption),
+          Effect.result,
+        );
+    }).pipe(
+      Effect.provide(planLayer),
+      Effect.provideService(
+        McpInvocationContext.McpInvocationContext,
+        scopeFor(orchestratorThreadId),
+      ),
+    );
+    expect(Result.isFailure(planDenied)).toBe(true);
+    if (Result.isFailure(planDenied)) {
+      expect(planDenied.failure).toMatchObject({ code: "capability_denied" });
+    }
+    expect(seen).toHaveLength(0);
   }),
 );

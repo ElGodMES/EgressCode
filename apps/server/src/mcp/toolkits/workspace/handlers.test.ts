@@ -16,6 +16,7 @@ import {
   ThreadId,
   VcsProcessSpawnError,
 } from "@egresscode/contracts";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -3833,6 +3834,456 @@ it.effect(
           expect(uncapped.split("\n")[0]).toBe("45/45 hits");
           expect(extractHitBodies(uncapped)).toHaveLength(45);
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_diff is registered read-only with baseSha unadvertised alias", () =>
+  Effect.sync(() => {
+    const tool = WorkspaceToolkit.tools.ec_diff;
+    expect(Context.get(tool.annotations, Tool.Readonly)).toBe(true);
+    expect(Context.get(tool.annotations, Tool.Destructive)).toBe(false);
+    expect(Context.get(tool.annotations, Tool.Idempotent)).toBe(true);
+    const schema = advertisedJsonSchema(tool) as {
+      readonly properties: Record<string, unknown>;
+    };
+    expect(schema.properties).toHaveProperty("root");
+    expect(schema.properties).toHaveProperty("paths");
+    expect(schema.properties).toHaveProperty("baseRef");
+    expect(schema.properties).toHaveProperty("staged");
+    expect(schema.properties).toHaveProperty("statOnly");
+    expect(schema.properties).toHaveProperty("cursor");
+    expect(schema.properties).toHaveProperty("maxLines");
+    expect(schema.properties).not.toHaveProperty("baseSha");
+  }),
+);
+
+it.effect(
+  "ec_diff runs git diff via VcsProcess across working, staged, baseRef/baseSha, statOnly, paths, and error states",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-diff-" });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "app.ts"),
+          "export const v = 1;\n",
+        );
+
+        const calls: Array<VcsProcess.VcsProcessInput> = [];
+        const layer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot,
+          vcsRun: (input) => {
+            calls.push(input);
+            if (input.args.includes("missing-ref")) {
+              return Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(128),
+                stdout: "",
+                stderr: "fatal: ambiguous argument 'missing-ref': unknown revision",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              });
+            }
+            if (input.args.includes("--stat")) {
+              return Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: " src/app.ts | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              });
+            }
+            return Effect.succeed({
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: [
+                "diff --git a/src/app.ts b/src/app.ts",
+                "@@ -1 +1 @@",
+                "-export const v = 1;",
+                "+export const v = 2;",
+                "",
+              ].join("\n"),
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const working = expectText(yield* call("ec_diff", {}));
+          expect(working).toBe(
+            [
+              "diff L1-4/4 (working)",
+              "diff --git a/src/app.ts b/src/app.ts",
+              "@@ -1 +1 @@",
+              "-export const v = 1;",
+              "+export const v = 2;",
+            ].join("\n"),
+          );
+          expect(calls.at(-1)?.command).toBe("git");
+          expect(calls.at(-1)?.args).toEqual([
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "color.ui=never",
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--",
+          ]);
+
+          const stagedStat = expectText(
+            yield* call("ec_diff", {
+              staged: true,
+              statOnly: true,
+              paths: ["src/app.ts", "src/deleted.ts", "./src/app.ts"],
+            }),
+          );
+          expect(stagedStat.split("\n")[0]).toBe("diff L1-2/2 (staged, stat)");
+          expect(stagedStat).toContain("1 file changed");
+          expect(calls.at(-1)?.args).toEqual([
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "color.ui=never",
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--stat",
+            "--cached",
+            "--",
+            "src/app.ts",
+            "src/deleted.ts",
+          ]);
+
+          const byBaseRef = expectText(yield* call("ec_diff", { baseRef: "HEAD~1" }));
+          expect(byBaseRef.split("\n")[0]).toBe("diff L1-4/4 (base=HEAD~1)");
+          expect(calls.at(-1)?.args).toContain("HEAD~1");
+
+          // Unadvertised runtime alias `baseSha` decodes identically to `baseRef`.
+          const byBaseSha = expectText(yield* call("ec_diff", { baseSha: "abc1234" }));
+          expect(byBaseSha.split("\n")[0]).toBe("diff L1-4/4 (base=abc1234)");
+          expect(calls.at(-1)?.args).toContain("abc1234");
+
+          const badRef = yield* call("ec_diff", { baseRef: "missing-ref" });
+          expect(badRef).toMatchObject({ code: "invalid_request" });
+        }).pipe(Effect.provide(layer));
+
+        // Clean repo returns 0 diff lines.
+        yield* Effect.gen(function* () {
+          const empty = expectText(yield* call("ec_diff", {}));
+          expect(empty).toBe("0 diff lines (working)");
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              vcsRun: () =>
+                Effect.succeed({
+                  exitCode: ChildProcessSpawner.ExitCode(0),
+                  stdout: "",
+                  stderr: "",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                }),
+            }),
+          ),
+        );
+
+        // Non-git workspace returns clean empty notice; VcsProcess errors map to orchestration_error.
+        yield* Effect.gen(function* () {
+          const nonRepo = expectText(yield* call("ec_diff", {}));
+          expect(nonRepo).toBe("0 diff lines (not a git repository)");
+        }).pipe(
+          Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot, vcsRun: notGit })),
+        );
+
+        yield* Effect.gen(function* () {
+          const spawnFail = yield* call("ec_diff", {});
+          expect(spawnFail).toMatchObject({ code: "orchestration_error" });
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              vcsRun: (input) =>
+                Effect.fail(
+                  new VcsProcessSpawnError({
+                    operation: input.operation,
+                    command: input.command,
+                    cwd: input.cwd,
+                    argumentCount: input.args.length,
+                    cause: new Error("git not found"),
+                  }),
+                ),
+            }),
+          ),
+        );
+
+        // Caller with no thread scope is denied.
+        yield* Effect.gen(function* () {
+          const denied = yield* call("ec_diff", {});
+          expect(denied).toMatchObject({ code: "thread_credential_required" });
+        }).pipe(Effect.provide(makeLayer({ workspaceRoot, vcsRun: notGit })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_diff rejects staged+baseRef conflicts, flag injection, path traversal, symlink escapes, and invalid cursors",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-diff-sec-" });
+        const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-diff-outside-" });
+        const outsideFile = path.join(outsideDir, "secret.txt");
+        yield* fs.writeFileString(outsideFile, "secret\n");
+
+        const symlinkDir = path.join(workspaceRoot, "escape-dir");
+        const symlinksSupported = yield* Effect.try({
+          try: () => NodeFS.symlinkSync(outsideDir, symlinkDir, "junction"),
+          catch: () => "unsupported" as const,
+        }).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+
+        let vcsInvoked = 0;
+        const layer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot,
+          vcsRun: (input) => {
+            vcsInvoked += 1;
+            return notGit(input);
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          expect(yield* call("ec_diff", { staged: true, baseRef: "HEAD" })).toMatchObject({
+            code: "invalid_request",
+          });
+          expect(yield* call("ec_diff", { staged: true, baseSha: "HEAD" })).toMatchObject({
+            code: "invalid_request",
+          });
+          expect(yield* call("ec_diff", { baseRef: "HEAD", baseSha: "main" })).toMatchObject({
+            code: "invalid_request",
+          });
+          expect(yield* call("ec_diff", { baseRef: "--output=/tmp/pwn" })).toMatchObject({
+            code: "invalid_request",
+          });
+          expect(yield* call("ec_diff", { baseRef: "HEAD --stat" })).toMatchObject({
+            code: "invalid_request",
+          });
+          expect(yield* call("ec_diff", { paths: ["--no-index"] })).toMatchObject({
+            code: "invalid_request",
+          });
+          expect(yield* call("ec_diff", { paths: ["../outside.txt"] })).toMatchObject({
+            code: "invalid_request",
+          });
+          expect(yield* call("ec_diff", { paths: [outsideFile] })).toMatchObject({
+            code: "invalid_request",
+          });
+          expect(yield* call("ec_diff", { cursor: "-1" })).toMatchObject({
+            code: "invalid_request",
+          });
+          expect(yield* call("ec_diff", { cursor: "not-a-number" })).toMatchObject({
+            code: "invalid_request",
+          });
+
+          if (symlinksSupported) {
+            expect(yield* call("ec_diff", { paths: ["escape-dir/secret.txt"] })).toMatchObject({
+              code: "invalid_request",
+            });
+            // Nonexistent leaf inside symlinked outside directory must also be rejected.
+            expect(yield* call("ec_diff", { paths: ["escape-dir/deleted.txt"] })).toMatchObject({
+              code: "invalid_request",
+            });
+          }
+          expect(vcsInvoked).toBe(0);
+        }).pipe(Effect.provide(layer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_diff handles invalid UTF-8, NUL sanitization, VcsProcess truncation, and ACP_INLINE_CAP_BYTES pagination",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-diff-cap-" });
+
+        // 1. UTF-8 / binary NUL / VcsProcess truncation handling.
+        yield* Effect.gen(function* () {
+          const firstPage = expectText(yield* call("ec_diff", { maxLines: 2 }));
+          expect(firstPage).toBe(
+            [
+              "diff L1-2/3 (working, truncated, output_truncated, invalid_utf8, next_cursor=2)",
+              "diff --git a/bin.dat b/bin.dat",
+              "+hello\uFFFDworld",
+            ].join("\n"),
+          );
+          expect(firstPage).not.toContain("\u0000");
+
+          const lastPage = expectText(yield* call("ec_diff", { cursor: "2", maxLines: 2 }));
+          expect(lastPage).toBe(
+            [
+              "diff L3-3/3 (working, offset=2, truncated, output_truncated, invalid_utf8)",
+              "+tail",
+              "[truncated]",
+            ].join("\n"),
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              vcsRun: () =>
+                Effect.succeed({
+                  exitCode: ChildProcessSpawner.ExitCode(0),
+                  stdout:
+                    "\uFEFFdiff --git a/bin.dat b/bin.dat\r\n+hello\u0000world\r\n+tail\n\n[truncated]",
+                  stderr: "",
+                  stdoutTruncated: true,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: true,
+                }),
+            }),
+          ),
+        );
+
+        // 2. ACP inline cap pagination across multi-page diff + oversized single line clipping.
+        const wideLines = Array.from(
+          { length: 80 },
+          (_, index) => `+line_${String(index + 1).padStart(3, "0")} ${"x".repeat(220)}`,
+        );
+        const wideStdout = `${wideLines.join("\n")}\n`;
+
+        const devinInstanceId = ProviderInstanceId.make("devin-acp");
+        const customSettings: ServerSettingsModel = {
+          ...DEFAULT_SERVER_SETTINGS,
+          additionalWorkspaceRoots: [],
+          providerInstances: {
+            [devinInstanceId]: {
+              driver: ProviderDriverKind.make("acpRegistry"),
+            },
+          },
+        };
+
+        for (const diffLayer of [
+          makeLayer({
+            callerId: parentThreadId,
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+            workspaceRoot,
+            vcsRun: () =>
+              Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: wideStdout,
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              }),
+          }),
+          makeLayer({
+            callerId: parentThreadId,
+            providerInstanceId: devinInstanceId,
+            serverSettings: customSettings,
+            workspaceRoot,
+            vcsRun: () =>
+              Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: wideStdout,
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              }),
+          }),
+        ]) {
+          yield* Effect.gen(function* () {
+            const collected: string[] = [];
+            let cursor: string | undefined;
+            let pages = 0;
+            do {
+              pages += 1;
+              const page = expectText(
+                yield* call("ec_diff", cursor === undefined ? {} : { cursor }),
+              );
+              expect(Buffer.byteLength(page, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+              const [header, ...body] = page.split("\n");
+              collected.push(...body);
+              const match = /next_cursor=(\d+)/.exec(header!);
+              cursor = match?.[1];
+            } while (cursor !== undefined);
+
+            expect(pages).toBeGreaterThan(1);
+            expect(collected).toEqual(wideLines);
+          }).pipe(Effect.provide(diffLayer));
+        }
+
+        // Non-ACP caller receives all 80 wide lines (>10 KiB) in one uncapped page.
+        yield* Effect.gen(function* () {
+          const uncapped = expectText(yield* call("ec_diff", {}));
+          expect(Buffer.byteLength(uncapped, "utf8")).toBeGreaterThan(ACP_INLINE_CAP_BYTES);
+          const [header, ...body] = uncapped.split("\n");
+          expect(header).toBe("diff L1-80/80 (working)");
+          expect(body).toEqual(wideLines);
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              vcsRun: () =>
+                Effect.succeed({
+                  exitCode: ChildProcessSpawner.ExitCode(0),
+                  stdout: wideStdout,
+                  stderr: "",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                }),
+            }),
+          ),
+        );
+
+        // Single oversized line (>10 KiB with multi-byte UTF-8) clips safely and advances cursor.
+        const hugeLine = `+${"😀".repeat(3_500)}`;
+        const followLine = "+after_huge";
+        yield* Effect.gen(function* () {
+          const page1 = expectText(yield* call("ec_diff", {}));
+          expect(Buffer.byteLength(page1, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+          const [header1, clippedBody] = page1.split("\n");
+          expect(header1).toBe("diff L1-1/2 (working, truncated, line_truncated, next_cursor=1)");
+          expect(clippedBody?.endsWith("…")).toBe(true);
+
+          const page2 = expectText(yield* call("ec_diff", { cursor: "1" }));
+          expect(page2).toBe("diff L2-2/2 (working, offset=1)\n+after_huge");
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              workspaceRoot,
+              vcsRun: () =>
+                Effect.succeed({
+                  exitCode: ChildProcessSpawner.ExitCode(0),
+                  stdout: `${hugeLine}\n${followLine}\n`,
+                  stderr: "",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                }),
+            }),
+          ),
+        );
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -60,6 +60,8 @@ export interface VerifyParseInput {
   // Workspace-relative (or absolute) files the verify run is scoped to.
   // undefined = every diagnostic is in scope. [] = none are.
   readonly scopedFiles?: ReadonlyArray<string>;
+  // Optional cap override (defaults to MAX_VERIFY_DIAGNOSTICS).
+  readonly maxDiagnostics?: number;
 }
 
 export interface VerificationPlanPackage {
@@ -263,13 +265,18 @@ const finishDiagnostics = (
       (left.code ?? left.severity).localeCompare(right.code ?? right.severity) ||
       left.message.localeCompare(right.message),
   );
+  const maxDiagnostics = input.maxDiagnostics ?? MAX_VERIFY_DIAGNOSTICS;
+  const limited =
+    Number.isFinite(maxDiagnostics) && maxDiagnostics >= 0
+      ? sorted.slice(0, maxDiagnostics)
+      : sorted;
   return {
-    diagnostics: sorted.slice(0, MAX_VERIFY_DIAGNOSTICS),
+    diagnostics: limited,
     errorCount,
     warningCount,
     outOfScopeErrorCount,
     totalDiagnostics: sorted.length,
-    truncated: sorted.length > MAX_VERIFY_DIAGNOSTICS,
+    truncated: limited.length < sorted.length,
   };
 };
 

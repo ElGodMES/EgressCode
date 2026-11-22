@@ -1,3 +1,4 @@
+import { OrchestratorMcpDelegateTaskInput } from "@egresscode/contracts";
 import {
   isAbsolutePath,
   isWindowsAbsolutePath,
@@ -8,12 +9,15 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
+import { Tool } from "effect/ai";
 
 import {
   readTeamChecklist,
   readTeamScratchpadNotes,
   type TeamScratchpadScope,
 } from "../teamScratchpadStore.ts";
+import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import {
   delegatedRoleFromPrompt,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
@@ -28,6 +32,9 @@ import {
   parseLessonMetadata,
   parseLessonTags,
 } from "./toolkits/lesson/tools.ts";
+import { ReviewToolkit } from "./toolkits/review/tools.ts";
+import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
+import { WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
 
 export const DELEGATED_ROOT_AGENTS_MAX_BYTES = 6_144;
 export const DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES = 2_048;
@@ -1244,6 +1251,185 @@ function escapeXmlAttribute(value: string): string {
     .replaceAll(">", "&gt;");
 }
 
+export const ORCHESTRATOR_PREINJECTED_TOOL_NAMES = [
+  "delegate_task",
+  "ec_checklist",
+  "ec_scratchpad",
+  "ec_diff",
+  "ec_verify",
+] as const;
+
+type CompactJsonSchema = Record<string, unknown>;
+
+function resolveJsonSchemaRef(
+  ref: string,
+  defs: Readonly<Record<string, unknown>>,
+): CompactJsonSchema | undefined {
+  const prefix = ref.startsWith("#/$defs/")
+    ? "#/$defs/"
+    : ref.startsWith("#/definitions/")
+      ? "#/definitions/"
+      : undefined;
+  if (prefix === undefined) return undefined;
+  const target = defs[ref.slice(prefix.length)];
+  return Predicate.isObject(target) ? (target as CompactJsonSchema) : undefined;
+}
+
+function formatCompactPrimitiveType(typeName: string): string {
+  return typeName === "integer" ? "int" : typeName;
+}
+
+function hasTopLevelUnion(typeText: string): boolean {
+  let depth = 0;
+  for (const ch of typeText) {
+    if (ch === "{" || ch === "(" || ch === "<") depth += 1;
+    else if (ch === "}" || ch === ")" || ch === ">") depth = Math.max(0, depth - 1);
+    else if (ch === "|" && depth === 0) return true;
+  }
+  return false;
+}
+
+function formatCompactSchemaType(
+  schema: unknown,
+  defs: Readonly<Record<string, unknown>>,
+  seenRefs: ReadonlySet<string>,
+  depth: number,
+): string {
+  if (!Predicate.isObject(schema)) return "unknown";
+  const node = schema as CompactJsonSchema;
+  if (typeof node.$ref === "string") {
+    if (seenRefs.has(node.$ref)) return "object";
+    const resolved = resolveJsonSchemaRef(node.$ref, defs);
+    if (resolved !== undefined) {
+      const nextSeen = new Set(seenRefs);
+      nextSeen.add(node.$ref);
+      return formatCompactSchemaType(resolved, defs, nextSeen, depth);
+    }
+    return "object";
+  }
+  if (Array.isArray(node.enum) && node.enum.length > 0) {
+    return node.enum.map((value) => JSON.stringify(value)).join("|");
+  }
+  if ("const" in node) {
+    return JSON.stringify(node.const);
+  }
+  const unionBranches = Array.isArray(node.anyOf)
+    ? node.anyOf
+    : Array.isArray(node.oneOf)
+      ? node.oneOf
+      : undefined;
+  if (unionBranches !== undefined && unionBranches.length > 0) {
+    const formatted = [
+      ...new Set(
+        unionBranches.map((branch) => formatCompactSchemaType(branch, defs, seenRefs, depth)),
+      ),
+    ];
+    return formatted.join("|");
+  }
+  if (node.type === "array") {
+    const itemType = formatCompactSchemaType(node.items, defs, seenRefs, depth + 1);
+    return hasTopLevelUnion(itemType) ? `(${itemType})[]` : `${itemType}[]`;
+  }
+  if (node.type === "object" || Predicate.isObject(node.properties)) {
+    if (Predicate.isObject(node.properties)) {
+      const entries = Object.entries(node.properties);
+      if (entries.length === 0) return "{}";
+      if (depth >= 3) return "object";
+      const required = new Set(
+        Array.isArray(node.required)
+          ? node.required.filter((entry): entry is string => typeof entry === "string")
+          : [],
+      );
+      const ordered = [
+        ...entries.filter(([name]) => required.has(name)),
+        ...entries.filter(([name]) => !required.has(name)),
+      ];
+      const fields = ordered.map(
+        ([name, property]) =>
+          `${name}${required.has(name) ? "" : "?"}:${formatCompactSchemaType(property, defs, seenRefs, depth + 1)}`,
+      );
+      return `{${fields.join(",")}}`;
+    }
+    if (Predicate.isObject(node.additionalProperties)) {
+      const valueType = formatCompactSchemaType(
+        node.additionalProperties,
+        defs,
+        seenRefs,
+        depth + 1,
+      );
+      return `Record<string,${valueType}>`;
+    }
+    return "object";
+  }
+  if (typeof node.type === "string") {
+    return formatCompactPrimitiveType(node.type);
+  }
+  if (Array.isArray(node.type) && node.type.length > 0) {
+    return node.type
+      .filter((entry): entry is string => typeof entry === "string")
+      .map(formatCompactPrimitiveType)
+      .join("|");
+  }
+  return "unknown";
+}
+
+export function formatCompactToolSignature(name: string, inputSchema: unknown): string {
+  if (!Predicate.isObject(inputSchema)) return `${name}()`;
+  const root = inputSchema as CompactJsonSchema;
+  const defs = Predicate.isObject(root.$defs)
+    ? (root.$defs as Readonly<Record<string, unknown>>)
+    : Predicate.isObject(root.definitions)
+      ? (root.definitions as Readonly<Record<string, unknown>>)
+      : {};
+  const properties = Predicate.isObject(root.properties) ? Object.entries(root.properties) : [];
+  const required = new Set(
+    Array.isArray(root.required)
+      ? root.required.filter((entry): entry is string => typeof entry === "string")
+      : [],
+  );
+  const ordered = [
+    ...properties.filter(([prop]) => required.has(prop)),
+    ...properties.filter(([prop]) => !required.has(prop)),
+  ];
+  const params = ordered.map(
+    ([prop, schema]) =>
+      `${prop}${required.has(prop) ? "" : "?"}:${formatCompactSchemaType(schema, defs, new Set(), 0)}`,
+  );
+  return `${name}(${params.join(", ")})`;
+}
+
+// Avoids importing OrchestratorToolkit here, which pulls OrchestratorMcpService into a cycle.
+const DELEGATE_TASK_SIGNATURE_TOOL = Tool.make("delegate_task", {
+  parameters: OrchestratorMcpDelegateTaskInput,
+});
+
+const ORCHESTRATOR_SIGNATURE_TOOLS: Readonly<
+  Record<(typeof ORCHESTRATOR_PREINJECTED_TOOL_NAMES)[number], Tool.Any>
+> = {
+  delegate_task: DELEGATE_TASK_SIGNATURE_TOOL,
+  ec_checklist: ScratchpadToolkit.tools.ec_checklist,
+  ec_scratchpad: ScratchpadToolkit.tools.ec_scratchpad,
+  ec_diff: WorkspaceToolkit.tools.ec_diff,
+  ec_verify: ReviewToolkit.tools.ec_verify,
+};
+
+let cachedOrchestratorToolSignaturesSection: string | undefined;
+
+export function buildOrchestratorToolSignaturesSection(): string {
+  if (cachedOrchestratorToolSignaturesSection === undefined) {
+    const lines = ORCHESTRATOR_PREINJECTED_TOOL_NAMES.map(
+      (name) =>
+        `- \`${formatCompactToolSignature(name, advertisedJsonSchema(ORCHESTRATOR_SIGNATURE_TOOLS[name]))}\``,
+    );
+    cachedOrchestratorToolSignaturesSection = [
+      "### eccode Tool Signatures",
+      "Required params omit `?`; optional params end with `?`.",
+      ...lines,
+    ].join("\n");
+  }
+  return cachedOrchestratorToolSignaturesSection;
+}
+
 function renderPreinjectedContext(
   root: string,
   snapshot: CachedRootSnapshot,
@@ -1285,8 +1471,10 @@ function renderPreinjectedContext(
     role ?? inferredRole,
     DELEGATED_ROOT_LESSONS_MAX_BYTES,
   );
+  const toolSignaturesSection =
+    role === "orchestrator" ? buildOrchestratorToolSignaturesSection() : null;
 
-  const tailSections = [skillsSection, lessonsSection].filter(
+  const tailSections = [skillsSection, lessonsSection, toolSignaturesSection].filter(
     (section): section is string => section !== null && section.length > 0,
   );
   const tailText = tailSections.join("\n\n");

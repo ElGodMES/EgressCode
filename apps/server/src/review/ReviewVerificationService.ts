@@ -25,6 +25,8 @@ import {
   type ReviewVerifyCheckResult,
   type ReviewVerifyDiffInput,
   type ReviewVerifyDiffResult,
+  type ScopedVerifyInput,
+  type ScopedVerifyResult,
 } from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import {
@@ -37,6 +39,19 @@ import {
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
+import {
+  DEFAULT_SCOPED_VERIFY_MAX_BYTES,
+  formatScopedVerifyCommand,
+  paginateAndCapScopedVerifyResult,
+  parseScopedCheckChangedOutput,
+  parseScopedLintOutput,
+  parseScopedTypecheckOutput,
+  parseScopedVerifyCursor,
+  parseScopedVitestOutput,
+  type ScopedVerifyCommandSpec,
+  validateScopedTestName,
+  validateScopedVerifyFiles,
+} from "./scopedVerify.ts";
 import {
   MAX_VERIFY_DIAGNOSTICS,
   normalizeDiagnosticFilePath,
@@ -308,6 +323,9 @@ export class ReviewVerificationService extends Context.Service<
     readonly cancelVerifyDiff: (
       input: ReviewCancelVerifyDiffInput,
     ) => Effect.Effect<ReviewCancelVerifyDiffResult, ReviewVerificationError>;
+    readonly verify: (
+      input: ScopedVerifyInput,
+    ) => Effect.Effect<ScopedVerifyResult, ReviewVerificationError>;
   }
 >()("ec/review/ReviewVerificationService") {}
 
@@ -364,11 +382,11 @@ export const make = Effect.gen(function* () {
   );
 
   const assertWorkspaceBoundCwd = Effect.fn("ReviewVerificationService.assertWorkspaceBoundCwd")(
-    function* (cwd: string) {
+    function* (cwd: string, operation = "ReviewVerificationService.verifyDiff") {
       const candidate = yield* canonicalizePath(cwd);
       if (!(yield* isAllowedWorkspacePath(candidate))) {
         return yield* new ReviewVerificationError({
-          operation: "ReviewVerificationService.verifyDiff",
+          operation,
           detail: "Review verification cwd must stay within the configured workspace root.",
         });
       }
@@ -377,7 +395,7 @@ export const make = Effect.gen(function* () {
           PlatformError: (cause) =>
             Effect.fail(
               new ReviewVerificationError({
-                operation: "ReviewVerificationService.verifyDiff",
+                operation,
                 detail: `Verification workspace directory does not exist: ${cwd}`,
                 cause,
               }),
@@ -386,7 +404,7 @@ export const make = Effect.gen(function* () {
       );
       if (stat.type !== "Directory") {
         return yield* new ReviewVerificationError({
-          operation: "ReviewVerificationService.verifyDiff",
+          operation,
           detail: `Verification workspace path must be a directory: ${cwd}`,
         });
       }
@@ -1043,9 +1061,241 @@ export const make = Effect.gen(function* () {
     return { runId: input.runId, cancelled: true };
   });
 
+  const resolveScopedTypecheckCommands = Effect.fn(
+    "ReviewVerificationService.resolveScopedTypecheckCommands",
+  )(function* (
+    candidateCwd: string,
+    files: ReadonlyArray<string> | undefined,
+  ): Effect.fn.Return<ReadonlyArray<ScopedVerifyCommandSpec>> {
+    if (files !== undefined && files.length > 0) {
+      const plan = resolveAffectedVerificationPlan(candidateCwd, files);
+      const planned = yield* resolveTypecheckCommands(
+        candidateCwd,
+        plan.typecheckDirs,
+        plan.lintFiles,
+      );
+      if (planned.length > 0) return planned;
+    }
+    const manifestText = yield* fileSystem
+      .readFileString(path.join(candidateCwd, "package.json"))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (manifestText !== null && hasPackageTypecheckScript(manifestText)) {
+      return [{ stepCwd: candidateCwd, command: "vp", args: ["run", "typecheck"] }];
+    }
+    const hasTsconfig = yield* fileSystem
+      .exists(path.join(candidateCwd, "tsconfig.json"))
+      .pipe(Effect.orElseSucceed(() => false));
+    if (hasTsconfig) {
+      return [
+        {
+          stepCwd: candidateCwd,
+          command: "vp",
+          args: ["exec", "tsc", "--noEmit", "--pretty", "false"],
+        },
+      ];
+    }
+    return [{ stepCwd: candidateCwd, command: "vp", args: ["run", "typecheck"] }];
+  });
+
+  const verify: ReviewVerificationService["Service"]["verify"] = Effect.fn(
+    "ReviewVerificationService.verify",
+  )(function* (input) {
+    const candidateCwd = yield* assertWorkspaceBoundCwd(
+      input.cwd,
+      "ReviewVerificationService.verify",
+    );
+
+    const validatedFiles = validateScopedVerifyFiles(input.files);
+    if (!validatedFiles.ok) {
+      return yield* new ReviewVerificationError({
+        operation: "ReviewVerificationService.verify.invalidInput",
+        detail: validatedFiles.message,
+      });
+    }
+    const validatedTestName = validateScopedTestName(input.mode, input.testName);
+    if (!validatedTestName.ok) {
+      return yield* new ReviewVerificationError({
+        operation: "ReviewVerificationService.verify.invalidInput",
+        detail: validatedTestName.message,
+      });
+    }
+    const parsedCursor = parseScopedVerifyCursor(input.cursor);
+    if (!parsedCursor.ok) {
+      return yield* new ReviewVerificationError({
+        operation: "ReviewVerificationService.verify.invalidInput",
+        detail: parsedCursor.message,
+      });
+    }
+
+    const files = validatedFiles.files;
+    const fallbackFile = files?.[0] ?? "";
+    const maxBytes = input.maxBytes ?? DEFAULT_SCOPED_VERIFY_MAX_BYTES;
+    const hostEnv = yield* HostProcess.Environment;
+    const sanitizedEnv = buildSanitizedVerificationEnv(hostEnv);
+    const startMs = yield* Clock.currentTimeMillis;
+
+    if (input.mode === "test") {
+      const args: Array<string> = ["test", "run"];
+      if (input.testName !== undefined) {
+        args.push("-t", input.testName);
+      }
+      if (files !== undefined) {
+        args.push(...files);
+      }
+      const spec: ScopedVerifyCommandSpec = { stepCwd: candidateCwd, command: "vp", args };
+      const step = yield* runSpawnedStep({
+        source: "test",
+        command: spec.command,
+        args: spec.args,
+        cwd: spec.stepCwd,
+        env: sanitizedEnv,
+      });
+      const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
+      const parsed = parseScopedVitestOutput({
+        stdout: step.stdoutText,
+        stderr: step.stderrText,
+        exitCode: step.exitCode,
+        workspaceRoot: candidateCwd,
+        fallbackFile,
+      });
+      const passed =
+        step.exitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
+      return paginateAndCapScopedVerifyResult({
+        passed,
+        exitCode: step.exitCode,
+        durationMs,
+        command: formatScopedVerifyCommand([spec], candidateCwd),
+        counts: parsed.counts,
+        allFailures: parsed.failures,
+        offset: parsedCursor.offset,
+        maxBytes,
+      });
+    }
+
+    if (input.mode === "typecheck") {
+      const commands = yield* resolveScopedTypecheckCommands(candidateCwd, files);
+      const rewrittenChunks: Array<string> = [];
+      const stdoutLogs: Array<string> = [];
+      const stderrLogs: Array<string> = [];
+      let worstExitCode = 0;
+
+      for (const spec of commands) {
+        const step = yield* runSpawnedStep({
+          source: "typecheck",
+          command: spec.command,
+          args: spec.args,
+          cwd: spec.stepCwd,
+          env: sanitizedEnv,
+        });
+        if (step.exitCode !== 0 && worstExitCode === 0) {
+          worstExitCode = step.exitCode;
+        }
+        stdoutLogs.push(step.stdoutText);
+        stderrLogs.push(step.stderrText);
+        const combined = [step.stdoutText, step.stderrText]
+          .filter((part) => part.length > 0)
+          .join("\n");
+        rewrittenChunks.push(
+          rewriteTypeScriptSubdirPaths(path, candidateCwd, spec.stepCwd, combined),
+        );
+      }
+
+      const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
+      const parsed = parseScopedTypecheckOutput({
+        output: rewrittenChunks.join("\n"),
+        stdout: stdoutLogs.join("\n"),
+        stderr: stderrLogs.join("\n"),
+        exitCode: worstExitCode,
+        workspaceRoot: candidateCwd,
+        fallbackFile,
+      });
+      const passed =
+        worstExitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
+      return paginateAndCapScopedVerifyResult({
+        passed,
+        exitCode: worstExitCode,
+        durationMs,
+        command: formatScopedVerifyCommand(commands, candidateCwd),
+        counts: parsed.counts,
+        allFailures: parsed.failures,
+        offset: parsedCursor.offset,
+        maxBytes,
+      });
+    }
+
+    if (input.mode === "lint") {
+      const args: Array<string> = ["lint", "--format", "json"];
+      if (files !== undefined) {
+        args.push(...files);
+      }
+      const spec: ScopedVerifyCommandSpec = { stepCwd: candidateCwd, command: "vp", args };
+      const step = yield* runSpawnedStep({
+        source: "lint",
+        command: spec.command,
+        args: spec.args,
+        cwd: spec.stepCwd,
+        env: sanitizedEnv,
+      });
+      const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
+      const parsed = parseScopedLintOutput({
+        stdoutBytes: step.stdoutBytes,
+        stdoutText: step.stdoutText,
+        stderrText: step.stderrText,
+        exitCode: step.exitCode,
+        workspaceRoot: candidateCwd,
+        fallbackFile,
+      });
+      const passed =
+        step.exitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
+      return paginateAndCapScopedVerifyResult({
+        passed,
+        exitCode: step.exitCode,
+        durationMs,
+        command: formatScopedVerifyCommand([spec], candidateCwd),
+        counts: parsed.counts,
+        allFailures: parsed.failures,
+        offset: parsedCursor.offset,
+        maxBytes,
+      });
+    }
+
+    const spec: ScopedVerifyCommandSpec = {
+      stepCwd: candidateCwd,
+      command: "vp",
+      args: ["run", "check:changed"],
+    };
+    const step = yield* runSpawnedStep({
+      source: "verify_cmd",
+      command: spec.command,
+      args: spec.args,
+      cwd: spec.stepCwd,
+      env: sanitizedEnv,
+    });
+    const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
+    const parsed = parseScopedCheckChangedOutput({
+      stdoutText: step.stdoutText,
+      stderrText: step.stderrText,
+      exitCode: step.exitCode,
+      workspaceRoot: candidateCwd,
+      fallbackFile,
+    });
+    const passed = step.exitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
+    return paginateAndCapScopedVerifyResult({
+      passed,
+      exitCode: step.exitCode,
+      durationMs,
+      command: formatScopedVerifyCommand([spec], candidateCwd),
+      counts: parsed.counts,
+      allFailures: parsed.failures,
+      offset: parsedCursor.offset,
+      maxBytes,
+    });
+  });
+
   return ReviewVerificationService.of({
     verifyDiff,
     cancelVerifyDiff,
+    verify,
   });
 });
 

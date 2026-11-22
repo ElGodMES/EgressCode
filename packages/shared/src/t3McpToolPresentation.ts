@@ -491,11 +491,13 @@ const EC_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   ec_ws_read: tool(["Read", "Reading", "Read", "workspace files"], "read", "read"),
   ec_ws_replace: tool(["Edit", "Editing", "Edited", "workspace files"], "edit", "edit"),
   ec_ws_recent: tool(["List", "Listing", "Listed", "recent workspace files"], "read", "read"),
+  ec_diff: tool(["Diff", "Diffing", "Diffed", "the workspace"], "read", "read"),
   ec_lesson_read: tool(["Read", "Reading", "Read", "workspace lessons"], "read"),
   ec_lesson_search: tool(["Search", "Searching", "Searched", "workspace lessons"], "search"),
   ec_lesson_add: tool(["Record", "Recording", "Recorded", "a workspace lesson"], "edit"),
   ec_build_hint: tool(["Check", "Checking", "Checked", "workspace build hints"], "other"),
   ec_verify_diff: tool(["Verify", "Verifying", "Verified", "the diff"], "other"),
+  ec_verify: tool(["Verify", "Verifying", "Verified", "the workspace"], "other"),
   component_workbench: tool(["Open", "Opening", "Opened", "the component workbench"], "other"),
   tool_search: tool(["Search", "Searching", "Searched", "MCP tools"], "search"),
   run_scheduled_task_now: tool(

@@ -41,8 +41,10 @@ import {
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
   OrchestrationV2RunStatus,
+  OrchestrationV2SubagentTokenBudgetState,
   OrchestrationV2TurnItemStatus,
 } from "./orchestrationV2.ts";
+import { SubagentTokenBudget } from "./settings.ts";
 import { ProviderOptionSelection, ProviderOptionSelectionValue } from "./model.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
@@ -225,6 +227,12 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
       description: "Inject completed siblings' summaries (<=16/32 KiB) into child prompt.",
     }),
   ),
+  resumeFromTaskId: Schema.optional(NodeId).annotate({
+    description: "Resume a failed, interrupted, or cancelled task with prior state.",
+  }),
+  tokenBudget: Schema.optional(SubagentTokenBudget).annotate({
+    description: "Token caps ({soft,hard}; soft<hard). Overrides role setting.",
+  }),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 
@@ -283,6 +291,9 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   // Older environments omit both fields; null means no commit was captured.
   baseSha: Schema.optionalKey(Schema.NullOr(Schema.String)),
   receipt: Schema.optionalKey(Schema.NullOr(CompletionReceiptSummary)),
+  resumedFromTaskId: Schema.optionalKey(NodeId),
+  tokenBudget: Schema.optionalKey(SubagentTokenBudget),
+  tokenBudgetState: Schema.optionalKey(OrchestrationV2SubagentTokenBudgetState),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;
 

@@ -131,6 +131,9 @@ describe("buildAgentTeamLeadPrompt", () => {
     for (const behavior of ["checklistItemId", "recordToScratchpad", "handoffTaskIds"]) {
       expect(leadPrompt).toContain(behavior);
     }
+    expect(leadPrompt).toContain(
+      "On transient MCP disconnect from `delegate_task`, immediately retry once with the exact same `clientRequestId`.",
+    );
     const executionLoop = leadPrompt.split("12. Execution loop:")[1];
     expect(executionLoop).toContain('Use the returned `summary` after `mode: "wait"`');
     expect(executionLoop).toContain('For `mode: "async"` wakeups, call `task_status` only');

@@ -18,7 +18,14 @@ export const INSPECTOR_CORE_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 export const PLANNER_CORE_TOOLS: ReadonlySet<string> = new Set([
-  ...INSPECTOR_CORE_TOOLS,
+  "ec_ws_map",
+  "ec_ws_search",
+  "ec_ws_symbols",
+  "ec_ws_read",
+  "ec_lesson_read",
+  "ec_lesson_search",
+  "ec_scratchpad",
+  "ec_checklist",
   "ec_lesson_add",
   "ec_build_hint",
   "delegate_task",
@@ -26,8 +33,15 @@ export const PLANNER_CORE_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 export const REVIEWER_CORE_TOOLS: ReadonlySet<string> = new Set([
-  ...INSPECTOR_CORE_TOOLS,
+  "ec_ws_search",
+  "ec_ws_symbols",
+  "ec_ws_read",
+  "ec_diff",
+  "ec_lesson_read",
+  "ec_lesson_search",
   "ec_lesson_add",
+  "ec_scratchpad",
+  "ec_checklist",
   "ec_verify_diff",
 ]);
 
@@ -48,6 +62,8 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "ec_ws_read",
   "ec_ws_replace",
   "ec_ws_recent",
+  "ec_diff",
+  "ec_verify",
   TOOL_SEARCH,
 ]);
 

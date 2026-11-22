@@ -56,6 +56,7 @@ import {
   scanRustBindings,
   scanTypeScriptBindings,
 } from "./symbolsAndDiagnostics.ts";
+import { runWorkspaceDiff } from "./diff.ts";
 import { WorkspaceToolkit } from "./tools.ts";
 
 const MAX_LINEAGE_DEPTH = 8;
@@ -2567,6 +2568,24 @@ const handlers = {
       Effect.gen(function* () {
         const root = yield* resolveSelectedWorkspaceRoot(input.root);
         return yield* gitLogRecent(root, input.commits ?? 20);
+      }),
+  ),
+  ec_diff: McpToolAccess.readsAsCaller(
+    (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_diff>) =>
+      Effect.gen(function* () {
+        const root = yield* resolveSelectedWorkspaceRoot(input.root);
+        const inlineCapBytes = yield* resolveCallerInlineCapBytes();
+        return yield* runWorkspaceDiff({
+          rootAbsolute: root,
+          paths: input.paths,
+          baseRef: input.baseRef,
+          baseSha: input.baseSha,
+          staged: input.staged,
+          statOnly: input.statOnly,
+          cursor: input.cursor,
+          maxLines: input.maxLines,
+          inlineCapBytes,
+        });
       }),
   ),
 } satisfies McpToolAccess.Handlers<typeof WorkspaceToolkit.tools>;

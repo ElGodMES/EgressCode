@@ -2199,7 +2199,9 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         tool("ec_ws_recent"),
         tool("ec_ws_search"),
         tool("ec_ws_symbols"),
+        tool("ec_diff", "Shows workspace git diff."),
         tool("ec_verify_diff", "Verifies diff review coverage."),
+        tool("ec_verify", "Runs scoped workspace verification."),
         tool("ec_thread_read"),
         tool("ec_build_hint", "Checks workspace build hints."),
         tool("component_workbench", "Renders an inline HTML workbench."),
@@ -2221,7 +2223,9 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
               ec_ws_recent: reads,
               ec_ws_search: reads,
               ec_ws_symbols: reads,
+              ec_diff: reads,
               ec_verify_diff: reads,
+              ec_verify: reads,
               ec_thread_read: reads,
               ec_build_hint: reads,
               component_workbench: reads,
@@ -2314,19 +2318,39 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
 
       const deferring = yield* session("deferringToken", true);
       const other = yield* session("otherToken", false);
-      const plannerCore = ["delegate_task", "ec_build_hint", ...inspectorTools].sort();
+      const directDeferred = [
+        ...inspectorTools,
+        "delegate_task",
+        "ec_build_hint",
+        "ec_diff",
+        "ec_verify",
+        "tool_search",
+      ].sort();
+      const plannerCore = [
+        "delegate_task",
+        "ec_build_hint",
+        ...inspectorTools.filter((name) => name !== "ec_ws_recent"),
+      ].sort();
       const plannerDeferred = [...plannerCore, "tool_search"].sort();
-      const reviewerCore = [...inspectorTools, "ec_verify_diff"].sort();
+      const reviewerCore = [
+        ...inspectorTools.filter((name) => name !== "ec_ws_map" && name !== "ec_ws_recent"),
+        "ec_diff",
+        "ec_verify_diff",
+      ].sort();
       const reviewerDeferred = [...reviewerCore, "tool_search"].sort();
       const fullEager = [
-        ...plannerCore,
+        ...inspectorTools,
         "component_workbench",
+        "delegate_task",
+        "ec_build_hint",
+        "ec_diff",
         "ec_thread_read",
+        "ec_verify",
         "ec_verify_diff",
         "preview_open",
         "schedule_task",
       ].sort();
-      expect(yield* deferring.listed).toEqual(plannerDeferred);
+      expect(yield* deferring.listed).toEqual(directDeferred);
       expect(yield* other.listed).toEqual(fullEager);
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).structuredContent).toEqual({});
@@ -2334,7 +2358,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       expect(
         (yield* deferring.call("tool_search", { query: "browser" })).structuredContent,
       ).toEqual({ tools: [{ name: "preview_open", description: "Opens a browser preview." }] });
-      expect(yield* deferring.listed).toEqual([...plannerDeferred, "preview_open"].sort());
+      expect(yield* deferring.listed).toEqual([...directDeferred, "preview_open"].sort());
       expect(yield* other.listed).toEqual(fullEager);
 
       for (const deferred of [false, true]) {
@@ -2345,6 +2369,11 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           ThreadId.make("thread-inspectorToken"),
           parentId,
         ]);
+        expect((yield* inspector.call("ec_diff", {})).structuredContent).toEqual({});
+        expect(yield* inspector.call("ec_verify", {})).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+        });
         expect(yield* inspector.call("schedule_task", {})).toMatchObject({
           isError: true,
           content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
@@ -2352,18 +2381,31 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         const planner = yield* session("plannerToken", deferred);
         expect(yield* planner.listed).toEqual(deferred ? plannerDeferred : plannerCore);
         expect((yield* planner.call("ec_thread_read", {})).structuredContent).toEqual({});
+        expect((yield* planner.call("ec_diff", {})).structuredContent).toEqual({});
+        expect(yield* planner.call("ec_verify", {})).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+        });
         if (deferred) {
           yield* planner.call("tool_search", { query: "workbench" });
           expect(yield* planner.listed).toEqual([...plannerDeferred, "component_workbench"].sort());
-          yield* planner.call("tool_search", { query: "browser" });
-          expect(yield* planner.listed).toEqual([...plannerDeferred, "component_workbench"].sort());
+          yield* planner.call("tool_search", { query: "ec_diff" });
+          expect(yield* planner.listed).toEqual(
+            [...plannerDeferred, "component_workbench", "ec_diff"].sort(),
+          );
+          yield* planner.call("tool_search", { query: "browser ec_verify" });
+          expect(yield* planner.listed).toEqual(
+            [...plannerDeferred, "component_workbench", "ec_diff"].sort(),
+          );
         }
         const reviewer = yield* session("reviewerToken", deferred);
         expect(yield* reviewer.listed).toEqual(deferred ? reviewerDeferred : reviewerCore);
         expect((yield* reviewer.call("ec_thread_read", {})).structuredContent).toEqual({});
         if (deferred) {
-          yield* reviewer.call("tool_search", { query: "browser" });
-          expect(yield* reviewer.listed).toEqual([...reviewerDeferred, "preview_open"].sort());
+          yield* reviewer.call("tool_search", { query: "browser ec_verify" });
+          expect(yield* reviewer.listed).toEqual(
+            [...reviewerDeferred, "ec_verify", "preview_open"].sort(),
+          );
         }
         const outside = yield* session("outsideToken", deferred);
         expect(yield* outside.listed).toEqual(fullEager);
@@ -2714,13 +2756,13 @@ it.effect(
         for (const protocolVersion of ["2025-06-18", "2026-07-28"] as const) {
           const callA = yield* rpcFor(protocolVersion, "tokenA");
 
-          // tools/list: all 6 ec_ws_* with exact advertised inputSchema, no outputSchema, intact annotations.
+          // tools/list: all WorkspaceToolkit tools with exact advertised inputSchema, no outputSchema, intact annotations.
           const listedRes = yield* callA("tools/list", {});
           expect(listedRes.status).toBe(200);
           const listed = listedRes.body;
           expect(listed.error).toBeUndefined();
           const wsListed = (listed.result?.tools ?? []).filter((tool) =>
-            tool.name.startsWith("ec_ws_"),
+            Object.hasOwn(WorkspaceToolkit.tools, tool.name),
           );
           expect(wsListed.map((tool) => tool.name).sort()).toEqual(expectedWsNames);
           for (const descriptor of wsListed) {

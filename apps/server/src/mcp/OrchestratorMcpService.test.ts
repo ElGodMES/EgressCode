@@ -33,6 +33,7 @@ import {
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
   type ServerProvider,
+  ServerSettings as ServerSettingsContract,
 } from "@egresscode/contracts";
 import { acpRegistryPromptFailure } from "@egresscode/provider-acp-registry/testing";
 import * as HostProcess from "@egresscode/shared/HostProcess";
@@ -82,8 +83,10 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  claimChecklistItemForDelegation,
   listTeamReservations,
   mutateTeamChecklist,
+  mutateTeamScratchpad,
   readTeamChecklist,
   readTeamDelegatedTaskContext,
   readTeamScratchpadNotes,
@@ -92,6 +95,7 @@ import {
   reserveTeamFiles,
   teamScratchpadScope,
 } from "../teamScratchpadStore.ts";
+import { settleProjectedTeamDelegatedTask } from "../teamTaskLifecycle.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
@@ -116,6 +120,8 @@ import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore
 import type * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 
 const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
+const decodeDelegateTaskInput = Schema.decodeUnknownResult(OrchestratorMcpDelegateTaskInput);
+const decodeServerSettings = Schema.decodeUnknownResult(ServerSettingsContract);
 
 const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
@@ -9327,6 +9333,2084 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           }).pipe(
             Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
           );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  type DelegatedTaskRequestCommand = Extract<
+    OrchestrationV2ServerCommand,
+    { readonly type: "delegated_task.request" }
+  >;
+
+  const makeResumeScope = (threadId: ThreadId, tag: string): McpInvocationScope => ({
+    environmentId: EnvironmentId.make(`environment:mcp-resume-${tag}`),
+    requestNamespace: `provider-session:mcp-resume-${tag}`,
+    thread: {
+      threadId,
+      providerSessionId: `provider-session:mcp-resume-${tag}`,
+      providerInstanceId: codexInstanceId,
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  });
+
+  it.effect.each(["failed", "interrupted", "cancelled"] as const)(
+    "resumes %s app-owned task with bounded recovery_context, original baseSha, and inherited handoffs",
+    (priorStatus) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: `ec-resume-${priorStatus}-ws-`,
+          });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), {
+                prefix: `ec-resume-${priorStatus}-state-`,
+              }),
+            ),
+          );
+          const testProjectId = ProjectId.make(`project:resume-${priorStatus}`);
+          const testParentThreadId = ThreadId.make(`thread:resume-parent-${priorStatus}`);
+          const testParentRunId = RunId.make(`run:resume-parent-${priorStatus}`);
+          const testParentNodeId = NodeId.make(`node:resume-parent-${priorStatus}`);
+          const surveyTaskId = NodeId.make(`node:resume-survey-${priorStatus}`);
+          const priorTaskId = NodeId.make(`node:resume-prior-${priorStatus}`);
+          const priorChildThreadId = ThreadId.make(`thread:resume-prior-child-${priorStatus}`);
+          const priorChildRunId = RunId.make(`run:resume-prior-child-${priorStatus}`);
+          const resumedTaskId = NodeId.make(`node:resume-next-${priorStatus}`);
+          const resumedChildThreadId = ThreadId.make(`thread:resume-next-child-${priorStatus}`);
+          const resumedChildRunId = RunId.make(`run:resume-next-child-${priorStatus}`);
+          const originalBaseSha = "1111111111111111111111111111111111111111";
+          const midSha = "2222222222222222222222222222222222222222";
+          const finalHeadSha = "3333333333333333333333333333333333333333";
+          const resumeScope = makeResumeScope(testParentThreadId, priorStatus);
+
+          yield* baseFs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+          yield* baseFs.writeFileString(
+            path.join(workspaceRoot, "src", "parser.ts"),
+            "export const parsed = true;\n",
+          );
+
+          const stageRef = yield* Ref.make<
+            "prior_running" | "prior_terminal" | "resumed_running" | "resumed_completed"
+          >("prior_running");
+          const dispatchedCommandsRef = yield* Ref.make<Array<DelegatedTaskRequestCommand>>([]);
+          const gitCallsRef = yield* Ref.make<
+            Array<{ readonly cwd: string; readonly args: ReadonlyArray<string> }>
+          >([]);
+          const hugeGitLines = Array.from({ length: 120 }, (_, i) => `M  src/file-${i}.ts`).join(
+            "\n",
+          );
+          const hugeDiffLines = Array.from(
+            { length: 120 },
+            (_, i) => `12\t4\tsrc/file-${i}.ts`,
+          ).join("\n");
+          const partialSummary =
+            priorStatus === "failed"
+              ? `Partial parser work before error: ${"x".repeat(5_000)} END_OF_FAILED_REPORT`
+              : "Partially implemented parser; stopped before tests.";
+          const surveySummary = "Survey evidence: parser lives in src/parser.ts.";
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId: testProjectId,
+            worktreePath: workspaceRoot,
+            ...(threadId === priorChildThreadId || threadId === resumedChildThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: testParentThreadId,
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const subagentsForStage = (
+            stage: "prior_running" | "prior_terminal" | "resumed_running" | "resumed_completed",
+            commands: ReadonlyArray<DelegatedTaskRequestCommand>,
+          ) => {
+            const items: Array<Record<string, unknown>> = [
+              {
+                id: surveyTaskId,
+                threadId: testParentThreadId,
+                origin: "app_owned",
+                childThreadId: ThreadId.make(`thread:resume-survey-child-${priorStatus}`),
+                providerInstanceId: codexInstanceId,
+                driver: "codex",
+                model: "gpt-5.4",
+                prompt: "Survey workspace",
+                status: "completed",
+                result: surveySummary,
+              },
+            ];
+            if (commands.length >= 1) {
+              items.push({
+                id: priorTaskId,
+                threadId: testParentThreadId,
+                origin: "app_owned",
+                childThreadId: priorChildThreadId,
+                providerInstanceId: codexInstanceId,
+                driver: "codex",
+                model: "gpt-5.4",
+                prompt: commands[0]!.task,
+                status: stage === "prior_running" ? "running" : priorStatus,
+                result: stage === "prior_running" ? null : partialSummary,
+                ...(stage === "prior_running" ? {} : { completedAt: DateTime.makeUnsafe(200) }),
+              });
+            }
+            if (commands.length >= 2) {
+              items.push({
+                id: resumedTaskId,
+                threadId: testParentThreadId,
+                origin: "app_owned",
+                childThreadId: resumedChildThreadId,
+                providerInstanceId: codexInstanceId,
+                driver: "codex",
+                model: "gpt-5.4",
+                prompt: commands[1]!.task,
+                resumedFromTaskId: commands[1]!.resumedFromTaskId,
+                status: stage === "resumed_completed" ? "completed" : "running",
+                result:
+                  stage === "resumed_completed"
+                    ? "Finished parser implementation and verified tests."
+                    : null,
+                ...(stage === "resumed_completed" ? { completedAt: DateTime.makeUnsafe(400) } : {}),
+              });
+            }
+            return items;
+          };
+
+          const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)(
+            {
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.gen(function* () {
+                  const stage = yield* Ref.get(stageRef);
+                  const commands = yield* Ref.get(dispatchedCommandsRef);
+                  if (threadId === testParentThreadId) {
+                    return {
+                      ...idleThreadProjection(makeShell(testParentThreadId)),
+                      runs: [
+                        {
+                          id: testParentRunId,
+                          ordinal: 1,
+                          status: "running",
+                          rootNodeId: testParentNodeId,
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        },
+                      ],
+                      subagents: subagentsForStage(stage, commands),
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }
+                  if (threadId === priorChildThreadId) {
+                    const isTerminal = stage !== "prior_running";
+                    return {
+                      ...idleThreadProjection(makeShell(priorChildThreadId)),
+                      runs: [
+                        {
+                          id: priorChildRunId,
+                          ordinal: 1,
+                          status: isTerminal ? priorStatus : "running",
+                          delegatedTaskId: priorTaskId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        },
+                      ],
+                      messages: [],
+                      turnItems: [],
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }
+                  const isResumedDone = stage === "resumed_completed";
+                  return {
+                    ...idleThreadProjection(makeShell(resumedChildThreadId)),
+                    runs: [
+                      {
+                        id: resumedChildRunId,
+                        ordinal: 1,
+                        status: isResumedDone ? "completed" : "running",
+                        delegatedTaskId: resumedTaskId,
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                      },
+                    ],
+                    messages: [],
+                    turnItems: [],
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const existing = yield* Ref.get(dispatchedCommandsRef);
+                    const isFirst = existing.length === 0;
+                    yield* Ref.update(dispatchedCommandsRef, (list) => [...list, command]);
+                    const id = isFirst ? priorTaskId : resumedTaskId;
+                    const resolvedChildThreadId = isFirst
+                      ? priorChildThreadId
+                      : resumedChildThreadId;
+                    return {
+                      sequence: existing.length + 1,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id,
+                              threadId: testParentThreadId,
+                              origin: "app_owned",
+                              childThreadId: resolvedChildThreadId,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              ...(command.resumedFromTaskId === undefined
+                                ? {}
+                                : { resumedFromTaskId: command.resumedFromTaskId }),
+                              status: "running",
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            },
+          );
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            threadManagementLayer,
+            ServerSettings.layerTest({
+              agentRoleAssignments: {
+                coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "Resume Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () =>
+                Ref.get(stageRef).pipe(
+                  Effect.map((stage) => ({
+                    commitSha:
+                      stage === "prior_running"
+                        ? originalBaseSha
+                        : stage === "resumed_completed"
+                          ? finalHeadSha
+                          : midSha,
+                  })),
+                ),
+              execute: (input) =>
+                Ref.update(gitCallsRef, (calls) => [
+                  ...calls,
+                  { cwd: input.cwd, args: input.args },
+                ]).pipe(
+                  Effect.as({
+                    exitCode: 0,
+                    stdout: input.args.includes("status")
+                      ? priorStatus === "failed"
+                        ? hugeGitLines
+                        : "M  src/parser.ts\n"
+                      : input.args.includes("--numstat")
+                        ? priorStatus === "failed"
+                          ? hugeDiffLines
+                          : "14\t2\tsrc/parser.ts\n"
+                        : "",
+                    stderr: "",
+                  } as never),
+                ),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [{ id: "item-recover", text: "Build parser", status: "pending" }],
+            });
+            yield* mutateTeamScratchpad(scratchpadScope, {
+              action: "append",
+              author: "Coder",
+              heading: "Parser progress",
+              note:
+                priorStatus === "failed"
+                  ? `Scratchpad note: ${"z".repeat(6_000)}`
+                  : "Tokenizer done; AST tests pending.",
+            });
+
+            const first = yield* service.delegateTask(resumeScope, {
+              role: "implementation",
+              checklistItemId: "item-recover",
+              handoffTaskIds: [surveyTaskId],
+              recordToScratchpad: { heading: "Recovery report", author: "Coder" },
+              task: "Implement src/parser.ts.",
+              mode: "async",
+              clientRequestId: `req-prior-${priorStatus}`,
+            });
+            assert.equal(first.taskId, priorTaskId);
+            assert.equal(first.baseSha, originalBaseSha);
+
+            yield* Ref.set(stageRef, "prior_terminal");
+            const priorTerminal = yield* service.taskStatus(resumeScope, priorTaskId);
+            assert.equal(priorTerminal.status, priorStatus);
+            assert.equal((yield* readTeamChecklist(scratchpadScope)).items[0]?.status, "pending");
+
+            const resumed = yield* service.delegateTask(resumeScope, {
+              role: "implementation",
+              resumeFromTaskId: priorTaskId,
+              task: "Finish parser and run tests.",
+              mode: "async",
+              clientRequestId: `req-resume-${priorStatus}`,
+            });
+            assert.equal(resumed.taskId, resumedTaskId);
+            assert.equal(resumed.resumedFromTaskId, priorTaskId);
+            assert.equal(resumed.baseSha, originalBaseSha);
+            assert.equal(
+              (yield* readTeamChecklist(scratchpadScope)).items[0]?.status,
+              "in_progress",
+            );
+
+            const commands = yield* Ref.get(dispatchedCommandsRef);
+            assert.equal(commands.length, 2);
+            const resumedCommand = commands[1]!;
+            assert.equal(resumedCommand.resumedFromTaskId, priorTaskId);
+            assert.include(resumedCommand.task, "<recovery_context");
+            assert.include(resumedCommand.task, `sourceTaskId: ${priorTaskId}`);
+            assert.include(resumedCommand.task, `sourceStatus: ${priorStatus}`);
+            assert.include(resumedCommand.task, "checklistItemId: item-recover");
+            assert.include(resumedCommand.task, `originalBaseSha: ${originalBaseSha}`);
+            assert.include(resumedCommand.task, `handoffTaskIds: ${surveyTaskId}`);
+            assert.include(resumedCommand.task, surveySummary);
+            assert.include(resumedCommand.task, "### Latest ec_scratchpad tail");
+            assert.include(
+              resumedCommand.task,
+              priorStatus === "failed" ? "END_OF_FAILED_REPORT" : "Parser progress",
+            );
+            assert.include(resumedCommand.task, "### Git status");
+            assert.include(resumedCommand.task, `### Git diff --numstat (vs ${originalBaseSha})`);
+            assert.include(resumedCommand.task, "### Prior partial summary / error");
+
+            const recoveryMatch = resumedCommand.task.match(
+              /<recovery_context chars="\d+">[\s\S]*?<\/recovery_context>/,
+            );
+            assert.isNotNull(recoveryMatch);
+            assert.isAtMost(Buffer.byteLength(recoveryMatch![0], "utf8"), 16_384);
+
+            const gitCalls = yield* Ref.get(gitCallsRef);
+            const numstatCall = gitCalls.find(
+              (call) => call.args.includes("--numstat") && call.args.includes(originalBaseSha),
+            );
+            assert.isDefined(numstatCall);
+            assert.isUndefined(
+              gitCalls.find(
+                (call) => call.args.includes("--numstat") && call.args.includes(midSha),
+              ),
+            );
+
+            yield* Ref.set(stageRef, "resumed_completed");
+            const completed = yield* service.taskStatus(resumeScope, resumedTaskId);
+            assert.equal(completed.status, "completed");
+            assert.equal(completed.resumedFromTaskId, priorTaskId);
+            assert.equal(completed.baseSha, originalBaseSha);
+            assert.equal(completed.receipt?.baseSha, originalBaseSha);
+            assert.equal(completed.receipt?.headSha, finalHeadSha);
+            assert.equal(completed.receipt?.checklistItemId, "item-recover");
+            assert.equal((yield* readTeamChecklist(scratchpadScope)).items[0]?.status, "completed");
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "reuses isolated worktree path and preserves original baseSha across chained resumes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-worktree-ws-",
+          });
+          const isolatedWorktreePath = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-worktree-iso-",
+          });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-worktree-state-" }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:resume-worktree");
+          const testParentThreadId = ThreadId.make("thread:resume-worktree-parent");
+          const testParentRunId = RunId.make("run:resume-worktree-parent");
+          const testParentNodeId = NodeId.make("node:resume-worktree-parent");
+          const task1Id = NodeId.make("node:resume-wt-1");
+          const task2Id = NodeId.make("node:resume-wt-2");
+          const task3Id = NodeId.make("node:resume-wt-3");
+          const child1Id = ThreadId.make("thread:resume-wt-child-1");
+          const child2Id = ThreadId.make("thread:resume-wt-child-2");
+          const child3Id = ThreadId.make("thread:resume-wt-child-3");
+          const originalBaseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+          const midSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+          const isolatedBranch = "ec/isolated-worker";
+          const resumeScope = makeResumeScope(testParentThreadId, "worktree");
+
+          const commandsRef = yield* Ref.make<Array<DelegatedTaskRequestCommand>>([]);
+          const gitCwdsRef = yield* Ref.make<Array<string>>([]);
+          const task2FailedRef = yield* Ref.make(false);
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId: testProjectId,
+            worktreePath: threadId === testParentThreadId ? workspaceRoot : isolatedWorktreePath,
+            branch: threadId === testParentThreadId ? "main" : isolatedBranch,
+            ...(threadId !== testParentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: testParentThreadId,
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)(
+            {
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.gen(function* () {
+                  const commands = yield* Ref.get(commandsRef);
+                  const task2Failed = yield* Ref.get(task2FailedRef);
+                  if (threadId === testParentThreadId) {
+                    const subagents: Array<Record<string, unknown>> = [
+                      {
+                        id: task1Id,
+                        threadId: testParentThreadId,
+                        origin: "app_owned",
+                        childThreadId: child1Id,
+                        providerInstanceId: codexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: "Initial isolated work",
+                        status: "failed",
+                        result: "Crashed in isolated worktree",
+                        completedAt: DateTime.makeUnsafe(100),
+                      },
+                    ];
+                    if (commands.length >= 1) {
+                      subagents.push({
+                        id: task2Id,
+                        threadId: testParentThreadId,
+                        origin: "app_owned",
+                        childThreadId: child2Id,
+                        providerInstanceId: codexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: commands[0]!.task,
+                        resumedFromTaskId: commands[0]!.resumedFromTaskId,
+                        status: task2Failed ? "interrupted" : "running",
+                        result: task2Failed ? "Interrupted on second attempt" : null,
+                        ...(task2Failed ? { completedAt: DateTime.makeUnsafe(200) } : {}),
+                      });
+                    }
+                    if (commands.length >= 2) {
+                      subagents.push({
+                        id: task3Id,
+                        threadId: testParentThreadId,
+                        origin: "app_owned",
+                        childThreadId: child3Id,
+                        providerInstanceId: codexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: commands[1]!.task,
+                        resumedFromTaskId: commands[1]!.resumedFromTaskId,
+                        status: "running",
+                        result: null,
+                      });
+                    }
+                    return {
+                      ...idleThreadProjection(makeShell(testParentThreadId)),
+                      runs: [
+                        {
+                          id: testParentRunId,
+                          ordinal: 1,
+                          status: "running",
+                          rootNodeId: testParentNodeId,
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        },
+                      ],
+                      subagents,
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }
+                  const isChild1 = threadId === child1Id;
+                  const isChild2 = threadId === child2Id;
+                  return {
+                    ...idleThreadProjection(makeShell(threadId)),
+                    runs: [
+                      {
+                        id: RunId.make(`run:${threadId}`),
+                        ordinal: 1,
+                        status: isChild1
+                          ? "failed"
+                          : isChild2 && task2Failed
+                            ? "interrupted"
+                            : "running",
+                        delegatedTaskId: isChild1 ? task1Id : isChild2 ? task2Id : task3Id,
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                      },
+                    ],
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const existing = yield* Ref.get(commandsRef);
+                    yield* Ref.update(commandsRef, (list) => [...list, command]);
+                    const isFirstResume = existing.length === 0;
+                    const id = isFirstResume ? task2Id : task3Id;
+                    const resolvedChildThreadId = isFirstResume ? child2Id : child3Id;
+                    return {
+                      sequence: existing.length + 1,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id,
+                              threadId: testParentThreadId,
+                              origin: "app_owned",
+                              childThreadId: resolvedChildThreadId,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              ...(command.resumedFromTaskId === undefined
+                                ? {}
+                                : { resumedFromTaskId: command.resumedFromTaskId }),
+                              status: "running",
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            },
+          );
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            threadManagementLayer,
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "Worktree Resume Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () => Effect.succeed({ commitSha: midSha }),
+              execute: (input) =>
+                Ref.update(gitCwdsRef, (cwds) => [...cwds, input.cwd]).pipe(
+                  Effect.as({
+                    exitCode: 0,
+                    stdout: input.args.includes("--numstat")
+                      ? "5\t1\tsrc/wt.ts\n"
+                      : "M  src/wt.ts\n",
+                    stderr: "",
+                  } as never),
+                ),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: task1Id,
+              childThreadId: child1Id,
+              registrationState: "bound",
+              baseSha: originalBaseSha,
+              root: isolatedWorktreePath,
+            });
+
+            const resume1 = yield* service.delegateTask(resumeScope, {
+              resumeFromTaskId: task1Id,
+              isolation: "worktree",
+              task: "Continue isolated worktree attempt 2.",
+              mode: "async",
+              clientRequestId: "wt-resume-1",
+            });
+            assert.equal(resume1.taskId, task2Id);
+            assert.equal(resume1.baseSha, originalBaseSha);
+            assert.equal(resume1.resumedFromTaskId, task1Id);
+
+            yield* Ref.set(task2FailedRef, true);
+            const resume2 = yield* service.delegateTask(resumeScope, {
+              resumeFromTaskId: task2Id,
+              task: "Continue isolated worktree attempt 3.",
+              mode: "async",
+              clientRequestId: "wt-resume-2",
+            });
+            assert.equal(resume2.taskId, task3Id);
+            assert.equal(resume2.baseSha, originalBaseSha);
+            assert.equal(resume2.resumedFromTaskId, task2Id);
+
+            const commands = yield* Ref.get(commandsRef);
+            assert.equal(commands.length, 2);
+            for (const cmd of commands) {
+              assert.deepEqual(cmd.workspaceStrategy, {
+                type: "existing_worktree",
+                worktreePath: isolatedWorktreePath,
+                branch: isolatedBranch,
+              });
+              assert.include(cmd.task, "- worktreeReused: true");
+              assert.include(cmd.task, `- originalBaseSha: ${originalBaseSha}`);
+            }
+            const cwds = yield* Ref.get(gitCwdsRef);
+            assert.isTrue(cwds.length >= 2);
+            assert.isTrue(cwds.every((cwd) => cwd === isolatedWorktreePath));
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rejects invalid, active, completed, remote, conflicting-checklist, and concurrent duplicate resumes while allowing idempotent retries",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-reject-ws-",
+          });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-reject-state-" }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:resume-reject");
+          const testParentThreadId = ThreadId.make("thread:resume-reject-parent");
+          const testParentRunId = RunId.make("run:resume-reject-parent");
+          const testParentNodeId = NodeId.make("node:resume-reject-parent");
+          const activeTaskId = NodeId.make("node:resume-active");
+          const completedTaskId = NodeId.make("node:resume-completed");
+          const remoteTaskId = NodeId.make("node:resume-remote");
+          const failedTaskId = NodeId.make("node:resume-failed");
+          const activeChildId = ThreadId.make("thread:resume-active-child");
+          const completedChildId = ThreadId.make("thread:resume-completed-child");
+          const failedChildId = ThreadId.make("thread:resume-failed-child");
+          const resumeScope = makeResumeScope(testParentThreadId, "reject");
+
+          const dispatchEntered = yield* Deferred.make<void>();
+          const allowDispatchFinish = yield* Deferred.make<void>();
+          const receiptsRef = yield* Ref.make(
+            new Map<string, { taskId: NodeId; childThreadId: ThreadId }>(),
+          );
+          const dispatchCountRef = yield* Ref.make(0);
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId: testProjectId,
+            worktreePath: workspaceRoot,
+            ...(threadId !== testParentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: testParentThreadId,
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)(
+            {
+              hasReceipt: (commandId) =>
+                Ref.get(receiptsRef).pipe(Effect.map((map) => map.has(commandId))),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.gen(function* () {
+                  const receipts = yield* Ref.get(receiptsRef);
+                  if (threadId === testParentThreadId) {
+                    const resumedSubagents = [...receipts.values()].map(
+                      ({ taskId, childThreadId: resumedChildId }) => ({
+                        id: taskId,
+                        threadId: testParentThreadId,
+                        origin: "app_owned",
+                        childThreadId: resumedChildId,
+                        providerInstanceId: codexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: "Resumed task",
+                        resumedFromTaskId: failedTaskId,
+                        status: "running",
+                        result: null,
+                      }),
+                    );
+                    return {
+                      ...idleThreadProjection(makeShell(testParentThreadId)),
+                      runs: [
+                        {
+                          id: testParentRunId,
+                          ordinal: 1,
+                          status: "running",
+                          rootNodeId: testParentNodeId,
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        },
+                      ],
+                      subagents: [
+                        {
+                          id: activeTaskId,
+                          threadId: testParentThreadId,
+                          origin: "app_owned",
+                          childThreadId: activeChildId,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: "Active",
+                          status: "running",
+                          result: null,
+                        },
+                        {
+                          id: completedTaskId,
+                          threadId: testParentThreadId,
+                          origin: "app_owned",
+                          childThreadId: completedChildId,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: "Done",
+                          status: "completed",
+                          result: "All done.",
+                          completedAt: DateTime.makeUnsafe(100),
+                        },
+                        {
+                          id: remoteTaskId,
+                          threadId: testParentThreadId,
+                          origin: "app_owned",
+                          childThreadId: null,
+                          remoteChild: {
+                            environmentId: EnvironmentId.make("env:remote-1"),
+                            threadId: ThreadId.make("thread:remote-child"),
+                            label: "Remote",
+                          },
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: "Remote",
+                          status: "failed",
+                          result: "Remote failure",
+                        },
+                        {
+                          id: failedTaskId,
+                          threadId: testParentThreadId,
+                          origin: "app_owned",
+                          childThreadId: failedChildId,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: "Failed",
+                          status: "failed",
+                          result: "Boom",
+                          completedAt: DateTime.makeUnsafe(150),
+                        },
+                        ...resumedSubagents,
+                      ],
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }
+                  const runStatus =
+                    threadId === activeChildId
+                      ? "running"
+                      : threadId === completedChildId
+                        ? "completed"
+                        : threadId === failedChildId
+                          ? "failed"
+                          : "running";
+                  const delegatedTaskId =
+                    threadId === activeChildId
+                      ? activeTaskId
+                      : threadId === completedChildId
+                        ? completedTaskId
+                        : threadId === failedChildId
+                          ? failedTaskId
+                          : [...receipts.values()].find((r) => r.childThreadId === threadId)
+                              ?.taskId;
+                  return {
+                    ...idleThreadProjection(makeShell(threadId)),
+                    runs: [
+                      {
+                        id: RunId.make(`run:${threadId}`),
+                        ordinal: 1,
+                        status: runStatus,
+                        delegatedTaskId,
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                      },
+                    ],
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const existing = (yield* Ref.get(receiptsRef)).get(command.commandId);
+                    if (existing !== undefined) {
+                      return {
+                        sequence: 1,
+                        storedEvents: [
+                          {
+                            event: {
+                              type: "subagent.updated",
+                              payload: {
+                                id: existing.taskId,
+                                threadId: testParentThreadId,
+                                origin: "app_owned",
+                                childThreadId: existing.childThreadId,
+                                providerInstanceId: codexInstanceId,
+                                driver: "codex",
+                                model: "gpt-5.4",
+                                prompt: command.task,
+                                resumedFromTaskId: command.resumedFromTaskId,
+                                status: "running",
+                                result: null,
+                              },
+                            },
+                          },
+                        ],
+                      } as never;
+                    }
+                    yield* Ref.update(dispatchCountRef, (n) => n + 1);
+                    yield* Deferred.succeed(dispatchEntered, undefined);
+                    yield* Deferred.await(allowDispatchFinish);
+                    const taskId = IdAllocator.derive.delegatedTaskNode({
+                      commandId: command.commandId,
+                    });
+                    const resolvedChildThreadId = IdAllocator.derive.delegatedTaskThread({
+                      commandId: command.commandId,
+                    });
+                    yield* Ref.update(receiptsRef, (map) => {
+                      const next = new Map(map);
+                      next.set(command.commandId, { taskId, childThreadId: resolvedChildThreadId });
+                      return next;
+                    });
+                    return {
+                      sequence: 1,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id: taskId,
+                              threadId: testParentThreadId,
+                              origin: "app_owned",
+                              childThreadId: resolvedChildThreadId,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              resumedFromTaskId: command.resumedFromTaskId,
+                              status: "running",
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 2, storedEvents: [] } as never;
+                }),
+            },
+          );
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            threadManagementLayer,
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "Reject Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () =>
+                Effect.succeed({ commitSha: "1111111111111111111111111111111111111111" }),
+              execute: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [
+                { id: "item-orig", text: "Original", status: "pending" },
+                { id: "item-other", text: "Other", status: "pending" },
+              ],
+            });
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: failedTaskId,
+              childThreadId: failedChildId,
+              registrationState: "bound",
+              checklistItemId: "item-orig",
+              baseSha: "1111111111111111111111111111111111111111",
+              root: workspaceRoot,
+            });
+
+            const missing = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: NodeId.make("node:does-not-exist"),
+                task: "Resume missing",
+              })
+              .pipe(Effect.flip);
+            assert.equal(missing.code, "task_not_found");
+
+            const active = yield* service
+              .delegateTask(resumeScope, { resumeFromTaskId: activeTaskId, task: "Resume active" })
+              .pipe(Effect.flip);
+            assert.equal(active.code, "invalid_request");
+            assert.include(active.message, "still active");
+
+            const completed = yield* service
+              .delegateTask(resumeScope, { resumeFromTaskId: completedTaskId, task: "Resume done" })
+              .pipe(Effect.flip);
+            assert.equal(completed.code, "invalid_request");
+            assert.include(completed.message, "already completed");
+
+            const remote = yield* service
+              .delegateTask(resumeScope, { resumeFromTaskId: remoteTaskId, task: "Resume remote" })
+              .pipe(Effect.flip);
+            assert.equal(remote.code, "invalid_request");
+            assert.include(remote.message, "remote");
+
+            const conflictingChecklist = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: failedTaskId,
+                checklistItemId: "item-other",
+                task: "Resume with mismatched checklist",
+              })
+              .pipe(Effect.flip);
+            assert.equal(conflictingChecklist.code, "invalid_request");
+            assert.include(conflictingChecklist.message, "checklistItemId");
+
+            const fiberA = yield* Effect.forkChild(
+              service
+                .delegateTask(resumeScope, {
+                  resumeFromTaskId: failedTaskId,
+                  task: "Resume A",
+                  clientRequestId: "dup-a",
+                })
+                .pipe(Effect.result),
+            );
+            yield* Deferred.await(dispatchEntered);
+            const fiberB = yield* Effect.forkChild(
+              service
+                .delegateTask(resumeScope, {
+                  resumeFromTaskId: failedTaskId,
+                  task: "Resume B",
+                  clientRequestId: "dup-b",
+                })
+                .pipe(Effect.result),
+            );
+            yield* Deferred.succeed(allowDispatchFinish, undefined);
+            const [resA, resB] = yield* Effect.all([Fiber.join(fiberA), Fiber.join(fiberB)]);
+            assert.isTrue(Result.isSuccess(resA));
+            assert.isTrue(Result.isFailure(resB));
+            if (Result.isFailure(resB)) {
+              assert.equal(resB.failure.code, "invalid_request");
+              assert.include(resB.failure.message, "already been resumed");
+            }
+            assert.equal(yield* Ref.get(dispatchCountRef), 1);
+
+            const dupSeq = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: failedTaskId,
+                task: "Resume C",
+                clientRequestId: "dup-c",
+              })
+              .pipe(Effect.flip);
+            assert.equal(dupSeq.code, "invalid_request");
+            assert.include(dupSeq.message, "already been resumed");
+
+            const retry = yield* service.delegateTask(resumeScope, {
+              resumeFromTaskId: failedTaskId,
+              task: "Resume A",
+              clientRequestId: "dup-a",
+            });
+            if (Result.isSuccess(resA)) {
+              assert.equal(retry.taskId, resA.success.taskId);
+            }
+            assert.equal(yield* Ref.get(dispatchCountRef), 1);
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "transfers checklist claim and stale prior-child reservations atomically on resume and cleans up on rollback",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-handoff-ws-",
+          });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-handoff-state-" }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:resume-handoff");
+          const testParentThreadId = ThreadId.make("thread:resume-handoff-parent");
+          const testParentRunId = RunId.make("run:resume-handoff-parent");
+          const testParentNodeId = NodeId.make("node:resume-handoff-parent");
+          const priorTask1Id = NodeId.make("node:resume-handoff-prior-1");
+          const priorChild1Id = ThreadId.make("thread:resume-handoff-child-1");
+          const resumedTask1Id = NodeId.make("node:resume-handoff-next-1");
+          const resumedChild1Id = ThreadId.make("thread:resume-handoff-next-child-1");
+          const priorTask2Id = NodeId.make("node:resume-handoff-prior-2");
+          const priorChild2Id = ThreadId.make("thread:resume-handoff-child-2");
+          const resumedTask2Id = NodeId.make("node:resume-handoff-next-2");
+          const resumedChild2Id = ThreadId.make("thread:resume-handoff-next-child-2");
+          const testSiblingThreadId = ThreadId.make("thread:resume-handoff-sibling");
+          const resumeScope = makeResumeScope(testParentThreadId, "handoff");
+
+          type SubagentProjection = OrchestrationV2ThreadProjection["subagents"][number];
+          const resumed1CompletedRef = yield* Ref.make(false);
+          const failNextDispatchRef = yield* Ref.make(false);
+          const dispatchedTasksRef = yield* Ref.make<Array<SubagentProjection>>([]);
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId: testProjectId,
+            worktreePath: workspaceRoot,
+            ...(threadId !== testParentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: testParentThreadId,
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)(
+            {
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.gen(function* () {
+                  const resumed1Done = yield* Ref.get(resumed1CompletedRef);
+                  const dispatched = yield* Ref.get(dispatchedTasksRef);
+                  if (threadId === testParentThreadId) {
+                    return {
+                      ...idleThreadProjection(makeShell(testParentThreadId)),
+                      runs: [
+                        {
+                          id: testParentRunId,
+                          ordinal: 1,
+                          status: "running",
+                          rootNodeId: testParentNodeId,
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        },
+                      ],
+                      subagents: [
+                        {
+                          id: priorTask1Id,
+                          threadId: testParentThreadId,
+                          origin: "app_owned",
+                          childThreadId: priorChild1Id,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: "Prior unsettled task 1",
+                          status: "failed",
+                          result: "Failed before settlement",
+                          completedAt: DateTime.makeUnsafe(100),
+                        },
+                        {
+                          id: priorTask2Id,
+                          threadId: testParentThreadId,
+                          origin: "app_owned",
+                          childThreadId: priorChild2Id,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: "Prior unsettled task 2",
+                          status: "interrupted",
+                          result: "Interrupted before settlement",
+                          completedAt: DateTime.makeUnsafe(120),
+                        },
+                        ...dispatched.map((task) =>
+                          task.id === resumedTask1Id && resumed1Done
+                            ? {
+                                ...task,
+                                status: "completed",
+                                result: "Completed after handoff",
+                                completedAt: DateTime.makeUnsafe(300),
+                              }
+                            : task,
+                        ),
+                      ],
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }
+                  const runStatus =
+                    threadId === priorChild1Id
+                      ? "failed"
+                      : threadId === priorChild2Id
+                        ? "interrupted"
+                        : threadId === resumedChild1Id && resumed1Done
+                          ? "completed"
+                          : "running";
+                  const delegatedTaskId =
+                    threadId === priorChild1Id
+                      ? priorTask1Id
+                      : threadId === priorChild2Id
+                        ? priorTask2Id
+                        : threadId === resumedChild1Id
+                          ? resumedTask1Id
+                          : resumedTask2Id;
+                  return {
+                    ...idleThreadProjection(makeShell(threadId)),
+                    runs: [
+                      {
+                        id: RunId.make(`run:${threadId}`),
+                        ordinal: 1,
+                        status: runStatus,
+                        delegatedTaskId,
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                      },
+                    ],
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const shouldFail = yield* Ref.get(failNextDispatchRef);
+                    if (shouldFail) {
+                      yield* Ref.set(failNextDispatchRef, false);
+                      return yield* new OrchestratorDispatchError({
+                        commandId: command.commandId,
+                        commandType: command.type,
+                        cause: "Simulated transient dispatch failure",
+                      });
+                    }
+                    const isTask1 = command.resumedFromTaskId === priorTask1Id;
+                    const id = isTask1 ? resumedTask1Id : resumedTask2Id;
+                    const resolvedChildThreadId = isTask1 ? resumedChild1Id : resumedChild2Id;
+                    const payload = {
+                      id,
+                      threadId: testParentThreadId,
+                      origin: "app_owned",
+                      childThreadId: resolvedChildThreadId,
+                      providerInstanceId: codexInstanceId,
+                      driver: "codex",
+                      model: "gpt-5.4",
+                      prompt: command.task,
+                      resumedFromTaskId: command.resumedFromTaskId,
+                      status: "running",
+                      result: null,
+                    } as unknown as SubagentProjection;
+                    yield* Ref.update(dispatchedTasksRef, (list) => [...list, payload]);
+                    return {
+                      sequence: 1,
+                      storedEvents: [{ event: { type: "subagent.updated", payload } }],
+                    } as never;
+                  }
+                  return { sequence: 2, storedEvents: [] } as never;
+                }),
+            },
+          );
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            threadManagementLayer,
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "Handoff Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () =>
+                Effect.succeed({ commitSha: "1111111111111111111111111111111111111111" }),
+              execute: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+            const priorClaim1 = "command:prior-claim-1";
+            const priorClaim2 = "command:prior-claim-2";
+
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [
+                { id: "item-transfer", text: "Transfer me", status: "pending" },
+                { id: "item-rollback", text: "Rollback me", status: "pending" },
+              ],
+            });
+            yield* claimChecklistItemForDelegation(scratchpadScope, {
+              id: "item-transfer",
+              claimToken: priorClaim1,
+            });
+            yield* claimChecklistItemForDelegation(scratchpadScope, {
+              id: "item-rollback",
+              claimToken: priorClaim2,
+            });
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: priorTask1Id,
+              childThreadId: priorChild1Id,
+              commandId: priorClaim1,
+              claimToken: priorClaim1,
+              registrationState: "bound",
+              checklistItemId: "item-transfer",
+              baseSha: "1111111111111111111111111111111111111111",
+              root: workspaceRoot,
+            });
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: priorTask2Id,
+              childThreadId: priorChild2Id,
+              commandId: priorClaim2,
+              claimToken: priorClaim2,
+              registrationState: "bound",
+              checklistItemId: "item-rollback",
+              baseSha: "1111111111111111111111111111111111111111",
+              root: workspaceRoot,
+            });
+            yield* reserveTeamFiles(scratchpadScope, {
+              ownerThreadId: priorChild1Id,
+              ownerLabel: "Coder",
+              checklistItemId: "item-transfer",
+              root: workspaceRoot,
+              files: ["src/transfer.ts"],
+              mode: "block",
+            });
+            yield* reserveTeamFiles(scratchpadScope, {
+              ownerThreadId: priorChild2Id,
+              ownerLabel: "Coder",
+              checklistItemId: "item-rollback",
+              root: workspaceRoot,
+              files: ["src/rollback.ts"],
+              mode: "block",
+            });
+            yield* reserveTeamFiles(scratchpadScope, {
+              ownerThreadId: testSiblingThreadId,
+              ownerLabel: "Sibling",
+              root: workspaceRoot,
+              files: ["src/sibling.ts"],
+              mode: "warn",
+            });
+
+            const resumed1 = yield* service.delegateTask(resumeScope, {
+              resumeFromTaskId: priorTask1Id,
+              task: "Take over transfer item.",
+              mode: "async",
+              clientRequestId: "handoff-ok-1",
+            });
+            assert.equal(resumed1.taskId, resumedTask1Id);
+            const itemAfterTransfer = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (item) => item.id === "item-transfer",
+            );
+            assert.equal(itemAfterTransfer?.status, "in_progress");
+            assert.notEqual(itemAfterTransfer?.claim, priorClaim1);
+            assert.isDefined(itemAfterTransfer?.claim);
+
+            const reservationsAfterTransfer = yield* listTeamReservations(scratchpadScope);
+            assert.isUndefined(
+              reservationsAfterTransfer.find((r) => r.ownerThreadId === priorChild1Id),
+            );
+            const transferredRes = reservationsAfterTransfer.find(
+              (r) => r.ownerThreadId === resumedChild1Id,
+            );
+            assert.isDefined(transferredRes);
+            assert.deepEqual(transferredRes?.files, ["src/transfer.ts"]);
+
+            yield* settleProjectedTeamDelegatedTask(
+              scratchpadScope,
+              {
+                id: priorTask1Id,
+                threadId: testParentThreadId,
+                origin: "app_owned",
+                childThreadId: priorChild1Id,
+                status: "failed",
+                result: "Late failure notice",
+              } as SubagentProjection,
+              undefined,
+            );
+            const itemAfterLateSettle = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (item) => item.id === "item-transfer",
+            );
+            assert.equal(itemAfterLateSettle?.status, "in_progress");
+            assert.equal(itemAfterLateSettle?.claim, itemAfterTransfer?.claim);
+            assert.isDefined(
+              (yield* listTeamReservations(scratchpadScope)).find(
+                (r) => r.ownerThreadId === resumedChild1Id,
+              ),
+            );
+
+            yield* Ref.set(resumed1CompletedRef, true);
+            const settled1 = yield* service.taskStatus(resumeScope, resumedTask1Id);
+            assert.equal(settled1.status, "completed");
+            assert.equal(
+              (yield* readTeamChecklist(scratchpadScope)).items.find(
+                (item) => item.id === "item-transfer",
+              )?.status,
+              "completed",
+            );
+            assert.isUndefined(
+              (yield* listTeamReservations(scratchpadScope)).find(
+                (r) => r.ownerThreadId === resumedChild1Id,
+              ),
+            );
+
+            yield* Ref.set(failNextDispatchRef, true);
+            const failedResume = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: priorTask2Id,
+                task: "First attempt fails dispatch.",
+                mode: "async",
+                clientRequestId: "handoff-fail-2",
+              })
+              .pipe(Effect.flip);
+            assert.equal(failedResume.code, "orchestration_error");
+
+            const rollbackItem = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (item) => item.id === "item-rollback",
+            );
+            assert.equal(rollbackItem?.status, "pending");
+            assert.isUndefined(rollbackItem?.claim);
+
+            const reservationsAfterRollback = yield* listTeamReservations(scratchpadScope);
+            assert.equal(reservationsAfterRollback.length, 1);
+            assert.equal(reservationsAfterRollback[0]?.ownerThreadId, testSiblingThreadId);
+
+            const retriedResume2 = yield* service.delegateTask(resumeScope, {
+              resumeFromTaskId: priorTask2Id,
+              task: "Retry after rollback.",
+              mode: "async",
+              clientRequestId: "handoff-retry-2",
+            });
+            assert.equal(retriedResume2.taskId, resumedTask2Id);
+            assert.equal(
+              (yield* readTeamChecklist(scratchpadScope)).items.find(
+                (item) => item.id === "item-rollback",
+              )?.status,
+              "in_progress",
+            );
+            const persistedContext2 = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              resumedTask2Id,
+            );
+            assert.equal(persistedContext2?.resumedFromTaskId, priorTask2Id);
+            assert.equal(persistedContext2?.registrationState, "bound");
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "resolves per-role ServerSettings subagentTokenBudgets, per-delegation token budget overrides, resume inheritance, and surfaces tokenBudgetState via task_status",
+    () =>
+      Effect.gen(function* () {
+        const testProjectId = ProjectId.make("project:token-budget-mcp");
+        const testParentThreadId = ThreadId.make("thread:token-budget-parent");
+        const testParentRunId = RunId.make("run:token-budget-parent");
+        const testParentNodeId = NodeId.make("node:token-budget-parent");
+        const budgetScope = makeResumeScope(testParentThreadId, "token-budget");
+
+        const dispatchedRef = yield* Ref.make<
+          Array<Extract<OrchestrationV2ServerCommand, { readonly type: "delegated_task.request" }>>
+        >([]);
+        const subagentStateByIdRef = yield* Ref.make(
+          new Map<
+            NodeId,
+            {
+              readonly id: NodeId;
+              readonly childThreadId: ThreadId;
+              readonly status: "running" | "failed";
+              readonly tokenBudget?: {
+                readonly soft?: number | undefined;
+                readonly hard?: number | undefined;
+              };
+              readonly tokenBudgetState?: {
+                readonly usedTokens: number;
+                readonly softWarningIssued: boolean;
+                readonly hardLimitTriggered: boolean;
+              };
+            }
+          >(),
+        );
+
+        const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell =>
+          ({
+            id: threadId,
+            projectId: testProjectId,
+            title: `Thread ${threadId}`,
+            providerInstanceId: codexInstanceId,
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            lineage:
+              threadId === testParentThreadId
+                ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
+                : {
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent",
+                    rootThreadId: testParentThreadId,
+                  },
+            forkedFrom: null,
+            deletedAt: null,
+            archivedAt: null,
+          }) as unknown as OrchestrationV2ThreadShell;
+
+        const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          hasReceipt: () => Effect.succeed(false),
+          assertProviderInstanceEnabled: () => Effect.void,
+          isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+          getThreadRecords: (threadId) =>
+            Effect.gen(function* () {
+              const states = yield* Ref.get(subagentStateByIdRef);
+              if (threadId === testParentThreadId) {
+                return {
+                  ...idleThreadProjection(makeShell(testParentThreadId)),
+                  runs: [
+                    {
+                      id: testParentRunId,
+                      ordinal: 1,
+                      status: "running",
+                      rootNodeId: testParentNodeId,
+                      providerInstanceId: codexInstanceId,
+                      modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                    },
+                  ],
+                  subagents: [...states.values()].map((item) => ({
+                    id: item.id,
+                    threadId: testParentThreadId,
+                    origin: "app_owned",
+                    childThreadId: item.childThreadId,
+                    providerInstanceId: codexInstanceId,
+                    driver: "codex",
+                    model: "gpt-5.4",
+                    prompt: "Budgeted task",
+                    status: item.status,
+                    result: item.status === "failed" ? "Partial failure" : null,
+                    ...(item.tokenBudget === undefined ? {} : { tokenBudget: item.tokenBudget }),
+                    ...(item.tokenBudgetState === undefined
+                      ? {}
+                      : { tokenBudgetState: item.tokenBudgetState }),
+                  })),
+                } as unknown as OrchestrationV2ThreadProjection;
+              }
+              const owner = [...states.values()].find((item) => item.childThreadId === threadId);
+              return {
+                ...idleThreadProjection(makeShell(threadId)),
+                runs: [
+                  {
+                    id: RunId.make(`run:${threadId}`),
+                    ordinal: 1,
+                    status: owner?.status ?? "running",
+                    ...(owner === undefined ? {} : { delegatedTaskId: owner.id }),
+                    modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                  },
+                ],
+                messages: [],
+                turnItems: [],
+              } as unknown as OrchestrationV2ThreadProjection;
+            }),
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type === "delegated_task.request") {
+                const count = (yield* Ref.get(dispatchedRef)).length + 1;
+                yield* Ref.update(dispatchedRef, (items) => [...items, command]);
+                const id = NodeId.make(`node:budget-task-${count}`);
+                const childThreadId = ThreadId.make(`thread:budget-child-${count}`);
+                const initialBudgetState =
+                  command.tokenBudget === undefined
+                    ? undefined
+                    : {
+                        usedTokens: 0,
+                        softWarningIssued: false,
+                        hardLimitTriggered: false,
+                      };
+                yield* Ref.update(subagentStateByIdRef, (map) => {
+                  const next = new Map(map);
+                  next.set(id, {
+                    id,
+                    childThreadId,
+                    status: "running",
+                    ...(command.tokenBudget === undefined
+                      ? {}
+                      : { tokenBudget: command.tokenBudget }),
+                    ...(initialBudgetState === undefined
+                      ? {}
+                      : { tokenBudgetState: initialBudgetState }),
+                  });
+                  return next;
+                });
+                return {
+                  sequence: count,
+                  storedEvents: [
+                    {
+                      event: {
+                        type: "subagent.updated",
+                        payload: {
+                          id,
+                          threadId: testParentThreadId,
+                          origin: "app_owned",
+                          childThreadId,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: command.task,
+                          ...(command.tokenBudget === undefined
+                            ? {}
+                            : { tokenBudget: command.tokenBudget }),
+                          ...(initialBudgetState === undefined
+                            ? {}
+                            : { tokenBudgetState: initialBudgetState }),
+                          status: "running",
+                          result: null,
+                        },
+                      },
+                    },
+                  ],
+                } as never;
+              }
+              return { sequence: 99, storedEvents: [] } as never;
+            }),
+        });
+
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-token-budget-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+          threadManagementLayer,
+          ServerSettings.layerTest({
+            agentRoleAssignments: {
+              coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              inspector: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            },
+            subagentTokenBudgets: {
+              coder: { soft: 20_000, hard: 40_000 },
+              inspector: { soft: 5_000, hard: 10_000 },
+              default: { soft: 15_000, hard: 30_000 },
+            },
+          }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([readyCodexProvider()]),
+            refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+          }),
+          singleCodexAdapterLayer(),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () =>
+              Effect.succeedSome({
+                id: testProjectId,
+                title: "Budget Project",
+                workspaceRoot: process.cwd(),
+              } as Project),
+          }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+          // 1. Role "implementation" maps to "coder" budget in ServerSettings.
+          const coderTask = yield* service.delegateTask(budgetScope, {
+            role: "implementation",
+            task: "Implement feature",
+            mode: "async",
+            clientRequestId: "budget-coder-1",
+          });
+          assert.deepEqual(coderTask.tokenBudget, { soft: 20_000, hard: 40_000 });
+          assert.deepEqual(coderTask.tokenBudgetState, {
+            usedTokens: 0,
+            softWarningIssued: false,
+            hardLimitTriggered: false,
+          });
+
+          // 2. Role "general" falls back to "default" budget in ServerSettings.
+          const generalTask = yield* service.delegateTask(budgetScope, {
+            role: "general",
+            task: "General task",
+            mode: "async",
+            clientRequestId: "budget-general-2",
+          });
+          assert.deepEqual(generalTask.tokenBudget, { soft: 15_000, hard: 30_000 });
+
+          // 3. Per-delegation override wins over per-role setting.
+          const overrideTask = yield* service.delegateTask(budgetScope, {
+            role: "implementation",
+            task: "Tight budget task",
+            tokenBudget: { soft: 2_000, hard: 6_000 },
+            mode: "async",
+            clientRequestId: "budget-override-3",
+          });
+          assert.deepEqual(overrideTask.tokenBudget, { soft: 2_000, hard: 6_000 });
+
+          // 4. Empty override {} clears role default (unlimited).
+          const unlimitedTask = yield* service.delegateTask(budgetScope, {
+            role: "implementation",
+            task: "Unlimited override task",
+            tokenBudget: {},
+            mode: "async",
+            clientRequestId: "budget-unlimited-4",
+          });
+          assert.isUndefined(unlimitedTask.tokenBudget);
+          assert.isUndefined(unlimitedTask.tokenBudgetState);
+
+          // 5. task_status surfaces updated tokenBudgetState (soft warning & hard trigger).
+          yield* Ref.update(subagentStateByIdRef, (map) => {
+            const next = new Map(map);
+            const existing = next.get(overrideTask.taskId)!;
+            next.set(overrideTask.taskId, {
+              ...existing,
+              status: "failed",
+              tokenBudgetState: {
+                usedTokens: 4_200,
+                softWarningIssued: true,
+                hardLimitTriggered: false,
+              },
+            });
+            return next;
+          });
+          const statusWithBudget = yield* service.taskStatus(budgetScope, overrideTask.taskId);
+          assert.deepEqual(statusWithBudget.tokenBudget, { soft: 2_000, hard: 6_000 });
+          assert.deepEqual(statusWithBudget.tokenBudgetState, {
+            usedTokens: 4_200,
+            softWarningIssued: true,
+            hardLimitTriggered: false,
+          });
+
+          // 6. Resumed task inherits prior tokenBudget when omitted.
+          const resumedInherited = yield* service.delegateTask(budgetScope, {
+            resumeFromTaskId: overrideTask.taskId,
+            task: "Resume with inherited budget",
+            mode: "async",
+            clientRequestId: "budget-resume-5",
+          });
+          assert.deepEqual(resumedInherited.tokenBudget, { soft: 2_000, hard: 6_000 });
+
+          const commands = yield* Ref.get(dispatchedRef);
+          assert.deepEqual(commands[0]?.tokenBudget, { soft: 20_000, hard: 40_000 });
+          assert.deepEqual(commands[1]?.tokenBudget, { soft: 15_000, hard: 30_000 });
+          assert.deepEqual(commands[2]?.tokenBudget, { soft: 2_000, hard: 6_000 });
+          assert.isUndefined(commands[3]?.tokenBudget);
+          assert.deepEqual(commands[4]?.tokenBudget, { soft: 2_000, hard: 6_000 });
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect(
+    "validates token budget soft < hard and positive integers in schemas and delegate_task",
+    () =>
+      Effect.gen(function* () {
+        // Schema-level validation for delegate_task input and ServerSettings.
+        assert.isTrue(
+          Result.isFailure(
+            decodeDelegateTaskInput({
+              task: "Invalid equal caps",
+              tokenBudget: { soft: 5_000, hard: 5_000 },
+            }),
+          ),
+        );
+        assert.isTrue(
+          Result.isFailure(
+            decodeDelegateTaskInput({
+              task: "Invalid inverted caps",
+              tokenBudget: { soft: 10_000, hard: 5_000 },
+            }),
+          ),
+        );
+        assert.isTrue(
+          Result.isFailure(
+            decodeDelegateTaskInput({
+              task: "Invalid non-positive cap",
+              tokenBudget: { soft: 0, hard: 5_000 },
+            }),
+          ),
+        );
+        assert.isTrue(
+          Result.isSuccess(
+            decodeDelegateTaskInput({
+              task: "Valid caps",
+              tokenBudget: { soft: 1_000, hard: 5_000 },
+            }),
+          ),
+        );
+        assert.isTrue(
+          Result.isFailure(
+            decodeServerSettings({
+              subagentTokenBudgets: {
+                coder: { soft: 8_000, hard: 4_000 },
+              },
+            }),
+          ),
+        );
+        assert.isTrue(
+          Result.isSuccess(
+            decodeServerSettings({
+              subagentTokenBudgets: {
+                inspector: { soft: 4_000, hard: 8_000 },
+                default: { hard: 50_000 },
+              },
+            }),
+          ),
+        );
+
+        // Runtime validation when OrchestratorMcpService.delegateTask is called directly.
+        const testProjectId = ProjectId.make("project:token-budget-invalid");
+        const testParentThreadId = ThreadId.make("thread:token-budget-invalid-parent");
+        const scope = makeResumeScope(testParentThreadId, "token-budget-invalid");
+        const parentShell = {
+          id: testParentThreadId,
+          projectId: testProjectId,
+          title: "Parent",
+          providerInstanceId: codexInstanceId,
+          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: testParentThreadId,
+          },
+          forkedFrom: null,
+          deletedAt: null,
+          archivedAt: null,
+        } as unknown as OrchestrationV2ThreadShell;
+
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-token-budget-invalid-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(parentShell),
+            getThreadRecords: () =>
+              Effect.succeed({
+                ...idleThreadProjection(parentShell),
+                runs: [],
+                subagents: [],
+              } as unknown as OrchestrationV2ThreadProjection),
+          }),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+          singleCodexAdapterLayer(),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const inverted = yield* service
+            .delegateTask(scope, {
+              task: "Bad budget",
+              tokenBudget: { soft: 5_000, hard: 5_000 },
+            })
+            .pipe(Effect.flip);
+          assert.equal(inverted.code, "invalid_request");
+          assert.include(inverted.message, "less than");
+
+          const nonPositive = yield* service
+            .delegateTask(scope, {
+              task: "Bad budget zero",
+              tokenBudget: { hard: 0 },
+            })
+            .pipe(Effect.flip);
+          assert.equal(nonPositive.code, "invalid_request");
+          assert.include(nonPositive.message, "positive integer");
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect(
+    "deduplicates delegate_task retries after a transient disconnect when the same clientRequestId is reused",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-delegate-disconnect-retry-ws-",
+          });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), {
+                prefix: "ec-delegate-disconnect-retry-state-",
+              }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:delegate-disconnect-retry");
+          const testParentThreadId = ThreadId.make("thread:delegate-disconnect-retry-parent");
+          const dedupScope = makeResumeScope(testParentThreadId, "disconnect-retry");
+
+          const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+            {
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+              planSelectionTransition: () =>
+                Effect.succeed({ type: "apply_on_next_turn" as const }),
+              openSession: () =>
+                Effect.die("This test verifies committed command deduplication before execution."),
+            },
+          ]);
+          const layerDatabase = SqlitePersistence.layerMemory;
+          const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
+            {
+              name: "mcp-delegate-disconnect-retry",
+              runtimePolicyOverride: { cwd: workspaceRoot },
+            },
+            layerRegistry,
+            { databaseLayer: layerDatabase, runEffectWorker: false },
+          );
+          const layerSettings = ServerSettings.layerTest({
+            providerInstances: {
+              [codexInstanceId]: { driver: "codex", enabled: true },
+            },
+          });
+          const layerThreads = ThreadManagementService.layer.pipe(
+            Layer.provideMerge(layerOrchestrator),
+            Layer.provide(
+              LegacyV1ThreadImporter.layer.pipe(
+                Layer.provide(layerOrchestrator),
+                Layer.provide(layerDatabase),
+              ),
+            ),
+            Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+            Layer.provideMerge(layerSettings),
+          );
+          const layerTest = OrchestratorMcpService.layer.pipe(
+            Layer.provideMerge(layerThreads),
+            Layer.provideMerge(configLayer),
+            Layer.provide(
+              Layer.mergeAll(
+                NodeServices.layer,
+                NodeCrypto.layer,
+                layerRegistry,
+                layerSettings,
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Effect.succeed([readyCodexProvider()]),
+                  refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+                }),
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: () =>
+                    Effect.succeedSome({
+                      id: testProjectId,
+                      title: "Disconnect Retry Project",
+                      workspaceRoot,
+                    } as Project),
+                }),
+                Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+                Layer.mock(GitVcsDriver.GitVcsDriver)({
+                  resolveCommit: () =>
+                    Effect.succeed({ commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+                }),
+                Layer.mock(SecretRequests.SecretRequests)({}),
+                Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threads = yield* ThreadManagementService.ThreadManagementService;
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make("disconnect-retry:parent:create"),
+              threadId: testParentThreadId,
+              projectId: testProjectId,
+              title: "Disconnect retry parent",
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: workspaceRoot,
+            });
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make("disconnect-retry:parent:start"),
+              threadId: testParentThreadId,
+              messageId: MessageId.make("disconnect-retry:parent:message"),
+              text: "Delegate work safely.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            });
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [{ id: "item-dedup", text: "Dedup checklist item", status: "pending" }],
+            });
+
+            const request = {
+              role: "implementation" as const,
+              task: "Implement feature without duplicate subagents.",
+              mode: "async" as const,
+              checklistItemId: "item-dedup",
+              clientRequestId: "disconnect-retry-same-key",
+            };
+
+            const first = yield* service.delegateTask(dedupScope, request);
+            const persistedContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              first.taskId,
+            );
+            assert.isDefined(persistedContext?.commandId);
+            const acceptedCommandId = CommandId.make(persistedContext!.commandId!);
+            assert.isTrue(yield* threads.hasReceipt(acceptedCommandId));
+            assert.equal(
+              first.taskId,
+              IdAllocator.derive.delegatedTaskNode({ commandId: acceptedCommandId }),
+            );
+            assert.equal(
+              first.childThreadId,
+              IdAllocator.derive.delegatedTaskThread({ commandId: acceptedCommandId }),
+            );
+
+            // Retry with the exact same clientRequestId as after a transient MCP disconnect.
+            const retry = yield* service.delegateTask(dedupScope, request);
+            assert.equal(retry.taskId, first.taskId);
+            assert.equal(retry.childThreadId, first.childThreadId);
+
+            const afterRetry = yield* orchestrator.getThreadProjection(testParentThreadId);
+            assert.equal(afterRetry.subagents.length, 1);
+            assert.equal(afterRetry.subagents[0]?.id, first.taskId);
+            assert.equal(afterRetry.subagents[0]?.childThreadId, first.childThreadId);
+            assert.equal(
+              (yield* readTeamChecklist(scratchpadScope)).items[0]?.status,
+              "in_progress",
+            );
+
+            // A new clientRequestId creates a distinct subagent and child thread.
+            const distinct = yield* service.delegateTask(dedupScope, {
+              role: "implementation",
+              task: "Second independent task.",
+              mode: "async",
+              clientRequestId: "disconnect-retry-new-key",
+            });
+            assert.notEqual(distinct.taskId, first.taskId);
+            assert.notEqual(distinct.childThreadId, first.childThreadId);
+            const afterDistinct = yield* orchestrator.getThreadProjection(testParentThreadId);
+            assert.equal(afterDistinct.subagents.length, 2);
+          }).pipe(Effect.provide(layerTest));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

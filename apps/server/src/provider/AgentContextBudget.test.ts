@@ -16,6 +16,11 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { GitManager } from "../git/GitManager.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import { ACP_INLINE_CAP_BYTES } from "../mcp/acpCallers.ts";
+import {
+  buildOrchestratorToolSignaturesSection,
+  formatCompactToolSignature,
+  ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
+} from "../mcp/delegatedRootContext.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
@@ -205,7 +210,7 @@ it.effect("agent context matches the committed budget", () =>
       ),
     };
 
-    expect(measured.mcpToolListJsonBytes).toBeLessThanOrEqual(73_400);
+    expect(measured.mcpToolListJsonBytes).toBeLessThanOrEqual(75_100);
     expect(
       measured,
       "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",
@@ -237,4 +242,36 @@ it.effect("keeps delegated read-only role eager tools/list surfaces within inlin
     expect(eagerBytesFor("reviewer")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
     expect(eagerBytesFor("planner")).toBeLessThanOrEqual(14_000);
   }).pipe(Effect.provide(layerAdvertisedTools)),
+);
+
+it.effect(
+  "keeps orchestrator Turn 1 preinjected tool signatures in sync with registered MCP tool schemas",
+  () =>
+    Effect.gen(function* () {
+      const mcp = yield* McpServer.McpServer;
+      const byName = new Map(mcp.tools.map(({ tool }) => [tool.name, tool] as const));
+      const expectedLines = ORCHESTRATOR_PREINJECTED_TOOL_NAMES.map((name) => {
+        const registered = byName.get(name);
+        expect(registered, `missing registered MCP tool ${name}`).toBeDefined();
+        const schema = registered!.inputSchema as {
+          readonly properties?: Readonly<Record<string, unknown>>;
+          readonly required?: ReadonlyArray<string>;
+        };
+        const signature = formatCompactToolSignature(name, schema);
+        const required = new Set(schema.required ?? []);
+        for (const propName of Object.keys(schema.properties ?? {})) {
+          const token = required.has(propName) ? `${propName}:` : `${propName}?:`;
+          expect(signature).toContain(token);
+        }
+        return `- \`${signature}\``;
+      });
+
+      const expectedSection = [
+        "### eccode Tool Signatures",
+        "Required params omit `?`; optional params end with `?`.",
+        ...expectedLines,
+      ].join("\n");
+
+      expect(buildOrchestratorToolSignaturesSection()).toBe(expectedSection);
+    }).pipe(Effect.provide(layerAdvertisedTools)),
 );

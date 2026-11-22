@@ -184,6 +184,52 @@ export const ReviewCancelVerifyDiffResult = Schema.Struct({
 });
 export type ReviewCancelVerifyDiffResult = typeof ReviewCancelVerifyDiffResult.Type;
 
+export const ScopedVerifyMode = Schema.Literals(["test", "typecheck", "lint", "check_changed"]);
+export type ScopedVerifyMode = typeof ScopedVerifyMode.Type;
+
+export const ScopedVerifyInput = Schema.Struct({
+  mode: ScopedVerifyMode,
+  cwd: TrimmedNonEmptyString,
+  files: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(100))),
+  testName: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
+  cursor: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
+  maxBytes: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(512))),
+});
+export type ScopedVerifyInput = typeof ScopedVerifyInput.Type;
+
+export const ScopedVerifyCounts = Schema.Struct({
+  total: Schema.Int,
+  passed: Schema.Int,
+  failed: Schema.Int,
+  skipped: Schema.Int,
+  errors: Schema.Int,
+  warnings: Schema.Int,
+});
+export type ScopedVerifyCounts = typeof ScopedVerifyCounts.Type;
+
+export const ScopedVerifyFailure = Schema.Struct({
+  testName: Schema.optionalKey(Schema.String),
+  file: Schema.String,
+  line: Schema.optionalKey(Schema.Int),
+  column: Schema.optionalKey(Schema.Int),
+  code: Schema.optionalKey(Schema.String),
+  message: Schema.String,
+  assertionDiff: Schema.optionalKey(Schema.String),
+});
+export type ScopedVerifyFailure = typeof ScopedVerifyFailure.Type;
+
+export const ScopedVerifyResult = Schema.Struct({
+  passed: Schema.Boolean,
+  exitCode: Schema.Int,
+  durationMs: Schema.Number,
+  command: Schema.String,
+  counts: ScopedVerifyCounts,
+  failures: Schema.Array(ScopedVerifyFailure),
+  truncated: Schema.Boolean,
+  continuationHint: Schema.optionalKey(Schema.String),
+});
+export type ScopedVerifyResult = typeof ScopedVerifyResult.Type;
+
 export class ReviewVerificationError extends Schema.TaggedError<ReviewVerificationError>()(
   "ReviewVerificationError",
   {

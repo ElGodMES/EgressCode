@@ -852,6 +852,7 @@ export const claimChecklistItemForDelegation = Effect.fn(
   input: {
     readonly id: string;
     readonly claimToken: string;
+    readonly expectedPreviousClaimToken?: string | undefined;
     readonly repairOnly?: boolean | undefined;
   },
 ) {
@@ -875,13 +876,18 @@ export const claimChecklistItemForDelegation = Effect.fn(
           result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
         };
       }
+      const canTransferClaim =
+        !input.repairOnly &&
+        input.expectedPreviousClaimToken !== undefined &&
+        item.status === "in_progress" &&
+        item.claim === input.expectedPreviousClaimToken;
       if (input.repairOnly) {
         if (item.status !== "pending" || item.claim !== undefined) {
           return {
             result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
           };
         }
-      } else if (item.status !== "pending") {
+      } else if (item.status !== "pending" && !canTransferClaim) {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message:
@@ -1847,6 +1853,80 @@ export const releaseTeamReservationsByOwner = Effect.fn(
   );
 });
 
+export const transferTeamReservationsByOwner = Effect.fn(
+  "TeamScratchpadStore.transferTeamReservationsByOwner",
+)(function* (
+  scope: TeamScratchpadScope,
+  input: {
+    readonly fromOwnerThreadId: ThreadId;
+    readonly toOwnerThreadId: ThreadId;
+    readonly checklistItemId?: string | undefined;
+  },
+) {
+  if (input.fromOwnerThreadId === input.toOwnerThreadId) {
+    return {
+      transferredCount: 0,
+      reservations: [] as ReadonlyArray<OrchestrationV2FileReservation>,
+    };
+  }
+  yield* assertConfinedTeamFile(scope.dir, scope.reservationsPath);
+  const precheck = yield* readScratchpadFile(scope.reservationsPath).pipe(
+    Effect.mapError((cause) => toStoreFailure("read", scope.reservationsPath, cause)),
+  );
+  if (!precheck.exists || precheck.raw.trim().length === 0) {
+    return {
+      transferredCount: 0,
+      reservations: [] as ReadonlyArray<OrchestrationV2FileReservation>,
+    };
+  }
+  const trimmedChecklistItemId = input.checklistItemId?.trim() || undefined;
+  return yield* withTeamFileMutation(scope.dir, scope.reservationsPath, (current) =>
+    Effect.gen(function* () {
+      if (!current.exists || current.raw.trim().length === 0) {
+        return {
+          result: {
+            transferredCount: 0,
+            reservations: [] as ReadonlyArray<OrchestrationV2FileReservation>,
+          },
+        };
+      }
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const decoded = decodeReservationsJson(current.raw);
+      const active = activeReservationsAt(decoded, nowMs);
+      const transferred: Array<OrchestrationV2FileReservation> = [];
+      const nextActive = active.map((candidate) => {
+        if (candidate.ownerThreadId !== input.fromOwnerThreadId) {
+          return candidate;
+        }
+        const reassigned: OrchestrationV2FileReservation = {
+          ...candidate,
+          ownerThreadId: input.toOwnerThreadId,
+          ...(candidate.checklistItemId === undefined && trimmedChecklistItemId !== undefined
+            ? { checklistItemId: trimmedChecklistItemId }
+            : {}),
+        };
+        transferred.push(reassigned);
+        return reassigned;
+      });
+      if (transferred.length === 0 && active.length === decoded.length) {
+        return {
+          result: {
+            transferredCount: 0,
+            reservations: [] as ReadonlyArray<OrchestrationV2FileReservation>,
+          },
+        };
+      }
+      return {
+        nextContent: encodeReservationsJson(nextActive),
+        result: {
+          transferredCount: transferred.length,
+          reservations: transferred as ReadonlyArray<OrchestrationV2FileReservation>,
+        },
+      };
+    }),
+  );
+});
+
 export const listTeamCompletionReceipts = Effect.fn(
   "TeamScratchpadStore.listTeamCompletionReceipts",
 )(function* (scope: TeamScratchpadScope) {
@@ -1884,10 +1964,12 @@ export interface TeamDelegatedTaskContext {
   readonly commandId?: string | undefined;
   readonly claimToken?: string | undefined;
   readonly registrationState?: "intent" | "bound" | undefined;
+  readonly resumedFromTaskId?: NodeId | undefined;
   readonly checklistItemId?: string | undefined;
   readonly ownerRole?: string | undefined;
   readonly baseSha: string | null;
   readonly root?: string | undefined;
+  readonly handoffTaskIds?: ReadonlyArray<NodeId> | undefined;
   readonly recordToScratchpad?:
     | {
         readonly heading: string;
@@ -1904,10 +1986,12 @@ const TeamDelegatedTaskContextSchema = Schema.Struct({
   commandId: Schema.optionalKey(Schema.String),
   claimToken: Schema.optionalKey(Schema.String),
   registrationState: Schema.optionalKey(Schema.Literals(["intent", "bound"])),
+  resumedFromTaskId: Schema.optionalKey(Schema.String),
   checklistItemId: Schema.optionalKey(Schema.String),
   ownerRole: Schema.optionalKey(Schema.String),
   baseSha: Schema.NullOr(Schema.String),
   root: Schema.optionalKey(Schema.String),
+  handoffTaskIds: Schema.optionalKey(Schema.Array(Schema.String)),
   recordToScratchpad: Schema.optionalKey(
     Schema.Struct({ heading: Schema.String, author: Schema.optionalKey(Schema.String) }),
   ),
@@ -2033,6 +2117,28 @@ export const readTeamDelegatedTaskContext = Effect.fn(
   return decodeDelegatedTasksJson(current.raw).find(
     (candidate) =>
       candidate.taskId === taskId || (commandId !== undefined && candidate.commandId === commandId),
+  );
+});
+
+export const findTeamDelegatedTaskContextByResumedFrom = Effect.fn(
+  "TeamScratchpadStore.findTeamDelegatedTaskContextByResumedFrom",
+)(function* (
+  scope: TeamScratchpadScope,
+  resumedFromTaskId: NodeId,
+  exclude?: { readonly taskId?: NodeId | undefined; readonly commandId?: string | undefined },
+) {
+  const path = yield* Path.Path;
+  const filePath = path.join(scope.dir, TEAM_DELEGATED_TASKS_FILE_NAME);
+  yield* assertConfinedTeamFile(scope.dir, filePath);
+  const current = yield* readScratchpadFile(filePath).pipe(
+    Effect.mapError((cause) => toStoreFailure("read", filePath, cause)),
+  );
+  if (!current.exists || current.raw.trim().length === 0) return undefined;
+  return decodeDelegatedTasksJson(current.raw).find(
+    (candidate) =>
+      candidate.resumedFromTaskId === resumedFromTaskId &&
+      (exclude?.taskId === undefined || candidate.taskId !== exclude.taskId) &&
+      (exclude?.commandId === undefined || candidate.commandId !== exclude.commandId),
   );
 });
 

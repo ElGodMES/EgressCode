@@ -97,6 +97,17 @@ export interface FormatRecentInput {
   readonly notGitRepository?: boolean | undefined;
 }
 
+export interface FormatDiffInput {
+  readonly scope: string;
+  readonly statOnly: boolean;
+  readonly lines: ReadonlyArray<string>;
+  readonly offset: number;
+  readonly totalLines: number;
+  readonly processTruncated: boolean;
+  readonly invalidUtf8: boolean;
+  readonly notGitRepository?: boolean | undefined;
+}
+
 const utf8ByteLength = (value: string): number => Buffer.byteLength(value, "utf8");
 
 /** Slices a string to at most `maxBytes` UTF-8 bytes without splitting surrogate pairs. */
@@ -539,4 +550,78 @@ export const formatReplaceResult = (input: FormatReplaceInput): string => {
     `- ${stripTrailingCr(input.before)}`,
     `+ ${stripTrailingCr(input.after)}`,
   ].join("\n");
+};
+
+const formatDiff = (
+  input: FormatDiffInput,
+  options?: { readonly lineClipped?: boolean | undefined },
+): string => {
+  if (input.notGitRepository === true) {
+    return "0 diff lines (not a git repository)";
+  }
+  const baseFlags: string[] = [input.scope];
+  if (input.statOnly) baseFlags.push("stat");
+  if (input.totalLines === 0) {
+    if (input.processTruncated) baseFlags.push("output_truncated");
+    if (input.invalidUtf8) baseFlags.push("invalid_utf8");
+    return `0 diff lines (${baseFlags.join(", ")})`;
+  }
+  if (input.lines.length === 0) {
+    if (input.offset > 0) baseFlags.push(`offset=${input.offset}`);
+    if (input.processTruncated) baseFlags.push("output_truncated");
+    if (input.invalidUtf8) baseFlags.push("invalid_utf8");
+    return `0/${input.totalLines} diff lines (${baseFlags.join(", ")})`;
+  }
+  const startLine = input.offset + 1;
+  const endLine = input.offset + input.lines.length;
+  const hasMoreLines = endLine < input.totalLines;
+  const truncated = hasMoreLines || input.processTruncated || options?.lineClipped === true;
+  const nextCursor = hasMoreLines ? String(endLine) : undefined;
+  const flags = [...baseFlags];
+  if (input.offset > 0) flags.push(`offset=${input.offset}`);
+  if (truncated) flags.push("truncated");
+  if (input.processTruncated) flags.push("output_truncated");
+  if (options?.lineClipped === true) flags.push("line_truncated");
+  if (input.invalidUtf8) flags.push("invalid_utf8");
+  if (nextCursor !== undefined) flags.push(`next_cursor=${nextCursor}`);
+  const header = `diff L${startLine}-${endLine}/${input.totalLines} (${flags.join(", ")})`;
+  const rows = [header, ...input.lines];
+  if (input.processTruncated && !hasMoreLines) {
+    rows.push("[truncated]");
+  }
+  return rows.join("\n");
+};
+
+export const formatCappedDiffResult = (input: FormatDiffInput, maxBytes?: number): string => {
+  const uncapped = formatDiff(input);
+  if (maxBytes === undefined || utf8ByteLength(uncapped) <= maxBytes) return uncapped;
+  if (input.lines.length === 0) return sliceUtf8Prefix(uncapped, maxBytes);
+
+  const candidateForCount = (count: number): string =>
+    formatDiff({
+      ...input,
+      lines: input.lines.slice(0, count),
+    });
+
+  if (utf8ByteLength(candidateForCount(1)) <= maxBytes) {
+    let low = 1;
+    let high = input.lines.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >>> 1;
+      if (utf8ByteLength(candidateForCount(mid)) <= maxBytes) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return candidateForCount(low);
+  }
+
+  const template = formatDiff({ ...input, lines: ["…"] }, { lineClipped: true });
+  const lineBudget = maxBytes - utf8ByteLength(template);
+  if (lineBudget > 0) {
+    const clipped = sliceUtf8Prefix(input.lines[0]!, lineBudget);
+    return formatDiff({ ...input, lines: [`${clipped}…`] }, { lineClipped: true });
+  }
+  return sliceUtf8Prefix(template, maxBytes);
 };

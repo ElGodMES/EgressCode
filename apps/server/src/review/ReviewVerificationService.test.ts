@@ -10,8 +10,11 @@ import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { ProjectId, TrimmedNonEmptyString } from "@egresscode/contracts";
+import { ProjectId, ScopedVerifyMode, TrimmedNonEmptyString } from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
+import { SpawnExecutableResolution } from "@egresscode/shared/shell";
+
+import { ACP_INLINE_CAP_BYTES } from "../mcp/acpCallers.ts";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -20,6 +23,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
 import * as ReviewVerificationService from "./ReviewVerificationService.ts";
+import { parseScopedCheckChangedOutput, parseScopedVitestOutput } from "./scopedVerify.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -594,6 +598,717 @@ describe("ReviewVerificationService", () => {
             ["lint", "cancelled"],
           ],
         );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verify mode=test captures verbatim test names, file:line, assertion diffs, counts, and sanitized env",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-scoped-verify-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-scoped-verify-base-" });
+        const spawns: Array<RecordedSpawn> = [];
+
+        const vitestOutput = [
+          " × apps/server/src/math.test.ts > math > adds numbers 4ms",
+          "   → expected 3 to be 4",
+          "",
+          "⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯",
+          "",
+          " FAIL  apps/server/src/math.test.ts > math > adds numbers",
+          "AssertionError: expected 3 to be 4 // Object.is equality",
+          "",
+          "- Expected",
+          "+ Received",
+          "",
+          "- 4",
+          "+ 3",
+          "",
+          " ❯ apps/server/src/math.test.ts:12:15",
+          "    10|   it('adds numbers', () => {",
+          "    11|     expect(add(1, 2)).toBe(4);",
+          "      |               ^",
+          "    12|   });",
+          "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯",
+          "",
+          " FAIL  |ec| apps/server/src/math.test.ts > math > formats object",
+          "AssertionError: expected { a: 1 } to deeply equal { a: 2 }",
+          "",
+          "- Expected",
+          "+ Received",
+          "",
+          "  {",
+          '-   "a": 2,',
+          '+   "a": 1,',
+          "  }",
+          "",
+          " ❯ apps/server/src/math.test.ts:24:19",
+          "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯",
+          "",
+          " Test Files  1 failed (1)",
+          "      Tests  2 failed | 5 passed | 1 skipped (8)",
+        ].join("\n");
+
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            spawns.push(inspectChildCommand(command));
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 1, stdout: vitestOutput }));
+        });
+
+        const testHostEnv = {
+          PATH: "/usr/bin",
+          ECCODE_INTERNAL_SECRET: "strip-me",
+          OPENAI_API_KEY: "strip-me-too",
+          SAFE_FLAG: "keep-me",
+        };
+        const result = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify({
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("apps/server/src/math.test.ts")],
+            testName: TrimmedNonEmptyString.make("math"),
+          });
+        }).pipe(
+          Effect.provide(
+            makeTestLayer({
+              workspaceRoot,
+              baseDir,
+              spawner,
+              hostEnv: testHostEnv,
+            }),
+          ),
+          Effect.provideService(HostProcess.Environment, testHostEnv),
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
+
+        assert.strictEqual(spawns.length, 1);
+        assert.strictEqual(spawns[0]?.command, "vp");
+        assert.deepStrictEqual(spawns[0]?.args, [
+          "test",
+          "run",
+          "-t",
+          "math",
+          "apps/server/src/math.test.ts",
+        ]);
+        assert.strictEqual(spawns[0]?.extendEnv, false);
+        assert.strictEqual(spawns[0]?.env?.ECCODE_INTERNAL_SECRET, undefined);
+        assert.strictEqual(spawns[0]?.env?.OPENAI_API_KEY, undefined);
+        assert.strictEqual(spawns[0]?.env?.SAFE_FLAG, "keep-me");
+
+        assert.strictEqual(result.passed, false);
+        assert.strictEqual(result.exitCode, 1);
+        assert.strictEqual(result.truncated, false);
+        assert.strictEqual(result.continuationHint, undefined);
+        assert.deepStrictEqual(result.counts, {
+          total: 8,
+          passed: 5,
+          failed: 2,
+          skipped: 1,
+          errors: 2,
+          warnings: 0,
+        });
+        assert.strictEqual(result.failures.length, 2);
+        assert.deepStrictEqual(result.failures[0], {
+          testName: "math > adds numbers",
+          file: "apps/server/src/math.test.ts",
+          line: 12,
+          column: 15,
+          message: "AssertionError: expected 3 to be 4 // Object.is equality",
+          assertionDiff: "- Expected\n+ Received\n\n- 4\n+ 3",
+        });
+        assert.deepStrictEqual(result.failures[1], {
+          testName: "math > formats object",
+          file: "apps/server/src/math.test.ts",
+          line: 24,
+          column: 19,
+          message: "AssertionError: expected { a: 1 } to deeply equal { a: 2 }",
+          assertionDiff: '- Expected\n+ Received\n\n  {\n-   "a": 2,\n+   "a": 1,\n  }',
+        });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("verify resolves Windows node_modules/.bin/vp.cmd when vp is absent from PATH", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-win-vp-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-win-vp-base-" });
+      const spawns: Array<RecordedSpawn> = [];
+      const expectedShim = `${workspaceRoot}\\node_modules\\.bin\\vp.cmd`;
+
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (ChildProcess.isStandardCommand(command)) {
+          spawns.push(inspectChildCommand(command));
+        }
+        return Effect.succeed(
+          makeStaticHandle({
+            exitCode: 0,
+            stdout: " Test Files  1 passed (1)\n      Tests  3 passed (3)\n",
+          }),
+        );
+      });
+
+      const result = yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        return yield* service.verify({
+          mode: "test",
+          cwd: TrimmedNonEmptyString.make(workspaceRoot),
+          files: [TrimmedNonEmptyString.make("apps/server/src/ok.test.ts")],
+        });
+      }).pipe(
+        Effect.provide(
+          makeTestLayer({
+            workspaceRoot,
+            baseDir,
+            spawner,
+            hostEnv: { PATH: "C:\\Windows\\System32" },
+          }),
+        ),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(SpawnExecutableResolution, (command) =>
+          command.toLowerCase().endsWith("\\node_modules\\.bin\\vp.cmd") ? expectedShim : undefined,
+        ),
+      );
+
+      assert.strictEqual(result.passed, true);
+      assert.deepStrictEqual(result.counts, {
+        total: 3,
+        passed: 3,
+        failed: 0,
+        skipped: 0,
+        errors: 0,
+        warnings: 0,
+      });
+      assert.strictEqual(spawns.length, 1);
+      assert.include(spawns[0]!.command, "vp.cmd");
+      assert.include(spawns[0]!.command, "apps/server/src/ok.test.ts");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verify supports typecheck, lint, and check_changed modes with verbatim diagnostics",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-modes-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-modes-base-" });
+        const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
+        yield* fs.makeDirectory(appSrcDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "package.json"),
+          encodeJson({ name: "@acme/app", scripts: { typecheck: "tsc --noEmit" } }),
+        );
+        yield* fs.writeFileString(path.join(appSrcDir, "a.ts"), "export const a: number = 'x';\n");
+
+        const spawns: Array<RecordedSpawn> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command)) {
+            return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+          }
+          const inspected = inspectChildCommand(command);
+          spawns.push(inspected);
+          const joined = [inspected.command, ...inspected.args].join(" ");
+          if (joined.includes("run typecheck")) {
+            return Effect.succeed(
+              makeStaticHandle({
+                exitCode: 2,
+                stdout:
+                  "src/a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+              }),
+            );
+          }
+          if (joined.includes("lint --format json")) {
+            return Effect.succeed(
+              makeStaticHandle({
+                exitCode: 1,
+                stdout: encodeJson({
+                  diagnostics: [
+                    {
+                      filename: "apps/app/src/a.ts",
+                      severity: "error",
+                      code: "eslint(no-console)",
+                      message: "Unexpected console statement.",
+                      labels: [{ span: { line: 3, column: 2 } }],
+                    },
+                    {
+                      filename: "apps/app/src/a.ts",
+                      severity: "warning",
+                      code: "eslint(no-unused-vars)",
+                      message: "Unused var.",
+                      labels: [{ span: { line: 4, column: 1 } }],
+                    },
+                  ],
+                }),
+              }),
+            );
+          }
+          return Effect.succeed(
+            makeStaticHandle({
+              exitCode: 1,
+              stderr: "Format check failed for apps/app/src/a.ts\n",
+            }),
+          );
+        });
+
+        const layer = makeTestLayer({ workspaceRoot, baseDir, spawner });
+        const [tcResult, lintResult, changedResult] = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const tc = yield* service.verify({
+            mode: "typecheck",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("apps/app/src/a.ts")],
+          });
+          const lint = yield* service.verify({
+            mode: "lint",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("apps/app/src/a.ts")],
+          });
+          const changed = yield* service.verify({
+            mode: "check_changed",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+          });
+          return [tc, lint, changed] as const;
+        }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+        assert.strictEqual(tcResult.passed, false);
+        assert.strictEqual(tcResult.counts.errors, 1);
+        assert.deepStrictEqual(tcResult.failures[0], {
+          file: "apps/app/src/a.ts",
+          line: 1,
+          column: 14,
+          code: "TS2322",
+          message: "Type 'string' is not assignable to type 'number'.",
+        });
+
+        assert.strictEqual(lintResult.passed, false);
+        assert.strictEqual(lintResult.counts.errors, 1);
+        assert.strictEqual(lintResult.counts.warnings, 1);
+        assert.deepStrictEqual(lintResult.failures[0], {
+          file: "apps/app/src/a.ts",
+          line: 3,
+          column: 2,
+          code: "eslint(no-console)",
+          message: "Unexpected console statement.",
+        });
+
+        assert.strictEqual(changedResult.passed, false);
+        assert.strictEqual(changedResult.command, "vp run check:changed");
+        assert.strictEqual(changedResult.counts.errors, 1);
+        assert.include(changedResult.failures[0]?.message ?? "", "Format check failed");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verify enforces inline cap with cursor pagination and clips oversized diffs safely",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-cap-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-cap-base-" });
+
+        const manyFailuresOutput = [
+          "⎯⎯⎯⎯⎯⎯ Failed Tests 20 ⎯⎯⎯⎯⎯⎯",
+          ...Array.from({ length: 20 }, (_, index) =>
+            [
+              ` FAIL  apps/server/src/big.test.ts > suite > failing test ${index + 1}`,
+              `AssertionError: expected payload ${index + 1} to match`,
+              "- Expected",
+              "+ Received",
+              `- ${"E".repeat(450)}`,
+              `+ ${"R".repeat(450)}`,
+              ` ❯ apps/server/src/big.test.ts:${index + 10}:5`,
+              `⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[${index + 1}/20]⎯`,
+            ].join("\n"),
+          ),
+          "      Tests  20 failed (20)",
+        ].join("\n");
+
+        const giantDiffOutput = [
+          " FAIL  apps/server/src/giant.test.ts > giant > huge diff",
+          "AssertionError: snapshot mismatch",
+          "- Expected",
+          "+ Received",
+          `- ${"🚀".repeat(5_000)}`,
+          `+ ${"🔥".repeat(5_000)}`,
+          " ❯ apps/server/src/giant.test.ts:5:3",
+          "      Tests  1 failed (1)",
+        ].join("\n");
+
+        const spawner = ChildProcessSpawner.make((command) => {
+          const joined = ChildProcess.isStandardCommand(command)
+            ? inspectChildCommand(command).args.join(" ")
+            : "";
+          return Effect.succeed(
+            makeStaticHandle({
+              exitCode: 1,
+              stdout: joined.includes("giant.test.ts") ? giantDiffOutput : manyFailuresOutput,
+            }),
+          );
+        });
+
+        const layer = makeTestLayer({ workspaceRoot, baseDir, spawner });
+        const collectedNames: Array<string> = [];
+
+        yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          let cursor: typeof TrimmedNonEmptyString.Type | undefined;
+          let pages = 0;
+
+          while (pages < 10) {
+            pages += 1;
+            const page = yield* service.verify({
+              mode: "test",
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              files: [TrimmedNonEmptyString.make("apps/server/src/big.test.ts")],
+              ...(cursor !== undefined ? { cursor } : {}),
+              maxBytes: ACP_INLINE_CAP_BYTES,
+            });
+            assert.isAtMost(Buffer.byteLength(JSON.stringify(page), "utf8"), ACP_INLINE_CAP_BYTES);
+            for (const failure of page.failures) {
+              collectedNames.push(failure.testName ?? "");
+            }
+            if (!page.truncated) {
+              assert.strictEqual(page.continuationHint, undefined);
+              break;
+            }
+            const nextMatch = /cursor="(\d+)"/.exec(page.continuationHint ?? "");
+            assert.isNotNull(nextMatch);
+            cursor = TrimmedNonEmptyString.make(nextMatch![1]!);
+          }
+
+          const giantPage = yield* service.verify({
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("apps/server/src/giant.test.ts")],
+            maxBytes: ACP_INLINE_CAP_BYTES,
+          });
+          assert.isAtMost(
+            Buffer.byteLength(JSON.stringify(giantPage), "utf8"),
+            ACP_INLINE_CAP_BYTES,
+          );
+          assert.strictEqual(giantPage.truncated, true);
+          assert.strictEqual(giantPage.failures.length, 1);
+          assert.include(giantPage.failures[0]?.assertionDiff ?? "", "... [truncated]");
+          assert.isDefined(giantPage.continuationHint);
+        }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+        assert.strictEqual(collectedNames.length, 20);
+        assert.strictEqual(collectedNames[0], "suite > failing test 1");
+        assert.strictEqual(collectedNames[19], "suite > failing test 20");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("verify rejects unsafe files, flag injection, bad cursor, and invalid testName", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-bad-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-bad-base-" });
+      const spawns: Array<RecordedSpawn> = [];
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (ChildProcess.isStandardCommand(command)) {
+          spawns.push(inspectChildCommand(command));
+        }
+        return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+      });
+      const layer = makeTestLayer({ workspaceRoot, baseDir, spawner });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+
+        const flagErr = yield* service
+          .verify({
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("--config=evil.ts")],
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(flagErr.operation, "ReviewVerificationService.verify.invalidInput");
+
+        const traversalErr = yield* service
+          .verify({
+            mode: "lint",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("../secret.ts")],
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(traversalErr.operation, "ReviewVerificationService.verify.invalidInput");
+
+        const cursorErr = yield* service
+          .verify({
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            cursor: TrimmedNonEmptyString.make("not-a-number"),
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(cursorErr.operation, "ReviewVerificationService.verify.invalidInput");
+
+        const testNameModeErr = yield* service
+          .verify({
+            mode: ScopedVerifyMode.literals[1],
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            testName: TrimmedNonEmptyString.make("foo"),
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(
+          testNameModeErr.operation,
+          "ReviewVerificationService.verify.invalidInput",
+        );
+      }).pipe(Effect.provide(layer));
+
+      assert.strictEqual(spawns.length, 0);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "parses Vitest 5 unpiped workspace badges end-to-end without falling back to verbatimFailureTail",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vitest5-badge-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vitest5-badge-base-" });
+
+        const finding1VerbatimUnicode = [
+          "FAIL   ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 native fork > forks a session",
+          "AssertionError: expected '/workspace' to equal 'C:\\workspace'",
+          "",
+          'Expected: "C:\\workspace"',
+          'Received: "/workspace"',
+          "",
+          " ❯ src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts:3049:14",
+          "",
+          " Test Files  1 failed (1)",
+          "      Tests  1 failed (1)",
+        ].join("\n");
+
+        const finding1VerbatimAsciiPointer = finding1VerbatimUnicode.replace(" ❯ ", " ? ");
+
+        for (const sample of [finding1VerbatimUnicode, finding1VerbatimAsciiPointer]) {
+          const parsed = parseScopedVitestOutput({
+            stdout: sample,
+            stderr: "",
+            exitCode: 1,
+            workspaceRoot,
+            fallbackFile: "",
+          });
+          assert.deepStrictEqual(parsed.counts, {
+            total: 1,
+            passed: 0,
+            failed: 1,
+            skipped: 0,
+            errors: 1,
+            warnings: 0,
+          });
+          assert.deepStrictEqual(parsed.failures, [
+            {
+              file: "src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts",
+              testName: "ClaudeAdapterV2 native fork > forks a session",
+              line: 3049,
+              column: 14,
+              message: "AssertionError: expected '/workspace' to equal 'C:\\workspace'",
+              assertionDiff: 'Expected: "C:\\workspace"\nReceived: "/workspace"',
+            },
+          ]);
+        }
+
+        const multiProjectVitest5Output = [
+          " ×  @egresscode/web (unit)  apps/web/src/App.test.tsx > App > renders title 12ms",
+          "   → expected 'Old' to be 'New'",
+          " ✗  ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 native fork > forks a session 8ms",
+          "",
+          "⎯⎯⎯⎯⎯⎯ Failed Tests 3 ⎯⎯⎯⎯⎯⎯",
+          "",
+          " FAIL   @egresscode/web (unit)  apps/web/src/App.test.tsx > App > renders title",
+          "AssertionError: expected 'Old' to be 'New'",
+          "",
+          "- Expected",
+          "+ Received",
+          "",
+          "- New",
+          "+ Old",
+          "",
+          " ❯ apps/web/src/App.test.tsx:18:22",
+          "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯",
+          "",
+          " FAIL   ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 native fork > forks a session",
+          "AssertionError: expected '/workspace' to equal 'C:\\workspace'",
+          "",
+          'Expected: "C:\\workspace"',
+          'Received: "/workspace"',
+          "",
+          " ❯ src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts:3049:14",
+          "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯",
+          "",
+          " FAIL  |legacy| apps/server/src/legacy.test.ts > legacy > still parses piped tags",
+          "AssertionError: expected false to be true",
+          " ❯ apps/server/src/legacy.test.ts:9:5",
+          "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/3]⎯",
+          "",
+          " Test Files  3 failed (3)",
+          "      Tests  3 failed | 10 passed (13)",
+        ].join("\n");
+
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(makeStaticHandle({ exitCode: 1, stdout: multiProjectVitest5Output })),
+        );
+        const layer = makeTestLayer({ workspaceRoot, baseDir, spawner });
+
+        const [testResult, checkChangedResult] = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const testMode = yield* service.verify({
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("apps/web/src/App.test.tsx")],
+          });
+          const checkChangedMode = yield* service.verify({
+            mode: "check_changed",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+          });
+          return [testMode, checkChangedMode] as const;
+        }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+        const expectedFailures = [
+          {
+            file: "apps/web/src/App.test.tsx",
+            testName: "App > renders title",
+            line: 18,
+            column: 22,
+            message: "AssertionError: expected 'Old' to be 'New'",
+            assertionDiff: "- Expected\n+ Received\n\n- New\n+ Old",
+          },
+          {
+            file: "src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts",
+            testName: "ClaudeAdapterV2 native fork > forks a session",
+            line: 3049,
+            column: 14,
+            message: "AssertionError: expected '/workspace' to equal 'C:\\workspace'",
+            assertionDiff: 'Expected: "C:\\workspace"\nReceived: "/workspace"',
+          },
+          {
+            file: "apps/server/src/legacy.test.ts",
+            testName: "legacy > still parses piped tags",
+            line: 9,
+            column: 5,
+            message: "AssertionError: expected false to be true",
+          },
+        ];
+
+        assert.strictEqual(testResult.passed, false);
+        assert.deepStrictEqual(testResult.counts, {
+          total: 13,
+          passed: 10,
+          failed: 3,
+          skipped: 0,
+          errors: 3,
+          warnings: 0,
+        });
+        assert.deepStrictEqual(testResult.failures, expectedFailures);
+
+        assert.strictEqual(checkChangedResult.passed, false);
+        assert.deepStrictEqual(checkChangedResult.failures, expectedFailures);
+
+        const directCheckChanged = parseScopedCheckChangedOutput({
+          stdoutText: multiProjectVitest5Output,
+          stderrText: "",
+          exitCode: 1,
+          workspaceRoot,
+          fallbackFile: "",
+        });
+        assert.deepStrictEqual(directCheckChanged.failures, expectedFailures);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "attaches shared error, location, and assertion diff to all grouped consecutive FAIL headers",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vitest5-group-" });
+
+        const groupedOutput = [
+          ' ×  ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 background wake turns > keeps late MCP display metadata with {"isError":false,"title":"Check weather"} 4ms',
+          ' ×  ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 background wake turns > keeps late MCP display metadata with {"isError":true,"title":"Check weather"} 3ms',
+          ' ×  ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 background wake turns > keeps late MCP display metadata with {"isError":false} 3ms',
+          "",
+          ' FAIL   ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 background wake turns > keeps late MCP display metadata with {"isError":false,"title":"Check weather"}',
+          ' FAIL   ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 background wake turns > keeps late MCP display metadata with {"isError":true,"title":"Check weather"}',
+          ' FAIL   ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 background wake turns > keeps late MCP display metadata with {"isError":false}',
+          "AssertionError: expected 'Get weather' to equal null",
+          "",
+          "- Expected",
+          "+ Received",
+          "",
+          "- null",
+          '+ "Get weather"',
+          "",
+          " ❯ src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts:6279:14",
+          "",
+          " FAIL   ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 native fork > forks a session",
+          "AssertionError: expected '/workspace' to equal 'C:\\workspace'",
+          " ❯ src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts:3049:14",
+          "",
+          " Test Files  1 failed (1)",
+          "      Tests  4 failed (4)",
+        ].join("\n");
+
+        const parsed = parseScopedVitestOutput({
+          stdout: groupedOutput,
+          stderr: "",
+          exitCode: 1,
+          workspaceRoot,
+          fallbackFile: "",
+        });
+
+        assert.deepStrictEqual(parsed.counts, {
+          total: 4,
+          passed: 0,
+          failed: 4,
+          skipped: 0,
+          errors: 4,
+          warnings: 0,
+        });
+        assert.deepStrictEqual(parsed.failures, [
+          {
+            file: "src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts",
+            testName:
+              'ClaudeAdapterV2 background wake turns > keeps late MCP display metadata with {"isError":false,"title":"Check weather"}',
+            line: 6279,
+            column: 14,
+            message: "AssertionError: expected 'Get weather' to equal null",
+            assertionDiff: '- Expected\n+ Received\n\n- null\n+ "Get weather"',
+          },
+          {
+            file: "src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts",
+            testName:
+              'ClaudeAdapterV2 background wake turns > keeps late MCP display metadata with {"isError":true,"title":"Check weather"}',
+            line: 6279,
+            column: 14,
+            message: "AssertionError: expected 'Get weather' to equal null",
+            assertionDiff: '- Expected\n+ Received\n\n- null\n+ "Get weather"',
+          },
+          {
+            file: "src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts",
+            testName:
+              'ClaudeAdapterV2 background wake turns > keeps late MCP display metadata with {"isError":false}',
+            line: 6279,
+            column: 14,
+            message: "AssertionError: expected 'Get weather' to equal null",
+            assertionDiff: '- Expected\n+ Received\n\n- null\n+ "Get weather"',
+          },
+          {
+            file: "src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts",
+            testName: "ClaudeAdapterV2 native fork > forks a session",
+            line: 3049,
+            column: 14,
+            message: "AssertionError: expected '/workspace' to equal 'C:\\workspace'",
+          },
+        ]);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

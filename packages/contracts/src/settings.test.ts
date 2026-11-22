@@ -624,6 +624,25 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(preserved[0]?.prompt).toBe(customInspectorPrompt);
   });
 
+  it("defaults Coder verification to ec_verify and migrates the previous default", () => {
+    const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
+    expect(coder?.prompt).toContain("`ec_verify`");
+    expect(coder?.prompt).toContain("effect-tsgo");
+    expect(coder?.prompt?.length).toBeLessThanOrEqual(2_000);
+
+    const previousCoderPrompt =
+      'Team Coder. Read `ec_scratchpad` and `ec_checklist` first. Before editing, call `ec_lesson_read` (or `ec_lesson_search`) for the task\'s root (or thread workspace) and read that root\'s AGENTS.md; follow the matching `.agents/skills` SKILL.md. Mark your item `in_progress`, use bounded `ec_ws_read`/`ec_ws_search`/`ec_ws_symbols` slices (or Inspector for broad surveys) instead of whole-file reads when orienting, and prefer `ec_ws_replace` for precise single-line edits instead of shell scripts (`node -e`/`python -c`/sed) or whole-file rewrites; implement and verify across workspace roots. After a user correction, failed approach, or review finding that would recur, call `ec_lesson_add` on that root; a clean success writes no lesson. Before any build, package, or release (e.g. cargo build, release.js, mini-release, stage-deploy), call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Append changed files and test results to `ec_scratchpad` (`action:"append"`, `author:"Coder"`), and mark your item `completed`. You may request exactly one clarification round-trip through the orchestrator when design guidance is ambiguous, instead of guessing.';
+    const customCoderPrompt = "Custom Coder brief that must not be overwritten.";
+
+    expect(
+      normalizeAgentRoles([{ id: "coder", label: "Coder", prompt: previousCoderPrompt }])[0]
+        ?.prompt,
+    ).toBe(coder?.prompt);
+    expect(
+      normalizeAgentRoles([{ id: "coder", label: "Coder", prompt: customCoderPrompt }])[0]?.prompt,
+    ).toBe(customCoderPrompt);
+  });
+
   it("appends the Inspector role to a stored setting that has all five legacy builtins", () => {
     const legacyRoles = [
       {
