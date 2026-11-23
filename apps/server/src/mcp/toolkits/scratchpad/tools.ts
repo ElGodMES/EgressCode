@@ -35,64 +35,29 @@ const ChecklistItemInputSchema = Schema.Struct({
   id: Schema.optional(Schema.String),
   text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
   status: Schema.optional(ChecklistStatus),
-  owner: Schema.optional(
-    Schema.String.check(Schema.isMaxLength(48)).annotate({
-      description: "Optional role owner.",
-    }),
-  ),
+  owner: Schema.optional(Schema.String.check(Schema.isMaxLength(48))),
 });
 
-const ExpectedRevisionParam = Schema.optional(
-  Schema.String.check(Schema.isMaxLength(64)).annotate({
-    description:
-      "Required for full overwrite/clear on populated files; optional CAS check otherwise.",
-  }),
-);
+const ExpectedRevisionParam = Schema.optional(Schema.String.check(Schema.isMaxLength(64)));
 
 export const ScratchpadToolkit = Toolkit.make(
   Tool.make("ec_scratchpad", {
-    description:
-      "Read or update shared team scratchpad notes. Use 'append' for timestamped notes; 'read' returns bounded tail notes.",
+    description: "Read or update team scratchpad.",
     parameters: Schema.Struct({
       action: Schema.Literals(["read", "append", "write", "clear"]),
-      note: Schema.optional(
-        Schema.String.check(Schema.isMaxLength(1_048_576)).annotate({
-          description: "Markdown note to append or write.",
-        }),
-      ),
-      author: Schema.optional(
-        Schema.String.check(Schema.isMaxLength(64)).annotate({
-          description: "Author name for 'append' or exact filter for 'read'.",
-        }),
-      ),
-      heading: Schema.optional(
-        Schema.String.check(Schema.isMaxLength(160)).annotate({
-          description: "Heading for an appended note.",
-        }),
-      ),
+      note: Schema.optional(Schema.String.check(Schema.isMaxLength(1_048_576))),
+      author: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+      heading: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
       expectedRevision: ExpectedRevisionParam,
       limit: Schema.optional(
-        Schema.Int.check(
-          Schema.isGreaterThanOrEqualTo(1),
-          Schema.isLessThanOrEqualTo(100),
-        ).annotate({ description: "Tail entry cap for 'read' (default 20, max 100)." }),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(100)),
       ),
       tail: Schema.optional(
-        Schema.Int.check(
-          Schema.isGreaterThanOrEqualTo(1),
-          Schema.isLessThanOrEqualTo(100),
-        ).annotate({ description: "Alias for 'limit' on 'read'." }),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(100)),
       ),
-      since: Schema.optional(
-        Schema.String.check(Schema.isMaxLength(64)).annotate({
-          description: "Exclusive UTC ISO timestamp filter for 'read'.",
-        }),
-      ),
+      since: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
       maxBytes: Schema.optional(
-        Schema.Int.check(
-          Schema.isGreaterThanOrEqualTo(1),
-          Schema.isLessThanOrEqualTo(32_768),
-        ).annotate({ description: "UTF-8 cap for 'read' (default 32768, max 32768)." }),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(32_768)),
       ),
     }),
     success: Schema.Struct({
@@ -112,8 +77,7 @@ export const ScratchpadToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_checklist", {
-    description:
-      "Read or update the shared team checklist. Prefer atomic 'add_item', 'update_item', and 'remove_item'. Multiple items may be 'in_progress'. Use empty strings or arrays to clear metadata on update.",
+    description: "Read or update checklist.",
     parameters: Schema.Struct({
       ...ChecklistMetadataParams,
       action: Schema.Literals([
@@ -126,32 +90,12 @@ export const ScratchpadToolkit = Toolkit.make(
         "update",
         "clear",
       ]),
-      items: Schema.optional(
-        Schema.Array(ChecklistItemInputSchema)
-          .check(Schema.isMaxLength(100))
-          .annotate({ description: "Items for 'set' or 'add'." }),
-      ),
-      id: Schema.optional(
-        Schema.String.check(Schema.isMaxLength(64)).annotate({
-          description: "Exact item id for 'update_item'/'remove_item', or selector for 'update'.",
-        }),
-      ),
-      text: Schema.optional(
-        Schema.String.check(Schema.isMaxLength(500)).annotate({
-          description: "Item text for 'add_item'/'add' or replacement text for updates.",
-        }),
-      ),
+      items: Schema.optional(Schema.Array(ChecklistItemInputSchema).check(Schema.isMaxLength(100))),
+      id: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+      text: Schema.optional(Schema.String.check(Schema.isMaxLength(500))),
       status: Schema.optional(ChecklistStatus),
-      owner: Schema.optional(
-        Schema.String.check(Schema.isMaxLength(48)).annotate({
-          description: "Role owner; empty string clears owner on update.",
-        }),
-      ),
-      onlyCompleted: Schema.optional(
-        Schema.Boolean.annotate({
-          description: "With 'clear', removes only completed items.",
-        }),
-      ),
+      owner: Schema.optional(Schema.String.check(Schema.isMaxLength(48))),
+      onlyCompleted: Schema.optional(Schema.Boolean),
       expectedRevision: ExpectedRevisionParam,
     }),
     success: Schema.Struct({

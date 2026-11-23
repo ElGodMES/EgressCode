@@ -4,3 +4,9 @@ export {
   type AcpRegistryAdapterV2DriverEnv,
 } from "./server/adapter.ts";
 export { acpRegistryManagedBinaryDirectories } from "./server/AcpRegistrySupport.ts";
+export {
+  DevinOrchestrationUsage,
+  DevinOrchestrationUsageReadError,
+  type DevinOrchestrationTurn,
+  type DevinOrchestrationUsageResult,
+} from "./server/devinUsage.ts";

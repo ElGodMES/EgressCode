@@ -10,6 +10,7 @@ import type { MFunctionType } from "gt-i18n/types";
 import {
   collectExternalUsageLinks as collectExternalUsageLinksWith,
   cursorUsageWindowDetails as cursorUsageWindowDetailsBase,
+  DEVIN_RATE_LIMIT_WINDOW_ID,
   type LimitPool,
   type LimitPresentations,
   providersWithLimits,
@@ -52,6 +53,28 @@ export function cursorUsageWindowDetails(
     label: details.label === null ? null : resolve(copy.label),
     description: details.description === undefined ? undefined : resolve(copy.description),
   };
+}
+
+const DEVIN_USAGE_WINDOW_COPY = {
+  limited: {
+    label: msg("Rate limit"),
+    description: msg("Requests are blocked until the limit resets."),
+  },
+  active: {
+    label: msg("Rate limit"),
+    description: msg("Requests are not currently rate limited."),
+  },
+};
+
+/** @public */
+export function devinUsageWindowDetails(
+  window: { readonly id: string; readonly usedPercent: number },
+  resolve: MFunctionType = mFallback,
+) {
+  if (window.id !== DEVIN_RATE_LIMIT_WINDOW_ID) return undefined;
+  const copy =
+    window.usedPercent >= 100 ? DEVIN_USAGE_WINDOW_COPY.limited : DEVIN_USAGE_WINDOW_COPY.active;
+  return { label: resolve(copy.label), description: resolve(copy.description) };
 }
 
 /** @public */

@@ -23,6 +23,7 @@ import {
 } from "../mcp/delegatedRootContext.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import * as McpToolExposure from "../mcp/McpToolExposure.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import {
   CLAUDE_PROVIDER,
@@ -175,6 +176,13 @@ const layerAdvertisedTools = McpHttpServer.layerTools.pipe(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
   Layer.provide(toolHandlerServices),
 );
+const layerAdvertisedToolsWithSearch = Layer.mergeAll(
+  McpHttpServer.layerTools,
+  McpHttpServer.layerToolSearch,
+).pipe(
+  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+  Layer.provide(toolHandlerServices),
+);
 
 // Claude Code loads these tools up front instead of behind ToolSearch, outside this budget.
 it.effect("only request_secret and send_to_user ask Claude Code to load them up front", () =>
@@ -218,30 +226,42 @@ it.effect("agent context matches the committed budget", () =>
   }).pipe(Effect.provide(layerAdvertisedTools)),
 );
 
-it.effect("keeps delegated read-only role eager tools/list surfaces within inline budgets", () =>
+it.effect("keeps delegated role eager and deferred tools/list surfaces within inline budgets", () =>
   Effect.gen(function* () {
     const mcp = yield* McpServer.McpServer;
-    const eagerBytesFor = (role: "inspector" | "planner" | "reviewer") =>
-      utf8Bytes(
-        JSON.stringify(
-          mcp.tools
-            .filter(
-              ({ tool }) =>
-                McpToolAccess.isToolListedForDelegatedRole(role, tool.name) &&
-                McpToolAccess.isToolEagerlyListedForDelegatedRole(role, tool.name),
-            )
-            .map(({ tool }) => ({
-              name: tool.name,
-              description: tool.description,
-              inputSchema: tool.inputSchema,
-            })),
-        ),
-      );
+    const allTools = mcp.tools.map(({ tool }) => tool);
+    expect(allTools.some((tool) => tool.name === McpToolExposure.TOOL_SEARCH)).toBe(true);
+    const exposure = McpToolExposure.make(
+      () => allTools.map(({ name, description }) => ({ name, description: description ?? "" })),
+      () => Effect.void,
+    );
+    const wireBytes = (tools: ReadonlyArray<unknown>) =>
+      utf8Bytes(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools } }));
 
-    expect(eagerBytesFor("inspector")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
-    expect(eagerBytesFor("reviewer")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
-    expect(eagerBytesFor("planner")).toBeLessThanOrEqual(14_000);
-  }).pipe(Effect.provide(layerAdvertisedTools)),
+    for (const role of ["inspector", "planner", "reviewer", "coder", undefined] as const) {
+      const eager = allTools.filter(
+        (tool) =>
+          tool.name !== McpToolExposure.TOOL_SEARCH &&
+          McpToolAccess.isToolListedForDelegatedRole(role, tool.name) &&
+          McpToolAccess.isToolEagerlyListedForDelegatedRole(role, tool.name),
+      );
+      const deferred = allTools.filter(
+        (tool) =>
+          McpToolAccess.isToolListedForDelegatedRole(role, tool.name) &&
+          exposure.isListed("budget-session", tool.name, role),
+      );
+      expect(
+        deferred.some((tool) => tool.name === McpToolExposure.TOOL_SEARCH),
+        `${String(role)} deferred tool_search presence`,
+      ).toBe(role !== "inspector");
+      expect(wireBytes(eager), `eager wire bytes for ${String(role)}`).toBeLessThanOrEqual(
+        ACP_INLINE_CAP_BYTES,
+      );
+      expect(wireBytes(deferred), `deferred wire bytes for ${String(role)}`).toBeLessThanOrEqual(
+        ACP_INLINE_CAP_BYTES,
+      );
+    }
+  }).pipe(Effect.provide(layerAdvertisedToolsWithSearch)),
 );
 
 it.effect(

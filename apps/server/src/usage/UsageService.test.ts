@@ -44,6 +44,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as CodexUsageHistory from "./CodexUsageHistory.ts";
+import * as DevinOrchestrationUsage from "./DevinOrchestrationUsage.ts";
 import * as CursorAccountReader from "@egresscode/provider-cursor/server/CursorAccountReader";
 import * as CursorUsageAccounts from "@egresscode/provider-cursor/server/CursorUsageAccounts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -202,6 +203,7 @@ const layerService = (input: {
     Layer.provideMerge(MuseUsageHome.layer),
     Layer.provideMerge(ProviderHostLive.layer),
     Layer.provideMerge(CodexUsageHistory.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
+    Layer.provideMerge(DevinOrchestrationUsage.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
     Layer.provideMerge(Layer.mock(BackgroundPolicy.BackgroundPolicy)({})),
     Layer.provideMerge(
       Layer.mock(ServerSecretStore.ServerSecretStore)({
@@ -246,6 +248,7 @@ const layerService = (input: {
         ANTIGRAVITY_DATA_DIR: NodePath.join(input.home, "antigravity"),
         XDG_CONFIG_HOME: NodePath.join(input.home, "config"),
         APPDATA: NodePath.join(input.home, "config"),
+        DEVIN_CONFIG_DIR: NodePath.join(input.home, "devin"),
         ...input.environment,
       }),
     ),
@@ -522,6 +525,190 @@ describe("Codex usage history", () => {
         yield* sql`ALTER TABLE unavailable_events RENAME TO orchestration_events`;
         assert.strictEqual((yield* history.resolve([input])).get(input), "fast");
       }).pipe(Effect.provide(historyLayer)),
+  );
+});
+
+const seedDevinOrchestration = (input: {
+  readonly turnId: string;
+  readonly providerSessionId?: string | null;
+  readonly providerThreadId?: string;
+  readonly turn?: Record<string, unknown>;
+}) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const providerThreadId = input.providerThreadId ?? `provider-thread-${input.turnId}`;
+    yield* sql`INSERT INTO orchestration_v2_projection_provider_threads ${sql.insert({
+      provider_thread_id: providerThreadId,
+      thread_id: `thread-${providerThreadId}`,
+      owner_node_id: null,
+      provider: "acpRegistry_devin",
+      driver: "acpRegistry",
+      provider_instance_id: "acpRegistry_devin",
+      provider_session_id:
+        input.providerSessionId === undefined ? `session-${input.turnId}` : input.providerSessionId,
+      status: "open",
+      first_run_ordinal: 1,
+      last_run_ordinal: 1,
+      updated_at: "2026-08-01T10:00:00Z",
+      payload_json: "{}",
+    })}`;
+    yield* sql`INSERT INTO orchestration_v2_projection_provider_turns ${sql.insert({
+      provider_turn_id: input.turnId,
+      thread_id: `thread-${providerThreadId}`,
+      provider_thread_id: providerThreadId,
+      node_id: `node-${input.turnId}`,
+      run_attempt_id: null,
+      ordinal: 1,
+      status: "completed",
+      started_at: "2026-08-01T10:00:00Z",
+      completed_at: "2026-08-01T10:05:00Z",
+      payload_json: encodeUnknownJsonString({
+        id: input.turnId,
+        providerThreadId,
+        nodeId: `node-${input.turnId}`,
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed",
+        startedAt: "2026-08-01T10:00:00Z",
+        completedAt: "2026-08-01T10:05:00Z",
+        ...input.turn,
+      }),
+    })}`;
+  });
+
+const devinTranscriptJson = (sessionId: string, promptTokens: number, outputTokens: number) =>
+  encodeUnknownJsonString({
+    schema_version: "ATIF-v1.7",
+    session_id: sessionId,
+    agent: { name: "devin", model_name: "swe-2-high" },
+    steps: [
+      {
+        step_id: 1,
+        timestamp: "2026-08-01T10:00:00Z",
+        metrics: {
+          prompt_tokens: promptTokens,
+          completion_tokens: outputTokens,
+          cached_tokens: 0,
+        },
+      },
+    ],
+  });
+
+const devinSettings = {
+  providerInstances: {
+    [ProviderInstanceId.make("acpRegistry_devin")]: {
+      driver: ProviderDriverKind.make("acpRegistry"),
+      config: { agentId: "devin" },
+    },
+  },
+};
+
+describe("Devin orchestration usage", () => {
+  it.effect("counts persisted Devin turns that have no ATIF transcript", () =>
+    Effect.gen(function* () {
+      const { home } = yield* setup;
+      yield* Effect.gen(function* () {
+        yield* seedDevinOrchestration({
+          turnId: "turn-egress",
+          providerSessionId: "session-egress",
+          turn: {
+            model: "swe-2-high",
+            turnTokenUsage: {
+              usageScope: "main_agent",
+              usageStatus: "complete",
+              hasSubagents: false,
+              inputTokens: 17063,
+              outputTokens: 160,
+              cachedInputTokens: 10048,
+              models: ["swe-2-high"],
+            },
+          },
+        });
+        const service = yield* UsageService.make;
+        const summary = yield* service.readSummary(WINDOW);
+        const devin = summary.buckets.filter((bucket) => bucket.provider === "devin");
+        assert.strictEqual(devin.length, 1);
+        assert.deepStrictEqual(devin[0]?.totals, {
+          uncachedInputTokens: 17063 - 10048,
+          cachedInputTokens: 10048,
+          cacheCreationTokens: 0,
+          outputTokens: 160,
+          reasoningTokens: 0,
+        });
+        assert.strictEqual(devin[0]?.costSource, "unpriced");
+        assert.strictEqual(devin[0]?.costUsd, 0);
+        yield* service.awaitPersisted;
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerService({
+            prefix: "usage-devin-orchestration",
+            home,
+            settings: devinSettings,
+          }),
+        ),
+      );
+    }),
+  );
+
+  it.effect("skips persisted turns whose session an ATIF transcript already covers", () =>
+    Effect.gen(function* () {
+      const { home } = yield* setup;
+      const transcripts = NodePath.join(home, "devin", "cli", "transcripts");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(transcripts, { recursive: true });
+        await NodeFSP.writeFile(
+          NodePath.join(transcripts, "session-atif.json"),
+          devinTranscriptJson("session-atif", 1000, 50),
+        );
+      });
+      yield* Effect.gen(function* () {
+        // The transcript owns session-atif; only the uncovered session may add records.
+        yield* seedDevinOrchestration({
+          turnId: "turn-atif",
+          providerSessionId: "session-atif",
+          turn: {
+            turnTokenUsage: {
+              usageScope: "main_agent",
+              usageStatus: "complete",
+              hasSubagents: false,
+              inputTokens: 9000,
+              outputTokens: 900,
+            },
+          },
+        });
+        yield* seedDevinOrchestration({
+          turnId: "turn-egress",
+          providerSessionId: "session-egress",
+          turn: {
+            turnTokenUsage: {
+              usageScope: "main_agent",
+              usageStatus: "complete",
+              hasSubagents: false,
+              inputTokens: 3000,
+              outputTokens: 300,
+            },
+          },
+        });
+        const service = yield* UsageService.make;
+        const summary = yield* service.readSummary(WINDOW);
+        const total = summary.buckets
+          .filter((bucket) => bucket.provider === "devin")
+          .reduce((sum, bucket) => sum + totalTokens(bucket.totals), 0);
+        assert.strictEqual(total, 1050 + 3300);
+        yield* service.awaitPersisted;
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerService({
+            prefix: "usage-devin-dedupe",
+            home,
+            settings: devinSettings,
+          }),
+        ),
+      );
+    }),
   );
 });
 

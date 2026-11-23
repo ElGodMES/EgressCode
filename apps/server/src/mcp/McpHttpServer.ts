@@ -657,12 +657,258 @@ const decodeAsAdvertised = <Tools extends Record<string, Tool.Any>>(
 const formatParameterIssues = SchemaIssue.makeFormatterStandardSchemaV1();
 const discriminantKeys = new Set(["action", "kind", "mode", "type"]);
 
+const receivedKind = (value: unknown) =>
+  value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+
+const lengthUnit = (value: string, isArray: boolean) =>
+  isArray ? (value === "1" ? "item" : "items") : value === "1" ? "character" : "characters";
+
+/** Constraint wording for one `Schema.is*` representation, e.g. "<= 5" or "an integer". */
+const boundText = (representation: unknown, isArray: boolean): string | undefined => {
+  if (!Predicate.isObject(representation) || typeof representation.id !== "string") {
+    return undefined;
+  }
+  const payload = Predicate.isObject(representation.payload) ? representation.payload : {};
+  const bound = (keys: ReadonlyArray<string>) => {
+    for (const key of keys) {
+      const value = payload[key];
+      if (typeof value === "number" || typeof value === "string") return String(value);
+    }
+    return undefined;
+  };
+  switch (representation.id) {
+    case "effect/schema/isInt":
+      return "an integer";
+    case "effect/schema/isLessThanOrEqualTo": {
+      const value = bound(["maximum"]);
+      return value === undefined ? undefined : `<= ${value}`;
+    }
+    case "effect/schema/isGreaterThanOrEqualTo": {
+      const value = bound(["minimum"]);
+      return value === undefined ? undefined : `>= ${value}`;
+    }
+    case "effect/schema/isLessThan": {
+      const value = bound(["exclusiveMaximum", "maximum"]);
+      return value === undefined ? undefined : `< ${value}`;
+    }
+    case "effect/schema/isGreaterThan": {
+      const value = bound(["exclusiveMinimum", "minimum"]);
+      return value === undefined ? undefined : `> ${value}`;
+    }
+    case "effect/schema/isBetween": {
+      const min = bound(["minimum"]);
+      const max = bound(["maximum"]);
+      if (min === undefined || max === undefined) return undefined;
+      const minOp = payload.exclusiveMinimum === true ? ">" : ">=";
+      const maxOp = payload.exclusiveMaximum === true ? "<" : "<=";
+      return `${minOp} ${min} and ${maxOp} ${max}`;
+    }
+    case "effect/schema/isMaxLength": {
+      const value = bound(["maxLength", "maxItems", "maximum"]);
+      return value === undefined ? undefined : `at most ${value} ${lengthUnit(value, isArray)}`;
+    }
+    case "effect/schema/isMinLength": {
+      const value = bound(["minLength", "minItems", "minimum"]);
+      return value === undefined ? undefined : `at least ${value} ${lengthUnit(value, isArray)}`;
+    }
+    case "effect/schema/isBetweenLength": {
+      const min = bound(["minimum"]);
+      const max = bound(["maximum"]);
+      if (min === undefined || max === undefined) return undefined;
+      return `between ${min} and ${max} ${isArray ? "items" : "characters"}`;
+    }
+    default:
+      return undefined;
+  }
+};
+
+/** The plain-type wording an AST asks for, e.g. "a string" or "an integer <= 5" with its checks. */
+const expectedTypeText = (ast: SchemaAST.AST): string | undefined => {
+  switch (ast._tag) {
+    case "String":
+      return "a string";
+    case "Number":
+      return joinConstraint(leafConstraints(ast), "a number");
+    case "Boolean":
+      return "a boolean";
+    case "Objects":
+    case "ObjectKeyword":
+      return "an object";
+    case "Arrays":
+      return "an array";
+    case "Null":
+      return "null";
+    case "Literal":
+      return JSON.stringify(ast.literal);
+    case "Union": {
+      const parts = [
+        ...new Set(
+          ast.types.map(expectedTypeText).filter((part): part is string => part !== undefined),
+        ),
+      ];
+      if (parts.length === 0) return undefined;
+      return parts.length <= 2 ? parts.join(" or ") : `one of ${parts.join(", ")}`;
+    }
+    default:
+      return undefined;
+  }
+};
+
+const baseTypeText = (ast: SchemaAST.AST): string =>
+  ast._tag === "String"
+    ? "a string"
+    : ast._tag === "Number"
+      ? "a number"
+      : ast._tag === "Boolean"
+        ? "a boolean"
+        : ast._tag === "Arrays"
+          ? "an array"
+          : ast._tag === "Null"
+            ? "null"
+            : "a value";
+
+const matchesReceivedBase = (expected: string, received: string) =>
+  (expected === "a string" && received === "string") ||
+  (expected === "a number" && received === "number") ||
+  (expected === "a boolean" && received === "boolean") ||
+  (expected === "an array" && received === "array") ||
+  (expected === "an object" && received === "object") ||
+  (expected === "null" && received === "null");
+
+function leafConstraints(ast: SchemaAST.AST): ReadonlyArray<string> {
+  const parts: Array<string> = [];
+  const isArray = ast._tag === "Arrays";
+  const visit = (checks: SchemaAST.Checks | undefined) => {
+    for (const check of checks ?? []) {
+      if (check._tag === "FilterGroup") {
+        visit(check.checks);
+      } else {
+        const text =
+          boundText(check.annotations?.representation, isArray) ??
+          (typeof check.annotations?.expected === "string"
+            ? check.annotations.expected
+            : undefined);
+        if (text !== undefined && !parts.includes(text)) parts.push(text);
+      }
+    }
+  };
+  visit(ast.checks);
+  return parts;
+}
+
+const isLengthBound = (part: string) =>
+  part.startsWith("at least ") || part.startsWith("at most ") || part.startsWith("between ");
+
+const joinConstraint = (parts: ReadonlyArray<string>, fallbackBase: string) => {
+  const typed = parts.filter((part) => /^an?\b/u.test(part));
+  const bounds = parts.filter((part) => !/^an?\b/u.test(part));
+  const base = typed.length > 0 ? typed.join(" and ") : fallbackBase;
+  if (bounds.length === 0) return base;
+  const connector = bounds.every(isLengthBound) ? "with " : "";
+  return `${base} ${connector}${bounds.join(" and ")}`;
+};
+
+/** Custom filter messages (e.g. the unknown-argument guard) are complete sentences used verbatim. */
+const customIssueMessage = (issue: SchemaIssue.Issue): string | undefined => {
+  if (
+    (issue._tag === "InvalidValue" || issue._tag === "Forbidden") &&
+    typeof issue.annotations?.message === "string"
+  ) {
+    return issue.annotations.message;
+  }
+  if (issue._tag === "Filter" || issue._tag === "Encoding" || issue._tag === "Pointer") {
+    return customIssueMessage(issue.issue);
+  }
+  if (issue._tag === "Composite" || issue._tag === "AnyOf") {
+    for (const child of issue.issues) {
+      const found = customIssueMessage(child);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+};
+
+const fallbackIssueMessage = (issue: SchemaIssue.Issue) =>
+  formatParameterIssues(issue).issues[0]?.message ?? "is invalid";
+
+const leafParameterMessage = (
+  issue: SchemaIssue.Issue,
+  input: unknown,
+  path: ReadonlyArray<PropertyKey>,
+): string => {
+  const custom = customIssueMessage(issue);
+  if (custom !== undefined) return cutText(custom.replace(/\s*\r?\n\s*/g, " "), 240);
+  const subject =
+    path.length === 0
+      ? "parameters"
+      : cutText(
+          path
+            .map(String)
+            .join(".")
+            .replace(/[\r\n]+/g, " "),
+          128,
+        );
+  if (issue._tag === "MissingKey") return `${subject} is required`;
+  if (issue._tag === "UnexpectedKey") return `${subject} is not an accepted argument`;
+  if (issue._tag === "Composite") {
+    const constraint = leafConstraints(issue.ast);
+    if (constraint.length > 0) {
+      return `${subject} must be ${joinConstraint(constraint, baseTypeText(issue.ast))}`;
+    }
+    const failingFilter = issue.issues.find((child) => child._tag === "Filter");
+    if (failingFilter !== undefined) {
+      return leafParameterMessage(failingFilter, input, path);
+    }
+    const expected = expectedTypeText(issue.ast);
+    const received = receivedKind(input);
+    return expected === undefined || matchesReceivedBase(expected, received)
+      ? `${subject} ${fallbackIssueMessage(issue)}`
+      : `${subject} must be ${expected} (got ${received})`;
+  }
+  if (issue._tag === "Filter") {
+    const isArray = Array.isArray(input);
+    const expected = issue.filter.annotations?.expected;
+    const bound = boundText(issue.filter.annotations?.representation, isArray);
+    if (bound !== undefined) {
+      const base = isArray
+        ? "an array"
+        : typeof input === "string"
+          ? "a string"
+          : typeof input === "number"
+            ? "a number"
+            : "a value";
+      return `${subject} must be ${joinConstraint([bound], base)}`;
+    }
+    return typeof expected === "string"
+      ? `${subject} must be ${expected}`
+      : `${subject} ${fallbackIssueMessage(issue)}`;
+  }
+  if (issue._tag === "AnyOf" || issue._tag === "InvalidType") {
+    const expected = expectedTypeText(issue.ast);
+    const received = receivedKind(input);
+    return expected === undefined || matchesReceivedBase(expected, received)
+      ? `${subject} ${fallbackIssueMessage(issue)}`
+      : `${subject} must be ${expected} (got ${received})`;
+  }
+  return `${subject} ${fallbackIssueMessage(issue)}`;
+};
+
 function conciseParameterIssues(
   issue: SchemaIssue.Issue,
   input: unknown,
   path: ReadonlyArray<PropertyKey> = [],
 ): ReadonlyArray<string> {
   if (issue._tag === "Encoding") return conciseParameterIssues(issue.issue, input, path);
+  if (issue._tag === "Pointer") {
+    let value = input;
+    for (const key of issue.path) {
+      value =
+        value !== null && typeof value === "object" && Object.hasOwn(value, key)
+          ? Reflect.get(value, key)
+          : undefined;
+    }
+    return conciseParameterIssues(issue.issue, value, [...path, ...issue.path]);
+  }
   if (issue._tag === "AnyOf" && issue.issues.length > 0) {
     const branch = issue.issues.find((candidate) =>
       formatParameterIssues(candidate).issues.every(({ path }) => {
@@ -677,41 +923,13 @@ function conciseParameterIssues(
     );
     return conciseParameterIssues(branch ?? issue.issues[0]!, input, path);
   }
-  if (issue._tag === "Composite") {
-    return issue.issues.flatMap((child) => conciseParameterIssues(child, input, path)).slice(0, 2);
+  if (
+    issue._tag === "Composite" &&
+    issue.issues.some((child) => child._tag !== "Filter" && child._tag !== "InvalidValue")
+  ) {
+    return issue.issues.flatMap((child) => conciseParameterIssues(child, input, path));
   }
-  if (issue._tag === "Pointer") {
-    let value = input;
-    for (const key of issue.path) {
-      value =
-        Predicate.isObject(value) && Object.hasOwn(value, key)
-          ? Reflect.get(value, key)
-          : undefined;
-    }
-    return conciseParameterIssues(issue.issue, value, [...path, ...issue.path]);
-  }
-  const message =
-    issue._tag === "InvalidType" && issue.ast._tag === "Objects"
-      ? "Expected an object"
-      : issue._tag === "InvalidType" && issue.ast._tag === "Arrays"
-        ? "Expected an array"
-        : (formatParameterIssues(issue).issues[0]?.message ?? "Invalid value");
-  const received = input === null ? "null" : Array.isArray(input) ? "array" : typeof input;
-  const location =
-    path.length === 0
-      ? ""
-      : `${cutText(
-          path
-            .map(String)
-            .join(".")
-            .replace(/[\r\n]+/g, " "),
-          128,
-        )}: `;
-  return [
-    location +
-      cutText(message.replace(/\s*\r?\n\s*/g, " "), 240) +
-      (issue._tag === "InvalidType" ? `, got ${received}` : ""),
-  ];
+  return [leafParameterMessage(issue, input, path)];
 }
 
 const conciseInvalidParams = (tool: Tool.Any, payload: unknown, fallback: string) => {
@@ -722,21 +940,40 @@ const conciseInvalidParams = (tool: Tool.Any, payload: unknown, fallback: string
       errors: "all",
     },
   );
+  const prefix = `Invalid parameters for tool '${tool.name}': `;
+  const fallbackText = cutText(
+    fallback
+      .replace(/^Invalid parameters for tool '[^']*':\s*/u, "")
+      .split(/\r?\n/, 2)
+      .join(" "),
+    280,
+  );
   if (Result.isSuccess(result)) {
     return new McpSchema.InvalidParams({
-      message: cutText(fallback.split(/\r?\n/, 2).join("\n"), 320),
+      message: `${prefix}${fallbackText}`,
     });
   }
-  const details = conciseParameterIssues(result.failure.issue, payload ?? {}).join("\n");
+  const issues = conciseParameterIssues(result.failure.issue, payload ?? {});
+  const details = (issues.length === 0 ? [fallbackText] : issues)
+    .slice(0, 2)
+    .map((text) => cutText(text.replace(/\s*\r?\n\s*/g, " "), 240))
+    .join("; ");
   return new McpSchema.InvalidParams({
-    message: `Invalid parameters for tool '${tool.name}': ${details}`,
+    message: `${prefix}${details}`,
   });
 };
 
 const parameterValidationMessage = (error: unknown, tool?: Tool.Any, payload?: unknown) =>
   AiError.isAiError(error) && error.reason._tag === "ToolParameterValidationError"
     ? tool === undefined
-      ? cutText(error.reason.message.split(/\r?\n/, 2).join("\n"), 320)
+      ? cutText(
+          error.reason.message
+            .split(/\r?\n/, 2)
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .join(" "),
+          320,
+        )
       : conciseInvalidParams(tool, payload, error.reason.message).message
     : undefined;
 
@@ -1410,13 +1647,14 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
     ...server,
     addTool: Effect.fn("McpServer.addTool")(function (options) {
       const tool = tools[options.tool.name];
+      const { outputSchema: _omittedOutputSchema, ...advertised } = options.tool;
       return server.addTool(
         tool === undefined
           ? options
           : {
               ...options,
               tool: new McpSchema.Tool({
-                ...options.tool,
+                ...advertised,
                 inputSchema: advertisedJsonSchema(tool),
               }),
               handle: (payload) =>
@@ -1853,6 +2091,8 @@ const layerDeferredListing = McpServer.visibility(
       if (!McpToolAccess.isToolListedForDelegatedRole(role, target)) return false;
       const providerSessionId = scope?.thread?.providerSessionId;
       if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
+        // Outside clients keep the full catalog; only thread callers get the role trim.
+        if (scope?.thread === undefined) return target !== McpToolExposure.TOOL_SEARCH;
         return (
           target !== McpToolExposure.TOOL_SEARCH &&
           McpToolAccess.isToolEagerlyListedForDelegatedRole(role, target)

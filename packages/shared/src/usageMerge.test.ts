@@ -706,4 +706,77 @@ describe("mergeUsage", () => {
     expect(merged.sessions).toBe(1);
     expect(merged.providers[0]?.sessions).toBe(1);
   });
+
+  it("retains unpriced Devin orchestration sessions alongside transcripts and deduplicates per host", () => {
+    const orchestrationSource = {
+      provider: "devin" as const,
+      hostId: "desk",
+      homePath: "orchestration:devin",
+      volumeId: "orchestration:devin",
+      distinctSessions: 2,
+    };
+    const transcriptSource = {
+      provider: "devin" as const,
+      hostId: "desk",
+      homePath: "/home/dev/.config/devin/cli/transcripts",
+      distinctSessions: 1,
+    };
+    const remoteOrchestrationSource = {
+      provider: "devin" as const,
+      hostId: "remote",
+      homePath: "orchestration:devin",
+      volumeId: "orchestration:devin",
+      distinctSessions: 1,
+    };
+    const unpricedDevinBucket = (sourcePath: string, records: number) =>
+      bucket({
+        provider: "devin",
+        model: "swe-2-preview",
+        sourcePath,
+        costUsd: 0,
+        cacheSavingsUsd: 0,
+        costSource: "unpriced",
+        records,
+        unpricedRecords: records,
+      });
+
+    const merged = mergeUsage(
+      [
+        environment(
+          "desk-primary",
+          summary(
+            [
+              unpricedDevinBucket(orchestrationSource.homePath, 2),
+              unpricedDevinBucket(transcriptSource.homePath, 1),
+            ],
+            [orchestrationSource, transcriptSource],
+          ),
+        ),
+        environment(
+          "desk-secondary",
+          summary([unpricedDevinBucket(orchestrationSource.homePath, 2)], [orchestrationSource]),
+        ),
+        environment(
+          "remote-box",
+          summary(
+            [unpricedDevinBucket(remoteOrchestrationSource.homePath, 1)],
+            [remoteOrchestrationSource],
+          ),
+        ),
+      ],
+      USAGE_CONTRACT_VERSION,
+    );
+
+    expect(merged.providers).toHaveLength(1);
+    expect(merged.providers[0]).toMatchObject({
+      provider: "devin",
+      costUsd: 0,
+      records: 4,
+      sessions: 4,
+    });
+    expect(merged.providers[0]?.totalTokens).toBeGreaterThan(0);
+    expect(merged.models).toHaveLength(1);
+    expect(isModelCostUnknown(merged.models[0]!)).toBe(true);
+    expect(merged.duplicateSources).toEqual(["desk-secondary: orchestration:devin"]);
+  });
 });

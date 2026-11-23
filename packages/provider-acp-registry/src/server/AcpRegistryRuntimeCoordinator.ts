@@ -3,6 +3,12 @@ import {
   type AcpRegistryUrlAuthAction,
   type ProviderInstanceId,
 } from "@egresscode/contracts";
+import {
+  createUsageLimitCircuitBreaker,
+  type UsageLimitBreakerEntry,
+  type UsageLimitCircuitBreaker,
+} from "@egresscode/shared/usageLimits";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
@@ -11,7 +17,9 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -33,11 +41,33 @@ interface UrlAuthActionUpdate {
 }
 
 const URL_AUTH_ACTION_TTL = Duration.minutes(10);
+// Cap individual expiry sleeps below Node's 32-bit timer limit; long limits re-sleep cleanly.
+const MAX_USAGE_LIMIT_SLEEP_MS = 24 * 60 * 60 * 1_000;
 
 interface PendingUrlAuthAction {
   readonly action: AcpRegistryUrlAuthAction;
   readonly consent: Deferred.Deferred<boolean>;
   readonly expiresAt: DateTime.Utc;
+}
+
+function usageLimitFailuresEqual(
+  left: ReadonlyArray<UsageLimitBreakerEntry>,
+  right: ReadonlyArray<UsageLimitBreakerEntry>,
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    const a = left[index]!;
+    const b = right[index]!;
+    if (
+      a.instanceId !== b.instanceId ||
+      a.scopeKey !== b.scopeKey ||
+      a.resetAt !== b.resetAt ||
+      a.expiresAtMs !== b.expiresAtMs
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export class AcpRegistryRuntimeCoordinator extends Context.Service<
@@ -92,6 +122,24 @@ export class AcpRegistryRuntimeCoordinator extends Context.Service<
       instanceId: ProviderInstanceId,
       onUpdate: (action: AcpRegistryUrlAuthAction | null) => Effect.Effect<void>,
     ) => Effect.Effect<void>;
+    readonly recordUsageLimitFailure: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly model?: string | null | undefined;
+      readonly quotaBucket?: string | null | undefined;
+      readonly resetAt: string | null | undefined;
+      readonly nowMs?: number | undefined;
+    }) => Effect.Effect<boolean>;
+    readonly getUsageLimitFailures: (
+      instanceId: ProviderInstanceId,
+      nowMs?: number,
+    ) => Effect.Effect<ReadonlyArray<UsageLimitBreakerEntry>>;
+    readonly watchUsageLimits: (
+      instanceId: ProviderInstanceId,
+      onUpdate: (failures: ReadonlyArray<UsageLimitBreakerEntry>) => Effect.Effect<void>,
+    ) => Effect.Effect<void>;
+    readonly attachUsageLimitBreaker: (
+      breaker: UsageLimitCircuitBreaker,
+    ) => Effect.Effect<void, never, Scope.Scope>;
   }
 >()("@egresscode/provider-acp-registry/server/AcpRegistryRuntimeCoordinator") {}
 
@@ -112,6 +160,15 @@ const make = Effect.gen(function* () {
   );
   const urlAuthActionPermit = yield* Semaphore.make(1);
   const sessionMutationPermit = yield* Semaphore.make(1);
+  const usageLimitBreaker = createUsageLimitCircuitBreaker();
+  const attachedUsageLimitBreakers = new Set<UsageLimitCircuitBreaker>();
+  const usageLimitWatchers = new Set<Queue.Queue<void>>();
+  const notifyUsageLimits = () => {
+    for (const queue of usageLimitWatchers) {
+      Queue.offerUnsafe(queue, undefined);
+    }
+  };
+  usageLimitBreaker.subscribe(notifyUsageLimits);
 
   const withForegroundStartup: AcpRegistryRuntimeCoordinator["Service"]["withForegroundStartup"] = (
     agentId,
@@ -335,6 +392,119 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const readUsageLimitFailuresSync = (
+    instanceId: ProviderInstanceId,
+    nowMs: number,
+  ): ReadonlyArray<UsageLimitBreakerEntry> => {
+    const merged = new Map<string, UsageLimitBreakerEntry>();
+    const collect = (breaker: UsageLimitCircuitBreaker) => {
+      for (const entry of breaker.getInstanceFailures(instanceId, nowMs)) {
+        const existing = merged.get(entry.scopeKey);
+        if (existing === undefined || existing.expiresAtMs < entry.expiresAtMs) {
+          merged.set(entry.scopeKey, entry);
+        }
+      }
+    };
+    collect(usageLimitBreaker);
+    for (const external of attachedUsageLimitBreakers) {
+      collect(external);
+    }
+    return [...merged.values()].toSorted((a, b) => a.scopeKey.localeCompare(b.scopeKey));
+  };
+
+  const recordUsageLimitFailure: AcpRegistryRuntimeCoordinator["Service"]["recordUsageLimitFailure"] =
+    Effect.fn("AcpRegistryRuntimeCoordinator.recordUsageLimitFailure")(function* (input) {
+      const nowMs = input.nowMs ?? (yield* Clock.currentTimeMillis);
+      const record = {
+        instanceId: input.instanceId,
+        model: input.model,
+        quotaBucket: input.quotaBucket,
+        resetAt: input.resetAt,
+        nowMs,
+      };
+      let recorded = usageLimitBreaker.recordFailure(record);
+      for (const external of attachedUsageLimitBreakers) {
+        if (external.recordFailure(record)) {
+          recorded = true;
+        }
+      }
+      return recorded;
+    });
+
+  const getUsageLimitFailures: AcpRegistryRuntimeCoordinator["Service"]["getUsageLimitFailures"] =
+    Effect.fn("AcpRegistryRuntimeCoordinator.getUsageLimitFailures")(function* (instanceId, nowMs) {
+      const resolvedNowMs = nowMs ?? (yield* Clock.currentTimeMillis);
+      return readUsageLimitFailuresSync(instanceId, resolvedNowMs);
+    });
+
+  const watchUsageLimits: AcpRegistryRuntimeCoordinator["Service"]["watchUsageLimits"] = (
+    instanceId,
+    onUpdate,
+  ) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const wake = yield* Effect.acquireRelease(
+          Queue.sliding<void>(1).pipe(
+            Effect.tap((queue) =>
+              Effect.sync(() => {
+                usageLimitWatchers.add(queue);
+              }),
+            ),
+          ),
+          (queue) =>
+            Effect.sync(() => {
+              usageLimitWatchers.delete(queue);
+            }).pipe(Effect.andThen(Queue.shutdown(queue))),
+        );
+        let lastFailures = readUsageLimitFailuresSync(instanceId, yield* Clock.currentTimeMillis);
+        if (lastFailures.length > 0) {
+          yield* onUpdate(lastFailures);
+        }
+        while (true) {
+          let earliestExpiryMs: number | null = null;
+          for (const entry of lastFailures) {
+            if (earliestExpiryMs === null || entry.expiresAtMs < earliestExpiryMs) {
+              earliestExpiryMs = entry.expiresAtMs;
+            }
+          }
+          if (earliestExpiryMs === null) {
+            yield* Queue.take(wake);
+          } else {
+            const nowMs = yield* Clock.currentTimeMillis;
+            if (earliestExpiryMs > nowMs) {
+              const delayMs = Math.min(earliestExpiryMs - nowMs, MAX_USAGE_LIMIT_SLEEP_MS);
+              yield* Effect.raceFirst(Queue.take(wake), Effect.sleep(Duration.millis(delayMs)));
+            }
+          }
+          const nextFailures = readUsageLimitFailuresSync(
+            instanceId,
+            yield* Clock.currentTimeMillis,
+          );
+          if (!usageLimitFailuresEqual(lastFailures, nextFailures)) {
+            lastFailures = nextFailures;
+            yield* onUpdate(nextFailures);
+          }
+        }
+      }),
+    );
+
+  const attachUsageLimitBreaker: AcpRegistryRuntimeCoordinator["Service"]["attachUsageLimitBreaker"] =
+    (breaker) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          attachedUsageLimitBreakers.add(breaker);
+          const unsubscribe = breaker.subscribe(notifyUsageLimits);
+          notifyUsageLimits();
+          return unsubscribe;
+        }),
+        (unsubscribe) =>
+          Effect.sync(() => {
+            unsubscribe();
+            attachedUsageLimitBreakers.delete(breaker);
+            notifyUsageLimits();
+          }),
+      ).pipe(Effect.asVoid);
+
   return AcpRegistryRuntimeCoordinator.of({
     withForegroundStartup,
     runBackgroundProbe,
@@ -351,6 +521,10 @@ const make = Effect.gen(function* () {
     acceptUrlAuthentication,
     getUrlAuthAction,
     watchUrlAuthAction,
+    recordUsageLimitFailure,
+    getUsageLimitFailures,
+    watchUsageLimits,
+    attachUsageLimitBreaker,
   });
 });
 

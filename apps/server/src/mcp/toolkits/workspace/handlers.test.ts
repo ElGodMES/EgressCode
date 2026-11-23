@@ -2386,7 +2386,7 @@ it.effect("admits delegated worktree roots along the team lineage only", () =>
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("lists the six workspace tools for deferred clients", () =>
+it.effect("lists the six workspace tools for deferred delegated coder sessions", () =>
   Effect.sync(() => {
     const exposure = McpToolExposure.make(
       () => [],
@@ -2400,7 +2400,9 @@ it.effect("lists the six workspace tools for deferred clients", () =>
       "ec_ws_replace",
       "ec_ws_recent",
     ]) {
-      expect(exposure.isListed("session", name)).toBe(true);
+      expect(exposure.isListed("session", name, "coder")).toBe(true);
+      // The root orchestrator discovers them through tool_search instead.
+      expect(exposure.isListed("session", name)).toBe(false);
     }
   }),
 );

@@ -1,5 +1,6 @@
 import type { EnvironmentId, UsageLimitsReport } from "@egresscode/contracts";
 import type { TimestampFormat } from "@egresscode/contracts/settings";
+import { DEVIN_RATE_LIMIT_WINDOW_ID } from "@egresscode/shared/usageLimits";
 import { limitsNotice } from "@egresscode/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { GaugeIcon } from "lucide-react";
@@ -11,15 +12,29 @@ import { Button } from "../ui/button";
 import { providerClients } from "../settings/providerDriverMeta";
 import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
 import { LimitWindows, ResetCredits } from "../usage/UsageLimits";
+import { PROVIDER_PRESENTATION } from "../usage/usageProviders";
 import { ComposerBanner } from "./ComposerBanner";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 
+function isDevinReportAccount(account: UsageLimitsReport["accounts"][number]): boolean {
+  return (
+    account.driver === "acpRegistry" &&
+    (account.limits.windows.some((window) => window.id === DEVIN_RATE_LIMIT_WINDOW_ID) ||
+      account.instanceId === "acpRegistry_devin" ||
+      Boolean(account.instanceId?.startsWith("acpRegistry_devin_")))
+  );
+}
+
 function accountLabel(account: UsageLimitsReport["accounts"][number]): string {
   if (!account.instanceId) return account.label;
-  const driver = providerClients.get(account.driver)?.label ?? String(account.driver);
-  const instance =
-    account.displayName?.trim() ||
-    (String(account.instanceId) !== String(account.driver) ? account.instanceId : "");
+  const isDevin = isDevinReportAccount(account);
+  const driver = isDevin
+    ? PROVIDER_PRESENTATION.devin.label
+    : (providerClients.get(account.driver)?.label ?? String(account.driver));
+  const isDefaultInstance =
+    String(account.instanceId) === String(account.driver) ||
+    (isDevin && String(account.instanceId) === "acpRegistry_devin");
+  const instance = account.displayName?.trim() || (isDefaultInstance ? "" : account.instanceId);
   return instance && instance.toLowerCase() !== driver.toLowerCase()
     ? `${driver} · ${instance}`
     : driver;

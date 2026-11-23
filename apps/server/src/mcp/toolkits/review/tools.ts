@@ -19,8 +19,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 export const ReviewToolkit = Toolkit.make(
   Tool.make("ec_verify_diff", {
-    description:
-      "Run diff-scoped typecheck, lint, test, cargo, and optional verifyCmd checks, returning structured diagnostics.",
+    description: "Diff-scoped typecheck/lint/test.",
     parameters: Schema.Struct({
       cwd: Schema.optionalKey(TrimmedNonEmptyString),
       baseRef: Schema.optionalKey(TrimmedNonEmptyString),
@@ -49,8 +48,7 @@ export const ReviewToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_verify", {
-    description:
-      "Run scoped test, typecheck, lint, or check_changed; returns counts and verbatim failures.",
+    description: "Scoped test/typecheck/lint.",
     parameters: Schema.Struct({
       mode: ScopedVerifyMode,
       cwd: Schema.optionalKey(TrimmedNonEmptyString),

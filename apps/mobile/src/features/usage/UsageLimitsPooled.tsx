@@ -1,21 +1,24 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import { EnvironmentId } from "@egresscode/contracts";
+import { EnvironmentId, officialAcpRegistryIconUrlForAgentId } from "@egresscode/contracts";
 import { providerClients } from "@egresscode/client-runtime/provider-clients";
 import { normalizeProviderAccentColor } from "@egresscode/client-runtime/state/provider-instance-display";
 import {
   collectLimitAccounts,
   collectLimitPools,
+  DEVIN_RATE_LIMIT_WINDOW_ID,
   displayLimitWindows,
   paceRemainingPercent,
   remainingPercent,
   type LimitAccount,
+  type LimitPool,
   type LimitPoolWindow,
 } from "@egresscode/shared/usageLimits";
 import {
   collectExternalUsageLinks,
   collectLimitNotices,
   cursorUsageWindowDetails,
+  devinUsageWindowDetails,
 } from "@egresscode/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
 import { Fragment, type ReactNode, useId, useState } from "react";
@@ -31,7 +34,7 @@ import type { MessageResolver } from "../../i18n/messages";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { environmentPresentations } from "../../state/presentation";
 import { refillLabel, ResetCredits, resetLabels } from "./UsageLimitsSection";
-import { usageProviderKind, useProviderColors } from "./usageProviders";
+import { PROVIDER_LABEL, usageProviderKind, useProviderColors } from "./usageProviders";
 
 const PACE_LABEL = {
   ahead: msg("Ahead of pace"),
@@ -39,9 +42,35 @@ const PACE_LABEL = {
   under: msg("Under pace"),
 } as const;
 
+function isDevinAccount(account: LimitAccount): boolean {
+  return (
+    account.driver === "acpRegistry" &&
+    account.limits.windows.some((window) => window.id === DEVIN_RATE_LIMIT_WINDOW_ID)
+  );
+}
+
+function isDevinPool(pool: LimitPool): boolean {
+  return (
+    pool.driver === "acpRegistry" &&
+    pool.windows.some((window) => window.id === DEVIN_RATE_LIMIT_WINDOW_ID)
+  );
+}
+
+function accountDriverLabel(account: LimitAccount): string {
+  if (isDevinAccount(account)) return PROVIDER_LABEL.devin;
+  return providerClients.get(account.driver)?.label ?? account.driver;
+}
+
+function accountIconUrl(account: LimitAccount): string | null | undefined {
+  return (
+    account.iconUrl ??
+    (isDevinAccount(account) ? officialAcpRegistryIconUrlForAgentId("devin") : undefined)
+  );
+}
+
 function accountName(account: LimitAccount, resolve: MessageResolver) {
   if (account.displayName) return account.displayName;
-  if (!account.email) return providerClients.get(account.driver)?.label ?? account.driver;
+  if (!account.email) return accountDriverLabel(account);
   return (
     emailInitials(account.email) || resolve(msg("Account", { $context: "fallback account name" }))
   );
@@ -500,20 +529,25 @@ export function UsageLimitsSection({
       ) : null}
       {pools.map((pool) => {
         const windows = displayLimitWindows(pool);
+        const isDevin = isDevinPool(pool);
+        const poolLabel = isDevin
+          ? PROVIDER_LABEL.devin
+          : (providerClients.get(pool.driver)?.label ?? pool.driver);
+        const poolIconUrl =
+          pool.accounts.find((account) => account.iconUrl)?.iconUrl ??
+          (isDevin ? officialAcpRegistryIconUrlForAgentId("devin") : undefined);
         return (
           <Fragment key={pool.driver}>
             <View className="gap-3">
               <View className="flex-row items-center gap-2 px-1">
-                <ProviderIcon provider={pool.driver} size={18} />
-                <Text className="text-base font-t3-medium text-foreground">
-                  {providerClients.get(pool.driver)?.label ?? pool.driver}
-                </Text>
+                <ProviderIcon provider={pool.driver} iconUrl={poolIconUrl} size={18} />
+                <Text className="text-base font-t3-medium text-foreground">{poolLabel}</Text>
               </View>
               {windows.map((window) => {
                 const details =
                   pool.driver === "cursor"
                     ? cursorUsageWindowDetails(window.id, pool, m)
-                    : undefined;
+                    : devinUsageWindowDetails(window, m);
                 return (
                   <PoolWindowCard
                     key={`${window.kind}:${window.id}`}
@@ -612,6 +646,8 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
   const reset = pool?.resets.find((candidate) => candidate.member.account.key === accountKey);
   const [revealed, setRevealed] = useState(false);
   const gt = useGT();
+  const m = useMessages();
+  const devinDetails = window ? devinUsageWindowDetails(window, m) : undefined;
   return (
     <SettingsScreen title={gt("Account", { $context: "screen title" })}>
       <ScrollView
@@ -627,11 +663,13 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
           <>
             <View className="gap-2">
               <View className="flex-row items-center gap-2">
-                <ProviderIcon provider={account.driver} size={24} />
+                <ProviderIcon
+                  provider={account.driver}
+                  iconUrl={accountIconUrl(account)}
+                  size={24}
+                />
                 <Text className="flex-1 text-xl font-t3-bold text-foreground">
-                  {account.displayName ??
-                    providerClients.get(account.driver)?.label ??
-                    account.driver}
+                  {account.displayName ?? accountDriverLabel(account)}
                 </Text>
               </View>
               {account.email ? (
@@ -655,12 +693,17 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
               ) : null}
             </View>
             <View className="gap-3 rounded-[24px] border-continuous bg-grouped-card p-4">
-              <Text className="text-sm font-t3-medium text-foreground">{window.label}</Text>
+              <Text className="text-sm font-t3-medium text-foreground">
+                {devinDetails?.label ?? window.label}
+              </Text>
               <Text className="text-3xl font-t3-bold tabular-nums text-foreground">
                 <T>
                   <Var>{remainingPercent(window)}</Var>% left
                 </T>
               </Text>
+              {devinDetails?.description ? (
+                <Text className="text-sm text-foreground-muted">{devinDetails.description}</Text>
+              ) : null}
               {window.resetsAt ? (
                 <Text selectable className="text-sm text-foreground-muted">
                   <T>

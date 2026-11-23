@@ -28,47 +28,24 @@ const BuildHintSchema = Schema.Struct({
 
 export const BuildHintToolkit = Toolkit.make(
   Tool.make("ec_build_hint", {
-    description:
-      "Before building or editing shared files, check whether another live thread or team reservation overlaps `files` (`action: 'check'`, default), or opt in to `reserve` / `release` team file reservations (`warn` or `block`). Wait on builds only when `clear` is false.",
+    description: "Check live-thread/reservation overlap; `reserve`/`release`.",
     parameters: Schema.Struct({
-      action: Schema.optionalKey(
-        Schema.Literals(["check", "reserve", "release"]).annotate({
-          description: "Default 'check'; 'reserve' or 'release' manages team file reservations.",
-        }),
-      ),
+      action: Schema.optionalKey(Schema.Literals(["check", "reserve", "release"])),
       path: Schema.optionalKey(
-        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)).annotate({
-          description: "Absolute folder path; relative `files` resolve against it.",
-        }),
+        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)),
       ),
       files: Schema.optionalKey(
-        Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000)))
-          .check(Schema.isMinLength(1), Schema.isMaxLength(200))
-          .annotate({
-            description:
-              "Files or folders read, written, or reserved; a folder covers all files under it.",
-          }),
+        Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))).check(
+          Schema.isMinLength(1),
+          Schema.isMaxLength(200),
+        ),
       ),
-      mode: Schema.optionalKey(
-        OrchestrationV2FileReservationMode.annotate({
-          description: "Lease mode for 'reserve': 'warn' (default) or 'block'.",
-        }),
-      ),
+      mode: Schema.optionalKey(OrchestrationV2FileReservationMode),
       ttlMinutes: Schema.optionalKey(
-        Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1_440 })).annotate({
-          description: "Optional reservation TTL in minutes (1..1440).",
-        }),
+        Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1_440 })),
       ),
-      checklistItemId: Schema.optionalKey(
-        TrimmedNonEmptyString.check(Schema.isMaxLength(128)).annotate({
-          description: "Optional checklist item id for 'reserve'.",
-        }),
-      ),
-      reservationId: Schema.optionalKey(
-        TrimmedNonEmptyString.check(Schema.isMaxLength(128)).annotate({
-          description: "Reservation id to update or release.",
-        }),
-      ),
+      checklistItemId: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
+      reservationId: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
     }),
     success: Schema.Struct({
       clear: Schema.Boolean,

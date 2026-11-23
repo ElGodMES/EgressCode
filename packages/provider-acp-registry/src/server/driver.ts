@@ -63,7 +63,12 @@ import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import * as AcpRegistryAuth from "./auth.ts";
 import * as AcpRegistryAuthenticationState from "./authenticationState.ts";
-import { devinUsageReader, type DevinUsageReaderEnv } from "./devinUsage.ts";
+import {
+  devinUsageReader,
+  isDevinAcpRegistrySettings,
+  type DevinUsageReaderEnv,
+} from "./devinUsage.ts";
+import { devinUsageLimitsFromFailures } from "./devinUsageLimits.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
@@ -706,6 +711,31 @@ export const AcpRegistryDriver: ProviderDriver<
         return [next, next.models === provider.models ? learned : next.models];
       });
     const clearLearnedModels = Ref.set(learnedModels, []);
+    const isDevin = isDevinAcpRegistrySettings(effectiveConfig);
+    const readDevinUsageLimits = Effect.fn("AcpRegistryDriver.readDevinUsageLimits")(function* () {
+      const now = yield* DateTime.now;
+      const nowMs = DateTime.toEpochMillis(now);
+      const failures = Option.isSome(runtimeCoordinator)
+        ? yield* runtimeCoordinator.value.getUsageLimitFailures(instanceId, nowMs)
+        : [];
+      return devinUsageLimitsFromFailures({
+        failures,
+        checkedAt: DateTime.formatIso(now),
+        nowMs,
+      });
+    });
+    const withDevinUsageLimits = Effect.fn("AcpRegistryDriver.withDevinUsageLimits")(function* (
+      provider: ServerProvider,
+    ): Effect.fn.Return<ServerProvider> {
+      if (!isDevin) return provider;
+      if (!provider.enabled || !provider.installed || provider.auth.status === "unauthenticated") {
+        if (provider.usageLimits === undefined) return provider;
+        const { usageLimits: _dropped, ...withoutLimits } = provider;
+        return withoutLimits;
+      }
+      const usageLimits = yield* readDevinUsageLimits();
+      return { ...provider, usageLimits };
+    });
     const withLiveRuntimeState = Effect.fn("AcpRegistryDriver.withLiveRuntimeState")(function* (
       input: ServerProvider,
     ) {
@@ -717,7 +747,7 @@ export const AcpRegistryDriver: ProviderDriver<
         (yield* confirmedAuthentication.get)
           ? { ...input, auth: { ...input.auth, status: "authenticated" as const } }
           : input;
-      return yield* Option.isNone(runtimeCoordinator)
+      const withRuntime = yield* Option.isNone(runtimeCoordinator)
         ? Effect.succeed(provider)
         : Effect.all({
             commands: runtimeCoordinator.value.getAvailableCommands(instanceId),
@@ -737,6 +767,7 @@ export const AcpRegistryDriver: ProviderDriver<
               );
             }),
           );
+      return yield* withDevinUsageLimits(withRuntime);
     });
     // A local executable's version comes only from probing it, so readiness checks reuse the last report.
     const reportedLocalVersion = yield* Ref.make<string | null>(null);
@@ -824,6 +855,7 @@ export const AcpRegistryDriver: ProviderDriver<
       // Inspection may fetch the registry when its disk cache is missing; creation must not wait on that.
       initialSnapshot: () => buildInitialAcpRegistrySnapshot(readinessInput),
       checkProvider,
+      ...(isDevin ? { checkUsageLimits: readDevinUsageLimits() } : {}),
       enrichSnapshot: Effect.fn("enrichSnapshot")(function ({
         snapshot,
         getSnapshot,
@@ -929,6 +961,33 @@ export const AcpRegistryDriver: ProviderDriver<
           }),
       ),
     );
+    if (isDevin && Option.isSome(runtimeCoordinator)) {
+      yield* runtimeCoordinator.value
+        .watchUsageLimits(instanceId, (failures) =>
+          Effect.gen(function* () {
+            const current = yield* snapshot.getSnapshot;
+            if (
+              !current.enabled ||
+              !current.installed ||
+              current.auth.status === "unauthenticated"
+            ) {
+              return;
+            }
+            const now = yield* DateTime.now;
+            const limits = devinUsageLimitsFromFailures({
+              failures,
+              checkedAt: DateTime.formatIso(now),
+              nowMs: DateTime.toEpochMillis(now),
+            });
+            yield* snapshot.applyUsageLimits({
+              checkedAt: limits.checkedAt,
+              windows: limits.windows,
+              complete: true,
+            });
+          }),
+        )
+        .pipe(Effect.ignoreCause({ log: true }), Effect.forkScoped);
+    }
 
     const provideAcpManagementServices = <A, E>(
       effect: Effect.Effect<

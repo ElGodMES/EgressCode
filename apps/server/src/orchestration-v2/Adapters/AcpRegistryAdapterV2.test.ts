@@ -56,6 +56,7 @@ import {
 } from "./AcpAdapterV2.testkit.ts";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import { AcpRegistryAdapterV2Driver } from "@egresscode/provider-acp-registry/server";
+import { USAGE_LIMIT_INSTANCE_SCOPE } from "@egresscode/shared/usageLimits";
 import {
   ACP_REGISTRY_PROVIDER,
   makeAcpRegistryAdapterV2,
@@ -3701,5 +3702,80 @@ describe("AcpRegistryAdapterV2", () => {
           },
         );
       }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "records live Devin usage_limit prompt failures into AcpRegistryRuntimeCoordinator",
+    () =>
+      Effect.gen(function* () {
+        const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+        const sessionId = "devin-rate-limit-session";
+        const session = yield* openClaudeReplaySession(
+          [
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "initialize", params: "<any>" },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "initialize",
+                result: {
+                  protocolVersion: 1,
+                  agentInfo: { name: "Devin", version: "1.0.0" },
+                  agentCapabilities: { loadSession: true },
+                  authMethods: [],
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/new", params: "<any>" },
+            },
+            {
+              type: "emit_inbound",
+              frame: { kind: "response", method: "session/new", result: { sessionId } },
+            },
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/prompt", params: "<any>" },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "session/prompt",
+                error: {
+                  code: -32603,
+                  message:
+                    "Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 7 minutes.",
+                },
+              },
+            },
+          ],
+          undefined,
+          false,
+          "devin",
+        );
+
+        yield* session.runtime.startTurn(session.turnInput(1));
+        const terminalEvents = yield* session.until((event) => event.type === "turn.terminal");
+        const terminal = terminalEvents.findLast((event) => event.type === "turn.terminal");
+        assert.equal(terminal?.type, "turn.terminal");
+        if (terminal?.type !== "turn.terminal") {
+          throw new Error("Missing turn.terminal");
+        }
+        assert.equal(terminal.failure?.class, "usage_limit");
+        assert.isString(terminal.failure?.resetAt);
+
+        const recorded = yield* coordinator.getUsageLimitFailures(
+          ProviderInstanceId.make("claude-lifecycle"),
+        );
+        assert.deepEqual(
+          recorded.map((entry) => [entry.scopeKey, entry.resetAt]),
+          [[USAGE_LIMIT_INSTANCE_SCOPE, terminal.failure?.resetAt]],
+        );
+      }).pipe(Effect.provide(Layer.merge(layerTest, AcpRegistryRuntimeCoordinator.layer))),
   );
 });

@@ -25,17 +25,9 @@ const dependencies = [
   WorkspaceFileSystem.WorkspaceFileSystem,
 ];
 
-const WorkspaceRoot = Schema.optional(
-  Schema.String.check(Schema.isMaxLength(1_000)).annotate({
-    description: "Allowed absolute workspace root (optional).",
-  }),
-);
+const WorkspaceRoot = Schema.optional(Schema.String.check(Schema.isMaxLength(1_000)));
 
-const WorkspacePath = Schema.optional(
-  Schema.String.check(Schema.isMaxLength(1_000)).annotate({
-    description: 'Relative path inside root (default ".").',
-  }),
-);
+const WorkspacePath = Schema.optional(Schema.String.check(Schema.isMaxLength(1_000)));
 
 const PositiveLine = Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)));
 const MaxReadLines = Schema.optional(
@@ -86,75 +78,36 @@ const workspaceTool = <
 export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_map", {
     title: "Map the workspace tree",
-    description:
-      "Indented workspace tree with byte sizes. Honors .gitignore/.ignore and .git; cached until workspace changes (`refresh` rebuilds). No-arg call lists allowed `roots` when multiple exist. Read-only.",
+    description: "Workspace tree; `refresh` rebuilds.",
     parameters: {
       root: WorkspaceRoot,
       path: WorkspacePath,
       depth: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(8)).annotate({
-          description: "Max tree depth (default 4).",
-        }),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(8)),
       ),
-      refresh: Schema.optional(
-        Schema.Boolean.annotate({
-          description: "Rebuild cached tree.",
-        }),
-      ),
+      refresh: Schema.optional(Schema.Boolean),
     },
     success: Schema.String,
   }),
   workspaceTool("ec_ws_search", {
     title: "Search workspace contents",
-    description:
-      "Ripgrep-style workspace content search (max 50 hits/page; exact match totals; paginate with `offset` or `cursor` (`next_cursor`); smart-case unless `case_sensitive`; `literal` disables regex; `glob` filters files). Read-only.",
+    description: "Search workspace contents.",
     parameters: {
-      query: Schema.optional(
-        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)).annotate({
-          description: "Regex or literal query.",
-        }),
-      ),
+      query: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
       pattern: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
-      glob: Schema.optional(
-        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)).annotate({
-          description: "File glob (`**`, `*`, `?`, `{a,b}`).",
-        }),
-      ),
+      glob: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
       limit: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(50)).annotate(
-          {
-            description: "Max hits (default 50).",
-          },
-        ),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(50)),
       ),
-      offset: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).annotate({
-          description: "Zero-based match offset for pagination.",
-        }),
-      ),
-      cursor: Schema.optional(
-        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)).annotate({
-          description:
-            "Opaque pagination cursor from a previous truncated ec_ws_search header (next_cursor).",
-        }),
-      ),
+      offset: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+      cursor: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
       root: WorkspaceRoot,
       path: WorkspacePath,
-      literal: Schema.optional(
-        Schema.Boolean.annotate({
-          description: "Literal string match.",
-        }),
-      ),
-      case_sensitive: Schema.optional(
-        Schema.Boolean.annotate({
-          description: "Force case sensitivity (omit for smart-case).",
-        }),
-      ),
+      literal: Schema.optional(Schema.Boolean),
+      case_sensitive: Schema.optional(Schema.Boolean),
       caseSensitive: Schema.optional(Schema.Boolean),
       context_lines: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(5)).annotate({
-          description: "Context lines before/after each hit (default 0).",
-        }),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(5)),
       ),
       contextLines: Schema.optional(
         Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(5)),
@@ -164,24 +117,13 @@ export const WorkspaceToolkit = Toolkit.make(
   }).annotate(UnadvertisedAliases, new Set(["pattern", "caseSensitive", "contextLines"])),
   workspaceTool("ec_ws_symbols", {
     title: "Find symbol definitions and references",
-    description:
-      "Rust/TypeScript definitions, references, and workspace imports/re-exports. Ranks exact, prefix, and token matches. Other languages use text search when `name` is set.",
+    description: "Rust/TS symbols; else text search.",
     parameters: {
-      name: Schema.optional(
-        Schema.String.check(Schema.isMaxLength(256)).annotate({
-          description: "Symbol or sub-token query (omit to list definitions).",
-        }),
-      ),
+      name: Schema.optional(Schema.String.check(Schema.isMaxLength(256))),
       root: WorkspaceRoot,
       path: WorkspacePath,
-      kind: Schema.optional(
-        Schema.Literals(["definition", "reference", "all"]).annotate({
-          description: "Filter kind (default all).",
-        }),
-      ),
-      diagnostics: Schema.optional(
-        Schema.Boolean.annotate({ description: "Include tsgo/cargo diagnostics." }),
-      ),
+      kind: Schema.optional(Schema.Literals(["definition", "reference", "all"])),
+      diagnostics: Schema.optional(Schema.Boolean),
       include_diagnostics: Schema.optional(Schema.Boolean),
       includeDiagnostics: Schema.optional(Schema.Boolean),
     },
@@ -189,29 +131,20 @@ export const WorkspaceToolkit = Toolkit.make(
   }).annotate(UnadvertisedAliases, new Set(["include_diagnostics", "includeDiagnostics"])),
   workspaceTool("ec_ws_read", {
     title: "Read workspace file slices",
-    description:
-      "Read bounded workspace file slice(s). Pass top-level `path` or `reads` (1-8 slices in one call; 8 MiB source / 64 KiB batch output caps), not both. Defaults to 200 lines (max 500). The `<line>| ` prefix is display only. Omit it from ec_ws_replace old/new. Read-only.",
+    description: "Read file slices; `<line>| ` prefix is display only (omit in ec_ws_replace).",
     parameters: {
       root: WorkspaceRoot,
-      path: Schema.optional(
-        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)).annotate({
-          description: "Relative file path (single read).",
-        }),
-      ),
-      start_line: PositiveLine.annotate({ description: "1-based start line (default 1)." }),
+      path: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))),
+      start_line: PositiveLine,
       startLine: PositiveLine,
       StartLine: PositiveLine,
-      end_line: PositiveLine.annotate({ description: "1-based inclusive end line." }),
+      end_line: PositiveLine,
       endLine: PositiveLine,
       EndLine: PositiveLine,
-      max_lines: MaxReadLines.annotate({ description: "Line cap (default 200, max 500)." }),
+      max_lines: MaxReadLines,
       maxLines: MaxReadLines,
       MaxLines: MaxReadLines,
-      reads: Schema.optional(
-        Schema.Array(ReadSlice).annotate({
-          description: "1-8 ordered file slices (same range fields; shared `root`).",
-        }),
-      ),
+      reads: Schema.optional(Schema.Array(ReadSlice)),
     },
     success: Schema.String,
   }).annotate(
@@ -221,71 +154,44 @@ export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_replace", {
     title: "Replace text on one line of a workspace file",
     mutation: true,
-    description:
-      "Replace one literal, case-sensitive `old` with `new` on 1-based `line` (must occur once; no newlines; empty `new` deletes; omit `<line>| ` display prefixes). Preserves line endings, trailing newline, and UTF-8 BOM. Serialized per server; fails if file changed externally. `old === new` validates without writing.",
+    description: "Replace `old`→`new` on unique 1-based `line`.",
     parameters: {
       root: WorkspaceRoot,
-      path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)).annotate({
-        description: "Relative file path to edit.",
-      }),
-      line: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
-        description: "1-based line number.",
-      }),
-      old: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2_000)).annotate({
-        description: "Literal unique text on `line` (no newline).",
-      }),
-      new: Schema.String.check(Schema.isMaxLength(2_000)).annotate({
-        description: "Replacement text (empty deletes; no newline).",
-      }),
+      path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)),
+      line: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+      old: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2_000)),
+      new: Schema.String.check(Schema.isMaxLength(2_000)),
     },
     success: Schema.String,
   }),
   workspaceTool("ec_ws_recent", {
     title: "List recently changed workspace files",
-    description:
-      "Files touched by the last N non-merge git commits (default 20, max 200) with committer ISO timestamps. Read-only; non-repo returns empty.",
+    description: "Files in last N non-merge commits.",
     parameters: {
       root: WorkspaceRoot,
       commits: Schema.optional(
-        Schema.Int.check(
-          Schema.isGreaterThanOrEqualTo(1),
-          Schema.isLessThanOrEqualTo(200),
-        ).annotate({ description: "Commits to scan (default 20)." }),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(200)),
       ),
     },
     success: Schema.String,
   }),
   workspaceTool("ec_diff", {
     title: "Show workspace git diff",
-    description:
-      "Workspace git diff (working tree, staged, or baseRef). Paginates via cursor/maxLines. Read-only.",
+    description: "Workspace git diff.",
     parameters: {
       root: WorkspaceRoot,
       paths: Schema.optional(
-        Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)))
-          .check(Schema.isMaxLength(200))
-          .annotate({ description: "Relative paths (max 200)." }),
+        Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))).check(
+          Schema.isMaxLength(200),
+        ),
       ),
-      baseRef: Schema.optional(
-        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)).annotate({
-          description: "Base git ref/SHA (not with staged).",
-        }),
-      ),
+      baseRef: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
       baseSha: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
-      staged: Schema.optional(Schema.Boolean.annotate({ description: "Staged changes only." })),
-      statOnly: Schema.optional(
-        Schema.Boolean.annotate({ description: "Show --stat summary only." }),
-      ),
-      cursor: Schema.optional(
-        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)).annotate({
-          description: "Pagination cursor (next_cursor).",
-        }),
-      ),
+      staged: Schema.optional(Schema.Boolean),
+      statOnly: Schema.optional(Schema.Boolean),
+      cursor: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
       maxLines: Schema.optional(
-        Schema.Int.check(
-          Schema.isGreaterThanOrEqualTo(1),
-          Schema.isLessThanOrEqualTo(500),
-        ).annotate({ description: "Max lines (default 200, max 500)." }),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(500)),
       ),
     },
     success: Schema.String,

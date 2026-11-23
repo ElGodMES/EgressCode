@@ -1,6 +1,34 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { rankProvidersByMetric } from "./usageProviders";
+import {
+  PROVIDER_ORDER,
+  PROVIDER_PRESENTATION,
+  providersWithUsage,
+  rankProvidersByMetric,
+} from "./usageProviders";
+
+describe("providersWithUsage", () => {
+  it("keeps unpriced Devin sessions with tokens and $0.00 cost visible across Tokens and Cost views", () => {
+    const totals = [
+      { provider: "codex" as const, totalTokens: 0, costUsd: 0 },
+      { provider: "claude" as const, totalTokens: 500, costUsd: 1.25 },
+      { provider: "devin" as const, totalTokens: 2_400, costUsd: 0 },
+    ];
+
+    expect(providersWithUsage(totals)).toEqual(["claude", "devin"]);
+    expect(rankProvidersByMetric(["claude", "devin"], totals, "tokens")).toEqual([
+      "devin",
+      "claude",
+    ]);
+    expect(rankProvidersByMetric(["claude", "devin"], totals, "cost")).toEqual(["claude", "devin"]);
+    expect(PROVIDER_ORDER).toContain("devin");
+    expect(PROVIDER_PRESENTATION.devin).toMatchObject({
+      label: "Devin",
+      driverKind: "acpRegistry",
+      acpRegistryAgentId: "devin",
+    });
+  });
+});
 
 describe("rankProvidersByMetric", () => {
   it("ranks by the selected metric, highest first", () => {

@@ -1478,6 +1478,13 @@ export function buildOrchestratorToolSignaturesSection(): string {
   return cachedOrchestratorToolSignaturesSection;
 }
 
+const ORCHESTRATOR_TOOL_MAP_SECTION = [
+  "### Native -> eccode Tool Map",
+  "- Delegate/track -> `eccode.delegate_task` (`title`), `eccode.task_status`, `eccode.task_cancel`.",
+  '- Team state -> `eccode.ec_scratchpad` (`action: "append"`), `eccode.ec_checklist`, `eccode.ec_build_hint`.',
+  "- Diff/verify -> `eccode.ec_diff`, `eccode.ec_verify`.",
+].join("\n");
+
 function renderPreinjectedContext(
   root: string,
   snapshot: CachedRootSnapshot,
@@ -1519,12 +1526,16 @@ function renderPreinjectedContext(
     role ?? inferredRole,
     DELEGATED_ROOT_LESSONS_MAX_BYTES,
   );
+  const toolMapSection = role === "orchestrator" ? ORCHESTRATOR_TOOL_MAP_SECTION : null;
   const toolSignaturesSection =
     role === "orchestrator" ? buildOrchestratorToolSignaturesSection() : null;
 
-  const tailSections = [skillsSection, lessonsSection, toolSignaturesSection].filter(
-    (section): section is string => section !== null && section.length > 0,
-  );
+  const tailSections = [
+    skillsSection,
+    lessonsSection,
+    toolMapSection,
+    toolSignaturesSection,
+  ].filter((section): section is string => section !== null && section.length > 0);
   const tailText = tailSections.join("\n\n");
   const tailBytes = tailText.length > 0 ? utf8ByteLength(tailText) : 0;
 

@@ -45,6 +45,39 @@ export const REVIEWER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_verify_diff",
 ]);
 
+export const CODER_CORE_TOOLS: ReadonlySet<string> = new Set([
+  "ec_ws_map",
+  "ec_ws_search",
+  "ec_ws_symbols",
+  "ec_ws_read",
+  "ec_ws_replace",
+  "ec_ws_recent",
+  "ec_scratchpad",
+  "ec_checklist",
+  "ec_lesson_read",
+  "ec_lesson_search",
+  "ec_lesson_add",
+  "ec_verify",
+  "ec_verify_diff",
+  "ec_diff",
+  "ec_build_hint",
+]);
+
+export const ORCHESTRATOR_CORE_TOOLS: ReadonlySet<string> = new Set([
+  "delegate_task",
+  "task_status",
+  "task_cancel",
+  "ec_scratchpad",
+  "ec_checklist",
+  "ec_lesson_read",
+  "ec_lesson_search",
+  "ec_lesson_add",
+  "ec_build_hint",
+  "ec_diff",
+  "ec_verify",
+  "send_to_user",
+]);
+
 /** What a deferring client lists before it searches. Pi's extension declares the same three. */
 const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "orchestrator_capabilities",
@@ -75,6 +108,10 @@ function isDirectToolForRole(role: DelegatedLineageRole | undefined, tool: strin
       return PLANNER_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
     case "reviewer":
       return REVIEWER_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
+    case "coder":
+      return CODER_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
+    case undefined:
+      return ORCHESTRATOR_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
     default:
       return DIRECT_TOOLS.has(tool);
   }

@@ -130,6 +130,37 @@ const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-o
 
 const PLANNER_TOOL_SURFACE_GUARDRAIL = `Your initial MCP tool list is trimmed to core planning, bounded workspace, and team-state tools (ec_ws_*, ec_lesson_*, ec_scratchpad, ec_checklist, ec_build_hint, delegate_task, task_status); PR, issue, CI, preview, theme, and workbench tools are omitted up front and reachable via tool_search when deferred.`;
 
+const INSPECTOR_TOOL_MAP = [
+  "Native -> eccode tools (use exact names):",
+  "- Search/grep -> `eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string` from `next_cursor`).",
+  "- Read files -> `eccode.ec_ws_read` (`<=2` slices per `reads` call, `max_lines <= 500`, omit `<line>| ` prefix).",
+  "- Tree/symbols/recent -> `eccode.ec_ws_map`, `eccode.ec_ws_symbols`, `eccode.ec_ws_recent`.",
+  '- Shared context -> `eccode.ec_scratchpad` (`action: "read"` only).',
+].join("\n");
+
+const PLANNER_TOOL_MAP = [
+  "Native -> eccode tools (use exact names):",
+  '- Survey child -> `eccode.delegate_task` (`role: "inspector"`, `title`, `mode: "wait"`), `eccode.task_status`.',
+  '- Plan/notes -> `eccode.ec_checklist`, `eccode.ec_scratchpad` (`action: "append"`), `eccode.ec_build_hint`.',
+  "- Bounded reads -> `eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`), `eccode.ec_ws_read` (`<=2` slices per call).",
+].join("\n");
+
+const CODER_TOOL_MAP = [
+  "Native -> eccode tools (use exact names):",
+  "- Search/read -> `eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`), `eccode.ec_ws_read` (`<=2` slices per call).",
+  "- Edit -> `eccode.ec_ws_replace` (single-line, omit `<line>| ` prefix).",
+  "- Verify/diff -> `eccode.ec_verify`, `eccode.ec_diff` (`paths`, `cursor: string`).",
+  '- Team state -> `eccode.ec_scratchpad` (`action: "append"`), `eccode.ec_checklist`, `eccode.ec_build_hint`.',
+].join("\n");
+
+const REVIEWER_TOOL_MAP = [
+  "Native -> eccode tools (use exact names):",
+  "- Diff -> `eccode.ec_diff` (`paths`, `cursor: string`).",
+  "- Verify -> `eccode.ec_verify` (or `eccode.ec_verify_diff`).",
+  "- Search/read -> `eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`), `eccode.ec_ws_read` (`<=2` slices per call).",
+  '- Notes -> `eccode.ec_scratchpad` (`action: "read"` or `"append"`).',
+].join("\n");
+
 const LEAF_INSPECTOR_HANDOFF = `Finish with a synthesized evidence brief for the parent (not raw search dumps): up to 5 findings, each with absolute path:line, a one-line evidence quote, and what was checked; then unresolved questions and coverage limits (roots/paths searched, truncation, index fallback). Keep verbose tool output in this child context only.`;
 
 export const PREINJECTED_ROOT_CONTEXT_GUIDANCE = `Workspace context for the target root is pre-injected below. Do not spend cold-start turns re-reading that root's AGENTS.md, listing .agents/skills, or calling ec_lesson_read for that pre-injected root unless reading lines past a truncated slice, reading a matching SKILL.md body that was not inlined, or inspecting a different workspace root.`;
@@ -247,6 +278,19 @@ function resolveDelegatedRoleBrief(
   return task.includes(prompt) ? undefined : prompt;
 }
 
+function roleToolMap(role: string | undefined): string | undefined {
+  switch (role?.toLowerCase()) {
+    case "coder":
+    case "implementation":
+      return CODER_TOOL_MAP;
+    case "reviewer":
+    case "review":
+      return REVIEWER_TOOL_MAP;
+    default:
+      return undefined;
+  }
+}
+
 export function leafInspectorTaskPrompt(
   task: string,
   options?: DelegatedTaskPromptOptions,
@@ -265,6 +309,8 @@ ${LEAF_INSPECTOR_TOOL_GUARDRAIL}
 
 ${preamble}
 
+${INSPECTOR_TOOL_MAP}
+
 ${LEAF_INSPECTOR_HANDOFF}${contextBlock}
 
 ${task}`;
@@ -282,7 +328,9 @@ ${brief}
 
 ${PLANNER_TOOL_SURFACE_GUARDRAIL}
 
-${STANDING_CHILD_PREAMBLE}${formatDelegatedPromptContext(options)}
+${STANDING_CHILD_PREAMBLE}
+
+${PLANNER_TOOL_MAP}${formatDelegatedPromptContext(options)}
 
 ${task}`;
 }
@@ -300,5 +348,7 @@ export function taskPrompt(
   }
   const roleBrief = resolveDelegatedRoleBrief(input.role, input.task, options);
   const roleBriefSection = roleBrief === undefined ? "" : `${roleBrief}\n\n`;
-  return `Act as the ${input.role} sub-agent for this task.\n\n${roleBriefSection}${STANDING_CHILD_PREAMBLE}${preinjectedBlock}\n\n${input.task}`;
+  const toolMap = roleToolMap(input.role);
+  const toolMapSection = toolMap === undefined ? "" : `\n\n${toolMap}`;
+  return `Act as the ${input.role} sub-agent for this task.\n\n${roleBriefSection}${STANDING_CHILD_PREAMBLE}${toolMapSection}${preinjectedBlock}\n\n${input.task}`;
 }

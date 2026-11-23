@@ -21,11 +21,7 @@ const dependencies = [
   VcsProcess.VcsProcess,
 ];
 
-const WorkspaceRoot = Schema.optional(
-  Schema.String.check(Schema.isMaxLength(1_000)).annotate({
-    description: "Optional allowed absolute workspace folder; defaults to the active root.",
-  }),
-);
+const WorkspaceRoot = Schema.optional(Schema.String.check(Schema.isMaxLength(1_000)));
 
 const LessonRole = Schema.Literals([
   "orchestrator",
@@ -188,7 +184,7 @@ const LessonSchema = Schema.Struct({
 
 export const LessonToolkit = Toolkit.make(
   Tool.make("ec_lesson_read", {
-    description: "Read workspace lessons, prioritizing applicable paths and severity.",
+    description: "Read workspace lessons.",
     parameters: Schema.Struct({
       root: WorkspaceRoot,
       role: Schema.optional(LessonRole),
@@ -196,19 +192,10 @@ export const LessonToolkit = Toolkit.make(
       includeAll: Schema.optional(Schema.Boolean),
       all: Schema.optional(Schema.Boolean),
       limit: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(50)).annotate(
-          {
-            description: "Max lessons (default 30, max 50).",
-          },
-        ),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(50)),
       ),
       maxBytes: Schema.optional(
-        Schema.Int.check(
-          Schema.isGreaterThanOrEqualTo(2),
-          Schema.isLessThanOrEqualTo(16_384),
-        ).annotate({
-          description: "Max UTF-8 JSON bytes for `lessons` (default 8192, max 16384).",
-        }),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(2), Schema.isLessThanOrEqualTo(16_384)),
       ),
     }),
     success: Schema.Struct({
@@ -226,8 +213,7 @@ export const LessonToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_lesson_search", {
-    description:
-      "Search lesson text, IDs, and paths by case-insensitive substring (up to 20 hits).",
+    description: "Search lessons.",
     parameters: Schema.Struct({
       query: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
       root: WorkspaceRoot,
@@ -249,8 +235,7 @@ export const LessonToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_lesson_add", {
-    description:
-      "Record a lesson in `.agents/lessons.md`, merging duplicates. Rejects single-word, path-only, or AGENTS.md duplicates.",
+    description: "Record a lesson.",
     parameters: Schema.Struct({
       text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
       root: WorkspaceRoot,

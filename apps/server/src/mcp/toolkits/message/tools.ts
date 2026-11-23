@@ -9,13 +9,12 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 // Claude 5.1+ returns text written before a tool call only as a short summary; tool input arrives intact.
 // It affects only the caller's thread, so read-only sandboxes and plan mode may use it.
 const SendToUserTool = Tool.make(SEND_TO_USER_TOOL_NAME, {
-  description:
-    "Show the user a Markdown message in this thread, exactly as written, before your turn ends. Use it for content the user must read in full mid-turn, such as a draft, a code block, or what a question you are about to ask refers to. Don't repeat it in your reply.",
+  description: "Show the user a Markdown message before your turn ends.",
   parameters: Schema.Struct({
     message: Schema.String.check(
       Schema.isMinLength(1),
       Schema.isMaxLength(SEND_TO_USER_MAX_LENGTH),
-    ).annotate({ description: "Markdown, shown verbatim." }),
+    ),
   }),
   success: Schema.Struct({
     sentMessage: Schema.String,

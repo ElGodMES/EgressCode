@@ -164,3 +164,10 @@
   <!-- ec_lesson: {"updatedAt":"2026-11-22T16:25:08.056Z","occurrences":1,"roles":["coder","reviewer"],"paths":["apps/server/src/teamScratchpadStore.ts","apps/server/src/mcp/OrchestratorMcpService.ts"],"severity":"high"} -->
 - ca68674a When the default lead roster is compressed, resolve the effective delegated role and put its full brief in the child prompt. Frame sibling reports by exact length so text inside a report cannot influence fallback role inference.
   <!-- ec_lesson: {"updatedAt":"2026-11-22T16:29:29.948Z","occurrences":1,"paths":["apps/server/src/mcp/delegatedTaskModes.ts"]} -->
+- 7017932e On this Windows checkout, `node scripts/build-desktop-artifact.ts --platform win --target nsis --arch x64` fails in two env ways: (1) `spawn vp ENOENT` — prepend `node_modules\.bin` to PATH; (2) `BundleNotSelfContainedError` because `C:\Users\elgod\node_modules` shadows the extracted sidecar probe — set TMPDIR/TEMP/TMP to a path with no node_modules ancestry (e.g. `C:\ecbuild-tmp`).
+  <!-- ec_lesson: {"updatedAt":"2026-11-22T23:38:26.742Z","occurrences":1,"roles":["orchestrator","coder"],"paths":["scripts/build-desktop-artifact.ts"],"severity":"medium"} -->
+
+## 2026-11-23
+
+- 65305ab8 When inspecting Effect v4 Schema check annotations for custom error formatting: Schema.isMinLength/isMaxLength store bounds under representation.payload.minLength/maxLength (not minimum/maximum), Schema.isBetween uses representation.id 'effect/schema/isBetween' ({minimum, maximum}), custom filters like TrimmedNonEmptyString only set annotations.expected, and Predicate.isObject(arr) is false for arrays when traversing Pointer paths.
+  <!-- ec_lesson: {"updatedAt":"2026-11-23T04:23:44.576Z","occurrences":1,"roles":["coder","reviewer"],"paths":["apps/server/src/mcp/McpHttpServer.ts"],"severity":"medium"} -->

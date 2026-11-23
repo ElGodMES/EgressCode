@@ -1,9 +1,16 @@
 import { describe, expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@egresscode/contracts";
+import {
+  createUsageLimitCircuitBreaker,
+  USAGE_LIMIT_INSTANCE_SCOPE,
+  type UsageLimitBreakerEntry,
+} from "@egresscode/shared/usageLimits";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as TestClock from "effect/testing/TestClock";
 
 import type { AcpRegistryAvailableCommands } from "./probe.ts";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
@@ -255,6 +262,103 @@ describe("AcpRegistryRuntimeCoordinator", () => {
       yield* Deferred.await(cleared);
       expect(Option.isNone(yield* coordinator.getUrlAuthAction(instanceId))).toBe(true);
       yield* Fiber.interrupt(consumer);
+    }).pipe(Effect.provide(AcpRegistryRuntimeCoordinator.layer)),
+  );
+
+  it.effect("watches usage-limit failures and clears them automatically after resetAt", () =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-11-22T03:00:00.000Z");
+      const resetAt = "2026-11-22T03:07:00.000Z";
+      yield* TestClock.setTime(startMs);
+      const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+      const devin = ProviderInstanceId.make("acpRegistry_devin");
+      const updates = yield* Queue.unbounded<ReadonlyArray<UsageLimitBreakerEntry>>();
+
+      const watcher = yield* coordinator
+        .watchUsageLimits(devin, (failures) => Queue.offer(updates, failures).pipe(Effect.asVoid))
+        .pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+
+      expect(
+        yield* coordinator.recordUsageLimitFailure({
+          instanceId: devin,
+          resetAt,
+        }),
+      ).toBe(true);
+      const limited = yield* Queue.take(updates);
+      expect(limited).toEqual([
+        {
+          instanceId: devin,
+          scopeKey: USAGE_LIMIT_INSTANCE_SCOPE,
+          resetAt,
+          expiresAtMs: Date.parse(resetAt),
+        },
+      ]);
+
+      yield* TestClock.adjust("7 minutes");
+      const recovered = yield* Queue.take(updates);
+      expect(recovered).toEqual([]);
+      expect(yield* coordinator.getUsageLimitFailures(devin)).toEqual([]);
+      yield* Fiber.interrupt(watcher);
+    }).pipe(Effect.provide(AcpRegistryRuntimeCoordinator.layer)),
+  );
+
+  it.effect("bridges an attached external usage-limit circuit breaker bidirectionally", () =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-11-22T03:00:00.000Z");
+      const modelResetAt = "2026-11-22T03:05:00.000Z";
+      const instanceResetAt = "2026-11-22T03:10:00.000Z";
+      yield* TestClock.setTime(startMs);
+      const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+      const devin = ProviderInstanceId.make("acpRegistry_devin");
+      const externalBreaker = createUsageLimitCircuitBreaker();
+      const updates = yield* Queue.unbounded<ReadonlyArray<UsageLimitBreakerEntry>>();
+
+      const watcher = yield* coordinator
+        .watchUsageLimits(devin, (failures) => Queue.offer(updates, failures).pipe(Effect.asVoid))
+        .pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* coordinator.attachUsageLimitBreaker(externalBreaker);
+
+          externalBreaker.recordFailure({
+            instanceId: devin,
+            model: "swe-2-high",
+            resetAt: modelResetAt,
+            nowMs: startMs,
+          });
+          const fromExternal = yield* Queue.take(updates);
+          expect(fromExternal.map((entry) => [entry.scopeKey, entry.resetAt])).toEqual([
+            ["model:swe-2-high", modelResetAt],
+          ]);
+
+          yield* coordinator.recordUsageLimitFailure({
+            instanceId: devin,
+            resetAt: instanceResetAt,
+          });
+          const fromCoordinator = yield* Queue.take(updates);
+          expect(fromCoordinator.map((entry) => [entry.scopeKey, entry.resetAt])).toEqual([
+            [USAGE_LIMIT_INSTANCE_SCOPE, instanceResetAt],
+            ["model:swe-2-high", modelResetAt],
+          ]);
+          expect(
+            externalBreaker.getActiveFailure({
+              instanceId: devin,
+              model: "other-model",
+              nowMs: startMs,
+            })?.resetAt,
+          ).toBe(instanceResetAt);
+        }),
+      );
+
+      // Detaching removes the external-only model scope while keeping coordinator-recorded entries.
+      const afterDetach = yield* Queue.take(updates);
+      expect(afterDetach.map((entry) => [entry.scopeKey, entry.resetAt])).toEqual([
+        [USAGE_LIMIT_INSTANCE_SCOPE, instanceResetAt],
+      ]);
+      yield* Fiber.interrupt(watcher);
     }).pipe(Effect.provide(AcpRegistryRuntimeCoordinator.layer)),
   );
 });

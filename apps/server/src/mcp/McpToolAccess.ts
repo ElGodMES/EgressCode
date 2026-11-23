@@ -28,7 +28,9 @@ import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import { assertNotLinked, assertSameLink, callerLinkOrigin } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import {
+  CODER_CORE_TOOLS,
   INSPECTOR_CORE_TOOLS,
+  ORCHESTRATOR_CORE_TOOLS,
   PLANNER_CORE_TOOLS,
   REVIEWER_CORE_TOOLS,
 } from "./McpToolExposure.ts";
@@ -491,6 +493,10 @@ export function isToolEagerlyListedForDelegatedRole(
       return PLANNER_CORE_TOOLS.has(tool);
     case "reviewer":
       return REVIEWER_CORE_TOOLS.has(tool);
+    case "coder":
+      return CODER_CORE_TOOLS.has(tool);
+    case undefined:
+      return ORCHESTRATOR_CORE_TOOLS.has(tool);
     default:
       return true;
   }

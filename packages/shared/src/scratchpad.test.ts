@@ -266,6 +266,7 @@ describe("scratchpad", () => {
     const defaultBounded = readScratchpadNotes(huge.content);
     expect(defaultBounded.truncated).toBe(true);
     expect(utf8ByteLength(defaultBounded.notes)).toBe(32_768);
+    expect(DEFAULT_SCRATCHPAD_READ_MAX_BYTES).toBe(32_768);
   });
 
   it("round-trips delegation claim tokens and preserves claim only while in_progress", () => {

@@ -19,9 +19,12 @@ import {
   type OrchestrationV2UsageLimitAlternate,
   type ServerProvider,
 } from "@egresscode/contracts";
+import * as AcpRegistryRuntimeCoordinator from "@egresscode/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
+import type { UsageLimitBreakerEntry } from "@egresscode/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -34,6 +37,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { usageLimitBreakerFor } from "./subagentUsageLimitFallback.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import {
@@ -910,6 +914,80 @@ describe("UsageLimitRecoveryWorker choice sweep", () => {
           assert.deepEqual(yield* Ref.get(failovers), [`${candidate.id}:${candidate.latestRunId}`]);
           assert.deepEqual(yield* Ref.get(dispatched), []);
           assert.equal(yield* Ref.get(sweeps), 2);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "propagates Devin usage-limit trips into an attached AcpRegistryRuntimeCoordinator and clears after resetAt",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const devinId = ProviderInstanceId.make("acpRegistry_devin");
+        const resetAt = DateTime.formatIso(DateTime.makeUnsafe(nowMs + 10 * 60_000));
+        const candidate = failedThread(60_000, -10 * 60_000, {
+          modelSelection: {
+            instanceId: devinId,
+            model: "swe-2-high",
+          },
+          usageLimitResetAt: resetAt,
+        });
+        const providerRegistryLayer = Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+        });
+        const coordinatorLayer = AcpRegistryRuntimeCoordinator.layer;
+        const bridgeLayer = Layer.effectDiscard(
+          Effect.gen(function* () {
+            const providers = yield* ProviderRegistry.ProviderRegistry;
+            const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+            yield* coordinator.attachUsageLimitBreaker(usageLimitBreakerFor(providers));
+          }),
+        );
+        const deps = Layer.mergeAll(
+          Scheduler.layer,
+          coordinatorLayer,
+          providerRegistryLayer,
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+            getLimitRecoveryWakeAt: () => Effect.succeed(null),
+          }),
+          Layer.mock(ThreadManagement.ThreadManagementService)({}),
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            streamDomainEvents: Stream.never,
+            autoArmLimitRecovery: () => Effect.void,
+          }),
+          Layer.mock(ServerSettings.ServerSettingsService)({
+            getSettings: Effect.succeed({
+              ...DEFAULT_SERVER_SETTINGS,
+              autoResumeLimitedThreads: false,
+              snoozeLimitedThreads: false,
+            }),
+            streamChanges: Stream.never,
+          }),
+        );
+        const layer = Layer.mergeAll(UsageLimitRecoveryWorker.layer, bridgeLayer).pipe(
+          Layer.provideMerge(deps),
+        );
+
+        yield* Effect.gen(function* () {
+          const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+          const updates = yield* Queue.unbounded<ReadonlyArray<UsageLimitBreakerEntry>>();
+          const watcher = yield* coordinator
+            .watchUsageLimits(devinId, (failures) =>
+              Queue.offer(updates, failures).pipe(Effect.asVoid),
+            )
+            .pipe(Effect.forkChild);
+
+          const limited = yield* Queue.take(updates);
+          assert.deepEqual(
+            limited.map((entry) => [entry.instanceId, entry.scopeKey, entry.resetAt]),
+            [[devinId, "model:swe-2-high", resetAt]],
+          );
+
+          yield* TestClock.adjust("10 minutes");
+          const recovered = yield* Queue.take(updates);
+          assert.deepEqual(recovered, []);
+          yield* Fiber.interrupt(watcher);
         }).pipe(Effect.provide(layer));
       }),
   );

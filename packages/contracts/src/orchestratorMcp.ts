@@ -110,22 +110,9 @@ export const OrchestratorMcpTarget = Schema.Struct({
     }),
   ),
   model: Schema.optional(TrimmedNonEmptyString),
-  options: Schema.optional(
-    OrchestratorMcpTargetOptions.annotate({
-      description: "Catalog options (e.g. {effort:'max'}) override inherited; []/{} clears.",
-    }),
-  ),
-  environmentId: Schema.optional(
-    EnvironmentId.annotate({
-      description:
-        "Linked environment. Defaults to your provider and model; list others with this id in `orchestrator_capabilities`.",
-    }),
-  ),
-  projectId: Schema.optional(
-    ProjectId.annotate({
-      description: "Linked project with environmentId. Defaults to the matching repo.",
-    }),
-  ),
+  options: Schema.optional(OrchestratorMcpTargetOptions),
+  environmentId: Schema.optional(EnvironmentId),
+  projectId: Schema.optional(ProjectId),
 });
 export type OrchestratorMcpTarget = typeof OrchestratorMcpTarget.Type;
 
@@ -185,54 +172,27 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
-  tier: Schema.optional(OrchestratorMcpTaskTier).annotate({
-    description: "Role model tier ('routine' uses the role's routine model; explicit target wins).",
-  }),
-  isolation: Schema.optional(
-    Schema.Literals(["shared", "worktree"]).annotate({
-      description:
-        "Default shared: parent checkout. worktree: own checkout/PR from parent commit, excluding local edits.",
-    }),
-  ),
-  mode: Schema.optional(
-    Schema.Literals(["async", "wait"]).annotate({
-      description: "Default async. Wait only if needed now; question/approval ends it.",
-    }),
-  ),
+  tier: Schema.optional(OrchestratorMcpTaskTier),
+  isolation: Schema.optional(Schema.Literals(["shared", "worktree"])),
+  mode: Schema.optional(Schema.Literals(["async", "wait"])),
   timeoutMs: Schema.optional(Schema.Finite).annotate({
     description: "Wait only (max 300 s); timeout leaves child running.",
   }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
-  runtimeMode: Schema.optional(
-    OrchestratorMcpRuntimeMode.annotate({
-      description:
-        "Supervision by request only. Narrow modes require approval for writes. Max: yours.",
-    }),
-  ),
+  runtimeMode: Schema.optional(OrchestratorMcpRuntimeMode),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
-  checklistItemId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))).annotate({
-    description:
-      "Links scope/receipt. Dispatch: in_progress; success: completed; failure: pending. Omit for multi-item Planner.",
-  }),
+  checklistItemId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
   recordToScratchpad: Schema.optional(
     Schema.Struct({
       heading: TrimmedNonEmptyString.check(Schema.isMaxLength(160)),
       author: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
-    }).annotate({
-      description: "Append child's verbatim summary (<=64 KiB) to ec_scratchpad.",
     }),
   ),
   handoffTaskIds: Schema.optional(
-    Schema.Array(NodeId).check(Schema.isMinLength(1), Schema.isMaxLength(8)).annotate({
-      description: "Inject completed siblings' summaries (<=16/32 KiB) into child prompt.",
-    }),
+    Schema.Array(NodeId).check(Schema.isMinLength(1), Schema.isMaxLength(8)),
   ),
-  resumeFromTaskId: Schema.optional(NodeId).annotate({
-    description: "Resume a failed, interrupted, or cancelled task with prior state.",
-  }),
-  tokenBudget: Schema.optional(SubagentTokenBudget).annotate({
-    description: "Token caps ({soft,hard}; soft<hard). Overrides role setting.",
-  }),
+  resumeFromTaskId: Schema.optional(NodeId),
+  tokenBudget: Schema.optional(SubagentTokenBudget),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 

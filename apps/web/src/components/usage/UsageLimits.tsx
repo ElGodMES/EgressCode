@@ -40,7 +40,11 @@ import {
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
-import { formatResetsIn, resetCreditChoices } from "@egresscode/shared/usageLimitsCopy";
+import {
+  devinUsageWindowDetails,
+  formatResetsIn,
+  resetCreditChoices,
+} from "@egresscode/shared/usageLimitsCopy";
 import { PROVIDER_PRESENTATION } from "./usageProviders";
 
 const PACE: Record<LimitPace, { readonly label: string; readonly icon: typeof GaugeIcon }> = {
@@ -124,10 +128,12 @@ export function usePaceMark(timeLeft: number | null) {
 function WindowBar({
   color,
   window,
+  label: labelOverride,
   now,
 }: {
   readonly color: string;
   readonly window: ServerProviderUsageWindow;
+  readonly label?: string | undefined;
   readonly now: number;
 }) {
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
@@ -140,7 +146,7 @@ function WindowBar({
   const resetsAt = window.resetsAt
     ? formatUpcomingTimestamp(window.resetsAt, timestampFormat, now, undefined, m)
     : null;
-  const label = window.label;
+  const label = labelOverride ?? window.label;
   const summary =
     timeLeft === null
       ? resetsIn
@@ -242,19 +248,27 @@ export function LimitWindows({
       {windows.map((window) => {
         const pace = paceOf(window, now);
         const resetsIn = formatResetsIn(window, now, m);
+        const details = devinUsageWindowDetails(window, m);
         return (
           <Fragment key={window.id}>
             <span className="flex min-w-0 items-center gap-2 text-xs">
-              <span className="truncate text-muted-foreground">{window.label}</span>
+              <span className="truncate text-muted-foreground">
+                {details?.label ?? window.label}
+              </span>
               <span className="ms-auto shrink-0 font-medium text-foreground tabular-nums">
                 {gt("{remaining}% left", { remaining: remainingPercent(window) })}
               </span>
             </span>
-            <WindowBar color={color} window={window} now={now} />
+            <WindowBar color={color} window={window} label={details?.label} now={now} />
             <span className="flex items-center gap-2 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
               {pace ? <PaceIcon pace={pace} /> : null}
               <span className="ms-auto shrink-0">{resetsIn ?? ""}</span>
             </span>
+            {details?.description ? (
+              <span className="col-span-full text-xs text-muted-foreground">
+                {details.description}
+              </span>
+            ) : null}
           </Fragment>
         );
       })}

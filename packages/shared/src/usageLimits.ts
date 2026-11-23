@@ -90,6 +90,10 @@ export interface UsageLimitBreakerEntry {
   readonly expiresAtMs: number;
 }
 
+/** Failures recorded without a model or bucket block the whole instance. */
+export const USAGE_LIMIT_INSTANCE_SCOPE = "instance";
+export const DEVIN_RATE_LIMIT_WINDOW_ID = "devin-rate-limit";
+
 export interface UsageLimitCircuitBreaker {
   recordFailure(input: {
     readonly instanceId: ProviderInstanceId;
@@ -105,6 +109,11 @@ export interface UsageLimitCircuitBreaker {
     readonly provider?: ServerProvider | undefined;
     readonly nowMs: number;
   }): UsageLimitBreakerEntry | undefined;
+  getInstanceFailures(
+    instanceId: ProviderInstanceId,
+    nowMs: number,
+  ): readonly UsageLimitBreakerEntry[];
+  subscribe(listener: () => void): () => void;
 }
 
 function applicableProviderBucketIds(
@@ -125,10 +134,27 @@ function applicableProviderBucketIds(
 
 export function createUsageLimitCircuitBreaker(): UsageLimitCircuitBreaker {
   const entries = new Map<string, UsageLimitBreakerEntry>();
-  const pruneExpired = (nowMs: number) => {
-    for (const [key, entry] of entries) {
-      if (entry.expiresAtMs <= nowMs) entries.delete(key);
+  const listeners = new Set<() => void>();
+  let notifying = false;
+  // Listeners may read the breaker back, so reentrant notifications would recurse.
+  const notify = () => {
+    if (notifying || listeners.size === 0) return;
+    notifying = true;
+    try {
+      for (const listener of listeners) listener();
+    } finally {
+      notifying = false;
     }
+  };
+  const pruneExpired = (nowMs: number) => {
+    let pruned = false;
+    for (const [key, entry] of entries) {
+      if (entry.expiresAtMs <= nowMs) {
+        entries.delete(key);
+        pruned = true;
+      }
+    }
+    if (pruned) notify();
   };
   return {
     recordFailure(input) {
@@ -138,7 +164,8 @@ export function createUsageLimitCircuitBreaker(): UsageLimitCircuitBreaker {
       const scopeKeys: string[] = [];
       if (input.model) scopeKeys.push(`model:${input.model}`);
       if (input.quotaBucket) scopeKeys.push(`bucket:${input.quotaBucket}`);
-      if (scopeKeys.length === 0) return false;
+      if (scopeKeys.length === 0) scopeKeys.push(USAGE_LIMIT_INSTANCE_SCOPE);
+      let recorded = false;
       for (const scopeKey of scopeKeys) {
         const key = `${input.instanceId}\0${scopeKey}`;
         const existing = entries.get(key);
@@ -149,8 +176,10 @@ export function createUsageLimitCircuitBreaker(): UsageLimitCircuitBreaker {
             resetAt: input.resetAt,
             expiresAtMs,
           });
+          recorded = true;
         }
       }
+      if (recorded) notify();
       return true;
     },
     getActiveFailure(input) {
@@ -161,11 +190,22 @@ export function createUsageLimitCircuitBreaker(): UsageLimitCircuitBreaker {
       for (const bucketId of applicableProviderBucketIds(input.provider, input.model)) {
         candidateScopes.push(`bucket:${bucketId}`);
       }
+      candidateScopes.push(USAGE_LIMIT_INSTANCE_SCOPE);
       for (const scopeKey of candidateScopes) {
         const entry = entries.get(`${input.instanceId}\0${scopeKey}`);
         if (entry !== undefined && entry.expiresAtMs > input.nowMs) return entry;
       }
       return undefined;
+    },
+    getInstanceFailures(instanceId, nowMs) {
+      pruneExpired(nowMs);
+      return [...entries.values()].filter((entry) => entry.instanceId === instanceId);
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
     },
   };
 }
@@ -500,6 +540,7 @@ export interface LimitAccount {
   readonly email: string | undefined;
   readonly plan: string | undefined;
   readonly accentColor: string | undefined;
+  readonly iconUrl: string | undefined;
   readonly environments: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly label: string;
@@ -572,6 +613,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
           : displayName,
       plan: planSources.get(key)?.plan ?? previous.plan ?? next.plan,
       accentColor: previous.accentColor ?? next.accentColor,
+      iconUrl: previous.iconUrl ?? next.iconUrl,
       environments,
       sourceLabel: environments.length > 0 ? null : (previous.sourceLabel ?? next.sourceLabel),
       redeem:
@@ -604,6 +646,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         email: provider.auth.email,
         plan: provider.auth.label,
         accentColor: provider.accentColor,
+        iconUrl: provider.iconUrl,
         environments: [{ environmentId, label }],
         sourceLabel: null,
         redeem: { environmentId, input: { instanceId: provider.instanceId } },
@@ -630,6 +673,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
           email: account.email,
           plan: account.plan,
           accentColor: undefined,
+          iconUrl: undefined,
           environments: [],
           sourceLabel,
           redeem: account.usageLimits.resetCredits?.nextCreditId

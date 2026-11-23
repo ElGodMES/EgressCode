@@ -19,6 +19,7 @@ import {
   resetCountdown,
 } from "@egresscode/shared/usageLimits";
 import {
+  devinUsageWindowDetails,
   formatDuration,
   limitsNotice,
   resetCreditChoices,
@@ -69,6 +70,7 @@ function WindowRow(props: {
   const pace = paceOf(window, now);
   const m = useMessages();
   const resetsIn = resetLabels(window, now, m)?.full;
+  const details = devinUsageWindowDetails(window, m);
   const [barWidth, setBarWidth] = useState(0);
   const tickX =
     timeLeft === null || barWidth < 6
@@ -98,7 +100,7 @@ function WindowRow(props: {
   return (
     <View className="gap-1">
       <View className="flex-row items-baseline justify-between gap-3">
-        <Text className="text-sm text-foreground">{window.label}</Text>
+        <Text className="text-sm text-foreground">{details?.label ?? window.label}</Text>
         <Text className="text-sm font-t3-medium tabular-nums text-foreground">
           <T>
             <Var>{remaining}</Var>% left
@@ -137,6 +139,9 @@ function WindowRow(props: {
           />
         ) : null}
       </View>
+      {details?.description ? (
+        <Text className="text-xs text-foreground-muted">{details.description}</Text>
+      ) : null}
       {pace || resetsIn ? (
         <View className="flex-row justify-between gap-3">
           <Text className="text-xs text-foreground-tertiary">
@@ -175,6 +180,7 @@ function AccountInstanceLabel({ value }: { readonly value: string }) {
 
 export function AccountLimits(props: {
   readonly driver: Driver;
+  readonly iconUrl?: string | null | undefined;
   readonly accentColor?: string | undefined;
   readonly label: string;
   readonly instanceLabel: string;
@@ -201,7 +207,7 @@ export function AccountLimits(props: {
       }
     >
       <View className="flex-row items-center gap-2">
-        <ProviderIcon provider={props.driver} size={16} />
+        <ProviderIcon provider={props.driver} iconUrl={props.iconUrl} size={16} />
         <View className="min-w-0 flex-1 flex-row items-baseline gap-2">
           <Text className="text-base font-t3-medium text-foreground">{props.label}</Text>
           {props.instanceLabel !== props.label ? (

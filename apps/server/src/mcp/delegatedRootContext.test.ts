@@ -833,6 +833,19 @@ describe("delegatedRootContext", () => {
           );
           const expectedSignatures = buildOrchestratorToolSignaturesSection();
           expect(orchestrator).toContain(expectedSignatures);
+          expect(orchestrator).toContain("### Native -> eccode Tool Map");
+          for (const snippet of [
+            "`eccode.delegate_task` (`title`)",
+            "`eccode.task_status`",
+            "`eccode.task_cancel`",
+            '`eccode.ec_scratchpad` (`action: "append"`)',
+            "`eccode.ec_checklist`",
+            "`eccode.ec_build_hint`",
+            "`eccode.ec_diff`",
+            "`eccode.ec_verify`",
+          ]) {
+            expect(orchestrator).toContain(snippet);
+          }
           for (const toolName of ORCHESTRATOR_PREINJECTED_TOOL_NAMES) {
             expect(orchestrator).toContain(`- \`${toolName}(`);
           }
@@ -848,20 +861,41 @@ describe("delegatedRootContext", () => {
           expect(ecDiffLine).toContain("baseRef?:string");
           expect(ecDiffLine).not.toContain("baseSha");
 
-          const coder = yield* loader.load({
-            root,
-            task: "Act as the implementation sub-agent for this task.\nUpdate delegatedRootContext.ts",
-            role: "coder",
-          });
-          expect(coder).toBeDefined();
-          expect(coder).not.toContain("### eccode Tool Signatures");
-
-          const inspector = yield* loader.load({
-            root,
-            task: "[[egresscode:leaf-inspector:v1]]\nInspect delegatedRootContext.ts",
-          });
-          expect(inspector).toBeDefined();
-          expect(inspector).not.toContain("### eccode Tool Signatures");
+          for (const nonOrchestrator of [
+            {
+              task: "Act as the implementation sub-agent for this task.\nUpdate delegatedRootContext.ts",
+              role: "coder" as const,
+            },
+            {
+              task: "Act as the implementation sub-agent for this task.\nUpdate delegatedRootContext.ts",
+              role: undefined,
+            },
+            {
+              task: "[[egresscode:leaf-inspector:v1]]\nInspect delegatedRootContext.ts",
+              role: "inspector" as const,
+            },
+            {
+              task: "[[egresscode:leaf-inspector:v1]]\nInspect delegatedRootContext.ts",
+              role: undefined,
+            },
+            {
+              task: "Act as the review sub-agent for this task.\nReview delegatedRootContext.ts",
+              role: "reviewer" as const,
+            },
+            {
+              task: "[[egresscode:planner:v1]]\nPlan delegatedRootContext.ts",
+              role: "planner" as const,
+            },
+          ]) {
+            const rendered = yield* loader.load({
+              root,
+              task: nonOrchestrator.task,
+              role: nonOrchestrator.role,
+            });
+            expect(rendered).toBeDefined();
+            expect(rendered).not.toContain("### Native -> eccode Tool Map");
+            expect(rendered).not.toContain("### eccode Tool Signatures");
+          }
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

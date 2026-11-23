@@ -1,16 +1,31 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@egresscode/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  OrchestrationV2ProviderTurn,
+  OrchestrationV2ProviderTurnJson,
+  ProviderInstanceId,
+} from "@egresscode/contracts";
 import type { ProviderUsageInstance } from "@egresscode/provider-core/server/usage";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { AcpRegistrySettings } from "../settings.ts";
-import { devinUsageReader, normalizeDevinUsageUpdate, readDevinUsage } from "./devinUsage.ts";
+import {
+  DevinOrchestrationUsage,
+  DevinOrchestrationUsageReadError,
+  devinOrchestrationUsageRecord,
+  devinRateModel,
+  devinUsageReader,
+  isDevinAcpRegistrySettings,
+  normalizeDevinUsageUpdate,
+  readDevinUsage,
+} from "./devinUsage.ts";
 
 const hostPlatform = HostProcess.Platform.defaultValue();
 const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
@@ -93,6 +108,38 @@ const writeTranscriptsDir = Effect.fn(function* (configDir: string) {
   return transcripts;
 });
 
+const layerDevinOrchestration = (read?: DevinOrchestrationUsage["Service"]["read"]) =>
+  Layer.succeed(DevinOrchestrationUsage, {
+    read: read ?? (() => Effect.succeed({ turns: [], malformed: 0 })),
+  });
+
+const provideTest = (read?: DevinOrchestrationUsage["Service"]["read"]) =>
+  Effect.provide(Layer.mergeAll(NodeServices.layer, layerDevinOrchestration(read)));
+
+const decodeTurn = Schema.decodeSync(Schema.fromJsonString(OrchestrationV2ProviderTurnJson));
+const makeTurn = (overrides: Record<string, unknown> = {}): OrchestrationV2ProviderTurn =>
+  decodeTurn(
+    JSON.stringify({
+      id: "turn:1",
+      providerThreadId: "provider-thread:1",
+      nodeId: "node:1",
+      runAttemptId: null,
+      nativeTurnRef: null,
+      ordinal: 1,
+      status: "completed",
+      startedAt: "2026-10-24T01:48:50.000Z",
+      completedAt: "2026-10-24T01:49:10.000Z",
+      turnTokenUsage: {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 120,
+        outputTokens: 30,
+      },
+      ...overrides,
+    }),
+  );
+
 describe("readDevinUsage", () => {
   it.effect("maps ATIF step metrics to usage records", () =>
     Effect.gen(function* () {
@@ -137,7 +184,7 @@ describe("readDevinUsage", () => {
           reasoningTokens: 0,
         },
       });
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(provideTest()),
   );
 
   it.effect("clamps uncached input at zero when cached tokens exceed the prompt", () =>
@@ -168,7 +215,7 @@ describe("readDevinUsage", () => {
         outputTokens: 10,
         reasoningTokens: 0,
       });
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(provideTest()),
   );
 
   it.effect("drops out-of-window records and skips files older than the window", () =>
@@ -187,7 +234,7 @@ describe("readDevinUsage", () => {
       const stale = yield* readDevinUsage(dir, Date.parse("2026-10-24T00:00:00.000+00:00"));
       expect(stale.missing).toBe(false);
       expect(stale.files).toHaveLength(0);
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(provideTest()),
   );
 
   it.effect("reuses parsed transcripts until size or mtime changes", () =>
@@ -233,7 +280,7 @@ describe("readDevinUsage", () => {
       yield* fileSystem.writeFileString(filePath, JSON.stringify(grown));
       expect((yield* read()).files[0]!.records).toHaveLength(3);
       expect(reads).toHaveLength(3);
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(provideTest()),
   );
 });
 
@@ -262,7 +309,7 @@ describe("devinUsageReader.scan", () => {
       expect(scan.message).toBe("Some Devin transcripts could not be read.");
       const good = scan.files?.filter((file) => file.path === path.join(transcripts, "good.json"));
       expect(good?.[0]?.records).toHaveLength(2);
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(provideTest()),
   );
 
   it.effect("scans devin instances plus the unconfigured default, skipping other agents", () =>
@@ -301,7 +348,7 @@ describe("devinUsageReader.scan", () => {
       const missing = scans.find((scan) => scan.files === null)!;
       expect(missing.dir).not.toContain("devin-config");
       expect(scans.some((scan) => scan.dir.startsWith(kimiDir))).toBe(false);
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(provideTest()),
   );
 
   it.effect("ignores configured non-devin instances entirely", () =>
@@ -318,7 +365,7 @@ describe("devinUsageReader.scan", () => {
         makeInstance("kimi", { DEVIN_CONFIG_DIR: path.join(root, "kimi-config") }, true),
       ]);
       expect(scans).toEqual([]);
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(provideTest()),
   );
 
   it.effect.runIf(hostPlatform === "win32")(
@@ -339,7 +386,7 @@ describe("devinUsageReader.scan", () => {
         expect(scans).toHaveLength(1);
         expect(scans[0]!.status).toBe("ok");
         expect(scans[0]!.files?.flatMap((file) => file.records)).toHaveLength(2);
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(provideTest()),
   );
 
   it.effect.runIf(hostPlatform !== "win32")(
@@ -360,7 +407,7 @@ describe("devinUsageReader.scan", () => {
         expect(scans).toHaveLength(1);
         expect(scans[0]!.status).toBe("ok");
         expect(scans[0]!.files?.flatMap((file) => file.records)).toHaveLength(2);
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(provideTest()),
   );
 });
 
@@ -428,4 +475,197 @@ describe("normalizeDevinUsageUpdate", () => {
       hasSubagents: false,
     });
   });
+});
+
+describe("isDevinAcpRegistrySettings", () => {
+  it("matches the devin registry id and local devin binaries", () => {
+    expect(isDevinAcpRegistrySettings(decodeSettings({ agentId: "devin" }))).toBe(true);
+    expect(isDevinAcpRegistrySettings(decodeSettings({ agentId: "kimi" }))).toBe(false);
+    expect(
+      isDevinAcpRegistrySettings(
+        decodeSettings({ source: "local", commandPath: "C:\\tools\\devin.exe" }),
+      ),
+    ).toBe(true);
+    expect(
+      isDevinAcpRegistrySettings(
+        decodeSettings({ source: "local", commandPath: "/usr/local/bin/devin-cli.cmd" }),
+      ),
+    ).toBe(true);
+    expect(
+      isDevinAcpRegistrySettings(
+        decodeSettings({ source: "local", commandPath: "/usr/local/bin/devinit" }),
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("devinRateModel", () => {
+  it("strips Devin's effort suffix so wrapped upstream models keep their rate name", () => {
+    expect(devinRateModel("claude-sonnet-4-5")).toBe("claude-sonnet-4-5");
+    expect(devinRateModel("gemini-4-neon-high")).toBe("gemini-4-neon");
+    expect(devinRateModel("swe-2-max")).toBe("swe-2");
+    expect(devinRateModel("devin-default")).toBe("devin-default");
+  });
+});
+
+describe("devinOrchestrationUsageRecord", () => {
+  it("maps settled turnTokenUsage onto a Devin usage record", () => {
+    expect(
+      devinOrchestrationUsageRecord(
+        "session-egress",
+        makeTurn({
+          model: "swe-2-high",
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 17063,
+            outputTokens: 160,
+            cachedInputTokens: 10048,
+            models: ["swe-2-high"],
+            cost: { amount: 1.25, currency: "USD" },
+          },
+        }),
+      ),
+    ).toMatchObject({
+      provider: "devin",
+      timestampMs: Date.parse("2026-10-24T01:49:10.000Z"),
+      model: "swe-2-high",
+      rateModel: "swe-2",
+      sessionId: "session-egress",
+      totals: {
+        uncachedInputTokens: 17063 - 10048,
+        cachedInputTokens: 10048,
+        cacheCreationTokens: 0,
+        outputTokens: 160,
+        reasoningTokens: 0,
+      },
+      reportedCostUsd: 1.25,
+      speed: "standard",
+      dedupeKey: "devin:orchestration:turn:1",
+    });
+  });
+
+  it("falls back to tokenUsage when billing usage is unavailable and skips non-usage turns", () => {
+    expect(
+      devinOrchestrationUsageRecord(
+        "session-egress",
+        makeTurn({
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "unavailable",
+            hasSubagents: false,
+          },
+          tokenUsage: {
+            usedTokens: 550,
+            inputTokens: 500,
+            outputTokens: 50,
+            cachedInputTokens: 200,
+            updatedAt: "2026-10-24T01:49:10.000Z",
+          },
+        }),
+      ),
+    ).toMatchObject({
+      totals: {
+        uncachedInputTokens: 300,
+        cachedInputTokens: 200,
+        cacheCreationTokens: 0,
+        outputTokens: 50,
+        reasoningTokens: 0,
+      },
+      reportedCostUsd: null,
+    });
+    expect(
+      devinOrchestrationUsageRecord(
+        "session-egress",
+        makeTurn({ turnTokenUsage: undefined, tokenUsage: undefined }),
+      ),
+    ).toBe(null);
+    expect(
+      devinOrchestrationUsageRecord(
+        "session-egress",
+        makeTurn({
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 50,
+            outputTokens: 10,
+            localCommand: true,
+          },
+        }),
+      ),
+    ).toBe(null);
+  });
+});
+
+describe("devinUsageReader.scan orchestration fallback", () => {
+  it.effect("counts persisted turns for sessions no ATIF transcript covers", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const configDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "devin-usage-test-",
+      });
+      const transcripts = yield* writeTranscriptsDir(configDir);
+      yield* fileSystem.writeFileString(
+        path.join(transcripts, "good.json"),
+        JSON.stringify(fixtureTranscript),
+      );
+      const scans = yield* scanWith([makeInstance("devin", { DEVIN_CONFIG_DIR: configDir }, true)]);
+      const orchestration = scans.find((scan) => scan.dir === "orchestration:devin")!;
+      // The ATIF transcript owns session-fixture; only the uncovered sessions emit records.
+      expect(orchestration.files?.flatMap((file) => file.records)).toEqual([
+        expect.objectContaining({
+          sessionId: "session-egress",
+          dedupeKey: "devin:orchestration:turn:2",
+        }),
+        expect.objectContaining({
+          sessionId: "session-egress-2",
+          dedupeKey: "devin:orchestration:turn:3",
+        }),
+      ]);
+    }).pipe(
+      provideTest(() =>
+        Effect.succeed({
+          malformed: 0,
+          turns: [
+            { sessionId: "session-fixture", turn: makeTurn({ id: "turn:1" }) },
+            { sessionId: "session-egress", turn: makeTurn({ id: "turn:2" }) },
+            { sessionId: "session-egress-2", turn: makeTurn({ id: "turn:3" }) },
+          ],
+        }),
+      ),
+    ),
+  );
+
+  it.effect("passes the configured Devin instance ids to the orchestration read", () =>
+    Effect.gen(function* () {
+      let captured: readonly string[] = [];
+      const scans = yield* scanWith([
+        makeInstance("devin", { DEVIN_CONFIG_DIR: "/missing" }, true),
+        makeInstance("kimi", { DEVIN_CONFIG_DIR: "/missing-kimi" }, true),
+      ]).pipe(
+        provideTest(({ instanceIds }) => {
+          captured = instanceIds;
+          return Effect.succeed({ turns: [], malformed: 0 });
+        }),
+      );
+      expect(captured).toEqual(["acpRegistry_devin"]);
+      expect(scans.some((scan) => scan.dir === "orchestration:devin")).toBe(false);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("reports the source partial when persisted usage cannot be read", () =>
+    Effect.gen(function* () {
+      const scans = yield* scanWith([
+        makeInstance("devin", { DEVIN_CONFIG_DIR: "/missing" }, true),
+      ]);
+      const orchestration = scans.find((scan) => scan.dir === "orchestration:devin")!;
+      expect(orchestration.status).toBe("partial");
+      expect(orchestration.message).toBe("Persisted Devin orchestration usage could not be read.");
+    }).pipe(
+      provideTest(() => Effect.fail(new DevinOrchestrationUsageReadError({ cause: "boom" }))),
+    ),
+  );
 });

@@ -2,6 +2,7 @@ import {
   CHATGPT_USAGE_URL,
   collectLimitAccounts,
   collectLimitPools,
+  DEVIN_RATE_LIMIT_WINDOW_ID,
   displayLimitWindows,
   type LimitAccount,
   type LimitPool,
@@ -42,9 +43,30 @@ import {
   collectExternalUsageLinks,
   collectLimitNotices,
   cursorUsageWindowDetails,
+  devinUsageWindowDetails,
   formatResetsIn,
   resetCreditChoices,
 } from "@egresscode/shared/usageLimitsCopy";
+import { PROVIDER_PRESENTATION } from "./usageProviders";
+
+function isDevinAccount(account: LimitAccount): boolean {
+  return (
+    account.driver === "acpRegistry" &&
+    account.limits.windows.some((window) => window.id === DEVIN_RATE_LIMIT_WINDOW_ID)
+  );
+}
+
+function isDevinPool(pool: LimitPool): boolean {
+  return (
+    pool.driver === "acpRegistry" &&
+    pool.windows.some((window) => window.id === DEVIN_RATE_LIMIT_WINDOW_ID)
+  );
+}
+
+function accountDriverLabel(account: LimitAccount): string {
+  if (isDevinAccount(account)) return PROVIDER_PRESENTATION.devin.label;
+  return providerClients.get(account.driver)?.label ?? String(account.driver);
+}
 
 function accountInitials(email: string): string {
   const [local = "", domain = ""] = email.split("@");
@@ -85,12 +107,12 @@ function AccountAvatar({
     return (
       <ProviderInstanceIcon
         driverKind={account.driver}
-        displayName={
-          account.displayName ??
-          providerClients.get(account.driver)?.label ??
-          String(account.driver)
-        }
+        displayName={account.displayName ?? accountDriverLabel(account)}
         accentColor={account.accentColor}
+        acpRegistryAgentId={
+          isDevinAccount(account) ? PROVIDER_PRESENTATION.devin.acpRegistryAgentId : undefined
+        }
+        acpRegistryIconUrl={account.iconUrl}
         showBadge={Boolean(account.displayName)}
         indicatorBackground="var(--popover)"
         className={cn("size-5", className)}
@@ -116,11 +138,7 @@ function AccountName({
       </span>
     );
   }
-  return (
-    <span className={className}>
-      {providerClients.get(account.driver)?.label ?? String(account.driver)}
-    </span>
-  );
+  return <span className={className}>{accountDriverLabel(account)}</span>;
 }
 
 function Row({ label, children }: { readonly label: string; readonly children: ReactNode }) {
@@ -153,6 +171,7 @@ function SegmentPopover({
   const remaining = remainingPercent(window);
   const timeLeft = paceRemainingPercent(window, now);
   const resetsIn = formatResetsIn(window, now, m, "in");
+  const devinDetails = devinUsageWindowDetails(window, m);
   const where =
     account.environments.length > 0
       ? account.environments.map((environment) => environment.label).join(", ")
@@ -166,9 +185,7 @@ function SegmentPopover({
       <div className="flex min-w-0 flex-col gap-0.5">
         <span className="flex items-center gap-2 text-sm font-medium text-foreground">
           <AccountAvatar account={account} />
-          <span className="truncate">
-            {account.displayName ?? providerClients.get(account.driver)?.label ?? account.driver}
-          </span>
+          <span className="truncate">{account.displayName ?? accountDriverLabel(account)}</span>
         </span>
         {account.email ? (
           <RedactedSensitiveText
@@ -203,6 +220,9 @@ function SegmentPopover({
             {formatUpcomingTimestamp(window.resetsAt, timestampFormat, now, undefined, m)}
             {resetsIn ? ` · ${resetsIn}` : ""}
           </Row>
+        ) : null}
+        {devinDetails?.description ? (
+          <p className="text-muted-foreground">{devinDetails.description}</p>
         ) : null}
         {timeLeft !== null ? (
           <Row label={gt("Even pace")}>{gt("{timeLeft}% left by now", { timeLeft })}</Row>
@@ -377,7 +397,8 @@ function SegmentTriggers({
   const segmentLabel = [
     gt("{name}: {remaining}% left", {
       name:
-        account.displayName ?? (account.email ? accountInitials(account.email) : account.driver),
+        account.displayName ??
+        (account.email ? accountInitials(account.email) : accountDriverLabel(account)),
       remaining,
     }),
     resetsIn,
@@ -636,7 +657,11 @@ function PoolWindowCard({
 
 function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
   const color = barColor(pool.driver);
-  const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
+  const isDevin = isDevinPool(pool);
+  const label = isDevin
+    ? PROVIDER_PRESENTATION.devin.label
+    : (providerClients.get(pool.driver)?.label ?? String(pool.driver));
+  const poolIconUrl = pool.accounts.find((account) => account.iconUrl)?.iconUrl;
   const windows = displayLimitWindows(pool);
   const m = useMessages();
   return (
@@ -645,6 +670,8 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
         <ProviderInstanceIcon
           driverKind={pool.driver}
           displayName={label}
+          acpRegistryAgentId={isDevin ? PROVIDER_PRESENTATION.devin.acpRegistryAgentId : undefined}
+          acpRegistryIconUrl={poolIconUrl}
           indicatorBackground="var(--background)"
           className="size-5"
           iconClassName="size-4 text-foreground/80"
@@ -653,7 +680,9 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
       </h2>
       {windows.map((window) => {
         const details =
-          pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool, m) : undefined;
+          pool.driver === "cursor"
+            ? cursorUsageWindowDetails(window.id, pool, m)
+            : devinUsageWindowDetails(window, m);
         return (
           <PoolWindowCard
             key={`${window.kind}:${window.id}`}

@@ -75,6 +75,7 @@ import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import { taskPrompt } from "./delegatedTaskModes.ts";
+import { BuildHintToolkit } from "./toolkits/buildHint/tools.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
@@ -739,8 +740,7 @@ it.effect("reports the field required by the selected thread fork branch", () =>
       }),
     );
     expect(invalid).toBeInstanceOf(McpSchema.InvalidParams);
-    expect(invalid.message).toContain("sourcePoint.runId:");
-    expect(invalid.message).toContain("got number");
+    expect(invalid.message).toContain("sourcePoint.runId must be a string (got number)");
     expect(invalid.message).not.toContain("checkpointId");
     expect(invalid.message.split("\n").length).toBeLessThanOrEqual(2);
   }).pipe(Effect.provide(layerRecordingTools([]))),
@@ -819,7 +819,7 @@ it.effect.each(["limit", "runLimit", "maxCharsPerItem"])(
         [field]: 0,
       }).pipe(Effect.flip);
 
-      expect(String(rejected)).toContain("greater than or equal to 1");
+      expect(String(rejected)).toContain(`${field} must be an integer >= 1`);
       expect(calls).toEqual([]);
     }).pipe(Effect.provide(layerRecordingTools(calls)));
   },
@@ -2130,6 +2130,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         ["inspectorToken", scopeFor("inspectorToken")],
         ["plannerToken", scopeFor("plannerToken")],
         ["reviewerToken", scopeFor("reviewerToken")],
+        ["coderToken", scopeFor("coderToken")],
         ["unknownRoleToken", scopeFor("unknownRoleToken")],
       ]);
       const parentId = ThreadId.make("thread-parent");
@@ -2137,6 +2138,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "thread-inspectorToken": "inspector",
         "thread-plannerToken": "planner",
         "thread-reviewerToken": "review",
+        "thread-coderToken": "implementation",
       } as const;
       const lineageReads: ThreadId[] = [];
       const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -2318,14 +2320,16 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
 
       const deferring = yield* session("deferringToken", true);
       const other = yield* session("otherToken", false);
-      const directDeferred = [
-        ...inspectorTools,
+      const orchestratorCore = [
         "delegate_task",
         "ec_build_hint",
         "ec_diff",
+        "ec_lesson_read",
+        "ec_lesson_search",
+        "ec_scratchpad",
         "ec_verify",
-        "tool_search",
       ].sort();
+      const directDeferred = [...orchestratorCore, "tool_search"].sort();
       const plannerCore = [
         "delegate_task",
         "ec_build_hint",
@@ -2338,6 +2342,14 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "ec_verify_diff",
       ].sort();
       const reviewerDeferred = [...reviewerCore, "tool_search"].sort();
+      const coderCore = [
+        ...inspectorTools,
+        "ec_build_hint",
+        "ec_diff",
+        "ec_verify",
+        "ec_verify_diff",
+      ].sort();
+      const coderDeferred = [...coderCore, "tool_search"].sort();
       const fullEager = [
         ...inspectorTools,
         "component_workbench",
@@ -2351,7 +2363,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "schedule_task",
       ].sort();
       expect(yield* deferring.listed).toEqual(directDeferred);
-      expect(yield* other.listed).toEqual(fullEager);
+      expect(yield* other.listed).toEqual(orchestratorCore);
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).structuredContent).toEqual({});
 
@@ -2359,7 +2371,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         (yield* deferring.call("tool_search", { query: "browser" })).structuredContent,
       ).toEqual({ tools: [{ name: "preview_open", description: "Opens a browser preview." }] });
       expect(yield* deferring.listed).toEqual([...directDeferred, "preview_open"].sort());
-      expect(yield* other.listed).toEqual(fullEager);
+      expect(yield* other.listed).toEqual(orchestratorCore);
 
       for (const deferred of [false, true]) {
         const inspector = yield* session("inspectorToken", deferred);
@@ -2405,6 +2417,16 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           yield* reviewer.call("tool_search", { query: "browser ec_verify" });
           expect(yield* reviewer.listed).toEqual(
             [...reviewerDeferred, "ec_verify", "preview_open"].sort(),
+          );
+        }
+        const coder = yield* session("coderToken", deferred);
+        expect(yield* coder.listed).toEqual(deferred ? coderDeferred : coderCore);
+        expect((yield* coder.call("ec_thread_read", {})).structuredContent).toEqual({});
+        expect((yield* coder.call("schedule_task", {})).structuredContent).toEqual({});
+        if (deferred) {
+          yield* coder.call("tool_search", { query: "browser workbench" });
+          expect(yield* coder.listed).toEqual(
+            [...coderDeferred, "component_workbench", "preview_open"].sort(),
           );
         }
         const outside = yield* session("outsideToken", deferred);
@@ -2945,6 +2967,247 @@ it.effect(
         expect(recordedEvents.every((entry) => entry.properties?.outcome === "error")).toBe(true);
       }),
     ).pipe(Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer))),
+);
+
+it.effect("formats concise single-line parameter validation errors over HTTP", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-val-" });
+      const projectId = ProjectId.make("project-mcp-val");
+      const callerThread = ThreadId.make("thread-mcp-val");
+      const callerScope: McpInvocationContext.McpThreadInvocationScope = {
+        environmentId,
+        requestNamespace: "mcp-val-caller",
+        thread: {
+          threadId: callerThread,
+          providerSessionId: "mcp-val-caller",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const serverLayer = McpHttpServer.layerMcpTransport(
+        Layer.mergeAll(
+          McpHttpServer.layerWorkspaceToolkit,
+          McpHttpServer.toolkitRegistration(
+            BuildHintToolkit,
+            McpToolAccess.toLayer(BuildHintToolkit, {
+              ec_build_hint: McpToolAccess.reads(() => Effect.succeed({ clear: true, hints: [] })),
+            }),
+          ),
+        ),
+      ).pipe(
+        Layer.provide(
+          makeWorkspaceSupportLayer({
+            projects: { [projectId]: workspace },
+            threadProjects: { [callerThread]: projectId },
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+            resolve: (token) => Effect.succeed(token === "valToken" ? callerScope : undefined),
+          }),
+        ),
+      );
+      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+      );
+      const httpClient = yield* HttpClient.HttpClient;
+
+      type ValidationEnvelope = {
+        readonly error?: { readonly code: number; readonly message: string };
+        readonly result?: {
+          readonly isError?: boolean;
+          readonly content?: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+        };
+      };
+
+      const callInvalid = (
+        protocolVersion: "2025-06-18" | "2026-07-28",
+        sessionId: string | undefined,
+        id: number,
+        name: string,
+        args: Record<string, unknown>,
+      ) =>
+        Effect.gen(function* () {
+          const response = yield* httpClient.post("/mcp", {
+            headers: {
+              accept: "application/json, text/event-stream",
+              authorization: "Bearer valToken",
+              "mcp-protocol-version": protocolVersion,
+              ...(sessionId === undefined ? {} : { "mcp-session-id": sessionId }),
+              ...(protocolVersion === "2026-07-28"
+                ? { "mcp-method": "tools/call", "mcp-name": name }
+                : {}),
+            },
+            body: HttpBody.text(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                method: "tools/call",
+                params:
+                  protocolVersion === "2026-07-28"
+                    ? {
+                        name,
+                        arguments: args,
+                        _meta: {
+                          "io.modelcontextprotocol/protocolVersion": protocolVersion,
+                          "io.modelcontextprotocol/clientCapabilities": {},
+                          "io.modelcontextprotocol/clientInfo": {
+                            name: "val-test",
+                            version: "1.0",
+                          },
+                        },
+                      }
+                    : { name, arguments: args },
+              }),
+              "application/json",
+            ),
+          });
+          expect(response.status).toBe(200);
+          const body = (yield* response.json) as ValidationEnvelope;
+          if (protocolVersion === "2025-06-18") {
+            expect(body.result).toBeUndefined();
+            expect(body.error?.code).toBe(-32602);
+            return body.error?.message ?? "";
+          }
+          expect(body.error).toBeUndefined();
+          expect(body.result?.isError).toBe(true);
+          return body.result?.content?.[0]?.text ?? "";
+        });
+
+      for (const protocolVersion of ["2025-06-18", "2026-07-28"] as const) {
+        let sessionId: string | undefined;
+        if (protocolVersion === "2025-06-18") {
+          const init = yield* httpClient.post("/mcp", {
+            headers: {
+              accept: "application/json, text/event-stream",
+              authorization: "Bearer valToken",
+            },
+            body: HttpBody.text(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "initialize",
+                params: {
+                  protocolVersion,
+                  capabilities: {},
+                  clientInfo: { name: "val-test", version: "1.0" },
+                },
+              }),
+              "application/json",
+            ),
+          });
+          expect(init.status).toBe(200);
+          sessionId = init.headers["mcp-session-id"];
+        }
+
+        const cases: ReadonlyArray<{
+          readonly tool: string;
+          readonly args: Record<string, unknown>;
+          readonly expected: ReadonlyArray<string>;
+          readonly forbidden: ReadonlyArray<string>;
+        }> = [
+          {
+            tool: "ec_ws_search",
+            args: { query: "foo", context_lines: 10 },
+            expected: ["Invalid parameters for tool 'ec_ws_search':", "context_lines", "<= 5"],
+            forbidden: ["inputSchema", "properties", "case_sensitive"],
+          },
+          {
+            tool: "ec_ws_search",
+            args: { query: "foo", cursor: 50 },
+            expected: [
+              "Invalid parameters for tool 'ec_ws_search':",
+              "cursor",
+              "must be a string",
+              "got number",
+            ],
+            forbidden: ["inputSchema", "properties", "case_sensitive"],
+          },
+          {
+            tool: "ec_ws_search",
+            args: { query: "" },
+            expected: [
+              "Invalid parameters for tool 'ec_ws_search':",
+              "query",
+              "at least 1 character",
+            ],
+            forbidden: ["must be a string (got string)", "inputSchema"],
+          },
+          {
+            tool: "ec_build_hint",
+            args: { ttlMinutes: 0 },
+            expected: [
+              "Invalid parameters for tool 'ec_build_hint':",
+              "ttlMinutes",
+              "integer",
+              ">= 1",
+              "<= 1440",
+            ],
+            forbidden: ["inputSchema", "properties"],
+          },
+          {
+            tool: "ec_build_hint",
+            args: { ttlMinutes: 2000 },
+            expected: [
+              "Invalid parameters for tool 'ec_build_hint':",
+              "ttlMinutes",
+              "integer",
+              ">= 1",
+              "<= 1440",
+            ],
+            forbidden: ["inputSchema", "properties"],
+          },
+          {
+            tool: "ec_build_hint",
+            args: { files: [] },
+            expected: ["Invalid parameters for tool 'ec_build_hint':", "files", "at least 1 item"],
+            forbidden: ["must be an array (got array)", "inputSchema"],
+          },
+          {
+            tool: "ec_build_hint",
+            args: { files: ["   "] },
+            expected: ["Invalid parameters for tool 'ec_build_hint':", "files.0", "non-blank"],
+            forbidden: ["got undefined", "must be a string (got string)", "inputSchema"],
+          },
+          {
+            tool: "ec_build_hint",
+            args: { files: [123] },
+            expected: [
+              "Invalid parameters for tool 'ec_build_hint':",
+              "files.0",
+              "must be a string",
+              "got number",
+            ],
+            forbidden: ["got undefined", "inputSchema"],
+          },
+        ];
+
+        for (const [index, entry] of cases.entries()) {
+          const message = yield* callInvalid(
+            protocolVersion,
+            sessionId,
+            index + 2,
+            entry.tool,
+            entry.args,
+          );
+          expect(message.includes("\n"), `${protocolVersion} ${entry.tool}: ${message}`).toBe(
+            false,
+          );
+          for (const token of entry.expected) {
+            expect(message, `${protocolVersion} ${entry.tool}`).toContain(token);
+          }
+          for (const token of entry.forbidden) {
+            expect(message, `${protocolVersion} ${entry.tool}`).not.toContain(token);
+          }
+        }
+      }
+    }),
+  ).pipe(Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer))),
 );
 
 it.effect(

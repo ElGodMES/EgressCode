@@ -89,9 +89,12 @@ describe("delegatedTaskModes leaf Inspector", () => {
     ].join("\n");
 
     const workerNoCtx = taskPrompt({ task: "Update service", role: "implementation" });
-    expect(workerNoCtx).toBe(
-      `Act as the implementation sub-agent for this task.\n\n${STANDING_CHILD_PREAMBLE}\n\nUpdate service`,
-    );
+    expect(
+      workerNoCtx.startsWith(
+        `Act as the implementation sub-agent for this task.\n\n${STANDING_CHILD_PREAMBLE}\n\nNative -> eccode tools`,
+      ),
+    ).toBe(true);
+    expect(workerNoCtx.endsWith("\n\nUpdate service")).toBe(true);
     expect(
       taskPrompt(
         { task: "Update service", role: "implementation" },
@@ -283,4 +286,99 @@ it("injects configured or default operational briefs for implementation, review,
     { roles: customRoles },
   );
   expect(customInspector).toContain("Custom Inspector Brief: prioritize schema files.");
+});
+
+it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 without altering general or design prompts", () => {
+  const sampleContext =
+    '<preinjected_workspace_context root="/repo">\n### AGENTS.md\n# Rules\n</preinjected_workspace_context>';
+  const countOccurrences = (text: string, needle: string) => text.split(needle).length - 1;
+
+  const inspector = taskPrompt(
+    { role: "inspector", task: "Find callers." },
+    { preinjectedRootContext: sampleContext },
+  );
+  expect(inspector.startsWith(LEAF_INSPECTOR_PROMPT_MARKER)).toBe(true);
+  expect(countOccurrences(inspector, "Native -> eccode tools")).toBe(1);
+  for (const snippet of [
+    "`eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string` from `next_cursor`)",
+    "`eccode.ec_ws_read` (`<=2` slices per `reads` call, `max_lines <= 500`, omit `<line>| ` prefix)",
+    "`eccode.ec_ws_map`",
+    "`eccode.ec_ws_symbols`",
+    "`eccode.ec_ws_recent`",
+    '`eccode.ec_scratchpad` (`action: "read"` only)',
+  ]) {
+    expect(inspector).toContain(snippet);
+  }
+  expect(inspector).not.toContain("`eccode.ec_ws_replace`");
+
+  const planner = taskPrompt(
+    { role: "planner", task: "Plan rollout." },
+    { preinjectedRootContext: sampleContext },
+  );
+  expect(planner.startsWith(PLANNER_PROMPT_MARKER)).toBe(true);
+  expect(countOccurrences(planner, "Native -> eccode tools")).toBe(1);
+  for (const snippet of [
+    '`eccode.delegate_task` (`role: "inspector"`, `title`, `mode: "wait"`)',
+    "`eccode.task_status`",
+    "`eccode.ec_checklist`",
+    '`eccode.ec_scratchpad` (`action: "append"`)',
+    "`eccode.ec_build_hint`",
+    "`eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`)",
+    "`eccode.ec_ws_read` (`<=2` slices per call)",
+  ]) {
+    expect(planner).toContain(snippet);
+  }
+
+  for (const role of ["implementation", "coder"] as const) {
+    const prompt = taskPrompt(
+      { role: role as "implementation", task: "Implement feature." },
+      { preinjectedRootContext: sampleContext },
+    );
+    expect(prompt.startsWith(`Act as the ${role} sub-agent for this task.`)).toBe(true);
+    expect(delegatedRoleFromPrompt(prompt)).toBe(role);
+    expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
+    for (const snippet of [
+      "`eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`)",
+      "`eccode.ec_ws_read` (`<=2` slices per call)",
+      "`eccode.ec_ws_replace` (single-line, omit `<line>| ` prefix)",
+      "`eccode.ec_verify`",
+      "`eccode.ec_diff` (`paths`, `cursor: string`)",
+      '`eccode.ec_scratchpad` (`action: "append"`)',
+      "`eccode.ec_checklist`",
+      "`eccode.ec_build_hint`",
+    ]) {
+      expect(prompt).toContain(snippet);
+    }
+  }
+
+  for (const role of ["review", "reviewer"] as const) {
+    const prompt = taskPrompt(
+      { role: role as "review", task: "Audit changes." },
+      { preinjectedRootContext: sampleContext },
+    );
+    expect(prompt.startsWith(`Act as the ${role} sub-agent for this task.`)).toBe(true);
+    expect(delegatedRoleFromPrompt(prompt)).toBe(role);
+    expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
+    for (const snippet of [
+      "`eccode.ec_diff` (`paths`, `cursor: string`)",
+      "`eccode.ec_verify` (or `eccode.ec_verify_diff`)",
+      "`eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`)",
+      "`eccode.ec_ws_read` (`<=2` slices per call)",
+      '`eccode.ec_scratchpad` (`action: "read"` or `"append"`)',
+    ]) {
+      expect(prompt).toContain(snippet);
+    }
+    expect(prompt).not.toContain("`eccode.ec_ws_replace`");
+  }
+
+  for (const role of [undefined, "general", "design"] as const) {
+    const prompt = taskPrompt(
+      { ...(role === undefined ? {} : { role }), task: "Handle task." },
+      { preinjectedRootContext: sampleContext },
+    );
+    expect(prompt).not.toContain("Native -> eccode tools");
+    if (role === undefined || role === "general") {
+      expect(prompt.startsWith(STANDING_CHILD_PREAMBLE)).toBe(true);
+    }
+  }
 });

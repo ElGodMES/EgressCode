@@ -9,6 +9,7 @@ import {
   extractDevinSubagentUpdate,
   devinAnswerablePermissionOptions,
 } from "./devinAcp.ts";
+import { isDevinAcpRegistrySettings } from "./devinUsage.ts";
 import { extractDroidElicitationForm } from "./droidAcp.ts";
 import { makeKimiPromptOutcomeWatch } from "./kimiAcp.ts";
 import { extractOmpElicitationForm } from "./ompAcp.ts";
@@ -25,6 +26,7 @@ import { readCustomModelEntries } from "@egresscode/shared/model";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@egresscode/shared/nodeRuntime";
+import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -254,18 +256,15 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   options: AcpRegistryAdapterV2Options,
 ) {
   const catalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
+  const clock = yield* Clock.Clock;
+  const runSync = Effect.runSyncWith(yield* Effect.context<never>());
   const runtimeCoordinator = Option.getOrUndefined(
     yield* Effect.serviceOption(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator),
   );
   const registryAgentId = options.settings.source === "local" ? "" : options.settings.agentId;
   const startupKey =
     options.settings.source === "local" ? `local:${options.instanceId}` : registryAgentId;
-  const isDevin =
-    registryAgentId === "devin" ||
-    (options.settings.source === "local" &&
-      /^devin(?:-cli)?(\.exe|\.cmd)?$/i.test(
-        options.settings.commandPath.split(/[\\/]/).pop() ?? "",
-      ));
+  const isDevin = isDevinAcpRegistrySettings(options.settings);
   const isOmp =
     options.settings.source === "local" &&
     /^omp(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? "");
@@ -319,7 +318,27 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
       : AcpProviderCapabilitiesV2,
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
     compactViaAdvertisedCommand: true,
-    promptFailure: (cause) => acpRegistryPromptFailure(isDevin ? "devin" : registryAgentId, cause),
+    promptFailure: (cause) => {
+      const nowMs = clock.currentTimeMillisUnsafe();
+      const failure = acpRegistryPromptFailure(isDevin ? "devin" : registryAgentId, cause, nowMs);
+      if (
+        isDevin &&
+        runtimeCoordinator !== undefined &&
+        failure.class === "usage_limit" &&
+        failure.resetAt != null
+      ) {
+        runSync(
+          Effect.suspend(() =>
+            runtimeCoordinator.recordUsageLimitFailure({
+              instanceId: options.instanceId,
+              resetAt: failure.resetAt,
+              nowMs,
+            }),
+          ).pipe(Effect.ignoreCause),
+        );
+      }
+      return failure;
+    },
     ...(registryAgentId === "factory-droid"
       ? { extractElicitationForm: extractDroidElicitationForm }
       : isOmp

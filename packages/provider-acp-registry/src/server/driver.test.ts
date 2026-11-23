@@ -14,6 +14,10 @@ import * as McpProviderSessions from "@egresscode/provider-core/server/McpProvid
 import * as ProviderEventLoggers from "@egresscode/provider-core/server/ProviderEventLoggers";
 import * as TestProviderHost from "@egresscode/provider-testing/TestProviderHost";
 import { toCustomModelSetting } from "@egresscode/shared/model";
+import {
+  createUsageLimitCircuitBreaker,
+  DEVIN_RATE_LIMIT_WINDOW_ID,
+} from "@egresscode/shared/usageLimits";
 import { AcpRegistrySettings } from "../settings.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -24,6 +28,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
@@ -1772,4 +1777,120 @@ describe("normalizeDevinToolCall", () => {
     };
     expect(normalizeDevinToolCall(custom)).toBe(custom);
   });
+});
+
+describe("AcpRegistryDriver Devin usage limits", () => {
+  it.effect(
+    "populates Devin usageLimits with active and rate-limited windows and reverts on resetAt expiry",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const startMs = Date.parse("2026-11-22T03:09:00.000Z");
+          const resetAt = "2026-11-22T03:16:00.000Z";
+          yield* TestClock.setTime(startMs);
+          const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+          const devinId = ProviderInstanceId.make("acpRegistry_devin");
+          const otherId = ProviderInstanceId.make("acpRegistry_other");
+
+          const readyCatalog = (agentId: string) => ({
+            ...catalogWithInspection({
+              status: "ready",
+              agentId,
+              version: "1.0.0",
+              distribution: "binary",
+            }),
+            resolve: () =>
+              Effect.fail(
+                new AcpRegistrySupport.AcpRegistryError({
+                  reason: "probe_failed",
+                  detail: "probe skipped in test",
+                }),
+              ),
+          });
+
+          const devin = yield* AcpRegistryDriver.create({
+            instanceId: devinId,
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(
+            Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, readyCatalog("devin")),
+          );
+
+          const other = yield* AcpRegistryDriver.create({
+            instanceId: otherId,
+            displayName: "Other",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "other-agent" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyCatalog("other-agent"),
+            ),
+          );
+
+          const readyDevin = yield* devin.snapshot.refresh;
+          const readyOther = yield* other.snapshot.refresh;
+          expect(readyOther.usageLimits).toBeUndefined();
+          expect(readyDevin.usageLimits?.windows).toEqual([
+            {
+              id: DEVIN_RATE_LIMIT_WINDOW_ID,
+              kind: "session",
+              label: "Rate limit",
+              usedPercent: 0,
+            },
+          ]);
+
+          const waitForPercent = (expectedPercent: number) =>
+            devin.snapshot.streamChanges.pipe(
+              Stream.filter(
+                (snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === expectedPercent,
+              ),
+              Stream.runHead,
+            );
+
+          // Live update from an attached server-side breaker (e.g. UsageLimitRecoveryWorker).
+          const externalBreaker = createUsageLimitCircuitBreaker();
+          yield* coordinator.attachUsageLimitBreaker(externalBreaker);
+
+          const limitedFiber = yield* waitForPercent(100).pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          externalBreaker.recordFailure({
+            instanceId: devinId,
+            model: "swe-2-high",
+            resetAt,
+            nowMs: startMs,
+          });
+          const limitedSnapshot = Option.getOrThrow(yield* Fiber.join(limitedFiber));
+          expect(limitedSnapshot.usageLimits?.windows).toEqual([
+            {
+              id: DEVIN_RATE_LIMIT_WINDOW_ID,
+              kind: "session",
+              label: "Rate limit",
+              usedPercent: 100,
+              resetsAt: resetAt,
+              modelIds: ["swe-2-high"],
+            },
+          ]);
+
+          // Advancing TestClock past resetAt clears the failure and reverts the snapshot to active.
+          const recoveredFiber = yield* waitForPercent(0).pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* TestClock.adjust("7 minutes");
+          const recoveredSnapshot = Option.getOrThrow(yield* Fiber.join(recoveredFiber));
+          expect(recoveredSnapshot.usageLimits?.windows).toEqual([
+            {
+              id: DEVIN_RATE_LIMIT_WINDOW_ID,
+              kind: "session",
+              label: "Rate limit",
+              usedPercent: 0,
+            },
+          ]);
+        }),
+      ).pipe(Effect.provide(driverLayer)),
+  );
 });

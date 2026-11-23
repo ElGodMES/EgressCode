@@ -11,10 +11,13 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   type LimitAccount,
+  createUsageLimitCircuitBreaker,
+  DEVIN_RATE_LIMIT_WINDOW_ID,
   displayLimitWindows,
   cursorUsageWindowDetails,
   collectProviderUsageLimits,
   sameUsageLimitCommandCoverage,
+  USAGE_LIMIT_INSTANCE_SCOPE,
   withUsageLimitsCommands,
   collectLimitAccounts,
   collectExternalUsageLinks,
@@ -29,7 +32,7 @@ import {
   resolveNewThreadModelSelection,
   usageLimitAlternateSelections,
 } from "./usageLimits.ts";
-import { collectLimitNotices } from "./usageLimitsCopy.ts";
+import { collectLimitNotices, devinUsageWindowDetails } from "./usageLimitsCopy.ts";
 
 const now = Date.parse("2026-09-03T12:00:00.000Z");
 
@@ -1365,6 +1368,7 @@ describe("pools", () => {
           email: undefined,
           plan: undefined,
           accentColor: undefined,
+          iconUrl: undefined,
           environments: [],
           sourceLabel: null,
           redeem: null,
@@ -1416,6 +1420,7 @@ describe("pooled account columns", () => {
     email: undefined,
     plan: undefined,
     accentColor: undefined,
+    iconUrl: undefined,
     environments: [],
     sourceLabel: "Hub",
     redeem: null,
@@ -2085,5 +2090,126 @@ describe("ChatGPT sharing presentation", () => {
         auth: { status: "unauthenticated", subscriptionSharing: true },
       }),
     ).toBe(false);
+  });
+});
+
+describe("usage limit circuit breaker", () => {
+  const devin = ProviderInstanceId.make("acpRegistry_devin");
+  const codex = ProviderInstanceId.make("codex");
+  const resetAt = "2026-09-03T14:00:00.000Z";
+
+  it("records an instance-scoped failure when no model or bucket is given", () => {
+    const breaker = createUsageLimitCircuitBreaker();
+    expect(breaker.recordFailure({ instanceId: devin, resetAt, nowMs: now })).toBe(true);
+    const failure = breaker.getActiveFailure({
+      instanceId: devin,
+      model: "swe-2-high",
+      nowMs: now,
+    });
+    expect(failure).toMatchObject({ scopeKey: USAGE_LIMIT_INSTANCE_SCOPE, resetAt });
+    expect(breaker.getInstanceFailures(devin, now)).toEqual([failure]);
+    expect(breaker.getActiveFailure({ instanceId: codex, nowMs: now })).toBeUndefined();
+    expect(breaker.getInstanceFailures(codex, now)).toEqual([]);
+  });
+
+  it("scopes model failures to that model only", () => {
+    const breaker = createUsageLimitCircuitBreaker();
+    breaker.recordFailure({ instanceId: devin, model: "swe-2-high", resetAt, nowMs: now });
+    expect(
+      breaker.getActiveFailure({ instanceId: devin, model: "swe-2-high", nowMs: now }),
+    ).toBeDefined();
+    expect(
+      breaker.getActiveFailure({ instanceId: devin, model: "swe-1.6", nowMs: now }),
+    ).toBeUndefined();
+    expect(breaker.getInstanceFailures(devin, now).map((entry) => entry.scopeKey)).toEqual([
+      "model:swe-2-high",
+    ]);
+  });
+
+  it("rejects failures without a usable reset time and keeps the later reset", () => {
+    const breaker = createUsageLimitCircuitBreaker();
+    for (const reset of [undefined, null, "", "not-a-date", "2026-09-03T10:00:00.000Z"]) {
+      expect(breaker.recordFailure({ instanceId: devin, resetAt: reset, nowMs: now })).toBe(false);
+    }
+    expect(breaker.getInstanceFailures(devin, now)).toEqual([]);
+    breaker.recordFailure({ instanceId: devin, resetAt, nowMs: now });
+    breaker.recordFailure({ instanceId: devin, resetAt: "2026-09-03T13:00:00.000Z", nowMs: now });
+    expect(breaker.getInstanceFailures(devin, now)[0]?.expiresAtMs).toBe(Date.parse(resetAt));
+    breaker.recordFailure({ instanceId: devin, resetAt: "2026-09-03T15:00:00.000Z", nowMs: now });
+    expect(breaker.getInstanceFailures(devin, now)[0]?.expiresAtMs).toBe(
+      Date.parse("2026-09-03T15:00:00.000Z"),
+    );
+  });
+
+  it("prunes expired failures on read", () => {
+    const breaker = createUsageLimitCircuitBreaker();
+    breaker.recordFailure({ instanceId: devin, resetAt, nowMs: now });
+    const after = Date.parse(resetAt);
+    expect(breaker.getInstanceFailures(devin, after)).toEqual([]);
+    expect(breaker.getActiveFailure({ instanceId: devin, nowMs: after })).toBeUndefined();
+  });
+
+  it("notifies subscribers on record and expiry, and stops after unsubscribe", () => {
+    const breaker = createUsageLimitCircuitBreaker();
+    let calls = 0;
+    const unsubscribe = breaker.subscribe(() => {
+      calls += 1;
+    });
+    breaker.recordFailure({ instanceId: devin, resetAt, nowMs: now });
+    expect(calls).toBe(1);
+    // A shadowed record changes nothing and stays silent.
+    breaker.recordFailure({ instanceId: devin, resetAt: "2026-09-03T13:00:00.000Z", nowMs: now });
+    expect(calls).toBe(1);
+    breaker.recordFailure({ instanceId: devin, resetAt: "2026-09-03T15:00:00.000Z", nowMs: now });
+    expect(calls).toBe(2);
+    breaker.getInstanceFailures(devin, Date.parse("2026-09-03T15:00:00.000Z"));
+    expect(calls).toBe(3);
+    unsubscribe();
+    breaker.recordFailure({
+      instanceId: devin,
+      model: "swe-2-high",
+      resetAt: "2026-09-03T16:00:00.000Z",
+      nowMs: now,
+    });
+    expect(calls).toBe(3);
+  });
+});
+
+describe("LimitAccount icon", () => {
+  it("carries the provider icon through to pooled accounts", () => {
+    const iconUrl = "https://cdn.agentclientprotocol.com/registry/v1/latest/devin.svg";
+    const devinProvider = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      iconUrl,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [{ ...window, usedPercent: 0 }],
+      },
+    });
+    const presentations = new Map([
+      [
+        EnvironmentId.make("env-a"),
+        {
+          entry: { target: { label: "Laptop" } },
+          serverConfig: { providers: [devinProvider] },
+        },
+      ],
+    ]);
+    expect(collectLimitAccounts(presentations)[0]?.iconUrl).toBe(iconUrl);
+  });
+});
+
+describe("devinUsageWindowDetails", () => {
+  it("distinguishes active and rate-limited copy for the Devin window only", () => {
+    expect(devinUsageWindowDetails({ id: DEVIN_RATE_LIMIT_WINDOW_ID, usedPercent: 0 })).toEqual({
+      label: "Rate limit",
+      description: "Requests are not currently rate limited.",
+    });
+    expect(devinUsageWindowDetails({ id: DEVIN_RATE_LIMIT_WINDOW_ID, usedPercent: 100 })).toEqual({
+      label: "Rate limit",
+      description: "Requests are blocked until the limit resets.",
+    });
+    expect(devinUsageWindowDetails({ id: "five_hour", usedPercent: 100 })).toBeUndefined();
   });
 });
