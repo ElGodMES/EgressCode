@@ -136,18 +136,18 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 [StructLayout(LayoutKind.Sequential)]
-public struct T3Point { public int X; public int Y; }
+public struct EcPoint { public int X; public int Y; }
 [StructLayout(LayoutKind.Sequential)]
-public struct T3CursorInfo {
+public struct EcCursorInfo {
   public int cbSize;
   public int flags;
   public IntPtr hCursor;
-  public T3Point ptScreenPos;
+  public EcPoint ptScreenPos;
 }
-public static class T3Computer {
-  [DllImport("user32.dll")] public static extern bool GetCursorPos(out T3Point point);
+public static class EcComputer {
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out EcPoint point);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern bool GetCursorInfo(ref T3CursorInfo info);
+  [DllImport("user32.dll")] public static extern bool GetCursorInfo(ref EcCursorInfo info);
   [DllImport("user32.dll")] public static extern bool DrawIcon(IntPtr hdc, int x, int y, IntPtr hIcon);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
@@ -160,16 +160,16 @@ public static class T3Computer {
 }
 '@
 function Move-Cursor([int]$x, [int]$y) {
-  $from = New-Object T3Point
-  [void][T3Computer]::GetCursorPos([ref]$from)
+  $from = New-Object EcPoint
+  [void][EcComputer]::GetCursorPos([ref]$from)
   $steps = 16
   for ($i = 1; $i -le $steps; $i++) {
     $nx = [int]($from.X + ($x - $from.X) * $i / $steps)
     $ny = [int]($from.Y + ($y - $from.Y) * $i / $steps)
-    [void][T3Computer]::SetCursorPos($nx, $ny)
+    [void][EcComputer]::SetCursorPos($nx, $ny)
     Start-Sleep -Milliseconds 18
   }
-  [void][T3Computer]::SetCursorPos($x, $y)
+  [void][EcComputer]::SetCursorPos($x, $y)
   Start-Sleep -Milliseconds 120
 }
 $req = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:EC_COMPUTER_USE)) | ConvertFrom-Json
@@ -184,11 +184,11 @@ switch ($req.op) {
     $full = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
     $g = [System.Drawing.Graphics]::FromImage($full)
     $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-    $cursor = New-Object T3CursorInfo
-    $cursor.cbSize = [Runtime.InteropServices.Marshal]::SizeOf([type][T3CursorInfo])
-    if ([T3Computer]::GetCursorInfo([ref]$cursor) -and $cursor.hCursor -ne [IntPtr]::Zero) {
+    $cursor = New-Object EcCursorInfo
+    $cursor.cbSize = [Runtime.InteropServices.Marshal]::SizeOf([type][EcCursorInfo])
+    if ([EcComputer]::GetCursorInfo([ref]$cursor) -and $cursor.hCursor -ne [IntPtr]::Zero) {
       $hdc = $g.GetHdc()
-      [void][T3Computer]::DrawIcon($hdc, $cursor.ptScreenPos.X - $bounds.X, $cursor.ptScreenPos.Y - $bounds.Y, $cursor.hCursor)
+      [void][EcComputer]::DrawIcon($hdc, $cursor.ptScreenPos.X - $bounds.X, $cursor.ptScreenPos.Y - $bounds.Y, $cursor.hCursor)
       $g.ReleaseHdc($hdc)
     }
     $g.Dispose()
@@ -209,25 +209,25 @@ switch ($req.op) {
   }
   'click' {
     Move-Cursor ([int]$req.x) ([int]$req.y)
-    $down = $(if ($req.button -eq 'right') { [T3Computer]::RIGHTDOWN } else { [T3Computer]::LEFTDOWN })
-    $up = $(if ($req.button -eq 'right') { [T3Computer]::RIGHTUP } else { [T3Computer]::LEFTUP })
+    $down = $(if ($req.button -eq 'right') { [EcComputer]::RIGHTDOWN } else { [EcComputer]::LEFTDOWN })
+    $up = $(if ($req.button -eq 'right') { [EcComputer]::RIGHTUP } else { [EcComputer]::LEFTUP })
     $count = [Math]::Max(1, [int]$req.count)
     for ($i = 0; $i -lt $count; $i++) {
-      [T3Computer]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
-      [T3Computer]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+      [EcComputer]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+      [EcComputer]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
       if ($i + 1 -lt $count) { Start-Sleep -Milliseconds 60 }
     }
     Emit @{ ok = $true }
   }
   'scroll' {
     if ($null -ne $req.x) { Move-Cursor ([int]$req.x) ([int]$req.y) }
-    [T3Computer]::mouse_event([T3Computer]::WHEEL, 0, 0, [int]$req.delta, [UIntPtr]::Zero)
+    [EcComputer]::mouse_event([EcComputer]::WHEEL, 0, 0, [int]$req.delta, [UIntPtr]::Zero)
     Emit @{ ok = $true }
   }
   'key' {
-    foreach ($vk in $req.down) { [T3Computer]::keybd_event([byte]$vk, 0, 0, [UIntPtr]::Zero) }
+    foreach ($vk in $req.down) { [EcComputer]::keybd_event([byte]$vk, 0, 0, [UIntPtr]::Zero) }
     [array]::Reverse($req.down)
-    foreach ($vk in $req.down) { [T3Computer]::keybd_event([byte]$vk, 0, [T3Computer]::KEYUP, [UIntPtr]::Zero) }
+    foreach ($vk in $req.down) { [EcComputer]::keybd_event([byte]$vk, 0, [EcComputer]::KEYUP, [UIntPtr]::Zero) }
     Emit @{ ok = $true }
   }
   'type' {

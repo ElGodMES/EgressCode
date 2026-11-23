@@ -91,6 +91,7 @@ import {
   readTeamDelegatedTaskContext,
   readTeamScratchpadNotes,
   readTeamScratchpad,
+  recordTeamCompletionReceipt,
   recordTeamDelegatedTaskContext,
   reserveTeamFiles,
   teamScratchpadScope,
@@ -3268,7 +3269,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.lengthOf(requests, 4);
 
           const worktreePrompt = requests[0]!.task;
-          assert.notInclude(worktreePrompt, "<preinjected_workspace_context");
+          assert.notInclude(worktreePrompt, "<preinjected_workspace_context root=");
           assert.deepEqual(requests[0]!.workspaceStrategy, {
             type: "worktree",
             baseRef: worktreeSha,
@@ -5240,7 +5241,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       runCount: 0,
       webhook: {
         path: "/hooks/scheduled-task/secret",
-        url: "https://t3.example/hooks/secret",
+        url: "https://ec.example/hooks/secret",
         hasSecret: false,
       },
       ...overrides,
@@ -5357,7 +5358,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           ),
           Effect.provide(service([hook], null, upserted)),
         );
-        assert.equal(created.webhookUrl, "https://t3.example/hooks/secret");
+        assert.equal(created.webhookUrl, "https://ec.example/hooks/secret");
         const converted = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
           Effect.flatMap((mcp) =>
             mcp.updateScheduledTask(supervisedClient, {
@@ -11484,7 +11485,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           NodeCrypto.layer,
-          ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-token-budget-" }).pipe(
+          ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-token-budget-" }).pipe(
             Layer.provide(NodeServices.layer),
           ),
           threadManagementLayer,
@@ -11722,7 +11723,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           NodeCrypto.layer,
-          ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-token-budget-invalid-" }).pipe(
+          ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-token-budget-invalid-" }).pipe(
             Layer.provide(NodeServices.layer),
           ),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -12183,6 +12184,413 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               instanceId: disabledInstanceId,
             });
           }).pipe(Effect.provide(layerTest));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "suppresses phantom dirty-checkout receipt files and handoff pointers for read-only inspector, planner, and review tasks",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-readonly-receipt-",
+          });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-readonly-receipt-state-" }),
+            ),
+          );
+          const parentThreadId = ThreadId.make("thread:mcp-readonly-receipt-parent");
+          const projectId = ProjectId.make("project:mcp-readonly-receipt");
+          const baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+          const headSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+          const tasksRef = yield* Ref.make(
+            new Map<
+              NodeId,
+              {
+                readonly id: NodeId;
+                readonly childThreadId: ThreadId;
+                readonly prompt: string;
+                readonly summary: string;
+                readonly editedFile?: string;
+                settled: boolean;
+              }
+            >(),
+          );
+          const dispatchedTasksRef = yield* Ref.make<Array<string>>([]);
+          const gitDiffCallsRef = yield* Ref.make<Array<string>>([]);
+
+          let nextChildOrdinal = 0;
+          const scope = makeResumeScope(parentThreadId, "readonly-receipt");
+
+          const buildChildProjection = (entry: {
+            readonly id: NodeId;
+            readonly childThreadId: ThreadId;
+            readonly editedFile?: string;
+            readonly settled: boolean;
+          }) =>
+            ({
+              thread: {
+                id: entry.childThreadId,
+                projectId,
+                title: "Read-only child",
+                worktreePath: workspaceRoot,
+                lineage: {
+                  rootThreadId: parentThreadId,
+                  parentThreadId,
+                  relationshipToParent: "subagent",
+                },
+                modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+              },
+              runs: [
+                {
+                  id: RunId.make(`run:${entry.id}`),
+                  ordinal: 1,
+                  delegatedTaskId: entry.id,
+                  status: entry.settled ? "completed" : "running",
+                  providerInstanceId: codexInstanceId,
+                  modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                  requestedAt: DateTime.makeUnsafe(100),
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: entry.settled ? DateTime.makeUnsafe(200) : null,
+                },
+              ],
+              contextTransfers: [],
+              messages: [],
+              subagents: [],
+              providerThreads: [],
+              providerTurns: [],
+              nodes: [],
+              runtimeRequests: [],
+              turnItems: [
+                {
+                  id: `turn-item:read-${entry.id}`,
+                  runId: RunId.make(`run:${entry.id}`),
+                  type: "dynamic_tool",
+                  status: "completed",
+                  toolName: "ec_ws_read",
+                  input: { path: "src/app.ts" },
+                },
+                ...(entry.editedFile === undefined
+                  ? []
+                  : [
+                      {
+                        id: `turn-item:edit-${entry.id}`,
+                        runId: RunId.make(`run:${entry.id}`),
+                        type: "file_change",
+                        status: "completed",
+                        path: entry.editedFile,
+                      },
+                    ]),
+              ],
+            }) as unknown as OrchestrationV2ThreadProjection;
+
+          const makeParent = (
+            entries: ReadonlyArray<{
+              readonly id: NodeId;
+              readonly childThreadId: ThreadId;
+              readonly prompt: string;
+              readonly summary: string;
+              readonly editedFile?: string;
+              readonly settled: boolean;
+            }>,
+          ) =>
+            ({
+              thread: {
+                id: parentThreadId,
+                projectId,
+                title: "Parent",
+                worktreePath: workspaceRoot,
+                lineage: {
+                  rootThreadId: parentThreadId,
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                },
+                modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+              },
+              runs: [
+                {
+                  id: parentRunId,
+                  ordinal: 1,
+                  status: "running",
+                  rootNodeId: parentNodeId,
+                  providerInstanceId: codexInstanceId,
+                  modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                },
+              ],
+              contextTransfers: [],
+              messages: [],
+              subagents: entries.map((entry) => ({
+                id: entry.id,
+                threadId: parentThreadId,
+                origin: "app_owned" as const,
+                childThreadId: entry.childThreadId,
+                providerInstanceId: codexInstanceId,
+                driver: "codex",
+                model: "gpt-5.4",
+                prompt: entry.prompt,
+                status: entry.settled ? ("completed" as const) : ("running" as const),
+                result: entry.settled ? entry.summary : null,
+                completionDelivery: entry.settled ? { state: "acknowledged" as const } : undefined,
+              })),
+              providerThreads: [],
+              providerTurns: [],
+              nodes: [],
+              runtimeRequests: [],
+              turnItems: [],
+            }) as unknown as OrchestrationV2ThreadProjection;
+
+          const getProjection = (threadId: ThreadId) =>
+            Ref.get(tasksRef).pipe(
+              Effect.map((tasks) => {
+                if (threadId === parentThreadId) {
+                  return makeParent([...tasks.values()]);
+                }
+                const match = [...tasks.values()].find((entry) => entry.childThreadId === threadId);
+                if (match === undefined) {
+                  throw new Error(`Unexpected threadId ${threadId}`);
+                }
+                return buildChildProjection(match);
+              }),
+            );
+
+          const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)(
+            {
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              listAppOwnedChildThreadIds: () => Effect.succeed([]),
+              getThreadShell: (threadId) =>
+                getProjection(threadId).pipe(
+                  Effect.map((proj) => ({ ...liveThreadShell(threadId), ...proj.thread })),
+                ),
+              getThreadProjection: getProjection,
+              getThreadRecords: (threadId) => getProjection(threadId),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    nextChildOrdinal += 1;
+                    const id = NodeId.make(`node:mcp-readonly-task-${nextChildOrdinal}`);
+                    const childThreadId = ThreadId.make(
+                      `thread:mcp-readonly-child-${nextChildOrdinal}`,
+                    );
+                    yield* Ref.update(dispatchedTasksRef, (list) => [...list, command.task]);
+                    yield* Ref.update(tasksRef, (map) => {
+                      const next = new Map(map);
+                      next.set(id, {
+                        id,
+                        childThreadId,
+                        prompt: command.task,
+                        summary: `Read-only findings #${nextChildOrdinal}`,
+                        settled: false,
+                      });
+                      return next;
+                    });
+                    return {
+                      sequence: nextChildOrdinal,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id,
+                              threadId: parentThreadId,
+                              origin: "app_owned",
+                              childThreadId,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              status: "running",
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            },
+          );
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            threadManagementLayer,
+            ServerSettings.layerTest({
+              agentRoleAssignments: {
+                inspector: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                planner: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                reviewer: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (requestedId) =>
+                Effect.succeed(
+                  requestedId === projectId
+                    ? Option.some({
+                        id: projectId,
+                        title: "Readonly Receipt Project",
+                        workspaceRoot,
+                      } as Project)
+                    : Option.none(),
+                ),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () => Effect.succeed({ commitSha: headSha }),
+              execute: (input) =>
+                Ref.update(gitDiffCallsRef, (calls) => [...calls, input.operation]).pipe(
+                  Effect.as({
+                    exitCode: 0,
+                    stdout: input.args.includes("--numstat")
+                      ? "12\t4\tdirty/uncommitted.ts\n"
+                      : input.args.includes("ls-files")
+                        ? "dirty/untracked.ts\n"
+                        : "",
+                    stderr: "",
+                  } as never),
+                ),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+            const settledTaskIds: Array<NodeId> = [];
+
+            for (const role of ["inspector", "planner", "review"] as const) {
+              const delegated = yield* service.delegateTask(scope, {
+                role,
+                recordToScratchpad: { heading: `${role} findings`, author: role },
+                task: `Inspect workspace for ${role}.`,
+                mode: "async",
+                clientRequestId: `req-readonly-${role}`,
+              });
+              yield* Ref.update(tasksRef, (map) => {
+                const next = new Map(map);
+                const existing = next.get(delegated.taskId)!;
+                next.set(delegated.taskId, { ...existing, settled: true });
+                return next;
+              });
+              const settled = yield* service.taskStatus(scope, delegated.taskId);
+              assert.equal(settled.status, "completed");
+              assert.isDefined(settled.receipt);
+              assert.deepEqual(settled.receipt?.files, []);
+              assert.equal(settled.receipt?.additions, 0);
+              assert.equal(settled.receipt?.deletions, 0);
+              settledTaskIds.push(delegated.taskId);
+            }
+            assert.deepEqual(yield* Ref.get(gitDiffCallsRef), []);
+
+            // Also seed a legacy persisted read-only receipt with phantom files to prove
+            // loadHandoffContext strips them before emitting <handoff_context>.
+            const inspectorTaskId = settledTaskIds[0]!;
+            yield* recordTeamCompletionReceipt(scratchpadScope, {
+              id: `rcpt_${inspectorTaskId}`,
+              taskId: inspectorTaskId,
+              childThreadId: ThreadId.make("thread:mcp-readonly-child-1"),
+              ownerRole: "inspector",
+              baseSha,
+              headSha,
+              root: workspaceRoot,
+              files: ["dirty/phantom-legacy.ts"],
+              additions: 99,
+              deletions: 12,
+              status: "passed",
+              checks: [],
+              completedAt: "2026-11-23T00:00:00.000Z",
+            });
+
+            yield* service.delegateTask(scope, {
+              role: "implementation",
+              handoffTaskIds: settledTaskIds,
+              task: "Implement based on read-only findings.",
+              mode: "async",
+              clientRequestId: "req-coder-with-readonly-handoffs",
+            });
+
+            const dispatchedPrompts = yield* Ref.get(dispatchedTasksRef);
+            const coderPrompt = dispatchedPrompts[dispatchedPrompts.length - 1]!;
+            assert.include(coderPrompt, "<handoff_context");
+            assert.notInclude(coderPrompt, "dirty/uncommitted.ts");
+            assert.notInclude(coderPrompt, "dirty/untracked.ts");
+            assert.notInclude(coderPrompt, "dirty/phantom-legacy.ts");
+            assert.notInclude(coderPrompt, "\n- files:");
+
+            // Conversely, if a read-only delegate actually emitted an edit turn item
+            // (e.g., file_change) and recorded receipt files, loadHandoffContext must
+            // keep those legitimate files instead of unconditionally stripping them.
+            const editedReviewer = yield* service.delegateTask(scope, {
+              role: "review",
+              recordToScratchpad: { heading: "review with edit", author: "reviewer" },
+              task: "Review and apply a tiny doc tweak.",
+              mode: "async",
+              clientRequestId: "req-readonly-review-with-edit",
+            });
+            yield* Ref.update(tasksRef, (map) => {
+              const next = new Map(map);
+              const existing = next.get(editedReviewer.taskId)!;
+              next.set(editedReviewer.taskId, {
+                ...existing,
+                editedFile: "apps/server/src/real-edit.ts",
+                settled: true,
+              });
+              return next;
+            });
+            const editedSettled = yield* service.taskStatus(scope, editedReviewer.taskId);
+            assert.equal(editedSettled.status, "completed");
+            const editedEntry = (yield* Ref.get(tasksRef)).get(editedReviewer.taskId)!;
+            yield* recordTeamCompletionReceipt(scratchpadScope, {
+              id: `rcpt_${editedReviewer.taskId}`,
+              taskId: editedReviewer.taskId,
+              childThreadId: editedEntry.childThreadId,
+              ownerRole: "reviewer",
+              baseSha,
+              headSha,
+              root: workspaceRoot,
+              files: ["apps/server/src/real-edit.ts"],
+              additions: 3,
+              deletions: 1,
+              status: "passed",
+              checks: [],
+              completedAt: "2026-11-23T00:00:01.000Z",
+            });
+
+            yield* service.delegateTask(scope, {
+              role: "implementation",
+              handoffTaskIds: [inspectorTaskId, editedReviewer.taskId],
+              task: "Continue after mixed read-only handoffs.",
+              mode: "async",
+              clientRequestId: "req-coder-with-mixed-readonly-handoffs",
+            });
+            const latestPrompts = yield* Ref.get(dispatchedTasksRef);
+            const mixedCoderPrompt = latestPrompts[latestPrompts.length - 1]!;
+            assert.include(mixedCoderPrompt, "<handoff_context");
+            assert.notInclude(mixedCoderPrompt, "dirty/phantom-legacy.ts");
+            assert.include(mixedCoderPrompt, "- files: apps/server/src/real-edit.ts");
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

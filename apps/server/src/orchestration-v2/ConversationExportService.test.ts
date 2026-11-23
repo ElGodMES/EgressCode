@@ -315,9 +315,9 @@ it.effect(
         executedModel: "executed-model",
         options: run.modelSelection.options,
         requestedAt: run.requestedAt,
-        startedAt: at,
+        startedAt: run.startedAt,
         completedAt: finished,
-        durationMs: 5_000,
+        durationMs: 7_000,
         tokenUsage,
         turnTokenUsage,
         restartContinuationOfRunId: "prior-run",
@@ -594,3 +594,268 @@ it.effect("includes the complete team workspace for a delegated child", () => {
     ),
   );
 });
+
+it.effect(
+  "deduplicates child transcript exports when multiple subagent entries share a childThreadId",
+  () => {
+    const childId = ThreadId.make("shared-child-thread");
+    const makeTask = (ordinal: number) => {
+      const subagentId = `shared-subagent-${ordinal}`;
+      const subagent = decodeSubagent({
+        id: subagentId,
+        threadId: rootId,
+        runId: null,
+        parentNodeId: "parent-node",
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: "codex",
+        providerInstanceId: "codex",
+        providerThreadId: null,
+        childThreadId: childId,
+        nativeTaskRef: null,
+        prompt: `Attempt ${ordinal}`,
+        title: "Shared worker",
+        model: "gpt-5.4",
+        status: ordinal === 1 ? "failed" : "completed",
+        result: ordinal === 1 ? "Rate limited" : "Completed cleanly",
+        startedAt: at,
+        completedAt: finished,
+        updatedAt: finished,
+      });
+      const item = decodeItem({
+        id: `shared-item-${ordinal}`,
+        threadId: rootId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal,
+        type: "subagent",
+        status: subagent.status,
+        title: subagent.title,
+        startedAt: at,
+        completedAt: finished,
+        updatedAt: finished,
+        subagentId,
+        origin: "app_owned",
+        driver: "codex",
+        providerInstanceId: "codex",
+        childThreadId: childId,
+        prompt: subagent.prompt,
+        result: subagent.result,
+      });
+      const row: OrchestrationV2ProjectedTurnItem = {
+        position: ordinal,
+        visibility: "local",
+        sourceThreadId: rootId,
+        sourceItemId: item.id,
+        item,
+      };
+      return { subagent, row };
+    };
+    const first = makeTask(1);
+    const second = makeTask(2);
+    const childMessageItem = decodeItem({
+      id: "child-msg-1",
+      threadId: childId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      type: "assistant_message",
+      messageId: "child-msg-1",
+      streaming: false,
+      status: "completed",
+      title: null,
+      startedAt: at,
+      completedAt: finished,
+      updatedAt: finished,
+      text: "Child transcript body",
+    });
+    const childMessageRow: OrchestrationV2ProjectedTurnItem = {
+      position: 1,
+      visibility: "local",
+      sourceThreadId: childId,
+      sourceItemId: childMessageItem.id,
+      item: childMessageItem,
+    };
+    return Effect.gen(function* () {
+      const service = yield* ConversationExport.ConversationExportService;
+      const data = yield* service.exportThread(rootId);
+      const firstItem = data.thread.turns[0]?.items[0];
+      const secondItem = data.thread.turns[1]?.items[0];
+      expect(firstItem?.type).toBe("subagent");
+      expect(secondItem?.type).toBe("subagent");
+      if (firstItem?.type !== "subagent" || secondItem?.type !== "subagent") {
+        throw new Error("Expected subagent items");
+      }
+      expect(firstItem.childExport?.status).toBe("exported");
+      expect(secondItem.childExport).toBeUndefined();
+      const json = formatConversationExportJson(data);
+      expect(json.split("Child transcript body").length - 1).toBe(1);
+    }).pipe(
+      Effect.provide(
+        exportLayer([
+          projection(rootId, {
+            subagents: [first.subagent, second.subagent],
+            visibleTurnItems: [first.row, second.row],
+          }),
+          projection(childId, {
+            visibleTurnItems: [childMessageRow],
+          }),
+        ]),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "reports per-turn startedAt and durationMs from run.startedAt or providerTurn.startedAt for ordinal >= 2 completed and failed turns",
+  () => {
+    const turn1WorkStart = DateTime.makeUnsafe("2026-03-04T05:00:00.000Z");
+    const run2Requested = DateTime.makeUnsafe("2026-03-04T05:05:00.000Z");
+    const run2Started = DateTime.makeUnsafe("2026-03-04T05:05:02.000Z");
+    const run2Completed = DateTime.makeUnsafe("2026-03-04T05:05:08.000Z");
+
+    const run3Requested = DateTime.makeUnsafe("2026-03-04T05:10:00.000Z");
+    const run3ProviderStarted = DateTime.makeUnsafe("2026-03-04T05:10:01.000Z");
+    const run3Completed = DateTime.makeUnsafe("2026-03-04T05:10:04.000Z");
+
+    const run4Requested = DateTime.makeUnsafe("2026-03-04T05:12:00.000Z");
+    const run4Completed = DateTime.makeUnsafe("2026-03-04T05:12:03.000Z");
+
+    const run2 = decodeRun({
+      id: "run-2",
+      threadId: rootId,
+      ordinal: 2,
+      providerInstanceId: "codex",
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      providerThreadId: "provider-thread",
+      userMessageId: "user-2",
+      rootNodeId: "node-2",
+      activeAttemptId: "attempt-2",
+      status: "completed",
+      requestedAt: run2Requested,
+      startedAt: run2Started,
+      workStartedAt: turn1WorkStart,
+      completedAt: run2Completed,
+      checkpointId: null,
+      contextHandoffId: null,
+    });
+    const run3 = decodeRun({
+      id: "run-3",
+      threadId: rootId,
+      ordinal: 3,
+      providerInstanceId: "codex",
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      providerThreadId: "provider-thread",
+      userMessageId: "user-3",
+      rootNodeId: "node-3",
+      activeAttemptId: "attempt-3",
+      status: "failed",
+      requestedAt: run3Requested,
+      startedAt: null,
+      workStartedAt: turn1WorkStart,
+      completedAt: run3Completed,
+      checkpointId: null,
+      contextHandoffId: null,
+    });
+    const run4 = decodeRun({
+      id: "run-4",
+      threadId: rootId,
+      ordinal: 4,
+      providerInstanceId: "codex",
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      providerThreadId: "provider-thread",
+      userMessageId: "user-4",
+      rootNodeId: "node-4",
+      activeAttemptId: null,
+      status: "failed",
+      requestedAt: run4Requested,
+      startedAt: null,
+      workStartedAt: turn1WorkStart,
+      completedAt: run4Completed,
+      checkpointId: null,
+      contextHandoffId: null,
+    });
+    const providerTurn3 = decodeProviderTurn({
+      id: "provider-turn-3",
+      providerThreadId: "provider-thread",
+      nodeId: "node-3",
+      runAttemptId: "attempt-3",
+      nativeTurnRef: null,
+      ordinal: 3,
+      status: "failed",
+      startedAt: run3ProviderStarted,
+      completedAt: run3Completed,
+    });
+    const makeRow = (ordinal: number, runId: string): OrchestrationV2ProjectedTurnItem => {
+      const item = decodeItem({
+        id: `item-${ordinal}`,
+        threadId: rootId,
+        runId,
+        nodeId: `node-${ordinal}`,
+        providerThreadId: "provider-thread",
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal,
+        type: "assistant_message",
+        messageId: `msg-${ordinal}`,
+        streaming: false,
+        status: "completed",
+        title: null,
+        startedAt: run2Started,
+        completedAt: run2Completed,
+        updatedAt: run2Completed,
+        text: `Turn ${ordinal}`,
+      });
+      return {
+        position: ordinal,
+        visibility: "local",
+        sourceThreadId: rootId,
+        sourceItemId: item.id,
+        item,
+      };
+    };
+
+    return Effect.gen(function* () {
+      const service = yield* ConversationExport.ConversationExportService;
+      const data = yield* service.exportThread(rootId);
+      expect(data.thread.turns).toHaveLength(3);
+      expect(data.thread.turns[0]).toMatchObject({
+        runId: run2.id,
+        startedAt: run2Started,
+        completedAt: run2Completed,
+        durationMs: 6_000,
+      });
+      expect(data.thread.turns[1]).toMatchObject({
+        runId: run3.id,
+        startedAt: run3ProviderStarted,
+        completedAt: run3Completed,
+        durationMs: 3_000,
+      });
+      expect(data.thread.turns[2]).toMatchObject({
+        runId: run4.id,
+        startedAt: run4Requested,
+        completedAt: run4Completed,
+        durationMs: 3_000,
+      });
+    }).pipe(
+      Effect.provide(
+        exportLayer([
+          projection(rootId, {
+            runs: [run2, run3, run4],
+            providerTurns: [providerTurn3],
+            visibleTurnItems: [makeRow(2, run2.id), makeRow(3, run3.id), makeRow(4, run4.id)],
+          }),
+        ]),
+      ),
+    );
+  },
+);

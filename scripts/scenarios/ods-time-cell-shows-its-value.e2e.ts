@@ -1,6 +1,6 @@
 import { expect } from "e2e";
 
-import { test, WEB } from "./t3.ts";
+import { test, WEB } from "./ec.ts";
 
 // A valid ODS whose only cell is typed time with no optional <text:p> display paragraph.
 const TIME_ONLY_ODS =
@@ -9,12 +9,12 @@ const TIME_ONLY_ODS =
 test(
   "An ODS time cell without a display paragraph shows its value",
   WEB,
-  async ({ t3, app, screen }) => {
-    const project = await t3.project("demo", {
+  async ({ ec, app, screen }) => {
+    const project = await ec.project("demo", {
       "shifts.ods": Buffer.from(TIME_ONLY_ODS, "base64"),
     });
-    const thread = await t3.thread({ project, title: "Shifts", messages: ["Start"] });
-    await t3.open(thread);
+    const thread = await ec.thread({ project, title: "Shifts", messages: ["Start"] });
+    await ec.open(thread);
 
     await screen.getByRole("button", "Toggle right panel").tap();
     await screen.getByRole("button", "Files F").tap();

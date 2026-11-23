@@ -1,15 +1,15 @@
-# T3 Connect Relay
+# EC Connect Relay
 
 > [!NOTE]
-> Sign in to T3 Connect from the app under Settings > Sharing & access.
+> Sign in to EC Connect from the app under Settings > Sharing & access.
 
-The relay is the hosted control plane for T3 Connect. It helps clients discover and connect to
+The relay is the hosted control plane for EC Connect. It helps clients discover and connect to
 remote environments, manages the cloud-side records needed for those connections, and delivers
 optional mobile notifications and Live Activities.
 
 The relay is intentionally not in the hot path for normal Egress Code traffic. After a client connects,
 regular API and WebSocket traffic goes directly between that client and the selected environment.
-See the [T3 Connect architecture note](../../docs/internals/t3-connect.md) for the larger system
+See the [EC Connect architecture note](../../docs/internals/ec-connect.md) for the larger system
 design.
 
 ## Responsibilities
@@ -160,9 +160,9 @@ The `production` GitHub environment must define these Actions secrets:
 - `CLERK_SECRET_KEY`
 - `APNS_PRIVATE_KEY`
 - `FCM_SERVICE_ACCOUNT` when Android push is enabled
-- `T3CHAT_LINK_SECRET`, optional, shared with T3 Chat's `ECCODE_LINK_SECRET`. Without it the
-  T3 Chat account link is off. Local and preview stages can set `T3CHAT_URL` to point
-  at another T3 Chat deployment; production uses `https://t3.chat`.
+- `ECCHAT_LINK_SECRET`, optional, shared with EC Chat's `ECCODE_LINK_SECRET`. Without it the
+  EC Chat account link is off. Local and preview stages can set `ECCHAT_URL` to point
+  at another EC Chat deployment; production uses `https://ec.chat`.
 
 The account-scoped repository credentials are consumed by Alchemy while provisioning relay stages; they
 are not bound into the relay Worker. The production deployment uses an Axiom personal access token,
@@ -172,6 +172,6 @@ and hosted web builds.
 
 See:
 
-- [T3 Connect setup](../../docs/operations/connect-setup.md) for Clerk keys, JWT templates, and sign-up restrictions.
+- [EC Connect setup](../../docs/operations/connect-setup.md) for Clerk keys, JWT templates, and sign-up restrictions.
 - [Relay Observability](../../docs/operations/relay-observability.md) for deployment tracing and diagnostics.
-- [T3 Connect architecture](../../docs/internals/t3-connect.md) for environment linking and trust boundaries.
+- [EC Connect architecture](../../docs/internals/ec-connect.md) for environment linking and trust boundaries.

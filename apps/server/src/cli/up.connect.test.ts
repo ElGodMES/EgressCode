@@ -15,7 +15,7 @@ import packageJson from "../../package.json" with { type: "json" };
 import * as BootService from "../cloud/bootService.ts";
 import { upCommand } from "./up.ts";
 
-// T3 Connect's flows run only in builds with its public config, and they call
+// EC Connect's flows run only in builds with its public config, and they call
 // the relay; this file swaps in the link and unlink steps.
 const events = vi.hoisted((): Array<string> => []);
 // The CLI link marker, kept in memory instead of the secret store.
@@ -58,7 +58,7 @@ vi.mock("./connect.ts", async (importOriginal) => {
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))(
-  "t3 up with T3 Connect",
+  "ec up with EC Connect",
   (it) => {
     it.effect.each([
       { label: "no link", prior: null, events: ["link", "restart", "unlink", "restart"] },
@@ -74,7 +74,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         link.desired = input.prior !== null;
         link.mode = input.prior ?? "managed";
         const fs = yield* FileSystem.FileSystem;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-up-connect-test-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-up-connect-test-" });
         yield* fs.writeFileString(`${baseDir}/service.env`, "ECCODE_LAN=false\n");
         const status = {
           supported: true,
@@ -133,7 +133,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         link.desired = false;
         link.mode = "managed";
         const fs = yield* FileSystem.FileSystem;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-up-connect-test-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-up-connect-test-" });
         vi.spyOn(BootService, "layer").mockReturnValue(
           Layer.succeed(
             BootService.BootService,
@@ -142,7 +142,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
                 supported: true,
                 installed: true,
                 current: false,
-                otherBaseDir: "/srv/t3",
+                otherBaseDir: "/srv/ec",
                 unitPath: "/home/me/.config/systemd/user/eccode.service",
                 logPath: "/home/me/.ec/userdata/logs/boot-service.log",
               }),

@@ -42,7 +42,7 @@ export function ChatGptSharingStatus({ provider }: { provider: ServerProvider | 
         className="min-h-11 justify-center"
         onPress={() => void Linking.openURL(CHATGPT_USAGE_URL).catch(() => undefined)}
       >
-        <Text className="text-xs font-t3-medium text-primary">
+        <Text className="text-xs font-ec-medium text-primary">
           <T>Manage usage</T>
         </Text>
       </Pressable>

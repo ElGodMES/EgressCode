@@ -13,6 +13,7 @@ import {
   normalizeAntigravitySessionUpdate,
   normalizeAntigravityToolCall,
   sanitizeAntigravityToolPayload,
+  makeAntigravityOutputFilter,
   makeAntigravityReadRepair,
 } from "./AntigravityProtocol.ts";
 import {
@@ -557,7 +558,7 @@ describe("Antigravity served reads", () => {
       },
     }).update;
 
-  it("credits a read T3 served before the agent announced it", () => {
+  it("credits a read EC served before the agent announced it", () => {
     const reads = makeAntigravityReadRepair();
     reads.attempted("/repo/a.ts", true);
     const announced = reads.repair({
@@ -621,5 +622,219 @@ describe("Antigravity served reads", () => {
       toolCallId: "call_current",
       status: "completed",
     });
+  });
+});
+
+describe("Antigravity assistant output sanitization", () => {
+  it("keeps normalizeAntigravitySessionUpdate pass-through for assistant text so makeAntigravityOutputFilter strips leading wrappers and full prompt echoes without corrupting mid-stream chunks", () => {
+    const wrappedChunk: EffectAcpSchema.SessionNotification = {
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: [
+            "<ec_code_instructions>",
+            "## Egress Code interaction mode: Default",
+            "</ec_code_instructions>",
+            "",
+            '<preinjected_workspace_context root="/repo">',
+            "### AGENTS.md",
+            "</preinjected_workspace_context>",
+            "",
+            '<handoff_context chars="12">',
+            "Prior notes.",
+            "</handoff_context>",
+            "",
+            "[[egresscode:planner:v1]]",
+            "",
+            "Here is the clean answer.",
+          ].join("\n"),
+        },
+      },
+    };
+    // transformSessionUpdate must not pre-strip assistant text before the stateful output filter.
+    expect(normalizeAntigravitySessionUpdate(wrappedChunk)).toEqual(wrappedChunk);
+
+    const filter = makeAntigravityOutputFilter();
+    filter.beginPrompt([]);
+    const wrapped = filter.process(normalizeAntigravitySessionUpdate(wrappedChunk));
+    expect(wrapped).toHaveLength(1);
+    expect(wrapped[0]?.update).toMatchObject({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Here is the clean answer." },
+    });
+
+    // Wrapper-only chunk is dropped cleanly instead of emitting an empty chunk.
+    filter.beginPrompt([]);
+    const wrapperOnly = filter.process(
+      normalizeAntigravitySessionUpdate({
+        sessionId: "session-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "<ec_code_instructions>\nInternal rules.\n</ec_code_instructions>",
+          },
+        },
+      }),
+    );
+    expect(wrapperOnly).toEqual([]);
+
+    // Full wrapper-bearing prompt echo arriving in a single chunk through transformSessionUpdate -> outputFilter
+    // is stripped completely (including trailing prompt text and following spurious cancel notice).
+    const delegatedPrompt =
+      '[[egresscode:planner:v1]]\n<preinjected_workspace_context root="/repo">\n# Rules\n</preinjected_workspace_context>\n\nInspect the leak.';
+    filter.beginPrompt([{ type: "text", text: delegatedPrompt }]);
+    const pipelineOut = [
+      ...filter.process(
+        normalizeAntigravitySessionUpdate({
+          sessionId: "session-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: delegatedPrompt },
+          },
+        }),
+      ),
+      ...filter.process(
+        normalizeAntigravitySessionUpdate({
+          sessionId: "session-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "\n\nThe request was cancelled by the client.\n\n" },
+          },
+        }),
+      ),
+      ...filter.process(
+        normalizeAntigravitySessionUpdate({
+          sessionId: "session-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Real answer." },
+          },
+        }),
+      ),
+      ...filter.flushPending(),
+    ];
+    expect(
+      pipelineOut
+        .flatMap((entry) =>
+          entry.update.sessionUpdate === "agent_message_chunk" &&
+          entry.update.content.type === "text"
+            ? [entry.update.content.text]
+            : [],
+        )
+        .join(""),
+    ).toBe("Real answer.");
+
+    // Mid-stream chunks starting with wrapper tags survive untouched after normal text has begun.
+    filter.beginPrompt([{ type: "text", text: "Explain the wrapper." }]);
+    const midStreamOut = [
+      ...filter.process(
+        normalizeAntigravitySessionUpdate({
+          sessionId: "session-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "The adapter wraps ACP prompts in " },
+          },
+        }),
+      ),
+      ...filter.process(
+        normalizeAntigravitySessionUpdate({
+          sessionId: "session-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "<ec_code_instructions>...</ec_code_instructions>.",
+            },
+          },
+        }),
+      ),
+      ...filter.flushPending(),
+    ];
+    expect(
+      midStreamOut
+        .flatMap((entry) =>
+          entry.update.sessionUpdate === "agent_message_chunk" &&
+          entry.update.content.type === "text"
+            ? [entry.update.content.text]
+            : [],
+        )
+        .join(""),
+    ).toBe("The adapter wraps ACP prompts in <ec_code_instructions>...</ec_code_instructions>.");
+  });
+
+  it("filters split wrapper/cancel prefixes across chunks and flushes benign prefixes on tool calls or prompt end", () => {
+    const chunk = (text: string): EffectAcpSchema.SessionNotification => ({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text },
+      },
+    });
+    const collectText = (notifications: ReadonlyArray<EffectAcpSchema.SessionNotification>) =>
+      notifications
+        .flatMap((entry) =>
+          entry.update.sessionUpdate === "agent_message_chunk" &&
+          entry.update.content.type === "text"
+            ? [entry.update.content.text]
+            : [],
+        )
+        .join("");
+
+    const filter = makeAntigravityOutputFilter();
+    filter.beginPrompt([
+      {
+        type: "text",
+        text: "<ec_code_instructions>\nRules.\n</ec_code_instructions>\n\n<user_request>\nCheck it.\n</user_request>",
+      },
+    ]);
+    const emitted1 = [
+      ...filter.process(chunk("<ec_code_")),
+      ...filter.process(chunk("instructions>\nRules.\n</ec_code_instructions>\n\n")),
+      ...filter.process(chunk("<user_request>\nCheck it.\n</user_request>\n\n")),
+      ...filter.process(chunk("The request was ")),
+      ...filter.process(chunk("cancelled by the client.\n\n")),
+      ...filter.process(chunk("Clean result.")),
+      ...filter.flushPending(),
+    ];
+    expect(collectText(emitted1)).toBe("Clean result.");
+
+    // A benign prefix like "The" is buffered only while it could match the cancel notice,
+    // and flushes cleanly ahead of a tool_call or on prompt end.
+    filter.beginPrompt([{ type: "text", text: "Say the word" }]);
+    expect(filter.process(chunk("The"))).toEqual([]);
+    const toolCall: EffectAcpSchema.SessionNotification = {
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-1",
+        title: "Read file",
+        status: "pending",
+      },
+    };
+    const emittedBeforeTool = filter.process(toolCall);
+    expect(emittedBeforeTool).toHaveLength(2);
+    expect(collectText(emittedBeforeTool)).toBe("The");
+    expect(emittedBeforeTool[1]).toEqual(toolCall);
+
+    // Mid-stream cancellation text after benign output started is preserved untouched.
+    const midStream = filter.process(chunk(" request was cancelled by the client."));
+    expect(collectText(midStream)).toBe(" request was cancelled by the client.");
+
+    // Prompt ending while only a benign prefix is buffered flushes that prefix.
+    filter.beginPrompt([{ type: "text", text: "Short" }]);
+    expect(filter.process(chunk("The"))).toEqual([]);
+    expect(collectText(filter.flushPending())).toBe("The");
+
+    // Real cancellation preserves the notice.
+    filter.beginPrompt([{ type: "text", text: "Long task" }]);
+    filter.markCancelled();
+    const realCancel = [
+      ...filter.process(chunk("The request was cancelled by the client.")),
+      ...filter.flushPending(),
+    ];
+    expect(collectText(realCancel)).toBe("The request was cancelled by the client.");
   });
 });

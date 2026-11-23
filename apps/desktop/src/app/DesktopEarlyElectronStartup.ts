@@ -55,19 +55,19 @@ function resolveEarlyDesktopSettingsPath(input: {
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
 }): string {
-  const t3Home = Option.fromUndefinedOr(input.env.ECCODE_HOME);
+  const ecHome = Option.fromUndefinedOr(input.env.ECCODE_HOME);
   const isDevelopment = isDevelopmentEnvironment(input.env);
   const baseDir = resolveDesktopBaseDir({
     homeDirectory: input.homeDirectory,
     isDevelopment,
     joinPath: input.joinPath,
-    t3Home,
+    ecHome,
   });
   const stateDir = resolveDesktopStateDir({
     baseDir,
     isDevelopment,
     joinPath: input.joinPath,
-    t3Home,
+    ecHome,
   });
   return input.joinPath(stateDir, "desktop-settings.json");
 }

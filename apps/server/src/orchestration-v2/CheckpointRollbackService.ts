@@ -106,7 +106,7 @@ export interface CheckpointRollbackServiceV2Shape {
 export class CheckpointRollbackServiceV2 extends Context.Service<
   CheckpointRollbackServiceV2,
   CheckpointRollbackServiceV2Shape
->()("t3/orchestration-v2/CheckpointRollbackService/CheckpointRollbackServiceV2") {}
+>()("ec/orchestration-v2/CheckpointRollbackService/CheckpointRollbackServiceV2") {}
 
 export const layer: Layer.Layer<
   CheckpointRollbackServiceV2,
@@ -266,7 +266,7 @@ export const layer: Layer.Layer<
                 Effect.gen(function* () {
                   const aside = yield* fileSystem.makeTempDirectory({
                     directory: path.dirname(worktreePath),
-                    prefix: ".t3-replaced-",
+                    prefix: ".ec-replaced-",
                   });
                   yield* fileSystem.rename(worktreePath, path.join(aside, "folder"));
                   return aside;

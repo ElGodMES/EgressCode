@@ -1,0 +1,4 @@
+interface:
+  display_name: "Test EC Mobile"
+  short_description: "Test iOS and Android in EC's Device panel"
+  default_prompt: "Use $test-ec-mobile to verify the affected native mobile flow through EC's Device panel and AgentDevice."

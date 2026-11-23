@@ -32,7 +32,7 @@ it.live("reports failure when the Windows cleanup shell cannot start", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-uninstall-shell-" });
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-uninstall-shell-" });
     const runtimeDir = path.join(baseDir, "runtime");
     yield* fs.makeDirectory(runtimeDir);
     vi.spyOn(BootService, "layer").mockReturnValue(
@@ -88,11 +88,11 @@ it.live("reports failure when the Windows cleanup shell cannot start", () =>
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NetService.layer))),
 );
 
-it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall command", (it) => {
+it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("ec uninstall command", (it) => {
   it.effect("names another home's service it leaves installed", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-uninstall-cli-test-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-uninstall-cli-test-" });
       const uninstalls: Array<true> = [];
       vi.spyOn(BootService, "layer").mockReturnValue(
         Layer.succeed(
@@ -139,25 +139,25 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
   );
 });
 
-it.layer(NodeServices.layer)("t3 uninstall launcher", (it) => {
+it.layer(NodeServices.layer)("ec uninstall launcher", (it) => {
   it.effect("claims only a launcher that points into this home's runtime tree", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       // macOS spells the temp folder /var but resolves it to /private/var.
       const root = yield* fs
-        .makeTempDirectoryScoped({ prefix: "t3-uninstall-" })
+        .makeTempDirectoryScoped({ prefix: "ec-uninstall-" })
         .pipe(Effect.flatMap(fs.realPath));
       const versionsDir = path.join(root, "runtime/versions");
-      const exe = path.join(versionsDir, "1.0.0/t3");
-      const otherExe = path.join(root, "other/runtime/versions/1.0.0/t3");
-      const copy = path.join(root, "copy/t3");
+      const exe = path.join(versionsDir, "1.0.0/ec");
+      const otherExe = path.join(root, "other/runtime/versions/1.0.0/ec");
+      const copy = path.join(root, "copy/ec");
       for (const file of [exe, otherExe, copy]) {
         yield* fs.makeDirectory(path.dirname(file), { recursive: true });
         yield* fs.writeFileString(file, "");
       }
-      const ours = path.join(root, "bin/t3");
-      const theirs = path.join(root, "other/bin/t3");
+      const ours = path.join(root, "bin/ec");
+      const theirs = path.join(root, "other/bin/ec");
       yield* fs.makeDirectory(path.dirname(ours), { recursive: true });
       yield* fs.makeDirectory(path.dirname(theirs), { recursive: true });
       yield* fs.symlink(exe, ours);
@@ -169,7 +169,7 @@ it.layer(NodeServices.layer)("t3 uninstall launcher", (it) => {
       assert.isUndefined(yield* findOwnedLauncher({ launchedAs: undefined, versionsDir }));
       // A script launcher execs by absolute path, so argv0 names the executable.
       const scriptDir = path.join(root, "script-bin");
-      const script = path.join(scriptDir, "t3");
+      const script = path.join(scriptDir, "ec");
       yield* fs.makeDirectory(scriptDir);
       yield* fs.writeFileString(script, posixLauncherScript(exe), { mode: 0o755 });
       assert.equal(
@@ -178,12 +178,12 @@ it.layer(NodeServices.layer)("t3 uninstall launcher", (it) => {
         ),
         script,
       );
-      const editedScript = path.join(scriptDir, "t3-edited");
+      const editedScript = path.join(scriptDir, "ec-edited");
       yield* fs.writeFileString(editedScript, `${posixLauncherScript(exe)}# mine\n`);
 
       // On Windows, only the shim exactly as written is ours; a user's wrapper stays.
       const shimDir = path.join(root, "win-bin");
-      const shim = path.join(shimDir, "t3.cmd");
+      const shim = path.join(shimDir, "ec.cmd");
       yield* fs.makeDirectory(shimDir);
       const windowsOwner = (contents: string) =>
         fs
@@ -198,13 +198,13 @@ it.layer(NodeServices.layer)("t3 uninstall launcher", (it) => {
 
       // npx can run another version than the installed one, so uninstall also reads the
       // recorded launchers: through a symlinked home, and dangling after a prune.
-      const throughAlias = path.join(root, "bin/t3-alias");
-      const pruned = path.join(root, "bin/t3-pruned");
+      const throughAlias = path.join(root, "bin/ec-alias");
+      const pruned = path.join(root, "bin/ec-pruned");
       yield* fs.symlink(root, path.join(root, "alias"));
-      yield* fs.symlink(path.join(root, "alias/runtime/versions/1.0.0/t3"), throughAlias);
-      yield* fs.symlink(path.join(versionsDir, "0.9.0/t3"), pruned);
+      yield* fs.symlink(path.join(root, "alias/runtime/versions/1.0.0/ec"), throughAlias);
+      yield* fs.symlink(path.join(versionsDir, "0.9.0/ec"), pruned);
       // Another program inside a version is not a launcher.
-      const sibling = path.join(root, "bin/t3-sibling");
+      const sibling = path.join(root, "bin/ec-sibling");
       yield* fs.symlink(path.join(versionsDir, "1.0.0/node"), sibling);
       yield* fs.writeFileString(
         path.join(root, "runtime/launchers"),
@@ -229,8 +229,8 @@ it.layer(NodeServices.layer)("t3 uninstall launcher", (it) => {
         ]);
       }
 
-      // On Windows only an unedited t3.cmd is ours; a hand-edited wrapper belongs to the user.
-      const cmd = path.join(root, "bin/t3.cmd");
+      // On Windows only an unedited ec.cmd is ours; a hand-edited wrapper belongs to the user.
+      const cmd = path.join(root, "bin/ec.cmd");
       const edited = path.join(root, "bin/edited.cmd");
       yield* fs.writeFileString(cmd, `@echo off\r\n"${exe}" %*`);
       yield* fs.writeFileString(edited, `@echo off\r\nset "ECCODE_HOME=D:\\other"\r\n"${exe}" %*`);
@@ -246,15 +246,15 @@ it.layer(NodeServices.layer)("t3 uninstall launcher", (it) => {
 });
 
 it.live.runIf(HostProcess.Platform.defaultValue() === "win32")(
-  "t3 uninstall has cmd.exe remove the runtime directory, preserving spaces and literal environment-variable syntax",
+  "ec uninstall has cmd.exe remove the runtime directory, preserving spaces and literal environment-variable syntax",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-uninstall-" });
-      const runtimeDir = path.join(root, "t3 home %COMSPEC% !COMSPEC! & data", "runtime");
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-uninstall-" });
+      const runtimeDir = path.join(root, "ec home %COMSPEC% !COMSPEC! & data", "runtime");
       yield* fs.makeDirectory(path.join(runtimeDir, "versions", "1.0.0"), { recursive: true });
-      yield* fs.writeFileString(path.join(runtimeDir, "versions", "1.0.0", "t3.exe"), "");
+      yield* fs.writeFileString(path.join(runtimeDir, "versions", "1.0.0", "ec.exe"), "");
 
       const child = spawnWindowsRemoval(
         yield* Config.String("ComSpec").pipe(Config.withDefault("cmd.exe")),

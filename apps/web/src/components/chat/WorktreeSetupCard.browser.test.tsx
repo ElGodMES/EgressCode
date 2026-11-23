@@ -12,7 +12,7 @@ function snapshot(overrides: Partial<WorktreeSetupSnapshot>): WorktreeSetupSnaps
     phase: "running",
     startedAt: "2026-10-26T12:00:00.000Z",
     endedAt: null,
-    branch: "t3/feature",
+    branch: "ec/feature",
     baseRef: "main",
     worktreePath: "/repo/.ec/worktrees/feature",
     setupScript: null,

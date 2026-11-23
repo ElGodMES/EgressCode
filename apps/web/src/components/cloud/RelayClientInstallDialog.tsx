@@ -70,8 +70,8 @@ export function RelayClientInstallDialog() {
           </DialogTitle>
           <DialogDescription>
             {isInstalling
-              ? "Egress Code is preparing this environment for secure access through T3 Connect."
-              : "Egress Code needs the relay client to make this environment available through T3 Connect."}
+              ? "Egress Code is preparing this environment for secure access through EC Connect."
+              : "Egress Code needs the relay client to make this environment available through EC Connect."}
           </DialogDescription>
         </DialogHeader>
         <DialogPanel scrollFade={false}>

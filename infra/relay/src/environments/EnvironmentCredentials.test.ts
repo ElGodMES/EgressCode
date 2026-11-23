@@ -11,7 +11,7 @@ import * as EnvironmentCredentials from "./EnvironmentCredentials.ts";
 describe("EnvironmentCredentials", () => {
   it.effect("does not retain credential tokens when lookup persistence fails", () => {
     const cause = new Error("database unavailable");
-    const token = "t3env_sensitive-credential-token";
+    const token = "ecenv_sensitive-credential-token";
     const whereConditions: Array<unknown> = [];
     const fakeDb = {
       select: () => ({
@@ -104,7 +104,7 @@ describe("EnvironmentCredentials", () => {
         });
         const [, credentialId, secret] = token.split("_");
 
-        expect(token).toMatch(/^t3env_[0-9a-f]{64}_[0-9a-f]{96}$/);
+        expect(token).toMatch(/^ecenv_[0-9a-f]{64}_[0-9a-f]{96}$/);
         expect(credentialId).toHaveLength(64);
         expect(secret).toHaveLength(96);
         expect(insertedValues).toHaveLength(1);

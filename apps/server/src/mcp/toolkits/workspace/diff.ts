@@ -11,10 +11,15 @@ import { formatCappedDiffResult, splitSourceLines } from "./format.ts";
 const DEFAULT_DIFF_MAX_LINES = 200;
 const MAX_DIFF_PATHS = 200;
 const GIT_DIFF_TIMEOUT_MS = 15_000;
+const MAX_UNTRACKED_DIFF_BYTES = 1_000_000;
+const BINARY_SNIFF_BYTES = 8_192;
+const MAX_STAT_BAR_CHARS = 40;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
 const CONTROL_OR_WHITESPACE_RE = /[\s\x00-\x1f\x7f]/;
 const INVALID_GIT_REF_STDERR_RE =
   /bad revision|unknown revision|ambiguous argument|not a valid object name|invalid object name|bad object/i;
+const GIT_STAT_SUMMARY_RE =
+  /^\s*(\d+)\s+files?\s+changed(?:,\s+(\d+)\s+insertions?\(\+\))?(?:,\s+(\d+)\s+deletions?\(-\))?\s*$/;
 
 const invalidRequest = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
@@ -174,6 +179,349 @@ const sanitizeDiffStdout = (
   };
 };
 
+const parseUntrackedPaths = (
+  rawStdout: string,
+  stdoutTruncated: boolean,
+): ReadonlyArray<string> => {
+  const source = stdoutTruncated
+    ? (() => {
+        const lastNul = rawStdout.lastIndexOf("\0");
+        return lastNul === -1 ? "" : rawStdout.slice(0, lastNul);
+      })()
+    : rawStdout;
+  if (source.length === 0) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const entry of source.split("\0")) {
+    if (entry.length === 0) continue;
+    const normalized = entry.replaceAll("\\", "/").replace(/^\.\//, "");
+    if (
+      normalized.length === 0 ||
+      normalized === ".git" ||
+      normalized.startsWith(".git/") ||
+      isAbsolutePath(normalized) ||
+      normalized.split("/").includes("..")
+    ) {
+      continue;
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
+};
+
+const decodeUtf8Checked = (
+  bytes: Uint8Array,
+): { readonly text: string; readonly invalidUtf8: boolean } => {
+  try {
+    return {
+      text: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      invalidUtf8: false,
+    };
+  } catch {
+    return {
+      text: new TextDecoder("utf-8", { fatal: false }).decode(bytes),
+      invalidUtf8: true,
+    };
+  }
+};
+
+const readBoundedFileBytes = Effect.fn("WorkspaceDiff.readBoundedFileBytes")(function* (
+  fileSystem: FileSystem.FileSystem,
+  absPath: string,
+  maxBytes: number,
+) {
+  const info = yield* fileSystem.stat(absPath).pipe(Effect.orElseSucceed(() => undefined));
+  if (info === undefined || info.type !== "File") {
+    return undefined;
+  }
+  const byteLength = Number(info.size);
+  if (byteLength === 0) {
+    return { bytes: new Uint8Array(0), byteLength: 0, truncated: false } as const;
+  }
+  if (byteLength <= maxBytes) {
+    const bytes = yield* fileSystem.readFile(absPath).pipe(Effect.orElseSucceed(() => undefined));
+    if (bytes === undefined) return undefined;
+    return { bytes, byteLength: bytes.byteLength, truncated: false } as const;
+  }
+  const limit = Math.max(0, maxBytes);
+  const bytes = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const file = yield* fileSystem.open(absPath, { flag: "r" });
+      const buffer = new Uint8Array(limit);
+      let offset = 0;
+      while (offset < limit) {
+        const read = Number(yield* file.read(buffer.subarray(offset)));
+        if (read <= 0) break;
+        offset += read;
+      }
+      return buffer.subarray(0, offset);
+    }),
+  ).pipe(Effect.orElseSucceed(() => undefined));
+  if (bytes === undefined) return undefined;
+  return { bytes, byteLength, truncated: true } as const;
+});
+
+const formatStatSummary = (files: number, insertions: number, deletions: number): string => {
+  const parts = [`${files} ${files === 1 ? "file" : "files"} changed`];
+  if (insertions > 0) {
+    parts.push(`${insertions} ${insertions === 1 ? "insertion" : "insertions"}(+)`);
+  }
+  if (deletions > 0) {
+    parts.push(`${deletions} ${deletions === 1 ? "deletion" : "deletions"}(-)`);
+  }
+  return ` ${parts.join(", ")}`;
+};
+
+const mergeStatLines = (
+  trackedLines: ReadonlyArray<string>,
+  untrackedStatRows: ReadonlyArray<string>,
+  untrackedFileCount: number,
+  untrackedInsertions: number,
+): ReadonlyArray<string> => {
+  if (untrackedFileCount === 0) return trackedLines;
+  if (trackedLines.length === 0) {
+    return [...untrackedStatRows, formatStatSummary(untrackedFileCount, untrackedInsertions, 0)];
+  }
+  const lastLine = trackedLines.at(-1)!;
+  const match = GIT_STAT_SUMMARY_RE.exec(lastLine);
+  if (match !== null) {
+    const trackedFiles = Number(match[1]);
+    const trackedInsertions = match[2] !== undefined ? Number(match[2]) : 0;
+    const trackedDeletions = match[3] !== undefined ? Number(match[3]) : 0;
+    return [
+      ...trackedLines.slice(0, -1),
+      ...untrackedStatRows,
+      formatStatSummary(
+        trackedFiles + untrackedFileCount,
+        trackedInsertions + untrackedInsertions,
+        trackedDeletions,
+      ),
+    ];
+  }
+  return [
+    ...trackedLines,
+    ...untrackedStatRows,
+    formatStatSummary(untrackedFileCount, untrackedInsertions, 0),
+  ];
+};
+
+const collectUntrackedDiff = Effect.fn("WorkspaceDiff.collectUntrackedDiff")(function* (input: {
+  readonly rootAbsolute: string;
+  readonly paths: ReadonlyArray<string>;
+  readonly statOnly: boolean;
+  readonly baseRef: string | undefined;
+  readonly trackedLines: ReadonlyArray<string>;
+}) {
+  const vcs = yield* VcsProcess.VcsProcess;
+  const lsFilesArgs = [
+    "-c",
+    "core.quotePath=false",
+    "--no-optional-locks",
+    "--literal-pathspecs",
+    "ls-files",
+    "-z",
+    "--others",
+    "--exclude-standard",
+    ...(input.paths.length > 0 ? ["--", ...input.paths] : []),
+  ];
+  const lsResult = yield* vcs
+    .run({
+      operation: "WorkspaceHandlers.diff.untracked",
+      command: "git",
+      args: lsFilesArgs,
+      cwd: input.rootAbsolute,
+      allowNonZeroExit: true,
+      timeoutMs: GIT_DIFF_TIMEOUT_MS,
+      outputMode: "truncate",
+      appendTruncationMarker: false,
+    })
+    .pipe(Effect.mapError((error) => ioFailure(`Failed to run git ls-files: ${error.message}`)));
+
+  if (lsResult.exitCode !== 0) {
+    const stderr = normalizeUtf8ProcessOutput(lsResult.stderr).trim();
+    return yield* ioFailure(
+      stderr.length > 0
+        ? `git ls-files failed (exit ${lsResult.exitCode}): ${stderr}`
+        : `git ls-files failed with exit code ${lsResult.exitCode}.`,
+    );
+  }
+
+  const untrackedPaths = parseUntrackedPaths(lsResult.stdout, lsResult.stdoutTruncated);
+  let processTruncated = lsResult.stdoutTruncated;
+  let invalidUtf8 = lsResult.stdoutInvalidUtf8 === true;
+  if (untrackedPaths.length === 0) {
+    return {
+      lines: [] as ReadonlyArray<string>,
+      statRows: [] as ReadonlyArray<string>,
+      fileCount: 0,
+      insertions: 0,
+      processTruncated,
+      invalidUtf8,
+    };
+  }
+
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const realRoot = yield* fileSystem
+    .realPath(input.rootAbsolute)
+    .pipe(Effect.orElseSucceed(() => input.rootAbsolute));
+
+  let baseRefTrackedPaths: ReadonlySet<string> | undefined;
+  let baseRefNameOnlyTruncated = false;
+  if (input.baseRef !== undefined) {
+    const nameOnlyResult = yield* vcs
+      .run({
+        operation: "WorkspaceHandlers.diff.baseRefNames",
+        command: "git",
+        args: [
+          "-c",
+          "core.quotePath=false",
+          "--no-optional-locks",
+          "--literal-pathspecs",
+          "diff",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--name-only",
+          "-z",
+          input.baseRef,
+          "--",
+          ...input.paths,
+        ],
+        cwd: input.rootAbsolute,
+        allowNonZeroExit: true,
+        timeoutMs: GIT_DIFF_TIMEOUT_MS,
+        outputMode: "truncate",
+        appendTruncationMarker: false,
+      })
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (nameOnlyResult !== undefined && nameOnlyResult.exitCode === 0) {
+      baseRefTrackedPaths = new Set(
+        parseUntrackedPaths(nameOnlyResult.stdout, nameOnlyResult.stdoutTruncated),
+      );
+      baseRefNameOnlyTruncated = nameOnlyResult.stdoutTruncated;
+    }
+  }
+
+  const lines: string[] = [];
+  const statRows: string[] = [];
+  let fileCount = 0;
+  let insertions = 0;
+  let emittedBytes = 0;
+
+  for (const relPath of untrackedPaths) {
+    if (input.baseRef !== undefined) {
+      if (baseRefTrackedPaths?.has(relPath)) {
+        continue;
+      }
+      if (baseRefTrackedPaths === undefined || baseRefNameOnlyTruncated) {
+        if (
+          !input.statOnly &&
+          input.trackedLines.includes(`diff --git a/${relPath} b/${relPath}`)
+        ) {
+          continue;
+        }
+        if (
+          input.statOnly &&
+          input.trackedLines.some(
+            (row) => row.trimStart().startsWith(`${relPath} `) && row.includes("|"),
+          )
+        ) {
+          continue;
+        }
+      }
+    }
+
+    const absPath = path.resolve(realRoot, relPath);
+    if (!isPathInsideRoot(realRoot, absPath, path)) continue;
+    const realTarget = yield* fileSystem
+      .realPath(absPath)
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (realTarget === undefined || !isPathInsideRoot(realRoot, realTarget, path)) continue;
+
+    if (input.statOnly) {
+      const readLimit = MAX_UNTRACKED_DIFF_BYTES;
+      const read = yield* readBoundedFileBytes(fileSystem, absPath, readLimit);
+      if (read === undefined) continue;
+      fileCount += 1;
+      const sniff = read.bytes.subarray(0, Math.min(read.bytes.byteLength, BINARY_SNIFF_BYTES));
+      if (sniff.includes(0) || read.bytes.includes(0)) {
+        statRows.push(` ${relPath} | Bin 0 -> ${read.byteLength} bytes`);
+        continue;
+      }
+      if (read.byteLength === 0) {
+        statRows.push(` ${relPath} | 0`);
+        continue;
+      }
+      const decoded = decodeUtf8Checked(read.bytes);
+      if (decoded.invalidUtf8) invalidUtf8 = true;
+      if (read.truncated) processTruncated = true;
+      const fileLines = splitSourceLines(decoded.text);
+      insertions += fileLines.length;
+      if (fileLines.length === 0) {
+        statRows.push(` ${relPath} | 0`);
+      } else {
+        const bar = "+".repeat(Math.min(fileLines.length, MAX_STAT_BAR_CHARS));
+        statRows.push(` ${relPath} | ${fileLines.length} ${bar}`);
+      }
+      continue;
+    }
+
+    const remainingBytes = MAX_UNTRACKED_DIFF_BYTES - emittedBytes;
+    if (remainingBytes <= 0) {
+      processTruncated = true;
+      break;
+    }
+    const read = yield* readBoundedFileBytes(fileSystem, absPath, remainingBytes);
+    if (read === undefined) continue;
+    fileCount += 1;
+
+    const pushLine = (line: string) => {
+      lines.push(line);
+      emittedBytes += Buffer.byteLength(line, "utf8") + 1;
+    };
+
+    if (read.bytes.includes(0)) {
+      pushLine(`diff --git a/${relPath} b/${relPath}`);
+      pushLine("new file mode 100644");
+      pushLine(`Binary files /dev/null and b/${relPath} differ`);
+      continue;
+    }
+    if (read.byteLength === 0) {
+      pushLine(`diff --git a/${relPath} b/${relPath}`);
+      pushLine("new file mode 100644");
+      continue;
+    }
+    const decoded = decodeUtf8Checked(read.bytes);
+    if (decoded.invalidUtf8) invalidUtf8 = true;
+    const fileLines = splitSourceLines(decoded.text);
+    pushLine(`diff --git a/${relPath} b/${relPath}`);
+    pushLine("new file mode 100644");
+    if (fileLines.length === 0) continue;
+    pushLine("--- /dev/null");
+    pushLine(`+++ b/${relPath}`);
+    pushLine(`@@ -0,0 +1,${fileLines.length} @@`);
+    for (const fileLine of fileLines) {
+      pushLine(`+${fileLine}`);
+    }
+    if (read.truncated) {
+      processTruncated = true;
+      break;
+    }
+  }
+
+  return {
+    lines,
+    statRows,
+    fileCount,
+    insertions,
+    processTruncated,
+    invalidUtf8,
+  };
+});
+
 export const runWorkspaceDiff = Effect.fn("WorkspaceDiff.runWorkspaceDiff")(function* (
   input: RunWorkspaceDiffInput,
 ) {
@@ -251,11 +599,33 @@ export const runWorkspaceDiff = Effect.fn("WorkspaceDiff.runWorkspaceDiff")(func
     );
   }
 
-  const { lines: allLines, invalidUtf8 } = sanitizeDiffStdout(
+  const { lines: trackedLines, invalidUtf8: trackedInvalidUtf8 } = sanitizeDiffStdout(
     result.stdout,
     result.stdoutTruncated,
     result.stdoutInvalidUtf8 === true,
   );
+
+  let allLines: ReadonlyArray<string> = trackedLines;
+  let processTruncated = result.stdoutTruncated;
+  let invalidUtf8 = trackedInvalidUtf8;
+
+  if (!staged && !result.stdoutTruncated) {
+    const untracked = yield* collectUntrackedDiff({
+      rootAbsolute: input.rootAbsolute,
+      paths,
+      statOnly,
+      baseRef,
+      trackedLines,
+    });
+    processTruncated = processTruncated || untracked.processTruncated;
+    invalidUtf8 = invalidUtf8 || untracked.invalidUtf8;
+    allLines = statOnly
+      ? mergeStatLines(trackedLines, untracked.statRows, untracked.fileCount, untracked.insertions)
+      : untracked.lines.length > 0
+        ? [...trackedLines, ...untracked.lines]
+        : trackedLines;
+  }
+
   const pageLines = allLines.slice(offset, offset + maxLines);
   return formatCappedDiffResult(
     {
@@ -264,7 +634,7 @@ export const runWorkspaceDiff = Effect.fn("WorkspaceDiff.runWorkspaceDiff")(func
       lines: pageLines,
       offset,
       totalLines: allLines.length,
-      processTruncated: result.stdoutTruncated,
+      processTruncated,
       invalidUtf8,
     },
     input.inlineCapBytes,

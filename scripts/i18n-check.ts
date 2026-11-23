@@ -8,9 +8,14 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 // Desktop only depends on gt-i18n, so the gt CLI hides `generate` there; its script adds it back.
+const GT_GENERATE: readonly [string, ...string[]] = [
+  process.execPath,
+  NodePath.join("node_modules", "gt", "bin", "main.js"),
+  "generate",
+];
 const GENERATE: Record<string, readonly [string, ...string[]]> = {
-  "apps/web": ["node_modules/.bin/gt", "generate"],
-  "apps/mobile": ["node_modules/.bin/gt", "generate"],
+  "apps/web": GT_GENERATE,
+  "apps/mobile": GT_GENERATE,
   "apps/desktop": [process.execPath, "scripts/i18n-generate.mjs"],
 };
 const APPS = Object.keys(GENERATE);
@@ -36,7 +41,11 @@ for (const [app, [command, ...args]] of Object.entries(GENERATE)) {
     const tmpConfig = NodePath.join(tmp, "gt.config.json");
     NodeFS.writeFileSync(
       tmpConfig,
-      JSON.stringify({ ...config, locales: [], files: { gt: { output: `${tmp}/[locale].json` } } }),
+      JSON.stringify({
+        ...config,
+        locales: [],
+        files: { gt: { output: NodePath.join(tmp, "[locale].json") } },
+      }),
     );
     const gt = NodeChildProcess.spawnSync(command, [...args, "--config", tmpConfig], {
       cwd: appDir,

@@ -61,7 +61,7 @@ import { requestUrl } from "../requestUrl.ts";
 
 const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
 export const INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT = "administrative-bootstrap";
-/** Sessions and pairing links T3 Connect minted for a device signed in to the linked account. */
+/** Sessions and pairing links EC Connect minted for a device signed in to the linked account. */
 export const CLOUD_CONNECT_SUBJECT = "cloud-connect";
 
 export interface IssuedPairingLink {
@@ -358,7 +358,7 @@ export class ServerAuthConnectDevicesError extends Schema.TaggedError<ServerAuth
   },
 ) {
   override get message(): string {
-    return "Failed to update T3 Connect devices.";
+    return "Failed to update EC Connect devices.";
   }
 }
 
@@ -457,13 +457,13 @@ export const serverAuthInvalidRequestReason = (
 ): "invalid_scope" | "scope_not_granted" =>
   error._tag === "ServerAuthInvalidScopeError" ? "invalid_scope" : "scope_not_granted";
 
-/** The credential is fine, but the host has not approved this T3 Connect device yet. */
+/** The credential is fine, but the host has not approved this EC Connect device yet. */
 export class ServerAuthConnectApprovalPendingError extends Schema.TaggedError<ServerAuthConnectApprovalPendingError>()(
   "ServerAuthConnectApprovalPendingError",
   {},
 ) {
   override get message(): string {
-    return "This T3 Connect device is waiting for approval.";
+    return "This EC Connect device is waiting for approval.";
   }
 }
 
@@ -545,7 +545,7 @@ export class EnvironmentAuth extends Context.Service<
       ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
     >;
     /**
-     * The one-time credential T3 Connect hands a device. With approval required, an untrusted
+     * The one-time credential EC Connect hands a device. With approval required, an untrusted
      * device key gets one that waits for approval, and keeps it across retries.
      */
     readonly issueConnectCredential: (input: {
@@ -654,7 +654,7 @@ export class EnvironmentAuth extends Context.Service<
       ServerAuthMcpApprovalCodeError | ServerAuthInternalError
     >;
   }
->()("t3/auth/EnvironmentAuth") {}
+>()("ec/auth/EnvironmentAuth") {}
 
 type BootstrapExchangeResult = {
   readonly response: AuthBrowserSessionResult;
@@ -1016,7 +1016,7 @@ export const make = Effect.gen(function* () {
       readonly requestedScopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly requiredScopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly allowedSubject?: string;
-      /** Shown to approvers when the credential waits on T3 Connect device approval. */
+      /** Shown to approvers when the credential waits on EC Connect device approval. */
       readonly requestMetadata?: AuthClientMetadata;
     },
   ): Effect.Effect<
@@ -1063,7 +1063,7 @@ export const make = Effect.gen(function* () {
     );
   };
 
-  // T3 Connect credential issuance, DPoP exchanges and device revocation take turns. Two mints
+  // EC Connect credential issuance, DPoP exchanges and device revocation take turns. Two mints
   // at once would open two requests with one code, and a revoke landing between an exchange
   // spending its credential and trusting the key would be undone by that exchange.
   const connectTrustLock = yield* Semaphore.make(1);
@@ -1112,7 +1112,7 @@ export const make = Effect.gen(function* () {
         requestMetadata,
         ...(requestedScopes !== undefined ? { requestedScopes } : {}),
       }).pipe(
-        // Every T3 Connect key that gets in is remembered, so turning approval on later
+        // Every EC Connect key that gets in is remembered, so turning approval on later
         // keeps the devices already in use and lists them for review.
         Effect.tap((grant) =>
           grant.subject === CLOUD_CONNECT_SUBJECT && input?.proofKeyThumbprint
@@ -1130,7 +1130,7 @@ export const make = Effect.gen(function* () {
             if (grantedScopes.length === 0) {
               return yield* new ServerAuthScopeNotGrantedError({});
             }
-            // Only plain pairing links renew. T3 Connect, CLI, desktop and peer sessions keep
+            // Only plain pairing links renew. EC Connect, CLI, desktop and peer sessions keep
             // their own lifetimes, so unlinking Connect or rotating a credential still cuts off.
             const renewable =
               input?.proofKeyThumbprint !== undefined &&
@@ -1278,7 +1278,7 @@ export const make = Effect.gen(function* () {
       subject: CLOUD_CONNECT_SUBJECT,
       // Long enough for someone to notice the request and approve it.
       ttl: mustWait ? Duration.minutes(10) : Duration.minutes(2),
-      label: "T3 Connect",
+      label: "EC Connect",
       proofKeyThumbprint,
       ...(mustWait ? { requiresConnectApproval: true } : {}),
     });
@@ -1460,7 +1460,7 @@ export const make = Effect.gen(function* () {
     const proofKeyThumbprint = yield* sessions
       .proofKeyThumbprintOf(targetSessionId)
       .pipe(Effect.mapError((cause) => new ServerAuthSessionRevocationError({ cause })));
-    // A T3 Connect device would otherwise mint itself a new session right away.
+    // A EC Connect device would otherwise mint itself a new session right away.
     if (Option.isSome(proofKeyThumbprint)) {
       const currentProofKey = yield* sessions
         .proofKeyThumbprintOf(currentSessionId)

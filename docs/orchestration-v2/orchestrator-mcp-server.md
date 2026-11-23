@@ -2,21 +2,21 @@
 
 ## Purpose
 
-T3 exposes V2 orchestration through its app-owned MCP endpoint. A provider
+Egress Code exposes V2 orchestration through its app-owned MCP endpoint. A provider
 agent can use this endpoint to:
 
 - create an app-owned sub-agent on any supported provider instance;
 - wait for or poll the sub-agent's durable result;
 - cancel an active delegated task; and
-- create one or more ordinary top-level T3 threads;
+- create one or more ordinary top-level EC threads;
 - list a project's threads and incrementally read any thread;
 - rename threads, regenerate titles, and link or unlink pull requests;
 - send or steer follow-up messages;
 - wait for or interrupt ordinary thread runs; and
 - schedule recurring work that runs without an active turn.
 
-These are T3 orchestration operations, not provider-native sub-agent APIs.
-Delegated tasks always create a T3 child thread and run. The child receives
+These are EC orchestration operations, not provider-native sub-agent APIs.
+Delegated tasks always create a EC child thread and run. The child receives
 only the supplied task prompt, plus an optional role instruction supplied in
 the same tool call. Parent conversation history is not copied into the child.
 
@@ -41,8 +41,8 @@ preview toolkit and the orchestration toolkit.
 Before `ProviderSessionManager` opens a new V2 provider session, it asks
 `McpSessionRegistry` for a credential scoped to:
 
-- the T3 environment;
-- the parent T3 thread;
+- the Egress Code environment;
+- the parent EC thread;
 - the concrete provider instance; and
 - the provider session.
 
@@ -59,7 +59,7 @@ check the `orchestration` capability before reading or mutating state.
 
 ### Codex V2
 
-Codex gets T3's MCP server in each thread's `thread/start`, `thread/resume`,
+Codex gets Egress Code's MCP server in each thread's `thread/start`, `thread/resume`,
 and `thread/fork` config, with the provider-session token in an
 `Authorization` header. The same server is registered twice:
 
@@ -71,7 +71,7 @@ Code Mode yields a script after about 30 seconds, so the model polls a blocking
 `ec_thread_wait` or `delegate_task` with `mode: "wait"`, resending its context
 on each poll. The second entry makes both direct tool calls, like Codex's own
 wait tools. Codex reports calls as `<server>.<tool>`, so
-`packages/shared/src/t3McpToolPresentation.ts` must resolve both server names.
+`packages/shared/src/ecMcpToolPresentation.ts` must resolve both server names.
 Tool display and pending-work detection depend on it.
 
 ### Claude Agent SDK V2
@@ -91,7 +91,7 @@ Claude receives an HTTP MCP server in its query options:
   },
   allowedTools: [
     // existing allowed tools
-    "mcp__t3-code__*",
+    "mcp__eccode__*",
   ],
 }
 ```
@@ -152,21 +152,21 @@ provider-specific extensions; those remain in flavors such as Grok.
 
 ### Pi V2
 
-T3 keeps a provider-session HTTP bridge even when Pi supports native MCP.
+Egress Code keeps a provider-session HTTP bridge even when Pi supports native MCP.
 `mcp.json` entries override native registrations, and native MCP's default
-60-second request timeout can interrupt long-running T3 tools. The bridge owns
+60-second request timeout can interrupt long-running EC tools. The bridge owns
 the injected endpoint and credential and forwards Pi's cancellation signal.
 
-When a provider session credential exists, the adapter writes a T3-owned
+When a provider session credential exists, the adapter writes a EC-owned
 extension into the server cache and spawns
-`pi --mode rpc --extension <cache>/pi-t3-mcp-extension.ts` with:
+`pi --mode rpc --extension <cache>/pi-ec-mcp-extension.ts` with:
 
 ```text
 EC_MCP_URL=http://127.0.0.1:<port>/mcp
 EC_MCP_BEARER_TOKEN=<provider-session-token>
 ```
 
-The extension preserves public names under `mcp__t3-code__` for saved loadouts
+The extension preserves public names under `mcp__eccode__` for saved loadouts
 and tool selectors. Modern Pi also receives hidden `mcp__ec_code__` aliases,
 which reserve the normalized namespace against configured MCP servers without
 adding declarations or search results. On Pi 0.99+,
@@ -175,12 +175,12 @@ available; optional tools are discovered through Pi's builtin `tool_search`.
 On older Pi or without builtin search, all tools remain directly available.
 The bridge calls the original MCP tool name over HTTP. Follow-up requests send
 `mcp-protocol-version: 2025-06-18`; Effect's MCP transport returns 400
-without it. The first turn of a session also receives the shared T3
+without it. The first turn of a session also receives the shared Egress Code
 orchestration instructions.
 
-Pi keeps ownership of native extension discovery. T3 does not replace Pi's
+Pi keeps ownership of native extension discovery. Egress Code does not replace Pi's
 `subagent` tool or reproduce Pi's package and project-trust loader. Durable
-delegation goes through the namespaced T3 MCP `delegate_task` tool and the
+delegation goes through the namespaced EC MCP `delegate_task` tool and the
 shared orchestration child-thread lifecycle. When Pi's example `subagent`
 extension is installed, the adapter observes its documented `details.results`
 shape and projects task cards with no child thread id. Unknown result shapes
@@ -229,7 +229,7 @@ any catalog model.
 
 ### `delegate_task`
 
-Creates a T3-owned child thread and immediately dispatches the supplied task
+Creates a EC-owned child thread and immediately dispatches the supplied task
 prompt.
 
 The [shared contract](../../packages/contracts/src/orchestratorMcp.ts) is authoritative for
@@ -324,7 +324,7 @@ optional cancellation reason.
 
 ### `create_threads`
 
-Creates between one and twenty ordinary top-level T3 threads:
+Creates between one and twenty ordinary top-level EC threads:
 
 ```ts
 import type { OrchestratorMcpCreateThreadsInput as CreateThreadsInput } from "@egresscode/contracts";
@@ -369,7 +369,7 @@ the environment by thread ID. A deleted thread returns `thread_not_found`. The
 default `messages` view returns user messages, assistant
 messages, and proposed plans. The `activity` view also returns summarized tool,
 reasoning, checkpoint, handoff, and runtime-request items. Large item text is
-bounded and reports whether it was truncated. An agent in a T3 thread that
+bounded and reports whether it was truncated. An agent in a EC thread that
 reads without a cursor gets the newest items, and `beforePosition=earlierPosition`
 reads older ones. Client callers (the CLI, linked environments, outside MCP
 clients) start at the oldest item instead, because the CLI and linked
@@ -387,15 +387,15 @@ Actor and ingress are separate so agent-authored user-role messages remain
 distinguishable from human-authored messages.
 
 Agents mention another thread by the `link` its result carries,
-`<t3-thread://v2/<environmentId>/<threadId>>`, so they never format an id or
+`<ec-thread://v2/<environmentId>/<threadId>>`, so they never format an id or
 write a title, which goes stale when the user renames the thread. The
 environment that owns the thread builds the link, so forwarded results and tasks
 delegated to a linked environment name that environment. Clients open only that
 environment's thread and show its current title; a link to a thread they do not
-know renders as a label that opens nothing. Older `t3-thread://v1/<threadId>`
+know renders as a label that opens nothing. Older `ec-thread://v1/<threadId>`
 links name no environment: clients resolve them in the message's environment,
 then by a unique match in another enabled environment. An outside OAuth client,
-one that is not a linked environment, cannot render `t3-thread://` links, so it
+one that is not a linked environment, cannot render `ec-thread://` links, so it
 gets the link Copy thread copies, `https://github.com/ElGodMES/EgressCode/threads/<environmentId>/<threadId>`
 on the server's `ECCODE_HOSTED_APP_URL`, for threads in this environment. The
 hosted app offers the desktop app, the mobile app, or itself.

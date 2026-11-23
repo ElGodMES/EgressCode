@@ -172,7 +172,7 @@ pub fn destination(windows: Vec<Window>, pid: u32, title: &str) -> Result<Option
 }
 
 pub fn activate(pid: u32, title: &str) -> Result<()> {
-    // Subscribe before looking up a newly mapped T3 window, so no map/title event is missed.
+    // Subscribe before looking up a newly mapped EC window, so no map/title event is missed.
     let socket = UnixStream::connect(session_directory()?.join(".socket2.sock"))?;
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut events = BufReader::new(socket);
@@ -222,7 +222,7 @@ mod tests {
             address: "0x123456789abcdef".into(),
             pid,
             title: title.into(),
-            class: "t3".into(),
+            class: "ec".into(),
             at: [-1920, 20],
             size: [1000, 800],
             mapped: true,
@@ -236,18 +236,18 @@ mod tests {
     #[test]
     fn destination_requires_unique_process_and_title() {
         assert!(
-            destination(vec![window(2, "T3")], 1, "T3")
+            destination(vec![window(2, "EC")], 1, "EC")
                 .unwrap()
                 .is_none()
         );
         assert!(
-            destination(vec![window(1, "other")], 1, "T3")
+            destination(vec![window(1, "other")], 1, "EC")
                 .unwrap()
                 .is_none()
         );
-        assert!(destination(vec![window(1, "T3"), window(1, "T3")], 1, "T3").is_err());
+        assert!(destination(vec![window(1, "EC"), window(1, "EC")], 1, "EC").is_err());
         assert!(
-            destination(vec![window(2, "T3"), window(1, "T3")], 1, "T3")
+            destination(vec![window(2, "EC"), window(1, "EC")], 1, "EC")
                 .unwrap()
                 .is_some()
         );
@@ -263,7 +263,7 @@ mod tests {
             next_event(&mut events, deadline).unwrap_err().to_string(),
             "Egress Code did not become visible."
         );
-        hyprland.write_all(b"openwindow>>1,1,t3,Egress Code\n").unwrap();
+        hyprland.write_all(b"openwindow>>1,1,ec,Egress Code\n").unwrap();
         assert!(next_event(&mut events, deadline).is_ok());
         drop(hyprland);
         assert_eq!(

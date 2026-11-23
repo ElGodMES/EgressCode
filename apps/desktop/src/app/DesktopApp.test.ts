@@ -323,11 +323,11 @@ it.effect.each([false, true])(
     }).pipe(Effect.provide(DesktopShutdown.layer)),
 );
 
-it.effect("points a stale t3 launcher at the updated AppImage with Local environment off", () =>
+it.effect("points a stale ec launcher at the updated AppImage with Local environment off", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-desktop-app-" });
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-desktop-app-" });
     const launcher = DesktopCliShim.launcherPath({
       path,
       baseDir,
@@ -341,7 +341,7 @@ it.effect("points a stale t3 launcher at the updated AppImage with Local environ
       DesktopCliShim.renderCliShim({
         target: { kind: "appimage", appImage: removedAppImage, executableName: "eccode" },
         shimPath: launcher,
-        t3Home: baseDir,
+        ecHome: baseDir,
       }),
     );
     yield* fs.writeFileString(updatedAppImage, "", { mode: 0o755 });
@@ -368,7 +368,7 @@ it.effect("points a stale t3 launcher at the updated AppImage with Local environ
     assert.include(
       content,
       `app='${updatedAppImage}'`,
-      "startup left the t3 launcher pointing at the removed AppImage",
+      "startup left the ec launcher pointing at the removed AppImage",
     );
   }).pipe(Effect.provide(Layer.mergeAll(DesktopShutdown.layer, NodeServices.layer))),
 );

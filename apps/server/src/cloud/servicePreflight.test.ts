@@ -30,9 +30,9 @@ it.each([1])("blocks legacy launcher protocol %i with exact recovery steps", (la
   expect(reason).toContain(
     "curl -fsSL https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.sh | ECCODE_VERSION=9.8.7 sh",
   );
-  expect(reason).toContain("~/.local/bin/t3 service install");
-  expect(reason).toContain("t3 --version");
-  expect(reason).toContain("which -a t3");
+  expect(reason).toContain("~/.local/bin/ec service install");
+  expect(reason).toContain("ec --version");
+  expect(reason).toContain("which -a ec");
 });
 
 // regression: #34502 every installed launcher was protocol 3, so protocol 4 blocked every remote update
@@ -56,7 +56,7 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const databasePath = path.join(
-        yield* fs.makeTempDirectoryScoped({ prefix: "t3-preflight-" }),
+        yield* fs.makeTempDirectoryScoped({ prefix: "ec-preflight-" }),
         "state.sqlite",
       );
       const db = new NodeSqlite.DatabaseSync(databasePath);

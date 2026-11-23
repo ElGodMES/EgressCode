@@ -1,13 +1,13 @@
 import { expect } from "e2e";
 
-import { test, WEB } from "./t3.ts";
+import { test, WEB } from "./ec.ts";
 
 test(
   "Tab moves from the add-project Git URL field to its submit button",
   WEB,
-  async ({ t3, app, screen, browser }) => {
-    await t3.project("demo");
-    await t3.open();
+  async ({ ec, app, screen, browser }) => {
+    await ec.project("demo");
+    await ec.open();
 
     await screen.getByRole("button", "Add project").tap();
     await screen.getByText("Git URL").tap();

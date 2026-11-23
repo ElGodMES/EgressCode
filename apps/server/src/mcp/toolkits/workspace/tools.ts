@@ -159,8 +159,17 @@ export const WorkspaceToolkit = Toolkit.make(
       root: WorkspaceRoot,
       path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)),
       line: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
-      old: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2_000)),
-      new: Schema.String.check(Schema.isMaxLength(2_000)),
+      old: Schema.String.check(
+        Schema.isMinLength(1),
+        Schema.isMaxLength(WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_OLD_CHARS, {
+          message: WorkspaceFileSystem.WORKSPACE_REPLACE_OLD_MAX_LENGTH_MESSAGE,
+        }),
+      ),
+      new: Schema.String.check(
+        Schema.isMaxLength(WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_NEW_CHARS, {
+          message: WorkspaceFileSystem.WORKSPACE_REPLACE_NEW_MAX_LENGTH_MESSAGE,
+        }),
+      ),
     },
     success: Schema.String,
   }),

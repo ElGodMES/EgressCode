@@ -2,7 +2,7 @@
 
 > For maintainers. Using Egress Code? See [docs/user](../user/).
 
-The screenshot harness runs the real mobile application against three disposable local T3
+The screenshot harness runs the real mobile application against three disposable local Egress Code
 environments. It creates an isolated base directory and server for each environment, real Git
 projects with deterministic content, seeded orchestration projections, and persisted terminal
 history. The app pairs with every server through its normal connection flow and React Navigation
@@ -10,7 +10,7 @@ opens the production Home, Thread, ThreadTerminal, ThreadReview, and SettingsEnv
 
 No screenshot-specific screen recreates application UI. `EXPO_PUBLIC_SHOWCASE=1` only enables the
 non-rendering pairing/readiness coordinator, disables terminal autofocus so captures do not contain
-the software keyboard, and supplies deterministic T3 Connect discovery rows to the real
+the software keyboard, and supplies deterministic EC Connect discovery rows to the real
 Environments screen. The local environment cards always come from real paired servers.
 
 ## Capture the default matrix
@@ -21,7 +21,7 @@ From the repository root:
 
 The command:
 
-1. Creates three temporary T3 base directories and starts a local server for each on an available
+1. Creates three temporary EC base directories and starts a local server for each on an available
    port.
 2. Creates Egress Code, React, and Linux Git repositories with recognizable favicons, feature branches,
    and a deterministic Egress Code review diff.
@@ -56,7 +56,7 @@ Every configured device defaults to dark appearance and the `eccode` palette, so
 `--appearance both` to override the configured appearance; `both` produces 90 PNGs.
 
 Pass `--theme <id>` (repeatable) or `--theme all` to capture the app's other palettes: `eccode`,
-`t3-chat`, `grove`, `ocean`, `ember`, and `iris`. The runner hands the palette to the app as a launch
+`ec-chat`, `grove`, `ocean`, `ember`, and `iris`. The runner hands the palette to the app as a launch
 argument, the app applies it to both color schemes, and a scene only reports itself ready once the
 requested palette is active — so a capture can never show the previous theme. `--theme all`
 multiplies the run by six; only the native build is shared.

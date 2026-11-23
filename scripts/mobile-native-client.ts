@@ -431,7 +431,7 @@ export const prebuildAndroid = Effect.fn("nativeClient.prebuildAndroid")(functio
   );
 });
 
-const artifactNames = { ios: "T3CodeDev.app", android: "app-debug.apk" } as const;
+const artifactNames = { ios: "EgressCodeDev.app", android: "app-debug.apk" } as const;
 // R2 requires equal-sized parts and Workers cap request bodies at 100 MB.
 const partSize = 64 * 1024 * 1024;
 const RemoteCredentials = Schema.fromJsonString(
@@ -472,7 +472,7 @@ const remoteCache = Effect.fn("nativeClient.remoteCache")(
       yield* fs.readFileString(path.join((yield* roots).repo, ".task-cache.json")),
     );
     const credentials = yield* decodeCredentials(
-      yield* fs.readFileString(path.join(home, ".config/t3-task-cache/credentials.json")),
+      yield* fs.readFileString(path.join(home, ".config/ec-task-cache/credentials.json")),
     );
     const login = credentials[endpoint];
     if (!login) return null;
@@ -504,7 +504,7 @@ const sharedSource = Effect.fn("nativeClient.sharedSource")(
       remote.name === "ci-reader"
         ? remote
         : yield* fs
-            .readFileString(path.join(home, ".config/t3-task-cache/ci-reader.json"))
+            .readFileString(path.join(home, ".config/ec-task-cache/ci-reader.json"))
             .pipe(Effect.flatMap(Schema.decodeUnknownEffect(ReaderLogin)));
     const basic = Buffer.from(`${reader.name}:${reader.token}`).toString("base64");
     return { url: `${remote.url}/${key}`, header: `authorization:Basic ${basic}` };
@@ -548,7 +548,7 @@ const download = Effect.fn("nativeClient.download")(function* (
   );
   if (response.status === 404) return false;
   yield* HttpClientResponse.filterStatusOk(response);
-  const expected = response.headers["x-t3-digest"] ?? "";
+  const expected = response.headers["x-ec-digest"] ?? "";
   if (!/^[a-f0-9]{64}$/.test(expected))
     return yield* new NativeClientError({ message: "Cached native client has no digest." });
   yield* Console.error(`Downloading native client ${key} from the shared cache...`);
@@ -570,7 +570,7 @@ const download = Effect.fn("nativeClient.download")(function* (
     if ((yield* hashBundle(staging)) !== expected)
       return yield* new NativeClientError({ message: "Cached native client failed verification." });
     yield* publish(staging, target);
-    const buildMs = Number(response.headers["x-t3-build-ms"] ?? 0);
+    const buildMs = Number(response.headers["x-ec-build-ms"] ?? 0);
     yield* writeBuildMs(target, Number.isSafeInteger(buildMs) ? buildMs : 0);
     return true;
   }).pipe(
@@ -591,8 +591,8 @@ const upload = Effect.fn("nativeClient.upload")(function* (
   const created = yield* client
     .execute(
       authorized(remote, HttpClientRequest.post(`${remote.url}/${key}/uploads`)).pipe(
-        HttpClientRequest.setHeader("x-t3-digest", yield* hashBundle(artifact)),
-        HttpClientRequest.setHeader("x-t3-build-ms", String(yield* readBuildMs(artifact))),
+        HttpClientRequest.setHeader("x-ec-digest", yield* hashBundle(artifact)),
+        HttpClientRequest.setHeader("x-ec-build-ms", String(yield* readBuildMs(artifact))),
       ),
     )
     .pipe(
@@ -603,7 +603,7 @@ const upload = Effect.fn("nativeClient.upload")(function* (
   const uploadUrl = `${remote.url}/${key}/uploads/${encodeURIComponent(created.uploadId)}`;
   yield* Console.error(`Uploading native client ${key} to the shared cache...`);
   yield* Effect.gen(function* () {
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-native-upload-" });
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "ec-native-upload-" });
     const file =
       platform === "ios"
         ? path.join(directory, "client.tgz")
@@ -735,7 +735,7 @@ const build = Effect.fn("nativeClient.build")(function* (
     if (onEas) {
       yield* buildIosOnEas(staging);
     } else if (platform === "ios") {
-      const output = yield* fs.makeTempDirectoryScoped({ prefix: "t3-native-client-" });
+      const output = yield* fs.makeTempDirectoryScoped({ prefix: "ec-native-client-" });
       yield* command("pod", ["install"], true, path.join(mobile, "ios"));
       // One device-independent arm64 simulator build installs on every iPhone and iPad simulator.
       yield* command(
@@ -743,9 +743,9 @@ const build = Effect.fn("nativeClient.build")(function* (
         [
           "xcodebuild",
           "-workspace",
-          path.join(mobile, "ios/T3CodeDev.xcworkspace"),
+          path.join(mobile, "ios/EgressCodeDev.xcworkspace"),
           "-scheme",
-          "T3CodeDev",
+          "EgressCodeDev",
           "-configuration",
           "Debug",
           "-destination",

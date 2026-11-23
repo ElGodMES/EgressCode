@@ -84,7 +84,7 @@ export function LinkedEnvironmentsSection(props: {
                     : gt("Reachable");
           return (
             <View key={link.environmentId} className="gap-0.5 p-4">
-              <Text className="text-base font-t3-bold text-foreground">{link.label}</Text>
+              <Text className="text-base font-ec-bold text-foreground">{link.label}</Text>
               <Text
                 className={
                   health.kind === "reachable" && health.expiresInDays === null

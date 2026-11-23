@@ -689,7 +689,7 @@ export interface RunExecutionServiceV2Shape {
 export class RunExecutionServiceV2 extends Context.Service<
   RunExecutionServiceV2,
   RunExecutionServiceV2Shape
->()("t3/orchestration-v2/RunExecutionService/RunExecutionServiceV2") {}
+>()("ec/orchestration-v2/RunExecutionService/RunExecutionServiceV2") {}
 
 export const layer: Layer.Layer<
   RunExecutionServiceV2,
@@ -719,6 +719,36 @@ export const layer: Layer.Layer<
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
 
+    const isValidStartedAtForRun = (
+      candidate: DateTime.Utc | null | undefined,
+      run: OrchestrationV2Run,
+    ): candidate is DateTime.Utc => {
+      if (candidate === null || candidate === undefined) return false;
+      if (run.ordinal >= 2 && run.requestedAt !== undefined) {
+        return DateTime.toEpochMillis(candidate) >= DateTime.toEpochMillis(run.requestedAt);
+      }
+      return true;
+    };
+
+    const resolveFinalizedRunStartedAt = (input: {
+      readonly run: OrchestrationV2Run;
+      readonly attempt: OrchestrationV2RunAttempt;
+      readonly rootNode: OrchestrationV2ExecutionNode;
+      readonly rootProviderTurnStartedAt?: DateTime.Utc | null | undefined;
+    }): DateTime.Utc | null | undefined => {
+      for (const candidate of [
+        input.run.startedAt,
+        input.attempt.startedAt,
+        input.rootProviderTurnStartedAt,
+        input.rootNode.startedAt,
+      ]) {
+        if (isValidStartedAtForRun(candidate, input.run)) {
+          return candidate;
+        }
+      }
+      return input.run.requestedAt ?? input.run.startedAt;
+    };
+
     const writeFinalRunEvents = Effect.fn("RunExecutionService.writeFinalRunEvents")(
       function* (input: {
         readonly run: OrchestrationV2Run;
@@ -731,8 +761,10 @@ export const layer: Layer.Layer<
         readonly loadRunInterruptReason?: () => Effect.Effect<string | undefined, never>;
         readonly openRunOwnedSubagents?: OpenRunOwnedSubagentProjection;
         readonly openRunOwnedSubagentsTerminal?: ProviderTerminalEvent;
-        // Root turn snapshot written with the run when T3 ends the run itself.
+        // Root turn snapshot written with the run when EC ends the run itself.
         readonly abandonedProviderTurn?: OrchestrationV2ProviderTurn;
+        // Latest observed root provider turn start timestamp for continuation startedAt backfill.
+        readonly rootProviderTurnStartedAt?: DateTime.Utc | null;
         // Stored root tool calls still open when the provider runtime was lost; nothing else ends them.
         readonly lostToolCalls?: ReadonlyArray<OrchestrationV2TurnItem>;
         readonly terminal: ProviderTerminalEvent;
@@ -746,8 +778,24 @@ export const layer: Layer.Layer<
         };
       }) {
         const completedAt = input.completedAt ?? (yield* DateTime.now);
+        const resolvedStartedAt = resolveFinalizedRunStartedAt({
+          run: input.run,
+          attempt: input.attempt,
+          rootNode: input.rootNode,
+          rootProviderTurnStartedAt:
+            input.rootProviderTurnStartedAt ?? input.abandonedProviderTurn?.startedAt,
+        });
+        const resolvedAttemptStartedAt =
+          input.attempt.startedAt === undefined
+            ? undefined
+            : isValidStartedAtForRun(input.attempt.startedAt, input.run)
+              ? input.attempt.startedAt
+              : (resolvedStartedAt ?? input.attempt.startedAt);
         const finalizedAttempt: OrchestrationV2RunAttempt = {
           ...input.attempt,
+          ...(resolvedAttemptStartedAt === undefined
+            ? {}
+            : { startedAt: resolvedAttemptStartedAt }),
           status: input.terminal.status,
           completedAt,
         };
@@ -824,11 +872,21 @@ export const layer: Layer.Layer<
           input.run;
         const finalizedRun: OrchestrationV2Run = {
           ...runWithoutDelegatedCompletion,
+          ...(resolvedStartedAt === undefined ? {} : { startedAt: resolvedStartedAt }),
           status: persistedStatus,
           completedAt: input.terminal.status === "completed" ? null : completedAt,
         };
+        const resolvedRootNodeStartedAt =
+          input.rootNode.startedAt === undefined
+            ? undefined
+            : isValidStartedAtForRun(input.rootNode.startedAt, input.run)
+              ? input.rootNode.startedAt
+              : (resolvedStartedAt ?? input.rootNode.startedAt);
         const finalizedRootNode: OrchestrationV2ExecutionNode = {
           ...input.rootNode,
+          ...(resolvedRootNodeStartedAt === undefined
+            ? {}
+            : { startedAt: resolvedRootNodeStartedAt }),
           status: persistedStatus,
           completedAt: input.terminal.status === "completed" ? null : completedAt,
           checkpointScopeId: input.checkpointScope.id,
@@ -1272,6 +1330,7 @@ export const layer: Layer.Layer<
             return;
           }
           const providerThread = yield* Ref.get(latestProviderThread);
+          const rootProviderTurn = yield* Ref.get(latestRootProviderTurn);
           const openSubagents = yield* Ref.get(openRunOwnedSubagents);
           const writeTerminal = (settledTerminal: ProviderTerminalEvent) =>
             writeFinalRunEvents({
@@ -1280,6 +1339,8 @@ export const layer: Layer.Layer<
               checkpointScope: input.checkpointScope,
               providerThread,
               attempt: input.attempt,
+              rootProviderTurnStartedAt:
+                rootProviderTurn?.startedAt ?? abandonedProviderTurn?.startedAt ?? null,
               ...(input.shouldFinalizeRun === undefined
                 ? {}
                 : {
@@ -2061,7 +2122,7 @@ export const layer: Layer.Layer<
                     runId: input.run.id,
                     cause,
                   });
-                  // An adapter fails its stream when its runtime is gone. A failed write, or a session T3
+                  // An adapter fails its stream when its runtime is gone. A failed write, or a session EC
                   // released or saw end, leaves work that can still report or that the releaser settles.
                   const runtimeLost =
                     isRunExecutionIngestError(squashed) &&
@@ -2128,6 +2189,8 @@ export const layer: Layer.Layer<
                     checkpointScope: input.checkpointScope,
                     providerThread,
                     attempt: input.attempt,
+                    rootProviderTurnStartedAt:
+                      rootProviderTurn?.startedAt ?? abandonedProviderTurn?.startedAt ?? null,
                     writeIfRunCurrent: {
                       activeAttemptId: input.attempt.id,
                       expectedStatus: "running",
@@ -2290,29 +2353,34 @@ export const layer: Layer.Layer<
               Effect.flatMap((providerThread) =>
                 Ref.get(latestTurnItemOrdinal).pipe(
                   Effect.flatMap((latestItemOrdinal) =>
-                    Ref.get(openRunOwnedSubagents).pipe(
-                      Effect.flatMap((openSubagents) =>
-                        writeFinalRunEvents({
-                          run: input.run,
-                          rootNode: input.rootNode,
-                          checkpointScope: input.checkpointScope,
-                          providerThread,
-                          attempt: input.attempt,
-                          writeIfRunCurrent: {
-                            activeAttemptId: input.attempt.id,
-                            expectedStatus: "running",
-                          },
-                          openRunOwnedSubagents: openSubagents,
-                          terminal: makeFailedTerminalEvent(
-                            makeProviderFailure({
-                              cause: Cause.squash(cause),
-                              class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
+                    Ref.get(latestRootProviderTurn).pipe(
+                      Effect.flatMap((rootProviderTurn) =>
+                        Ref.get(openRunOwnedSubagents).pipe(
+                          Effect.flatMap((openSubagents) =>
+                            writeFinalRunEvents({
+                              run: input.run,
+                              rootNode: input.rootNode,
+                              checkpointScope: input.checkpointScope,
+                              providerThread,
+                              attempt: input.attempt,
+                              rootProviderTurnStartedAt: rootProviderTurn?.startedAt ?? null,
+                              writeIfRunCurrent: {
+                                activeAttemptId: input.attempt.id,
+                                expectedStatus: "running",
+                              },
+                              openRunOwnedSubagents: openSubagents,
+                              terminal: makeFailedTerminalEvent(
+                                makeProviderFailure({
+                                  cause: Cause.squash(cause),
+                                  class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
+                                }),
+                                latestItemOrdinal + 1,
+                              ),
+                              failureItemPersisted: false,
+                              refreshAfterTurn,
                             }),
-                            latestItemOrdinal + 1,
                           ),
-                          failureItemPersisted: false,
-                          refreshAfterTurn,
-                        }),
+                        ),
                       ),
                     ),
                   ),

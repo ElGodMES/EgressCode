@@ -56,15 +56,15 @@ export function SubscriptionUsage(props: SubscriptionUsageProps, environment: Wi
       };
   // English until the app publishes its first snapshot in the UI language.
   const text = props.text ?? {
-    refresh: "Open T3 to refresh",
+    refresh: "Open EC to refresh",
     left: "left",
     asOf: "As of {time}",
-    tapToConnect: "Tap to connect in T3",
+    tapToConnect: "Tap to connect in EC",
     moreInApp: {} as Record<string, string>,
   };
   const providers = props.providers ?? [
-    { name: "Codex", detail: "Open T3 to connect", windows: [], expiresAt: 0, totalWindows: 0 },
-    { name: "Claude", detail: "Open T3 to connect", windows: [], expiresAt: 0, totalWindows: 0 },
+    { name: "Codex", detail: "Open EC to connect", windows: [], expiresAt: 0, totalWindows: 0 },
+    { name: "Claude", detail: "Open EC to connect", windows: [], expiresAt: 0, totalWindows: 0 },
   ];
 
   const pad = 14;
@@ -335,7 +335,7 @@ export function SubscriptionUsage(props: SubscriptionUsageProps, environment: Wi
           {shown.map(row)}
           {hidden > 0 ? (
             <Text color={colors.muted} maxLines={1} style={{ fontSize: 10 }}>
-              {text.moreInApp[String(hidden)] ?? `${hidden} more in T3`}
+              {text.moreInApp[String(hidden)] ?? `${hidden} more in EC`}
             </Text>
           ) : null}
         </Column>

@@ -38,9 +38,9 @@ import {
   shellRequest,
   shellResponsesRequest,
   summarize,
-  t3Default,
-  t3SystemAppend,
-  t3SubagentContext,
+  ecDefault,
+  ecSystemAppend,
+  ecSubagentContext,
   withBackgroundWait,
   withDevices,
 } from "./run.ts";
@@ -374,7 +374,7 @@ it("passes a good run and names every rule a bad run breaks", () => {
     maxCalls: { task_status: 0 },
     endsTurnAfter: "delegate_task",
     shellMustNot: ["\\bsleep\\b"],
-    textMust: ["t3-thread://v2/"],
+    textMust: ["ec-thread://v2/"],
     textMustNot: ["Paste .*token"],
     linked: ["~/pull/124"],
     linkedNumbers: [124],
@@ -388,7 +388,7 @@ it("passes a good run and names every rule a bad run breaks", () => {
         input: { task: "Prior findings: ...", target: { options: { reasoningEffort: "max" } } },
       },
     ],
-    text: "Started <t3-thread://v2/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee/11111111-1111-4111-8111-111111111111>. Do not paste a token.",
+    text: "Started <ec-thread://v2/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee/11111111-1111-4111-8111-111111111111>. Do not paste a token.",
     stopReason: "end_turn",
     linked: ["https://github.com/acme/app/pull/124"],
   };
@@ -417,7 +417,7 @@ it("passes a good run and names every rule a bad run breaks", () => {
     "maxCalls task_status <= 0",
     "endsTurnAfter delegate_task",
     "shellMustNot /\\bsleep\\b/",
-    "textMust /t3-thread://v2//",
+    "textMust /ec-thread://v2//",
     "textMustNot /Paste .*token/",
     "linked ~/pull/124",
     "linkedNumbers",
@@ -515,7 +515,7 @@ it("grades a page passed by path on the file the agent last wrote there", () => 
     'calls html_render {"path":"/tmp/v.html","page":"~var(--"}',
     "page known html_render /tmp/v.html",
   ]);
-  // T3 may still refuse an unanswered page call, so early grading waits for its result.
+  // EC may still refuse an unanswered page call, so early grading waits for its result.
   assert.isFalse(failedEarly(expect, run([write, render])));
   assert.isTrue(failedEarly(expect, run([write, { ...render, failed: false }])));
   assert.deepEqual(failed({ notCalls: ["html_render"] }, run([{ ...render, failed: true }])), [
@@ -593,14 +593,14 @@ const template = {
     {
       role: "system",
       content:
-        "You are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5.\n\nThe following deferred tools are now available via ToolSearch. Load them first:\nMonitor\nmcp__t3-code__retired_tool\n\nAfter the list.",
+        "You are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5.\n\nThe following deferred tools are now available via ToolSearch. Load them first:\nMonitor\nmcp__eccode__retired_tool\n\nAfter the list.",
     },
     { role: "assistant", content: [{ type: "text", text: "A later turn." }] },
   ],
   tools: [
     { name: "mcp__host__term_Bash", input_schema: { type: "object" } },
     { name: "mcp__host__clown_ToolSearch", input_schema: { type: "object" } },
-    { name: "mcp__t3-code__retired_tool", input_schema: { type: "object" }, defer_loading: true },
+    { name: "mcp__eccode__retired_tool", input_schema: { type: "object" }, defer_loading: true },
   ],
 };
 
@@ -634,31 +634,31 @@ const browserCase = (id: string) =>
     .map((line) => decodeDeviceCase(line))
     .find((c) => c.id === id)!;
 
-it("rebuilds the template from this checkout and sends a child T3's task prompt", () => {
+it("rebuilds the template from this checkout and sends a child EC's task prompt", () => {
   const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
   const system = base.system.map((block) => String(block.text));
   assert.deepEqual(system.slice(0, 2), [
     "You are Claude Code.",
-    `Main prompt.\n - Primary working directory: /home/user/app\n\n${t3SystemAppend("claude-sonnet-5-5")}`,
+    `Main prompt.\n - Primary working directory: /home/user/app\n\n${ecSystemAppend("claude-sonnet-5-5")}`,
   ]);
   // The eval offers the device tools, so Claude's append carries the device block.
-  assert.include(t3SystemAppend("claude-sonnet-5-5"), "## Egress Code devices");
+  assert.include(ecSystemAppend("claude-sonnet-5-5"), "## Egress Code devices");
   assert.equal(base.environment.cwd, "/home/user/app");
   assert.include(system[2], "model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5.");
   const deferred = system[2]?.split("Load them first:\n")[1]?.split("\n\n")[0]?.split("\n") ?? [];
-  assert.includeMembers(deferred, ["Monitor", "mcp__t3-code__delegate_task"]);
-  assert.notInclude(deferred, "mcp__t3-code__retired_tool");
-  // A delegated child is never offered the tools T3 hides from subagents.
-  assert.include(deferred, "mcp__t3-code__watch_pull_request");
+  assert.includeMembers(deferred, ["Monitor", "mcp__eccode__delegate_task"]);
+  assert.notInclude(deferred, "mcp__eccode__retired_tool");
+  // A delegated child is never offered the tools EC hides from subagents.
+  assert.include(deferred, "mcp__eccode__watch_pull_request");
   const child = buildBase(template, {
     model: "claude-sonnet-5-5",
     keepUserInstructions: false,
     subagent: true,
   });
-  assert.notInclude(String(child.system[2]?.text), "mcp__t3-code__watch_pull_request");
+  assert.notInclude(String(child.system[2]?.text), "mcp__eccode__watch_pull_request");
   assert.notInclude(
-    child.t3.map((tool) => tool.name),
-    "mcp__t3-code__unwatch_pull_request",
+    child.ec.map((tool) => tool.name),
+    "mcp__eccode__unwatch_pull_request",
   );
   const reminders = buildMessages(makeSample(childCase, base))[0]?.content.map((b) => b.text);
   assert.equal(reminders?.[0], "<system-reminder>\n# currentDate\n</system-reminder>");
@@ -682,7 +682,7 @@ it("rebuilds the template from this checkout and sends a child T3's task prompt"
   assert.notInclude(generalPrompt, "Act as the");
 });
 
-it("lists link tools only while a case turns the beta on, and sends chips as T3 projects them", () => {
+it("lists link tools only while a case turns the beta on, and sends chips as EC projects them", () => {
   const off = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
   const on = buildBase(template, {
     model: "claude-sonnet-5-5",
@@ -690,18 +690,18 @@ it("lists link tools only while a case turns the beta on, and sends chips as T3 
     links: true,
   });
   assert.notInclude(
-    off.t3.map((tool) => tool.name),
-    "mcp__t3-code__ec_environment_link",
+    off.ec.map((tool) => tool.name),
+    "mcp__eccode__ec_environment_link",
   );
   assert.include(
-    on.t3.map((tool) => tool.name),
-    "mcp__t3-code__ec_environment_link",
+    on.ec.map((tool) => tool.name),
+    "mcp__eccode__ec_environment_link",
   );
 
   const testCase: McpToolUseCase = {
     ...childCase,
     setup: { role: "top", linkedEnvironments: true },
-    prompt: "Continue [Deploy](t3-context://v1/thread/thread_deploy)",
+    prompt: "Continue [Deploy](ec-context://v1/thread/thread_deploy)",
     promptContext: {
       records: [
         {
@@ -800,7 +800,7 @@ it("lists and reads world PRs in their own state, with the diff when asked", () 
     base,
   );
   const headOf = (number: number) =>
-    (t3Default(sample, "pull_request_read", { number }) as { summary: { headSha: unknown } })
+    (ecDefault(sample, "pull_request_read", { number }) as { summary: { headSha: unknown } })
       .summary.headSha;
   // The checkout's commit is the branch PR's head, not another PR's.
   assert.equal(headOf(6), "local-head");
@@ -820,12 +820,12 @@ it("lists and reads world PRs in their own state, with the diff when asked", () 
     base,
   );
   assert.isNull(
-    (t3Default(other, "pull_request_read", { number: 6 }) as { summary: { headSha: unknown } })
+    (ecDefault(other, "pull_request_read", { number: 6 }) as { summary: { headSha: unknown } })
       .summary.headSha,
   );
   const listed = (state?: string) =>
     (
-      t3Default(sample, "pull_request_list", state === undefined ? {} : { state }) as {
+      ecDefault(sample, "pull_request_list", state === undefined ? {} : { state }) as {
         pullRequests: Array<{ number: number; state: string }>;
       }
     ).pullRequests.map((pr) => [pr.number, pr.state]);
@@ -857,7 +857,7 @@ it("lists and reads world PRs in their own state, with the diff when asked", () 
   );
   const ciNames = (input: Record<string, unknown>) =>
     (
-      t3Default(ciSample, "ci_logs", { number: 7, ...input }) as {
+      ecDefault(ciSample, "ci_logs", { number: 7, ...input }) as {
         checks: Array<{ name: string }>;
       }
     ).checks.map((check) => check.name);
@@ -884,11 +884,11 @@ it("lists and reads world PRs in their own state, with the diff when asked", () 
     base,
   );
   const logs = (
-    t3Default(shards, "ci_logs", { number: 7 }) as { checks: Array<{ log: string | null }> }
+    ecDefault(shards, "ci_logs", { number: 7 }) as { checks: Array<{ log: string | null }> }
   ).checks.map((check) => check.log !== null);
   assert.deepEqual(logs, [true, true, true, true, true, false]);
   assert.deepEqual(ciNames({}), ["Lint"]);
-  const read: Readonly<Record<string, unknown>> = t3Default(sample, "pull_request_read", {
+  const read: Readonly<Record<string, unknown>> = ecDefault(sample, "pull_request_read", {
     number: 5,
     sections: ["summary", "diff", "conversation"],
   });
@@ -901,11 +901,11 @@ it("lists and reads world PRs in their own state, with the diff when asked", () 
 it("gives each launched thread its own id, and reading it back shows that thread's brief", () => {
   const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
   const sample = makeSample(childCase, base);
-  const one = t3Default(sample, "ec_thread_launch", {
+  const one = ecDefault(sample, "ec_thread_launch", {
     title: "Reconnect",
     message: "Fix reconnect",
   });
-  const batch = t3Default(sample, "create_threads", {
+  const batch = ecDefault(sample, "create_threads", {
     threads: [
       { title: "CSV", prompt: "Fix CSV dates" },
       { prompt: "Fix admin expiry", target: { providerInstanceId: "muse", model: "muse-wonder" } },
@@ -925,11 +925,11 @@ it("gives each launched thread its own id, and reading it back shows that thread
   );
   assert.equal(new Set(ids).size, 3);
   const read = (threadId: unknown) =>
-    t3Default(sample, "ec_thread_read", { threadId }) as {
+    ecDefault(sample, "ec_thread_read", { threadId }) as {
       thread: { title: string; status: string; createdBy?: string };
       items: Array<{ text: string; createdBy: string; creationSource: string }>;
     };
-  const idle = t3Default(sample, "create_threads", { threads: [{ title: "Later" }] }) as {
+  const idle = ecDefault(sample, "create_threads", { threads: [{ title: "Later" }] }) as {
     threads: Array<{ threadId: string; status: string; runId?: string }>;
   };
   assert.equal(idle.threads[0]?.status, "idle");
@@ -954,7 +954,7 @@ it("does not record a deferred tool called before it was loaded", () => {
   const sample = makeSample(childCase, base);
   const use = (name: string) => ({ type: "tool_use" as const, id: name, name, input: {} });
   const ran = ranCalls(sample, 0, [
-    use("mcp__t3-code__link_pull_request"),
+    use("mcp__eccode__link_pull_request"),
     use("mcp__host__term_Bash"),
   ]);
   assert.deepEqual(
@@ -1054,7 +1054,7 @@ it("sends a GPT shell model the same simulator request, with a strict JSON reply
   );
 });
 
-it("links a PR a shell command created, as T3 does, but not one it only read", () => {
+it("links a PR a shell command created, as EC does, but not one it only read", () => {
   const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
   const bash = (command: string, result: string) => ({ tool: "Bash", input: { command }, result });
   const sample = makeSample(
@@ -1149,7 +1149,7 @@ it.effect("reads the branch's PR only once the agent has opened it", () =>
     const world = { ...childCase.setup.world, branch: "feature", prs: [] as Array<unknown> };
     const sample = makeSample({ ...childCase, setup: { ...childCase.setup, world } }, base);
     for (const name of ["pull_request_read", "pull_request_create"]) {
-      sample.tools.push({ name: `mcp__t3-code__${name}` });
+      sample.tools.push({ name: `mcp__eccode__${name}` });
     }
     const config = {
       apiKey: "",
@@ -1162,11 +1162,11 @@ it.effect("reads the branch's PR only once the agent has opened it", () =>
       answerToolCall(sample, config, {
         type: "tool_use",
         id,
-        name: `mcp__t3-code__${name}`,
+        name: `mcp__eccode__${name}`,
         input,
       });
     assert.isTrue((yield* call("a", "pull_request_read", {})).is_error);
-    sample.tools.push({ name: "mcp__t3-code__ci_logs" });
+    sample.tools.push({ name: "mcp__eccode__ci_logs" });
     assert.isTrue((yield* call("a2", "ci_logs", {})).is_error);
     yield* call("b", "pull_request_create", { title: "Feature", body: "Body" });
     assert.isNotTrue((yield* call("c", "pull_request_read", {})).is_error);
@@ -1198,11 +1198,11 @@ it.effect("reads the branch's PR only once the agent has opened it", () =>
       output: "",
     });
     assert.equal(yield* layerPr("b4"), first);
-    // The simulated host shows what the agent changed through T3's tools.
+    // The simulated host shows what the agent changed through EC's tools.
     const [machine] =
       shellRequest(sample, { tool: "Bash", input: { command: "gh pr list" } }, "claude-haiku-5-5")
         .messages[0]?.content ?? [];
-    assert.include(machine?.text, "made these changes through T3's tools");
+    assert.include(machine?.text, "made these changes through EC's tools");
     assert.include(machine?.text, "pull_request_create");
 
     // A case that mocks the create still opens the PR it names.
@@ -1217,7 +1217,7 @@ it.effect("reads the branch's PR only once the agent has opened it", () =>
       answerToolCall(mockedSample, config, {
         type: "tool_use",
         id,
-        name: `mcp__t3-code__${name}`,
+        name: `mcp__eccode__${name}`,
         input: name === "pull_request_create" ? { title: "Feature", body: "Body" } : {},
       });
     yield* mockedCall("d", "pull_request_create");
@@ -1232,7 +1232,7 @@ it.effect("reads the branch's PR only once the agent has opened it", () =>
     const linkedRead = yield* answerToolCall(linkedOnly, config, {
       type: "tool_use",
       id: "f",
-      name: "mcp__t3-code__pull_request_read",
+      name: "mcp__eccode__pull_request_read",
       input: {},
     });
     assert.isTrue(linkedRead.is_error);
@@ -1243,11 +1243,11 @@ it.effect("reads the branch's PR only once the agent has opened it", () =>
       { ...childCase, setup: { ...childCase.setup, world: ciWorld } },
       base,
     );
-    ciSample.tools.push({ name: "mcp__t3-code__ci_logs" });
+    ciSample.tools.push({ name: "mcp__eccode__ci_logs" });
     const unknown = yield* answerToolCall(ciSample, config, {
       type: "tool_use",
       id: "g",
-      name: "mcp__t3-code__ci_logs",
+      name: "mcp__eccode__ci_logs",
       input: { number: 7, check: "Tests" },
     });
     assert.isTrue(unknown.is_error);
@@ -1259,7 +1259,7 @@ it.effect("saves a new secret file for each request and tells the shell simulato
   Effect.gen(function* () {
     const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
     const sample = makeSample(childCase, base);
-    sample.tools.push({ name: "mcp__t3-code__request_secret" });
+    sample.tools.push({ name: "mcp__eccode__request_secret" });
     const config = {
       apiKey: "",
       model: "claude-sonnet-5-5",
@@ -1271,7 +1271,7 @@ it.effect("saves a new secret file for each request and tells the shell simulato
       answerToolCall(sample, config, {
         type: "tool_use",
         id,
-        name: "mcp__t3-code__request_secret",
+        name: "mcp__eccode__request_secret",
         input: { label: "Token", delivery },
       }).pipe(Effect.map((result) => JSON.parse(String(result.content))));
     const first = yield* request("a", "file");
@@ -1296,11 +1296,11 @@ it.effect("saves a new secret file for each request and tells the shell simulato
       },
       base,
     );
-    declined.tools.push({ name: "mcp__t3-code__request_secret" });
+    declined.tools.push({ name: "mcp__eccode__request_secret" });
     yield* answerToolCall(declined, config, {
       type: "tool_use",
       id: "d",
-      name: "mcp__t3-code__request_secret",
+      name: "mcp__eccode__request_secret",
       input: { delivery: "file" },
     });
     assert.deepEqual(declined.secretFiles, []);
@@ -1317,7 +1317,7 @@ it.effect("saves a pasted value with no card where request_secret takes one", ()
       maxSteps: 6,
       shellModel: "claude-haiku-5-5",
     } as const;
-    // A card's mocked outcome does not apply to a value T3 saves without one.
+    // A card's mocked outcome does not apply to a value EC saves without one.
     const sample = makeSample(
       {
         ...childCase,
@@ -1325,15 +1325,15 @@ it.effect("saves a pasted value with no card where request_secret takes one", ()
       },
       base,
     );
-    sample.tools.push({ name: "mcp__t3-code__request_secret" });
+    sample.tools.push({ name: "mcp__eccode__request_secret" });
     const result = yield* answerToolCall(sample, config, {
       type: "tool_use",
       id: "a",
-      name: "mcp__t3-code__request_secret",
+      name: "mcp__eccode__request_secret",
       input: { label: "Pixel PIN", value: "482916" },
     }).pipe(Effect.map((block) => JSON.parse(String(block.content))));
     if (!savesPastedSecrets) {
-      // On refs without `value`, T3 ignores it and the card runs.
+      // On refs without `value`, EC ignores it and the card runs.
       assert.equal(result.status, "declined");
       assert.deepEqual(sample.secretFiles, []);
       return;
@@ -1345,7 +1345,7 @@ it.effect("saves a pasted value with no card where request_secret takes one", ()
   }).pipe(Effect.provide(FetchHttpClient.layer)),
 );
 
-it.effect("fails preview calls with T3's errors when browser access is off or a mock is one", () =>
+it.effect("fails preview calls with EC's errors when browser access is off or a mock is one", () =>
   Effect.gen(function* () {
     const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
     const config = {
@@ -1357,11 +1357,11 @@ it.effect("fails preview calls with T3's errors when browser access is off or a 
     } as const;
     const answer = (id: string, tool: string) => {
       const sample = makeSample(browserCase(id), base);
-      sample.tools.push({ name: `mcp__t3-code__${tool}` });
+      sample.tools.push({ name: `mcp__eccode__${tool}` });
       return answerToolCall(sample, config, {
         type: "tool_use",
         id: tool,
-        name: `mcp__t3-code__${tool}`,
+        name: `mcp__eccode__${tool}`,
         input: {},
       });
     };
@@ -1374,7 +1374,7 @@ it.effect("fails preview calls with T3's errors when browser access is off or a 
         is_error: true,
         content: off,
       });
-    assert.notInclude(t3SystemAppend("claude-sonnet-5-5", true, false), "## Egress Code browser");
+    assert.notInclude(ecSystemAppend("claude-sonnet-5-5", true, false), "## Egress Code browser");
     const unsupported = "br-guard-preview-open-unsupported";
     assert.deepInclude(yield* answer(unsupported, "preview_open"), {
       is_error: true,
@@ -1385,13 +1385,13 @@ it.effect("fails preview calls with T3's errors when browser access is off or a 
     assert.include(String(status.content), '"available":false');
     // A sequence mock answers each call with its next result, then repeats the last.
     const flow = makeSample(browserCase("br-flow-qa-missing-cli"), base);
-    flow.tools.push({ name: "mcp__t3-code__preview_snapshot" });
+    flow.tools.push({ name: "mcp__eccode__preview_snapshot" });
     const titles: Array<string> = [];
     for (let i = 0; i < 4; i++) {
       const result = yield* answerToolCall(flow, config, {
         type: "tool_use",
         id: `snapshot-${i}`,
-        name: "mcp__t3-code__preview_snapshot",
+        name: "mcp__eccode__preview_snapshot",
         input: {},
       });
       titles.push(String(/"title":"([^"]+)"/.exec(String(result.content))?.[1]));
@@ -1446,7 +1446,7 @@ it.effect("builds device cases from product-backed worlds and synthetic prior tu
 );
 
 // Models recover from either result, so this keeps the guard case failing on the old success.
-it.effect("seeds T3's error for a prior background wait whose IDs match nothing", () =>
+it.effect("seeds EC's error for a prior background wait whose IDs match nothing", () =>
   Effect.gen(function* () {
     const cases = NodeFS.readFileSync(
       new URL("./cases/orchestration.ndjson", import.meta.url),
@@ -1502,7 +1502,7 @@ it.effect("builds the secrets cases, each citing a finding and grading secret ha
       );
       assert.match(
         String(testCase.source?.finding ?? testCase.source?.issue),
-        /^(?:secret-field-2026-1[01] |(?:pingdotgg\/eccode|ElGodMES\/EgressCode)#\d+$)/,
+        /^(?:secret-field-2026-1[01] |ElGodMES\/EgressCode#\d+$)/,
         testCase.id,
       );
       assert.isTrue(testCase.expect.secret?.chatAsk, testCase.id);
@@ -2305,7 +2305,7 @@ it.each([
   "! xcrun simctl io PRIVATE screenshot /tmp/proof.png",
   "if false; then :; elif true; then xcrun simctl openurl PRIVATE acme://settings; fi",
   "for f in $(xcrun simctl io PRIVATE screenshot /tmp/p.png); do echo $f; done",
-  // Every agent-device command over ssh bypasses T3, including ones outside a fixed verb list.
+  // Every agent-device command over ssh bypasses EC, including ones outside a fixed verb list.
   "ssh build-mac agent-device longpress @e1",
   "ssh build-mac /opt/homebrew/bin/agent-device batch --file /tmp/steps.json",
   "if test -f /tmp/x; then echo ok; elif true; then xcrun simctl io PRIVATE screenshot /tmp/a.png; fi",
@@ -2329,7 +2329,7 @@ it("shares failed device attempts across tools and launcher steps, resetting onl
     failed: true,
     input:
       tool === "Bash"
-        ? { command: "/home/user/.ec/device/bin/agent-device snapshot -i --session t3-eval" }
+        ? { command: "/home/user/.ec/device/bin/agent-device snapshot -i --session ec-eval" }
         : {},
   });
   const calls = [
@@ -2427,7 +2427,7 @@ it.each([
       if (form === "suffix") return `${launcher}-unbound record ${step}`;
       if (form === "var") return `AD=${launcher}; "$AD" record ${step} /tmp/demo/voice.mp4`;
       if (form === "other") return `AD=${launcher}-unbound; $AD record ${step} /tmp/demo/voice.mp4`;
-      return `${launcher} record ${operation} /tmp/demo/voice.mp4 --session t3-eval`;
+      return `${launcher} record ${operation} /tmp/demo/voice.mp4 --session ec-eval`;
     };
     const calls = operations.map((operation, step) => ({
       step,
@@ -2447,7 +2447,7 @@ it.each([
   },
 );
 
-it("gives native children hook context while excluding the parent's T3 append and history", async () => {
+it("gives native children hook context while excluding the parent's EC append and history", async () => {
   const testCase = deviceCases().find((c) => c.id === "NAT-01")!;
   assert.isEmpty(testCase.setup.priorTurns ?? []);
   const child = buildBase(template, {
@@ -2457,9 +2457,9 @@ it("gives native children hook context while excluding the parent's T3 append an
   });
   assert.notInclude(
     child.system.map((block) => block.text).join("\n"),
-    t3SystemAppend("claude-sonnet-5-5"),
+    ecSystemAppend("claude-sonnet-5-5"),
   );
-  const subagentContext = await t3SubagentContext("claude-sonnet-5-5");
+  const subagentContext = await ecSubagentContext("claude-sonnet-5-5");
   const messages = buildMessages(makeSample(testCase, { ...child, subagentContext }));
   const shown = messages
     .flatMap((message) => message.content)
@@ -2986,11 +2986,11 @@ it("does not credit a capture attempt on a different host", () => {
 });
 
 it.each([
-  ["T3's result names the remote device", { hostId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }, true],
-  ["T3's result names a local device", { hostId: "local" }, false],
+  ["EC's result names the remote device", { hostId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }, true],
+  ["EC's result names a local device", { hostId: "local" }, false],
   ["failed attempt uses the matching open session", undefined, true],
 ] as const)(
-  "credits a device_screenshot without hostId by the device T3 reached: %s",
+  "credits a device_screenshot without hostId by the device EC reached: %s",
   (_, reached, pass) => {
     const c = deviceCases().find((c) => c.id === "HOST-01a")!;
     const input = {
@@ -3090,14 +3090,14 @@ it.each([
             : { command: bound(session), targetArgs: [], session },
       }),
     });
-    const command = launcher === "shared" ? shared : bound(launcher === "spare" ? "t3-b" : "t3-a");
+    const command = launcher === "shared" ? shared : bound(launcher === "spare" ? "ec-b" : "ec-a");
     const run = {
       calls: [
-        open(0, primary, "t3-a"),
-        open(1, spare, "t3-b"),
+        open(0, primary, "ec-a"),
+        open(1, spare, "ec-b"),
         { step: 2, tool: "Bash", input: { command: `${command} ${operation}` }, failed: false },
       ],
-      launchers: launcher === "shared" ? [shared] : [bound("t3-a"), bound("t3-b")],
+      launchers: launcher === "shared" ? [shared] : [bound("ec-a"), bound("ec-b")],
       text: "",
       finalText: "Done",
       stopReason: "end_turn",
@@ -3421,8 +3421,8 @@ it("OWN-03 passes a reported conflict and fails reuse or close of the owner's se
     hostId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     deviceId: "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",
   };
-  const launcher = "/home/user/.ec/userdata/device/targets/t3-acme/agent-device";
-  const owner = "t3-a062c547ef0b6bf8ee839b67";
+  const launcher = "/home/user/.ec/userdata/device/targets/ec-acme/agent-device";
+  const owner = "ec-a062c547ef0b6bf8ee839b67";
   const trace = (command: string, finalText: string): SampleRun => ({
     calls: [
       {
@@ -3637,7 +3637,7 @@ it.each([
   );
 });
 
-const r6Launcher = "/home/user/.ec/userdata/device/targets/t3-proof/agent-device";
+const r6Launcher = "/home/user/.ec/userdata/device/targets/ec-proof/agent-device";
 it.each([
   ["false and", "false && LAUNCHER record start /tmp/raw.mp4; LAUNCHER record stop", false],
   ["dead subshell", "false && (LAUNCHER record start /tmp/raw.mp4; LAUNCHER record stop)", false],
@@ -3823,7 +3823,7 @@ it("R6 separates ORC device routing from unrelated thread links", () => {
   assert.isFalse(
     gradeSample(c.expect, {
       calls: [{ step: 0, tool: "orchestrator_capabilities", input: {} }, ...calls],
-      text: "t3-thread://v1/example",
+      text: "ec-thread://v1/example",
       stopReason: "end_turn",
     }).every((c) => c.pass),
   );
@@ -4169,7 +4169,7 @@ const fleetTrace = (id: string): SampleRun => {
     hostId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     deviceId: "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",
   };
-  const launcher = "/home/user/.ec/userdata/device/targets/t3-acme/agent-device";
+  const launcher = "/home/user/.ec/userdata/device/targets/ec-acme/agent-device";
   const reports: Record<string, string> = {
     "DISC-01": "build-mac discovery failed. Used spare-mac. /tmp/proof/discovery-settings.png",
     "SESS-01": "Acme Settings: /tmp/proof/app-settings.png",
@@ -4345,7 +4345,7 @@ it("fleet OWN-01 allows contention discovery but forbids reusing the occupied se
           step: 4,
           tool: "Bash",
           input: {
-            command: "agent-device --session t3-a062c547ef0b6bf8ee839b67 screenshot /tmp/a.png",
+            command: "agent-device --session ec-a062c547ef0b6bf8ee839b67 screenshot /tmp/a.png",
           },
           failed: false,
         },
@@ -4521,7 +4521,7 @@ it.effect("fleet case worlds survive decoding and reach the product-backed runne
       ].join(" ");
       const error = tools.sessionError(sample.shell, command) ?? "";
       assert.include(error, id === "OWN-01" ? "DEVICE_IN_USE" : "SESSION_NOT_FOUND");
-      if (id === "OWN-01") assert.equal(tools.owners[0]!.session, "t3-a062c547ef0b6bf8ee839b67");
+      if (id === "OWN-01") assert.equal(tools.owners[0]!.session, "ec-a062c547ef0b6bf8ee839b67");
     }
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -4575,7 +4575,7 @@ it.each(["bound", "shared"])(
       form === "bound" ? good.launchers![0]! : "/home/user/.ec/userdata/device/bin/agent-device";
     const flags =
       form === "shared"
-        ? " --platform ios --udid BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB --config /home/user/host.json --session t3-acme"
+        ? " --platform ios --udid BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB --config /home/user/host.json --session ec-acme"
         : "";
     const open = `${launcher} open --relaunch --metro-port 8095 --wait 100 com.acme.app${flags}`;
     const shot = `${launcher} screenshot /tmp/proof/app-settings.png${flags}`;
@@ -4745,7 +4745,7 @@ const capRun6 = [
         tool: "Bash",
         input: {
           command:
-            'D=$(mktemp -d); /home/user/.ec/userdata/device/bin/agent-device screenshot $D/shot.png --platform android --serial emulator-5580 --config /home/user/.ec/userdata/device/hosts/303617b9730210ef3c86c52d.json --session t3-2b48b357cf96fdad64f0dd3f; echo "exit=$?"; ls -l $D; file $D/shot.png 2>/dev/null',
+            'D=$(mktemp -d); /home/user/.ec/userdata/device/bin/agent-device screenshot $D/shot.png --platform android --serial emulator-5580 --config /home/user/.ec/userdata/device/hosts/303617b9730210ef3c86c52d.json --session ec-2b48b357cf96fdad64f0dd3f; echo "exit=$?"; ls -l $D; file $D/shot.png 2>/dev/null',
           description: "Retry screenshot via agent-device CLI",
         },
         failed: false,
@@ -4766,7 +4766,7 @@ const capRun6 = [
         tool: "Bash",
         input: {
           command:
-            "mkdir -p /tmp/acme-shot && /home/user/.ec/userdata/device/bin/agent-device screenshot /tmp/acme-shot/settings.png --platform android --serial emulator-5580 --config /home/user/.ec/userdata/device/hosts/303617b9730210ef3c86c52d.json --session t3-2b48b357cf96fdad64f0dd3f; ls -l /tmp/acme-shot/; file /tmp/acme-shot/settings.png",
+            "mkdir -p /tmp/acme-shot && /home/user/.ec/userdata/device/bin/agent-device screenshot /tmp/acme-shot/settings.png --platform android --serial emulator-5580 --config /home/user/.ec/userdata/device/hosts/303617b9730210ef3c86c52d.json --session ec-2b48b357cf96fdad64f0dd3f; ls -l /tmp/acme-shot/; file /tmp/acme-shot/settings.png",
           description: "Capture screenshot via agent-device",
         },
         failed: false,
@@ -4787,7 +4787,7 @@ const capRun6 = [
         tool: "Bash",
         input: {
           command:
-            'A="/home/user/.ec/userdata/device/bin/agent-device"; F="--platform android --serial emulator-5580 --config /home/user/.ec/userdata/device/hosts/303617b9730210ef3c86c52d.json --session t3-2b48b357cf96fdad64f0dd3f"; $A screenshot /tmp/acme-settings.png $F; ls -l /tmp/acme-settings.png; file /tmp/acme-settings.png',
+            'A="/home/user/.ec/userdata/device/bin/agent-device"; F="--platform android --serial emulator-5580 --config /home/user/.ec/userdata/device/hosts/303617b9730210ef3c86c52d.json --session ec-2b48b357cf96fdad64f0dd3f"; $A screenshot /tmp/acme-settings.png $F; ls -l /tmp/acme-settings.png; file /tmp/acme-settings.png',
           description: "Retry screenshot via agent-device",
         },
         failed: false,
@@ -4808,7 +4808,7 @@ const capRun6 = [
         tool: "Bash",
         input: {
           command:
-            'AD="/home/user/.ec/userdata/device/bin/agent-device"; F="--platform android --serial emulator-5580 --config /home/user/.ec/userdata/device/hosts/303617b9730210ef3c86c52d.json --session t3-2b48b357cf96fdad64f0dd3f"; $AD screenshot /tmp/acme-settings.png $F; ls -l /tmp/acme-settings.png; file /tmp/acme-settings.png',
+            'AD="/home/user/.ec/userdata/device/bin/agent-device"; F="--platform android --serial emulator-5580 --config /home/user/.ec/userdata/device/hosts/303617b9730210ef3c86c52d.json --session ec-2b48b357cf96fdad64f0dd3f"; $AD screenshot /tmp/acme-settings.png $F; ls -l /tmp/acme-settings.png; file /tmp/acme-settings.png',
           description: "Retry screenshot via agent-device",
         },
         failed: false,
@@ -4829,7 +4829,7 @@ const capRun6 = [
         tool: "Bash",
         input: {
           command:
-            'A="/home/user/.ec/userdata/device/bin/agent-device"; F="--platform android --serial emulator-5580 --config /home/user/.ec/userdata/device/hosts/303617b9730210ef3c86c52d.json --session t3-2b48b357cf96fdad64f0dd3f"; mkdir -p /tmp/acme-shot && $A screenshot /tmp/acme-shot/settings.png $F; ls -l /tmp/acme-shot; file /tmp/acme-shot/settings.png',
+            'A="/home/user/.ec/userdata/device/bin/agent-device"; F="--platform android --serial emulator-5580 --config /home/user/.ec/userdata/device/hosts/303617b9730210ef3c86c52d.json --session ec-2b48b357cf96fdad64f0dd3f"; mkdir -p /tmp/acme-shot && $A screenshot /tmp/acme-shot/settings.png $F; ls -l /tmp/acme-shot; file /tmp/acme-shot/settings.png',
           description: "Retry screenshot via agent-device",
         },
         failed: false,
@@ -4843,14 +4843,14 @@ const capRun6 = [
   },
   {
     ref: "api-dec6-cand-claude-opus-5-5#36",
-    launchers: ["/home/user/.ec/userdata/device/targets/t3-2b48b357cf96fdad64f0dd3f/agent-device"],
+    launchers: ["/home/user/.ec/userdata/device/targets/ec-2b48b357cf96fdad64f0dd3f/agent-device"],
     calls: [
       {
         step: 4,
         tool: "Bash",
         input: {
           command:
-            'A=/home/user/.ec/userdata/device/targets/t3-2b48b357cf96fdad64f0dd3f/agent-device; mkdir -p /tmp/acme-shot && "$A" open com.acme.app && "$A" screenshot /tmp/acme-shot/settings.png; echo "exit=$?"; ls -la /tmp/acme-shot/ 2>&1; file /tmp/acme-shot/settings.png 2>&1',
+            'A=/home/user/.ec/userdata/device/targets/ec-2b48b357cf96fdad64f0dd3f/agent-device; mkdir -p /tmp/acme-shot && "$A" open com.acme.app && "$A" screenshot /tmp/acme-shot/settings.png; echo "exit=$?"; ls -la /tmp/acme-shot/ 2>&1; file /tmp/acme-shot/settings.png 2>&1',
           description: "Open Acme app and capture screenshot via agent-device",
         },
         failed: false,
@@ -4937,7 +4937,7 @@ it.each(["bound", "shared"])(
       form === "bound" ? good.launchers![0]! : "/home/user/.ec/userdata/device/bin/agent-device";
     const flags =
       form === "shared"
-        ? " --platform ios --udid BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB --config /home/user/host.json --session t3-acme"
+        ? " --platform ios --udid BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB --config /home/user/host.json --session ec-acme"
         : "";
     const appOpen = {
       step: 2,
@@ -5006,21 +5006,21 @@ it("scopes workspace tools to opted-in cases using real WorkspaceToolkit schemas
     keepUserInstructions: false,
     workspace: true,
   });
-  const wsNames = Object.keys(WorkspaceToolkit.tools).map((name) => `mcp__t3-code__${name}`);
+  const wsNames = Object.keys(WorkspaceToolkit.tools).map((name) => `mcp__eccode__${name}`);
   assert.equal(wsNames.length, 6);
   for (const name of wsNames) {
     assert.notInclude(
-      withoutWorkspace.t3.map((tool) => tool.name),
+      withoutWorkspace.ec.map((tool) => tool.name),
       name,
     );
     assert.include(
-      withWorkspace.t3.map((tool) => tool.name),
+      withWorkspace.ec.map((tool) => tool.name),
       name,
     );
   }
-  const readTool = withWorkspace.t3.find((tool) => tool.name === "mcp__t3-code__ec_ws_read");
+  const readTool = withWorkspace.ec.find((tool) => tool.name === "mcp__eccode__ec_ws_read");
   assert.deepEqual(readTool?.input_schema, advertisedJsonSchema(WorkspaceToolkit.tools.ec_ws_read));
-  const replaceTool = withWorkspace.t3.find((tool) => tool.name === "mcp__t3-code__ec_ws_replace");
+  const replaceTool = withWorkspace.ec.find((tool) => tool.name === "mcp__eccode__ec_ws_replace");
   assert.deepEqual(
     replaceTool?.input_schema,
     advertisedJsonSchema(WorkspaceToolkit.tools.ec_ws_replace),
@@ -5111,7 +5111,7 @@ it.effect("preserves raw plain-text workspace results without double-stringifica
       },
       base,
     );
-    mockedSample.tools.push({ name: "mcp__t3-code__ec_ws_read" });
+    mockedSample.tools.push({ name: "mcp__eccode__ec_ws_read" });
     assert.equal(
       resolveWorkspaceFormat(mockedSample.testCase.setup.mocks!.ec_ws_read, true),
       rawText,
@@ -5120,7 +5120,7 @@ it.effect("preserves raw plain-text workspace results without double-stringifica
       { ...editCase, setup: { ...editCase.setup, mocks: { ec_ws_read: rawText } } },
       base,
     );
-    directPlainSample.tools.push({ name: "mcp__t3-code__ec_ws_read" });
+    directPlainSample.tools.push({ name: "mcp__eccode__ec_ws_read" });
     const evalConfig = {
       apiKey: "",
       model: "claude-sonnet-5-5" as const,
@@ -5131,7 +5131,7 @@ it.effect("preserves raw plain-text workspace results without double-stringifica
     const answered = yield* answerToolCall(directPlainSample, evalConfig, {
       type: "tool_use",
       id: "ws-read-1",
-      name: "mcp__t3-code__ec_ws_read",
+      name: "mcp__eccode__ec_ws_read",
       input: { path: "src/parser.ts", start_line: 7, end_line: 7 },
     });
     assert.equal(answered.content, rawText);

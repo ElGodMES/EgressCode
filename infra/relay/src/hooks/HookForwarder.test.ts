@@ -252,25 +252,25 @@ describe("HookForwarder", () => {
       yield* harness.send(
         new Request(hookUrl("hook-1/tok"), {
           method: "POST",
-          headers: { "x-t3-relay-delivery": "forged", "x-t3-relay-delivery-id": "forged" },
+          headers: { "x-ec-relay-delivery": "forged", "x-ec-relay-delivery-id": "forged" },
           body: "{}",
         }),
       );
       const sent = harness.sent[0]!;
       const payload = yield* verifyRelayJwt(RelayHookDeliveryProofPayload, {
         publicKey: mintKeys.publicKey,
-        token: sent.headers["x-t3-relay-delivery"]!,
+        token: sent.headers["x-ec-relay-delivery"]!,
         typ: RELAY_HOOK_DELIVERY_TYP,
         issuer: settings.relayIssuer,
-        audience: `t3-env:${environmentId}`,
+        audience: `ec-env:${environmentId}`,
       }).pipe(Effect.provide(EffectNodeCrypto.layerSignature));
       expect(payload).toMatchObject({
         environmentId,
         hookId: "hook-1",
-        deliveryId: sent.headers["x-t3-relay-delivery-id"],
-        receivedAt: sent.headers["x-t3-relay-received-at"],
+        deliveryId: sent.headers["x-ec-relay-delivery-id"],
+        receivedAt: sent.headers["x-ec-relay-received-at"],
       });
-      expect(sent.headers["x-t3-relay-delivery-id"]).not.toBe("forged");
+      expect(sent.headers["x-ec-relay-delivery-id"]).not.toBe("forged");
     }),
   );
 
@@ -545,7 +545,7 @@ describe("HookForwarder", () => {
           new Request(hookUrl("%68ook-1/tok%2Fen", "?a=1"), {
             method: "POST",
             body,
-            headers: { "x-t3-relay-delivery-id": "forged", "x-sig": "s" },
+            headers: { "x-ec-relay-delivery-id": "forged", "x-sig": "s" },
           }),
         );
         expect(response.status).toBe(202);
@@ -556,7 +556,7 @@ describe("HookForwarder", () => {
         expect([...(hook?.body ?? [])]).toEqual([0, 255, 10]);
         expect(hook?.headers["x-sig"]).toBe("s");
         expect(hook?.hookKey).toBe("hook-1");
-        expect(hook?.headers["x-t3-relay-delivery-id"]).toBeUndefined();
+        expect(hook?.headers["x-ec-relay-delivery-id"]).toBeUndefined();
         expect(hook?.id).not.toBe("forged");
       }),
     );

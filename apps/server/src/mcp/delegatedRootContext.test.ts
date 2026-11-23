@@ -616,8 +616,8 @@ describe("delegatedRootContext", () => {
           const path = yield* Path.Path;
           const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-skills-" });
 
-          const webSkillDir = path.join(root, ".agents", "skills", "test-t3-app");
-          const mobileSkillDir = path.join(root, ".agents", "skills", "test-t3-mobile");
+          const webSkillDir = path.join(root, ".agents", "skills", "test-ec-app");
+          const mobileSkillDir = path.join(root, ".agents", "skills", "test-ec-mobile");
           yield* fs.makeDirectory(webSkillDir, { recursive: true });
           yield* fs.makeDirectory(mobileSkillDir, { recursive: true });
 
@@ -634,10 +634,10 @@ describe("delegatedRootContext", () => {
             path.join(webSkillDir, "SKILL.md"),
             [
               "---",
-              "name: test-t3-app",
+              "name: test-ec-app",
               "description: >",
               "  Verify web and desktop UI through Browser preview_snapshot and pairing recovery.",
-              "  Use test-t3-mobile for native Android or iOS Metro checks.",
+              "  Use test-ec-mobile for native Android or iOS Metro checks.",
               "---",
               "",
               longWebBody,
@@ -647,7 +647,7 @@ describe("delegatedRootContext", () => {
             path.join(mobileSkillDir, "SKILL.md"),
             [
               "---",
-              "name: test-t3-mobile",
+              "name: test-ec-mobile",
               "description: Verify native iOS and Android client builds with Metro and AgentDevice.",
               "---",
               "",
@@ -664,10 +664,10 @@ describe("delegatedRootContext", () => {
           });
           expect(unrelatedTask).toBeDefined();
           expect(unrelatedTask).toContain(
-            "- test-t3-app (.agents/skills/test-t3-app/SKILL.md): Verify web and desktop UI",
+            "- test-ec-app (.agents/skills/test-ec-app/SKILL.md): Verify web and desktop UI",
           );
           expect(unrelatedTask).toContain(
-            "- test-t3-mobile (.agents/skills/test-t3-mobile/SKILL.md): Verify native iOS and Android",
+            "- test-ec-mobile (.agents/skills/test-ec-mobile/SKILL.md): Verify native iOS and Android",
           );
           expect(unrelatedTask).not.toContain("#### Skill Excerpt:");
           expect(unrelatedTask).not.toContain("Browser Verification Workflow");
@@ -678,7 +678,7 @@ describe("delegatedRootContext", () => {
             task: "Android Metro",
           });
           expect(weakDomainMatch).toContain(
-            "- test-t3-mobile (.agents/skills/test-t3-mobile/SKILL.md)",
+            "- test-ec-mobile (.agents/skills/test-ec-mobile/SKILL.md)",
           );
           expect(weakDomainMatch).not.toContain("#### Skill Excerpt:");
 
@@ -686,15 +686,15 @@ describe("delegatedRootContext", () => {
             root,
             task: "Verify Android client with Metro and AgentDevice",
           });
-          expect(domainMatchedMobile).toContain("#### Skill Excerpt: test-t3-mobile");
+          expect(domainMatchedMobile).toContain("#### Skill Excerpt: test-ec-mobile");
           expect(domainMatchedMobile).toContain("Mobile Verification Workflow");
-          expect(domainMatchedMobile).not.toContain("#### Skill Excerpt: test-t3-app");
+          expect(domainMatchedMobile).not.toContain("#### Skill Excerpt: test-ec-app");
 
           const explicitWebMatch = yield* loader.load({
             root,
-            task: "Run test-t3-app against the local server",
+            task: "Run test-ec-app against the local server",
           });
-          expect(explicitWebMatch).toContain("#### Skill Excerpt: test-t3-app");
+          expect(explicitWebMatch).toContain("#### Skill Excerpt: test-ec-app");
           expect(explicitWebMatch).toContain("Browser Verification Workflow");
           const excerptStart = explicitWebMatch!.indexOf("Browser Verification Workflow");
           const excerptText = explicitWebMatch!
@@ -716,13 +716,13 @@ describe("delegatedRootContext", () => {
           const path = yield* Path.Path;
           const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-toolstems-" });
 
-          const mobileSkillDir = path.join(root, ".agents", "skills", "test-t3-mobile");
+          const mobileSkillDir = path.join(root, ".agents", "skills", "test-ec-mobile");
           yield* fs.makeDirectory(mobileSkillDir, { recursive: true });
           yield* fs.writeFileString(
             path.join(mobileSkillDir, "SKILL.md"),
             [
               "---",
-              "name: test-t3-mobile",
+              "name: test-ec-mobile",
               "description: Verify native iOS and Android client builds through the Device panel and Metro launch with AgentDevice.",
               "---",
               "",
@@ -739,7 +739,7 @@ describe("delegatedRootContext", () => {
           });
           expect(backendTask).toBeDefined();
           expect(backendTask).toContain(
-            "- test-t3-mobile (.agents/skills/test-t3-mobile/SKILL.md)",
+            "- test-ec-mobile (.agents/skills/test-ec-mobile/SKILL.md)",
           );
           expect(backendTask).not.toContain("#### Skill Excerpt:");
           expect(backendTask).not.toContain("Mobile Verification Workflow");
@@ -748,7 +748,7 @@ describe("delegatedRootContext", () => {
             root,
             task: "Verify Android client with Metro and AgentDevice",
           });
-          expect(mobileTask).toContain("#### Skill Excerpt: test-t3-mobile");
+          expect(mobileTask).toContain("#### Skill Excerpt: test-ec-mobile");
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -942,6 +942,67 @@ describe("delegatedRootContext", () => {
             expect(rendered).not.toContain("### Native -> eccode Tool Map");
             expect(rendered).not.toContain("### eccode Tool Signatures");
           }
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "loads coder-scoped worktree root context when present and returns undefined for an empty worktree root",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const populatedWorktree = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-root-ctx-wt-populated-",
+          });
+          const emptyWorktree = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-root-ctx-wt-empty-",
+          });
+          const skillDir = path.join(populatedWorktree, ".agents", "skills", "verify-slice");
+          yield* fs.makeDirectory(skillDir, { recursive: true });
+          yield* fs.writeFileString(
+            path.join(populatedWorktree, "AGENTS.md"),
+            "# Worktree Guide\nRun targeted tests before finishing.\n",
+          );
+          yield* fs.writeFileString(
+            path.join(skillDir, "SKILL.md"),
+            "---\nname: verify-slice\ndescription: Verify a coder slice.\n---\nRun ec_verify.\n",
+          );
+          yield* fs.writeFileString(
+            path.join(populatedWorktree, ".agents", "lessons.md"),
+            [
+              "## 2026-11-23",
+              "- [c0d31111] Coder worktree rule for ProviderTurnStartService.ts.",
+              '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+              "- [r3v22222] Reviewer-only audit rule for ProviderTurnStartService.ts.",
+              '  <!-- ec_lesson: {"roles":["reviewer"],"severity":"high"} -->',
+            ].join("\n"),
+          );
+
+          const loader = createDelegatedRootContextLoader();
+          const populated = yield* loader.load({
+            root: populatedWorktree,
+            task: "Update ProviderTurnStartService.ts using verify-slice.",
+            role: "coder",
+          });
+          expect(populated).toBeDefined();
+          expect(populated).toContain(
+            `<preinjected_workspace_context root="${populatedWorktree}">`,
+          );
+          expect(populated).toContain("# Worktree Guide");
+          expect(populated).toContain("verify-slice");
+          expect(populated).toContain("Coder worktree rule for ProviderTurnStartService.ts.");
+          expect(populated).not.toContain(
+            "Reviewer-only audit rule for ProviderTurnStartService.ts.",
+          );
+
+          const empty = yield* loader.load({
+            root: emptyWorktree,
+            task: "Implement feature in an empty worktree.",
+            role: "coder",
+          });
+          expect(empty).toBeUndefined();
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

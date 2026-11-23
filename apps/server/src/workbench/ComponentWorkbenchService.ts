@@ -980,7 +980,7 @@ const make = Effect.gen(function* () {
   ) {
     return yield* Effect.scoped(
       Effect.gen(function* () {
-        const stage = yield* fs.makeTempDirectoryScoped({ prefix: "t3-workbench-" }).pipe(
+        const stage = yield* fs.makeTempDirectoryScoped({ prefix: "ec-workbench-" }).pipe(
           Effect.mapError(
             (cause) =>
               new ComponentWorkbenchProcessError({

@@ -135,6 +135,13 @@ export const WorkspaceFileSystemError = Schema.Union([
 ]);
 export type WorkspaceFileSystemError = typeof WorkspaceFileSystemError.Type;
 
+export const WORKSPACE_REPLACE_MAX_OLD_CHARS = 8_000;
+export const WORKSPACE_REPLACE_MAX_NEW_CHARS = 16_000;
+export const WORKSPACE_REPLACE_OLD_MAX_LENGTH_MESSAGE =
+  "old exceeds max length of 8,000 characters (`new` max is 16,000 characters); split larger edits into sequential hunks.";
+export const WORKSPACE_REPLACE_NEW_MAX_LENGTH_MESSAGE =
+  "new exceeds max length of 16,000 characters (`old` max is 8,000 characters); split larger edits into sequential hunks.";
+
 export interface WorkspaceReplaceTextResult {
   readonly relativePath: string;
   readonly line: number;
@@ -181,7 +188,7 @@ export class WorkspaceFileSystem extends Context.Service<
       | KnownWorkspaces.UnknownWorkspaceError
     >;
   }
->()("t3/workspace/WorkspaceFileSystem") {}
+>()("ec/workspace/WorkspaceFileSystem") {}
 
 /**
  * Test seam: the effect runs inside the mutation permit after replaceText has
@@ -189,13 +196,13 @@ export class WorkspaceFileSystem extends Context.Service<
  * second caller contends for the permit. Production keeps the default no-op.
  */
 export const WorkspaceFileMutationGate = Context.Reference<Effect.Effect<void>>(
-  "t3/workspace/WorkspaceFileMutationGate",
+  "ec/workspace/WorkspaceFileMutationGate",
   { defaultValue: () => Effect.void },
 );
 
 /** Fires when a mutation has to wait because another mutation holds the permit. */
 export const WorkspaceFileMutationQueue = Context.Reference<Effect.Effect<void>>(
-  "t3/workspace/WorkspaceFileMutationQueue",
+  "ec/workspace/WorkspaceFileMutationQueue",
   { defaultValue: () => Effect.void },
 );
 
@@ -849,6 +856,12 @@ export const make = Effect.gen(function* () {
     }
     if (input.oldText.length === 0) {
       return yield* reject("invalid-input", "Search text must not be empty.");
+    }
+    if (input.oldText.length > WORKSPACE_REPLACE_MAX_OLD_CHARS) {
+      return yield* reject("invalid-input", WORKSPACE_REPLACE_OLD_MAX_LENGTH_MESSAGE);
+    }
+    if (input.newText.length > WORKSPACE_REPLACE_MAX_NEW_CHARS) {
+      return yield* reject("invalid-input", WORKSPACE_REPLACE_NEW_MAX_LENGTH_MESSAGE);
     }
     if (
       input.oldText.includes("\n") ||

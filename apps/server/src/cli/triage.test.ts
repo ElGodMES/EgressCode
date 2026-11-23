@@ -28,8 +28,8 @@ const FAILING_AGENT_WINDOWS = `@echo Error: There is not enough space on the dis
 it.live("a failed agent launch points at the prompt it could not run", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-triage-cli-" });
-    const binDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-triage-bin-" });
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-triage-cli-" });
+    const binDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-triage-bin-" });
     const codexHome = NodePath.join(baseDir, "codex-home");
     NodeFS.writeFileSync(NodePath.join(binDir, "codex"), FAILING_AGENT_POSIX, { mode: 0o755 });
     NodeFS.writeFileSync(NodePath.join(binDir, "codex.cmd"), FAILING_AGENT_WINDOWS);

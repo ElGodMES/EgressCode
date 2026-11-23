@@ -46,7 +46,7 @@ export function Notice(props: {
         className={cn(
           "min-w-0 flex-1",
           danger ? "text-danger-foreground" : "text-foreground",
-          !props.floating && "font-t3-medium",
+          !props.floating && "font-ec-medium",
         )}
       >
         {props.message}

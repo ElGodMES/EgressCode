@@ -66,6 +66,8 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { MCP_TOOL_EXPOSURE_HEADER } from "@egresscode/provider-core/server/mcpSession";
+import { runAcpMcpStdioBridge } from "./AcpMcpStdioBridge.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -115,7 +117,7 @@ const layerTest = McpHttpServer.layerPreviewToolkit.pipe(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
   Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
   Layer.provideMerge(PreviewAutomationBroker.layer),
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-http-server-test-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-http-server-test-" })),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 const layerPullRequestsTest = McpHttpServer.layerPullRequestsToolkit.pipe(
@@ -289,7 +291,7 @@ it.effect.each([
             }),
           ),
           Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
-          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-device-mcp-test-" })),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "ec-device-mcp-test-" })),
           Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         ),
       ),
@@ -363,7 +365,7 @@ const layerRecordingTools = (calls: Array<unknown>) => {
         Layer.mock(ServerSettings.ServerSettingsService)({}),
         Layer.mock(DocumentText.DocumentText)({}),
         Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-        ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-http-server-test-" }),
+        ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-http-server-test-" }),
         NodeCrypto.layer,
       ),
     ),
@@ -894,7 +896,7 @@ it.effect("bounds large ARIA trees without dropping every server locator", () =>
     Effect.gen(function* () {
       const accessibilityTree = Array.from(
         { length: 2_000 },
-        (_, index) => `- button "删除 ${index}" [ref=t3-snapshot-e${index}]`,
+        (_, index) => `- button "删除 ${index}" [ref=ec-snapshot-e${index}]`,
       ).join("\n");
       const visibleText = Array.from({ length: 700 }, (_, index) => `Row ${index} value`).join(
         "\n",
@@ -911,7 +913,7 @@ it.effect("bounds large ARIA trees without dropping every server locator", () =>
         visibleText: string;
       };
       expect(metadata.visibleText.slice(0, 1_000)).toBe(visibleText.slice(0, 1_000));
-      expect(metadata.accessibilityTree).toContain("[ref=t3-snapshot-e0]");
+      expect(metadata.accessibilityTree).toContain("[ref=ec-snapshot-e0]");
       expect(metadata.accessibilityTree.length).toBeLessThan(accessibilityTree.length);
       const body = result.content[1];
       expect(Buffer.byteLength(body?.type === "text" ? body.text : "", "utf8")).toBeLessThanOrEqual(
@@ -1405,7 +1407,7 @@ it.effect("admits provider and OAuth client credentials and points only clients 
         ),
         Layer.provide(ServerHttp.layerBrowserApiCors),
         Layer.provide(
-          ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-origin-test-" }).pipe(
+          ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-origin-test-" }).pipe(
             Layer.provide(NodeServices.layer),
           ),
         ),
@@ -1532,7 +1534,7 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(ManagedPolicy.layerTest()),
     Layer.provideMerge(ServerEnvironment.layerIdentity),
-    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-auth-header-test-" })),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-auth-header-test-" })),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
   return Effect.scoped(
@@ -1653,7 +1655,7 @@ it.effect("gives outside clients an upload URL on the origin their request reach
         Layer.provide(
           AssetSigner.layer.pipe(
             Layer.provideMerge(ServerSecretStore.layer),
-            Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-upload-" })),
+            Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-upload-" })),
             Layer.provideMerge(DocumentText.layer),
             Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
           ),
@@ -1965,7 +1967,7 @@ it.effect(
 );
 
 it.effect(
-  "narrows an OAuth client's modes to the T3-Mode-Limit it sends, and never widens them",
+  "narrows an OAuth client's modes to the EC-Mode-Limit it sends, and never widens them",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2047,13 +2049,13 @@ it.effect(
             ]),
           ),
         );
-        /** Starts a thread as the client, with `limit` as T3-Mode-Limit; the HTTP status or the outcome. */
+        /** Starts a thread as the client, with `limit` as EC-Mode-Limit; the HTTP status or the outcome. */
         const start = (limit: string | undefined, args: Record<string, string> = {}) =>
           Effect.gen(function* () {
             const headers = {
               accept: "application/json, text/event-stream",
               authorization: `Bearer ${clientToken}`,
-              ...(limit === undefined ? {} : { "t3-mode-limit": limit }),
+              ...(limit === undefined ? {} : { "ec-mode-limit": limit }),
             };
             const initialize = yield* httpClient.post("/mcp", {
               headers,
@@ -2192,10 +2194,22 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           failure: OrchestratorMcpFailure,
           failureMode: "return",
         });
+      const conditionalTool = <Name extends string>(name: Name, description = name as string) =>
+        Tool.make(name, {
+          description,
+          parameters: Schema.Struct({
+            action: Schema.optionalKey(Schema.String),
+            kind: Schema.optionalKey(Schema.String),
+            path: Schema.optionalKey(Schema.String),
+          }),
+          success: Schema.Struct({}),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+        });
       const OptionalToolkit = Toolkit.make(
         tool("ec_lesson_read"),
         tool("ec_lesson_search"),
-        tool("ec_scratchpad"),
+        conditionalTool("ec_scratchpad"),
         tool("ec_ws_map"),
         tool("ec_ws_read"),
         tool("ec_ws_recent"),
@@ -2205,8 +2219,8 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         tool("ec_verify_diff", "Verifies diff review coverage."),
         tool("ec_verify", "Runs scoped workspace verification."),
         tool("ec_thread_read"),
-        tool("ec_build_hint", "Checks workspace build hints."),
-        tool("component_workbench", "Renders an inline HTML workbench."),
+        conditionalTool("ec_build_hint", "Checks workspace build hints."),
+        conditionalTool("component_workbench", "Renders an inline HTML workbench."),
         tool("delegate_task", "Delegates a task."),
         tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
@@ -2270,7 +2284,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           const headers = {
             accept: "application/json, text/event-stream",
             authorization: `Bearer ${token}`,
-            ...(deferred ? { "t3-tool-exposure": "deferred" } : {}),
+            ...(deferred ? { [MCP_TOOL_EXPOSURE_HEADER]: "deferred" } : {}),
           };
           const initialize = yield* httpClient.post("/mcp", {
             headers,
@@ -2338,7 +2352,9 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       const plannerDeferred = [...plannerCore, "tool_search"].sort();
       const reviewerCore = [
         ...inspectorTools.filter((name) => name !== "ec_ws_map" && name !== "ec_ws_recent"),
+        "ec_build_hint",
         "ec_diff",
+        "ec_verify",
         "ec_verify_diff",
       ].sort();
       const reviewerDeferred = [...reviewerCore, "tool_search"].sort();
@@ -2411,13 +2427,31 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           );
         }
         const reviewer = yield* session("reviewerToken", deferred);
-        expect(yield* reviewer.listed).toEqual(deferred ? reviewerDeferred : reviewerCore);
+        const reviewerListed = yield* reviewer.listed;
+        expect(reviewerListed).toEqual(deferred ? reviewerDeferred : reviewerCore);
+        expect((yield* reviewer.call("ec_verify", {})).structuredContent).toEqual({});
+        expect(
+          (yield* reviewer.call("ec_build_hint", { action: "check" })).structuredContent,
+        ).toEqual({});
         expect((yield* reviewer.call("ec_thread_read", {})).structuredContent).toEqual({});
+        for (const listedTool of reviewerListed) {
+          if (listedTool === "tool_search") continue;
+          expect(
+            McpToolAccess.isToolListedForDelegatedRole("reviewer", listedTool),
+            `reviewer listed ${listedTool}`,
+          ).toBe(true);
+          expect(
+            (yield* reviewer.call(listedTool, {})).structuredContent,
+            `reviewer tools/call ${listedTool}`,
+          ).toEqual({});
+        }
         if (deferred) {
-          yield* reviewer.call("tool_search", { query: "browser ec_verify" });
+          yield* reviewer.call("tool_search", { query: "browser workbench" });
           expect(yield* reviewer.listed).toEqual(
-            [...reviewerDeferred, "ec_verify", "preview_open"].sort(),
+            [...reviewerDeferred, "component_workbench", "preview_open"].sort(),
           );
+          expect((yield* reviewer.call("preview_open", {})).structuredContent).toEqual({});
+          expect((yield* reviewer.call("component_workbench", {})).structuredContent).toEqual({});
         }
         const coder = yield* session("coderToken", deferred);
         expect(yield* coder.listed).toEqual(deferred ? coderDeferred : coderCore);
@@ -2432,6 +2466,66 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         const outside = yield* session("outsideToken", deferred);
         expect(yield* outside.listed).toEqual(fullEager);
       }
+
+      // AcpMcpStdioBridge relays the reviewer eager tools/list (including ec_verify & ec_build_hint)
+      // and authorizes tools/call identically to direct HTTP.
+      const bridgeMessages = [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "acp-reviewer-probe", version: "1.0.0" },
+          },
+        },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "ec_verify", arguments: {} },
+        },
+        {
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "ec_build_hint", arguments: { action: "check" } },
+        },
+      ];
+      const bridgeOutput: string[] = [];
+      const bridgeInput = {
+        async *[Symbol.asyncIterator]() {
+          for (const msg of bridgeMessages) {
+            yield `${JSON.stringify(msg)}\n`;
+          }
+        },
+      } as unknown as NodeJS.ReadableStream;
+      const { address } = yield* HttpServer.HttpServer;
+      if (!NetAddress.isInetAddress(address)) throw new Error("Expected a TCP test server");
+      yield* runAcpMcpStdioBridge({
+        endpoint: `http://127.0.0.1:${address.port}/mcp`,
+        authorization: "Bearer reviewerToken",
+        input: bridgeInput,
+        output: { write: (chunk) => bridgeOutput.push(chunk) },
+      });
+      const parsedBridge = bridgeOutput
+        .join("")
+        .split("\n")
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line) as { id?: number; result?: unknown });
+      const bridgeListResult = parsedBridge.find((entry) => entry.id === 2)?.result as {
+        tools: ReadonlyArray<{ name: string }>;
+      };
+      expect(bridgeListResult.tools.map((entry) => entry.name).sort()).toEqual(reviewerCore);
+      expect(parsedBridge.find((entry) => entry.id === 3)?.result).toMatchObject({
+        structuredContent: {},
+      });
+      expect(parsedBridge.find((entry) => entry.id === 4)?.result).toMatchObject({
+        structuredContent: {},
+      });
 
       const unresolved = yield* session("unknownRoleToken", false);
       expect(yield* unresolved.listed).toEqual(inspectorTools);
@@ -2482,7 +2576,7 @@ const makeWorkspaceSupportLayer = (input: {
         WorkspacePaths.layer,
         layerWorkspaceEntries,
         Layer.mock(KnownWorkspaces.KnownWorkspaces)({ assertContains: () => Effect.void }),
-        ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-ws-test-" }),
+        ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-ws-test-" }),
       ).pipe(Layer.provideMerge(NodeServices.layer)),
     ),
   );
@@ -2541,8 +2635,8 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceA = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-ws-a-" });
-        const workspaceB = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-ws-b-" });
+        const workspaceA = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-ws-a-" });
+        const workspaceB = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-ws-b-" });
         const regexSource = [
           'const title = "hello \\"world\\"";',
           'const pattern = /"([^"\\\\]|\\\\.)*"/g;',
@@ -2880,6 +2974,54 @@ it.effect(
             );
           }
 
+          const limitFilePath = path.join(workspaceA, "limit.txt");
+          const limitOriginal = `${"A".repeat(8_000)}\n`;
+          yield* fs.writeFileString(limitFilePath, limitOriginal);
+
+          for (const overLimitArgs of [
+            { path: "limit.txt", line: 1, old: "x".repeat(8_001), new: "ok" },
+            { path: "limit.txt", line: 1, old: "A", new: "y".repeat(16_001) },
+          ]) {
+            const overLimitRes = yield* callA("tools/call", {
+              name: "ec_ws_replace",
+              arguments: overLimitArgs,
+            });
+            expect(overLimitRes.status).toBe(200);
+            const overLimitMsg =
+              protocolVersion === "2025-06-18"
+                ? (overLimitRes.body.error?.message ?? "")
+                : (overLimitRes.body.result?.content?.[0]?.text ?? "");
+            if (protocolVersion === "2025-06-18") {
+              expect(overLimitRes.body.result).toBeUndefined();
+              expect(overLimitRes.body.error?.code).toBe(-32602);
+            } else {
+              expect(overLimitRes.body.error).toBeUndefined();
+              expect(overLimitRes.body.result?.isError).toBe(true);
+            }
+            expect(overLimitMsg).toMatch(/^Invalid parameters for tool 'ec_ws_replace':/);
+            expect(overLimitMsg).toContain("8,000");
+            expect(overLimitMsg).toContain("16,000");
+            expect(overLimitMsg).toContain("split larger edits into sequential hunks");
+          }
+          expect(yield* fs.readFileString(limitFilePath)).toBe(limitOriginal);
+
+          const atLimitRes = yield* callA("tools/call", {
+            name: "ec_ws_replace",
+            arguments: {
+              path: "limit.txt",
+              line: 1,
+              old: "A".repeat(8_000),
+              new: "B".repeat(16_000),
+            },
+          });
+          expect(atLimitRes.status).toBe(200);
+          expect(atLimitRes.body.error).toBeUndefined();
+          expect(atLimitRes.body.result?.isError).toBe(false);
+          expect(atLimitRes.body.result?.content?.[0]?.text).toContain(
+            "OK limit.txt (1 replacement, L1-1, +1 -1)",
+          );
+          expect(yield* fs.readFileString(limitFilePath)).toBe(`${"B".repeat(16_000)}\n`);
+
           // Standard toolkit control still serializes JSON text + structuredContent.
           const controlRes = yield* callA("tools/call", {
             name: "control_probe",
@@ -2949,8 +3091,8 @@ it.effect(
           expect(JSON.stringify(attrs)).not.toContain("regex.ts");
         }
 
-        // Analytics records failed workspace calls (2 declared missing.ts + 2 unknownArg + 2 badArgs + 1 crossRead + 1 deniedReplace = 8) and skips successes.
-        const recordedEvents = yield* Effect.forEach(Array.from({ length: 8 }), () =>
+        // Analytics records failed workspace calls (2 declared missing.ts + 2 unknownArg + 2 badArgs + 4 overLimit + 1 crossRead + 1 deniedReplace = 12) and skips successes.
+        const recordedEvents = yield* Effect.forEach(Array.from({ length: 12 }), () =>
           Queue.take(analyticsQueue),
         );
         expect(recordedEvents.every((entry) => entry.event === "mcp.tool.invoked")).toBe(true);
@@ -2960,6 +3102,10 @@ it.effect(
           "ec_ws_read",
           "ec_ws_read",
           "ec_ws_read",
+          "ec_ws_replace",
+          "ec_ws_replace",
+          "ec_ws_replace",
+          "ec_ws_replace",
           "ec_ws_replace",
           "ec_ws_replace",
           "ec_ws_replace",
@@ -2973,7 +3119,7 @@ it.effect("formats concise single-line parameter validation errors over HTTP", (
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-val-" });
+      const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-val-" });
       const projectId = ProjectId.make("project-mcp-val");
       const callerThread = ThreadId.make("thread-mcp-val");
       const callerScope: McpInvocationContext.McpThreadInvocationScope = {
@@ -3217,8 +3363,8 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceDefault = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-ws-def-" });
-        const workspaceOverride = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-ws-ovr-" });
+        const workspaceDefault = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-ws-def-" });
+        const workspaceOverride = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-ws-ovr-" });
         yield* fs.writeFileString(path.join(workspaceDefault, "note.txt"), "from registration\n");
         yield* fs.writeFileString(path.join(workspaceOverride, "note.txt"), "from override\n");
 

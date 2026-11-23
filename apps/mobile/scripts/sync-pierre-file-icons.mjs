@@ -17,7 +17,7 @@ const webIconSource = NodeFS.readFileSync(
 const customSprite = webIconSource.match(/const EC_FILE_ICON_SPRITE = `([\s\S]*?)`;/)?.[1];
 
 if (!customSprite) {
-  throw new Error("Could not read the T3 Pierre icon sprite from apps/web/src/pierre-icons.ts");
+  throw new Error("Could not read the EC Pierre icon sprite from apps/web/src/pierre-icons.ts");
 }
 
 const colors = {
@@ -78,9 +78,9 @@ const colors = {
 };
 
 const customIcons = {
-  agents: "t3-file-icon-agents",
-  pnpm: "t3-file-icon-pnpm",
-  video: "t3-file-icon-video",
+  agents: "ec-file-icon-agents",
+  pnpm: "ec-file-icon-pnpm",
+  video: "ec-file-icon-video",
 };
 
 function symbolFromSprite(sprite, id) {

@@ -7,10 +7,10 @@ import * as NodePath from "node:path";
 import { expect } from "e2e";
 
 import { EC_HOME } from "../e2e.config.ts";
-import { makeState, runPromise, test, WEB } from "./t3.ts";
+import { makeState, runPromise, test, WEB } from "./ec.ts";
 
 // An OpenCode 1.19.5 server with background subagents on (OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS,
-// which T3 never sets). Frames follow v1.19.5 source: tool/task.ts injects a finished background
+// which EC never sets). Frames follow v1.19.5 source: tool/task.ts injects a finished background
 // task's result as a synthetic prompt on the parent session; session/prompt.ts saves it, then
 // reports busy; session/status.ts reports idle, then session.idle.
 const ROOT = "ses_scenario_root";
@@ -180,7 +180,7 @@ function fakeOpenCode() {
 test(
   "An OpenCode 1.x background task's result wakes its settled thread",
   WEB,
-  async ({ t3, app, screen }) => {
+  async ({ ec, app, screen }) => {
     const opencode = fakeOpenCode();
     await new Promise<void>((resolve) => opencode.server.listen(0, "127.0.0.1", resolve));
     try {
@@ -194,7 +194,7 @@ test(
       };
       await NodeFSP.writeFile(settingsPath, JSON.stringify(settings));
 
-      const project = await t3.project("demo");
+      const project = await ec.project("demo");
       const { cli } = makeState(EC_HOME);
       const start = [
         "thread",
@@ -222,7 +222,7 @@ test(
         )
         .toBe(true);
       const { threadId } = JSON.parse(started) as { threadId: string };
-      await t3.open({ threadId });
+      await ec.open({ threadId });
 
       await expect(screen.getByText("PARENT_OK")).toBeVisible({ timeout: 60_000 });
       opencode.finishBackgroundTask();

@@ -52,8 +52,8 @@ import {
 const OVERLAY_ATTRIBUTE = "data-eccode-annotation-ui";
 const INPUT_LAYER_ATTRIBUTE = "data-eccode-annotation-input";
 const Z_INDEX_OVERLAY = 2147483646;
-const PRIMARY = "var(--t3-primary)";
-const PRIMARY_FILL = "color-mix(in srgb, var(--t3-primary) 10%, transparent)";
+const PRIMARY = "var(--ec-primary)";
+const PRIMARY_FILL = "color-mix(in srgb, var(--ec-primary) 10%, transparent)";
 const MAX_MARQUEE_ELEMENTS = 20;
 const ELEMENT_CONTEXT_TIMEOUT_MS = 5_000;
 const CONTENT_LAYER_Z_INDEX = 1;
@@ -172,22 +172,22 @@ const applyAnnotationTheme = (
   if (!theme) return;
   host.style.colorScheme = theme.colorScheme;
   const variables = {
-    "--t3-radius": theme.radius,
-    "--t3-background": theme.background,
-    "--t3-foreground": theme.foreground,
-    "--t3-popover": theme.popover,
-    "--t3-popover-foreground": theme.popoverForeground,
-    "--t3-primary": theme.primary,
-    "--t3-primary-foreground": theme.primaryForeground,
-    "--t3-muted": theme.muted,
-    "--t3-muted-foreground": theme.mutedForeground,
-    "--t3-accent": theme.accent,
-    "--t3-accent-foreground": theme.accentForeground,
-    "--t3-border": theme.border,
-    "--t3-input": theme.input,
-    "--t3-ring": theme.ring,
-    "--t3-font-sans": theme.fontSans,
-    "--t3-font-mono": theme.fontMono,
+    "--ec-radius": theme.radius,
+    "--ec-background": theme.background,
+    "--ec-foreground": theme.foreground,
+    "--ec-popover": theme.popover,
+    "--ec-popover-foreground": theme.popoverForeground,
+    "--ec-primary": theme.primary,
+    "--ec-primary-foreground": theme.primaryForeground,
+    "--ec-muted": theme.muted,
+    "--ec-muted-foreground": theme.mutedForeground,
+    "--ec-accent": theme.accent,
+    "--ec-accent-foreground": theme.accentForeground,
+    "--ec-border": theme.border,
+    "--ec-input": theme.input,
+    "--ec-ring": theme.ring,
+    "--ec-font-sans": theme.fontSans,
+    "--ec-font-mono": theme.fontMono,
   };
   for (const [name, value] of Object.entries(variables)) {
     host.style.setProperty(name, value);
@@ -797,7 +797,7 @@ function startAnnotation(
     voiceStatus.setAttribute("aria-label", state.status ?? "Voice input");
     voiceStatus.setAttribute("aria-live", recording ? "off" : "polite");
     voiceStatusText.textContent = state.status;
-    voiceStatusText.style.color = state.phase === "error" ? "var(--t3-destructive)" : "";
+    voiceStatusText.style.color = state.phase === "error" ? "var(--ec-destructive)" : "";
     voiceStatusText.hidden = recording;
     waveform.hidden = !recording;
     voiceElapsed.hidden = !recording;
@@ -1571,7 +1571,7 @@ function startAnnotation(
           regions.push(region);
           const regionBox = createBox(
             PRIMARY,
-            "color-mix(in srgb, var(--t3-primary) 6%, transparent)",
+            "color-mix(in srgb, var(--ec-primary) 6%, transparent)",
           );
           regionBox.setAttribute("data-region-id", region.id);
           positionBox(regionBox, rect);

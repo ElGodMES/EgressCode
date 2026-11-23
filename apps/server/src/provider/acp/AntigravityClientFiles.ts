@@ -5,6 +5,8 @@ import type * as Path from "effect/Path";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import { isAntigravitySpillOutputRelativePath } from "../../mcp/LeafInspectorGuardrails.ts";
+
 const CLIENT_FILE_MAX_BYTES = 8 * 1024 * 1024;
 
 function isInsideRoot(path: Path.Path, root: string, candidate: string): boolean {
@@ -12,12 +14,43 @@ function isInsideRoot(path: Path.Path, root: string, candidate: string): boolean
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
+function hasDotDotSegment(rawPath: string): boolean {
+  return rawPath.split(/[/\\]+/).some((segment) => segment === "..");
+}
+
+const isAllowedSpillOutputPath = Effect.fn("AntigravityClientFiles.isAllowedSpillOutputPath")(
+  function* (input: {
+    readonly fileSystem: FileSystem.FileSystem;
+    readonly path: Path.Path;
+    readonly allowedSpillBrainDirs: ReadonlyArray<string>;
+    readonly requestPath: string;
+    readonly canonicalPath: string;
+  }) {
+    if (input.allowedSpillBrainDirs.length === 0 || hasDotDotSegment(input.requestPath)) {
+      return false;
+    }
+    for (const brainDir of input.allowedSpillBrainDirs) {
+      const canonicalBrainDir = yield* input.fileSystem.realPath(brainDir).pipe(Effect.option);
+      if (Option.isNone(canonicalBrainDir)) continue;
+      const relative = input.path.relative(canonicalBrainDir.value, input.canonicalPath);
+      if (relative === "" || relative.startsWith("..") || input.path.isAbsolute(relative)) {
+        continue;
+      }
+      if (isAntigravitySpillOutputRelativePath(relative.replaceAll("\\", "/"))) {
+        return true;
+      }
+    }
+    return false;
+  },
+);
+
 /** Resolve all symlinks, including the final component, before checking workspace containment. */
 const resolveClientFilePath = Effect.fn("AntigravityClientFiles.resolveClientFilePath")(
   function* (input: {
     readonly fileSystem: FileSystem.FileSystem;
     readonly path: Path.Path;
     readonly allowedRoots: ReadonlyArray<string>;
+    readonly allowedSpillBrainDirs?: ReadonlyArray<string> | undefined;
     readonly requestPath: string;
   }) {
     const { path } = input;
@@ -49,7 +82,17 @@ const resolveClientFilePath = Effect.fn("AntigravityClientFiles.resolveClientFil
     const roots = yield* Effect.forEach(input.allowedRoots, (root) =>
       input.fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root)),
     );
-    if (!roots.some((root) => isInsideRoot(path, root, real))) {
+    if (roots.some((root) => isInsideRoot(path, root, real))) {
+      return real;
+    }
+    const spillAllowed = yield* isAllowedSpillOutputPath({
+      fileSystem: input.fileSystem,
+      path,
+      allowedSpillBrainDirs: input.allowedSpillBrainDirs ?? [],
+      requestPath: input.requestPath,
+      canonicalPath: real,
+    });
+    if (!spillAllowed) {
       return yield* outside;
     }
     return real;
@@ -61,6 +104,7 @@ export const readAntigravityClientTextFile = Effect.fn("AntigravityClientFiles.r
     readonly fileSystem: FileSystem.FileSystem;
     readonly path: Path.Path;
     readonly allowedRoots: ReadonlyArray<string>;
+    readonly allowedSpillBrainDirs?: ReadonlyArray<string> | undefined;
     readonly request: EffectAcpSchema.ReadTextFileRequest;
   }): Effect.fn.Return<EffectAcpSchema.ReadTextFileResponse, EffectAcpErrors.AcpError> {
     const filePath = yield* resolveClientFilePath({ ...input, requestPath: input.request.path });

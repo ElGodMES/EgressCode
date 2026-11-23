@@ -28,7 +28,7 @@ on:
         type: choice
         options:
           - eccode
-          - t3-chat
+          - ec-chat
           - grove
           - ocean
           - ember

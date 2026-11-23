@@ -80,7 +80,7 @@ const layerPlatformTest = Layer.merge(
 );
 
 const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
-  prefix: "t3-orchestration-v2-token-budget-",
+  prefix: "ec-orchestration-v2-token-budget-",
 });
 
 const layerVcsDriverRegistryTest = VcsDriverRegistry.layer.pipe(
@@ -954,6 +954,237 @@ describe("Subagent token budget guard", () => {
           softWarningIssued: true,
           hardLimitTriggered: false,
         });
+      }),
+  );
+
+  it.effect(
+    "makeSubagentTokenBudgetGuard deduplicates token accounting when failover or continuation subagent entries share a childThreadId",
+    () =>
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:parent-shared-child");
+        const sharedChildId = ThreadId.make("thread:shared-child-budget");
+        const task1Id = NodeId.make("node:shared-task-1");
+        const task2Id = NodeId.make("node:shared-task-2");
+        const run1Id = RunId.make("run:shared-1");
+        const run2Id = RunId.make("run:shared-2");
+        const turn1Id = ProviderTurnId.make("turn:shared-1");
+        const turn2Id = ProviderTurnId.make("turn:shared-2");
+
+        const tasksRef = yield* Ref.make<Array<OrchestrationV2Subagent>>([
+          makeSubagent({
+            id: task1Id,
+            threadId: parentThreadId,
+            childThreadId: sharedChildId,
+            status: "running",
+            tokenBudget: { soft: 1_000, hard: 2_000 },
+            updatedAt: DateTime.makeUnsafe("2026-11-22T17:00:00.000Z"),
+          }),
+          makeSubagent({
+            id: task2Id,
+            threadId: parentThreadId,
+            childThreadId: sharedChildId,
+            status: "running",
+            tokenBudget: { soft: 1_000, hard: 2_000 },
+            updatedAt: DateTime.makeUnsafe("2026-11-22T17:01:00.000Z"),
+          }),
+        ]);
+        const updatesRef = yield* Ref.make<Array<OrchestrationV2Subagent>>([]);
+        const softWarningsRef = yield* Ref.make<Array<SubagentTokenBudgetSoftWarning>>([]);
+        const hardInterruptsRef = yield* Ref.make<Array<SubagentTokenBudgetHardInterrupt>>([]);
+
+        const childRecords: SubagentTokenBudgetChildRecords = {
+          thread: { forkedFrom: { type: "node", nodeId: task1Id } },
+          runs: [
+            makeRun({
+              id: run1Id,
+              threadId: sharedChildId,
+              rootNodeId: NodeId.make("node:run-shared-1"),
+              activeAttemptId: RunAttemptId.make("attempt:shared-1"),
+            }),
+          ],
+          messages: [],
+          attempts: [
+            {
+              id: RunAttemptId.make("attempt:shared-1"),
+              runId: run1Id,
+              providerTurnId: turn1Id,
+            },
+          ],
+          providerTurns: [],
+        };
+
+        const guard = makeSubagentTokenBudgetGuard({
+          appOwnedSubagentParentThreadId: () => Effect.succeed(parentThreadId),
+          withParentLock: (_parentId, effect) => effect,
+          loadParentSubagents: () => Ref.get(tasksRef),
+          loadChildTokenRecords: () => Effect.succeed(childRecords),
+          loadResumeSourceTask: (_parentId, sourceId) =>
+            Ref.get(tasksRef).pipe(Effect.map((list) => list.find((t) => t.id === sourceId))),
+          writeSubagentUpdated: (_parentId, updated) =>
+            Ref.update(tasksRef, (list) =>
+              list.map((entry) => (entry.id === updated.id ? updated : entry)),
+            ).pipe(Effect.andThen(Ref.update(updatesRef, (list) => [...list, updated]))),
+          onSoftWarning: (warning) => Ref.update(softWarningsRef, (list) => [...list, warning]),
+          interruptChild: (interrupt) =>
+            Ref.update(hardInterruptsRef, (list) => [...list, interrupt]),
+        });
+
+        // Tick 1: crosses soft ceiling -> must update and warn ONCE, not twice.
+        yield* guard.handleProviderTurnUpdated({
+          sequence: 1,
+          commandId: CommandId.make("command:shared-tick-1"),
+          event: {
+            id: EventId.make("event:shared-tick-1"),
+            type: "provider-turn.updated",
+            threadId: sharedChildId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: makeProviderTurn({
+              id: turn1Id,
+              runAttemptId: RunAttemptId.make("attempt:shared-1"),
+              nodeId: NodeId.make("node:run-shared-1"),
+              tokenUsage: { usedTokens: 1_200, updatedAt: "2026-11-22T17:01:05.000Z" },
+            }),
+          },
+        });
+        assert.equal((yield* Ref.get(updatesRef)).length, 1);
+        assert.equal((yield* Ref.get(softWarningsRef)).length, 1);
+
+        // Tick 2: crosses hard ceiling -> must interrupt ONCE, not twice.
+        yield* guard.handleProviderTurnUpdated({
+          sequence: 2,
+          commandId: CommandId.make("command:shared-tick-2"),
+          event: {
+            id: EventId.make("event:shared-tick-2"),
+            type: "provider-turn.updated",
+            threadId: sharedChildId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: makeProviderTurn({
+              id: turn1Id,
+              runAttemptId: RunAttemptId.make("attempt:shared-1"),
+              nodeId: NodeId.make("node:run-shared-1"),
+              tokenUsage: { usedTokens: 2_100, updatedAt: "2026-11-22T17:01:10.000Z" },
+            }),
+          },
+        });
+        assert.equal((yield* Ref.get(hardInterruptsRef)).length, 1);
+
+        // Part B: resumedFromTaskId on the SAME childThreadId must not double-count overlapping turns.
+        const resumeChildId = ThreadId.make("thread:same-child-resume");
+        const resumeSrcId = NodeId.make("node:same-child-src");
+        const resumeDstId = NodeId.make("node:same-child-dst");
+        const resumeSrcTask = makeSubagent({
+          id: resumeSrcId,
+          threadId: parentThreadId,
+          childThreadId: resumeChildId,
+          status: "failed",
+          tokenBudget: { soft: 1_500, hard: 2_500 },
+          tokenBudgetState: {
+            usedTokens: 1_000,
+            softWarningIssued: false,
+            hardLimitTriggered: false,
+          },
+          updatedAt: DateTime.makeUnsafe("2026-11-22T17:02:00.000Z"),
+        });
+        const resumeDstTask = makeSubagent({
+          id: resumeDstId,
+          threadId: parentThreadId,
+          childThreadId: resumeChildId,
+          resumedFromTaskId: resumeSrcId,
+          status: "running",
+          tokenBudget: { soft: 1_500, hard: 2_500 },
+          tokenBudgetState: {
+            usedTokens: 1_000,
+            softWarningIssued: false,
+            hardLimitTriggered: false,
+          },
+          updatedAt: DateTime.makeUnsafe("2026-11-22T17:03:00.000Z"),
+        });
+        const resumeTasksRef = yield* Ref.make<Array<OrchestrationV2Subagent>>([
+          resumeSrcTask,
+          resumeDstTask,
+        ]);
+        const resumeSoftRef = yield* Ref.make<Array<SubagentTokenBudgetSoftWarning>>([]);
+        const resumeChildRecords: SubagentTokenBudgetChildRecords = {
+          thread: { forkedFrom: { type: "node", nodeId: resumeDstId } },
+          runs: [
+            makeRun({
+              id: run1Id,
+              threadId: resumeChildId,
+              rootNodeId: NodeId.make("node:resume-run-1"),
+              activeAttemptId: RunAttemptId.make("attempt:resume-1"),
+            }),
+            makeRun({
+              id: run2Id,
+              threadId: resumeChildId,
+              rootNodeId: NodeId.make("node:resume-run-2"),
+              activeAttemptId: RunAttemptId.make("attempt:resume-2"),
+            }),
+          ],
+          messages: [],
+          attempts: [
+            {
+              id: RunAttemptId.make("attempt:resume-1"),
+              runId: run1Id,
+              providerTurnId: turn1Id,
+            },
+            {
+              id: RunAttemptId.make("attempt:resume-2"),
+              runId: run2Id,
+              providerTurnId: turn2Id,
+            },
+          ],
+          providerTurns: [
+            makeProviderTurn({
+              id: turn1Id,
+              runAttemptId: RunAttemptId.make("attempt:resume-1"),
+              nodeId: NodeId.make("node:resume-run-1"),
+              status: "failed",
+              tokenUsage: { usedTokens: 1_000, updatedAt: "2026-11-22T17:02:05.000Z" },
+            }),
+          ],
+        };
+        const resumeGuard = makeSubagentTokenBudgetGuard({
+          appOwnedSubagentParentThreadId: () => Effect.succeed(parentThreadId),
+          withParentLock: (_parentId, effect) => effect,
+          loadParentSubagents: () => Ref.get(resumeTasksRef),
+          loadChildTokenRecords: () => Effect.succeed(resumeChildRecords),
+          loadResumeSourceTask: (_parentId, sourceId) =>
+            Ref.get(resumeTasksRef).pipe(Effect.map((list) => list.find((t) => t.id === sourceId))),
+          writeSubagentUpdated: (_parentId, updated) =>
+            Ref.update(resumeTasksRef, (list) =>
+              list.map((entry) => (entry.id === updated.id ? updated : entry)),
+            ),
+          onSoftWarning: (warning) => Ref.update(resumeSoftRef, (list) => [...list, warning]),
+          interruptChild: () => Effect.void,
+        });
+
+        yield* resumeGuard.handleProviderTurnUpdated({
+          sequence: 3,
+          commandId: CommandId.make("command:same-child-resume-tick"),
+          event: {
+            id: EventId.make("event:same-child-resume-tick"),
+            type: "provider-turn.updated",
+            threadId: resumeChildId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: makeProviderTurn({
+              id: turn2Id,
+              runAttemptId: RunAttemptId.make("attempt:resume-2"),
+              nodeId: NodeId.make("node:resume-run-2"),
+              tokenUsage: { usedTokens: 400, updatedAt: "2026-11-22T17:03:05.000Z" },
+            }),
+          },
+        });
+        const updatedResumeDst = (yield* Ref.get(resumeTasksRef)).find(
+          (entry) => entry.id === resumeDstId,
+        );
+        assert.equal(updatedResumeDst?.tokenBudgetState?.usedTokens, 1_400);
+        assert.equal((yield* Ref.get(resumeSoftRef)).length, 0);
       }),
   );
 

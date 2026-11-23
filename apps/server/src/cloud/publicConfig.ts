@@ -118,7 +118,7 @@ export const hostedAppUrlConfig = makePublicValueConfig(
 const NIGHTLY_HOSTED_APP_URL = "https://github.com/ElGodMES/EgressCode";
 
 /**
- * Where agent sign-ins on the T3 Connect address are approved. A nightly build defaults to the
+ * Where agent sign-ins on the EC Connect address are approved. A nightly build defaults to the
  * nightly hosted app, which ships the same approval page; github.com/ElGodMES/EgressCode serves stable.
  */
 export const agentApprovalAppUrlConfig = makePublicValueConfig(

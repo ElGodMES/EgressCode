@@ -890,7 +890,7 @@ function MessageAttachmentFile(props: {
             )}
           </View>
           <View className="min-w-0 flex-1 gap-1">
-            <Text className="font-t3-medium text-sm text-foreground" numberOfLines={2}>
+            <Text className="font-ec-medium text-sm text-foreground" numberOfLines={2}>
               {attachment.name}
             </Text>
             <Text className="text-xs text-foreground-muted" numberOfLines={1}>
@@ -1298,7 +1298,7 @@ function ArtifactTemplateCard(props: {
         />
       </View>
       <View className="min-w-0 flex-1">
-        <Text className="font-t3-bold text-sm text-foreground" numberOfLines={1}>
+        <Text className="font-ec-bold text-sm text-foreground" numberOfLines={1}>
           {props.template.displayName}
         </Text>
         <Text className="text-xs text-foreground-muted">
@@ -1449,7 +1449,7 @@ function MarkdownDetailsFold(props: {
           size={12}
           tintColor={iconSubtleColor}
         />
-        <Text className="min-w-0 shrink font-t3-medium text-sm text-foreground">
+        <Text className="min-w-0 shrink font-ec-medium text-sm text-foreground">
           {props.summary}
         </Text>
       </Pressable>
@@ -1573,7 +1573,7 @@ function AgentMessageFoldHeader(props: {
       />
       <Text
         numberOfLines={1}
-        className="max-w-[50%] shrink-0 font-t3-medium text-sm text-user-bubble-foreground-muted"
+        className="max-w-[50%] shrink-0 font-ec-medium text-sm text-user-bubble-foreground-muted"
       >
         {label}
       </Text>
@@ -1610,7 +1610,7 @@ function OpenSenderThreadButton(props: {
         })
       }
     >
-      <Text className="font-t3-medium text-xs text-foreground-secondary">
+      <Text className="font-ec-medium text-xs text-foreground-secondary">
         <T>Open thread</T>
       </Text>
     </Pressable>
@@ -1679,7 +1679,7 @@ function ThreadAutomationMessageRow(props: {
             tintColorClassName="accent-user-bubble-foreground-muted"
             type="monochrome"
           />
-          <Text className="font-t3-medium text-sm text-user-bubble-foreground-muted">
+          <Text className="font-ec-medium text-sm text-user-bubble-foreground-muted">
             <T>Automation</T>
           </Text>
           <Text numberOfLines={1} className="min-w-0 shrink text-sm text-user-bubble-foreground">
@@ -1717,12 +1717,12 @@ function ThreadAutomationMessageRow(props: {
               hitSlop={6}
               onPress={() => openSettings(navigation, "SettingsScheduledTasks")}
             >
-              <Text className="font-t3-medium text-xs text-foreground-secondary">
+              <Text className="font-ec-medium text-xs text-foreground-secondary">
                 <T>Open automation</T>
               </Text>
             </Pressable>
           ) : null}
-          <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
+          <Text className="font-ec-medium text-xs tabular-nums text-foreground-secondary">
             {props.timestampLabel}
           </Text>
           <UserMessageCopyButton
@@ -1842,7 +1842,7 @@ function ThreadActorThinkingRow(props: {
         <>
           <Text
             numberOfLines={1}
-            className="max-w-[55%] min-w-0 shrink font-t3-medium text-sm text-foreground-secondary"
+            className="max-w-[55%] min-w-0 shrink font-ec-medium text-sm text-foreground-secondary"
           >
             {actorPrefix}
           </Text>
@@ -1892,13 +1892,13 @@ function RunFoldWorking(props: {
           <Text
             key={`${props.rowSizing.textSizeKey}:actor`}
             numberOfLines={1}
-            className="min-w-0 shrink font-t3-medium text-sm text-foreground-secondary"
+            className="min-w-0 shrink font-ec-medium text-sm text-foreground-secondary"
           >
             {actorPrefix}
           </Text>
           <Text
             accessible={false}
-            className="shrink-0 font-t3-medium text-sm text-foreground-muted"
+            className="shrink-0 font-ec-medium text-sm text-foreground-muted"
           >
             ·
           </Text>
@@ -1908,7 +1908,7 @@ function RunFoldWorking(props: {
         key={props.rowSizing.textSizeKey}
         numberOfLines={1}
         className={cn(
-          "font-t3-medium text-sm tabular-nums text-foreground-muted",
+          "font-ec-medium text-sm tabular-nums text-foreground-muted",
           actorPrefix ? "shrink-0" : "shrink",
         )}
       >
@@ -1988,13 +1988,13 @@ function RunFoldButton({
             <Text
               key={`${rowSizing.textSizeKey}:actor`}
               numberOfLines={1}
-              className="min-w-0 shrink font-t3-medium text-sm text-foreground-muted"
+              className="min-w-0 shrink font-ec-medium text-sm text-foreground-muted"
             >
               {actorPrefix}
             </Text>
             <Text
               accessible={false}
-              className="shrink-0 font-t3-medium text-sm text-foreground-muted"
+              className="shrink-0 font-ec-medium text-sm text-foreground-muted"
             >
               ·
             </Text>
@@ -2004,7 +2004,7 @@ function RunFoldButton({
           key={rowSizing.textSizeKey}
           numberOfLines={1}
           className={cn(
-            "font-t3-medium text-sm tabular-nums text-foreground-muted",
+            "font-ec-medium text-sm tabular-nums text-foreground-muted",
             actorPrefix && !error ? "shrink-0" : "shrink",
           )}
         >
@@ -2126,7 +2126,7 @@ function renderFeedEntry(
           <Text
             key={props.workRowSizing.textSizeKey}
             numberOfLines={1}
-            className="shrink font-t3-medium text-sm text-foreground-muted"
+            className="shrink font-ec-medium text-sm text-foreground-muted"
           >
             {m(msg("Pending", { $context: "message not yet sent" }))}
           </Text>
@@ -2483,7 +2483,7 @@ function renderFeedEntry(
           {...(enterAnimated ? { entering: FadeInDown.duration(220) } : {})}
         >
           {presentation.attribution === "eccode" ? (
-            <Text className="mb-1 pr-1 font-t3-medium text-2xs text-foreground-muted opacity-60">
+            <Text className="mb-1 pr-1 font-ec-medium text-2xs text-foreground-muted opacity-60">
               {m(msg("Sent by Egress Code"))}
             </Text>
           ) : null}
@@ -2676,7 +2676,7 @@ function renderFeedEntry(
                   className="flex-row items-center gap-1"
                 >
                   <SymbolView name="arrow.uturn.forward" size={12} tintColor={iconSubtleColor} />
-                  <Text className="font-t3-medium text-xs text-foreground-secondary">
+                  <Text className="font-ec-medium text-xs text-foreground-secondary">
                     {intentBadge.label}
                   </Text>
                 </View>
@@ -2686,12 +2686,12 @@ function renderFeedEntry(
                   accessible={false}
                   accessibilityElementsHidden
                   importantForAccessibility="no"
-                  className="font-t3-medium text-xs text-foreground-secondary"
+                  className="font-ec-medium text-xs text-foreground-secondary"
                 >
                   ·
                 </Text>
               ) : null}
-              <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
+              <Text className="font-ec-medium text-xs tabular-nums text-foreground-secondary">
                 {entry.pendingMessage &&
                 !entry.acknowledged &&
                 entry.id !== props.pendingFoldMessageId
@@ -2799,7 +2799,7 @@ function renderFeedEntry(
                 sourceTitle={props.threadTitle}
               />
             ) : null}
-            <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
+            <Text className="font-ec-medium text-xs tabular-nums text-foreground-secondary">
               {timestampLabel}
             </Text>
           </View>
@@ -2849,10 +2849,10 @@ function TurnDiffStat(props: {
       onPress={() => props.onOpenTurnDiff(props.checkpoint)}
       className="min-h-11 shrink-0 flex-row items-center gap-2 px-2 active:bg-subtle"
     >
-      <Text className="font-t3-medium text-xs tabular-nums text-adaptive-emerald-700-300">
+      <Text className="font-ec-medium text-xs tabular-nums text-adaptive-emerald-700-300">
         +{formatDiffCount(additions)}
       </Text>
-      <Text className="font-t3-medium text-xs tabular-nums text-adaptive-rose-700-300">
+      <Text className="font-ec-medium text-xs tabular-nums text-adaptive-rose-700-300">
         −{formatDiffCount(deletions)}
       </Text>
       <SymbolView name="chevron.right" size={12} tintColorClassName="accent-foreground-muted" />
@@ -2882,7 +2882,7 @@ function UserMessageContent(props: UserMessageContentProps) {
   const text = replaceComposerContextReferences(liveText, (ref) => {
     const available = props.context?.records.some((record) => record.contextId === ref.contextId);
     const label = available ? ref.label : gt("{label} (unavailable)", { label: ref.label });
-    return `[${label}](t3-context://v1/${ref.kind}/${ref.contextId})`;
+    return `[${label}](ec-context://v1/${ref.kind}/${ref.contextId})`;
   });
   const onLinkPress = (href: string) => {
     const reference = parseComposerContextHref(href);
@@ -3070,7 +3070,7 @@ function ThreadFeedPlaceholder(props: {
       }}
     >
       <View className="max-w-[320px] items-center gap-2">
-        <Text className="text-center font-t3-bold text-lg text-foreground">{props.title}</Text>
+        <Text className="text-center font-ec-bold text-lg text-foreground">{props.title}</Text>
         <Text className="text-center text-sm leading-normal text-foreground-secondary">
           {props.detail}
         </Text>

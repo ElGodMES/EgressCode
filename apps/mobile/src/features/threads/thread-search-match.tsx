@@ -33,7 +33,7 @@ export function ThreadSearchMatchExcerpt(props: {
     >
       <Text
         className={cn(
-          props.compact ? "text-sm font-t3-medium" : "text-xs font-t3-medium",
+          props.compact ? "text-sm font-ec-medium" : "text-xs font-ec-medium",
           props.selected
             ? "text-thread-selected-foreground"
             : isUser
@@ -51,7 +51,7 @@ export function ThreadSearchMatchExcerpt(props: {
         <Text
           className={cn(
             props.compact ? "text-sm" : "text-xs",
-            part.highlighted && "font-t3-bold",
+            part.highlighted && "font-ec-bold",
             props.selected
               ? "text-thread-selected-foreground"
               : part.highlighted

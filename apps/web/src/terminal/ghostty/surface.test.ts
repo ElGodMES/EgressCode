@@ -957,9 +957,9 @@ describe("terminalLinkAtPositionWithRange", () => {
       cells: [
         { ...cell("🙂"), wide: 1 },
         { ...cell(""), wide: 2 },
-        ...Array.from("https://t3.code", (character) => cell(character)),
+        ...Array.from("https://egresscode.com", (character) => cell(character)),
       ],
-      text: "🙂 https://t3.code",
+      text: "🙂 https://egresscode.com",
       isWrapContinuation: false,
       wrapsToNext: true,
     };

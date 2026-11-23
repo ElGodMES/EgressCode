@@ -16,17 +16,20 @@ import {
   ThreadId,
   VcsProcessSpawnError,
 } from "@egresscode/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import { Tool } from "effect/ai";
+import { AiError, Tool } from "effect/ai";
 import { ChildProcessSpawner } from "effect/process";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -139,7 +142,7 @@ const makeLayer = (input: {
           }));
   const layerServerConfig =
     input.configLayer ??
-    ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "t3-ws-mcp-test-" });
+    ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-ws-mcp-test-" });
   const layerWorkspaceEntries = Layer.mock(WorkspaceEntries.WorkspaceEntries)({
     searchContents:
       input.workspaceSearchContents ??
@@ -286,7 +289,7 @@ it.effect("ec_ws_map emits compact indented tree with sizes and caches by worksp
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-map-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-map-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, "src", "lib"), { recursive: true });
       yield* fs.writeFileString(
         path.join(workspaceRoot, "src", "alpha.ts"),
@@ -370,7 +373,7 @@ it.effect("ec_ws_map keeps ancestor directories when search can reach nested fil
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-map-empty-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-map-empty-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, "visible", "deep"), { recursive: true });
       yield* fs.writeFileString(
         path.join(workspaceRoot, "visible", "deep", "marker.ts"),
@@ -405,7 +408,7 @@ it.effect("ec_ws_search returns indexed content hits when WorkspaceEntries succe
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-index-search-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-index-search-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server"), { recursive: true });
       yield* fs.writeFileString(
         path.join(workspaceRoot, "apps", "server", "handlers.ts"),
@@ -457,7 +460,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-index-scope-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-index-scope-" });
         yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server"), { recursive: true });
         yield* fs.makeDirectory(path.join(workspaceRoot, "noise"), { recursive: true });
         yield* fs.writeFileString(
@@ -513,7 +516,7 @@ it.effect("ec_ws_search walks a directory when a truncated index has no in-scope
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-index-starve-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-index-starve-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server"), { recursive: true });
       yield* fs.writeFileString(
         path.join(workspaceRoot, "apps", "server", "handlers.ts"),
@@ -559,7 +562,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-single-file-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-single-file-" });
         yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server"), { recursive: true });
         yield* fs.writeFileString(
           path.join(workspaceRoot, "apps", "server", "handlers.ts"),
@@ -659,7 +662,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-single-elig-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-single-elig-" });
         yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "web"), { recursive: true });
         yield* fs.makeDirectory(path.join(workspaceRoot, "ignored", "nested"), { recursive: true });
         yield* fs.makeDirectory(path.join(workspaceRoot, ".git"), { recursive: true });
@@ -775,7 +778,7 @@ it.effect("ec_ws_map keeps late top-level siblings reachable beside vendor trees
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-defer-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-defer-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, ".repos", "fill"), { recursive: true });
       yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server"), { recursive: true });
       yield* fs.writeFileString(
@@ -807,7 +810,7 @@ it.effect("ec_ws_map walks a requested directory the root budget skipped", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-map-scope-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-map-scope-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, "z"));
       const realRoot = yield* fs.realPath(workspaceRoot);
 
@@ -903,7 +906,7 @@ it.effect("ec_ws_map keeps an ancestor gitignore when the path starts below it",
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-map-ignore-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-map-ignore-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "web"), { recursive: true });
       yield* fs.writeFileString(
         path.join(workspaceRoot, "apps", ".gitignore"),
@@ -936,7 +939,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-search-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-search-" });
         yield* fs.writeFileString(
           path.join(workspaceRoot, "alpha.ts"),
           [
@@ -1021,7 +1024,7 @@ it.effect("ec_ws_search accepts pattern, glob, and limit", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-search-alias-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-search-alias-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
       yield* fs.writeFileString(
         path.join(workspaceRoot, "src", "carton_zpl.rs"),
@@ -1104,7 +1107,7 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({
-          prefix: "t3-ws-root-truncated-",
+          prefix: "ec-ws-root-truncated-",
         });
         yield* fs.makeDirectory(path.join(workspaceRoot, "early"), { recursive: true });
         yield* fs.makeDirectory(path.join(workspaceRoot, "zzz-late"), { recursive: true });
@@ -1188,7 +1191,7 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({
-          prefix: "t3-ws-sub-ancestor-ignore-",
+          prefix: "ec-ws-sub-ancestor-ignore-",
         });
         yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server", "dist"), {
           recursive: true,
@@ -1283,7 +1286,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-search-page-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-search-page-" });
         yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
 
         yield* fs.writeFileString(
@@ -1401,7 +1404,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-symbols-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-symbols-" });
         yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
         yield* fs.writeFileString(
           path.join(workspaceRoot, "src", "main.rs"),
@@ -1544,7 +1547,7 @@ it.effect(
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
 
         // Per-file totals derive before global top-50 slicing and never use the global total.
-        const multiRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-symbols-rank-" });
+        const multiRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-symbols-rank-" });
         yield* fs.writeFileString(path.join(multiRoot, "z_exact.ts"), "export const target = 1;\n");
         yield* fs.writeFileString(
           path.join(multiRoot, "a_many.ts"),
@@ -1581,7 +1584,7 @@ it.effect("ec_ws_symbols traces multiline workspace imports through barrels and 
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-symbol-graph-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-symbol-graph-" });
       const files = {
         "packages/contracts/package.json": JSON.stringify({
           name: "@egresscode/contracts",
@@ -1648,7 +1651,7 @@ it.effect("ec_ws_symbols scopes opt-in compiler diagnostics to matching files", 
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const workspaceRoot = yield* fs.makeTempDirectoryScoped({
-        prefix: "t3-ws-symbol-diagnostics-",
+        prefix: "ec-ws-symbol-diagnostics-",
       });
       const packageDir = path.join(workspaceRoot, "packages", "demo");
       yield* fs.makeDirectory(path.join(packageDir, "src"), { recursive: true });
@@ -1789,7 +1792,7 @@ it.effect("ec_ws_symbols bounds Cargo diagnostics from the owning workspace memb
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const workspaceRoot = yield* fs.makeTempDirectoryScoped({
-        prefix: "t3-ws-cargo-diagnostics-",
+        prefix: "ec-ws-cargo-diagnostics-",
       });
       const crate = path.join(workspaceRoot, "crates", "demo");
       yield* fs.makeDirectory(path.join(crate, "src"), { recursive: true });
@@ -1865,14 +1868,14 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-read-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-read-" });
         const lines = Array.from({ length: 300 }, (_, index) => `line ${index + 1}`);
         yield* fs.writeFileString(path.join(workspaceRoot, "big.txt"), lines.join("\n") + "\n");
         yield* fs.writeFileString(path.join(workspaceRoot, "empty.txt"), "");
         const regexSource =
           '  export const QUOTED_RE = /"([^"\\\\]|\\\\.)*"/g;  \r\n\r\nconst tail = 1;\r\n';
         yield* fs.writeFileString(path.join(workspaceRoot, "parser.ts"), regexSource);
-        const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-outside-" });
+        const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-outside-" });
         yield* fs.writeFileString(path.join(outsideDir, "secret.txt"), "secret\n");
 
         yield* Effect.gen(function* () {
@@ -2006,7 +2009,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-read-batch-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-read-batch-" });
         yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
         yield* fs.writeFileString(path.join(workspaceRoot, "src", "a.ts"), "a1\na2\na3\na4\na5\n");
         yield* fs.writeFileString(path.join(workspaceRoot, "src", "b.ts"), "b1\nb2\nb3\n");
@@ -2114,7 +2117,7 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-recent-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-recent-" });
         const calls: VcsProcess.VcsProcessInput[] = [];
         const vcsRun = (input: VcsProcess.VcsProcessInput) => {
           calls.push(input);
@@ -2244,7 +2247,7 @@ it.effect("confines each caller to its own workspace along the scratchpad lineag
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-delegate-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-delegate-" });
       const childRoot = path.join(workspaceRoot, ".worktrees", "child");
       yield* fs.makeDirectory(childRoot, { recursive: true });
       yield* fs.writeFileString(path.join(workspaceRoot, "shared.txt"), "parent file\n");
@@ -2314,11 +2317,11 @@ it.effect("admits delegated worktree roots along the team lineage only", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-team-root-" });
-      const childRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-team-child-" });
-      const siblingRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-team-sibling-" });
-      const deletedRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-team-deleted-" });
-      const unrelatedRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-team-outside-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-team-root-" });
+      const childRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-team-child-" });
+      const siblingRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-team-sibling-" });
+      const deletedRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-team-deleted-" });
+      const unrelatedRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-team-outside-" });
       yield* fs.writeFileString(path.join(childRoot, "child.txt"), "child worktree\n");
       yield* fs.writeFileString(path.join(siblingRoot, "sibling.txt"), "sibling worktree\n");
       yield* fs.writeFileString(path.join(deletedRoot, "stale.txt"), "stale worktree\n");
@@ -2429,8 +2432,8 @@ it.effect("optional absolute workspace root selects allowed extra folders", () =
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-extra-" });
-      const extraRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-extra-side-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-extra-" });
+      const extraRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-extra-side-" });
       yield* fs.writeFileString(path.join(workspaceRoot, "primary.txt"), "primary marker\n");
       yield* fs.writeFileString(path.join(extraRoot, "extra-only.txt"), "extra marker\n");
       yield* fs.makeDirectory(path.join(extraRoot, "nested"), { recursive: true });
@@ -2438,7 +2441,7 @@ it.effect("optional absolute workspace root selects allowed extra folders", () =
 
       const realPrimary = yield* fs.realPath(workspaceRoot);
       const realExtra = yield* fs.realPath(extraRoot);
-      const globalOnly = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-global-only-" });
+      const globalOnly = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-global-only-" });
       const realGlobal = yield* fs.realPath(globalOnly);
       yield* fs.writeFileString(path.join(globalOnly, "global.txt"), "global\n");
 
@@ -2541,7 +2544,7 @@ it.effect("optional absolute workspace root selects allowed extra folders", () =
         const escaped = yield* call("ec_ws_read", { root: realExtra, path: "../primary.txt" });
         expect(escaped).toMatchObject({ code: "invalid_request" });
 
-        const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-symlink-out-" });
+        const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-symlink-out-" });
         yield* fs.writeFileString(path.join(outsideDir, "outside.txt"), "outside secret\n");
         const linkPath = path.join(extraRoot, "escape-link");
         const canSymlink = yield* Effect.promise(async () => {
@@ -2621,8 +2624,8 @@ it.effect("a child inherits the parent project's additional workspace roots", ()
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-child-inherit-" });
-      const extraRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-child-inherit-extra-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-child-inherit-" });
+      const extraRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-child-inherit-extra-" });
       yield* fs.writeFileString(path.join(extraRoot, "inherited.txt"), "inherited\n");
       const realExtra = yield* fs.realPath(extraRoot);
 
@@ -2701,7 +2704,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-" });
         const target = path.join(workspaceRoot, "code.ts");
         yield* fs.writeFileString(
           target,
@@ -2763,7 +2766,7 @@ it.effect("ec_ws_replace rejects missing, ambiguous and out-of-range matches wit
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-rej-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-rej-" });
       const target = path.join(workspaceRoot, "file.txt");
       const original = "alpha\nx x\nbeta\naaa\n";
       yield* fs.writeFileString(target, original);
@@ -2832,7 +2835,7 @@ it.effect("ec_ws_replace refuses escapes, missing files, directories and binary 
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-deny-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-deny-" });
       yield* fs.writeFileString(path.join(workspaceRoot, "file.txt"), "needle\n");
       yield* fs.makeDirectory(path.join(workspaceRoot, "subdir"));
       yield* fs.writeFile(
@@ -2840,7 +2843,7 @@ it.effect("ec_ws_replace refuses escapes, missing files, directories and binary 
         new Uint8Array([0x41, 0x00, 0x42, 0x0a]),
       );
       const blobBefore = yield* fs.readFile(path.join(workspaceRoot, "blob.bin"));
-      const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-out-" });
+      const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-out-" });
       yield* fs.writeFileString(path.join(outsideDir, "secret.txt"), "needle\n");
 
       yield* Effect.gen(function* () {
@@ -2928,7 +2931,7 @@ it.effect("ec_ws_replace preserves CRLF, the BOM and the trailing-newline state"
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-bytes-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-bytes-" });
       yield* fs.writeFileString(
         path.join(workspaceRoot, "crlf.txt"),
         "alpha\r\nneedle one\r\nomega\r\n",
@@ -3018,7 +3021,7 @@ it.effect("ec_ws_replace validates the match and emits unchanged when old equals
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-same-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-same-" });
       const target = path.join(workspaceRoot, "same.txt");
       yield* fs.writeFileString(target, "keep this needle here\nx x\n");
 
@@ -3052,7 +3055,7 @@ it.effect("ec_ws_replace returns bounded excerpts instead of the whole file", ()
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-bound-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-bound-" });
       const target = path.join(workspaceRoot, "long.txt");
       const original = `${"A".repeat(400)}needle${"B".repeat(400)}\nsecond line tail\n`;
       yield* fs.writeFileString(target, original);
@@ -3084,12 +3087,116 @@ it.effect("ec_ws_replace returns bounded excerpts instead of the whole file", ()
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("ec_ws_replace accepts at-limit 8,000-char old and 16,000-char new edits", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-limit-" });
+      const target = path.join(workspaceRoot, "limits.txt");
+      const maxOld = "A".repeat(8_000);
+      const maxNew = "B".repeat(16_000);
+      const deleteOld = "C".repeat(8_000);
+      yield* fs.writeFileString(target, `${maxOld}\n${deleteOld}\n`);
+
+      yield* Effect.gen(function* () {
+        const replaced = expectText(
+          yield* call("ec_ws_replace", {
+            path: "limits.txt",
+            line: 1,
+            old: maxOld,
+            new: maxNew,
+          }),
+        );
+        expect(replaced).toContain("OK limits.txt (1 replacement, L1-1, +1 -1)");
+        expect(yield* fs.readFileString(target)).toBe(`${maxNew}\n${deleteOld}\n`);
+
+        const deleted = expectText(
+          yield* call("ec_ws_replace", {
+            path: "limits.txt",
+            line: 2,
+            old: deleteOld,
+            new: "",
+          }),
+        );
+        expect(deleted).toContain("OK limits.txt (1 replacement, L2-2, +1 -1)");
+        expect(yield* fs.readFileString(target)).toBe(`${maxNew}\n\n`);
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_ws_replace and WorkspaceFileSystem.replaceText reject over-limit edits cleanly", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+        prefix: "ec-ws-replace-overlimit-",
+      });
+      const target = path.join(workspaceRoot, "limits.txt");
+      const original = `${"A".repeat(8_000)}\n`;
+      yield* fs.writeFileString(target, original);
+
+      yield* Effect.gen(function* () {
+        for (const params of [
+          { path: "limits.txt", line: 1, old: "A".repeat(8_001), new: "ok" },
+          { path: "limits.txt", line: 1, old: "A", new: "B".repeat(16_001) },
+        ]) {
+          const result = yield* call("ec_ws_replace", params);
+          expect(AiError.isAiError(result)).toBe(true);
+          if (AiError.isAiError(result)) {
+            expect(result.reason._tag).toBe("ToolParameterValidationError");
+            expect(result.reason.message).toContain("8,000");
+            expect(result.reason.message).toContain("16,000");
+            expect(result.reason.message).toContain("split larger edits into sequential hunks");
+          }
+          expect(yield* fs.readFileString(target)).toBe(original);
+        }
+
+        const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        for (const input of [
+          {
+            cwd: workspaceRoot,
+            relativePath: "limits.txt",
+            line: 1,
+            oldText: "A".repeat(8_001),
+            newText: "ok",
+          },
+          {
+            cwd: workspaceRoot,
+            relativePath: "limits.txt",
+            line: 1,
+            oldText: "A",
+            newText: "B".repeat(16_001),
+          },
+        ]) {
+          const exit = yield* Effect.exit(files.replaceText(input));
+          expect(Exit.isFailure(exit)).toBe(true);
+          if (Exit.isFailure(exit)) {
+            const error = Cause.squash(exit.cause);
+            const isReplaceError = Schema.is(WorkspaceFileSystem.WorkspaceFileReplaceError);
+            expect(isReplaceError(error)).toBe(true);
+            if (isReplaceError(error)) {
+              expect(error.failure).toBe("invalid-input");
+              expect(error.detail).toContain("8,000");
+              expect(error.detail).toContain("16,000");
+              expect(error.detail).toContain("split larger edits into sequential hunks");
+            }
+          }
+          expect(yield* fs.readFileString(target)).toBe(original);
+        }
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ec_ws_replace refuses a read-only client while a full-access one edits", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-access-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-access-" });
       const target = path.join(workspaceRoot, "access.txt");
       yield* fs.writeFileString(target, "alpha needle omega\n");
 
@@ -3137,7 +3244,7 @@ it.effect("ec_ws_replace serializes concurrent edits to different lines of one f
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-lock-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-lock-" });
       const target = path.join(workspaceRoot, "shared.ts");
       yield* fs.writeFileString(target, "first = 1;\nsecond = 2;\nthird = 3;\n");
 
@@ -3212,6 +3319,11 @@ it.effect(
       const search = entries.find((entry) => entry.name === "ec_ws_search")!.inputSchema.properties;
       expect(search).toHaveProperty("query");
       expect(search).not.toHaveProperty("pattern");
+      const replace = entries.find((entry) => entry.name === "ec_ws_replace")!.inputSchema
+        .properties as Record<string, unknown>;
+      expect(replace.old).toEqual({ type: "string", minLength: 1, maxLength: 8000 });
+      expect(replace.new).toEqual({ type: "string", maxLength: 16000 });
+      expect(Object.keys(replace).sort()).toEqual(["line", "new", "old", "path", "root"]);
     }),
 );
 
@@ -3220,7 +3332,7 @@ it.effect("plain-text workspace outputs materially shrink payloads compared to l
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-bytes-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-bytes-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
       const parserSource =
         [
@@ -3446,10 +3558,10 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-replace-res-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-res-" });
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-ws-replace-res-state-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-ws-replace-res-state-" }),
           ),
         );
         yield* fs.makeDirectory(path.join(workspaceRoot, "src", "auth"), { recursive: true });
@@ -3604,7 +3716,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-read-acp-cap-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-read-acp-cap-" });
         yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
 
         const largeLines = Array.from(
@@ -3789,7 +3901,7 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({
-          prefix: "t3-ws-search-acp-cap-",
+          prefix: "ec-ws-search-acp-cap-",
         });
         yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
 
@@ -3946,7 +4058,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-diff-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-diff-" });
         yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
         yield* fs.writeFileString(
           path.join(workspaceRoot, "src", "app.ts"),
@@ -3959,6 +4071,15 @@ it.effect(
           workspaceRoot,
           vcsRun: (input) => {
             calls.push(input);
+            if (input.args.includes("ls-files")) {
+              return Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: "",
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              });
+            }
             if (input.args.includes("missing-ref")) {
               return Effect.succeed({
                 exitCode: ChildProcessSpawner.ExitCode(128),
@@ -4004,8 +4125,10 @@ it.effect(
               "+export const v = 2;",
             ].join("\n"),
           );
-          expect(calls.at(-1)?.command).toBe("git");
-          expect(calls.at(-1)?.args).toEqual([
+          const diffCall = calls.findLast((entry) => entry.args.includes("diff"));
+          const lsFilesCall = calls.findLast((entry) => entry.args.includes("ls-files"));
+          expect(diffCall?.command).toBe("git");
+          expect(diffCall?.args).toEqual([
             "-c",
             "core.quotePath=false",
             "-c",
@@ -4018,7 +4141,18 @@ it.effect(
             "--no-textconv",
             "--",
           ]);
+          expect(lsFilesCall?.args).toEqual([
+            "-c",
+            "core.quotePath=false",
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+          ]);
 
+          const callsBeforeStaged = calls.length;
           const stagedStat = expectText(
             yield* call("ec_diff", {
               staged: true,
@@ -4028,32 +4162,34 @@ it.effect(
           );
           expect(stagedStat.split("\n")[0]).toBe("diff L1-2/2 (staged, stat)");
           expect(stagedStat).toContain("1 file changed");
-          expect(calls.at(-1)?.args).toEqual([
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "color.ui=never",
-            "--no-optional-locks",
-            "--literal-pathspecs",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--stat",
-            "--cached",
-            "--",
-            "src/app.ts",
-            "src/deleted.ts",
+          expect(calls.slice(callsBeforeStaged).map((entry) => entry.args)).toEqual([
+            [
+              "-c",
+              "core.quotePath=false",
+              "-c",
+              "color.ui=never",
+              "--no-optional-locks",
+              "--literal-pathspecs",
+              "diff",
+              "--no-color",
+              "--no-ext-diff",
+              "--no-textconv",
+              "--stat",
+              "--cached",
+              "--",
+              "src/app.ts",
+              "src/deleted.ts",
+            ],
           ]);
 
           const byBaseRef = expectText(yield* call("ec_diff", { baseRef: "HEAD~1" }));
           expect(byBaseRef.split("\n")[0]).toBe("diff L1-4/4 (base=HEAD~1)");
-          expect(calls.at(-1)?.args).toContain("HEAD~1");
+          expect(calls.findLast((entry) => entry.args.includes("diff"))?.args).toContain("HEAD~1");
 
           // Unadvertised runtime alias `baseSha` decodes identically to `baseRef`.
           const byBaseSha = expectText(yield* call("ec_diff", { baseSha: "abc1234" }));
           expect(byBaseSha.split("\n")[0]).toBe("diff L1-4/4 (base=abc1234)");
-          expect(calls.at(-1)?.args).toContain("abc1234");
+          expect(calls.findLast((entry) => entry.args.includes("diff"))?.args).toContain("abc1234");
 
           const badRef = yield* call("ec_diff", { baseRef: "missing-ref" });
           expect(badRef).toMatchObject({ code: "invalid_request" });
@@ -4126,8 +4262,8 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-diff-sec-" });
-        const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-diff-outside-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-diff-sec-" });
+        const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-diff-outside-" });
         const outsideFile = path.join(outsideDir, "secret.txt");
         yield* fs.writeFileString(outsideFile, "secret\n");
 
@@ -4203,7 +4339,7 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-diff-cap-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-diff-cap-" });
 
         // 1. UTF-8 / binary NUL / VcsProcess truncation handling.
         yield* Effect.gen(function* () {
@@ -4262,33 +4398,28 @@ it.effect(
           },
         };
 
+        const diffOnlyVcs = (stdout: string) => (input: VcsProcess.VcsProcessInput) =>
+          Effect.succeed({
+            exitCode: ChildProcessSpawner.ExitCode(0),
+            stdout: input.args.includes("ls-files") ? "" : stdout,
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+
         for (const diffLayer of [
           makeLayer({
             callerId: parentThreadId,
             providerInstanceId: ProviderInstanceId.make("antigravity"),
             workspaceRoot,
-            vcsRun: () =>
-              Effect.succeed({
-                exitCode: ChildProcessSpawner.ExitCode(0),
-                stdout: wideStdout,
-                stderr: "",
-                stdoutTruncated: false,
-                stderrTruncated: false,
-              }),
+            vcsRun: diffOnlyVcs(wideStdout),
           }),
           makeLayer({
             callerId: parentThreadId,
             providerInstanceId: devinInstanceId,
             serverSettings: customSettings,
             workspaceRoot,
-            vcsRun: () =>
-              Effect.succeed({
-                exitCode: ChildProcessSpawner.ExitCode(0),
-                stdout: wideStdout,
-                stderr: "",
-                stdoutTruncated: false,
-                stderrTruncated: false,
-              }),
+            vcsRun: diffOnlyVcs(wideStdout),
           }),
         ]) {
           yield* Effect.gen(function* () {
@@ -4324,14 +4455,7 @@ it.effect(
             makeLayer({
               callerId: parentThreadId,
               workspaceRoot,
-              vcsRun: () =>
-                Effect.succeed({
-                  exitCode: ChildProcessSpawner.ExitCode(0),
-                  stdout: wideStdout,
-                  stderr: "",
-                  stdoutTruncated: false,
-                  stderrTruncated: false,
-                }),
+              vcsRun: diffOnlyVcs(wideStdout),
             }),
           ),
         );
@@ -4354,17 +4478,274 @@ it.effect(
               callerId: parentThreadId,
               providerInstanceId: ProviderInstanceId.make("antigravity"),
               workspaceRoot,
-              vcsRun: () =>
-                Effect.succeed({
-                  exitCode: ChildProcessSpawner.ExitCode(0),
-                  stdout: `${hugeLine}\n${followLine}\n`,
-                  stderr: "",
-                  stdoutTruncated: false,
-                  stderrTruncated: false,
-                }),
+              vcsRun: diffOnlyVcs(`${hugeLine}\n${followLine}\n`),
             }),
           ),
         );
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "ec_diff surfaces untracked files across working, statOnly, paths, baseRef, gitignore, staged, binary, and empty cases",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const vcs = yield* VcsProcess.VcsProcess;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ws-diff-untracked-",
+        });
+
+        const runGit = (args: ReadonlyArray<string>) =>
+          vcs.run({
+            operation: "WorkspaceHandlers.diff.testGit",
+            command: "git",
+            args,
+            cwd: workspaceRoot,
+          });
+
+        yield* runGit(["init"]);
+        yield* runGit(["config", "user.email", "test@example.com"]);
+        yield* runGit(["config", "user.name", "Test User"]);
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, ".gitignore"),
+          "*.ignored\nignored-dir/\n",
+        );
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "tracked.ts"),
+          "export const a = 1;\n",
+        );
+        yield* runGit(["add", ".gitignore", "src/tracked.ts"]);
+        yield* runGit(["commit", "-m", "initial"]);
+
+        // Create untracked text, empty, binary, and gitignored files while tracked tree is still clean.
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "brand-new.ts"),
+          "export const fresh = 1;\nexport const two = 2;\n",
+        );
+        yield* fs.writeFileString(path.join(workspaceRoot, "src", "empty.txt"), "");
+        yield* fs.writeFile(
+          path.join(workspaceRoot, "src", "blob.bin"),
+          new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]),
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "secret.ignored"),
+          "should not appear\n",
+        );
+        yield* fs.makeDirectory(path.join(workspaceRoot, "ignored-dir"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "ignored-dir", "hidden.ts"),
+          "export const hidden = true;\n",
+        );
+
+        const liveLayer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot,
+          vcsRun: (input) => vcs.run(input),
+        });
+
+        yield* Effect.gen(function* () {
+          // (a) Default working ec_diff surfaces untracked text, empty, and binary files; excludes gitignored.
+          const working = expectText(yield* call("ec_diff", {}));
+          expect(working).toContain("diff --git a/src/brand-new.ts b/src/brand-new.ts");
+          expect(working).toContain("new file mode 100644");
+          expect(working).toContain("--- /dev/null");
+          expect(working).toContain("+++ b/src/brand-new.ts");
+          expect(working).toContain("@@ -0,0 +1,2 @@");
+          expect(working).toContain("+export const fresh = 1;");
+          expect(working).toContain("+export const two = 2;");
+          // (f) Binary & empty untracked files
+          expect(working).toContain("diff --git a/src/blob.bin b/src/blob.bin");
+          expect(working).toContain("Binary files /dev/null and b/src/blob.bin differ");
+          expect(working).toContain("diff --git a/src/empty.txt b/src/empty.txt");
+          expect(working).not.toContain("@@ -0,0 +1,0 @@");
+          // (d) Gitignored files excluded
+          expect(working).not.toContain("secret.ignored");
+          expect(working).not.toContain("ignored-dir/hidden.ts");
+
+          // (b) statOnly: true includes untracked files instead of returning 0 diff lines
+          const workingStat = expectText(yield* call("ec_diff", { statOnly: true }));
+          expect(workingStat).not.toBe("0 diff lines (working, stat)");
+          expect(workingStat).toContain("src/brand-new.ts | 2 ++");
+          expect(workingStat).toContain("src/blob.bin | Bin 0 -> 8 bytes");
+          expect(workingStat).toContain("src/empty.txt | 0");
+          expect(workingStat).toContain("3 files changed, 2 insertions(+)");
+          expect(workingStat).not.toContain("secret.ignored");
+
+          // (c) Scoped paths: matching and non-matching untracked files
+          const matchedPath = expectText(yield* call("ec_diff", { paths: ["src/brand-new.ts"] }));
+          expect(matchedPath).toContain("diff --git a/src/brand-new.ts b/src/brand-new.ts");
+          expect(matchedPath).not.toContain("src/blob.bin");
+          expect(matchedPath).not.toContain("src/empty.txt");
+
+          const unmatchedPath = expectText(yield* call("ec_diff", { paths: ["src/tracked.ts"] }));
+          expect(unmatchedPath).toBe("0 diff lines (working)");
+
+          // (e) staged: true strictly excludes untracked files
+          const stagedEmpty = expectText(yield* call("ec_diff", { staged: true }));
+          expect(stagedEmpty).toBe("0 diff lines (staged)");
+          const stagedStatEmpty = expectText(
+            yield* call("ec_diff", { staged: true, statOnly: true }),
+          );
+          expect(stagedStatEmpty).toBe("0 diff lines (staged, stat)");
+
+          // Pagination (cursor + maxLines) across untracked diff lines
+          const page1 = expectText(
+            yield* call("ec_diff", { paths: ["src/brand-new.ts"], maxLines: 4 }),
+          );
+          expect(page1.split("\n")[0]).toBe("diff L1-4/7 (working, truncated, next_cursor=4)");
+          const page2 = expectText(
+            yield* call("ec_diff", { paths: ["src/brand-new.ts"], cursor: "4", maxLines: 4 }),
+          );
+          expect(page2).toBe(
+            [
+              "diff L5-7/7 (working, offset=4)",
+              "@@ -0,0 +1,2 @@",
+              "+export const fresh = 1;",
+              "+export const two = 2;",
+            ].join("\n"),
+          );
+        }).pipe(Effect.provide(liveLayer));
+
+        // Now modify tracked file and stage a separate file to verify combined tracked + untracked stats & staged isolation.
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "tracked.ts"),
+          "export const a = 2;\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "staged.ts"),
+          "export const s = 1;\n",
+        );
+        yield* runGit(["add", "src/staged.ts"]);
+
+        yield* Effect.gen(function* () {
+          const combinedStat = expectText(yield* call("ec_diff", { statOnly: true }));
+          expect(combinedStat).toContain("src/tracked.ts");
+          expect(combinedStat).toContain("src/brand-new.ts | 2 ++");
+          expect(combinedStat).toContain("4 files changed, 3 insertions(+), 1 deletion(-)");
+
+          const stagedOnly = expectText(yield* call("ec_diff", { staged: true }));
+          expect(stagedOnly).toContain("diff --git a/src/staged.ts b/src/staged.ts");
+          expect(stagedOnly).not.toContain("src/brand-new.ts");
+          expect(stagedOnly).not.toContain("src/blob.bin");
+
+          // baseRef working comparison also includes untracked files.
+          const baseRefDiff = expectText(yield* call("ec_diff", { baseRef: "HEAD" }));
+          expect(baseRefDiff).toContain("diff --git a/src/tracked.ts b/src/tracked.ts");
+          expect(baseRefDiff).toContain("diff --git a/src/brand-new.ts b/src/brand-new.ts");
+        }).pipe(Effect.provide(liveLayer));
+
+        // Untracked files also honor ACP inline byte caps with cursor pagination.
+        const wideUntrackedLines = Array.from(
+          { length: 60 },
+          (_, index) =>
+            `export const line_${String(index + 1).padStart(3, "0")} = "${"y".repeat(220)}";`,
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "wide-untracked.ts"),
+          `${wideUntrackedLines.join("\n")}\n`,
+        );
+        yield* Effect.gen(function* () {
+          const collected: string[] = [];
+          let cursor: string | undefined;
+          let pages = 0;
+          do {
+            pages += 1;
+            const page = expectText(
+              yield* call("ec_diff", {
+                paths: ["src/wide-untracked.ts"],
+                ...(cursor === undefined ? {} : { cursor }),
+              }),
+            );
+            expect(Buffer.byteLength(page, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+            const [header, ...body] = page.split("\n");
+            collected.push(...body);
+            const match = /next_cursor=(\d+)/.exec(header!);
+            cursor = match?.[1];
+          } while (cursor !== undefined);
+          expect(pages).toBeGreaterThan(1);
+          expect(collected[0]).toBe("diff --git a/src/wide-untracked.ts b/src/wide-untracked.ts");
+          expect(collected.at(-1)).toBe(`+${wideUntrackedLines.at(-1)}`);
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              workspaceRoot,
+              vcsRun: (input) => vcs.run(input),
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+it.live(
+  "ec_diff deduplicates long-path files tracked at baseRef and now untracked when statOnly is true",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const vcs = yield* VcsProcess.VcsProcess;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-ws-diff-long-baseref-",
+        });
+
+        const runGit = (args: ReadonlyArray<string>) =>
+          vcs.run({
+            operation: "WorkspaceHandlers.diff.testGit",
+            command: "git",
+            args,
+            cwd: workspaceRoot,
+          });
+
+        yield* runGit(["init"]);
+        yield* runGit(["config", "user.email", "test@example.com"]);
+        yield* runGit(["config", "user.name", "Test User"]);
+
+        const longRelPath =
+          "apps/server/src/very/deeply/nested/workspace/directory/structure/long-tracked-then-untracked-file.ts";
+        const longAbsPath = path.join(workspaceRoot, ...longRelPath.split("/"));
+        yield* fs.makeDirectory(path.dirname(longAbsPath), { recursive: true });
+        yield* fs.writeFileString(longAbsPath, "export const value = 1;\n");
+        yield* runGit(["add", longRelPath]);
+        yield* runGit(["commit", "-m", "initial long path"]);
+
+        // Remove from index and modify on disk: git diff --stat HEAD truncates the path with ".../"
+        // while git ls-files --others also reports the full untracked path.
+        yield* runGit(["rm", "--cached", longRelPath]);
+        yield* fs.writeFileString(
+          longAbsPath,
+          "export const value = 2;\nexport const extra = 3;\n",
+        );
+
+        const liveLayer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot,
+          vcsRun: (input) => vcs.run(input),
+        });
+
+        yield* Effect.gen(function* () {
+          const statOut = expectText(yield* call("ec_diff", { baseRef: "HEAD", statOnly: true }));
+          const statRows = statOut
+            .split("\n")
+            .filter(
+              (line) => line.includes("|") && line.includes("long-tracked-then-untracked-file.ts"),
+            );
+          expect(statRows).toHaveLength(1);
+          expect(statOut).toContain("1 file changed");
+          expect(statOut).not.toContain("2 files changed");
+
+          const patchOut = expectText(yield* call("ec_diff", { baseRef: "HEAD" }));
+          const patchHeaders = patchOut
+            .split("\n")
+            .filter((line) => line === `diff --git a/${longRelPath} b/${longRelPath}`);
+          expect(patchHeaders).toHaveLength(1);
+        }).pipe(Effect.provide(liveLayer));
+      }),
+    ).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
 );

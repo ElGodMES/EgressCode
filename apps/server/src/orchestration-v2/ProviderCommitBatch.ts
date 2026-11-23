@@ -76,7 +76,7 @@ function collect(queue: Queue.Queue<Job>) {
 }
 
 const CurrentWorker = Context.Reference<number | undefined>(
-  "t3/ProviderCommitBatch/CurrentWorker",
+  "ec/ProviderCommitBatch/CurrentWorker",
   {
     defaultValue: () => undefined,
   },

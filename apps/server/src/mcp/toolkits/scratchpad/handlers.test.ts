@@ -232,11 +232,11 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({
-          prefix: "t3-scratchpad-workspace-",
+          prefix: "ec-scratchpad-workspace-",
         });
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-state-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-state-" }),
           ),
         );
         const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
@@ -507,14 +507,14 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({
-          prefix: "t3-checklist-teams-",
+          prefix: "ec-checklist-teams-",
         });
         const childWorktreeRoot = yield* fs.makeTempDirectoryScoped({
-          prefix: "t3-checklist-child-worktree-",
+          prefix: "ec-checklist-child-worktree-",
         });
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-state-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-state-" }),
           ),
         );
         const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
@@ -658,7 +658,7 @@ it.effect("ec_checklist add uses non-empty items, falls back to text, and never 
     Effect.gen(function* () {
       const configLayer = Layer.succeedContext(
         yield* Layer.build(
-          ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-state-" }),
+          ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-state-" }),
         ),
       );
 
@@ -726,7 +726,7 @@ it.effect(
         const path = yield* Path.Path;
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-checklist-atomic-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-atomic-" }),
           ),
         );
         const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
@@ -842,7 +842,7 @@ it.effect(
           yield* lastResult(
             toolkit.handle("ec_checklist", {
               action: "add_item",
-              text: "T3 implement lessons follow-up",
+              text: "EC implement lessons follow-up",
             }),
           );
           const beforeAmbiguous = yield* fs.readFileString(checklistPath);
@@ -912,7 +912,7 @@ it.effect("ec_checklist persists typed metadata and validates DAG mutations atom
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const configLayer = Layer.succeedContext(
-        yield* Layer.build(ServerConfig.layerTest(process.cwd(), { prefix: "t3-checklist-dag-" })),
+        yield* Layer.build(ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-dag-" })),
       );
       const threadId = ThreadId.make("thread-dag");
       const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
@@ -1063,7 +1063,7 @@ it.effect(
         const path = yield* Path.Path;
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-cas-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-cas-" }),
           ),
         );
         const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
@@ -1238,7 +1238,7 @@ it.effect(
       Effect.gen(function* () {
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-race-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-race-" }),
           ),
         );
         const parentThreadId = ThreadId.make("thread-race-parent");
@@ -1473,7 +1473,7 @@ it.effect(
         const path = yield* Path.Path;
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-lock-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-lock-" }),
           ),
         );
         const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
@@ -1629,7 +1629,7 @@ it.effect(
         const path = yield* Path.Path;
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-read-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-read-" }),
           ),
         );
         const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
@@ -1888,7 +1888,7 @@ it.effect(
         const path = yield* Path.Path;
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-inspector-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-inspector-" }),
           ),
         );
         const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
@@ -2123,11 +2123,11 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({
-          prefix: "t3-reservations-workspace-",
+          prefix: "ec-reservations-workspace-",
         });
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-reservations-state-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-reservations-state-" }),
           ),
         );
         const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
@@ -2380,7 +2380,7 @@ it.effect(
       Effect.gen(function* () {
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-acp-cap-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-acp-cap-" }),
           ),
         );
         const teamThreadId = ThreadId.make("thread-acp-cap-team");

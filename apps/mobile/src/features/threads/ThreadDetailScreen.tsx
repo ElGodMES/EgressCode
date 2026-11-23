@@ -24,7 +24,7 @@ import {
   snoozeWakeLabel,
 } from "@egresscode/client-runtime/state/thread-settled";
 import type { WorktreeSetupCardProps } from "./worktree-setup-card";
-import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
+import type { ComposerTextPaste } from "../../native/EcComposerEditor.types";
 import { type EnvironmentConnectionPhase } from "@egresscode/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@egresscode/client-runtime/state/shell";
 import type { HandoffEndpoints } from "@egresscode/client-runtime/handoff";
@@ -47,7 +47,7 @@ import type {
   MessageId,
   RuntimeRequestId,
   ScopedThreadRef,
-  ServerConfig as T3ServerConfig,
+  ServerConfig as EcServerConfig,
   UsageLimitsReport,
   RunId,
 } from "@egresscode/contracts";
@@ -279,7 +279,7 @@ export interface ThreadDetailScreenProps {
   readonly selectedThreadQueueCount: number;
   readonly queuedMessages: ReadonlyArray<QueuedThreadMessage>;
   readonly dispatchingMessageId: MessageId | null;
-  readonly serverConfig: T3ServerConfig | null;
+  readonly serverConfig: EcServerConfig | null;
   readonly layoutVariant?: LayoutVariant;
   readonly usesAutomaticContentInsets?: boolean;
   readonly onHeaderMaterialVisibilityChange?: (visible: boolean) => void;

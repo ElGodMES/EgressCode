@@ -45,7 +45,7 @@ function render(
     root.render(
       <BranchNamingSettings
         mode={mode}
-        prefix={saved.prefix ?? "t3"}
+        prefix={saved.prefix ?? "ec"}
         instructions={saved.instructions ?? "Use issue IDs."}
         disabled={{ mode: disabled, prefix: disabled, instructions: disabled }}
         onChange={onChange}

@@ -248,7 +248,7 @@ export const layer = Layer.effect(
         DesktopHomeOwner.readLiveHomeOwner().pipe(
           Effect.flatMap((owner) =>
             electronDialog.showErrorBox(
-              "This T3 home is unavailable",
+              "This EC home is unavailable",
               DesktopHomeOwner.homeOwnedMessage(owner),
             ),
           ),

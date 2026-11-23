@@ -1,4 +1,9 @@
 import type * as AcpSchema from "effect-acp/compat";
+import {
+  acpPermissionDisposition,
+  type AcpPermissionDisposition,
+  type AcpRuntimePolicy,
+} from "@egresscode/provider-acp/server/clientPolicy";
 import type { AcpToolCallState } from "@egresscode/provider-acp/server/runtimeModel";
 import type { AcpAdapterV2SubagentUpdate } from "@egresscode/provider-acp/server/adapter";
 
@@ -69,6 +74,51 @@ export function extractDevinSubagentUpdate(
     status: completed ? (completed.success === false ? "failed" : "completed") : "running",
     result: typeof completed?.summary === "string" ? completed.summary : null,
   };
+}
+
+function isDevinExitPlanModeRequest(request: AcpSchema.RequestPermissionRequest): boolean {
+  if (request.toolCall.kind === "switch_mode") return true;
+  if (
+    request.options.some((option) => {
+      const optionId = option.optionId.trim();
+      return optionId === "plan_bypass" || optionId === "plan_accept_edits";
+    })
+  ) {
+    return true;
+  }
+  const title = request.toolCall.title?.trim().toLowerCase();
+  if (title === "exit plan mode" || title === "exit_plan_mode") return true;
+  const inferenceToolName = record(request.toolCall._meta)?.["cognition.ai/inferenceToolName"];
+  return (
+    typeof inferenceToolName === "string" &&
+    inferenceToolName.trim().toLowerCase() === "exit_plan_mode"
+  );
+}
+
+function isReadOnlyDevinPolicy(policy: AcpRuntimePolicy): boolean {
+  if (policy.interactionMode === "plan") return true;
+  if (record(policy.sandboxPolicy)?.type === "readOnly") return true;
+  switch (policy.delegatedRole?.trim().toLowerCase()) {
+    case "planner":
+    case "inspector":
+    case "inspector leaf":
+    case "reviewer":
+    case "review":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** Never let Devin's native exit_plan_mode flip a read-only or delegated plan session into Code mode. */
+export function devinPermissionDisposition(
+  policy: AcpRuntimePolicy,
+  request: AcpSchema.RequestPermissionRequest,
+): AcpPermissionDisposition {
+  if (isDevinExitPlanModeRequest(request) && isReadOnlyDevinPolicy(policy)) {
+    return "deny";
+  }
+  return acpPermissionDisposition(policy, request);
 }
 
 // Devin's plan exit offers several allow_once options in no promised order; EC never answers with bypass.

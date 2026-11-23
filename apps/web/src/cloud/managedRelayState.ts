@@ -60,10 +60,10 @@ const accountSerial = {
   key: (input: { readonly accountId: string }) => input.accountId,
 } as const;
 
-export const createManagedRelayT3ChatLinkRequestCommand = createRuntimeCommand(
+export const createManagedRelayEcChatLinkRequestCommand = createRuntimeCommand(
   managedRelayAtomRuntime,
   {
-    label: "web:managed-relay:create-t3chat-link-request",
+    label: "web:managed-relay:create-ecchat-link-request",
     scheduler: managedRelayMutationScheduler,
     concurrency: accountSerial,
     execute: (input: { readonly accountId: string }, registry) =>
@@ -71,24 +71,24 @@ export const createManagedRelayT3ChatLinkRequestCommand = createRuntimeCommand(
   },
 );
 
-export const unlinkManagedRelayT3ChatCommand = createRuntimeCommand(managedRelayAtomRuntime, {
-  label: "web:managed-relay:unlink-t3chat",
+export const unlinkManagedRelayEcChatCommand = createRuntimeCommand(managedRelayAtomRuntime, {
+  label: "web:managed-relay:unlink-ecchat",
   scheduler: managedRelayMutationScheduler,
   concurrency: accountSerial,
   execute: (input: { readonly accountId: string }, registry) =>
     unlinkManagedRelayEcChat(registry, input),
 });
 
-const EMPTY_T3CHAT_LINK_ATOM = Atom.make(
+const EMPTY_ECCHAT_LINK_ATOM = Atom.make(
   AsyncResult.success<RelayEcChatLinkResponse>({ available: false, link: null }),
-).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:web:t3chat-link:null"));
+).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:web:ecchat-link:null"));
 
-export function useManagedRelayT3ChatLink() {
+export function useManagedRelayEcChatLink() {
   const session = useAtomValue(managedRelaySessionAtom);
   const accountId = session?.accountId ?? null;
   const atom = accountId
     ? managedRelayQueryManager.ecChatLinkAtom(accountId)
-    : EMPTY_T3CHAT_LINK_ATOM;
+    : EMPTY_ECCHAT_LINK_ATOM;
   const snapshot = readManagedRelaySnapshotState(useAtomValue(atom));
   const refresh = () => {
     if (accountId) {
@@ -147,19 +147,19 @@ export function useManagedRelayDevices() {
   };
 }
 
-/** How this account can raise its tunnel cap: link T3 Chat, or upgrade the linked plan. */
+/** How this account can raise its tunnel cap: link EC Chat, or upgrade the linked plan. */
 export type ManagedTunnelUpgrade = "link" | "pro" | "premier" | null;
 
-// Mirrors the relay's cap: a manual override is exact, otherwise the T3 Chat plan raises the default.
-function managedTunnelCap(t3Chat: RelayEcChatLinkResponse): {
+// Mirrors the relay's cap: a manual override is exact, otherwise the EC Chat plan raises the default.
+function managedTunnelCap(ecChat: RelayEcChatLinkResponse): {
   readonly limit: number;
   readonly upgrade: ManagedTunnelUpgrade;
 } {
-  if (t3Chat.maxTunnelsOverride !== undefined) {
-    return { limit: t3Chat.maxTunnelsOverride, upgrade: null };
+  if (ecChat.maxTunnelsOverride !== undefined) {
+    return { limit: ecChat.maxTunnelsOverride, upgrade: null };
   }
-  if (!t3Chat.available) return { limit: DEFAULT_MANAGED_TUNNEL_LIMIT, upgrade: null };
-  switch (t3Chat.link?.plan) {
+  if (!ecChat.available) return { limit: DEFAULT_MANAGED_TUNNEL_LIMIT, upgrade: null };
+  switch (ecChat.link?.plan) {
     case "premier":
       return { limit: ECCHAT_PLAN_TUNNEL_LIMITS.premier, upgrade: null };
     case "pro":
@@ -171,7 +171,7 @@ function managedTunnelCap(t3Chat: RelayEcChatLinkResponse): {
   }
 }
 
-/** Refetches the account's environments and T3 Chat plan after a tunnel changes. */
+/** Refetches the account's environments and EC Chat plan after a tunnel changes. */
 export function refreshManagedTunnelUsage() {
   const accountId = appAtomRegistry.get(managedRelaySessionAtom)?.accountId;
   if (!accountId) return;
@@ -182,14 +182,14 @@ export function refreshManagedTunnelUsage() {
 /** Managed tunnels on this account and its cap. Null fields are still loading or failed. */
 export function useManagedTunnelUsage() {
   const environments = useManagedRelayEnvironments();
-  const t3Chat = useManagedRelayT3ChatLink();
+  const ecChat = useManagedRelayEcChatLink();
   const used =
     environments.accountId === null
       ? null
       : (environments.data?.filter(
           (environment) => environment.endpoint.providerKind === "cloudflare_tunnel",
         ).length ?? null);
-  const cap = t3Chat.accountId !== null && t3Chat.data ? managedTunnelCap(t3Chat.data) : null;
+  const cap = ecChat.accountId !== null && ecChat.data ? managedTunnelCap(ecChat.data) : null;
   return {
     used,
     limit: cap?.limit ?? null,

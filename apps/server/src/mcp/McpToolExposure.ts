@@ -42,7 +42,9 @@ export const REVIEWER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_lesson_add",
   "ec_scratchpad",
   "ec_checklist",
+  "ec_verify",
   "ec_verify_diff",
+  "ec_build_hint",
 ]);
 
 export const CODER_CORE_TOOLS: ReadonlySet<string> = new Set([
@@ -140,7 +142,7 @@ export class McpToolExposure extends Context.Service<
       role?: DelegatedLineageRole,
     ) => boolean;
   }
->()("t3/mcp/McpToolExposure") {}
+>()("ec/mcp/McpToolExposure") {}
 
 const score = (tool: ListedTool, terms: ReadonlyArray<string>) => {
   const name = tool.name.toLowerCase();

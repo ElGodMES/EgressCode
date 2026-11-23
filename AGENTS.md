@@ -20,8 +20,8 @@ for product direction, craft, and terminology.
 - Capture visual fixes before and after. Server-only fixes need a test and runtime transcript.
   Use [`vp run scenarios:prove`](docs/operations/scenarios.md) for web-reproducible bugs.
 - For user-visible frontend changes, the primary agent verifies once after integration using
-  isolated state and [test-t3-app](.agents/skills/test-t3-app/SKILL.md) for web or
-  [test-t3-mobile](.agents/skills/test-t3-mobile/SKILL.md) for mobile. Subagents run targeted tests.
+  isolated state and [test-ec-app](.agents/skills/test-ec-app/SKILL.md) for web or
+  [test-ec-mobile](.agents/skills/test-ec-mobile/SKILL.md) for mobile. Subagents run targeted tests.
   Use Replay (dev) for streaming or the cheapest real model for provider-specific behavior.
 - Keep [Testing](docs/internals/testing.md) in sync with the test rules here.
 
@@ -85,16 +85,16 @@ Before declaring frontend work done, report which checks applied.
 
 ## Dev Servers & Isolated State
 
-- Worktrees install via `t3.json`. Wait while `.t3/setup-running` names a live PID. Check
-  `.t3/setup-done` or the error tail in `.t3/setup-failed`. Run `vp i` when there is no marker.
-- Worktree dev state defaults to `.t3` ahead of ambient `ECCODE_HOME`. Explicit `--home-dir` wins.
+- Worktrees install via `ec.json`. Wait while `.ec/setup-running` names a live PID. Check
+  `.ec/setup-done` or the error tail in `.ec/setup-failed`. Run `vp i` when there is no marker.
+- Worktree dev state defaults to `.ec` ahead of ambient `ECCODE_HOME`. Explicit `--home-dir` wins.
   Read actual ports from `[dev-runner]`. Port selection is stable by worktree unless a port is occupied.
 - For tailnet sharing, run `vp run dev --share` and give the full `pairingUrl:` to the unpaired browser.
   Leave the link for the user and let the dev runner manage Tailscale. A reusable dev cookie can use
   the bare origin. Mint a fresh standard-scope link with `node apps/server/src/bin.ts pair` if needed.
   The startup link has admin scopes for Connections. Keep credentials and startup links private.
   See [Reusable dev credential](docs/operations/development.md#reusable-dev-credential) for `ECCODE_DEV_AUTH_TOKEN`
-  in the main checkout's gitignored `.env`, which `t3.json` links into worktrees.
+  in the main checkout's gitignored `.env`, which `ec.json` links into worktrees.
 - Run servers, Metro, and builds in your own session. Stop the dev runner through the harness so
   Vite and the server stop together. Detach only when asked. On Linux the dev runner enforces
   `--memory-limit-gb` (default half of RAM, capped at 16 GiB).
@@ -113,7 +113,7 @@ Before declaring frontend work done, report which checks applied.
   Copy `secrets` or `settings.json` only when the flow needs them.
 - Before Metro, run `vp run mobile:install <ios|android> [device-id]` for missing or stale clients.
   It defaults to the only booted or connected device and reuses builds by native fingerprint.
-  Read the build log path from its JSON output. See [test-t3-mobile](.agents/skills/test-t3-mobile/SKILL.md).
+  Read the build log path from its JSON output. See [test-ec-mobile](.agents/skills/test-ec-mobile/SKILL.md).
 
 ### Test conventions
 

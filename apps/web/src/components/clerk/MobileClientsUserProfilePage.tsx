@@ -94,7 +94,7 @@ function EmptyMobileClients() {
       <EmptyHeader>
         <EmptyTitle>No mobile clients</EmptyTitle>
         <EmptyDescription>
-          Install Egress Code on your phone and sign in to T3 Connect to get push notifications and
+          Install Egress Code on your phone and sign in to EC Connect to get push notifications and
           Live Activities.
         </EmptyDescription>
       </EmptyHeader>

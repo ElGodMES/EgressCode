@@ -126,7 +126,7 @@ jobs:
 
       - name: Prepare build directories
         run: |
-          cache="$HOME/.cache/t3-android-dev-client"
+          cache="$HOME/.cache/ec-android-dev-client"
           {
             echo "GRADLE_USER_HOME=$cache/gradle"
             echo "CCACHE_DIR=$cache/ccache"
@@ -147,7 +147,7 @@ jobs:
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         with:
           key: ${{ github.repository }}-android-dev-client-${{ matrix.abi }}
-          path: ~/.cache/t3-android-dev-client
+          path: ~/.cache/ec-android-dev-client
 
       - name: Configure Gradle and ccache
         run: |
@@ -187,7 +187,7 @@ jobs:
           import { homedir } from "node:os";
           import { join } from "node:path";
           const { endpoint } = JSON.parse(readFileSync(".task-cache.json", "utf8"));
-          const directory = join(homedir(), ".config/t3-task-cache");
+          const directory = join(homedir(), ".config/ec-task-cache");
           mkdirSync(directory, { recursive: true, mode: 0o700 });
           writeFileSync(
             join(directory, "credentials.json"),
@@ -295,7 +295,7 @@ jobs:
           import { homedir } from "node:os";
           import { join } from "node:path";
           const { endpoint } = JSON.parse(readFileSync(".task-cache.json", "utf8"));
-          const directory = join(homedir(), ".config/t3-task-cache");
+          const directory = join(homedir(), ".config/ec-task-cache");
           mkdirSync(directory, { recursive: true, mode: 0o700 });
           writeFileSync(
             join(directory, "credentials.json"),

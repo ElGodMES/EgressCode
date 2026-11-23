@@ -174,7 +174,7 @@ export class McpClientAuthenticator extends Context.Service<
       request: HttpServerRequest.HttpServerRequest,
     ) => Effect.Effect<McpInvocationContext.McpInvocationScope | undefined>;
   }
->()("t3/mcp/McpHttpServer/McpClientAuthenticator") {}
+>()("ec/mcp/McpHttpServer/McpClientAuthenticator") {}
 
 type AuthenticatedHttpEffect = Effect.Effect<
   HttpServerResponse.HttpServerResponse,
@@ -254,7 +254,7 @@ const parseModeLimit = (value: string) => {
 const invalidModeLimit = HttpServerResponse.jsonUnsafe(
   {
     error: "invalid_mode_limit",
-    message: "T3-Mode-Limit must be <runtimeMode>/<interactionMode>, e.g. auto/default.",
+    message: "EC-Mode-Limit must be <runtimeMode>/<interactionMode>, e.g. auto/default.",
   },
   { status: 400, headers: { "cache-control": "no-store" } },
 );
@@ -816,7 +816,13 @@ const customIssueMessage = (issue: SchemaIssue.Issue): string | undefined => {
   ) {
     return issue.annotations.message;
   }
-  if (issue._tag === "Filter" || issue._tag === "Encoding" || issue._tag === "Pointer") {
+  if (issue._tag === "Filter") {
+    if (typeof issue.filter.annotations?.message === "string") {
+      return issue.filter.annotations.message;
+    }
+    return customIssueMessage(issue.issue);
+  }
+  if (issue._tag === "Encoding" || issue._tag === "Pointer") {
     return customIssueMessage(issue.issue);
   }
   if (issue._tag === "Composite" || issue._tag === "AnyOf") {
@@ -2010,7 +2016,7 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
     registrations,
   }).pipe(Layer.provide(layerMcpAuthMiddleware));
 
-/** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
+/** Every tool the EC MCP server advertises. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(
   layerPreviewToolkit,
   layerOrchestratorToolkit,

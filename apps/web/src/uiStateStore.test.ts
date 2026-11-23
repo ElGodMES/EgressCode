@@ -253,7 +253,7 @@ describe("uiStateStore persistence", () => {
   });
 
   it("restores the sidebar project scope across reloads", () => {
-    const keys = ["github.com/ElGodMES/EgressCode", "github.com/pingdotgg/uploadthing"];
+    const keys = ["github.com/ElGodMES/EgressCode", "github.com/egresscode/uploadthing"];
     persistState(makeUiState({ sidebarProjectScopeKeys: keys }));
 
     const persisted = JSON.parse(

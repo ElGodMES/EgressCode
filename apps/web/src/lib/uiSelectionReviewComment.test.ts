@@ -13,7 +13,7 @@ describe("buildUiSelectionReviewComment", () => {
       sourceText: "Planner task\nowned task",
     });
 
-    expect(comment.filePath).toBe("t3://thread/thread-1/checklist");
+    expect(comment.filePath).toBe("ec://thread/thread-1/checklist");
     expect(comment.sectionTitle).toBe("Checklist");
     expect(comment.rangeLabel).toBe("L2");
     expect(comment.diff).toBe("owned task");

@@ -1,11 +1,13 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import type { RuntimeMode } from "@egresscode/contracts";
+import type { ProviderInteractionMode, RuntimeMode } from "@egresscode/contracts";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 export interface AcpRuntimePolicy {
   readonly runtimeMode: RuntimeMode;
+  readonly interactionMode?: ProviderInteractionMode;
+  readonly delegatedRole?: string;
   readonly cwd: string | null;
   readonly approvalPolicy?: unknown;
   readonly sandboxPolicy?: unknown;
@@ -140,6 +142,25 @@ function acpWorkspaceWriteAllowsMutation(
   return true;
 }
 
+function isReadOnlyDelegatedRole(role: string | undefined): boolean {
+  switch (role?.trim().toLowerCase()) {
+    case "planner":
+    case "inspector":
+    case "inspector leaf":
+    case "reviewer":
+    case "review":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function isUnconditionallyReadOnlyAcpPolicy(runtimePolicy: AcpRuntimePolicy): boolean {
+  return (
+    runtimePolicy.interactionMode === "plan" || isReadOnlyDelegatedRole(runtimePolicy.delegatedRole)
+  );
+}
+
 function acpOperationDisposition(
   runtimePolicy: AcpRuntimePolicy,
   operation: AcpPolicyOperation,
@@ -147,6 +168,9 @@ function acpOperationDisposition(
   const toolKind = operation.kind ?? "other";
   if (isAcpReadKind(toolKind)) {
     return acpReadDisposition(runtimePolicy);
+  }
+  if (isUnconditionallyReadOnlyAcpPolicy(runtimePolicy)) {
+    return "deny";
   }
   if (acpPolicyRequiresApproval(runtimePolicy)) {
     return "ask";
@@ -221,6 +245,16 @@ export function acpClientExecuteDisposition(
   return acpOperationDisposition(runtimePolicy, { kind: "execute", locations: undefined });
 }
 
+export function acpClientWriteDisposition(
+  runtimePolicy: AcpRuntimePolicy,
+  path: string,
+): AcpPermissionDisposition {
+  return acpOperationDisposition(runtimePolicy, {
+    kind: "edit",
+    locations: [{ path }],
+  });
+}
+
 export interface AcpApprovalGrantInput {
   /** The approved request's ACP tool kind, after ID-only requests take their tracked call's kind. */
   readonly toolKind: string;
@@ -231,22 +265,35 @@ export interface AcpApprovalGrantInput {
 export interface AcpClientPolicyGrants {
   readonly recordApproval: (input: AcpApprovalGrantInput) => void;
   readonly allowsExecute: (turnKey: string | null) => boolean;
+  readonly allowsWrite: (turnKey: string | null) => boolean;
 }
 
-/** ACP cannot link commands to terminals; approved execute requests grant execution for the turn or accepted session. */
+/** ACP cannot link commands or file writes to client RPCs; approved requests grant matching client RPCs for the turn or accepted session. */
 export function makeAcpClientPolicyGrants(): AcpClientPolicyGrants {
   let sessionExecute = false;
   let turnExecute: string | null = null;
+  let sessionWrite = false;
+  let turnWrite: string | null = null;
   return {
     recordApproval: (input) => {
-      // Other kinds also show as command cards, but approving them must not open terminals.
-      if (input.toolKind !== "execute") return;
-      if (input.scope === "session") {
-        sessionExecute = true;
-      } else {
-        turnExecute = input.turnKey;
+      // Never conflate execute approvals with file-write approvals or vice versa.
+      if (input.toolKind === "execute") {
+        if (input.scope === "session") {
+          sessionExecute = true;
+        } else {
+          turnExecute = input.turnKey;
+        }
+        return;
+      }
+      if (isAcpMutationKind(input.toolKind)) {
+        if (input.scope === "session") {
+          sessionWrite = true;
+        } else {
+          turnWrite = input.turnKey;
+        }
       }
     },
     allowsExecute: (turnKey) => sessionExecute || (turnKey !== null && turnExecute === turnKey),
+    allowsWrite: (turnKey) => sessionWrite || (turnKey !== null && turnWrite === turnKey),
   };
 }

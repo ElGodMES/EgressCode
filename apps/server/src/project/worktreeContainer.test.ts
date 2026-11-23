@@ -27,7 +27,7 @@ it.layer(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))(
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const isWorktreeContainer = yield* makeIsWorktreeContainer;
-        const fixture = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-container-test-" });
+        const fixture = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-container-test-" });
 
         const source = path.join(fixture, "source");
         yield* fileSystem.makeDirectory(source);

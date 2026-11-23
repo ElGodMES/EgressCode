@@ -589,7 +589,10 @@ function demoteScratchpadHeadings(notes: string) {
   return parts.length === 0 ? notes : parts.join("") + notes.slice(cursor);
 }
 
-function threadTokenTotals(thread: ConversationExportThreadNode) {
+function threadTokenTotals(
+  thread: ConversationExportThreadNode,
+  countedChildThreadIds = new Set<string>([thread.threadId]),
+) {
   let input = 0;
   let output = 0;
   let childInput = 0;
@@ -603,7 +606,10 @@ function threadTokenTotals(thread: ConversationExportThreadNode) {
       if (item.type !== "subagent") continue;
       subagents += 1;
       if (item.childExport?.status !== "exported") continue;
-      const child = threadTokenTotals(item.childExport.thread);
+      const childThreadId = item.childExport.thread.threadId;
+      if (countedChildThreadIds.has(childThreadId)) continue;
+      countedChildThreadIds.add(childThreadId);
+      const child = threadTokenTotals(item.childExport.thread, countedChildThreadIds);
       childInput += child.input + child.childInput;
       childOutput += child.output + child.childOutput;
     }

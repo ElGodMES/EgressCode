@@ -8,6 +8,7 @@ import {
   normalizeDevinToolCall,
   extractDevinSubagentUpdate,
   devinAnswerablePermissionOptions,
+  devinPermissionDisposition,
 } from "./devinAcp.ts";
 import { isDevinAcpRegistrySettings } from "./devinUsage.ts";
 import { extractDroidElicitationForm } from "./droidAcp.ts";
@@ -369,6 +370,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
           normalizeSessionUpdate: normalizeDevinSessionUpdate,
           normalizeToolCall: normalizeDevinToolCall,
           extractSubagentUpdate: extractDevinSubagentUpdate,
+          permissionDisposition: devinPermissionDisposition,
           answerablePermissionOptions: devinAnswerablePermissionOptions,
         }
       : {}),

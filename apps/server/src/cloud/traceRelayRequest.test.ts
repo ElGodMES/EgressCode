@@ -25,7 +25,7 @@ describe("relay request tracing", () => {
         },
       });
       const request = HttpServerRequest.fromWeb(
-        new Request("https://environment.example.test/api/t3-cloud/mint-credential", {
+        new Request("https://environment.example.test/api/ec-connect/mint-credential", {
           headers: {
             traceparent: "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
           },
@@ -46,7 +46,7 @@ describe("relay request tracing", () => {
 });
 
 describe("relay request tracing boundary", () => {
-  it.effect("exports a T3 Connect handler span but not its local work", () =>
+  it.effect("exports a EC Connect handler span but not its local work", () =>
     Effect.gen(function* () {
       const productSpans: Array<string> = [];
       const localSpans: Array<string> = [];

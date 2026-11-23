@@ -69,6 +69,11 @@ import {
   acpProviderOptionDescriptors,
 } from "@egresscode/provider-acp/server/sessionConfig";
 import {
+  acpClientExecuteDisposition,
+  acpClientWriteDisposition,
+  acpPermissionDisposition,
+} from "@egresscode/provider-acp/server/clientPolicy";
+import {
   extractXAiAcpSubagentUpdate,
   makeGrokAdapterV2,
   makeXAiPromptCompletionRuntime,
@@ -147,7 +152,7 @@ const bundledReplayAgentPath = Deferred.await(bundledAgents).pipe(
 const bundleAgents = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const outDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-acp-agents-" });
+  const outDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-acp-agents-" });
   const input = {
     mock: yield* path.fromFileUrl(new URL("../../../scripts/acp-mock-agent.ts", import.meta.url)),
     replay: yield* path.fromFileUrl(
@@ -204,7 +209,33 @@ describe("acpPerTurnPromptUsage", () => {
         reasoningTokens: 3,
       },
     );
-    // Antigravity 1.4.5: its harness reports prompt tokens without the 24 cached ones.
+    // Antigravity 1.4.5: its harness reports prompt tokens without the 24 cached ones (totalTokens 78 = 42 + 24 + 3 + 9).
+    assert.deepEqual(
+      acpPerTurnPromptUsage(
+        {
+          inputTokens: 42,
+          outputTokens: 3,
+          totalTokens: 78,
+          cachedReadTokens: 24,
+          cachedWriteTokens: 0,
+          thoughtTokens: 9,
+        },
+        false,
+        "completed",
+        true,
+      ),
+      {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 66,
+        outputTokens: 12,
+        cachedInputTokens: 24,
+        cacheCreationTokens: 0,
+        reasoningTokens: 9,
+      },
+    );
+    // Inclusive Gemini inputTokens: totalTokens 54 = 42 + 3 + 9, so 42 already includes the 24 cached tokens.
     assert.deepEqual(
       acpPerTurnPromptUsage(
         {
@@ -223,7 +254,7 @@ describe("acpPerTurnPromptUsage", () => {
         usageScope: "main_agent",
         usageStatus: "complete",
         hasSubagents: false,
-        inputTokens: 66,
+        inputTokens: 42,
         outputTokens: 12,
         cachedInputTokens: 24,
         cacheCreationTokens: 0,
@@ -378,6 +409,33 @@ describe("acpPerTurnPromptUsage", () => {
         true,
       ),
       {
+        usedTokens: 54,
+        inputTokens: 42,
+        cachedInputTokens: 24,
+        outputTokens: 12,
+        reasoningOutputTokens: 9,
+        updatedAt: "2026-11-22T00:00:01.000Z",
+      },
+    );
+    const legacyUncachedGeminiSample = acpUsageFromUsageUpdate({
+      used: 78,
+      _meta: {
+        usage: {
+          inputTokens: 42,
+          outputTokens: 3,
+          cachedReadTokens: 24,
+          thoughtTokens: 9,
+        },
+      },
+    });
+    assert.deepEqual(
+      acpProviderTurnTokenUsage(
+        { used: 78, size: 0 },
+        legacyUncachedGeminiSample!,
+        "2026-11-22T00:00:01.000Z",
+        true,
+      ),
+      {
         usedTokens: 78,
         inputTokens: 66,
         cachedInputTokens: 24,
@@ -387,6 +445,239 @@ describe("acpPerTurnPromptUsage", () => {
       },
     );
     assert.isUndefined(acpUsageFromUsageUpdate({ used: 100 }));
+  });
+
+  it("avoids double-counting cachedReadTokens when Gemini inputTokens already includes cached reads while preserving uncached 1.4.5 compatibility", () => {
+    // Modern Gemini/Antigravity usage: inputTokens (1000) already includes cachedReadTokens (800) -> 80% cache hit.
+    assert.deepEqual(
+      acpPerTurnPromptUsage(
+        {
+          inputTokens: 1000,
+          outputTokens: 50,
+          totalTokens: 1050,
+          cachedReadTokens: 800,
+        },
+        false,
+        "completed",
+        true,
+      ),
+      {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 1000,
+        outputTokens: 50,
+        cachedInputTokens: 800,
+      },
+    );
+    // Inclusive inputTokens with separate thoughtTokens (1000 + 50 + 30 = 1080).
+    assert.deepEqual(
+      acpPerTurnPromptUsage(
+        {
+          inputTokens: 1000,
+          outputTokens: 50,
+          totalTokens: 1080,
+          cachedReadTokens: 800,
+          thoughtTokens: 30,
+        },
+        false,
+        "completed",
+        true,
+      ),
+      {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 1000,
+        outputTokens: 80,
+        cachedInputTokens: 800,
+        reasoningTokens: 30,
+      },
+    );
+    // Inclusive inputTokens where thoughtTokens > cachedReadTokens (1000 + 200 + 100 = 1300).
+    assert.deepEqual(
+      acpPerTurnPromptUsage(
+        {
+          inputTokens: 1000,
+          outputTokens: 200,
+          totalTokens: 1300,
+          cachedReadTokens: 50,
+          thoughtTokens: 100,
+        },
+        false,
+        "completed",
+        true,
+      ),
+      {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 1000,
+        outputTokens: 300,
+        cachedInputTokens: 50,
+        reasoningTokens: 100,
+      },
+    );
+    // Inclusive inputTokens and outputTokens already inclusive of thoughtTokens (1000 + 80 = 1080).
+    assert.deepEqual(
+      acpPerTurnPromptUsage(
+        {
+          inputTokens: 1000,
+          outputTokens: 80,
+          totalTokens: 1080,
+          cachedReadTokens: 800,
+          thoughtTokens: 30,
+        },
+        false,
+        "completed",
+        true,
+      ),
+      {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 1000,
+        outputTokens: 80,
+        cachedInputTokens: 800,
+        reasoningTokens: 30,
+      },
+    );
+    // Legacy uncached 1.4.5 compatibility: totalTokens (69) >= 42 + 24 + 3 -> inputTokens = 66.
+    assert.deepEqual(
+      acpPerTurnPromptUsage(
+        {
+          inputTokens: 42,
+          outputTokens: 3,
+          totalTokens: 69,
+          cachedReadTokens: 24,
+        },
+        false,
+        "completed",
+        true,
+      ),
+      {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 66,
+        outputTokens: 3,
+        cachedInputTokens: 24,
+      },
+    );
+    // Uncached when inputTokens < cachedReadTokens even if totalTokens is 0.
+    assert.deepEqual(
+      acpPerTurnPromptUsage(
+        {
+          inputTokens: 200,
+          outputTokens: 50,
+          totalTokens: 0,
+          cachedReadTokens: 800,
+        },
+        false,
+        "completed",
+        true,
+      ),
+      {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 1000,
+        outputTokens: 50,
+        cachedInputTokens: 800,
+      },
+    );
+    // Live usage_update with inclusive inputTokens does not double-count cachedReadTokens.
+    const inclusiveLive = acpUsageFromUsageUpdate({
+      used: 1050,
+      _meta: {
+        usage: {
+          inputTokens: 1000,
+          outputTokens: 50,
+          cachedReadTokens: 800,
+        },
+      },
+    });
+    assert.deepEqual(
+      acpProviderTurnTokenUsage(
+        { used: 1050, size: 1_000_000 },
+        inclusiveLive!,
+        "2026-11-22T00:00:02.000Z",
+        true,
+      ),
+      {
+        usedTokens: 1050,
+        maxTokens: 1_000_000,
+        inputTokens: 1000,
+        cachedInputTokens: 800,
+        outputTokens: 50,
+        updatedAt: "2026-11-22T00:00:02.000Z",
+      },
+    );
+  });
+});
+
+describe("acpPermissionDisposition read-only and plan guard", () => {
+  const permissionForKind = (
+    kind: EffectAcpSchema.ToolKind,
+  ): EffectAcpSchema.RequestPermissionRequest => ({
+    sessionId: "session-policy",
+    toolCall: { toolCallId: `tool-${kind}`, kind },
+    options: [
+      { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+      { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+    ],
+  });
+
+  it("denies workspace mutations, mode switches, and execute in plan mode even under full-access while allowing reads", () => {
+    const planPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "full-access",
+      interactionMode: "plan",
+      cwd: "/workspace",
+    });
+    for (const kind of ["edit", "delete", "move", "execute", "switch_mode"] as const) {
+      assert.equal(acpPermissionDisposition(planPolicy, permissionForKind(kind)), "deny");
+    }
+    for (const kind of ["read", "search", "think"] as const) {
+      assert.equal(acpPermissionDisposition(planPolicy, permissionForKind(kind)), "allow");
+    }
+    assert.equal(acpClientExecuteDisposition(planPolicy), "deny");
+    assert.equal(acpClientWriteDisposition(planPolicy, "/workspace/a.ts"), "deny");
+  });
+
+  it("denies workspace mutations and execute for read-only delegated roles and non-interactive readOnly sandboxes while keeping on-request interactive", () => {
+    const readOnlyDelegated = {
+      ...ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: "/workspace",
+      }),
+      delegatedRole: "inspector",
+    };
+    const nonInteractiveReadOnly = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      cwd: "/workspace",
+      approvalPolicy: "never",
+      sandboxPolicy: { type: "readOnly" },
+    });
+    for (const policy of [readOnlyDelegated, nonInteractiveReadOnly]) {
+      for (const kind of ["edit", "delete", "move", "execute", "switch_mode"] as const) {
+        assert.equal(acpPermissionDisposition(policy, permissionForKind(kind)), "deny");
+      }
+      assert.equal(acpPermissionDisposition(policy, permissionForKind("read")), "allow");
+      assert.equal(acpClientExecuteDisposition(policy), "deny");
+      assert.equal(acpClientWriteDisposition(policy, "/workspace/a.ts"), "deny");
+    }
+    const interactiveReadOnly = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      cwd: "/workspace",
+      approvalPolicy: "on-request",
+      sandboxPolicy: { type: "readOnly" },
+    });
+    assert.equal(acpPermissionDisposition(interactiveReadOnly, permissionForKind("edit")), "ask");
+    assert.equal(acpClientWriteDisposition(interactiveReadOnly, "/workspace/a.ts"), "ask");
+    assert.equal(acpPermissionDisposition(interactiveReadOnly, permissionForKind("read")), "allow");
   });
 });
 
@@ -1101,7 +1392,7 @@ const runFormElicitation = (input: {
     const path = yield* Path.Path;
     const mockAgentPath = yield* bundledMockAgentPath;
     const directory = yield* fileSystem.makeTempDirectoryScoped({
-      prefix: "t3-acp-form-elicitation-",
+      prefix: "ec-acp-form-elicitation-",
     });
     const responseLog = path.join(directory, "responses.jsonl");
     const instanceId = ProviderInstanceId.make(`acp-test-form-${input.name}`);
@@ -1284,6 +1575,190 @@ describe("AcpAdapterV2", () => {
         "terminal output must not reopen a tool the agent completed",
       );
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "enforces approval-required, plan, and read-only delegated role policy in handleWriteTextFile",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-test-write-text-file-policy");
+        const threadId = ThreadId.make("thread-acp-write-text-file-policy");
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let writeHandler: Parameters<RuntimeService["handleWriteTextFile"]>[0] | undefined;
+        let permissionHandler: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+        let turnStep = 0;
+        const writes: Array<string> = [];
+        const outcomes: Array<string> = [];
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            clientFileSystem: {
+              readTextFile: () => Effect.succeed({ content: "" }),
+              writeTextFile: (request) =>
+                Effect.sync(() => {
+                  writes.push(request.path);
+                  return {};
+                }),
+            },
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              mockAgentPath: yield* bundledMockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleWriteTextFile: (handler) =>
+                  Effect.sync(() => {
+                    writeHandler = handler;
+                  }).pipe(Effect.andThen(runtime.handleWriteTextFile(handler))),
+                handleRequestPermission: (handler) =>
+                  Effect.sync(() => {
+                    permissionHandler = handler;
+                  }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+                prompt: (_payload, promptOptions) =>
+                  Effect.gen(function* () {
+                    if (promptOptions?.dispatched !== undefined) {
+                      yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                    }
+                    turnStep += 1;
+                    const invokeWrite = (targetPath: string) =>
+                      writeHandler!(
+                        { sessionId: "mock-session-1", path: targetPath, content: "edited\n" },
+                        {
+                          requestId: `write-${turnStep}-${targetPath}`,
+                          method: "fs/write_text_file",
+                        },
+                      ).pipe(
+                        Effect.as("allowed"),
+                        Effect.catch((error) => Effect.succeed(`denied:${String(error.message)}`)),
+                      );
+                    if (turnStep === 1) {
+                      // Turn 1 (approval-required): unapproved write must be denied; approving an edit grants writes for this turn.
+                      outcomes.push(yield* invokeWrite("/workspace/unapproved.ts"));
+                      yield* permissionHandler!(
+                        {
+                          sessionId: "mock-session-1",
+                          toolCall: {
+                            toolCallId: "edit-1",
+                            kind: "edit",
+                            title: "Edit file",
+                            locations: [{ path: "/workspace/approved.ts" }],
+                          },
+                          options: [
+                            { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+                            { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+                          ],
+                        },
+                        { requestId: "perm-edit-1", method: "session/request_permission" },
+                      );
+                      outcomes.push(yield* invokeWrite("/workspace/approved.ts"));
+                    } else if (turnStep === 2) {
+                      // Turn 2 (plan mode even under full-access): write must be denied.
+                      outcomes.push(yield* invokeWrite("/workspace/plan-denied.ts"));
+                    } else if (turnStep === 3) {
+                      // Turn 3 (normal full-access): write must be allowed.
+                      outcomes.push(yield* invokeWrite("/workspace/full-access.ts"));
+                    } else if (turnStep === 4) {
+                      // Turn 4 (read-only delegated inspector under full-access): write must be denied.
+                      outcomes.push(yield* invokeWrite("/workspace/inspector-denied.ts"));
+                    } else {
+                      // Turn 5 (follow-up on the same read-only inspector session): stays denied.
+                      outcomes.push(yield* invokeWrite("/workspace/inspector-followup-denied.ts"));
+                    }
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+        const approvalPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const planPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+          cwd: process.cwd(),
+        });
+        const fullAccessPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-write-policy"),
+          modelSelection,
+          runtimePolicy: approvalPolicy,
+        });
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events, event)),
+          Effect.forkScoped,
+        );
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy: approvalPolicy,
+        });
+        const now = yield* DateTime.now;
+        const runTurn = (
+          ordinal: number,
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+          messageText: string,
+          approvePermissions = false,
+        ) =>
+          Effect.gen(function* () {
+            yield* session.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now,
+                ordinal,
+                messageText,
+              }),
+            );
+            while (true) {
+              const event = yield* Queue.take(events);
+              if (
+                approvePermissions &&
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "approval_request"
+              ) {
+                yield* session
+                  .respondToRuntimeRequest({
+                    requestId: event.turnItem.requestId,
+                    decision: "accept",
+                  })
+                  .pipe(Effect.forkScoped);
+              }
+              if (event.type === "turn.terminal") return;
+            }
+          });
+
+        yield* runTurn(1, approvalPolicy, "Edit under approval-required.", true);
+        yield* runTurn(2, planPolicy, "Plan only.");
+        yield* runTurn(3, fullAccessPolicy, "Write under full-access.");
+        yield* runTurn(
+          4,
+          fullAccessPolicy,
+          "[[egresscode:leaf-inspector:v1]]\n\nInspect read-only workspace.",
+        );
+        yield* runTurn(5, fullAccessPolicy, "Follow up on inspector findings.");
+
+        assert.include(outcomes[0] ?? "", "requires approval for fs/write_text_file");
+        assert.equal(outcomes[1], "allowed");
+        assert.include(outcomes[2] ?? "", "does not allow fs/write_text_file");
+        assert.equal(outcomes[3], "allowed");
+        assert.include(outcomes[4] ?? "", "does not allow fs/write_text_file");
+        assert.include(outcomes[5] ?? "", "does not allow fs/write_text_file");
+        assert.deepEqual(writes, ["/workspace/approved.ts", "/workspace/full-access.ts"]);
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.live("reports per-turn usage unavailable on a continuation turn that never prompts", () =>
@@ -1495,7 +1970,7 @@ describe("AcpAdapterV2", () => {
       const completed = yield* runTurn(2);
       assert.equal(completed?.type === "turn.terminal" ? completed.status : null, "completed");
       assert.deepEqual(promptRuntimes, [1, 2], "the next turn runs on a fresh runtime");
-      // The fresh runtime has no record of what reached the agent, so it sends T3's notes again.
+      // The fresh runtime has no record of what reached the agent, so it sends EC's notes again.
       assert.include(promptTexts[1] ?? "", "<runtime_info>");
       assert.include(promptTexts[1] ?? "", "Egress Code interaction mode: Default");
       assert.equal(watchedSessions.length, 2);
@@ -2390,7 +2865,7 @@ describe("AcpAdapterV2", () => {
     return Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-registry-form-" });
+      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-registry-form-" });
       const statusPath = path.join(directory, "status.json");
       const expectedResult = typeof result === "function" ? result(directory) : result;
       let preparedAnswers: ProviderUserInputAnswers | undefined = answers;
@@ -2653,7 +3128,7 @@ describe("AcpAdapterV2", () => {
       buildModeId: "https://agentclientprotocol.com/protocol/session-modes#agent",
     },
     {
-      // Without a `mode` category, T3 derives no mode state and only the config option switches.
+      // Without a `mode` category, EC derives no mode state and only the config option switches.
       modeIds: "Copilot URL collaboration_mode",
       environment: { EC_ACP_COPILOT_MODES: "1", EC_ACP_MODE_OPTION_CATEGORY: "collaboration_mode" },
       planModeId: "https://agentclientprotocol.com/protocol/session-modes#plan",
@@ -2796,7 +3271,7 @@ describe("AcpAdapterV2", () => {
         assert.deepEqual(
           restoredBuild.modeSets,
           [buildModeId],
-          "Build should restore the native mode that T3 temporarily replaced for Plan",
+          "Build should restore the native mode that EC temporarily replaced for Plan",
         );
         const switchedModel = yield* runTurn(7, defaultPolicy, "Switch models.", {
           instanceId,
@@ -3126,7 +3601,7 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  // regression: #21499 turns blocked only on T3 thread waits must show as waiting
+  // regression: #21499 turns blocked only on EC thread waits must show as waiting
   it.effect.each(["agent_message_chunk"] as const)(
     "keeps named ACP %s open while deriving thread wait execution state",
     (sessionUpdate) =>
@@ -5443,7 +5918,7 @@ describe("AcpAdapterV2", () => {
             name: "eccode",
             command: process.execPath,
             args: [
-              process.argv[1] === undefined ? "t3" : NodePath.resolve(process.argv[1]),
+              process.argv[1] === undefined ? "ec" : NodePath.resolve(process.argv[1]),
               "acp-mcp-bridge",
             ],
             env: [
@@ -6294,7 +6769,7 @@ describe("AcpAdapterV2", () => {
             name: "eccode",
             command: process.execPath,
             args: [
-              process.argv[1] === undefined ? "t3" : NodePath.resolve(process.argv[1]),
+              process.argv[1] === undefined ? "ec" : NodePath.resolve(process.argv[1]),
               "acp-mcp-bridge",
             ],
             env: [
@@ -6383,7 +6858,7 @@ describe("AcpAdapterV2", () => {
         const selfInvocation = yield* resolveSelfInvocation();
         const mockAgentPath = yield* bundledMockAgentPath;
         const workspace = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-acp-no-client-fs-",
+          prefix: "ec-acp-no-client-fs-",
         });
         const probePath = path.join(workspace, "planted.txt");
         const probeLogPath = path.join(workspace, "fs-probe.jsonl");
@@ -7214,7 +7689,7 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect("resends T3 notes after rollback when the replaced runtime's prompt settles late", () =>
+  it.effect("resends EC notes after rollback when the replaced runtime's prompt settles late", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const path = yield* Path.Path;
@@ -7768,7 +8243,7 @@ describe("AcpAdapterV2", () => {
       );
       const blocks = rawProtocolPromptTextBlocks(Option.getOrThrow(prompt));
       if (native) {
-        // Same shape as a typed native command: one bare text block, no T3 instructions.
+        // Same shape as a typed native command: one bare text block, no EC instructions.
         assert.deepEqual(blocks, [{ type: "text", text: sent }]);
       } else {
         assert.isTrue(blocks.some((block) => block.text.includes(sent)));

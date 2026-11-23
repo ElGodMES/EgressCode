@@ -9,7 +9,7 @@ interface Fiber {
 }
 interface DevToolsHook {
   onCommitFiberRoot?: (id: unknown, root: { current: Fiber }, ...rest: unknown[]) => unknown;
-  __t3BehaviorProbe?: true;
+  __ecBehaviorProbe?: true;
 }
 interface ListState {
   readonly scroll: number;
@@ -41,8 +41,8 @@ function installCommitHook() {
     setTimeout(installCommitHook, 50);
     return;
   }
-  if (hook.__t3BehaviorProbe) return;
-  hook.__t3BehaviorProbe = true;
+  if (hook.__ecBehaviorProbe) return;
+  hook.__ecBehaviorProbe = true;
   const original = hook.onCommitFiberRoot.bind(hook);
   hook.onCommitFiberRoot = (id, next, ...rest) => {
     roots.add(next);
@@ -237,12 +237,12 @@ function jsFrame(time: number) {
 
 function uiFramesStart() {
   "worklet";
-  const ui = globalThis as { __t3UiFrames?: number[]; __t3UiFramesOn?: boolean };
-  ui.__t3UiFrames = [];
-  ui.__t3UiFramesOn = true;
+  const ui = globalThis as { __ecUiFrames?: number[]; __ecUiFramesOn?: boolean };
+  ui.__ecUiFrames = [];
+  ui.__ecUiFramesOn = true;
   const tick = (time: number) => {
-    if (!ui.__t3UiFramesOn) return;
-    ui.__t3UiFrames!.push(time);
+    if (!ui.__ecUiFramesOn) return;
+    ui.__ecUiFrames!.push(time);
     requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
@@ -250,9 +250,9 @@ function uiFramesStart() {
 
 function uiFramesStop() {
   "worklet";
-  const ui = globalThis as { __t3UiFrames?: number[]; __t3UiFramesOn?: boolean };
-  ui.__t3UiFramesOn = false;
-  return ui.__t3UiFrames ?? [];
+  const ui = globalThis as { __ecUiFrames?: number[]; __ecUiFramesOn?: boolean };
+  ui.__ecUiFramesOn = false;
+  return ui.__ecUiFrames ?? [];
 }
 
 let samples: Array<Record<string, unknown>> = [];
@@ -274,7 +274,7 @@ function visibleFeed(feeds: ReadonlyArray<Feed>) {
 installCommitHook();
 
 Object.assign(globalThis, {
-  __t3Behavior: {
+  __ecBehavior: {
     open(url: string) {
       const { Linking } = require("react-native") as typeof import("react-native");
       void Linking.openURL(url);

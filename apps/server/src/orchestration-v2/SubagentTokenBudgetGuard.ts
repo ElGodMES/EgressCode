@@ -27,7 +27,11 @@ export const INITIAL_SUBAGENT_TOKEN_BUDGET_STATE: OrchestrationV2SubagentTokenBu
   hardLimitTriggered: false,
 };
 
-type ResumeSourceBudget = Pick<OrchestrationV2Subagent, "tokenBudget" | "tokenBudgetState">;
+type ResumeSourceBudget = Pick<OrchestrationV2Subagent, "tokenBudget" | "tokenBudgetState"> & {
+  readonly id?: NodeId;
+  readonly childThreadId?: ThreadId | null;
+  readonly resumedFromTaskId?: NodeId | undefined;
+};
 
 /**
  * Resuming with an identical `{ soft, hard }` ceiling carries prior `usedTokens` (including
@@ -151,16 +155,29 @@ function runsForSubagentTask(
   return child.runs.filter((run) => !excludedRunIds.has(run.id));
 }
 
-export function aggregateSubagentTokens(
+function collectSubagentTaskTurnTokens(
   child: SubagentTokenBudgetChildRecords,
   taskId: NodeId,
   incomingTurn?: Pick<
     OrchestrationV2ProviderTurn,
     "id" | "runAttemptId" | "nodeId" | "tokenUsage" | "turnTokenUsage"
   >,
-): number {
+): {
+  readonly tokensByTurnId: Map<ProviderTurnId, number>;
+  readonly ownsIncomingTurn: boolean;
+  readonly hasRuns: boolean;
+  readonly allRunsOwnedByTask: boolean;
+} {
   const taskRuns = runsForSubagentTask(child, taskId);
-  if (taskRuns.length === 0) return 0;
+  const tokensByTurnId = new Map<ProviderTurnId, number>();
+  if (taskRuns.length === 0) {
+    return {
+      tokensByTurnId,
+      ownsIncomingTurn: false,
+      hasRuns: false,
+      allRunsOwnedByTask: false,
+    };
+  }
 
   const taskRunIds = new Set<RunId>(taskRuns.map((run) => run.id));
   const allRunsOwnedByTask = taskRuns.length === child.runs.length;
@@ -187,22 +204,85 @@ export function aggregateSubagentTokens(
     allRunsOwnedByTask;
 
   // Key by providerTurn.id so repeated usage ticks or event replays never double-count a turn.
-  const tokensByTurnId = new Map<ProviderTurnId, number>();
   for (const turn of child.providerTurns) {
     if (!belongsToTask(turn)) continue;
     const tokens = extractProviderTurnTokens(turn);
     tokensByTurnId.set(turn.id, Math.max(tokensByTurnId.get(turn.id) ?? 0, tokens));
   }
-  if (incomingTurn !== undefined && belongsToTask(incomingTurn)) {
+  const ownsIncomingTurn = incomingTurn !== undefined && belongsToTask(incomingTurn);
+  if (ownsIncomingTurn && incomingTurn !== undefined) {
     const tokens = extractProviderTurnTokens(incomingTurn);
     tokensByTurnId.set(incomingTurn.id, Math.max(tokensByTurnId.get(incomingTurn.id) ?? 0, tokens));
   }
 
+  return {
+    tokensByTurnId,
+    ownsIncomingTurn,
+    hasRuns: true,
+    allRunsOwnedByTask,
+  };
+}
+
+function sumTurnTokenMap(tokensByTurnId: ReadonlyMap<ProviderTurnId, number>): number {
   let total = 0;
   for (const tokens of tokensByTurnId.values()) {
     total += tokens;
   }
   return total;
+}
+
+function selectCanonicalBudgetedTaskForChild(
+  budgetedTasks: ReadonlyArray<OrchestrationV2Subagent>,
+  child: SubagentTokenBudgetChildRecords,
+  incomingTurn: Pick<
+    OrchestrationV2ProviderTurn,
+    "id" | "runAttemptId" | "nodeId" | "tokenUsage" | "turnTokenUsage"
+  >,
+): OrchestrationV2Subagent | undefined {
+  if (budgetedTasks.length <= 1) return budgetedTasks[0];
+  let bestTask = budgetedTasks[0];
+  let bestScore: readonly [number, number, number, number, number] | undefined;
+  for (let index = 0; index < budgetedTasks.length; index++) {
+    const task = budgetedTasks[index]!;
+    const collected = collectSubagentTaskTurnTokens(child, task.id, incomingTurn);
+    const score = [
+      collected.ownsIncomingTurn ? 1 : 0,
+      isOrchestrationV2WorkActive(task.status) ? 1 : 0,
+      collected.hasRuns ? 1 : 0,
+      DateTime.toEpochMillis(task.updatedAt),
+      index,
+    ] as const;
+    if (
+      bestScore === undefined ||
+      score[0] > bestScore[0] ||
+      (score[0] === bestScore[0] && score[1] > bestScore[1]) ||
+      (score[0] === bestScore[0] && score[1] === bestScore[1] && score[2] > bestScore[2]) ||
+      (score[0] === bestScore[0] &&
+        score[1] === bestScore[1] &&
+        score[2] === bestScore[2] &&
+        score[3] > bestScore[3]) ||
+      (score[0] === bestScore[0] &&
+        score[1] === bestScore[1] &&
+        score[2] === bestScore[2] &&
+        score[3] === bestScore[3] &&
+        score[4] > bestScore[4])
+    ) {
+      bestTask = task;
+      bestScore = score;
+    }
+  }
+  return bestTask;
+}
+
+export function aggregateSubagentTokens(
+  child: SubagentTokenBudgetChildRecords,
+  taskId: NodeId,
+  incomingTurn?: Pick<
+    OrchestrationV2ProviderTurn,
+    "id" | "runAttemptId" | "nodeId" | "tokenUsage" | "turnTokenUsage"
+  >,
+): number {
+  return sumTurnTokenMap(collectSubagentTaskTurnTokens(child, taskId, incomingTurn).tokensByTurnId);
 }
 
 export function evaluateSubagentTokenBudget(input: {
@@ -310,7 +390,14 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
             const interrupts: Array<SubagentTokenBudgetHardInterrupt> = [];
             const turnIsActive = turn.status === "running" || turn.status === "pending";
 
-            for (const task of budgetedTasks) {
+            const canonicalTask = selectCanonicalBudgetedTaskForChild(
+              budgetedTasks,
+              childRecords,
+              turn,
+            );
+            const tasksToEvaluate = canonicalTask === undefined ? [] : [canonicalTask];
+
+            for (const task of tasksToEvaluate) {
               const budget = task.tokenBudget;
               if (budget === undefined) continue;
               const key = `${parentThreadId}:${task.id}`;
@@ -318,9 +405,46 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
                 task.resumedFromTaskId === undefined || deps.loadResumeSourceTask === undefined
                   ? undefined
                   : yield* deps.loadResumeSourceTask(parentThreadId, task.resumedFromTaskId);
-              const usedTokens =
-                carriedSubagentTokens(budget, source) +
-                aggregateSubagentTokens(childRecords, task.id, turn);
+              const carried = carriedSubagentTokens(budget, source);
+              const collectedTask = collectSubagentTaskTurnTokens(childRecords, task.id, turn);
+              const taskTokens = sumTurnTokenMap(collectedTask.tokensByTurnId);
+              const sourceSharesChildThread =
+                source !== undefined &&
+                (source.childThreadId === childThreadId ||
+                  parentSubagents.some(
+                    (candidate) =>
+                      candidate.id === task.resumedFromTaskId &&
+                      candidate.childThreadId === childThreadId,
+                  ));
+              let usedTokens: number;
+              if (
+                !sourceSharesChildThread ||
+                carried === 0 ||
+                task.resumedFromTaskId === undefined
+              ) {
+                usedTokens = carried + taskTokens;
+              } else {
+                const sourceTaskId = source.id ?? task.resumedFromTaskId;
+                const collectedSource = collectSubagentTaskTurnTokens(childRecords, sourceTaskId);
+                if (collectedSource.tokensByTurnId.size > 0) {
+                  const union = new Map(collectedSource.tokensByTurnId);
+                  for (const [turnId, tokens] of collectedTask.tokensByTurnId) {
+                    union.set(turnId, Math.max(union.get(turnId) ?? 0, tokens));
+                  }
+                  const carriedPriorHops = Math.max(
+                    0,
+                    carried - sumTurnTokenMap(collectedSource.tokensByTurnId),
+                  );
+                  usedTokens = carriedPriorHops + sumTurnTokenMap(union);
+                } else if (
+                  collectedTask.allRunsOwnedByTask &&
+                  source.resumedFromTaskId === undefined
+                ) {
+                  usedTokens = Math.max(carried, taskTokens);
+                } else {
+                  usedTokens = carried + taskTokens;
+                }
+              }
               const isActive =
                 isOrchestrationV2WorkActive(task.status) && !hardInterruptInFlight.has(key);
               const evaluation = evaluateSubagentTokenBudget({

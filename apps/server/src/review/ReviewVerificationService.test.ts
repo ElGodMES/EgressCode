@@ -149,9 +149,9 @@ describe("ReviewVerificationService", () => {
   it.effect("rejects verification outside workspace roots and rejects unsafe paths", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-ws-" });
-      const outsideRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-outside-" });
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-base-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-ws-" });
+      const outsideRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-outside-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-base-" });
       const spawns: Array<RecordedSpawn> = [];
 
       const spawner = ChildProcessSpawner.make((command) => {
@@ -213,8 +213,8 @@ describe("ReviewVerificationService", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-scoped-" });
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-base-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-scoped-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-base-" });
 
         const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
         yield* fs.makeDirectory(appSrcDir, { recursive: true });
@@ -306,7 +306,7 @@ describe("ReviewVerificationService", () => {
                 PATH: "/usr/bin",
                 OPENAI_API_KEY: "sk-test-secret-should-not-leak",
                 ECCODE_AUTH_TOKEN: "ec-secret-token",
-                T3_INTERNAL_SECRET: "t3-secret-token",
+                EC_INTERNAL_SECRET: "ec-secret-token",
                 GIT_INDEX_FILE: "/tmp/leaked-git-index",
                 ELECTRON_RUN_AS_NODE: "1",
               },
@@ -339,7 +339,7 @@ describe("ReviewVerificationService", () => {
           assert.strictEqual(spawn.extendEnv, false);
           assert.isUndefined(spawn.env?.OPENAI_API_KEY);
           assert.isUndefined(spawn.env?.ECCODE_AUTH_TOKEN);
-          assert.isUndefined(spawn.env?.T3_INTERNAL_SECRET);
+          assert.isUndefined(spawn.env?.EC_INTERNAL_SECRET);
           assert.isUndefined(spawn.env?.GIT_INDEX_FILE);
           assert.isUndefined(spawn.env?.ELECTRON_RUN_AS_NODE);
           assert.strictEqual(spawn.env?.PYTHONUTF8, "1");
@@ -355,8 +355,8 @@ describe("ReviewVerificationService", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-utf8-" });
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-base-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-utf8-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-base-" });
 
         const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
         const cargoSrcDir = path.join(workspaceRoot, "crates", "core", "src");
@@ -504,8 +504,8 @@ describe("ReviewVerificationService", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-cancel-" });
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-base-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-cancel-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-base-" });
 
         const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
         yield* fs.makeDirectory(appSrcDir, { recursive: true });
@@ -606,8 +606,8 @@ describe("ReviewVerificationService", () => {
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-scoped-verify-" });
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-scoped-verify-base-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-scoped-verify-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-scoped-verify-base-" });
         const spawns: Array<RecordedSpawn> = [];
 
         const vitestOutput = [
@@ -733,8 +733,8 @@ describe("ReviewVerificationService", () => {
   it.effect("verify resolves Windows node_modules/.bin/vp.cmd when vp is absent from PATH", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-win-vp-" });
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-win-vp-base-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-win-vp-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-win-vp-base-" });
       const spawns: Array<RecordedSpawn> = [];
       const expectedShim = `${workspaceRoot}\\node_modules\\.bin\\vp.cmd`;
 
@@ -793,8 +793,8 @@ describe("ReviewVerificationService", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-modes-" });
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-modes-base-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-modes-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-modes-base-" });
         const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
         yield* fs.makeDirectory(appSrcDir, { recursive: true });
         yield* fs.writeFileString(
@@ -910,8 +910,8 @@ describe("ReviewVerificationService", () => {
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-cap-" });
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-cap-base-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-cap-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-cap-base-" });
 
         const manyFailuresOutput = [
           "⎯⎯⎯⎯⎯⎯ Failed Tests 20 ⎯⎯⎯⎯⎯⎯",
@@ -1008,8 +1008,8 @@ describe("ReviewVerificationService", () => {
   it.effect("verify rejects unsafe files, flag injection, bad cursor, and invalid testName", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-bad-" });
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-verify-bad-base-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-bad-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-bad-base-" });
       const spawns: Array<RecordedSpawn> = [];
       const spawner = ChildProcessSpawner.make((command) => {
         if (ChildProcess.isStandardCommand(command)) {
@@ -1071,8 +1071,8 @@ describe("ReviewVerificationService", () => {
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vitest5-badge-" });
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vitest5-badge-base-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-vitest5-badge-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-vitest5-badge-base-" });
 
         const finding1VerbatimUnicode = [
           "FAIL   ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 native fork > forks a session",
@@ -1229,7 +1229,7 @@ describe("ReviewVerificationService", () => {
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vitest5-group-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-vitest5-group-" });
 
         const groupedOutput = [
           ' ×  ec  src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts > ClaudeAdapterV2 background wake turns > keeps late MCP display metadata with {"isError":false,"title":"Check weather"} 4ms',

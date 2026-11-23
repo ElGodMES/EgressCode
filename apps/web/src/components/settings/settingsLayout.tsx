@@ -492,7 +492,7 @@ export function SettingsRow({
     : source === "project"
       ? { state: "overridden", summary: gt("Overridden for this project") }
       : source === "ec.json"
-        ? { state: "inherited", summary: gt("Inherited from the repository's t3.json") }
+        ? { state: "inherited", summary: gt("Inherited from the repository's ec.json") }
         : source === "environment" && scopedKeys.length > 0
           ? {
               state: "inherited",

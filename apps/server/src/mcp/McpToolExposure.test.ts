@@ -84,7 +84,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ReviewVerificationService)({}),
   Layer.mock(ScheduledTaskService)({}),
   Layer.mock(SecretRequests)({}),
-  ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-context-budget-" }),
+  ServerConfig.layerTest(process.cwd(), { prefix: "ec-agent-context-budget-" }),
   Layer.mock(ServerEnvironment)({}),
   Layer.mock(ServerSecretStore)({}),
   Layer.mock(ServerSettingsService)({}),
@@ -225,7 +225,8 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
     expect(exposure.isListed("s-reviewer", "tool_search", "reviewer")).toBe(true);
     expect(exposure.isListed("s-reviewer", "ec_diff", "reviewer")).toBe(true);
     expect(exposure.isListed("s-reviewer", "ec_verify_diff", "reviewer")).toBe(true);
-    expect(exposure.isListed("s-reviewer", "ec_verify", "reviewer")).toBe(false);
+    expect(exposure.isListed("s-reviewer", "ec_verify", "reviewer")).toBe(true);
+    expect(exposure.isListed("s-reviewer", "ec_build_hint", "reviewer")).toBe(true);
     expect(exposure.isListed("s-reviewer", "pull_request_read", "reviewer")).toBe(false);
     expect(exposure.isListed("s-inspector", "tool_search", "inspector")).toBe(false);
     expect(exposure.isListed("s-inspector", "ec_diff", "inspector")).toBe(false);
@@ -266,11 +267,26 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
         exposure.isListed("s-planner", "preview_open", "planner"),
     ).toBe(false);
 
-    yield* exposure.search("s-reviewer", "pull_request_read ci_logs preview_open ec_verify");
-    expect(exposure.isListed("s-reviewer", "pull_request_read", "reviewer")).toBe(true);
-    expect(exposure.isListed("s-reviewer", "ci_logs", "reviewer")).toBe(true);
-    expect(exposure.isListed("s-reviewer", "preview_open", "reviewer")).toBe(true);
-    expect(exposure.isListed("s-reviewer", "ec_verify", "reviewer")).toBe(true);
+    yield* exposure.search(
+      "s-reviewer",
+      "pull_request_read ci_logs preview_open component_workbench",
+    );
+    expect(
+      McpToolAccess.isToolListedForDelegatedRole("reviewer", "pull_request_read") &&
+        exposure.isListed("s-reviewer", "pull_request_read", "reviewer"),
+    ).toBe(true);
+    expect(
+      McpToolAccess.isToolListedForDelegatedRole("reviewer", "ci_logs") &&
+        exposure.isListed("s-reviewer", "ci_logs", "reviewer"),
+    ).toBe(true);
+    expect(
+      McpToolAccess.isToolListedForDelegatedRole("reviewer", "preview_open") &&
+        exposure.isListed("s-reviewer", "preview_open", "reviewer"),
+    ).toBe(true);
+    expect(
+      McpToolAccess.isToolListedForDelegatedRole("reviewer", "component_workbench") &&
+        exposure.isListed("s-reviewer", "component_workbench", "reviewer"),
+    ).toBe(true);
 
     yield* exposure.search("s-coder", "pull_request_read preview_open component_workbench");
     expect(
@@ -305,4 +321,59 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
     expect(exposure.isListed("s-inspector", "ec_diff", "inspector")).toBe(false);
     expect(exposure.isListed("s-inspector", "ec_verify", "inspector")).toBe(false);
   }).pipe(Effect.provide(layerAdvertisedToolsWithSearch)),
+);
+
+it.effect(
+  "exposes reviewer verification and build-hint core tools with eager/deferred parity",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const allTools = server.tools.map(({ tool }) => tool);
+      const registeredNames = new Set(allTools.map((tool) => tool.name));
+      const exposure = McpToolExposure.make(
+        () => allTools.map(({ name, description }) => ({ name, description: description ?? "" })),
+        () => Effect.void,
+      );
+
+      for (const requiredCore of [
+        "ec_diff",
+        "ec_verify",
+        "ec_verify_diff",
+        "ec_build_hint",
+        "ec_ws_search",
+        "ec_ws_symbols",
+        "ec_ws_read",
+        "ec_lesson_read",
+        "ec_lesson_search",
+        "ec_lesson_add",
+        "ec_scratchpad",
+        "ec_checklist",
+      ]) {
+        expect(registeredNames.has(requiredCore), `${requiredCore} registered`).toBe(true);
+        expect(
+          McpToolExposure.REVIEWER_CORE_TOOLS.has(requiredCore),
+          `${requiredCore} in REVIEWER_CORE_TOOLS`,
+        ).toBe(true);
+        expect(
+          McpToolAccess.isToolListedForDelegatedRole("reviewer", requiredCore),
+          `${requiredCore} listed for reviewer`,
+        ).toBe(true);
+        expect(
+          McpToolAccess.isToolEagerlyListedForDelegatedRole("reviewer", requiredCore),
+          `${requiredCore} eagerly listed for reviewer`,
+        ).toBe(true);
+        expect(
+          exposure.isListed("s-reviewer-core", requiredCore, "reviewer"),
+          `${requiredCore} initially listed in deferred reviewer exposure`,
+        ).toBe(true);
+      }
+
+      // Every eagerly listed reviewer tool must also be allowed by isToolListedForDelegatedRole.
+      for (const tool of allTools) {
+        if (tool.name === McpToolExposure.TOOL_SEARCH) continue;
+        if (McpToolAccess.isToolEagerlyListedForDelegatedRole("reviewer", tool.name)) {
+          expect(McpToolAccess.isToolListedForDelegatedRole("reviewer", tool.name)).toBe(true);
+        }
+      }
+    }).pipe(Effect.provide(layerAdvertisedToolsWithSearch)),
 );

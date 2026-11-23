@@ -50,6 +50,7 @@ import {
   hasPreinjectedWorkspaceContextTag,
   isLeafInspectorPrompt,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+  reconcilePreinjectedStandingPreamble,
 } from "../mcp/delegatedTaskModes.ts";
 import { isLessonRole } from "../mcp/toolkits/lesson/tools.ts";
 import { resolveTeamThreadIdFromLookup, teamScratchpadScope } from "../teamScratchpadStore.ts";
@@ -255,7 +256,7 @@ export interface ProviderTurnStartServiceV2Shape {
 export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2,
   ProviderTurnStartServiceV2Shape
->()("t3/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
+>()("ec/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
 
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
@@ -1092,34 +1093,44 @@ export const layer: Layer.Layer<
           });
         }
       }
-      if (
-        teamContext === undefined &&
+      const canInjectDelegatedWorktreeContext =
         providerMessage.role === "user" &&
-        firstUserMessage?.id === providerMessage.id &&
-        firstRun?.id === targetRun.id &&
-        projection.providerTurns.length === 0 &&
         !goalCommand &&
         !isCompactionCommandMessage(providerMessage) &&
         projection.thread.worktreePath !== null &&
         !hasPreinjectedWorkspaceContextTag(providerMessage.text) &&
-        isDelegatedAppThread(projection.thread)
-      ) {
+        isDelegatedAppThread(projection.thread);
+      const loadDelegatedWorktreeContext = Effect.fn(
+        "ProviderTurnStartService.loadDelegatedWorktreeContext",
+      )(function* () {
+        if (!canInjectDelegatedWorktreeContext || projection.thread.worktreePath === null) {
+          return undefined;
+        }
         // Worktree-isolated delegates dispatch before their checkout binds, so the
-        // worktree root context lands here on the first provider turn instead of
-        // baking the parent's root into the stored task prompt.
+        // worktree root context lands here on Turn 1 and on fresh failover provider
+        // sessions instead of baking the parent's root into the stored task prompt.
+        const contextTask = firstUserMessage?.text ?? providerMessage.text;
         const normalizedDelegatedRole = normalizeDelegatedRole(
-          delegatedRoleFromPrompt(providerMessage.text),
+          delegatedRoleFromPrompt(contextTask),
         )?.toLowerCase();
         const context = yield* loadPreinjectedRootContext(rootContextLoader, {
           root: projection.thread.worktreePath,
-          task: providerMessage.text,
+          task: contextTask,
           role: isLessonRole(normalizedDelegatedRole) ? normalizedDelegatedRole : undefined,
         }).pipe(Effect.catchCause(() => Effect.undefined));
-        if (context !== undefined) {
-          teamContext = `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`;
-        }
+        return context !== undefined && hasPreinjectedWorkspaceContextTag(context)
+          ? `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`
+          : undefined;
+      });
+      if (
+        teamContext === undefined &&
+        canInjectDelegatedWorktreeContext &&
+        providerThread.nativeThreadRef === null
+      ) {
+        teamContext = yield* loadDelegatedWorktreeContext();
       }
-      const promptNote = [restartNote, modelSwitchNote, teamContext].filter(Boolean).join("\n\n");
+      const buildPromptNote = () =>
+        [restartNote, modelSwitchNote, teamContext].filter(Boolean).join("\n\n");
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
@@ -1259,10 +1270,11 @@ export const layer: Layer.Layer<
           missedRuns,
           missedRunIds,
           budget: Effect.gen(function* () {
+            const currentPromptNote = buildPromptNote();
             return handoffBudget({
               tokenCap,
               modelContextWindow,
-              userText: promptNote === "" ? userText : `${promptNote}\n\n${userText}`,
+              userText: currentPromptNote === "" ? userText : `${currentPromptNote}\n\n${userText}`,
               attachments: providerMessage.attachments,
               providerThread: budgetProviderThread,
               nativeContextEstimate:
@@ -1864,6 +1876,14 @@ export const layer: Layer.Layer<
         legacyInputRunIds,
         budget,
       } = handoffContext;
+      const nativeThreadHasTurns =
+        nativeInputRunIds.size > 0 ||
+        (legacyInputRunIds.size > 0 &&
+          sameNativeThread &&
+          !acceptedAttempts.some((source) => source.nativeThreadId !== undefined));
+      if (teamContext === undefined && canInjectDelegatedWorktreeContext && !nativeThreadHasTurns) {
+        teamContext = yield* loadDelegatedWorktreeContext();
+      }
       if (manualResume && unsentResumeMessage === undefined && session.resumeTurn === undefined) {
         yield* settleStartFailure({
           signal: "resume-unsupported",
@@ -1896,10 +1916,16 @@ export const layer: Layer.Layer<
         createdAt: providerThread.createdAt,
         updatedAt: now,
       };
+      const runningRunStartedAt =
+        run.startedAt !== null &&
+        (run.ordinal < 2 ||
+          DateTime.toEpochMillis(run.startedAt) >= DateTime.toEpochMillis(run.requestedAt))
+          ? run.startedAt
+          : now;
       const runningRun: OrchestrationV2Run = {
         ...run,
         status: "running",
-        startedAt: run.startedAt ?? now,
+        startedAt: runningRunStartedAt,
       };
       const runningAttempt: OrchestrationV2RunAttempt = {
         ...attempt,
@@ -2073,11 +2099,36 @@ export const layer: Layer.Layer<
             sideChatHandoff === undefined || compact || goalCommand
               ? ""
               : sideChatHandoff.summaryText;
-          const context = [delivery.context, sideChatContext, promptNote]
+          const inlineDeliveryContext = delivery.context === userText ? "" : delivery.context;
+          const basePromptNote = buildPromptNote();
+          const effectivePromptNote =
+            teamContext !== undefined && hasPreinjectedWorkspaceContextTag(inlineDeliveryContext)
+              ? [restartNote, modelSwitchNote].filter(Boolean).join("\n\n")
+              : basePromptNote;
+          const hasPreinjectedInPrompt =
+            hasPreinjectedWorkspaceContextTag(effectivePromptNote) ||
+            hasPreinjectedWorkspaceContextTag(inlineDeliveryContext) ||
+            hasPreinjectedWorkspaceContextTag(userText);
+          const shouldReconcileDelegatedPreamble =
+            !goalCommand &&
+            !compact &&
+            isDelegatedAppThread(projection.thread) &&
+            (!nativeThreadHasTurns || hasPreinjectedInPrompt);
+          const reconciledDeliveryContext = shouldReconcileDelegatedPreamble
+            ? reconcilePreinjectedStandingPreamble(inlineDeliveryContext, {
+                hasPreinjectedContext: hasPreinjectedInPrompt,
+              })
+            : inlineDeliveryContext;
+          const effectiveUserText = shouldReconcileDelegatedPreamble
+            ? reconcilePreinjectedStandingPreamble(userText, {
+                hasPreinjectedContext: hasPreinjectedInPrompt,
+              })
+            : userText;
+          const context = [reconciledDeliveryContext, sideChatContext, effectivePromptNote]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
-          const text = goalCommand ? userText : withInlineContext(context, userText);
+          const text = goalCommand ? userText : withInlineContext(context, effectiveUserText);
           const startInput = noteContinuation ? promptedInput : turnInput;
           const { resume: _resume, ...contextInput } = startInput;
           const { message: resumeMessage, resume: _resumeIntent, ...resumeInput } = startInput;
@@ -2102,9 +2153,9 @@ export const layer: Layer.Layer<
                       ? {}
                       : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
                   },
-                  ...(text === userText
+                  ...(text === effectiveUserText
                     ? {}
-                    : { inlineContextLength: text.length - userText.length }),
+                    : { inlineContextLength: text.length - effectiveUserText.length }),
                 });
           yield* operation.pipe(
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.
@@ -2159,13 +2210,25 @@ export const layer: Layer.Layer<
               }),
         ),
       );
+      const promptNote = buildPromptNote();
+      const needsDelegatedPreambleReconcile =
+        !goalCommand &&
+        !isCompactionCommandMessage(providerMessage) &&
+        isDelegatedAppThread(projection.thread) &&
+        !nativeThreadHasTurns &&
+        reconcilePreinjectedStandingPreamble(userText, {
+          hasPreinjectedContext:
+            hasPreinjectedWorkspaceContextTag(promptNote) ||
+            hasPreinjectedWorkspaceContextTag(userText),
+        }) !== userText;
       const deliverySession =
         effectiveHandoffs.length === 0 &&
         retryHandoff.handoffs.length === 0 &&
         retryHandoff.attachments.length === 0 &&
         sideChatHandoff === undefined &&
         promptNote === "" &&
-        !noteContinuation
+        !noteContinuation &&
+        !needsDelegatedPreambleReconcile
           ? session
           : makeDeliverySession(session, startWithHandoffs);
       return runExecution.startRootRun({
@@ -2195,11 +2258,7 @@ export const layer: Layer.Layer<
               .map((turn) => turn.ordinal),
           ) + 1,
         resume: manualResume && unsentResumeMessage === undefined,
-        nativeThreadHasTurns:
-          nativeInputRunIds.size > 0 ||
-          (legacyInputRunIds.size > 0 &&
-            sameNativeThread &&
-            !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
+        nativeThreadHasTurns,
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,

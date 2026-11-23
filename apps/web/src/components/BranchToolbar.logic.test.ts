@@ -117,8 +117,8 @@ describe("resolveEffectiveEnvMode", () => {
 
 describe("resolveLockedWorkspaceLabel", () => {
   it.each([
-    ["/home/me/.ec/worktrees/app/t3-ff466c42", "t3-ff466c42"],
-    ["/home/me/.ec/worktrees/app/t3-ff466c42/", "t3-ff466c42"],
+    ["/home/me/.ec/worktrees/app/ec-ff466c42", "ec-ff466c42"],
+    ["/home/me/.ec/worktrees/app/ec-ff466c42/", "ec-ff466c42"],
     ["C:\\Users\\me\\worktrees\\feature-x", "feature-x"],
   ])("names the worktree at %s", (path, label) => {
     expect(resolveLockedWorkspaceLabel(path, "worktree")).toBe(label);

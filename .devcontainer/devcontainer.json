@@ -21,7 +21,7 @@
     "storage": "32gb"
   },
   "containerEnv": {
-    // Keep all runtime state inside the (gitignored) workspace .t3, matching
+    // Keep all runtime state inside the (gitignored) workspace .ec, matching
     // the worktree default. An explicit --home-dir still wins.
     "ECCODE_HOME": "${containerWorkspaceFolder}/.ec"
   },
@@ -42,11 +42,11 @@
   "forwardPorts": [5733, 13773],
   "portsAttributes": {
     "5733": {
-      "label": "t3 web (open via the pairing URL, not the bare origin)",
+      "label": "ec web (open via the pairing URL, not the bare origin)",
       "onAutoForward": "notify"
     },
     "13773": {
-      "label": "t3 server",
+      "label": "ec server",
       "onAutoForward": "silent"
     }
   },

@@ -835,7 +835,7 @@ it.live(
         const closed = yield* Effect.scoped(
           serveRaw(() => Effect.succeed(HttpServerResponse.empty({ status: 404 }))),
         );
-        const notT3 = yield* serveRaw(() =>
+        const notEc = yield* serveRaw(() =>
           Effect.succeed(
             HttpServerResponse.text("<h1>Not Found</h1>", {
               status: 404,
@@ -847,8 +847,8 @@ it.live(
         const linking = (url: string) =>
           a.links.link({ url, pairingCode: "unused", access: "auto" }).pipe(Effect.flip);
         expect((yield* linking(closed)).message).toBe(`${closed} did not answer (ECONNREFUSED).`);
-        expect((yield* linking(notT3)).message).toBe(
-          `${notT3} answered, but not as a Egress Code environment this version understands.`,
+        expect((yield* linking(notEc)).message).toBe(
+          `${notEc} answered, but not as a Egress Code environment this version understands.`,
         );
         expect(yield* a.links.list).toEqual([]);
       }),

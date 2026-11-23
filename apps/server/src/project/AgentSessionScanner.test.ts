@@ -991,7 +991,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
     );
 
-    it.effect("excludes the home directory, temporary root, and T3 data directory", () =>
+    it.effect("excludes the home directory, temporary root, and EC data directory", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
         const claudeHomePath = yield* makeTempDir("eccode-claude-home-");
@@ -1018,7 +1018,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
     );
 
-    it.effect("excludes T3-managed worktree sandboxes", () =>
+    it.effect("excludes EC-managed worktree sandboxes", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
         const claudeHomePath = yield* makeTempDir("eccode-claude-home-");
@@ -1069,7 +1069,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         yield* fileSystem.makeDirectory(submoduleGitDir, { recursive: true });
         yield* fileSystem.writeFileString(
           path.join(submoduleGitDir, "config"),
-          '[remote "origin"]\n\turl = ssh://gitlab.com/pingdotgg/libs/vendor.git\n',
+          '[remote "origin"]\n\turl = ssh://gitlab.com/egresscode/libs/vendor.git\n',
         );
         yield* fileSystem.writeFileString(
           path.join(submodule, ".git"),
@@ -1082,7 +1082,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         yield* fileSystem.makeDirectory(worktreeOnlyGitDir, { recursive: true });
         yield* fileSystem.writeFileString(
           path.join(worktreeOnly, ".git", "config"),
-          '[remote "origin"]\n\turl = git@github.com:pingdotgg/other.git\n',
+          '[remote "origin"]\n\turl = git@github.com:egresscode/other.git\n',
         );
         yield* fileSystem.writeFileString(path.join(worktreeOnlyGitDir, "commondir"), "../..\n");
         yield* fileSystem.writeFileString(
@@ -1091,7 +1091,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         );
 
         // Not offered: the config is unreadable, so the repository could be bare; and
-        // the main checkout is reached through a symlink into T3's own state.
+        // the main checkout is reached through a symlink into EC's own state.
         const configBaseDir = yield* fileSystem.realPath(
           yield* makeTempDir("eccode-scanner-base-"),
         );
@@ -1143,14 +1143,14 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         ).toEqual([
           {
             path: worktreeOnly,
-            git: { remoteKey: "github.com/pingdotgg/other", repository: "pingdotgg/other" },
+            git: { remoteKey: "github.com/egresscode/other", repository: "egresscode/other" },
             threadCount: 1,
           },
           {
             path: submodule,
             git: {
-              remoteKey: "gitlab.com/pingdotgg/libs/vendor",
-              repository: "pingdotgg/libs/vendor",
+              remoteKey: "gitlab.com/egresscode/libs/vendor",
+              repository: "egresscode/libs/vendor",
             },
             threadCount: 1,
           },
@@ -1301,7 +1301,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
     );
 
-    it.effect("excludes sandboxes under the configured worktrees dir without .t3 in the path", () =>
+    it.effect("excludes sandboxes under the configured worktrees dir without .ec in the path", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
         const claudeHomePath = yield* makeTempDir("eccode-claude-home-");
@@ -3002,7 +3002,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           else
             yield* fileSystem.writeFileString(
               configPath,
-              `[remote "origin"]\n\turl = git@github.com:pingdotgg/repo-${index}.git\n`,
+              `[remote "origin"]\n\turl = git@github.com:egresscode/repo-${index}.git\n`,
             );
           yield* writeTranscript({
             filePath: path.join(claudeHomePath, "projects", `-slug-${index}`, "a.jsonl"),
@@ -3036,12 +3036,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           ).toEqual([
             {
               path: repos[2],
-              git: { remoteKey: "github.com/pingdotgg/repo-2", repository: "pingdotgg/repo-2" },
+              git: { remoteKey: "github.com/egresscode/repo-2", repository: "egresscode/repo-2" },
             },
             { path: repos[1], git: { remoteKey: null, repository: null } },
             {
               path: repos[0],
-              git: { remoteKey: "github.com/pingdotgg/repo-0", repository: "pingdotgg/repo-0" },
+              git: { remoteKey: "github.com/egresscode/repo-0", repository: "egresscode/repo-0" },
             },
           ]);
         }
@@ -3195,7 +3195,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           yield* fileSystem.remove(configPath);
           yield* fileSystem.writeFileString(
             configPath,
-            `[remote "origin"]\n\turl = git@github.com:pingdotgg/unblocked.git\n`,
+            `[remote "origin"]\n\turl = git@github.com:egresscode/unblocked.git\n`,
           );
           expect(yield* gitOfScan(scanner.scan), "a blocked path is skipped for a while").toEqual([
             { remoteKey: null, repository: null },
@@ -3203,7 +3203,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
 
           yield* TestClock.adjust("10 minutes");
           expect(yield* gitOfScan(scanner.scan)).toEqual([
-            { remoteKey: "github.com/pingdotgg/unblocked", repository: "pingdotgg/unblocked" },
+            { remoteKey: "github.com/egresscode/unblocked", repository: "egresscode/unblocked" },
           ]);
         }).pipe(Effect.provide(layerScannerTest({ claudeHomePath, codexHomePath })));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

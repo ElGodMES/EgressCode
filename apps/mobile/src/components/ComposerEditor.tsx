@@ -9,8 +9,8 @@ import { useEffect, useState } from "react";
 import type { EnvironmentId } from "@egresscode/contracts";
 import { encodeComposerContextFragment } from "@egresscode/shared/composerContextClipboard";
 import { collectComposerContextReferences } from "@egresscode/shared/composerContextReferences";
-import { ComposerEditor as NativeComposerEditor } from "../native/T3ComposerEditor";
-import type { ComposerEditorProps as NativeComposerEditorProps } from "../native/T3ComposerEditor";
+import { ComposerEditor as NativeComposerEditor } from "../native/EcComposerEditor";
+import type { ComposerEditorProps as NativeComposerEditorProps } from "../native/EcComposerEditor";
 import {
   appendComposerDraftAttachments,
   composerContextImportsAtom,
@@ -305,4 +305,4 @@ export type {
   ComposerEditorHandle,
   ComposerEditorSelection,
   ComposerTextPaste,
-} from "../native/T3ComposerEditor";
+} from "../native/EcComposerEditor";

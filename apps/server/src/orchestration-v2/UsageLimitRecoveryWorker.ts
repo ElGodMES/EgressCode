@@ -192,6 +192,7 @@ const makeSweep = Effect.gen(function* () {
       snooze: preferences.snoozeLimitedThreads,
     });
     let acted = false;
+    let earliestBackoffWakeAt: number | null = null;
     let providers: ReadonlyArray<ServerProvider> | null = null;
     const alternatesFor = Effect.fn("UsageLimitRecoveryWorker.alternatesFor")(function* (
       thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
@@ -251,7 +252,14 @@ const makeSweep = Effect.gen(function* () {
             }),
           );
         if (failedOver !== null) {
-          if (failedOver.replayed !== true) acted = true;
+          if (failedOver.deferredUntilMs !== undefined) {
+            earliestBackoffWakeAt =
+              earliestBackoffWakeAt === null
+                ? failedOver.deferredUntilMs
+                : Math.min(earliestBackoffWakeAt, failedOver.deferredUntilMs);
+          } else if (failedOver.replayed !== true) {
+            acted = true;
+          }
           continue;
         }
       }
@@ -308,7 +316,8 @@ const makeSweep = Effect.gen(function* () {
     // A sweep that acted, or failed to, re-checks on the next tick.
     if (acted) return;
     const wakeAt = yield* projections.getLimitRecoveryWakeAt(now);
-    yield* due.record(readVersion, wakeAt ?? Infinity, nowMs);
+    const nextWakeAt = Math.min(wakeAt ?? Infinity, earliestBackoffWakeAt ?? Infinity);
+    yield* due.record(readVersion, nextWakeAt, nowMs);
   });
 });
 

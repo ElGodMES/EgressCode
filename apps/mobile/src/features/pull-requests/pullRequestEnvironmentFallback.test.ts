@@ -12,13 +12,13 @@ const project = (environmentId: string, id: string, canonicalKey: string) =>
   }) as unknown as EnvironmentProject;
 
 const projects = [
-  project("laptop", "t3", "github.com/ElGodMES/EgressCode"),
-  project("desktop", "other", "github.com/pingdotgg/other"),
-  project("server", "t3-copy", "github.com/ElGodMES/EgressCode"),
+  project("laptop", "ec", "github.com/ElGodMES/EgressCode"),
+  project("desktop", "other", "github.com/egresscode/other"),
+  project("server", "ec-copy", "github.com/ElGodMES/EgressCode"),
 ];
 const target = {
   environmentId: "laptop",
-  projectId: "t3",
+  projectId: "ec",
   repository: "ElGodMES/EgressCode",
   host: "github.com",
 };
@@ -35,7 +35,7 @@ describe("pullRequestFallbackEnvironment", () => {
         environment("desktop"),
         environment("server"),
       ]),
-    ).toEqual({ environmentId: "server", projectId: "t3-copy" });
+    ).toEqual({ environmentId: "server", projectId: "ec-copy" });
   });
 
   it("stays put while the original is connected or nothing else holds the repository", () => {
@@ -52,7 +52,7 @@ describe("pullRequestFallbackEnvironment", () => {
     const { host: _host, ...hostless } = target;
     expect(pullRequestFallbackEnvironment(hostless, projects, [environment("server")])).toEqual({
       environmentId: "server",
-      projectId: "t3-copy",
+      projectId: "ec-copy",
     });
   });
 });

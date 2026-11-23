@@ -17,73 +17,51 @@ const cases: ReadonlyArray<{
   readonly configuredHome?: string;
 }> = [
   {
-    name: "uses legacy production state when .ec is missing",
-    directories: [".t3/userdata"],
-    expectedBase: ".t3",
-  },
-  {
-    name: "uses legacy production state when .ec contains only dev and tools",
-    directories: [".ec/dev", ".ec/tools", ".t3/userdata"],
-    expectedBase: ".t3",
-  },
-  {
-    name: "prefers .ec when both homes contain production state",
-    directories: [".ec/userdata", ".t3/userdata"],
-    expectedBase: ".ec",
-  },
-  {
-    name: "uses legacy production state when .ec/userdata is a file",
-    directories: [".ec", ".t3/userdata"],
-    files: [".ec/userdata"],
-    expectedBase: ".t3",
-  },
-  {
-    name: "defaults to .ec when .t3/userdata is a file",
-    directories: [".t3"],
-    files: [".t3/userdata"],
-    expectedBase: ".ec",
-  },
-  {
     name: "defaults to .ec on a fresh install",
     directories: [],
     expectedBase: ".ec",
   },
   {
-    name: "defaults to .ec when .t3 has no production state",
-    directories: [".t3"],
+    name: "uses .ec when production state exists",
+    directories: [".ec/userdata"],
+    expectedBase: ".ec",
+  },
+  {
+    name: "uses .ec even when .ec contains only dev and tools",
+    directories: [".ec/dev", ".ec/tools"],
     expectedBase: ".ec",
   },
   {
     name: "uses the trimmed configured home for production state",
-    directories: [".t3/userdata"],
+    directories: [],
     configuredHome: "  /custom/home  ",
     expectedBase: "/custom/home",
   },
   {
     name: "uses userdata in the trimmed configured home in development",
-    directories: [".t3/dev"],
+    directories: [],
     isDevelopment: true,
     configuredHome: "  /custom/home  ",
     expectedBase: "/custom/home",
   },
   {
-    name: "falls back to legacy production state for a whitespace-only configured home",
-    directories: [".ec/dev", ".t3/userdata"],
+    name: "defaults to .ec for a whitespace-only configured home",
+    directories: [".ec/dev"],
     configuredHome: "   ",
-    expectedBase: ".t3",
+    expectedBase: ".ec",
   },
   {
-    name: "uses .ec development state alongside legacy production state",
-    directories: [".ec/dev", ".t3/userdata"],
+    name: "uses .ec development state in development mode",
+    directories: [".ec/dev"],
     isDevelopment: true,
     expectedBase: ".ec",
     expectedStateSubdir: "dev",
   },
   {
-    name: "uses legacy development state when .ec has only production state",
-    directories: [".ec/userdata", ".t3/dev"],
+    name: "uses .ec development state when only production state exists",
+    directories: [".ec/userdata"],
     isDevelopment: true,
-    expectedBase: ".t3",
+    expectedBase: ".ec",
     expectedStateSubdir: "dev",
   },
 ];
@@ -114,7 +92,7 @@ it.layer(NodeServices.layer)("DesktopStatePaths", (it) => {
           homeDirectory,
           isDevelopment,
           joinPath: path.join,
-          t3Home: Option.fromUndefinedOr(configuredHome),
+          ecHome: Option.fromUndefinedOr(configuredHome),
         };
         const baseDir = resolveDesktopBaseDir(input);
         const stateDir = resolveDesktopStateDir({ ...input, baseDir });

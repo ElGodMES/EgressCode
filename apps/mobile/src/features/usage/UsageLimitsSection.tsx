@@ -101,7 +101,7 @@ function WindowRow(props: {
     <View className="gap-1">
       <View className="flex-row items-baseline justify-between gap-3">
         <Text className="text-sm text-foreground">{details?.label ?? window.label}</Text>
-        <Text className="text-sm font-t3-medium tabular-nums text-foreground">
+        <Text className="text-sm font-ec-medium tabular-nums text-foreground">
           <T>
             <Var>{remaining}</Var>% left
           </T>
@@ -209,7 +209,7 @@ export function AccountLimits(props: {
       <View className="flex-row items-center gap-2">
         <ProviderIcon provider={props.driver} iconUrl={props.iconUrl} size={16} />
         <View className="min-w-0 flex-1 flex-row items-baseline gap-2">
-          <Text className="text-base font-t3-medium text-foreground">{props.label}</Text>
+          <Text className="text-base font-ec-medium text-foreground">{props.label}</Text>
           {props.instanceLabel !== props.label ? (
             <AccountInstanceLabel key={props.instanceLabel} value={props.instanceLabel} />
           ) : null}
@@ -236,7 +236,7 @@ export function AccountLimits(props: {
           className="min-h-11 justify-center"
           onPress={() => void Linking.openURL(externalUsage.url).catch(() => undefined)}
         >
-          <Text className="text-sm font-t3-medium text-primary">
+          <Text className="text-sm font-ec-medium text-primary">
             <T>Manage usage</T>
           </Text>
         </Pressable>
@@ -316,8 +316,8 @@ export function ResetCredits(props: {
               <Text
                 className={
                   dense
-                    ? "text-xs font-t3-medium text-foreground"
-                    : "text-sm font-t3-medium text-foreground"
+                    ? "text-xs font-ec-medium text-foreground"
+                    : "text-sm font-ec-medium text-foreground"
                 }
               >
                 {busy

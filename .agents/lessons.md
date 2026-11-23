@@ -2,18 +2,18 @@
 
 - 57fb6154 PowerShell Measure-Object -Line counts non-blank lines only. A 90–120 line README budget means total file lines, which is (Get-Content README.md).Count, not Measure-Object -Line.
   <!-- ec_lesson: {"updatedAt":"2026-11-18T00:00:00.000Z","occurrences":1,"roles":["coder","reviewer"],"paths":["README.md"],"severity":"low"} -->
-- 7f0183fc The user overrode the README fact lock: remove every T3, t3.codes, pingdotgg/t3code, and T3Tools trace and identify the repo as EgressCode. Do not keep upstream T3 names as the published identity.
+- 7f0183fc The user overrode the README fact lock: remove every legacy upstream brand trace and identify the repo as EgressCode. Do not keep legacy upstream names as the published identity.
   <!-- ec_lesson: {"updatedAt":"2026-11-18T00:00:00.000Z","occurrences":1,"roles":["orchestrator","coder","reviewer","designer"],"paths":["README.md"],"severity":"high"} -->
-- 7d479ce6 When writing rebrand replace-regexes, bound tokens to real delimiters: `npx t3@(\S+)` swallowed closing backticks/periods (use `([^\s`]+)`or a char class), and a host class`[a-zA-Z0-9-]+`ate the`-`in shell`${VAR:-default}` expansions. Grep the replacements afterward for glued or mangled output.
+- 7d479ce6 When writing rebrand replace-regexes, bound tokens to real delimiters: `npx <cli>@(\S+)` swallowed closing backticks/periods (use `([^\s`]+)`or a char class), and a host class`[a-zA-Z0-9-]+`ate the`-`in shell`${VAR:-default}` expansions. Grep the replacements afterward for glued or mangled output.
   <!-- ec_lesson: {"updatedAt":"2026-11-18T00:00:00.000Z","occurrences":1,"roles":["coder","reviewer"],"severity":"high"} -->
 - 0ae33e53 Vercel alias defaults in release.yml are hostnames passed to vercel alias set. Do not replace latest.app or nightly.app defaults with bare github.com or a URL path.
   <!-- ec_lesson: {"updatedAt":"2026-11-18T00:00:00.000Z","occurrences":1,"roles":["planner","coder","reviewer"],"paths":[".github/workflows/release.yml"],"severity":"high"} -->
 
 ## 2026-11-19
 
-- 84e72bc7 During a staged megacommit, never run repo-wide `vp lint --fix`: it removes stale `t3code/` oxlint-disable lines without always adding `eccode/` replacements, exposes hundreds of rule hits, and can corrupt ternaries (e.g. AgentActivity.tsx, branding.logic.ts). Fix only the files pre-commit names, or migrate disable prefixes in bulk before fix.
+- 84e72bc7 During a staged megacommit, never run repo-wide `vp lint --fix`: it removes stale legacy oxlint-disable lines without always adding `eccode/` replacements, exposes hundreds of rule hits, and can corrupt ternaries (e.g. AgentActivity.tsx, branding.logic.ts). Fix only the files pre-commit names, or migrate disable prefixes in bulk before fix.
   <!-- ec_lesson: {"updatedAt":"2026-11-19T00:00:00.000Z","occurrences":1,"roles":["orchestrator","coder","reviewer"],"severity":"high"} -->
-- 985e454d Hook-time knip rebuilds mobile WebView streams and fails if those entries still import @t3tools/client-runtime. Rename those imports to @egresscode/client-runtime and stage them before commit. A standalone knip:check can pass while the hook still fails.
+- 985e454d Hook-time knip rebuilds mobile WebView streams and fails if those entries still import legacy workspace scopes. Rename those imports to @egresscode/client-runtime and stage them before commit. A standalone knip:check can pass while the hook still fails.
   <!-- ec_lesson: {"updatedAt":"2026-11-19T00:00:00.000Z","occurrences":1,"roles":["coder","reviewer"],"paths":["apps/mobile"],"severity":"medium"} -->
 - 34fabf93 When verifying bounded workspace search coverage, compare an identical known literal at the root and at its source file and assert completeness independently of hit count. The current root call can miss a known hit and still report truncated=false.
   <!-- ec_lesson: {"updatedAt":"2026-11-19T00:00:00.000Z","occurrences":1,"roles":["planner","coder","inspector"],"paths":["apps/server/src/workspace","apps/server/src/mcp/toolkits/workspace"],"severity":"medium"} -->
@@ -120,7 +120,7 @@
   <!-- ec_lesson: {"updatedAt":"2026-11-22T00:00:26.246Z","occurrences":1,"roles":["coder","reviewer"],"paths":["apps/server/src/orchestration-v2"],"severity":"high"} -->
 - a508e325 For table-driven @effect/vitest cases in Egress Code, register tests with it.effect.each(cases), including inside it.layer callbacks. Calling it.effect inside a for loop runs successfully in Vitest but fails eccode/no-test-in-loop.
   <!-- ec_lesson: {"updatedAt":"2026-11-22T00:33:02.580Z","occurrences":1,"roles":["coder","reviewer"],"severity":"high"} -->
-- 66ecd2e0 Desktop state-home fallback must test whether the state subpath is a directory. An existing ordinary file at .ec/userdata must not mask a usable .t3/userdata directory.
+- 66ecd2e0 Desktop state-home fallback must test whether the state subpath is a directory. An existing ordinary file at .ec/userdata must not mask a usable fallback userdata directory.
   <!-- ec_lesson: {"updatedAt":"2026-11-22T00:43:40.626Z","occurrences":1,"roles":["coder","reviewer"],"paths":["apps/desktop"],"severity":"high"} -->
 - 50037c87 When delegated-role resolution is added to McpToolAccess, thread-bound toolkit test layers with delegated callers must mock ThreadManagementService.getThreadRecords for the parent's subagents projection as well as getThreadShell. Otherwise the checked handler defects before reaching the toolkit.
   <!-- ec_lesson: {"updatedAt":"2026-11-22T01:33:57.339Z","occurrences":1,"roles":["coder","reviewer"],"paths":["apps/server/src/mcp"],"severity":"high"} -->
@@ -149,7 +149,7 @@
 - a76aa63c On Windows, the root i18n catalog check may fail before scanning because spawnSync cannot execute the extensionless gt shim and the desktop helper may be missing gt. Run each affected web/mobile app's .bin/gt.cmd against a temporary config and compare the generated English catalog and locale key sets before attributing the root failure to the change.
   <!-- ec_lesson: {"updatedAt":"2026-11-22T08:07:42.275Z","occurrences":1,"roles":["coder"],"paths":["scripts/i18n-check.ts"]} -->
 - 28f33e30 When adding MCP presentation definitions, check both client icon types and the exhaustive summarizeEcToolCalls switch. Generic work-log category names such as code-search, read, and edit are not shared glyph names or action-specific MCP summary keys. Keep the shared icon compatible with both clients and leave generic categories on the generic work-log summary path unless updating the clients and summary switch together.
-  <!-- ec_lesson: {"updatedAt":"2026-11-22T08:11:54.766Z","occurrences":1,"roles":["coder"],"paths":["packages/shared/src/t3McpToolPresentation.ts","packages/client-runtime/src/ecToolSummary.ts"]} -->
+  <!-- ec_lesson: {"updatedAt":"2026-11-22T08:11:54.766Z","occurrences":1,"roles":["coder"],"paths":["packages/shared/src/ecMcpToolPresentation.ts","packages/client-runtime/src/ecToolSummary.ts"]} -->
 - d687c88e When extending shared MCP presentation icons, typecheck mobile's ThreadFeedEntry.summaryToolIcon consumer as well as web. A missing react-native-enriched-markdown dependency can appear alongside an independent icon union mismatch.
   <!-- ec_lesson: {"updatedAt":"2026-11-22T08:15:33.895Z","occurrences":1} -->
 - 915628d4 When deriving planner tools/list visibility, include tools authorized for only some parameter values, such as ec_build_hint check and component_workbench inline HTML. Compare list and call policies in tests with these tools actually registered.
@@ -173,3 +173,5 @@
   <!-- ec_lesson: {"updatedAt":"2026-11-23T04:23:44.576Z","occurrences":1,"roles":["coder","reviewer"],"paths":["apps/server/src/mcp/McpHttpServer.ts"],"severity":"medium"} -->
 - 80bf794f In ec worktrees, node_modules workspace links (@egresscode/provider-acp etc.) resolve to the MAIN checkout (C:\Github\EgressCode), so apps/server tests do not exercise worktree edits to packages/_. Cover package changes with tests inside that package using relative imports (e.g. packages/provider-acp/src/server/_.test.ts importing ./adapter.ts).
   <!-- ec_lesson: {"updatedAt":"2026-11-23T14:14:03.062Z","occurrences":1,"roles":["coder","reviewer"],"paths":["packages/provider-acp/src/server/adapter.ts","apps/server/src/provider/Layers/AcpAdapterV2.test.ts"],"severity":"medium"} -->
+- 791a109a In ec_verify_diff verifyCmd on Windows, commands run through PowerShell: use `& .\node_modules\.bin\vp.cmd ...` syntax. A bare `vp test run ...` fails with "Unexpected token 'vp'" (the built-in typecheck/lint/test checks still run and cover the scoped files regardless).
+  <!-- ec_lesson: {"updatedAt":"2026-11-23T21:12:59.530Z","occurrences":1,"roles":["coder","reviewer"],"paths":["apps/server/src/mcp/McpHttpServer.test.ts"],"severity":"low"} -->

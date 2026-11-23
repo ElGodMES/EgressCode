@@ -27,7 +27,12 @@ import {
   OrchestrationV2DomainEvent,
 } from "@egresscode/contracts";
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
-import { PREINJECTED_ROOT_CONTEXT_GUIDANCE } from "../mcp/delegatedTaskModes.ts";
+import {
+  PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+  PREINJECTED_STANDING_CHILD_PREAMBLE,
+  STANDING_CHILD_PREAMBLE,
+  taskPrompt,
+} from "../mcp/delegatedTaskModes.ts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -419,8 +424,8 @@ effectIt.effect("restores into a leftover worktree folder that cannot itself be 
 });
 
 it.each([
-  { label: "directly in the scratch root", folder: "/tmp/t3-home/scratch/notes", recreated: true },
-  { label: "below another folder", folder: "/tmp/t3-home/scratch/notes/deep", recreated: false },
+  { label: "directly in the scratch root", folder: "/tmp/ec-home/scratch/notes", recreated: true },
+  { label: "below another folder", folder: "/tmp/ec-home/scratch/notes/deep", recreated: false },
   {
     label: "in another project",
     folder: "/tmp/elsewhere/notes",
@@ -449,7 +454,7 @@ it.each([
             } as never),
             Path.layer,
             Layer.mock(ServerConfig.ServerConfig)({
-              baseDir: "/tmp/t3-home",
+              baseDir: "/tmp/ec-home",
               worktreesDir: managedWorktreesDir,
             } as ServerConfig.ServerConfig["Service"]),
             ServerSettings.layerTest(),
@@ -457,7 +462,7 @@ it.each([
             Layer.mock(ProjectService.ProjectService)({
               getById: () =>
                 Effect.succeedSome({
-                  workspaceRoot: input.workspaceRoot ?? "/tmp/t3-home/scratch",
+                  workspaceRoot: input.workspaceRoot ?? "/tmp/ec-home/scratch",
                 } as never),
             }),
           ),
@@ -2322,7 +2327,7 @@ effectIt.effect(
       const path = yield* Path.Path;
       const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
       const driver = yield* GitVcsDriver.GitVcsDriver;
-      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-recreate-repo-" });
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-recreate-repo-" });
       const workspaceRoot = path.join(root, "project");
       const originRoot = path.join(root, "origin.git");
       const worktreesDir = path.join(root, "worktrees");
@@ -2448,7 +2453,7 @@ effectIt.effect(
                 yield* git(worktreePath, ["rev-parse", "--symbolic-full-name", "@{upstream}"]),
               ).toBe(expected.upstream);
             }
-            expect(yield* branchConfig("t3-merge-base")).toBe(expected.base);
+            expect(yield* branchConfig("ec-merge-base")).toBe(expected.base);
             return yield* open();
           }).pipe(Effect.orDie),
         );
@@ -2470,7 +2475,7 @@ effectIt.effect("leaves a managed worktree folder without .git that holds user f
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-leftover-" });
+    const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-leftover-" });
     const worktreePath = path.join(worktreesDir, "project", "restore");
     yield* fileSystem.makeDirectory(path.join(worktreePath, "node_modules"), { recursive: true });
     yield* fileSystem.writeFileString(path.join(worktreePath, "notes.md"), "keep me");
@@ -2494,7 +2499,7 @@ effectIt.effect(
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-recreate-failure-",
+        prefix: "ec-recreate-failure-",
       });
       const worktreePath = path.join(worktreesDir, "project", "restore");
       const harness = makeLocalCommandHarness({
@@ -2973,7 +2978,7 @@ effectIt.effect.each(["cleanup-first", "startup-first"])(
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-start-" });
+      const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-start-" });
       const worktreePath = path.join(workspaceRoot, "project", "worktree");
       yield* fileSystem.makeDirectory(worktreePath, { recursive: true });
       const release = yield* Deferred.make<void>();
@@ -3984,5 +3989,373 @@ effectIt.effect(
       expect(sentText).toContain(turn2Prompt);
       expect(sentText).toContain("TURN_1_HISTORY_SUMMARY");
       expect(sentText).not.toContain("ec_thread_read");
+    }),
+);
+
+effectIt.effect(
+  "injects worktree <preinjected_workspace_context> and upgrades standing preamble on Turn 1 for a worktree Coder",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktree = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-provider-turn-worktree-coder-t1-",
+      });
+      yield* fileSystem.writeFileString(
+        path.join(worktree, "AGENTS.md"),
+        "# Worktree Rules\nFollow strict TDD.\n",
+      );
+      yield* fileSystem.makeDirectory(path.join(worktree, ".agents"), { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(worktree, ".agents", "lessons.md"),
+        [
+          "## 2026-11-23",
+          "- [c0de0001] Coder worktree lesson for Turn 1.",
+          '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+          "- [rev00002] Reviewer-only lesson excluded for Coder.",
+          '  <!-- ec_lesson: {"roles":["reviewer"],"severity":"high"} -->',
+        ].join("\n"),
+      );
+      const text = taskPrompt({
+        role: "implementation",
+        isolation: "worktree",
+        task: "Implement the worktree feature.",
+      });
+      expect(text).toContain(STANDING_CHILD_PREAMBLE);
+      expect(text).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+
+      const harness = makeLocalCommandHarness({
+        text,
+        fileSystem,
+        worktreePath: worktree,
+        stateDir: worktree,
+      });
+      const projection = harness.projection();
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+      });
+
+      yield* harness.start;
+
+      const sentText = harness.startTurn.mock.calls[0]?.[0]?.message.text;
+      expect(sentText).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      expect(sentText).toContain(`<preinjected_workspace_context root="${worktree}">`);
+      expect(sentText).toContain("# Worktree Rules");
+      expect(sentText).toContain("Coder worktree lesson for Turn 1.");
+      expect(sentText).not.toContain("Reviewer-only lesson excluded for Coder.");
+      expect(sentText).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(sentText).not.toContain(STANDING_CHILD_PREAMBLE);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "keeps standing preamble truthful and omits pre-injected guidance when a worktree Coder root has no context",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const emptyWorktree = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-provider-turn-worktree-coder-empty-",
+      });
+      // Even if an older persisted prompt carried PREINJECTED_STANDING_CHILD_PREAMBLE
+      // without an actual <preinjected_workspace_context> block, Turn 1 must downgrade it.
+      const legacyText = [
+        "Act as the implementation sub-agent for this task.",
+        "",
+        PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+        "",
+        "Implement the feature.",
+        "",
+        PREINJECTED_STANDING_CHILD_PREAMBLE,
+      ].join("\n");
+
+      const harness = makeLocalCommandHarness({
+        text: legacyText,
+        fileSystem,
+        worktreePath: emptyWorktree,
+        stateDir: emptyWorktree,
+      });
+      const projection = harness.projection();
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+      });
+
+      yield* harness.start;
+
+      const sentText = harness.startTurn.mock.calls[0]?.[0]?.message.text;
+      expect(sentText).toBeDefined();
+      expect(sentText).not.toContain("<preinjected_workspace_context");
+      expect(sentText).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      expect(sentText).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(sentText).toContain(STANDING_CHILD_PREAMBLE);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "injects worktree <preinjected_workspace_context> on a fresh failover provider session without re-injecting on the same native session",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktree = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-provider-turn-worktree-failover-",
+      });
+      yield* fileSystem.writeFileString(
+        path.join(worktree, "AGENTS.md"),
+        "# Failover Worktree Rules\nUse ec_verify.\n",
+      );
+      yield* fileSystem.makeDirectory(path.join(worktree, ".agents"), { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(worktree, ".agents", "lessons.md"),
+        [
+          "## 2026-11-23",
+          "- [f4110001] Coder failover lesson for worktree session.",
+          '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+          "- [r3v00002] Reviewer failover lesson excluded.",
+          '  <!-- ec_lesson: {"roles":["reviewer"],"severity":"high"} -->',
+        ].join("\n"),
+      );
+
+      const turn1Prompt = taskPrompt({
+        role: "implementation",
+        isolation: "worktree",
+        task: "Implement the parser fix.",
+      });
+      const turn2Prompt = "Continue where you left off.";
+
+      // 1) Fresh native session after resumeThread fails (resumeFellBack -> ensureThread).
+      const failoverHarness = makeLocalCommandHarness({
+        text: turn2Prompt,
+        fileSystem,
+        worktreePath: worktree,
+        stateDir: worktree,
+        modelSwitch: { from: "gpt-5.4" },
+        allowRecoveryHandoff: true,
+      });
+      const initial = failoverHarness.projection();
+      const baseThread = initial.providerThreads[0]!;
+      const turn1Run = initial.runs[0]!;
+      const turn2Message = initial.messages[0]!;
+      failoverHarness.setProjection({
+        ...initial,
+        thread: {
+          ...initial.thread,
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+        runs: initial.runs.map((candidate, index) =>
+          index === 0 ? { ...candidate, startedAt: initial.updatedAt } : candidate,
+        ),
+        messages: [
+          {
+            ...turn2Message,
+            id: MessageId.make("msg-wt-coder-1"),
+            runId: turn1Run.id,
+            text: turn1Prompt,
+            createdAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+          },
+          ...initial.messages,
+        ],
+        providerThreads: [
+          {
+            ...baseThread,
+            nativeThreadRef: {
+              driver: baseThread.driver,
+              nativeId: "native-wt-session-1",
+              strength: "strong" as const,
+            },
+          },
+        ],
+      });
+      failoverHarness.open.mockReturnValue(
+        Effect.succeed({
+          driver: baseThread.driver,
+          providerSession: failoverHarness.providerSession,
+          ensureThread: () =>
+            Effect.succeed({
+              ...baseThread,
+              nativeThreadRef: {
+                driver: baseThread.driver,
+                nativeId: "native-wt-session-2",
+                strength: "strong" as const,
+              },
+            }),
+          resumeThread: () =>
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterEventStreamError({
+                driver: baseThread.driver,
+                providerSessionId: failoverHarness.providerSession.id,
+                cause: "native thread expired",
+              }),
+            ),
+          startTurn: failoverHarness.startTurn,
+        } as never),
+      );
+
+      yield* failoverHarness.start;
+
+      expect(failoverHarness.startTurn).toHaveBeenCalledTimes(1);
+      const failoverText = failoverHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(failoverText).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      expect(failoverText).toContain(`<preinjected_workspace_context root="${worktree}">`);
+      expect(failoverText).toContain("# Failover Worktree Rules");
+      expect(failoverText).toContain("Coder failover lesson for worktree session.");
+      expect(failoverText).not.toContain("Reviewer failover lesson excluded.");
+      expect(failoverText).toContain("TURN_1_HISTORY_SUMMARY");
+      expect(failoverText.split(turn2Prompt).length - 1).toBe(1);
+
+      // 2) Normal Turn 2 continuation on the SAME native session must NOT re-inject worktree context.
+      const sameSessionHarness = makeLocalCommandHarness({
+        text: turn2Prompt,
+        fileSystem,
+        worktreePath: worktree,
+        stateDir: worktree,
+      });
+      const sameInitial = sameSessionHarness.projection();
+      const sameBaseThread = {
+        ...sameInitial.providerThreads[0]!,
+        nativeThreadRef: {
+          driver: sameInitial.providerThreads[0]!.driver,
+          nativeId: "native-wt-same-session-1",
+          strength: "strong" as const,
+        },
+      };
+      const sameTurn1Run = sameInitial.runs[0]!;
+      const sameTurn2Msg = sameInitial.messages[0]!;
+      sameSessionHarness.setProjection({
+        ...sameInitial,
+        thread: {
+          ...sameInitial.thread,
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+        providerThreads: [sameBaseThread],
+        runs: sameInitial.runs.map((candidate, index) =>
+          index === 0 ? { ...candidate, startedAt: sameInitial.updatedAt } : candidate,
+        ),
+        attempts: [
+          {
+            ...sameInitial.attempts[0]!,
+            id: RunAttemptId.make("attempt-turn-1"),
+            runId: sameTurn1Run.id,
+            attemptOrdinal: 1,
+            providerThreadId: sameBaseThread.id,
+            providerTurnId: ProviderTurnId.make("turn-1"),
+            nativeThreadId: sameBaseThread.nativeThreadRef.nativeId,
+            status: "completed" as const,
+            startedAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+            completedAt: DateTime.makeUnsafe("2026-09-04T11:05:00Z"),
+          },
+          ...sameInitial.attempts,
+        ],
+        providerTurns: [
+          {
+            id: ProviderTurnId.make("turn-1"),
+            providerThreadId: sameBaseThread.id,
+            nodeId: sameInitial.nodes[0]!.id,
+            runAttemptId: RunAttemptId.make("attempt-turn-1"),
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "completed" as const,
+            startedAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+            completedAt: DateTime.makeUnsafe("2026-09-04T11:05:00Z"),
+          },
+          ...sameInitial.providerTurns,
+        ],
+        messages: [
+          {
+            ...sameTurn2Msg,
+            id: MessageId.make("msg-wt-same-1"),
+            runId: sameTurn1Run.id,
+            text: turn1Prompt,
+            createdAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+          },
+          ...sameInitial.messages,
+        ],
+      });
+      sameSessionHarness.open.mockReturnValue(
+        Effect.succeed({
+          driver: sameBaseThread.driver,
+          providerSession: sameSessionHarness.providerSession,
+          ensureThread: () => Effect.succeed(sameBaseThread),
+          resumeThread: () => Effect.succeed(sameBaseThread),
+          startTurn: sameSessionHarness.startTurn,
+        } as never),
+      );
+
+      yield* sameSessionHarness.start;
+
+      expect(sameSessionHarness.startTurn).toHaveBeenCalledTimes(1);
+      const sameSessionText = sameSessionHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(sameSessionText).toBe(turn2Prompt);
+      expect(sameSessionText).not.toContain("<preinjected_workspace_context");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "replaces a stale pre-request startedAt with now on ordinal >= 2 continuation runs",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue on Turn 2",
+      });
+      const initial = harness.projection();
+      const turn1At = DateTime.makeUnsafe("2026-09-04T10:00:00Z");
+      const turn2RequestedAt = DateTime.makeUnsafe("2026-09-04T12:00:00Z");
+      yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-09-04T12:00:10Z")));
+
+      const targetRun = initial.runs.at(-1)!;
+      const baseThread = initial.providerThreads[0]!;
+      harness.setProjection({
+        ...initial,
+        runs: initial.runs.map((candidate) =>
+          candidate.id === targetRun.id
+            ? {
+                ...candidate,
+                ordinal: 2,
+                requestedAt: turn2RequestedAt,
+                workStartedAt: turn1At,
+                startedAt: turn1At,
+              }
+            : candidate,
+        ),
+      });
+      harness.open.mockReturnValue(
+        Effect.succeed({
+          driver: baseThread.driver,
+          providerSession: harness.providerSession,
+          ensureThread: () => Effect.succeed(baseThread),
+          resumeThread: () => Effect.succeed(baseThread),
+          startTurn: harness.startTurn,
+        } as never),
+      );
+
+      yield* harness.start;
+
+      const updatedTargetRun = harness.projection().runs.find((r) => r.id === targetRun.id);
+      expect(updatedTargetRun?.status).toBe("running");
+      expect(updatedTargetRun?.startedAt).toEqual(DateTime.makeUnsafe("2026-09-04T12:00:10Z"));
+      expect(updatedTargetRun?.workStartedAt).toEqual(turn1At);
     }),
 );

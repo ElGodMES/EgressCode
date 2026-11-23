@@ -1155,12 +1155,17 @@ it.effect("keeps healthy repositories when one of them cannot be read", () =>
           workspaceRoot: "/a",
           repository: "ElGodMES/EgressCode",
         }),
-        project({ id: "p2", title: "broken", workspaceRoot: "/b", repository: "pingdotgg/broken" }),
+        project({
+          id: "p2",
+          title: "broken",
+          workspaceRoot: "/b",
+          repository: "egresscode/broken",
+        }),
       ],
       providers: [
         fakePullRequestProvider(SourceControlProviderKind.make("github"), {
           listChangeRequests: (input) =>
-            input.repository === "pingdotgg/broken"
+            input.repository === "egresscode/broken"
               ? Effect.fail(requestFailed)
               : Effect.succeed({
                   items: [changeRequest(1, "2026-07-02T00:00:00Z")],
@@ -1202,9 +1207,14 @@ it.effect("offers each label once across repositories, despite one that cannot b
           id: "p2",
           title: "uploadthing",
           workspaceRoot: "/b",
-          repository: "pingdotgg/ut",
+          repository: "egresscode/ut",
         }),
-        project({ id: "p3", title: "broken", workspaceRoot: "/c", repository: "pingdotgg/broken" }),
+        project({
+          id: "p3",
+          title: "broken",
+          workspaceRoot: "/c",
+          repository: "egresscode/broken",
+        }),
         project({
           id: "p4",
           title: "elsewhere",
@@ -1217,7 +1227,7 @@ it.effect("offers each label once across repositories, despite one that cannot b
         fakePullRequestProvider(SourceControlProviderKind.make("github"), {
           listRepositoryLabels: (input) => {
             reads.push(input.repository);
-            return input.repository === "pingdotgg/broken"
+            return input.repository === "egresscode/broken"
               ? Effect.fail(requestFailed)
               : Effect.succeed({
                   items:
@@ -1271,7 +1281,7 @@ it.effect("puts the author a query names exactly ahead of those it only begins",
                 { login: "theo-browne", name: null, avatarUrl: null },
                 { login: "octocat", name: "Theo", avatarUrl: null },
                 { login: "julius", name: "Julius", avatarUrl: null },
-                { login: "t3dotgg", name: "theo", avatarUrl: null },
+                { login: "egresscode", name: "theo", avatarUrl: null },
               ],
               truncated: true,
             });
@@ -1285,7 +1295,7 @@ it.effect("puts the author a query names exactly ahead of those it only begins",
     assert.deepStrictEqual(queries, ["theo"]);
     assert.deepStrictEqual(
       result.authors.map((author) => author.login),
-      ["octocat", "t3dotgg", "theo-browne"],
+      ["octocat", "egresscode", "theo-browne"],
     );
     assert.strictEqual(result.truncated, true);
   }),

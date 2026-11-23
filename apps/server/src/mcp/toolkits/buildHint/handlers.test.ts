@@ -142,7 +142,7 @@ const buildHintCallItem = (
   ordinal: number,
   path: string,
   files: ReadonlyArray<string>,
-) => dynamicToolItem(runId, ordinal, "mcp__t3-code__ec_build_hint", { path, files });
+) => dynamicToolItem(runId, ordinal, "mcp__eccode__ec_build_hint", { path, files });
 
 const hsToolsFiles = ["tools/src", "tools/Cargo.toml", "target/release/print_report.exe"];
 const egresshsDataFiles = ["tools/egresshs-data", "target/release/egresshs-data.exe"];
@@ -1154,7 +1154,7 @@ it.effect(
         const root = testRoot("build-hint-reservations");
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-build-hint-res-" }),
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-build-hint-res-" }),
           ),
         );
         const teamId = callerThreadId;

@@ -628,7 +628,7 @@ const NODE_TEST = /^\.github\/scripts\//;
 // Mirrors check-changed.ts: docs can select the tests that read them, and the
 // context budget test runs whenever the server package is affected.
 const docReaderTests = (files: ReadonlyArray<string>): ReadonlyArray<string> =>
-  files.includes("docs/user/t3-connect-troubleshooting.md")
+  files.includes("docs/user/ec-connect-troubleshooting.md")
     ? ["apps/server/src/cloud/ConnectReachability.test.ts"]
     : [];
 
@@ -848,7 +848,7 @@ export const resolveAffectedVerificationPlan = (
     // It reads files other than the ones beside it, so no changed file selects it.
     const contextBudget = "apps/server/src/provider/AgentContextBudget.test.ts";
     if (
-      affected.includes("t3") &&
+      affected.includes("ec") &&
       isFile(NodePath.join(workspaceRoot, ...contextBudget.split("/")))
     ) {
       tests.add(contextBudget);

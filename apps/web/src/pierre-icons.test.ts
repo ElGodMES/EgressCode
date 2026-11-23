@@ -49,7 +49,7 @@ describe("Pierre file icons", () => {
     ["epub", "epub"],
   ])("uses the document family icon for %s", (extension, family) => {
     for (const path of [`report.${extension}`, `folder/REPORT.${extension.toUpperCase()}`]) {
-      assert.equal(resolvePierreIconForEntry(path, "file")?.name, `t3-file-icon-${family}`);
+      assert.equal(resolvePierreIconForEntry(path, "file")?.name, `ec-file-icon-${family}`);
       assert.isTrue(hasSpecificPierreIconForFileName(path));
     }
   });
@@ -59,7 +59,7 @@ describe("Pierre file icons", () => {
       [
         ...Object.values(EC_PIERRE_ICONS.byFileName),
         ...Object.values(EC_PIERRE_ICONS.byFileExtension),
-      ].filter((name) => name.startsWith("t3-")),
+      ].filter((name) => name.startsWith("ec-")),
     );
     for (const iconName of customIconNames) {
       assert.include(EC_PIERRE_ICONS.spriteSheet, `id="${iconName}"`);
@@ -73,7 +73,7 @@ describe("Pierre file icons", () => {
     ["xslt", "xml"],
   ])("gives %s files and fences the %s icon", (dialect, base) => {
     const baseIcon = resolvePierreIconForEntry(`file.${base}`, "file")?.name;
-    assert.equal(baseIcon, `t3-file-icon-${base}`);
+    assert.equal(baseIcon, `ec-file-icon-${base}`);
     for (const path of [`src/init.${dialect}`, `src/INIT.${dialect.toUpperCase()}`]) {
       assert.equal(resolvePierreIconForEntry(path, "file")?.name, baseIcon);
       assert.isTrue(hasSpecificPierreIconForFileName(path));

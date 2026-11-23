@@ -15,7 +15,7 @@
 <p align="center">
   <a href="https://github.com/ElGodMES/EgressCode/releases"><strong>Download</strong></a> ·
   <a href="#for-vibe-coders-60-second-quickstart">Quickstart</a> ·
-  <a href="#how-egress-code-differs-from-t3-code">Egress Code vs T3 Code</a> ·
+  <a href="#how-egress-code-compares">How It Compares</a> ·
   <a href="#for-ai-testers-and-contributors-zero-token-workflow">AI Testing ($0)</a> ·
   <a href="https://apps.apple.com/us/app/eccode-remote-claude-more/id6787819824">iOS</a> ·
   <a href="https://play.google.com/store/apps/details?id=com.egresscode.app">Android</a> ·
@@ -52,28 +52,27 @@ a task at your desk, review the diff on the couch, and approve the next command 
   <img src="./.github/readme/egress-demo.gif" width="100%" alt="Animated Egress Code walkthrough in four scenes: an orchestrator dispatches Claude Code, Codex, Antigravity, and Cursor subagents into isolated worktrees while a shared checklist fills up; an agent replies with an inline interactive HTML benchmark chart; a zero-cost Replay (dev) turn streams next to Browser and mobile Device verification badges; and a checkpoint diff opens a pull request with GitHub, GitLab, Bitbucket, Azure DevOps, Forgejo, and GitCafe options before showing a linked PR confirmation" />
 </p>
 
-## How Egress Code Differs from T3 Code
+## How Egress Code Compares
 
-Egress Code started from T3 Code, the open-source agent GUI that
-made a fast, local-first coding agent interface possible. We are grateful for that foundation.
-Egress Code keeps the speed and grows it into a multi-agent, multi-device control plane.
+Egress Code is built to keep a fast, local-first coding agent interface while scaling up into a
+full multi-agent, multi-device control plane.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/egress-vs-t3-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./.github/readme/egress-vs-t3-light.svg" />
-    <img alt="Side-by-side comparison card of the upstream T3 Code baseline and Egress Code across six areas: harnesses, orchestration, visual surfaces, clients and remote, source control, and AI testing" src="./.github/readme/egress-vs-t3-dark.svg" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/egress-comparison-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./.github/readme/egress-comparison-light.svg" />
+    <img alt="Side-by-side comparison card of a standard desktop IDE baseline and Egress Code across six areas: harnesses, orchestration, visual surfaces, clients and remote, source control, and AI testing" src="./.github/readme/egress-comparison-dark.svg" width="100%" />
   </picture>
 </p>
 
-| Capability                      | Upstream T3 Code baseline | Egress Code                                                                                                |
-| ------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| **Harnesses**                   | Codex and Claude focus    | 10+ native adapters plus the full ACP Registry                                                             |
-| **Agent teams and delegation**  | One agent per thread      | Cross-provider `delegate_task` with Planner, Inspector, Coder, and Reviewer roles, worktrees, and failover |
-| **Vibe and visual surfaces**    | Text and diff feed        | Inline HTML visual replies, MCP Apps, Browser panel, Component Workbench, and local voice input            |
-| **Mobile and remote**           | Desktop and local web     | Native iOS and Android apps, Device panel, linked SSH and Tailscale hosts, and the tunnel                  |
-| **Checkpoints and 6-forge Git** | GitHub-centric flow       | Per-turn hidden Git checkpoints and one-click PRs on 6 forges, plus Linear                                 |
-| **Zero-token AI testing**       | Live token runs           | Deterministic `Replay (dev)` streaming, `scenarios:prove`, and Browser and Device verification             |
+| Capability                      | Standard Desktop IDE   | Egress Code                                                                                                |
+| ------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------- |
+| **Harnesses**                   | Codex and Claude focus | 10+ native adapters plus the full ACP Registry                                                             |
+| **Agent teams and delegation**  | One agent per thread   | Cross-provider `delegate_task` with Planner, Inspector, Coder, and Reviewer roles, worktrees, and failover |
+| **Vibe and visual surfaces**    | Text and diff feed     | Inline HTML visual replies, MCP Apps, Browser panel, Component Workbench, and local voice input            |
+| **Mobile and remote**           | Desktop and local web  | Native iOS and Android apps, Device panel, linked SSH and Tailscale hosts, and the tunnel                  |
+| **Checkpoints and 6-forge Git** | GitHub-centric flow    | Per-turn hidden Git checkpoints and one-click PRs on 6 forges, plus Linear                                 |
+| **Zero-token AI testing**       | Live token runs        | Deterministic `Replay (dev)` streaming, `scenarios:prove`, and Browser and Device verification             |
 
 <p align="center">
   <img src="./.github/readme/app-desktop.webp" width="100%" alt="Egress Code desktop app showing an orchestrator thread coordinating several subagents, each with its own provider, model, and progress" />
@@ -152,7 +151,7 @@ vp run dev
 
 On Windows, use `node_modules\.bin\vp.cmd` if `vp` is not on your `PATH`. Dev mode keeps its
 state in `~/.ec/dev` on a main checkout (`<worktree>/.ec` in a linked Git worktree, or pass
-`--home-dir .t3` to pin the checkout's gitignored `.t3` folder) and never touches your live
+`--home-dir .ec` to pin the checkout's gitignored `.ec` folder) and never touches your live
 `~/.ec/userdata`. Run `vp run dev --share` to publish over your tailnet and pair a phone. The
 [development runbook](./docs/operations/development.md#first-checkout) has the details.
 
@@ -163,12 +162,12 @@ adapter and orchestration with simulated streaming, so you can test the UI witho
 The `showcase` scenario covers thinking, a plan, tool calls, an approval, and rich markdown.
 
 - Press `Ctrl+Alt+Shift+R` and pick `showcase`.
-- Or call `window.t3dev.replay("showcase")` from the browser console.
-- Or start dev with `vp run dev --home-dir .t3` (in a linked worktree, pass `--base-dir .ec`
+- Or call `window.ecdev.replay("showcase")` from the browser console.
+- Or start dev with `vp run dev --home-dir .ec` (in a linked worktree, pass `--base-dir .ec`
   instead) and launch a thread from another terminal:
 
 ```bash
-node apps/server/src/bin.ts thread start --base-dir .t3 \
+node apps/server/src/bin.ts thread start --base-dir .ec \
   --provider devReplay --model showcase <project> "go"
 ```
 
@@ -178,9 +177,9 @@ node apps/server/src/bin.ts thread start --base-dir .t3 \
   `vp run scenarios:prove scripts/scenarios/<name>.e2e.ts --base main` records before and after
   proof for a fix. See [Scenarios](./docs/operations/scenarios.md).
 - Drive the web and desktop UI through the built-in Browser panel with the
-  [test-t3-app skill](./.agents/skills/test-t3-app/SKILL.md).
+  [test-ec-app skill](./.agents/skills/test-ec-app/SKILL.md).
 - Verify native clients with `vp run mobile:install <ios|android>` and the
-  [test-t3-mobile skill](./.agents/skills/test-t3-mobile/SKILL.md).
+  [test-ec-mobile skill](./.agents/skills/test-ec-mobile/SKILL.md).
 - Run `vp run check:changed` before you push.
 
 ## Why It Is Free

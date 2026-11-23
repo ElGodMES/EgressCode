@@ -7,7 +7,7 @@ const ENV_FILES = [".env", NodePath.join("infra", "relay", ".env")];
 
 const worktree = NodePath.dirname(import.meta.dirname);
 
-// T3 runs setup in the background, so agents can start before it ends.
+// EC runs setup in the background, so agents can start before it ends.
 // `setup-running` holds this PID until setup ends with `setup-done` or
 // `setup-failed`, so agents wait instead of racing it with their own `vp i`.
 const markerDir = NodePath.join(worktree, ".ec");
@@ -43,7 +43,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
 
 const projectRoot = process.env.ECCODE_PROJECT_ROOT;
 if (!projectRoot) {
-  throw new Error("ECCODE_PROJECT_ROOT is not set. Run this through the t3.json setup action.");
+  throw new Error("ECCODE_PROJECT_ROOT is not set. Run this through the ec.json setup action.");
 }
 
 // Use the shell for Windows vp shims. Unattended installs need pnpm's confirmation

@@ -97,9 +97,11 @@ import {
 } from "./runtimeModel.ts";
 import {
   acpClientExecuteDisposition,
+  acpClientWriteDisposition,
   acpMcpToolApprovalElicitationDisposition,
   acpPermissionDisposition,
   type AcpPermissionDisposition,
+  type AcpRuntimePolicy,
   makeAcpClientPolicyGrants,
   unknownRecord,
 } from "./clientPolicy.ts";
@@ -300,6 +302,36 @@ class AcpModelSelectionError extends Schema.TaggedError<AcpModelSelectionError>(
   }
 }
 
+function normalizeGeminiPromptUsage(usage: EffectAcpSchema.Usage): {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+} {
+  const cachedReadTokens = usage.cachedReadTokens ?? 0;
+  const thoughtTokens = usage.thoughtTokens ?? 0;
+  const totalTokens = usage.totalTokens;
+  const totalMatchesInclusiveInputWithThoughts =
+    thoughtTokens > 0 &&
+    totalTokens > 0 &&
+    totalTokens === usage.inputTokens + usage.outputTokens + thoughtTokens;
+  const inputExcludesCached =
+    cachedReadTokens > 0 &&
+    (usage.inputTokens < cachedReadTokens ||
+      (!totalMatchesInclusiveInputWithThoughts &&
+        totalTokens > 0 &&
+        totalTokens >= usage.inputTokens + cachedReadTokens + usage.outputTokens));
+  const inputTokens = inputExcludesCached
+    ? usage.inputTokens + cachedReadTokens
+    : usage.inputTokens;
+  const outputExcludesThoughts =
+    thoughtTokens > 0 &&
+    (usage.outputTokens < thoughtTokens ||
+      (totalTokens > 0 && totalTokens >= inputTokens + usage.outputTokens + thoughtTokens));
+  const outputTokens = outputExcludesThoughts
+    ? usage.outputTokens + thoughtTokens
+    : usage.outputTokens;
+  return { inputTokens, outputTokens };
+}
+
 /**
  * Maps one per-turn usage sample (flavors with reportsPerTurnPromptUsage)
  * directly onto TurnTokenUsage: the response's counters already cover exactly
@@ -314,12 +346,9 @@ export function acpPerTurnPromptUsage(
   if (usage == null) {
     return { usageScope: "main_agent", usageStatus: "unavailable", hasSubagents };
   }
-  const inputTokens = geminiUsage
-    ? usage.inputTokens + (usage.cachedReadTokens ?? 0)
-    : usage.inputTokens;
-  const outputTokens = geminiUsage
-    ? usage.outputTokens + (usage.thoughtTokens ?? 0)
-    : usage.outputTokens;
+  const { inputTokens, outputTokens } = geminiUsage
+    ? normalizeGeminiPromptUsage(usage)
+    : { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens };
   // TurnTokenUsage contract: input includes cache read + write and reasoning
   // is a subset of output, so clamp counters that exceed their parent and
   // drop the ones the agent left unset. Cache writes are capped at whatever
@@ -476,12 +505,9 @@ export function acpProviderTurnTokenUsage(
   updatedAt: string,
   geminiUsage = false,
 ): OrchestrationV2ProviderTurnTokenUsage {
-  const inputTokens = geminiUsage
-    ? usage.inputTokens + (usage.cachedReadTokens ?? 0)
-    : usage.inputTokens;
-  const outputTokens = geminiUsage
-    ? usage.outputTokens + (usage.thoughtTokens ?? 0)
-    : usage.outputTokens;
+  const { inputTokens, outputTokens } = geminiUsage
+    ? normalizeGeminiPromptUsage(usage)
+    : { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens };
   const cachedInputTokens =
     usage.cachedReadTokens == null ? undefined : Math.min(usage.cachedReadTokens, inputTokens);
   const reasoningOutputTokens =
@@ -642,7 +668,7 @@ export interface AcpAdapterV2Flavor {
     | undefined;
   /** Grok Auto asks only about classifier refusals; EC policy must not auto-approve them. */
   readonly permissionDisposition?: (
-    policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+    policy: AcpRuntimePolicy & ProviderAdapter.ProviderAdapterV2RuntimePolicy,
     request: EffectAcpSchema.RequestPermissionRequest,
   ) => AcpPermissionDisposition;
   readonly approvalOptions?: (
@@ -6109,7 +6135,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             case "agent_message_chunk": {
               const text = acpContentBlockDisplayText(update.content);
-              if (text !== undefined) {
+              if (text !== undefined && text.length > 0) {
                 const startsNewAssistantSegment = context.assistant.current === null;
                 if (context.pendingInjectedReport.size > 0) {
                   const reportedTaskIds = [...context.pendingInjectedReport];
@@ -7108,11 +7134,53 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             projectAcpRuntimeSessionUpdateEffect(rawNotification),
           ).pipe(Effect.asVoid);
 
+        const activeDelegatedRoleFor = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn | null,
+          sessionId?: string | null,
+        ) {
+          const pendingRole = context?.pendingPromptDelivery?.instructionState?.delegatedRole;
+          if (pendingRole !== undefined) return pendingRole;
+          const resolvedSessionId =
+            sessionId ??
+            context?.pendingPromptDelivery?.sessionId ??
+            (yield* Ref.get(activeSessionId));
+          if (resolvedSessionId !== null) {
+            const deliveredRole = (yield* Ref.get(promptInstructionStates)).get(
+              resolvedSessionId,
+            )?.delegatedRole;
+            if (deliveredRole !== undefined) return deliveredRole;
+          }
+          if (context === null) return undefined;
+          const rawMessageText =
+            context.input.inlineContextLength !== undefined && context.input.inlineContextLength > 0
+              ? context.input.message.text.slice(context.input.inlineContextLength)
+              : context.input.message.text;
+          return (
+            delegatedRoleFromPrompt(rawMessageText) ??
+            (rawMessageText !== context.input.message.text
+              ? delegatedRoleFromPrompt(context.input.message.text)
+              : undefined)
+          );
+        });
+
+        const runtimePolicyWithDelegatedRole = (
+          policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+          delegatedRole: string | undefined,
+        ): AcpRuntimePolicy & ProviderAdapter.ProviderAdapterV2RuntimePolicy =>
+          delegatedRole === undefined ? policy : { ...policy, delegatedRole };
+
         // Post-settle background work retains the latest turn policy.
-        const clientPolicyContext = Effect.map(Ref.get(activeTurn), (context) => ({
-          policy: context?.input.runtimePolicy ?? latestRuntimePolicy,
-          turnKey: context === null ? null : String(context.providerTurnId),
-        }));
+        const clientPolicyContextFor = Effect.fnUntraced(function* (sessionId?: string | null) {
+          const context = yield* Ref.get(activeTurn);
+          const delegatedRole = yield* activeDelegatedRoleFor(context, sessionId);
+          return {
+            policy: runtimePolicyWithDelegatedRole(
+              context?.input.runtimePolicy ?? latestRuntimePolicy,
+              delegatedRole,
+            ),
+            turnKey: context === null ? null : String(context.providerTurnId),
+          };
+        });
 
         const denyClientRequest = (operation: string, disposition: "ask" | "deny") =>
           Effect.logWarning("ACP client policy denied a client-mediated operation", {
@@ -7130,25 +7198,28 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ),
           );
 
-        const guardClientTerminalCreate = clientPolicyContext.pipe(
-          Effect.flatMap(({ policy, turnKey }) => {
-            const disposition = acpClientExecuteDisposition(policy);
-            if (
-              disposition === "allow" ||
-              (disposition === "ask" && clientPolicyGrants.allowsExecute(turnKey))
-            ) {
-              return Effect.void;
-            }
-            return denyClientRequest("terminal/create", disposition);
-          }),
-        );
+        const guardClientTerminalCreate = (sessionId?: string | null) =>
+          clientPolicyContextFor(sessionId).pipe(
+            Effect.flatMap(({ policy, turnKey }) => {
+              const disposition = acpClientExecuteDisposition(policy);
+              if (
+                disposition === "allow" ||
+                (disposition === "ask" && clientPolicyGrants.allowsExecute(turnKey))
+              ) {
+                return Effect.void;
+              }
+              return denyClientRequest("terminal/create", disposition);
+            }),
+          );
 
         const wireAcpRuntimeTerminalHandlers = Effect.fnUntraced(function* (
           targetRuntime: AcpSessionRuntime.AcpSessionRuntime["Service"],
         ) {
           if (clientTerminals === undefined) return;
           yield* targetRuntime.handleCreateTerminal((request) =>
-            guardClientTerminalCreate.pipe(Effect.andThen(clientTerminals.create(request))),
+            guardClientTerminalCreate(request.sessionId).pipe(
+              Effect.andThen(clientTerminals.create(request)),
+            ),
           );
           yield* targetRuntime.handleTerminalOutput(clientTerminals.output);
           yield* targetRuntime.handleTerminalWaitForExit(clientTerminals.waitForExit);
@@ -7217,7 +7288,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const clientFileSystem = flavor.clientFileSystem;
           if (clientFileSystem !== undefined) {
             yield* targetRuntime.handleReadTextFile((request) =>
-              clientPolicyContext.pipe(
+              clientPolicyContextFor(request.sessionId).pipe(
                 Effect.flatMap(({ policy }) =>
                   clientFileSystem.readTextFile(request, policy.cwd, policy.additionalDirectories),
                 ),
@@ -7226,8 +7297,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const writeTextFile = clientFileSystem.writeTextFile;
             if (writeTextFile !== undefined) {
               yield* targetRuntime.handleWriteTextFile((request) =>
-                clientPolicyContext.pipe(
-                  Effect.flatMap(({ policy }) => writeTextFile(request, policy.cwd)),
+                clientPolicyContextFor(request.sessionId).pipe(
+                  Effect.flatMap(({ policy, turnKey }) => {
+                    const disposition = acpClientWriteDisposition(policy, request.path);
+                    if (
+                      disposition === "allow" ||
+                      (disposition === "ask" && clientPolicyGrants.allowsWrite(turnKey))
+                    ) {
+                      return writeTextFile(request, policy.cwd);
+                    }
+                    return denyClientRequest("fs/write_text_file", disposition);
+                  }),
                 ),
               );
             }
@@ -7279,12 +7359,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   ? params
                   : { ...params, options: flavor.answerablePermissionOptions(params) };
               const dispositionFor = (
-                policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+                policy: AcpRuntimePolicy & ProviderAdapter.ProviderAdapterV2RuntimePolicy,
                 request: EffectAcpSchema.RequestPermissionRequest = params,
               ) => (flavor.permissionDisposition ?? acpPermissionDisposition)(policy, request);
-              if (followsAgentWorkState && dispositionFor(latestRuntimePolicy) === "ask") {
-                if (!(yield* awaitRequestTurn(handlerGeneration)))
-                  return { outcome: { outcome: "cancelled" } } as const;
+              if (followsAgentWorkState) {
+                const preflightRole = yield* activeDelegatedRoleFor(trackedTurn, params.sessionId);
+                if (
+                  dispositionFor(
+                    runtimePolicyWithDelegatedRole(latestRuntimePolicy, preflightRole),
+                  ) === "ask"
+                ) {
+                  if (!(yield* awaitRequestTurn(handlerGeneration)))
+                    return { outcome: { outcome: "cancelled" } } as const;
+                }
               }
               const admitted = yield* runRuntimeCallbackAtGeneration(
                 handlerGeneration,
@@ -7296,12 +7383,30 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   // off the permission request for that call; take it from the
                   // tool already seen under the same id so policy can tell a
                   // read from a write.
-                  const knownKind = context?.tools.get(params.toolCall.toolCallId)?.kind;
+                  const knownTool = context?.tools.get(params.toolCall.toolCallId);
+                  const delegatedRole = yield* activeDelegatedRoleFor(context, params.sessionId);
+                  const policyRequest =
+                    (params.toolCall.kind == null && knownTool?.kind !== undefined) ||
+                    (params.toolCall.title == null && knownTool?.title !== undefined)
+                      ? {
+                          ...params,
+                          toolCall: {
+                            ...params.toolCall,
+                            ...(params.toolCall.kind == null && knownTool?.kind !== undefined
+                              ? { kind: knownTool.kind }
+                              : {}),
+                            ...(params.toolCall.title == null && knownTool?.title !== undefined
+                              ? { title: knownTool.title }
+                              : {}),
+                          },
+                        }
+                      : params;
                   const disposition = dispositionFor(
-                    context?.input.runtimePolicy ?? latestRuntimePolicy,
-                    params.toolCall.kind == null && knownKind !== undefined
-                      ? { ...params, toolCall: { ...params.toolCall, kind: knownKind } }
-                      : params,
+                    runtimePolicyWithDelegatedRole(
+                      context?.input.runtimePolicy ?? latestRuntimePolicy,
+                      delegatedRole,
+                    ),
+                    policyRequest,
                   );
                   if (disposition === "allow") {
                     const optionId = selectAutoApprovedPermissionOption(answerableParams);

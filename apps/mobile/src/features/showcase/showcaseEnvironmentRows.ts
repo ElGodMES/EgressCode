@@ -5,7 +5,7 @@ import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-typ
 
 const SHOWCASE_LOCAL_ENVIRONMENT_DISPLAY_URLS: Readonly<Record<string, string>> = {
   "Moonbase Terminal": "https://moonbase.tail9f3a.ts.net/",
-  "Suspense Station": "https://suspense-vps.hel1.t3.sh/",
+  "Suspense Station": "https://suspense-vps.hel1.ec.sh/",
   "Kernel Cabin": "http://100.82.16.5:3773/",
 };
 
@@ -32,8 +32,8 @@ export function resolveShowcaseEnvironmentUpdateDisplayUrl(input: {
 
 const pocketPiId = EnvironmentId.make("showcase-pocket-pi");
 const pocketPiEndpoint = {
-  httpBaseUrl: "https://pocket-pi.t3.sh",
-  wsBaseUrl: "wss://pocket-pi.t3.sh",
+  httpBaseUrl: "https://pocket-pi.ec.sh",
+  wsBaseUrl: "wss://pocket-pi.ec.sh",
   providerKind: "ec_relay" as const,
 };
 
@@ -41,7 +41,7 @@ export const SHOWCASE_CONNECTED_CLOUD_ENVIRONMENTS: ReadonlyArray<ConnectedEnvir
   {
     environmentId: EnvironmentId.make("showcase-aurora-gpu"),
     environmentLabel: "Aurora GPU Pod",
-    displayUrl: "https://aurora-gpu.t3.sh",
+    displayUrl: "https://aurora-gpu.ec.sh",
     isRelayManaged: true,
     isEnabled: true,
     connectionState: "connected",

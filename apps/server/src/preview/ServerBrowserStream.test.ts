@@ -281,7 +281,7 @@ it.effect.each([
     );
     const response = yield* Effect.promise(() =>
       handler.handler(
-        new Request("http://t3.test/api/preview-stream/ws?threadId=thread&tabId=tab", {
+        new Request("http://ec.test/api/preview-stream/ws?threadId=thread&tabId=tab", {
           headers: { upgrade: "websocket" },
         }),
       ),
@@ -294,7 +294,7 @@ it.effect.each([
 it.effect("serves a tab's download only to an authorized session", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const path = `${yield* fs.makeTempDirectoryScoped({ prefix: "t3-download-" })}/file`;
+    const path = `${yield* fs.makeTempDirectoryScoped({ prefix: "ec-download-" })}/file`;
     yield* fs.writeFileString(path, "report contents");
     const requests: Array<unknown> = [];
     const browser = ServerBrowser.ServerBrowser.of({
@@ -327,7 +327,7 @@ it.effect("serves a tab's download only to an authorized session", () =>
         );
         return yield* Effect.promise(() => handler.handler(new Request(url)));
       });
-    const base = "http://t3.test/api/preview-stream/download?threadId=thread&tabId=tab";
+    const base = "http://ec.test/api/preview-stream/download?threadId=thread&tabId=tab";
     const denied = yield* serve([], `${base}&id=download-1`);
     expect(denied.status).toBe(403);
     expect(requests).toEqual([]);
@@ -379,7 +379,7 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
         return yield* Effect.promise(() =>
           handler.handler(
             new Request(
-              `http://t3.test/api/preview-stream/upload?threadId=thread&tabId=tab&chooser=${chooser}`,
+              `http://ec.test/api/preview-stream/upload?threadId=thread&tabId=tab&chooser=${chooser}`,
               { method: "POST", body },
             ),
           ),
@@ -401,13 +401,13 @@ const decodeHostSetup = Schema.decodeUnknownEffect(Schema.fromJsonString(Preview
 it.effect.each([
   {
     error: new PreviewBrowserHost.PreviewBrowserSandboxError({
-      setupCommand: "sudo t3 browser setup",
+      setupCommand: "sudo ec browser setup",
     }),
     need: "sandbox",
   },
   {
     error: new PreviewBrowserHost.PreviewBrowserLibrariesError({
-      setupCommand: "sudo t3 browser setup",
+      setupCommand: "sudo ec browser setup",
       libraries: ["libnss3.so"],
     }),
     need: "libraries",
@@ -452,7 +452,7 @@ it.effect.each([
     expect(code).toBe(PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE);
     expect(yield* decodeHostSetup(reason)).toEqual({
       need,
-      command: "sudo t3 browser setup",
+      command: "sudo ec browser setup",
     });
   }),
 );

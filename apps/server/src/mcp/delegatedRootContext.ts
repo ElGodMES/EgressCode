@@ -660,7 +660,7 @@ const SKILL_GENERIC_WORDS = new Set([
   "only",
   "run",
   "runs",
-  "t3",
+  "ec",
   "task",
   "test",
   "that",

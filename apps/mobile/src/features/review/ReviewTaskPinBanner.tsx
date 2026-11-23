@@ -112,7 +112,7 @@ export function ReviewTaskPinBanner(props: ReviewTaskPinBannerProps) {
         <View className="gap-2 px-4 py-3">
           <View className="flex-row flex-wrap items-center gap-2">
             <SymbolView name="pin" size={14} tintColorClassName="accent-primary" />
-            <Text className="text-xs font-t3-bold uppercase text-primary-text">
+            <Text className="text-xs font-ec-bold uppercase text-primary-text">
               <T>Pinned task</T>
             </Text>
             {shortSha.length > 0 ? (
@@ -131,7 +131,7 @@ export function ReviewTaskPinBanner(props: ReviewTaskPinBannerProps) {
           </View>
 
           {taskPin.taskLabel.length > 0 ? (
-            <Text numberOfLines={2} className="text-xs font-t3-medium text-foreground">
+            <Text numberOfLines={2} className="text-xs font-ec-medium text-foreground">
               {taskPin.taskLabel}
             </Text>
           ) : null}
@@ -192,7 +192,7 @@ export function ReviewTaskPinBanner(props: ReviewTaskPinBannerProps) {
             className="flex-row items-center justify-between px-4 py-2.5 active:bg-subtle"
           >
             <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
-              <Text className="text-xs font-t3-bold text-foreground">
+              <Text className="text-xs font-ec-bold text-foreground">
                 {isVerifying
                   ? gt("Verifying diff…")
                   : diagnostics.length > 0
@@ -214,7 +214,7 @@ export function ReviewTaskPinBanner(props: ReviewTaskPinBannerProps) {
               ) : null}
             </View>
             {diagnostics.length > 0 ? (
-              <Text className="text-2xs font-t3-medium text-foreground-muted">
+              <Text className="text-2xs font-ec-medium text-foreground-muted">
                 {diagnosticsCollapsed ? gt("Show") : gt("Hide")}
               </Text>
             ) : null}

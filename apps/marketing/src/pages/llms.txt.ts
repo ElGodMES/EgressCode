@@ -7,9 +7,9 @@ import { absoluteUrl, SITE_TAGLINE } from "../lib/seo";
 export const GET: APIRoute = () => {
   const body = `# Egress Code
 
-> ${SITE_TAGLINE}. Egress Code is free, MIT-licensed, and built by T3 Tools Inc. It runs Claude Code, Codex, Cursor, OpenCode, Grok, Antigravity, and other coding agents from one desktop, web, and mobile app.
+> ${SITE_TAGLINE}. Egress Code is free, MIT-licensed, and built by Egress Code It runs Claude Code, Codex, Cursor, OpenCode, Grok, Antigravity, and other coding agents from one desktop, web, and mobile app.
 
-The only official websites are https://github.com/ElGodMES/EgressCode and the web app at https://github.com/ElGodMES/EgressCode. Official builds come from ${absoluteUrl("/download")}, ${GITHUB_REPOSITORY_URL}/releases, the \`t3\` package on npm (\`npx t3@latest\`), the iOS App Store, and Google Play. Any other website that offers a Egress Code download is not affiliated with T3 Tools Inc.
+The only official websites are https://github.com/ElGodMES/EgressCode and the web app at https://github.com/ElGodMES/EgressCode. Official builds come from ${absoluteUrl("/download")}, ${GITHUB_REPOSITORY_URL}/releases, the \`ec\` package on npm (\`npx ec@latest\`), the iOS App Store, and Google Play. Any other website that offers a Egress Code download is not affiliated with Egress Code
 
 ## Official links
 
@@ -17,7 +17,7 @@ The only official websites are https://github.com/ElGodMES/EgressCode and the we
 - [Web app](https://github.com/ElGodMES/EgressCode): connect to a Egress Code server from a browser
 - [Source code](${GITHUB_REPOSITORY_URL}): the MIT-licensed repository
 - [Releases](${GITHUB_REPOSITORY_URL}/releases): release builds and changelogs
-- [npm package](https://www.npmjs.com/package/t3): run \`npx t3@latest\`
+- [npm package](https://www.npmjs.com/package/ec): run \`npx ec@latest\`
 - [iOS app](${IOS_APP_STORE_URL})
 - [Android app](${ANDROID_PLAY_STORE_URL})
 

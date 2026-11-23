@@ -559,7 +559,7 @@ it.effect("does not certify new native history after a partial import retry", ()
     continued.source.size = 200;
     continued.source.mtimeMs = 3;
     continued.thread.messages.push(
-      { role: "user", text: "Continue outside T3", createdAt: timestamp },
+      { role: "user", text: "Continue outside EC", createdAt: timestamp },
       { role: "assistant", text: "Native continuation", createdAt: timestamp },
     );
     // The thread holds only the original messages, so the continued transcript stays unrecorded.
@@ -964,7 +964,7 @@ it.effect("repeated imports reach linked-worktree sessions behind the scan budge
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-import-worktree-budget-" });
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-import-worktree-budget-" });
     const repo = path.join(root, "repo");
     const worktree = path.join(root, "feature");
     const worktreeGitDir = path.join(repo, ".git", "worktrees", "feature");
@@ -1008,7 +1008,7 @@ it.effect("repeated imports reach linked-worktree sessions behind the scan budge
       AgentSessionScanner.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
-            ServerConfig.layerTest(claudeHome, { prefix: "t3-import-budget-config-" }),
+            ServerConfig.layerTest(claudeHome, { prefix: "ec-import-budget-config-" }),
             ServerSettings.layerTest({
               providerInstances: {
                 [ProviderInstanceId.make("claudeAgent")]: {

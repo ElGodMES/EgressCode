@@ -248,7 +248,7 @@ function antigravityClientReadPath(update: {
 
 /**
  * The agent never completes a subagent's `client_view_file` call, then fails every open call
- * with the next unrelated step error. Report reads T3 served as completed instead.
+ * with the next unrelated step error. Report reads EC served as completed instead.
  */
 export function makeAntigravityReadRepair() {
   type Outcome = "served" | "refused";
@@ -266,7 +266,7 @@ export function makeAntigravityReadRepair() {
     },
     /**
      * Each `fs/read_text_file` request answers the oldest open read of its path, in order.
-     * Returns the call a served read completes, so T3 can report it without waiting.
+     * Returns the call a served read completes, so EC can report it without waiting.
      */
     attempted: (path: string, served: boolean) => {
       const outcome = served ? "served" : "refused";
@@ -310,9 +310,359 @@ export function makeAntigravityReadRepair() {
   };
 }
 
+const ANTIGRAVITY_LEADING_WRAPPER_TAGS = [
+  "ec_code_instructions",
+  "preinjected_workspace_context",
+  "handoff_context",
+  "pull_request_linking",
+  "runtime_info",
+  "user_request",
+] as const;
+
+const ANTIGRAVITY_DELEGATED_ROLE_MARKER_PREFIX = "[[egresscode:";
+const ANTIGRAVITY_DELEGATED_ROLE_MARKER_RE = /^\[\[egresscode:[^\]\r\n]+\]\]/;
+const ANTIGRAVITY_SPURIOUS_CANCEL_NOTICE = "The request was cancelled by the client.";
+const ANTIGRAVITY_OUTPUT_FILTER_MAX_BUFFER_CHARS = 128 * 1024;
+
+type AntigravityTextChunkNotification = EffectAcpSchema.SessionNotification & {
+  readonly update: Extract<
+    EffectAcpSchema.SessionUpdate,
+    { readonly sessionUpdate: "agent_message_chunk" }
+  > & {
+    readonly content: Extract<EffectAcpSchema.ContentBlock, { readonly type: "text" }>;
+  };
+};
+
+function isAntigravityTextChunkNotification(
+  notification: EffectAcpSchema.SessionNotification,
+): notification is AntigravityTextChunkNotification {
+  return (
+    notification.update.sessionUpdate === "agent_message_chunk" &&
+    notification.update.content.type === "text"
+  );
+}
+
+function withAntigravityChunkText(
+  notification: AntigravityTextChunkNotification,
+  text: string,
+): AntigravityTextChunkNotification {
+  return {
+    ...notification,
+    update: {
+      ...notification.update,
+      content: {
+        ...notification.update.content,
+        text,
+      },
+    },
+  };
+}
+
+function containsAntigravityWrapperMarker(text: string): boolean {
+  if (text.includes(ANTIGRAVITY_DELEGATED_ROLE_MARKER_PREFIX)) return true;
+  return ANTIGRAVITY_LEADING_WRAPPER_TAGS.some((tag) => text.includes(`<${tag}`));
+}
+
+function collectAntigravityEchoCandidates(
+  blocks: ReadonlyArray<EffectAcpSchema.ContentBlock>,
+): ReadonlyArray<string> {
+  const texts = blocks.flatMap((block) =>
+    block.type === "text" && block.text.trim().length > 0 ? [block.text] : [],
+  );
+  if (texts.length === 0) return [];
+  const rawCandidates = new Set<string>();
+  if (texts.length > 1) {
+    rawCandidates.add(texts.join("\n\n"));
+    rawCandidates.add(texts.join("\n"));
+  }
+  for (const text of texts) {
+    rawCandidates.add(text);
+  }
+  return [...rawCandidates]
+    .filter((candidate) => containsAntigravityWrapperMarker(candidate))
+    .sort((left, right) => right.length - left.length);
+}
+
+type LeadingArtifactMatch =
+  | { readonly kind: "matched"; readonly consumedLength: number }
+  | { readonly kind: "prefix" }
+  | { readonly kind: "none" };
+
+function consumeLeadingAntigravityArtifact(
+  text: string,
+  options: {
+    readonly echoCandidates: ReadonlyArray<string>;
+    readonly stripCancelNotice: boolean;
+    readonly allowPrefix: boolean;
+  },
+): LeadingArtifactMatch {
+  const wsLen = text.length - text.trimStart().length;
+  const rest = text.slice(wsLen);
+  if (rest.length === 0) {
+    return options.allowPrefix && text.length > 0 ? { kind: "prefix" } : { kind: "none" };
+  }
+
+  // Prefer matching full outgoing wrapper-bearing prompt echoes before stripping individual tags.
+  if (options.echoCandidates.length > 0) {
+    let matchedEchoLength: number | undefined;
+    for (const candidate of options.echoCandidates) {
+      if (options.allowPrefix && candidate.length > rest.length && candidate.startsWith(rest)) {
+        return { kind: "prefix" };
+      }
+      if (matchedEchoLength === undefined && rest.startsWith(candidate)) {
+        matchedEchoLength = candidate.length;
+      }
+    }
+    if (matchedEchoLength !== undefined) {
+      return { kind: "matched", consumedLength: wsLen + matchedEchoLength };
+    }
+  }
+
+  // Leading delegated role marker line, e.g. `[[egresscode:planner:v1]]`.
+  const markerMatch = ANTIGRAVITY_DELEGATED_ROLE_MARKER_RE.exec(rest);
+  if (markerMatch !== null) {
+    return { kind: "matched", consumedLength: wsLen + markerMatch[0].length };
+  }
+  if (options.allowPrefix) {
+    if (ANTIGRAVITY_DELEGATED_ROLE_MARKER_PREFIX.startsWith(rest)) {
+      return { kind: "prefix" };
+    }
+    if (
+      rest.startsWith(ANTIGRAVITY_DELEGATED_ROLE_MARKER_PREFIX) &&
+      !rest.includes("]]") &&
+      !rest.includes("\n") &&
+      !rest.includes("\r") &&
+      rest.length < 128
+    ) {
+      return { kind: "prefix" };
+    }
+  }
+
+  // Leading XML-style Egress Code wrapper blocks.
+  for (const tag of ANTIGRAVITY_LEADING_WRAPPER_TAGS) {
+    const openPrefix = `<${tag}`;
+    if (options.allowPrefix && openPrefix.startsWith(rest)) {
+      return { kind: "prefix" };
+    }
+    if (!rest.startsWith(openPrefix)) continue;
+    if (rest.length === openPrefix.length) {
+      return options.allowPrefix ? { kind: "prefix" } : { kind: "none" };
+    }
+    const boundaryChar = rest[openPrefix.length];
+    if (
+      boundaryChar !== ">" &&
+      boundaryChar !== " " &&
+      boundaryChar !== "\t" &&
+      boundaryChar !== "\n" &&
+      boundaryChar !== "\r"
+    ) {
+      continue;
+    }
+    const openEnd = rest.indexOf(">", openPrefix.length);
+    if (openEnd === -1) {
+      return options.allowPrefix && rest.length < 512 ? { kind: "prefix" } : { kind: "none" };
+    }
+    const closeTag = `</${tag}>`;
+    const closeIdx = rest.indexOf(closeTag, openEnd + 1);
+    if (closeIdx !== -1) {
+      return { kind: "matched", consumedLength: wsLen + closeIdx + closeTag.length };
+    }
+    return options.allowPrefix ? { kind: "prefix" } : { kind: "none" };
+  }
+
+  // Leading spurious client-cancellation notice on normal (uncancelled) turns.
+  if (options.stripCancelNotice) {
+    if (rest.startsWith(ANTIGRAVITY_SPURIOUS_CANCEL_NOTICE)) {
+      return { kind: "matched", consumedLength: wsLen + ANTIGRAVITY_SPURIOUS_CANCEL_NOTICE.length };
+    }
+    if (options.allowPrefix && ANTIGRAVITY_SPURIOUS_CANCEL_NOTICE.startsWith(rest)) {
+      return { kind: "prefix" };
+    }
+  }
+
+  return { kind: "none" };
+}
+
+function stripLeadingAntigravityArtifacts(
+  text: string,
+  options: {
+    readonly echoCandidates: ReadonlyArray<string>;
+    readonly stripCancelNotice: boolean;
+  },
+): { readonly text: string; readonly stripped: boolean } {
+  let remaining = text;
+  let stripped = false;
+  while (remaining.length > 0) {
+    const match = consumeLeadingAntigravityArtifact(remaining, {
+      ...options,
+      allowPrefix: false,
+    });
+    if (match.kind !== "matched") break;
+    remaining = remaining.slice(match.consumedLength);
+    stripped = true;
+  }
+  return {
+    text: stripped ? remaining.trimStart() : remaining,
+    stripped,
+  };
+}
+
+/**
+ * Antigravity can echo leading orchestrator wrappers / outgoing prompt blocks or emit a
+ * spurious leading `"The request was cancelled by the client."` notice across streamed
+ * chunks at the start of a normal assistant turn. Filter those leading artifacts while
+ * leaving legitimate mid-message prose and real turn cancellations untouched.
+ */
+export function makeAntigravityOutputFilter() {
+  let phase: "leading" | "streaming" = "leading";
+  let cancelled = false;
+  let strippedArtifact = false;
+  let pendingBuffer = "";
+  let pendingTemplate: AntigravityTextChunkNotification | undefined;
+  let echoCandidates: ReadonlyArray<string> = [];
+
+  const flushPending = (): ReadonlyArray<EffectAcpSchema.SessionNotification> => {
+    if (pendingBuffer.length === 0 || pendingTemplate === undefined) {
+      pendingBuffer = "";
+      pendingTemplate = undefined;
+      return [];
+    }
+    const result = stripLeadingAntigravityArtifacts(pendingBuffer, {
+      echoCandidates,
+      stripCancelNotice: !cancelled,
+    });
+    if (result.stripped) {
+      strippedArtifact = true;
+    }
+    const emitted = strippedArtifact ? result.text.trimStart() : result.text;
+    const template = pendingTemplate;
+    pendingBuffer = "";
+    pendingTemplate = undefined;
+    if (emitted.length === 0) {
+      return [];
+    }
+    phase = "streaming";
+    return [withAntigravityChunkText(template, emitted)];
+  };
+
+  return {
+    beginPrompt: (blocks: ReadonlyArray<EffectAcpSchema.ContentBlock>) => {
+      phase = "leading";
+      cancelled = false;
+      strippedArtifact = false;
+      pendingBuffer = "";
+      pendingTemplate = undefined;
+      echoCandidates = collectAntigravityEchoCandidates(blocks);
+    },
+    markCancelled: () => {
+      cancelled = true;
+    },
+    flushPending,
+    process: (
+      notification: EffectAcpSchema.SessionNotification,
+    ): ReadonlyArray<EffectAcpSchema.SessionNotification> => {
+      if (isAntigravityTextChunkNotification(notification)) {
+        if (phase === "streaming") {
+          return [notification];
+        }
+        const emitted: Array<EffectAcpSchema.SessionNotification> = [];
+        if (
+          pendingTemplate !== undefined &&
+          (pendingTemplate.sessionId !== notification.sessionId ||
+            pendingTemplate.update.messageId !== notification.update.messageId)
+        ) {
+          const flushed = flushPending();
+          emitted.push(...flushed);
+          if (flushed.length > 0) {
+            emitted.push(notification);
+            return emitted;
+          }
+        }
+        pendingBuffer += notification.update.content.text;
+        pendingTemplate = notification;
+        while (pendingBuffer.length > 0) {
+          const match = consumeLeadingAntigravityArtifact(pendingBuffer, {
+            echoCandidates,
+            stripCancelNotice: !cancelled,
+            allowPrefix: pendingBuffer.length < ANTIGRAVITY_OUTPUT_FILTER_MAX_BUFFER_CHARS,
+          });
+          if (match.kind === "matched") {
+            pendingBuffer = pendingBuffer.slice(match.consumedLength);
+            strippedArtifact = true;
+            continue;
+          }
+          if (match.kind === "prefix") {
+            return emitted;
+          }
+          const finalText = strippedArtifact ? pendingBuffer.trimStart() : pendingBuffer;
+          const template = pendingTemplate;
+          pendingBuffer = "";
+          pendingTemplate = undefined;
+          if (finalText.length > 0) {
+            phase = "streaming";
+            emitted.push(withAntigravityChunkText(template, finalText));
+          }
+          return emitted;
+        }
+        pendingTemplate = undefined;
+        return emitted;
+      }
+
+      const flushed = flushPending();
+      const update = notification.update;
+      if (
+        phase === "leading" &&
+        flushed.length === 0 &&
+        update.sessionUpdate === "agent_message" &&
+        update.content != null
+      ) {
+        let changed = false;
+        let sawNonEmptyContent = false;
+        const nextContent: Array<EffectAcpSchema.ContentBlock> = [];
+        for (const block of update.content) {
+          if (!sawNonEmptyContent && block.type === "text") {
+            const result = stripLeadingAntigravityArtifacts(block.text, {
+              echoCandidates,
+              stripCancelNotice: !cancelled,
+            });
+            if (result.stripped) {
+              strippedArtifact = true;
+              changed = true;
+            }
+            const nextText = strippedArtifact ? result.text.trimStart() : result.text;
+            if (nextText.length > 0) {
+              sawNonEmptyContent = true;
+              nextContent.push(nextText === block.text ? block : { ...block, text: nextText });
+            } else {
+              changed = true;
+            }
+            continue;
+          }
+          sawNonEmptyContent = true;
+          nextContent.push(block);
+        }
+        if (sawNonEmptyContent) {
+          phase = "streaming";
+          return [
+            ...flushed,
+            changed
+              ? { ...notification, update: { ...update, content: nextContent } }
+              : notification,
+          ];
+        }
+        return flushed;
+      }
+
+      return [...flushed, notification];
+    },
+  };
+}
+
 export function normalizeAntigravitySessionUpdate(
   notification: EffectAcpSchema.SessionNotification,
 ): EffectAcpSchema.SessionNotification {
+  // Assistant text leak filtering is stateful per turn and runs in makeAntigravityOutputFilter;
+  // stripping wrappers statelessly here would break full prompt-echo matching and corrupt mid-stream prose.
   const update = notification.update;
   if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
     return notification;

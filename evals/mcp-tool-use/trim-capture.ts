@@ -103,7 +103,7 @@ const trimClaude = (native: Native) => {
   for (const message of head.slice(1)) {
     if (typeof message.content !== "string") continue;
     let text = message.content;
-    // run.ts appends T3's current text after this marker.
+    // run.ts appends EC's current text after this marker.
     const runtime = text.indexOf("<runtime_info>");
     if (runtime !== -1) text = text.slice(0, runtime + "<runtime_info>".length);
     const agents = "Available agent types for the Agent tool:\n";
@@ -127,7 +127,7 @@ const trimCodex = (native: Native) => {
     if (item.type !== "message" && item.type !== "additional_tools") return [];
     if (item.role === "assistant") return [];
     const text = textOf(item);
-    // T3's own text comes from source, and the prompt from each case.
+    // EC's own text comes from source, and the prompt from each case.
     if (text.includes("<ec_code_")) return [];
     if (item.role === "user") {
       const env = /<environment_context>[\s\S]*?<\/environment_context>/.exec(text)?.[0];

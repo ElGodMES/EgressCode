@@ -184,9 +184,9 @@ it.effect("html_preview persists a PNG attachment only when publishAttachment is
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-html-preview-test-" });
+    const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-html-preview-test-" });
     const configContext = yield* Layer.build(
-      ServerConfig.layerTest(tempDir, { prefix: "t3-html-preview-state-" }),
+      ServerConfig.layerTest(tempDir, { prefix: "ec-html-preview-state-" }),
     );
     const configLayer = Layer.succeedContext(configContext);
 
@@ -246,9 +246,9 @@ it.effect(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-workbench-ws-" });
+      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-workbench-ws-" });
       const configContext = yield* Layer.build(
-        ServerConfig.layerTest(workspaceDir, { prefix: "t3-workbench-state-" }),
+        ServerConfig.layerTest(workspaceDir, { prefix: "ec-workbench-state-" }),
       );
       const configLayer = Layer.succeedContext(configContext);
       const capturedInputs: Array<ComponentWorkbenchService.ComponentWorkbenchRenderInput> = [];

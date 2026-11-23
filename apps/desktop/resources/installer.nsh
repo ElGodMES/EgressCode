@@ -1,10 +1,10 @@
 !include "StrFunc.nsh"
 !ifdef BUILD_UNINSTALLER
   ${UnStrRep}
-  !define T3StrRep '${UnStrRep}'
+  !define EcStrRep '${UnStrRep}'
 !else
   ${StrRep}
-  !define T3StrRep '${StrRep}'
+  !define EcStrRep '${StrRep}'
 !endif
 
 !macro customAppRunningMessages
@@ -22,9 +22,9 @@
       ${OrIf} $1 == "Egress Code (Nightly)"
       ${OrIf} $1 == "Egress Code"
       ${OrIf} $1 == "EgressCode"
-        ${T3StrRep} $appRunningMessage $appRunningMessage "${PRODUCT_NAME}" $1
-        ${T3StrRep} $appClosingMessage $appClosingMessage "${PRODUCT_NAME}" $1
-        ${T3StrRep} $appCannotBeClosedMessage $appCannotBeClosedMessage "${PRODUCT_NAME}" $1
+        ${EcStrRep} $appRunningMessage $appRunningMessage "${PRODUCT_NAME}" $1
+        ${EcStrRep} $appClosingMessage $appClosingMessage "${PRODUCT_NAME}" $1
+        ${EcStrRep} $appCannotBeClosedMessage $appCannotBeClosedMessage "${PRODUCT_NAME}" $1
       ${EndIf}
     ${EndIf}
   ${EndIf}

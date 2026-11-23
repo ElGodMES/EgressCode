@@ -77,12 +77,12 @@ const sharedRootLocks = Ref.makeUnsafe<ReadonlyMap<string, RootLockState>>(new M
 
 // Test seams for deterministic concurrency verification; production uses default no-ops.
 export const LessonMutationGate = Context.Reference<Effect.Effect<void>>(
-  "t3/mcp/lesson/LessonMutationGate",
+  "ec/mcp/lesson/LessonMutationGate",
   { defaultValue: () => Effect.void },
 );
 
 export const LessonMutationQueue = Context.Reference<Effect.Effect<void>>(
-  "t3/mcp/lesson/LessonMutationQueue",
+  "ec/mcp/lesson/LessonMutationQueue",
   { defaultValue: () => Effect.void },
 );
 

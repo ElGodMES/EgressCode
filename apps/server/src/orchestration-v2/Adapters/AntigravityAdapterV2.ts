@@ -39,6 +39,7 @@ import {
   antigravitySubagentOutput,
   classifyAntigravitySubagentToolCall,
   extractAntigravityUserInputQuestion,
+  makeAntigravityOutputFilter,
   makeAntigravityReadRepair,
   makeAntigravityUserInputResponse,
   normalizeAntigravityToolCall,
@@ -166,6 +167,7 @@ export function makeAntigravityAcpAdapterFlavor(
         .pipe(Effect.provideService(Scope.Scope, scope));
       // Repair keeps state across updates, so each runtime must have one session-update handler.
       const reads = makeAntigravityReadRepair();
+      const outputFilter = makeAntigravityOutputFilter();
       // Served reads are reported from the read handler, so they take turns with agent updates.
       const updates = yield* Semaphore.make(1);
       let projectUpdate: Parameters<typeof runtime.handleSessionUpdate>[0] | undefined;
@@ -192,12 +194,41 @@ export function makeAntigravityAcpAdapterFlavor(
               }),
             ),
           ),
+        cancel: Effect.sync(outputFilter.markCancelled).pipe(Effect.andThen(runtime.cancel)),
         prompt: (payload, promptOptions) =>
-          Effect.sync(reads.reset).pipe(Effect.andThen(runtime.prompt(payload, promptOptions))),
+          updates
+            .withPermit(
+              Effect.sync(() => {
+                reads.reset();
+                outputFilter.beginPrompt(payload.prompt);
+              }),
+            )
+            .pipe(
+              Effect.andThen(runtime.prompt(payload, promptOptions)),
+              Effect.tap(() =>
+                updates.withPermit(
+                  Effect.suspend(() => {
+                    const flushed = outputFilter.flushPending();
+                    if (projectUpdate === undefined || flushed.length === 0) return Effect.void;
+                    return Effect.forEach(flushed, (entry) => projectUpdate!(entry), {
+                      discard: true,
+                    });
+                  }),
+                ),
+              ),
+            ),
         handleSessionUpdate: (handler) => {
           projectUpdate = handler;
           return runtime.handleSessionUpdate((notification) =>
-            updates.withPermit(handler(reads.repair(notification))),
+            updates.withPermit(
+              Effect.suspend(() =>
+                Effect.forEach(
+                  outputFilter.process(reads.repair(notification)),
+                  (entry) => handler(entry),
+                  { discard: true },
+                ),
+              ),
+            ),
           );
         },
         start: () =>
@@ -271,6 +302,10 @@ export function makeAntigravityAcpAdapterFlavor(
           fileSystem: options.fileSystem,
           path: options.path,
           allowedRoots: antigravityClientFileRoots(cwd, additionalDirectories),
+          allowedSpillBrainDirs:
+            profileDirectory === undefined
+              ? []
+              : [options.path.join(profileDirectory, "antigravity-acp", "brain")],
           request,
         }),
     },

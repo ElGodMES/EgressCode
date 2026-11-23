@@ -99,13 +99,13 @@ const sharedFileLocks = Ref.makeUnsafe<ReadonlyMap<string, FileLockState>>(new M
  * authoritative read and before computing/publishing changes.
  */
 export const TeamScratchpadMutationGate = Context.Reference<Effect.Effect<void>>(
-  "t3/teamScratchpad/MutationGate",
+  "ec/teamScratchpad/MutationGate",
   { defaultValue: () => Effect.void },
 );
 
 /** Fires when a mutation has to park because another mutation holds the file's permit. */
 export const TeamScratchpadMutationQueue = Context.Reference<Effect.Effect<void>>(
-  "t3/teamScratchpad/MutationQueue",
+  "ec/teamScratchpad/MutationQueue",
   { defaultValue: () => Effect.void },
 );
 

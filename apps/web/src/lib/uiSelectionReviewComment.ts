@@ -17,15 +17,15 @@ export type UiSelectionSurface =
 function surfaceFilePath(surface: UiSelectionSurface): string {
   switch (surface.kind) {
     case "chat-hero":
-      return "t3://chat/hero";
+      return "ec://chat/hero";
     case "chat-timeline":
-      return `t3://thread/${surface.threadId}/chat`;
+      return `ec://thread/${surface.threadId}/chat`;
     case "thread-details":
-      return `t3://thread/${surface.threadId}/details`;
+      return `ec://thread/${surface.threadId}/details`;
     case "checklist":
-      return `t3://thread/${surface.threadId}/checklist`;
+      return `ec://thread/${surface.threadId}/checklist`;
     case "scratchpad":
-      return `t3://thread/${surface.threadId}/scratchpad`;
+      return `ec://thread/${surface.threadId}/scratchpad`;
   }
 }
 

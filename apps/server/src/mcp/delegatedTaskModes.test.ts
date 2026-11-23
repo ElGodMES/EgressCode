@@ -5,6 +5,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { recoveryRole } from "../orchestration-v2/subagentUsageLimitFallback.ts";
 import {
   delegatedRoleFromPrompt,
+  filterReadOnlyDelegatedReceiptFiles,
   isLeafInspectorPrompt,
   isPlannerPrompt,
   leafInspectorDelegationModes,
@@ -15,6 +16,7 @@ import {
   PREINJECTED_STANDING_CHILD_PREAMBLE,
   PLANNER_PROMPT_MARKER,
   plannerDelegationModes,
+  reconcilePreinjectedStandingPreamble,
   resolveRuntimeMode,
   STANDING_CHILD_PREAMBLE,
   taskPrompt,
@@ -152,24 +154,38 @@ describe("delegatedTaskModes leaf Inspector", () => {
     expect(inspectorWithCtx.endsWith("\n\nLocate symbol")).toBe(true);
   });
 
-  it("uses the pre-injected preamble variant for task-embedded context and worktree Turn-1 injection", () => {
+  it("uses the pre-injected preamble variant only when actual pre-injected workspace context is present", () => {
     const embedded = taskPrompt({
       task: 'Fix it.\n\n<preinjected_workspace_context root="/repo">\nctx\n</preinjected_workspace_context>',
     });
     expect(embedded).not.toContain(STANDING_CHILD_PREAMBLE);
     expect(embedded.endsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
 
+    // Worktree delegates dispatch before their checkout exists, so taskPrompt
+    // must keep STANDING_CHILD_PREAMBLE until ProviderTurnStartService injects
+    // actual <preinjected_workspace_context>.
     for (const role of ["implementation", "review", "design", "planner"] as const) {
       const worktreePrompt = taskPrompt({ task: "Do the work", role, isolation: "worktree" });
-      expect(worktreePrompt).not.toContain(STANDING_CHILD_PREAMBLE);
-      expect(worktreePrompt).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
-      expect(worktreePrompt.endsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
-      expect(worktreePrompt).not.toContain("Before editing, call ec_lesson_read");
+      expect(worktreePrompt).toContain(STANDING_CHILD_PREAMBLE);
+      expect(worktreePrompt).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(worktreePrompt).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
     }
 
     const worktreeGeneral = taskPrompt({ task: "Do the work", isolation: "worktree" });
-    expect(worktreeGeneral).not.toContain(STANDING_CHILD_PREAMBLE);
-    expect(worktreeGeneral.endsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
+    expect(worktreeGeneral).toContain(STANDING_CHILD_PREAMBLE);
+    expect(worktreeGeneral).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+    expect(worktreeGeneral).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+
+    // Non-tag or whitespace-only preinjectedRootContext must not emit pre-injected claims.
+    for (const badContext of ["", "   \n  ", "plain text without tag"]) {
+      const prompt = taskPrompt(
+        { task: "Do the work", role: "implementation", isolation: "worktree" },
+        { preinjectedRootContext: badContext },
+      );
+      expect(prompt).toContain(STANDING_CHILD_PREAMBLE);
+      expect(prompt).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(prompt).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+    }
 
     const plannerWithCtx = taskPrompt(
       { task: "Map the plan", role: "planner" },
@@ -440,4 +456,147 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
       expect(prompt.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)).toBe(true);
     }
   }
+});
+
+describe("reconcilePreinjectedStandingPreamble", () => {
+  it("upgrades worker and inspector standing preambles when context is injected and downgrades/strips when absent", () => {
+    const workerWithout = taskPrompt({
+      role: "implementation",
+      isolation: "worktree",
+      task: "Implement feature.",
+    });
+    expect(workerWithout).toContain(STANDING_CHILD_PREAMBLE);
+
+    const workerUpgraded = reconcilePreinjectedStandingPreamble(workerWithout, {
+      hasPreinjectedContext: true,
+    });
+    expect(workerUpgraded).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+    expect(workerUpgraded).not.toContain(STANDING_CHILD_PREAMBLE);
+    // Idempotent when called again.
+    expect(
+      reconcilePreinjectedStandingPreamble(workerUpgraded, { hasPreinjectedContext: true }),
+    ).toBe(workerUpgraded);
+
+    const legacyPromptWithOrphanGuidance = `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${workerUpgraded}`;
+    const workerDowngraded = reconcilePreinjectedStandingPreamble(legacyPromptWithOrphanGuidance, {
+      hasPreinjectedContext: false,
+    });
+    expect(workerDowngraded).toContain(STANDING_CHILD_PREAMBLE);
+    expect(workerDowngraded).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+    expect(workerDowngraded).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+
+    const inspectorWithout = leafInspectorTaskPrompt("Locate callers.");
+    expect(inspectorWithout).toContain("Call ec_lesson_read");
+    const inspectorUpgraded = reconcilePreinjectedStandingPreamble(inspectorWithout, {
+      hasPreinjectedContext: true,
+    });
+    expect(inspectorUpgraded).not.toContain("Call ec_lesson_read");
+    expect(inspectorUpgraded).toContain(
+      'You may call ec_scratchpad or ec_checklist with action: "read" only for shared context.',
+    );
+
+    const inspectorDowngraded = reconcilePreinjectedStandingPreamble(inspectorUpgraded, {
+      hasPreinjectedContext: false,
+    });
+    expect(inspectorDowngraded).toBe(inspectorWithout);
+  });
+});
+
+describe("filterReadOnlyDelegatedReceiptFiles", () => {
+  const dirtyFiles = ["apps/server/src/dirty.ts", "packages/shared/src/untracked.ts"];
+
+  it("suppresses phantom dirty-checkout files for read-only roles when the child made zero edits", () => {
+    for (const role of ["inspector", "Inspector", "planner", "PLANNER", "review", "reviewer"]) {
+      const result = filterReadOnlyDelegatedReceiptFiles({
+        role,
+        files: dirtyFiles,
+        additions: 142,
+        deletions: 37,
+        turnItems: [
+          { type: "command_execution", status: "completed" },
+          { type: "dynamic_tool", status: "completed", toolName: "eccode__ec_ws_search" },
+          { type: "dynamic_tool", status: "failed", toolName: "eccode__ec_ws_replace" },
+          { type: "dynamic_tool", status: "running", toolName: "ec_ws_replace" },
+        ],
+      });
+      expect(result).toEqual({
+        files: [],
+        additions: 0,
+        deletions: 0,
+        suppressed: true,
+      });
+    }
+
+    // Prompt-inferred read-only roles without explicit role argument (e.g. loadHandoffContext).
+    for (const prompt of [
+      leafInspectorTaskPrompt("Survey workspace"),
+      taskPrompt({ role: "planner", task: "Design slices" }),
+      taskPrompt({ role: "reviewer" as "review", task: "Audit changes" }),
+      taskPrompt({ role: "review", task: "Check PR" }),
+    ]) {
+      const result = filterReadOnlyDelegatedReceiptFiles({
+        prompt,
+        files: dirtyFiles,
+        additions: 50,
+        deletions: 10,
+      });
+      expect(result).toEqual({
+        files: [],
+        additions: 0,
+        deletions: 0,
+        suppressed: true,
+      });
+    }
+  });
+
+  it("preserves files when a read-only role actually performed file edits", () => {
+    const withFileChange = filterReadOnlyDelegatedReceiptFiles({
+      role: "reviewer",
+      files: ["apps/server/src/fix.ts"],
+      additions: 3,
+      deletions: 1,
+      turnItems: [{ type: "file_change", status: "completed" }],
+    });
+    expect(withFileChange).toEqual({
+      files: ["apps/server/src/fix.ts"],
+      additions: 3,
+      deletions: 1,
+      suppressed: false,
+    });
+
+    for (const toolName of ["ec_ws_replace", "eccode__ec_ws_replace"]) {
+      const withWsReplace = filterReadOnlyDelegatedReceiptFiles({
+        role: "planner",
+        files: ["apps/server/src/fix.ts"],
+        additions: 5,
+        deletions: 2,
+        turnItems: [{ type: "dynamic_tool", status: "completed", toolName }],
+      });
+      expect(withWsReplace).toEqual({
+        files: ["apps/server/src/fix.ts"],
+        additions: 5,
+        deletions: 2,
+        suppressed: false,
+      });
+    }
+  });
+
+  it("never suppresses files for non-read-only roles", () => {
+    for (const role of ["coder", "implementation", "design", "designer", "general", undefined]) {
+      const result = filterReadOnlyDelegatedReceiptFiles({
+        role,
+        prompt: "Implement the feature",
+        files: dirtyFiles,
+        additions: 20,
+        deletions: 4,
+        turnItems: [],
+      });
+      expect(result).toEqual({
+        files: dirtyFiles,
+        additions: 20,
+        deletions: 4,
+        suppressed: false,
+      });
+    }
+  });
 });

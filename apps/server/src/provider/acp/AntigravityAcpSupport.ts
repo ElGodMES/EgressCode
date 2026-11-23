@@ -79,7 +79,7 @@ function antigravityWritesRunWorkflowSkill(version: string | null | undefined): 
 }
 
 /**
- * Releases T3 qualified for native range reads and linked video. On 1.4.5 the client-read path
+ * Releases EC qualified for native range reads and linked video. On 1.4.5 the client-read path
  * sends a whole file to serve one line, and the native reader keeps diff edits.
  */
 export function isQualifiedAntigravityRelease(version: string | null | undefined): boolean {
@@ -185,7 +185,7 @@ export function antigravityPermissionMode(runtimeMode: RuntimeMode): string {
 
 /**
  * The agy CLI rejects the managed runtime's `yolo` and `auto_edit`. It stays in `default`, where
- * it asks before acting and T3 answers from the live runtime policy, so permission changes apply
+ * it asks before acting and EC answers from the live runtime policy, so permission changes apply
  * on the next turn without a restart.
  */
 export function antigravityCliSessionMode(modeId: string): string {

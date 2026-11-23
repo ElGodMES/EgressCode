@@ -138,9 +138,9 @@ describe("ReviewService", () => {
   it.effect("rejects diff preview cwd outside the configured workspace roots", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
-      const outsideRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-outside-" });
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-workspace-" });
+      const outsideRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-outside-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-base-" });
       const detectCalls: Array<{ readonly cwd: string }> = [];
 
       const error = yield* Effect.gen(function* () {
@@ -161,10 +161,10 @@ describe("ReviewService", () => {
   it.effect("allows previous custom worktree locations but never a filesystem root", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
-      const previous = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-old-worktrees-" });
-      const outsideRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-outside-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-workspace-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-base-" });
+      const previous = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-old-worktrees-" });
+      const outsideRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-outside-" });
 
       const result = yield* Effect.gen(function* () {
         const review = yield* ReviewService.ReviewService;
@@ -200,9 +200,9 @@ describe("ReviewService", () => {
   it.effect("allows registered project roots outside the server cwd", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
-      const projectRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-project-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-workspace-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-base-" });
+      const projectRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-project-" });
       const projectChild = `${projectRoot}/packages/app`;
       yield* fs.makeDirectory(projectChild, { recursive: true });
       const sibling = `${projectRoot}-sibling`;
@@ -234,13 +234,13 @@ describe("ReviewService", () => {
   it.effect("allows the worktree a thread is bound to, and nothing else outside the project", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
-      const project = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-project-" });
-      const bound = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-bound-" });
-      const deleted = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-deleted-" });
-      const unbound = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-unbound-" });
-      const claimed = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-claimed-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-workspace-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-base-" });
+      const project = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-project-" });
+      const bound = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-bound-" });
+      const deleted = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-deleted-" });
+      const unbound = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-unbound-" });
+      const claimed = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-claimed-" });
       yield* fs.makeDirectory(`${bound}/sub`);
 
       const review = (cwd: string) =>
@@ -258,7 +258,7 @@ describe("ReviewService", () => {
                 { worktreePath: bound },
                 { worktreePath: claimed },
                 { worktreePath: deleted, deleted: true },
-                { worktreePath: "t3-review-relative" },
+                { worktreePath: "ec-review-relative" },
                 { worktreePath: "/" },
               ],
             }),
@@ -268,7 +268,7 @@ describe("ReviewService", () => {
       for (const cwd of [bound, `${bound}/sub`]) {
         assert.strictEqual((yield* review(cwd)).cwd, cwd);
       }
-      for (const cwd of [deleted, unbound, claimed, `${process.cwd()}/t3-review-relative`]) {
+      for (const cwd of [deleted, unbound, claimed, `${process.cwd()}/ec-review-relative`]) {
         const error = yield* review(cwd).pipe(Effect.flip);
         assert.strictEqual(error._tag, "VcsRepositoryDetectionError");
       }
@@ -281,12 +281,12 @@ describe("ReviewService", () => {
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-workspace-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-base-" });
         const managed = yield* fs.realPath(
-          yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-worktrees-" }),
+          yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-worktrees-" }),
         );
-        const checkout = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-checkout-" });
+        const checkout = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-checkout-" });
         yield* fs.symlink(checkout, `${managed}/feature`);
 
         const result = yield* Effect.gen(function* () {
@@ -309,12 +309,12 @@ describe("ReviewService", () => {
   it.effect("allows roots from the project's additionalWorkspaceRoots setting", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
-      const projectRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-project-" });
-      const extraRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-extra-" });
-      const envRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-envroot-" });
-      const outsideRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-outside-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-workspace-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-base-" });
+      const projectRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-project-" });
+      const extraRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-extra-" });
+      const envRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-envroot-" });
+      const outsideRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-outside-" });
       const extraChild = `${extraRoot}/packages/lib`;
       yield* fs.makeDirectory(extraChild, { recursive: true });
 
@@ -369,8 +369,8 @@ describe("ReviewService", () => {
   it.effect("rejects unsafe scoped diff paths before running VCS detection", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-workspace-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-base-" });
       const detectCalls: Array<{ readonly cwd: string }> = [];
       const diffPreviewCalls: Array<ReviewDiffPreviewInput> = [];
 
@@ -421,8 +421,8 @@ describe("ReviewService", () => {
   it.effect("normalizes and deduplicates scoped diff paths before forwarding to GitVcsDriver", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-workspace-" });
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-base-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-workspace-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-base-" });
       const diffPreviewCalls: Array<ReviewDiffPreviewInput> = [];
 
       const result = yield* Effect.gen(function* () {

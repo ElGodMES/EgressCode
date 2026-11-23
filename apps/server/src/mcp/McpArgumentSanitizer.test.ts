@@ -1,0 +1,733 @@
+// @effect-diagnostics nodeBuiltinImport:off - Temp directory fixture exercises realpathSync.native.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { describe, expect, it } from "@effect/vitest";
+
+import {
+  resolveNativePathIdentity,
+  sanitizeToolArguments,
+  sanitizeWinPath,
+  type McpSanitizerRootContext,
+} from "./McpArgumentSanitizer.ts";
+
+describe("sanitizeWinPath", () => {
+  it("normalizes double-escaped backslashes, mixed separators, and drive casing", () => {
+    expect(sanitizeWinPath("C:\\\\Repo\\\\src\\\\file.ts")).toBe("C:\\Repo\\src\\file.ts");
+    expect(sanitizeWinPath("c:/Repo/src\\file.ts")).toBe("C:\\Repo\\src\\file.ts");
+    expect(sanitizeWinPath("c:/")).toBe("C:\\");
+    expect(sanitizeWinPath("c:\\")).toBe("C:\\");
+    expect(sanitizeWinPath("c:")).toBe("C:");
+    expect(sanitizeWinPath("/C:/Repo/subdir/")).toBe("C:\\Repo\\subdir");
+    expect(sanitizeWinPath("C:\\Repo\\a\\..\\b\\.")).toBe("C:\\Repo\\b");
+  });
+
+  it("strips matching wrapping quotes when non-empty inside and preserves internal spaces", () => {
+    expect(sanitizeWinPath('"C:\\Repo\\My Dir\\file.ts"')).toBe("C:\\Repo\\My Dir\\file.ts");
+    expect(sanitizeWinPath("'C:\\Repo\\My Dir\\'")).toBe("C:\\Repo\\My Dir");
+    expect(sanitizeWinPath('  "C:\\\\Repo\\\\dir\\\\"  ')).toBe("C:\\Repo\\dir");
+    expect(sanitizeWinPath('""')).toBe('""');
+    expect(sanitizeWinPath("''")).toBe("''");
+    expect(sanitizeWinPath("")).toBe("");
+  });
+
+  it("strips extended-length Windows prefixes for drive and UNC paths", () => {
+    expect(sanitizeWinPath("\\\\?\\C:\\Repo\\subdir")).toBe("C:\\Repo\\subdir");
+    expect(sanitizeWinPath("//?/C:/Repo/subdir/")).toBe("C:\\Repo\\subdir");
+    expect(sanitizeWinPath("\\\\\\\\?\\\\C:\\\\Repo")).toBe("C:\\Repo");
+    expect(sanitizeWinPath("\\\\?\\UNC\\server\\share\\dir")).toBe("\\\\server\\share\\dir");
+    expect(sanitizeWinPath("//?/UNC/server/share/dir/")).toBe("\\\\server\\share\\dir");
+    expect(sanitizeWinPath("//?/unc/server/share")).toBe("\\\\server\\share");
+  });
+
+  it("preserves UNC leading double-backslash and strips trailing backslashes", () => {
+    expect(sanitizeWinPath("\\\\server\\share")).toBe("\\\\server\\share");
+    expect(sanitizeWinPath("\\\\server\\share\\")).toBe("\\\\server\\share");
+    expect(sanitizeWinPath("\\\\\\\\server\\\\share\\\\dir\\\\")).toBe("\\\\server\\share\\dir");
+    expect(sanitizeWinPath("//server/share/dir/")).toBe("\\\\server\\share\\dir");
+    expect(sanitizeWinPath("///server///share//dir")).toBe("\\\\server\\share\\dir");
+  });
+
+  it("converts MSYS drive prefixes to Windows drives", () => {
+    expect(sanitizeWinPath("/c/Repo/subdir")).toBe("C:\\Repo\\subdir");
+    expect(sanitizeWinPath("/c/")).toBe("C:\\");
+    expect(sanitizeWinPath("/c")).toBe("C:\\");
+  });
+});
+
+describe("resolveNativePathIdentity", () => {
+  it("resolves an existing directory without extended-length prefix", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "ec-sanitizer-"));
+    try {
+      const resolved = resolveNativePathIdentity(dir);
+      expect(resolved).toBeDefined();
+      expect(resolved?.startsWith("\\\\?\\")).toBe(false);
+      expect(
+        resolveNativePathIdentity(NodePath.join(dir, "definitely-missing-entry")),
+      ).toBeUndefined();
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("sanitizeToolArguments", () => {
+  const winContext: McpSanitizerRootContext = {
+    defaultRoot: "C:\\Github\\EgressCode",
+    allowedRoots: ["C:\\Github\\EgressCode"],
+    platform: "win32",
+  };
+
+  it("canonicalizes Windows root casing, quotes, and slashes while preserving POSIX paths on POSIX hosts", () => {
+    const winRes = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: ' "c://github//egresscode//" ' },
+      winContext,
+    );
+    expect(winRes.args).toEqual({ root: "C:\\Github\\EgressCode" });
+    expect(winRes.coercions).toContain("root_casing_canonicalized");
+
+    const posixRes = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "/Users/alice/repo" },
+      { allowedRoots: ["/Users/alice/repo"], platform: "linux" },
+    );
+    expect(posixRes.args).toEqual({ root: "/Users/alice/repo" });
+    expect(posixRes.coercions).toEqual([]);
+
+    const posixMsysWithoutWinRoot = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "/c/repo" },
+      { allowedRoots: ["/c/repo"], platform: "linux" },
+    );
+    expect(posixMsysWithoutWinRoot.args).toEqual({ root: "/c/repo" });
+
+    const posixMsysWithWinRoot = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "/c/github/egresscode" },
+      { allowedRoots: ["C:\\Github\\EgressCode"], platform: "linux" },
+    );
+    expect(posixMsysWithWinRoot.args).toEqual({ root: "C:\\Github\\EgressCode" });
+
+    const winPosixFixture = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "/Users/alice/repo/sub" },
+      { allowedRoots: ["/Users/alice/repo"], platform: "win32" },
+    );
+    expect(winPosixFixture.args).toEqual({ root: "/Users/alice/repo", path: "sub" });
+  });
+
+  it("matches mapped-drive and UNC aliases via native identity in both directions and substitutes canonical casing", () => {
+    const mappedToUnc = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "\\\\fileserver\\share\\repo\\apps\\server" },
+      {
+        allowedRoots: ["Z:\\Repo"],
+        nativeIdentityByAllowedRoot: new Map([["Z:\\Repo", "\\\\FileServer\\Share\\Repo"]]),
+        resolveNativeIdentity: (candidate) =>
+          candidate.toLowerCase().startsWith("\\\\fileserver\\share\\repo") ? candidate : undefined,
+        platform: "win32",
+      },
+    );
+    expect(mappedToUnc.args).toEqual({ root: "Z:\\Repo", path: "apps/server" });
+    expect(mappedToUnc.coercions).toContain("root_alias_canonicalized");
+    expect(mappedToUnc.coercions).toContain("root_subpath_split");
+
+    const uncToMapped = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "z:/repo/apps/web" },
+      {
+        allowedRoots: ["\\\\FileServer\\Share\\Repo"],
+        nativeIdentityByAllowedRoot: new Map([
+          ["\\\\FileServer\\Share\\Repo", "\\\\FileServer\\Share\\Repo"],
+        ]),
+        resolveNativeIdentity: (candidate) => {
+          if (candidate.toLowerCase() === "z:\\repo") return "\\\\FileServer\\Share\\Repo";
+          return undefined;
+        },
+        platform: "win32",
+      },
+    );
+    expect(uncToMapped.args).toEqual({ root: "\\\\FileServer\\Share\\Repo", path: "apps/web" });
+    expect(uncToMapped.coercions).toContain("root_alias_canonicalized");
+    expect(uncToMapped.coercions).toContain("root_subpath_split");
+  });
+
+  it("enforces strict separator boundaries and selects the longest nested allowed root", () => {
+    const siblingDrive = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "C:\\Github\\EgressCode2" },
+      winContext,
+    );
+    expect(siblingDrive.args).toEqual({ root: "C:\\Github\\EgressCode2" });
+    expect(siblingDrive.coercions).toEqual([]);
+
+    const siblingUnc = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "\\\\server\\share2\\dir" },
+      { allowedRoots: ["\\\\server\\share"], platform: "win32" },
+    );
+    expect(siblingUnc.args).toEqual({ root: "\\\\server\\share2\\dir" });
+    expect(siblingUnc.coercions).toEqual([]);
+
+    const nestedContext: McpSanitizerRootContext = {
+      allowedRoots: ["C:\\Repo", "C:\\Repo\\packages\\app"],
+      platform: "win32",
+    };
+    const inner = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "c:/repo/packages/app/src" },
+      nestedContext,
+    );
+    expect(inner.args).toEqual({ root: "C:\\Repo\\packages\\app", path: "src" });
+
+    const siblingOfInner = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "C:\\Repo\\packages\\app2\\src" },
+      nestedContext,
+    );
+    expect(siblingOfInner.args).toEqual({ root: "C:\\Repo", path: "packages/app2/src" });
+  });
+
+  it("rejects escaping .. traversals without collapsing them into allowed roots", () => {
+    const escapeOther = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "C:\\Github\\EgressCode\\..\\Other" },
+      winContext,
+    );
+    expect(escapeOther.args).not.toEqual({ root: "C:\\Github\\EgressCode" });
+    expect(escapeOther.coercions).not.toContain("root_casing_canonicalized");
+
+    const escapeBounceBack = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "C:\\Github\\EgressCode\\..\\EgressCode" },
+      winContext,
+    );
+    expect(escapeBounceBack.args.root).not.toBe("C:\\Github\\EgressCode");
+    expect(escapeBounceBack.coercions).not.toContain("root_casing_canonicalized");
+
+    const outsideBounceIn = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "C:\\Github\\Other\\..\\EgressCode" },
+      winContext,
+    );
+    expect(outsideBounceIn.args.root).not.toBe("C:\\Github\\EgressCode");
+
+    const readEscape = sanitizeToolArguments(
+      "ec_ws_read",
+      { path: "C:\\Github\\EgressCode\\..\\EgressCode\\secret.txt" },
+      winContext,
+    );
+    expect(readEscape.args.root).toBeUndefined();
+    expect(readEscape.coercions).not.toContain("root_inferred_from_abs_path");
+
+    const safeInternalDotDot = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "C:\\Github\\EgressCode\\apps\\server\\..\\web" },
+      winContext,
+    );
+    expect(safeInternalDotDot.args).toEqual({ root: "C:\\Github\\EgressCode", path: "apps/web" });
+  });
+
+  it("auto-splits root subpaths cleanly and never clobbers conflicting absolute paths", () => {
+    const dirRootNoPath = sanitizeToolArguments(
+      "ec_ws_search",
+      { root: "C:\\Github\\EgressCode\\apps\\server", query: "foo" },
+      winContext,
+    );
+    expect(dirRootNoPath.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      path: "apps/server",
+      query: "foo",
+    });
+    expect(dirRootNoPath.coercions).toContain("root_subpath_split");
+
+    const fileRootNoPath = sanitizeToolArguments(
+      "ec_ws_read",
+      { root: "C:\\Github\\EgressCode\\subdir\\file.rs" },
+      winContext,
+    );
+    expect(fileRootNoPath.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      path: "subdir/file.rs",
+    });
+
+    const joinRelPath = sanitizeToolArguments(
+      "ec_ws_read",
+      { root: "C:\\Github\\EgressCode\\subdir", path: "file.rs" },
+      winContext,
+    );
+    expect(joinRelPath.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      path: "subdir/file.rs",
+    });
+
+    const avoidDoublePrefix = sanitizeToolArguments(
+      "ec_ws_read",
+      { root: "C:\\Github\\EgressCode\\subdir", path: "subdir/file.rs" },
+      winContext,
+    );
+    expect(avoidDoublePrefix.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      path: "subdir/file.rs",
+    });
+
+    const dotPath = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "C:\\Github\\EgressCode\\subdir", path: "." },
+      winContext,
+    );
+    expect(dotPath.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      path: "subdir",
+    });
+
+    const conflictingOutside = sanitizeToolArguments(
+      "ec_ws_read",
+      { root: "C:\\Github\\EgressCode\\subdir", path: "C:\\Other\\secret.txt" },
+      winContext,
+    );
+    expect(conflictingOutside.args.path).toBe("C:\\Other\\secret.txt");
+
+    const conflictingSiblingInRoot = sanitizeToolArguments(
+      "ec_ws_read",
+      { root: "C:\\Github\\EgressCode\\subdir", path: "C:\\Github\\EgressCode\\other\\file.rs" },
+      winContext,
+    );
+    expect(conflictingSiblingInRoot.args.root).toBe("C:\\Github\\EgressCode\\subdir");
+    expect(conflictingSiblingInRoot.args.path).toBe("C:\\Github\\EgressCode\\other\\file.rs");
+
+    const readsSubpathSplit = sanitizeToolArguments(
+      "ec_ws_read",
+      {
+        root: "C:\\Github\\EgressCode\\subdir",
+        reads: [{ path: "a.ts" }, { path: "subdir/b.ts" }],
+      },
+      winContext,
+    );
+    expect(readsSubpathSplit.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      reads: [{ path: "subdir/a.ts" }, { path: "subdir/b.ts" }],
+    });
+  });
+
+  it("handles subpath roots across ec_diff, ec_lesson_*, ec_checklist, ec_verify*, and ec_build_hint", () => {
+    const diffNoPaths = sanitizeToolArguments(
+      "ec_diff",
+      { root: "C:\\Github\\EgressCode\\apps\\server" },
+      winContext,
+    );
+    expect(diffNoPaths.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      paths: ["apps/server"],
+    });
+
+    const diffWithPaths = sanitizeToolArguments(
+      "ec_diff",
+      {
+        root: "C:\\Github\\EgressCode\\apps\\server",
+        paths: ["src\\main.ts", "apps/server/package.json"],
+      },
+      winContext,
+    );
+    expect(diffWithPaths.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      paths: ["apps/server/src/main.ts", "apps/server/package.json"],
+    });
+
+    const lessonSubpath = sanitizeToolArguments(
+      "ec_lesson_read",
+      { root: "C:\\Github\\EgressCode\\apps\\server", paths: ["src\\main.ts"] },
+      winContext,
+    );
+    expect(lessonSubpath.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      paths: ["apps/server/src/main.ts"],
+    });
+
+    const checklist = sanitizeToolArguments(
+      "ec_checklist",
+      {
+        action: "set",
+        root: "c:/github/egresscode/apps/server",
+        files: ["src\\a.ts"],
+        items: [
+          {
+            text: "Item 1",
+            root: "c:/github/egresscode/apps/web",
+            files: ["src\\b.tsx"],
+          },
+        ],
+      },
+      winContext,
+    );
+    expect(checklist.args).toEqual({
+      action: "set",
+      root: "C:\\Github\\EgressCode",
+      files: ["apps/server/src/a.ts"],
+      items: [
+        {
+          text: "Item 1",
+          root: "C:\\Github\\EgressCode",
+          files: ["apps/web/src/b.tsx"],
+        },
+      ],
+    });
+
+    const verifyCwd = sanitizeToolArguments(
+      "ec_verify",
+      { mode: "typecheck", cwd: "c:/github/egresscode/apps/server", cursor: 10 },
+      winContext,
+    );
+    expect(verifyCwd.args).toEqual({
+      mode: "typecheck",
+      cwd: "C:\\Github\\EgressCode\\apps\\server",
+      cursor: "10",
+    });
+
+    const verifyDiffCwdAlias = sanitizeToolArguments(
+      "ec_verify_diff",
+      { cwd: "\\\\fileserver\\share\\repo\\apps\\server" },
+      {
+        allowedRoots: ["Z:\\Repo"],
+        nativeIdentityByAllowedRoot: new Map([["Z:\\Repo", "\\\\FileServer\\Share\\Repo"]]),
+        platform: "win32",
+      },
+    );
+    expect(verifyDiffCwdAlias.args).toEqual({
+      cwd: "Z:\\Repo\\apps\\server",
+    });
+    expect(verifyDiffCwdAlias.coercions).toContain("root_alias_canonicalized");
+
+    const buildHint = sanitizeToolArguments(
+      "ec_build_hint",
+      { path: "c:/github/egresscode/apps/server", files: ["src\\main.ts"] },
+      winContext,
+    );
+    expect(buildHint.args).toEqual({
+      path: "C:\\Github\\EgressCode\\apps\\server",
+      files: ["src/main.ts"],
+    });
+  });
+
+  it("infers root from absolute path or homogeneous reads[] on ec_ws_read and preserves spill paths", () => {
+    const singleAbs = sanitizeToolArguments(
+      "ec_ws_read",
+      { path: "c:/github/egresscode/apps/server/src/main.ts" },
+      winContext,
+    );
+    expect(singleAbs.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      path: "apps/server/src/main.ts",
+    });
+    expect(singleAbs.coercions).toContain("root_inferred_from_abs_path");
+
+    const homogeneousReads = sanitizeToolArguments(
+      "ec_ws_read",
+      {
+        root: "   ",
+        reads: [
+          { path: "C:\\\\Github\\\\EgressCode\\\\a.ts", start_line: 1 },
+          { path: "c:/github/egresscode/b.ts", start_line: 5 },
+        ],
+      },
+      winContext,
+    );
+    expect(homogeneousReads.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      reads: [
+        { path: "a.ts", start_line: 1 },
+        { path: "b.ts", start_line: 5 },
+      ],
+    });
+    expect(homogeneousReads.coercions).toContain("root_inferred_from_abs_path");
+
+    const heterogeneousReads = sanitizeToolArguments(
+      "ec_ws_read",
+      {
+        reads: [{ path: "C:\\RepoA\\a.ts" }, { path: "C:\\RepoB\\b.ts" }],
+      },
+      { allowedRoots: ["C:\\RepoA", "C:\\RepoB"], platform: "win32" },
+    );
+    expect(heterogeneousReads.args).toEqual({
+      reads: [{ path: "C:\\RepoA\\a.ts" }, { path: "C:\\RepoB\\b.ts" }],
+    });
+    expect(heterogeneousReads.coercions).not.toContain("root_inferred_from_abs_path");
+
+    const spillPath =
+      "C:\\Users\\alice\\.ec\\userdata\\providers\\antigravity\\profile\\antigravity-acp\\brain\\conv-1\\.system_generated\\steps\\step-1\\output.txt";
+    const spillRead = sanitizeToolArguments(
+      "ec_ws_read",
+      { path: `"${spillPath.replaceAll("\\", "\\\\")}"` },
+      {
+        ...winContext,
+        isAllowedSpillReadPath: (candidate) => candidate.endsWith("\\output.txt"),
+      },
+    );
+    expect(spillRead.args).toEqual({ path: spillPath });
+    expect(spillRead.coercions).toEqual(["path_normalized"]);
+
+    const replaceAbsNoRoot = sanitizeToolArguments(
+      "ec_ws_replace",
+      { path: "C:\\Github\\EgressCode\\src\\a.ts", line: 1, old: "a", new: "b" },
+      winContext,
+    );
+    expect(replaceAbsNoRoot.args.root).toBeUndefined();
+    expect(replaceAbsNoRoot.coercions).not.toContain("root_inferred_from_abs_path");
+  });
+
+  it("enforces worktreeConfinementRoot against main-checkout and sibling roots", () => {
+    const confinedContext: McpSanitizerRootContext = {
+      defaultRoot: "C:\\Worktrees\\coder-1",
+      allowedRoots: ["C:\\MainCheckout", "C:\\Worktrees\\coder-1", "C:\\Worktrees\\coder-2"],
+      nativeIdentityByAllowedRoot: new Map([
+        ["C:\\MainCheckout", "\\\\srv\\share\\MainCheckout"],
+        ["C:\\Worktrees\\coder-1", "\\\\srv\\share\\coder-1"],
+      ]),
+      worktreeConfinementRoot: "C:\\Worktrees\\coder-1",
+      platform: "win32",
+    };
+
+    const blockedMainInference = sanitizeToolArguments(
+      "ec_ws_read",
+      { path: "C:\\MainCheckout\\src\\app.ts" },
+      confinedContext,
+    );
+    expect(blockedMainInference.args.root).toBeUndefined();
+    expect(blockedMainInference.args.path).toBe("C:\\MainCheckout\\src\\app.ts");
+    expect(blockedMainInference.coercions).not.toContain("root_inferred_from_abs_path");
+
+    const blockedMainSplit = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "C:\\MainCheckout\\src" },
+      confinedContext,
+    );
+    expect(blockedMainSplit.args).toEqual({ root: "C:\\MainCheckout\\src" });
+    expect(blockedMainSplit.coercions).toEqual([]);
+
+    const blockedMainAlias = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "\\\\srv\\share\\MainCheckout" },
+      confinedContext,
+    );
+    expect(blockedMainAlias.args).toEqual({ root: "\\\\srv\\share\\MainCheckout" });
+    expect(blockedMainAlias.coercions).toEqual([]);
+
+    const allowedWorktreeInference = sanitizeToolArguments(
+      "ec_ws_read",
+      { path: "\\\\srv\\share\\coder-1\\src\\app.ts" },
+      confinedContext,
+    );
+    expect(allowedWorktreeInference.args).toEqual({
+      root: "C:\\Worktrees\\coder-1",
+      path: "src/app.ts",
+    });
+    expect(allowedWorktreeInference.coercions).toContain("root_alias_canonicalized");
+    expect(allowedWorktreeInference.coercions).toContain("root_inferred_from_abs_path");
+  });
+
+  it("coerces search file_glob/fileGlob, numeric cursor, and ec_ws_read end_line safely", () => {
+    const fileGlobMoved = sanitizeToolArguments("ec_ws_search", {
+      query: "foo",
+      file_glob: "*.ts",
+      cursor: 0,
+    });
+    expect(fileGlobMoved.args).toEqual({ query: "foo", glob: "*.ts", cursor: "0" });
+    expect(fileGlobMoved.coercions).toEqual(["cursor_number_to_string", "search_file_glob_alias"]);
+
+    const fileGlobCamel = sanitizeToolArguments("ec_ws_search", {
+      query: "foo",
+      fileGlob: "apps/**/*.ts",
+      cursor: 25,
+    });
+    expect(fileGlobCamel.args).toEqual({ query: "foo", glob: "apps/**/*.ts", cursor: "25" });
+
+    const duplicateFileGlob = sanitizeToolArguments("ec_ws_search", {
+      query: "foo",
+      glob: "*.ts",
+      file_glob: "*.ts",
+    });
+    expect(duplicateFileGlob.args).toEqual({ query: "foo", glob: "*.ts" });
+    expect(duplicateFileGlob.coercions).toEqual(["search_file_glob_alias"]);
+
+    const conflictingFileGlob = sanitizeToolArguments("ec_ws_search", {
+      query: "foo",
+      glob: "*.ts",
+      file_glob: "*.rs",
+    });
+    expect(conflictingFileGlob.args).toEqual({ query: "foo", glob: "*.ts", file_glob: "*.rs" });
+    expect(conflictingFileGlob.coercions).toEqual([]);
+
+    const nonStringCursorTool = sanitizeToolArguments("project_list", { cursor: 20 });
+    expect(nonStringCursorTool.args).toEqual({ cursor: 20 });
+    expect(nonStringCursorTool.coercions).toEqual([]);
+
+    const nonFiniteCursor = sanitizeToolArguments("ec_ws_search", {
+      query: "foo",
+      cursor: Number.POSITIVE_INFINITY,
+    });
+    expect(nonFiniteCursor.args).toEqual({ query: "foo", cursor: Number.POSITIVE_INFINITY });
+    expect(nonFiniteCursor.coercions).toEqual([]);
+
+    const normalEndLine = sanitizeToolArguments("ec_ws_read", {
+      path: "a.ts",
+      start_line: 10,
+      end_line: 30,
+    });
+    expect(normalEndLine.args).toEqual({
+      path: "a.ts",
+      start_line: 10,
+      end_line: 30,
+      max_lines: 21,
+    });
+    expect(normalEndLine.coercions).toEqual(["read_end_line_normalized"]);
+
+    const clampedHighEndLine = sanitizeToolArguments("ec_ws_read", {
+      path: "a.ts",
+      start_line: 10,
+      end_line: 900,
+    });
+    expect(clampedHighEndLine.args).toEqual({
+      path: "a.ts",
+      start_line: 10,
+      end_line: 509,
+      max_lines: 500,
+    });
+    expect(clampedHighEndLine.coercions).toEqual(["read_end_line_clamped"]);
+
+    const reversedEndLine = sanitizeToolArguments("ec_ws_read", {
+      path: "a.ts",
+      start_line: 20,
+      end_line: 10,
+    });
+    expect(reversedEndLine.args).toEqual({
+      path: "a.ts",
+      start_line: 20,
+      end_line: 10,
+      max_lines: 1,
+    });
+    expect(reversedEndLine.coercions).toEqual(["read_end_line_clamped"]);
+
+    const explicitMaxLinesPreserved = sanitizeToolArguments("ec_ws_read", {
+      path: "a.ts",
+      startLine: 5,
+      endLine: 50,
+      maxLines: 3,
+    });
+    expect(explicitMaxLinesPreserved.args).toEqual({
+      path: "a.ts",
+      startLine: 5,
+      endLine: 50,
+      maxLines: 3,
+    });
+    expect(explicitMaxLinesPreserved.coercions).toEqual([]);
+
+    const readsArrayEndLine = sanitizeToolArguments("ec_ws_read", {
+      reads: [{ path: "a.ts", StartLine: 1, EndLine: 700 }],
+    });
+    expect(readsArrayEndLine.args).toEqual({
+      reads: [{ path: "a.ts", StartLine: 1, EndLine: 500, max_lines: 500 }],
+    });
+    expect(readsArrayEndLine.coercions).toEqual(["read_end_line_clamped"]);
+
+    const invalidEndLineLeftForSchema = sanitizeToolArguments("ec_ws_read", {
+      path: "a.ts",
+      start_line: 1,
+      end_line: 0,
+    });
+    expect(invalidEndLineLeftForSchema.args).toEqual({
+      path: "a.ts",
+      start_line: 1,
+      end_line: 0,
+    });
+    expect(invalidEndLineLeftForSchema.coercions).toEqual([]);
+  });
+
+  it("does not mutate input payloads and returns empty coercions for non-object payloads", () => {
+    const input = Object.freeze({
+      root: "c:/github/egresscode/subdir",
+      reads: Object.freeze([Object.freeze({ path: "a.ts", end_line: 600 })]),
+    });
+    const res = sanitizeToolArguments("ec_ws_read", input, winContext);
+    expect(res.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      reads: [{ path: "subdir/a.ts", end_line: 500, max_lines: 500 }],
+    });
+    expect(input.root).toBe("c:/github/egresscode/subdir");
+
+    expect(sanitizeToolArguments("ec_ws_read", null, winContext)).toEqual({
+      args: null,
+      coercions: [],
+    });
+    expect(sanitizeToolArguments("ec_ws_read", ["not-an-object"], winContext)).toEqual({
+      args: ["not-an-object"],
+      coercions: [],
+    });
+  });
+
+  it("handles ec_ws_recent subpath roots, escaping relative paths, and emits sorted non-PII coercions", () => {
+    const recentSubpath = sanitizeToolArguments(
+      "ec_ws_recent",
+      { root: "C:\\Github\\EgressCode\\apps\\server", commits: 5 },
+      winContext,
+    );
+    expect(recentSubpath.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      commits: 5,
+    });
+    expect(recentSubpath.coercions).toEqual(["root_subpath_split"]);
+
+    const trailingOnly = sanitizeToolArguments(
+      "ec_ws_map",
+      { root: "C:\\Github\\EgressCode\\" },
+      winContext,
+    );
+    expect(trailingOnly.args).toEqual({ root: "C:\\Github\\EgressCode" });
+    expect(trailingOnly.coercions).toEqual(["path_normalized"]);
+
+    const escapingRelativeUnderSplit = sanitizeToolArguments(
+      "ec_ws_replace",
+      {
+        root: "C:\\Github\\EgressCode\\subdir",
+        path: "..\\..\\secret.ts",
+        line: 1,
+        old: "a",
+        new: "b",
+      },
+      winContext,
+    );
+    expect(escapingRelativeUnderSplit.args.root).toBe("C:\\Github\\EgressCode\\subdir");
+    expect(escapingRelativeUnderSplit.args.path).toBe("../../secret.ts");
+
+    const explicitRootQuotedReads = sanitizeToolArguments(
+      "ec_ws_read",
+      {
+        root: "C:\\Github\\EgressCode",
+        reads: [{ path: '"C:\\\\Github\\\\EgressCode\\\\src\\\\a.ts"' }],
+      },
+      winContext,
+    );
+    expect(explicitRootQuotedReads.args).toEqual({
+      root: "C:\\Github\\EgressCode",
+      reads: [{ path: "C:\\Github\\EgressCode\\src\\a.ts" }],
+    });
+    expect(explicitRootQuotedReads.coercions).toEqual(["path_normalized"]);
+
+    const telemetry = sanitizeToolArguments(
+      "ec_ws_search",
+      {
+        root: "c:/github/egresscode/secret-dir",
+        query: "super-secret-query",
+        file_glob: "*.ts",
+        cursor: 10,
+      },
+      winContext,
+    );
+    expect(telemetry.coercions).toEqual([...telemetry.coercions].sort());
+    for (const tag of telemetry.coercions) {
+      expect(tag).not.toContain("secret");
+      expect(tag).not.toContain("EgressCode");
+      expect(tag).not.toContain("*.ts");
+    }
+  });
+});

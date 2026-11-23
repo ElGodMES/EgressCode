@@ -45,7 +45,7 @@ export class ThreadIssueService extends Context.Service<
       input: UnlinkThreadIssueInput,
     ) => Effect.Effect<{ readonly wasLinked: boolean }, Orchestrator.OrchestratorV2Error>;
   }
->()("t3/orchestration-v2/ThreadIssueService") {}
+>()("ec/orchestration-v2/ThreadIssueService") {}
 
 const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;

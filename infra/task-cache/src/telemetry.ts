@@ -84,7 +84,7 @@ export function observeSummaries(
   home = NodeOS.homedir(),
 ) {
   const cache = env.VITE_CACHE_PATH || NodePath.join(root, "node_modules/.vite/task-cache");
-  const queue = NodePath.join(home, ".cache/t3-task-cache/telemetry");
+  const queue = NodePath.join(home, ".cache/ec-task-cache/telemetry");
   let host =
     env.EC_TASK_CACHE_HOST ||
     (env.GITHUB_ACTIONS === "true"
@@ -160,7 +160,7 @@ export function observeSummaries(
 }
 
 export async function flushTelemetry(home = NodeOS.homedir(), env = process.env) {
-  const queue = NodePath.join(home, ".cache/t3-task-cache/telemetry");
+  const queue = NodePath.join(home, ".cache/ec-task-cache/telemetry");
   const deadline = Date.now() + 15_000;
   const skipped = new Set<string>();
   // A flusher that finds the lock taken exits and leaves its event to the holder. Re-check after
@@ -206,7 +206,7 @@ async function drainTelemetry(
     // Bound disk use while offline. Unsent events retry on the next invocation.
     for (const file of files.slice(0, Math.max(0, files.length - 2000)))
       NodeFS.rmSync(NodePath.join(queue, file), { force: true });
-    const credentialsFile = NodePath.join(home, ".config/t3-task-cache/credentials.json");
+    const credentialsFile = NodePath.join(home, ".config/ec-task-cache/credentials.json");
     const credentials = NodeFS.existsSync(credentialsFile)
       ? JSON.parse(NodeFS.readFileSync(credentialsFile, "utf8"))
       : {};

@@ -3625,7 +3625,7 @@ it.effect("keeps a running root command open when a write fails under a live pro
 
 it.effect.each([
   { ended: true },
-  // T3 ending the stream proves no dead runtime; Stop settles the work it releases.
+  // EC ending the stream proves no dead runtime; Stop settles the work it releases.
   { ended: false, raisedByEc: true },
   // A Stop that already settled the subagent keeps its result.
   { ended: false, stopped: true },
@@ -4018,6 +4018,9 @@ function captureRootRunTermination(input: {
   readonly settleStored?: (
     work: RunExecutionService.UnsettledWork,
   ) => RunExecutionService.UnsettledWork;
+  readonly runOverrides?: Partial<OrchestrationV2Run>;
+  readonly attemptOverrides?: Partial<OrchestrationV2RunAttempt>;
+  readonly rootNodeOverrides?: Partial<OrchestrationV2ExecutionNode>;
 }) {
   return Effect.gen(function* () {
     const ids = backgroundScenarioIds(input.key);
@@ -4196,10 +4199,12 @@ function captureRootRunTermination(input: {
           threadId: ids.threadId,
           ordinal: 1,
           providerInstanceId,
+          ...input.runOverrides,
         } as OrchestrationV2Run,
         rootNode: {
           id: ids.rootNodeId,
           providerTurnId: ids.rootProviderTurnId,
+          ...input.rootNodeOverrides,
         } as OrchestrationV2ExecutionNode,
         checkpointScope: {
           id: CheckpointScopeId.make(`checkpoint-scope:${input.key}`),
@@ -4214,6 +4219,7 @@ function captureRootRunTermination(input: {
             input.initialProviderTurnId === undefined
               ? ids.rootProviderTurnId
               : input.initialProviderTurnId,
+          ...input.attemptOverrides,
         } as OrchestrationV2RunAttempt,
         attemptId: ids.attemptId,
         providerTurnOrdinal: 1,
@@ -5234,4 +5240,140 @@ it.effect("drops a child's held text once the child is handed to another run", (
 
     assert.deepEqual(yield* Ref.get(staleWrites), []);
   }),
+);
+
+it.effect.each(["completed", "failed"] as const)(
+  "records Turn 2 startedAt (not Turn 1 workStartedAt) when an ordinal >= 2 continuation run ends as %s",
+  (terminalStatus) =>
+    Effect.gen(function* () {
+      const turn1StartedAt = DateTime.makeUnsafe("2026-07-21T10:00:00.000Z");
+      const turn2RequestedAt = DateTime.makeUnsafe("2026-07-21T12:00:00.000Z");
+      const turn2StartedAt = DateTime.makeUnsafe("2026-07-21T12:00:05.000Z");
+      const turn2CompletedAt = DateTime.makeUnsafe("2026-07-21T12:00:20.000Z");
+
+      yield* TestClock.setTime(DateTime.toEpochMillis(turn2StartedAt));
+      yield* TestClock.adjust("15 seconds");
+
+      const { finalEvents } = yield* captureRootRunTermination({
+        key: `continuation-started-at-${terminalStatus}`,
+        shouldFinalizeRun: () => Effect.succeed(true),
+        runOverrides: {
+          ordinal: 2,
+          requestedAt: turn2RequestedAt,
+          workStartedAt: turn1StartedAt,
+          // Simulate a stale Turn-1 timestamp on the continuation run snapshot.
+          startedAt: turn1StartedAt,
+        },
+        attemptOverrides: {
+          startedAt: turn2StartedAt,
+        },
+        rootNodeOverrides: {
+          startedAt: turn2StartedAt,
+        },
+        events: (ids) =>
+          Stream.make(
+            {
+              type: "provider_turn.updated" as const,
+              driver,
+              providerTurn: {
+                id: ids.rootProviderTurnId,
+                providerThreadId: ids.providerThreadId,
+                nodeId: ids.rootNodeId,
+                runAttemptId: ids.attemptId,
+                nativeTurnRef: null,
+                ordinal: 2,
+                status: terminalStatus,
+                startedAt: turn2StartedAt,
+                completedAt: turn2CompletedAt,
+              },
+            },
+            rootTerminalEvent(ids, terminalStatus),
+          ),
+      });
+
+      const runUpdated = finalEvents.find((event) => event.type === "run.updated");
+      assert.isDefined(runUpdated);
+      if (runUpdated?.type !== "run.updated") return;
+      assert.equal(
+        runUpdated.payload.status,
+        terminalStatus === "completed" ? "waiting" : "failed",
+      );
+      assert.deepEqual(runUpdated.payload.startedAt, turn2StartedAt);
+      assert.deepEqual(runUpdated.payload.workStartedAt, turn1StartedAt);
+      if (terminalStatus === "failed") {
+        assert.isNotNull(runUpdated.payload.completedAt);
+        const durationMs =
+          DateTime.toEpochMillis(runUpdated.payload.completedAt!) -
+          DateTime.toEpochMillis(runUpdated.payload.startedAt!);
+        assert.equal(durationMs, 15_000);
+      } else {
+        assert.isNull(runUpdated.payload.completedAt);
+      }
+    }),
+);
+
+it.effect(
+  "backfills continuation run startedAt from root providerTurn or requestedAt when run and attempt startedAt are null",
+  () =>
+    Effect.gen(function* () {
+      const turn1StartedAt = DateTime.makeUnsafe("2026-07-21T09:00:00.000Z");
+      const turn2RequestedAt = DateTime.makeUnsafe("2026-07-21T12:00:00.000Z");
+      const turn2ProviderStartedAt = DateTime.makeUnsafe("2026-07-21T12:00:03.000Z");
+      const turn2CompletedAt = DateTime.makeUnsafe("2026-07-21T12:00:13.000Z");
+
+      yield* TestClock.setTime(DateTime.toEpochMillis(turn2CompletedAt));
+
+      const { finalEvents } = yield* captureRootRunTermination({
+        key: "continuation-null-started-at-provider-fallback",
+        shouldFinalizeRun: () => Effect.succeed(true),
+        runOverrides: {
+          ordinal: 3,
+          requestedAt: turn2RequestedAt,
+          workStartedAt: turn1StartedAt,
+          startedAt: null,
+        },
+        attemptOverrides: {
+          startedAt: null,
+        },
+        rootNodeOverrides: {
+          startedAt: null,
+        },
+        events: (ids) =>
+          Stream.make(
+            {
+              type: "provider_turn.updated" as const,
+              driver,
+              providerTurn: {
+                id: ids.rootProviderTurnId,
+                providerThreadId: ids.providerThreadId,
+                nodeId: ids.rootNodeId,
+                runAttemptId: ids.attemptId,
+                nativeTurnRef: null,
+                ordinal: 3,
+                status: "failed" as const,
+                startedAt: turn2ProviderStartedAt,
+                completedAt: turn2CompletedAt,
+              },
+            },
+            rootTerminalEvent(ids, "failed"),
+          ),
+      });
+
+      const runUpdated = finalEvents.find((event) => event.type === "run.updated");
+      const attemptUpdated = finalEvents.find((event) => event.type === "run-attempt.updated");
+      const nodeUpdated = finalEvents.find((event) => event.type === "node.updated");
+      assert.isDefined(runUpdated);
+      assert.isDefined(attemptUpdated);
+      assert.isDefined(nodeUpdated);
+      if (runUpdated?.type === "run.updated") {
+        assert.equal(runUpdated.payload.status, "failed");
+        assert.deepEqual(runUpdated.payload.startedAt, turn2ProviderStartedAt);
+      }
+      if (attemptUpdated?.type === "run-attempt.updated") {
+        assert.deepEqual(attemptUpdated.payload.startedAt, turn2ProviderStartedAt);
+      }
+      if (nodeUpdated?.type === "node.updated") {
+        assert.deepEqual(nodeUpdated.payload.startedAt, turn2ProviderStartedAt);
+      }
+    }),
 );

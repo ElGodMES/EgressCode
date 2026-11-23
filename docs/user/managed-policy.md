@@ -23,7 +23,7 @@ The desktop app includes the `ec` command; see [The `ec` command](./install.md#t
 {
   "schemaVersion": 1,
   "organization": "Example Corp",
-  "supportUrl": "https://it.example.com/t3",
+  "supportUrl": "https://it.example.com/ec",
   "settings": {
     "defaultRuntimeMode": { "value": "approval-required", "locked": false },
     "enableAgentBrowserAccess": { "value": false, "locked": true }
@@ -46,11 +46,11 @@ Every user on the machine can read the policy, so do not put credentials in it.
 
 Use one of these per machine:
 
-| OS      | Native policy                                                                                           | Policy file                                       |
-| ------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
-| macOS   | Configuration profile for `com.egresscode.app`                                                          | `/Library/Application Support/T3Code/policy.json` |
-| Windows | Group Policy template, or a `Policy` JSON value (both under `HKLM\SOFTWARE\Policies\EgressCode\T3Code`) | `C:\Program Files\T3Code\policy.json`             |
-| Linux   |                                                                                                         | `/etc/eccode/policy.json`                         |
+| OS      | Native policy                                                                                               | Policy file                                           |
+| ------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| macOS   | Configuration profile for `com.egresscode.app`                                                              | `/Library/Application Support/EgressCode/policy.json` |
+| Windows | Group Policy template, or a `Policy` JSON value (both under `HKLM\SOFTWARE\Policies\EgressCode\EgressCode`) | `C:\Program Files\EgressCode\policy.json`             |
+| Linux   |                                                                                                             | `/etc/eccode/policy.json`                             |
 
 Egress Code does not merge sources. If a machine has both a native policy and a policy file, Egress Code
 refuses to start until you remove one.
@@ -75,7 +75,7 @@ Administrative Templates > Egress Code. Set **Organization** whenever you set an
 Locks and provider fields go in the two JSON policies, as the same objects a policy file would hold.
 Machines pick up a change at the next Group Policy refresh; run `gpupdate /target:computer /force`
 to apply it now, then restart Egress Code.
-Setting **Allow T3 Connect**, **Allow webhook tasks**, **Allow importing browser cookies**, or
+Setting **Allow EC Connect**, **Allow webhook tasks**, **Allow importing browser cookies**, or
 **Allow usage data** to **Disabled** turns that feature off. Setting any other Egress Code policy to
 **Disabled** restricts nothing, the same as **Not Configured**.
 
@@ -87,8 +87,8 @@ PowerShell, as an administrator:
 
 ```powershell
 $json = (Get-Content -Raw -Encoding UTF8 policy.json) -replace '\r?\n\s*', ''
-New-Item -Path HKLM:\SOFTWARE\Policies\EgressCode\T3Code -Force | Out-Null
-Set-ItemProperty -Path HKLM:\SOFTWARE\Policies\EgressCode\T3Code -Name Policy -Value $json -Type String
+New-Item -Path HKLM:\SOFTWARE\Policies\EgressCode\EgressCode -Force | Out-Null
+Set-ItemProperty -Path HKLM:\SOFTWARE\Policies\EgressCode\EgressCode -Name Policy -Value $json -Type String
 ```
 
 ## Check what the server loaded
@@ -212,7 +212,7 @@ Egress Code can place under the limit. Users still choose which ACP Registry age
 The limit decides which modes Egress Code asks the provider for. It is not a sandbox; see
 [What a policy does not cover](#what-a-policy-does-not-cover).
 
-### Clients and T3 Connect
+### Clients and EC Connect
 
 `clients` lists how the server may run:
 
@@ -231,7 +231,7 @@ address or `localhost`. A [background service](./background-service.md) installe
 Run `ec up --no-lan` when its `service.env` sets no `ECCODE_HOST`, or set
 `ECCODE_HOST=127.0.0.1` in `service.env`, then run `ec service restart`. The desktop app starts
 with network access and Tailscale Serve off, whatever the user chose. That also turns off
-T3 Connect. To keep other remote access but turn off T3 Connect alone, set `"connect": false`.
+EC Connect. To keep other remote access but turn off EC Connect alone, set `"connect": false`.
 
 When it starts, the server also turns off each Tailscale Serve route, HTTPS or TCP, that forwards
 to it, such as one `ec pair --tailscale` set up, and leaves other routes alone. It does not start
@@ -280,7 +280,7 @@ starts the binary you set.
   and updates started from another device. Publish only the versions you have approved, laid out
   as on a GitHub release. The release's update files (`latest.yml`, `latest-mac.yml`,
   `latest-linux.yml`, `latest-linux-arm64.yml`, and their `nightly` versions if you allow nightly)
-  and the desktop installers they list go at the URL's root. The release's `t3-*` archives and
+  and the desktop installers they list go at the URL's root. The release's `ec-*` archives and
   `SHA256SUMS` go under `v<version>/`. An `ec` run through `npx` comes from npm, so pin it with your
   package tooling.
 - `allowNightly: false`: the nightly channel is unavailable.

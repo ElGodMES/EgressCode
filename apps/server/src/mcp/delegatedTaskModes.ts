@@ -241,11 +241,21 @@ export function restrictedDelegateTaskDenial(
     : new OrchestratorMcpFailure({ code: "capability_denied", message });
 }
 
-function formatPreinjectedContextBlock(options: DelegatedTaskPromptOptions | undefined): string {
+const PREINJECTED_CONTEXT_TAG_RE = /^<preinjected_workspace_context\s+root=/m;
+const PREINJECTED_CONTEXT_OPTION_TAG_RE = /^<preinjected_workspace_context\b/m;
+
+function validPreinjectedRootContext(
+  options: DelegatedTaskPromptOptions | undefined,
+): string | undefined {
   const context = options?.preinjectedRootContext?.trim();
-  return context !== undefined && context.length > 0
-    ? `\n\n${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`
-    : "";
+  return context !== undefined && PREINJECTED_CONTEXT_OPTION_TAG_RE.test(context)
+    ? context
+    : undefined;
+}
+
+function formatPreinjectedContextBlock(options: DelegatedTaskPromptOptions | undefined): string {
+  const context = validPreinjectedRootContext(options);
+  return context !== undefined ? `\n\n${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}` : "";
 }
 
 export function formatHandoffContext(handoffContext: string): string {
@@ -259,8 +269,6 @@ function formatDelegatedPromptContext(options: DelegatedTaskPromptOptions | unde
     : `${workspace}\n\n${formatHandoffContext(options.handoffContext)}`;
 }
 
-const PREINJECTED_CONTEXT_TAG_RE = /^<preinjected_workspace_context\s+root=/m;
-
 /**
  * True only when the text contains an actual injected workspace-context opening
  * tag at line start, so prose mentioning `<preinjected_workspace_context>` in a
@@ -270,21 +278,118 @@ export function hasPreinjectedWorkspaceContextTag(text: string): boolean {
   return PREINJECTED_CONTEXT_TAG_RE.test(text);
 }
 
-/**
- * Whether this task's workspace context arrives pre-injected — baked inline,
- * embedded in the task text itself, or (worktree delegates) injected by the
- * first provider turn once the checkout binds.
- */
-function expectsPreinjectedWorkspaceContext(
+/** True only when an actual `<preinjected_workspace_context>` tag is present now. */
+function hasActualPreinjectedWorkspaceContext(
   task: string,
   options: DelegatedTaskPromptOptions | undefined,
-  isolation: OrchestratorMcpDelegateTaskInput["isolation"],
 ): boolean {
   return (
-    (options?.preinjectedRootContext?.trim() ?? "").length > 0 ||
-    hasPreinjectedWorkspaceContextTag(task) ||
-    isolation === "worktree"
+    validPreinjectedRootContext(options) !== undefined || hasPreinjectedWorkspaceContextTag(task)
   );
+}
+
+/** Reconciles delegated standing preambles with actual `<preinjected_workspace_context>` presence. */
+export function reconcilePreinjectedStandingPreamble(
+  text: string,
+  options: { readonly hasPreinjectedContext: boolean },
+): string {
+  if (options.hasPreinjectedContext) {
+    return text
+      .replaceAll(STANDING_CHILD_PREAMBLE, PREINJECTED_STANDING_CHILD_PREAMBLE)
+      .replaceAll(INSPECTOR_STANDING_PREAMBLE, INSPECTOR_PREINJECTED_STANDING_PREAMBLE);
+  }
+  let next = text;
+  if (next.includes(PREINJECTED_ROOT_CONTEXT_GUIDANCE)) {
+    next = next
+      .replaceAll(`${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n`, "")
+      .replaceAll(`\n\n${PREINJECTED_ROOT_CONTEXT_GUIDANCE}`, "")
+      .replaceAll(PREINJECTED_ROOT_CONTEXT_GUIDANCE, "")
+      .replace(/^\n+/, "");
+  }
+  return next
+    .replaceAll(PREINJECTED_STANDING_CHILD_PREAMBLE, STANDING_CHILD_PREAMBLE)
+    .replaceAll(INSPECTOR_PREINJECTED_STANDING_PREAMBLE, INSPECTOR_STANDING_PREAMBLE);
+}
+
+const READ_ONLY_DELEGATED_ROLES = new Set(["inspector", "planner", "review", "reviewer"]);
+
+export function isReadOnlyDelegatedRole(
+  role: string | null | undefined,
+  prompt: string | null | undefined,
+): boolean {
+  const normalizedRole = role?.trim().toLowerCase();
+  if (normalizedRole !== undefined && normalizedRole.length > 0) {
+    return READ_ONLY_DELEGATED_ROLES.has(normalizedRole);
+  }
+  if (prompt === undefined || prompt === null || prompt.length === 0) {
+    return false;
+  }
+  const inferred = delegatedRoleFromPrompt(prompt)?.trim().toLowerCase();
+  return inferred !== undefined && READ_ONLY_DELEGATED_ROLES.has(inferred);
+}
+
+function hasDelegatedTurnItemEdits(
+  turnItems:
+    | ReadonlyArray<{
+        readonly type: string;
+        readonly status?: string | undefined;
+        readonly toolName?: string | null | undefined;
+      }>
+    | undefined,
+): boolean {
+  if (turnItems === undefined || turnItems.length === 0) {
+    return false;
+  }
+  return turnItems.some(
+    (item) =>
+      item.type === "file_change" ||
+      (item.type === "dynamic_tool" &&
+        item.status === "completed" &&
+        typeof item.toolName === "string" &&
+        (item.toolName === "ec_ws_replace" || item.toolName.endsWith("__ec_ws_replace"))),
+  );
+}
+
+/**
+ * Suppresses phantom dirty-checkout file diffs/lists for read-only delegated
+ * roles (`inspector`, `planner`, `review`, `reviewer`) when the child made zero
+ * edits. Non-read-only roles and read-only children with actual edit turn items
+ * preserve their reported files and line counts verbatim.
+ */
+export function filterReadOnlyDelegatedReceiptFiles(input: {
+  readonly role?: string | null | undefined;
+  readonly prompt?: string | null | undefined;
+  readonly files?: ReadonlyArray<string> | undefined;
+  readonly additions?: number | undefined;
+  readonly deletions?: number | undefined;
+  readonly turnItems?:
+    | ReadonlyArray<{
+        readonly type: string;
+        readonly status?: string | undefined;
+        readonly toolName?: string | null | undefined;
+      }>
+    | undefined;
+}): {
+  readonly files: ReadonlyArray<string>;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly suppressed: boolean;
+} {
+  const files = input.files ?? [];
+  const additions = input.additions ?? 0;
+  const deletions = input.deletions ?? 0;
+  if (
+    !isReadOnlyDelegatedRole(input.role, input.prompt) ||
+    hasDelegatedTurnItemEdits(input.turnItems)
+  ) {
+    return { files, additions, deletions, suppressed: false };
+  }
+  return {
+    files: [],
+    additions: 0,
+    deletions: 0,
+    suppressed: true,
+  };
 }
 
 /**
@@ -293,11 +398,9 @@ function expectsPreinjectedWorkspaceContext(
  * the usage-limit fallback strip both and recover the raw task text.
  */
 function preinjectedPromptHead(options: DelegatedTaskPromptOptions | undefined): string {
-  const context = options?.preinjectedRootContext?.trim();
+  const context = validPreinjectedRootContext(options);
   const sections = [
-    ...(context !== undefined && context.length > 0
-      ? [`${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`]
-      : []),
+    ...(context !== undefined ? [`${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`] : []),
     ...(options?.handoffContext !== undefined && options.handoffContext.length > 0
       ? [formatHandoffContext(options.handoffContext)]
       : []),
@@ -337,11 +440,9 @@ export function leafInspectorTaskPrompt(
   options?: DelegatedTaskPromptOptions,
 ): string {
   const contextBlock = formatDelegatedPromptContext(options);
-  const preamble =
-    (options?.preinjectedRootContext?.trim() ?? "").length > 0 ||
-    hasPreinjectedWorkspaceContextTag(task)
-      ? INSPECTOR_PREINJECTED_STANDING_PREAMBLE
-      : INSPECTOR_STANDING_PREAMBLE;
+  const preamble = hasActualPreinjectedWorkspaceContext(task, options)
+    ? INSPECTOR_PREINJECTED_STANDING_PREAMBLE
+    : INSPECTOR_STANDING_PREAMBLE;
   const customBrief = resolveDelegatedRoleBrief("inspector", task, options);
   const briefSection = customBrief === undefined ? "" : `\n\n${customBrief}`;
   return `${LEAF_INSPECTOR_PROMPT_MARKER}
@@ -359,15 +460,11 @@ ${LEAF_INSPECTOR_HANDOFF}${contextBlock}
 ${task}`;
 }
 
-function plannerTaskPrompt(
-  task: string,
-  options?: DelegatedTaskPromptOptions,
-  isolation?: OrchestratorMcpDelegateTaskInput["isolation"],
-): string {
+function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): string {
   const brief =
     resolveDelegatedRoleBrief("planner", task, options) ??
     'Plan in the read-only workspace. Use delegate_task with role: "inspector" for bounded local workspace surveys. Record the plan in ec_checklist and append findings to ec_scratchpad.';
-  const preinjected = expectsPreinjectedWorkspaceContext(task, options, isolation);
+  const preinjected = hasActualPreinjectedWorkspaceContext(task, options);
   const body = preinjected
     ? `${PLANNER_TOOL_MAP}\n\n${preinjectedPromptHead(options)}${task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`
     : `${STANDING_CHILD_PREAMBLE}\n\n${PLANNER_TOOL_MAP}${formatDelegatedPromptContext(options)}\n\n${task}`;
@@ -388,8 +485,8 @@ export function taskPrompt(
   options?: DelegatedTaskPromptOptions,
 ): string {
   if (input.role === "inspector") return leafInspectorTaskPrompt(input.task, options);
-  if (input.role === "planner") return plannerTaskPrompt(input.task, options, input.isolation);
-  const preinjected = expectsPreinjectedWorkspaceContext(input.task, options, input.isolation);
+  if (input.role === "planner") return plannerTaskPrompt(input.task, options);
+  const preinjected = hasActualPreinjectedWorkspaceContext(input.task, options);
   if (input.role === undefined || input.role === "general") {
     return preinjected
       ? `${preinjectedPromptHead(options)}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`

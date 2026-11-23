@@ -45,18 +45,18 @@ installing one.
 `ec uninstall` removes the background service, the `ec` launcher, and the
 downloaded versions after showing you the list and asking once. Your projects,
 threads, and settings under `~/.ec/userdata` are kept, along with `service.env`
-under T3 home. Pass `--yes` from a script.
+under EC home. Pass `--yes` from a script.
 
 ## Local network access
 
 A new service answers only on this machine. Other devices reach it through
-T3 Connect, or directly once you choose the local network in `ec up` (or run
+EC Connect, or directly once you choose the local network in `ec up` (or run
 `ec up --lan`, which sets `ECCODE_LAN=true` in `service.env`). It then listens on
 your local network and Tailscale addresses, so the desktop and mobile apps on
-the same network connect directly instead of through T3 Connect. It still does
+the same network connect directly instead of through EC Connect. It still does
 not answer on public addresses. Anyone on the same network can reach the port,
 so a pairing code is all that keeps them out. The hosted web app at github.com/ElGodMES/EgressCode
-stays on T3 Connect, because browsers block plain HTTP from an HTTPS page.
+stays on EC Connect, because browsers block plain HTTP from an HTTPS page.
 
 A service installed before `ECCODE_LAN` existed keeps listening on the local
 network. `ec status` says so, and `ec up --no-lan` turns it off. Any
@@ -64,7 +64,7 @@ network. `ec status` says so, and `ec up --no-lan` turns it off. Any
 
 ## Configure the service environment
 
-Put custom environment variables in `service.env` under the service's T3 home
+Put custom environment variables in `service.env` under the service's EC home
 directory, normally `~/.ec/service.env`. This file survives service installation
 and updates. For example:
 
@@ -84,7 +84,7 @@ For a service installed before env-file support, run `ec service install` once
 with an up-to-date CLI.
 A missing file is ignored; other read failures stop service startup.
 If the file contains credentials, restrict access to that file with `chmod 600`
-(for the default T3 home, `chmod 600 ~/.ec/service.env`).
+(for the default EC home, `chmod 600 ~/.ec/service.env`).
 
 ## Platform support
 
@@ -104,8 +104,8 @@ of signing out, and keep the PC awake, for unattended remote access. Installing
 over SSH while nobody is signed in at the PC can fail at the final start step;
 the service is still installed and will start at the next sign-in.
 
-`ec up` installs the service when you set up T3 Connect, but the two are managed
-separately. Signing out of T3 Connect does not stop or uninstall the service.
+`ec up` installs the service when you set up EC Connect, but the two are managed
+separately. Signing out of EC Connect does not stop or uninstall the service.
 
 ## Keep the server responsive when agents use all memory
 
@@ -162,8 +162,8 @@ Downloads, it may need Full Disk Access for the `ec` executable listed in
 `ProgramArguments` in
 `~/Library/LaunchAgents/com.egresscode.app.service.plist`.
 
-For failures after signing in to T3 Connect, see
-[connection troubleshooting](./t3-connect-troubleshooting.md).
+For failures after signing in to EC Connect, see
+[connection troubleshooting](./ec-connect-troubleshooting.md).
 
 ## Reclaim database space
 

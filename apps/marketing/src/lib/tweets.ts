@@ -62,7 +62,7 @@ export const tweets = [
   {
     handle: "appfactory",
     content:
-      "This is a popular opinion now, but Egress Code is a pleasure to use.\n\nIt is the most sane version of an agent orchestrator that I've used: It has well thought out defaults and good performance.\n\nWell done T3 Team!",
+      "This is a popular opinion now, but Egress Code is a pleasure to use.\n\nIt is the most sane version of an agent orchestrator that I've used: It has well thought out defaults and good performance.\n\nWell done EC Team!",
     excerpt: "It is the most sane version of an agent orchestrator that I've used",
     link: "https://x.com/appfactory/status/2108498055074812393",
   },
@@ -87,15 +87,15 @@ export const tweets = [
   {
     handle: "ryanrhughes",
     content:
-      "I think I've finally found the one AI harness to steal me away from the terminal — @t3dotcodes.",
+      "I think I've finally found the one AI harness to steal me away from the terminal — @egresscode.",
     excerpt: "I think I've finally found the one AI harness to steal me away from the terminal",
     link: "https://x.com/ryanrhughes/status/2093051703616573769",
   },
   {
     handle: "PavolRusnak",
     content:
-      "Super pleasantly surprised with @t3dotcodes\n\nSpent countless hours trying to get OpenClaw or Hermes Agent working for my use cases to no avail\n\nBut with t3 everything just works as expected and on my first try!",
-    excerpt: "...with t3 everything just works as expected and on my first try!",
+      "Super pleasantly surprised with @egresscode\n\nSpent countless hours trying to get OpenClaw or Hermes Agent working for my use cases to no avail\n\nBut with ec everything just works as expected and on my first try!",
+    excerpt: "...with ec everything just works as expected and on my first try!",
     link: "https://x.com/PavolRusnak/status/2114844388136267873",
   },
   {

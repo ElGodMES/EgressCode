@@ -2,7 +2,6 @@ import {
   DEFAULT_AGENT_ROLES,
   isDelegatedAppThread,
   latestProviderTurnForAttempt,
-  orchestrationV2RunWorkStartedAt,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
   ThreadId,
@@ -131,7 +130,7 @@ function turnMetadata(
       : source.providerThreads.get(providerThreadId)?.driver) ??
     (isProviderDriverKind(run.providerInstanceId) ? run.providerInstanceId : undefined);
   const message = source.messages.get(run.userMessageId);
-  const startedAt = orchestrationV2RunWorkStartedAt(run);
+  const startedAt = run.startedAt ?? providerTurn?.startedAt ?? run.requestedAt;
   return {
     runId: run.id,
     status: run.status,
@@ -258,6 +257,7 @@ const make = Effect.gen(function* () {
     const header = { schemaVersion: 1, environmentId, exportedAt } as const;
     let bytes = 0;
     const visited = new Set<ThreadId>();
+    const exportedChildThreadIds = new Set<ThreadId>();
 
     const charge = (value: unknown, adjustment = 0) => {
       bytes += estimateJsonUtf8Bytes(value) + adjustment;
@@ -360,6 +360,8 @@ const make = Effect.gen(function* () {
               }
             } else if (visited.has(childId)) {
               childExport = { status: "cycle_detected", threadId: childId };
+            } else if (exportedChildThreadIds.has(childId)) {
+              childExport = undefined;
             } else {
               const child = yield* projectionStore.findThread(childId);
               if (child === null) {
@@ -377,6 +379,7 @@ const make = Effect.gen(function* () {
                 } else if (childProjection.thread.deletedAt !== null) {
                   childExport = { status: "deleted", threadId: childId };
                 } else {
+                  exportedChildThreadIds.add(childId);
                   // Charge the wrapper before descending and replace its null with the child's byte count.
                   yield* charge(
                     { ...item, subagent, childExport: { status: "exported", thread: null } },

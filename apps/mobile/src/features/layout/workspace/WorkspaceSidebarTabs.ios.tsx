@@ -18,7 +18,7 @@ const NativeSidebarTabBar = requireNativeView<
     onSelectionChange: (event: NativeSyntheticEvent<{ tab: string }>) => void;
     onCompose: () => void;
   }
->("T3NativeControls", "SidebarTabBar");
+>("EcNativeControls", "SidebarTabBar");
 
 export function WorkspaceSidebarTabs(props: {
   readonly onNewTask?: () => void;

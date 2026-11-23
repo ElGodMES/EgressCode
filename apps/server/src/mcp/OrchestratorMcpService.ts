@@ -173,11 +173,13 @@ import {
 } from "../teamTaskLifecycle.ts";
 import {
   delegatedRoleFromPrompt,
+  filterReadOnlyDelegatedReceiptFiles,
   findDelegatedRole,
   interactionModeRank,
   DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD,
   formatHandoffContext,
   isLeafInspectorPrompt,
+  isReadOnlyDelegatedRole,
   leafInspectorLimitMessage,
   leafInspectorDelegationModes,
   leafInspectorDelegationRefused,
@@ -2142,10 +2144,13 @@ const make = Effect.gen(function* () {
     "OrchestratorMcpService.releaseChildThreadReservations",
   )(function* (parentThreadId: ThreadId, childThreadId: ThreadId) {
     const store = yield* resolveTeamScopeOption(parentThreadId);
-    if (Option.isNone(store)) return;
-    yield* store.value
-      .provide(releaseTeamReservationsByOwner(store.value.scope, childThreadId))
-      .pipe(Effect.catchCause(() => Effect.void));
+    if (Option.isNone(store)) return true;
+    return yield* Effect.uninterruptible(
+      store.value.provide(releaseTeamReservationsByOwner(store.value.scope, childThreadId)).pipe(
+        Effect.as(true),
+        Effect.catchCause(() => Effect.succeed(false)),
+      ),
+    );
   });
 
   const finalizeTerminalTaskReceipt = Effect.fn(
@@ -2163,8 +2168,13 @@ const make = Effect.gen(function* () {
   }) {
     const releaseKey = `${input.task.id}:${input.terminalRun?.id ?? input.childRun?.id ?? "none"}:${input.status}`;
     if (!releasedReservationsTaskKeys.has(releaseKey)) {
-      releasedReservationsTaskKeys.add(releaseKey);
-      yield* releaseChildThreadReservations(input.parentThreadId, input.childThreadId);
+      const released = yield* releaseChildThreadReservations(
+        input.parentThreadId,
+        input.childThreadId,
+      );
+      if (released) {
+        releasedReservationsTaskKeys.add(releaseKey);
+      }
     }
 
     const cached = completionReceiptCacheByTaskId.get(input.task.id);
@@ -2233,96 +2243,121 @@ const make = Effect.gen(function* () {
         Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<OrchestrationV2TurnItem>)),
       );
 
+    const ownerRole =
+      input.taskContext?.ownerRole ??
+      normalizeDelegatedOwnerRole(delegatedRoleFromPrompt(input.task.prompt));
+    const readOnlyPrecheck = filterReadOnlyDelegatedReceiptFiles({
+      role: ownerRole,
+      prompt: input.task.prompt,
+      turnItems: receiptTurnItems,
+    });
+
     let files: ReadonlyArray<string>;
     let additions = 0;
     let deletions = 0;
-    const gitDiff =
-      baseSha === null
-        ? null
-        : yield* gitDriver
-            .execute({
-              operation: "OrchestratorMcpService.completionReceiptDiff",
-              cwd: receiptRoot,
-              args: [
-                "-c",
-                "core.quotePath=false",
-                "--no-optional-locks",
-                "diff",
-                "--numstat",
-                "--no-renames",
-                baseSha,
-                "--",
-              ],
-              allowNonZeroExit: true,
-            })
-            .pipe(
-              Effect.flatMap((diffOut) =>
-                Number(diffOut.exitCode) !== 0
-                  ? Effect.succeed(null)
-                  : gitDriver
-                      .execute({
-                        operation: "OrchestratorMcpService.completionReceiptUntracked",
-                        cwd: receiptRoot,
-                        args: [
-                          "-c",
-                          "core.quotePath=false",
-                          "--no-optional-locks",
-                          "ls-files",
-                          "--others",
-                          "--exclude-standard",
-                        ],
-                        allowNonZeroExit: true,
-                      })
-                      .pipe(
-                        Effect.map((untrackedOut) => ({
-                          numstatStdout: diffOut.stdout,
-                          untrackedStdout:
-                            Number(untrackedOut.exitCode) === 0 ? untrackedOut.stdout : "",
-                        })),
-                        Effect.catchCause(() =>
-                          Effect.succeed({ numstatStdout: diffOut.stdout, untrackedStdout: "" }),
-                        ),
-                      ),
-              ),
-              Effect.catchCause(() => Effect.succeed(null)),
-            );
-
-    if (gitDiff !== null) {
-      const parsed = parseGitNumstatOutput(gitDiff.numstatStdout, receiptRoot);
-      const callFs = yield* Effect.serviceOption(FileSystem.FileSystem);
-      const callPath = yield* Effect.serviceOption(Path.Path);
-      const fsOpt = Option.orElse(callFs, () => layerFileSystem);
-      const pathOpt = Option.orElse(callPath, () => layerPath);
-      for (const rawUntracked of gitDiff.untrackedStdout.split(/\r?\n/)) {
-        const normalized = normalizeReceiptFileEntry(receiptRoot, rawUntracked);
-        if (normalized === null || parsed.files.has(normalized)) continue;
-        let untrackedLines = 0;
-        if (Option.isSome(fsOpt) && Option.isSome(pathOpt)) {
-          untrackedLines = yield* fsOpt.value
-            .readFileString(pathOpt.value.join(receiptRoot, normalized))
-            .pipe(
-              Effect.map((text) =>
-                text.length === 0
-                  ? 0
-                  : text.endsWith("\n")
-                    ? text.split("\n").length - 1
-                    : text.split("\n").length,
-              ),
-              Effect.catchCause(() => Effect.succeed(0)),
-            );
-        }
-        parsed.files.set(normalized, { additions: untrackedLines, deletions: 0 });
-      }
-      files = [...parsed.files.keys()].toSorted();
-      for (const stat of parsed.files.values()) {
-        additions += stat.additions;
-        deletions += stat.deletions;
-      }
+    if (readOnlyPrecheck.suppressed) {
+      files = [];
     } else {
-      const fallback = extractFallbackFilesFromTurnItems(receiptTurnItems, receiptRoot);
-      files = fallback.files;
-      additions = fallback.additions;
-      deletions = fallback.deletions;
+      const gitDiff =
+        baseSha === null
+          ? null
+          : yield* gitDriver
+              .execute({
+                operation: "OrchestratorMcpService.completionReceiptDiff",
+                cwd: receiptRoot,
+                args: [
+                  "-c",
+                  "core.quotePath=false",
+                  "--no-optional-locks",
+                  "diff",
+                  "--numstat",
+                  "--no-renames",
+                  baseSha,
+                  "--",
+                ],
+                allowNonZeroExit: true,
+              })
+              .pipe(
+                Effect.flatMap((diffOut) =>
+                  Number(diffOut.exitCode) !== 0
+                    ? Effect.succeed(null)
+                    : gitDriver
+                        .execute({
+                          operation: "OrchestratorMcpService.completionReceiptUntracked",
+                          cwd: receiptRoot,
+                          args: [
+                            "-c",
+                            "core.quotePath=false",
+                            "--no-optional-locks",
+                            "ls-files",
+                            "--others",
+                            "--exclude-standard",
+                          ],
+                          allowNonZeroExit: true,
+                        })
+                        .pipe(
+                          Effect.map((untrackedOut) => ({
+                            numstatStdout: diffOut.stdout,
+                            untrackedStdout:
+                              Number(untrackedOut.exitCode) === 0 ? untrackedOut.stdout : "",
+                          })),
+                          Effect.catchCause(() =>
+                            Effect.succeed({ numstatStdout: diffOut.stdout, untrackedStdout: "" }),
+                          ),
+                        ),
+                ),
+                Effect.catchCause(() => Effect.succeed(null)),
+              );
+
+      if (gitDiff !== null) {
+        const parsed = parseGitNumstatOutput(gitDiff.numstatStdout, receiptRoot);
+        const callFs = yield* Effect.serviceOption(FileSystem.FileSystem);
+        const callPath = yield* Effect.serviceOption(Path.Path);
+        const fsOpt = Option.orElse(callFs, () => layerFileSystem);
+        const pathOpt = Option.orElse(callPath, () => layerPath);
+        for (const rawUntracked of gitDiff.untrackedStdout.split(/\r?\n/)) {
+          const normalized = normalizeReceiptFileEntry(receiptRoot, rawUntracked);
+          if (normalized === null || parsed.files.has(normalized)) continue;
+          let untrackedLines = 0;
+          if (Option.isSome(fsOpt) && Option.isSome(pathOpt)) {
+            untrackedLines = yield* fsOpt.value
+              .readFileString(pathOpt.value.join(receiptRoot, normalized))
+              .pipe(
+                Effect.map((text) =>
+                  text.length === 0
+                    ? 0
+                    : text.endsWith("\n")
+                      ? text.split("\n").length - 1
+                      : text.split("\n").length,
+                ),
+                Effect.catchCause(() => Effect.succeed(0)),
+              );
+          }
+          parsed.files.set(normalized, { additions: untrackedLines, deletions: 0 });
+        }
+        files = [...parsed.files.keys()].toSorted();
+        for (const stat of parsed.files.values()) {
+          additions += stat.additions;
+          deletions += stat.deletions;
+        }
+      } else {
+        const fallback = extractFallbackFilesFromTurnItems(receiptTurnItems, receiptRoot);
+        files = fallback.files;
+        additions = fallback.additions;
+        deletions = fallback.deletions;
+      }
+
+      const filteredReceipt = filterReadOnlyDelegatedReceiptFiles({
+        role: ownerRole,
+        prompt: input.task.prompt,
+        files,
+        additions,
+        deletions,
+        turnItems: receiptTurnItems,
+      });
+      files = filteredReceipt.files;
+      additions = filteredReceipt.additions;
+      deletions = filteredReceipt.deletions;
     }
 
     const checks = extractChecksFromTurnItems(
@@ -2338,9 +2373,6 @@ const make = Effect.gen(function* () {
         : checks.length > 0 || files.length === 0
           ? "passed"
           : "partial";
-    const ownerRole =
-      input.taskContext?.ownerRole ??
-      normalizeDelegatedOwnerRole(delegatedRoleFromPrompt(input.task.prompt));
     const completedAt = DateTime.formatIso(
       input.terminalRun?.completedAt ?? input.task.completedAt ?? (yield* DateTime.now),
     );
@@ -2936,22 +2968,48 @@ const make = Effect.gen(function* () {
           : delegatedTaskAwaitsWork(followupRuns, childControls)
             ? "waiting_for_children"
             : "result_available";
+    const activeOrQueuedRecoveryRun =
+      task.cancelledRunId === undefined
+        ? childControls.runs
+            .filter(
+              (run) =>
+                (run.status === "queued" || ThreadManagementService.isActiveRun(run)) &&
+                !(run.status === "queued" && run.queueHeld === true) &&
+                (run.usageLimitContinuationOfRunId !== undefined ||
+                  run.manualContinuationOfRunId !== undefined ||
+                  run.restartContinuationOfRunId !== undefined) &&
+                (run.delegatedTaskId === task.id ||
+                  (run.delegatedTaskId === undefined &&
+                    childControls.thread.forkedFrom?.type === "node" &&
+                    childControls.thread.forkedFrom.nodeId === task.id)),
+            )
+            .toSorted((a, b) => b.ordinal - a.ordinal)[0]
+        : undefined;
     const heldForRestart =
-      task.result === null &&
-      taskWorkState === "result_available" &&
-      (yield* threadManagement
-        .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
-        .pipe(Effect.mapError(threadManagementFailure)));
+      (task.result === null || (task.status === "failed" && task.cancelledRunId === undefined)) &&
+      (activeOrQueuedRecoveryRun !== undefined ||
+        (taskWorkState === "result_available" &&
+          (yield* threadManagement
+            .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
+            .pipe(Effect.mapError(threadManagementFailure)))));
+    const recoveryInFlight = activeOrQueuedRecoveryRun !== undefined || heldForRestart;
+    const effectiveResultRun = activeOrQueuedRecoveryRun ?? taskResultRun;
     const terminalRun = latestTerminalResultRun(
       childControls,
       childRun,
-      heldForRestart ? taskResultRun : undefined,
+      recoveryInFlight ? effectiveResultRun : undefined,
     );
-    const workState =
-      task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
-    const runStatus = taskStatusForRun(taskResultRun ?? childRun);
-    const status =
-      task.result !== null
+    const workState = recoveryInFlight
+      ? "working"
+      : task.result !== null
+        ? "result_available"
+        : taskWorkState;
+    const runStatus = taskStatusForRun(effectiveResultRun ?? childRun);
+    const status = recoveryInFlight
+      ? runStatus === "queued" || runStatus === "starting"
+        ? runStatus
+        : "running"
+      : task.result !== null
         ? taskStatusForRun(
             task.status === "completed" ||
               task.status === "failed" ||
@@ -3233,7 +3291,23 @@ const make = Effect.gen(function* () {
     );
     const delivered = (waited: Option.Option<OrchestratorMcpDelegateTaskResult>) =>
       Option.isSome(waited) && isTerminalTaskStatus(waited.value.status);
+    const shouldSkipWakeUpgrade = Effect.gen(function* () {
+      const tasks = yield* loadTasks(scope.thread.threadId, [taskId]).pipe(Effect.option);
+      const task = Option.getOrUndefined(tasks)?.find((candidate) => candidate.id === taskId);
+      if (
+        (Option.isSome(tasks) && task === undefined) ||
+        task?.completionWake === "always" ||
+        task?.cancelledRunId !== undefined ||
+        task?.status === "cancelled" ||
+        task?.completionDelivery?.state === "disposed"
+      ) {
+        return true;
+      }
+      const settled = yield* readTask(scope, taskId).pipe(Effect.option);
+      return Option.isSome(settled) && settled.value.workState === "result_available";
+    });
     const upgradeWake = Effect.gen(function* () {
+      if (yield* shouldSkipWakeUpgrade) return;
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const result = yield* Effect.result(
           threadManagement.dispatch({
@@ -3249,14 +3323,9 @@ const make = Effect.gen(function* () {
           }),
         );
         if (Result.isSuccess(result)) return;
-        const tasks = yield* loadTasks(scope.thread.threadId, [taskId]).pipe(Effect.option);
-        const task = Option.getOrUndefined(tasks)?.find((candidate) => candidate.id === taskId);
-        if (task?.completionWake === "always") return;
-        const settled = yield* readTask(scope, taskId).pipe(Effect.option);
-        if (Option.isSome(settled) && settled.value.workState === "result_available") return;
+        if (yield* shouldSkipWakeUpgrade) return;
         if (
           attempt === 2 ||
-          (Option.isSome(tasks) && task === undefined) ||
           (result.failure._tag !== "OrchestratorDispatchError" &&
             result.failure._tag !== "OrchestratorProjectionError" &&
             result.failure._tag !== "OrchestratorCommandPreviouslyRejectedError" &&
@@ -3348,13 +3417,48 @@ const make = Effect.gen(function* () {
         taskContext.scratchpadRecordedKey !== undefined
       ) {
         const receipt = receipts.find((candidate) => candidate.taskId === id);
+        const receiptRole = receipt?.ownerRole ?? taskContext.ownerRole;
+        const receiptChildThreadId = receipt?.childThreadId ?? task?.childThreadId ?? null;
+        let receiptTurnItems: ReadonlyArray<OrchestrationV2TurnItem> | undefined;
+        if (
+          receipt !== undefined &&
+          receipt.files.length > 0 &&
+          receiptChildThreadId !== null &&
+          isReadOnlyDelegatedRole(receiptRole, task?.prompt)
+        ) {
+          const childRecords = yield* threadManagement
+            .getThreadRecords(receiptChildThreadId, ["runs", "turnItems"], {
+              turnItemTypes: ["file_change", "dynamic_tool"],
+            })
+            .pipe(Effect.catchCause(() => Effect.undefined));
+          if (childRecords !== undefined) {
+            const taskRunIds = new Set(
+              childRecords.runs.filter((run) => run.delegatedTaskId === id).map((run) => run.id),
+            );
+            receiptTurnItems =
+              taskRunIds.size > 0
+                ? childRecords.turnItems.filter(
+                    (item) =>
+                      item.runId === undefined || item.runId === null || taskRunIds.has(item.runId),
+                  )
+                : childRecords.turnItems;
+          }
+        }
+        const filteredReceipt = filterReadOnlyDelegatedReceiptFiles({
+          role: receiptRole,
+          prompt: task?.prompt,
+          files: receipt?.files,
+          additions: receipt?.additions,
+          deletions: receipt?.deletions,
+          turnItems: receiptTurnItems,
+        });
         const pointer = formatHandoffPointer({
           taskId: id,
           status: task?.status ?? "completed",
           heading: taskContext.recordToScratchpad.heading,
           // Mirrors the settlement author so the read hint's filter matches the entry.
           author: taskContext.recordToScratchpad.author ?? taskContext.ownerRole ?? "teammate",
-          files: receipt?.files ?? [],
+          files: filteredReceipt.files,
           summary,
           maxBytes: HANDOFF_POINTER_MAX_BYTES - Buffer.byteLength(`### Handoff (${id})\n`, "utf8"),
         });
@@ -3460,12 +3564,16 @@ const make = Effect.gen(function* () {
             : delegatedTaskAwaitsWork(followupRuns, sourceChildControls)
               ? "waiting_for_children"
               : "result_available";
+      const sourceChildThreadId = sourceTask.childThreadId;
       const heldForRestart =
         sourceTask.result === null &&
         taskWorkState === "result_available" &&
-        (yield* threadManagement
-          .delegatedTaskResultPending(sourceTask.childThreadId, childRun?.delegatedTaskId)
-          .pipe(Effect.catchCause(() => Effect.succeed(false))));
+        (yield* Effect.suspend(() =>
+          threadManagement.delegatedTaskResultPending(
+            sourceChildThreadId,
+            childRun?.delegatedTaskId,
+          ),
+        ).pipe(Effect.catchCause(() => Effect.succeed(false))));
       const workState =
         sourceTask.result !== null
           ? "result_available"
@@ -3474,27 +3582,34 @@ const make = Effect.gen(function* () {
             : taskWorkState;
       const runStatus = taskStatusForRun(taskResultRun ?? childRun);
       const hasActiveChildRun = sourceChildControls.runs.some(ThreadManagementService.isActiveRun);
+      const hasQueuedChildRun = sourceChildControls.runs.some(
+        (run) => run.status === "queued" && run.queueHeld !== true,
+      );
       const derivedStatus =
-        sourceTask.result !== null
-          ? taskStatusForRun(
-              sourceTask.status === "completed" ||
-                sourceTask.status === "failed" ||
-                sourceTask.status === "cancelled" ||
-                sourceTask.status === "interrupted"
-                ? { status: sourceTask.status }
-                : childRun,
-            )
-          : workState === "result_available"
-            ? sourceTask.cancelledRunId !== undefined && runStatus === "completed"
-              ? "interrupted"
-              : runStatus
-            : sourceTask.status === "failed" ||
-                sourceTask.status === "cancelled" ||
-                sourceTask.status === "interrupted"
-              ? sourceTask.status
-              : runStatus === "queued" || runStatus === "starting"
-                ? runStatus
-                : "running";
+        heldForRestart || hasActiveChildRun || hasQueuedChildRun
+          ? runStatus === "queued" || runStatus === "starting"
+            ? runStatus
+            : "running"
+          : sourceTask.result !== null
+            ? taskStatusForRun(
+                sourceTask.status === "completed" ||
+                  sourceTask.status === "failed" ||
+                  sourceTask.status === "cancelled" ||
+                  sourceTask.status === "interrupted"
+                  ? { status: sourceTask.status }
+                  : childRun,
+              )
+            : workState === "result_available"
+              ? sourceTask.cancelledRunId !== undefined && runStatus === "completed"
+                ? "interrupted"
+                : runStatus
+              : sourceTask.status === "failed" ||
+                  sourceTask.status === "cancelled" ||
+                  sourceTask.status === "interrupted"
+                ? sourceTask.status
+                : runStatus === "queued" || runStatus === "starting"
+                  ? runStatus
+                  : "running";
 
       if (sourceTask.status === "completed" || derivedStatus === "completed") {
         return yield* failure(
@@ -3511,6 +3626,8 @@ const make = Effect.gen(function* () {
       if (
         sourceStatus === undefined ||
         hasActiveChildRun ||
+        hasQueuedChildRun ||
+        heldForRestart ||
         (workState !== "result_available" &&
           sourceTask.status !== "failed" &&
           sourceTask.status !== "interrupted" &&
@@ -4824,40 +4941,39 @@ const make = Effect.gen(function* () {
                   )
                 : Effect.void,
             ),
-            Effect.tapError(() =>
-              Effect.gen(function* () {
-                yield* store.value
-                  .provide(
-                    removeUncommittedTeamDelegatedTaskIntent(store.value.scope, {
-                      taskId: registration.plannedTaskId,
-                      commandId: registration.commandId,
-                    }),
-                  )
-                  .pipe(Effect.ignore);
-                if (registration.checklistItemId !== undefined) {
+            Effect.tapCause(() =>
+              Effect.uninterruptible(
+                Effect.gen(function* () {
                   yield* store.value
                     .provide(
-                      releaseChecklistItemClaim(store.value.scope, {
-                        id: registration.checklistItemId,
-                        claimToken: registration.claimToken,
+                      removeUncommittedTeamDelegatedTaskIntent(store.value.scope, {
+                        taskId: registration.plannedTaskId,
+                        commandId: registration.commandId,
                       }),
                     )
                     .pipe(Effect.ignore);
-                }
-                if (
-                  registration.priorChildThreadId != null &&
-                  registration.plannedChildThreadId !== null
-                ) {
-                  yield* store.value
-                    .provide(
-                      releaseTeamReservationsByOwner(
-                        store.value.scope,
-                        registration.plannedChildThreadId,
-                      ),
-                    )
-                    .pipe(Effect.ignore);
-                }
-              }),
+                  if (registration.checklistItemId !== undefined) {
+                    yield* store.value
+                      .provide(
+                        releaseChecklistItemClaim(store.value.scope, {
+                          id: registration.checklistItemId,
+                          claimToken: registration.claimToken,
+                        }),
+                      )
+                      .pipe(Effect.ignore);
+                  }
+                  if (registration.plannedChildThreadId != null) {
+                    yield* store.value
+                      .provide(
+                        releaseTeamReservationsByOwner(
+                          store.value.scope,
+                          registration.plannedChildThreadId,
+                        ),
+                      )
+                      .pipe(Effect.ignore);
+                  }
+                }),
+              ),
             ),
           );
       });
@@ -4874,41 +4990,45 @@ const make = Effect.gen(function* () {
           readonly resumedFromTaskId?: NodeId | undefined;
         },
       ) {
-        if (registration.resumedFromTaskId !== undefined) {
-          const tracked = resumedBySourceTaskId.get(registration.resumedFromTaskId);
-          if (tracked?.commandId === registration.commandId) {
-            resumedBySourceTaskId.delete(registration.resumedFromTaskId);
-          }
-        }
-        if (Option.isNone(store)) return;
-        yield* store.value
-          .provide(
-            removeUncommittedTeamDelegatedTaskIntent(store.value.scope, {
-              taskId: registration.plannedTaskId,
-              commandId: registration.commandId,
-            }),
-          )
-          .pipe(Effect.ignore);
-        if (registration.checklistItemId !== undefined) {
-          yield* store.value
-            .provide(
-              releaseChecklistItemClaim(store.value.scope, {
-                id: registration.checklistItemId,
-                claimToken: registration.claimToken,
-              }),
-            )
-            .pipe(Effect.ignore);
-        }
-        if (
-          registration.resumedFromTaskId !== undefined &&
-          registration.plannedChildThreadId != null
-        ) {
-          yield* store.value
-            .provide(
-              releaseTeamReservationsByOwner(store.value.scope, registration.plannedChildThreadId),
-            )
-            .pipe(Effect.ignore);
-        }
+        return yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            if (registration.resumedFromTaskId !== undefined) {
+              const tracked = resumedBySourceTaskId.get(registration.resumedFromTaskId);
+              if (tracked?.commandId === registration.commandId) {
+                resumedBySourceTaskId.delete(registration.resumedFromTaskId);
+              }
+            }
+            if (Option.isNone(store)) return;
+            yield* store.value
+              .provide(
+                removeUncommittedTeamDelegatedTaskIntent(store.value.scope, {
+                  taskId: registration.plannedTaskId,
+                  commandId: registration.commandId,
+                }),
+              )
+              .pipe(Effect.ignore);
+            if (registration.checklistItemId !== undefined) {
+              yield* store.value
+                .provide(
+                  releaseChecklistItemClaim(store.value.scope, {
+                    id: registration.checklistItemId,
+                    claimToken: registration.claimToken,
+                  }),
+                )
+                .pipe(Effect.ignore);
+            }
+            if (registration.plannedChildThreadId != null) {
+              yield* store.value
+                .provide(
+                  releaseTeamReservationsByOwner(
+                    store.value.scope,
+                    registration.plannedChildThreadId,
+                  ),
+                )
+                .pipe(Effect.ignore);
+            }
+          }),
+        );
       });
       const finalizePostDispatchTeamRegistration = Effect.fn(
         "OrchestratorMcpService.finalizePostDispatchTeamRegistration",
@@ -5341,8 +5461,7 @@ const make = Effect.gen(function* () {
         const plannedTaskId = IdAllocator.derive.delegatedTaskNode({ commandId });
         const plannedChildThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
         const accepted =
-          isRetryOfAcceptedDelegation ||
-          (Option.isSome(store) && (yield* threadManagement.hasReceipt(commandId)));
+          isRetryOfAcceptedDelegation || (yield* threadManagement.hasReceipt(commandId));
         const existingContext =
           accepted && Option.isSome(store)
             ? yield* store.value.provide(
@@ -5712,7 +5831,7 @@ const make = Effect.gen(function* () {
                 root: capturedRoot,
                 baseSha: capturedBaseSha,
               }).pipe(
-                Effect.tapError(() =>
+                Effect.tapCause(() =>
                   Effect.sync(() => {
                     if (resumeFromTaskId !== undefined) {
                       const tracked = resumedBySourceTaskId.get(resumeFromTaskId);
@@ -5754,23 +5873,25 @@ const make = Effect.gen(function* () {
                 ...(resolvedTokenBudget === undefined ? {} : { tokenBudget: resolvedTokenBudget }),
               })
               .pipe(
-                Effect.tapError(() =>
-                  Effect.gen(function* () {
-                    if (accepted) return;
-                    const committed = yield* threadManagement
-                      .hasReceipt(commandId)
-                      .pipe(Effect.orElseSucceed(() => false));
-                    if (!committed) {
-                      yield* rollbackUncommittedTeamRegistration(store, {
-                        plannedTaskId,
-                        plannedChildThreadId,
-                        commandId,
-                        claimToken: commandId,
-                        checklistItemId: effectiveChecklistItemId,
-                        resumedFromTaskId: resumeFromTaskId,
-                      });
-                    }
-                  }),
+                Effect.tapCause(() =>
+                  Effect.uninterruptible(
+                    Effect.gen(function* () {
+                      if (accepted) return;
+                      const committed = yield* threadManagement
+                        .hasReceipt(commandId)
+                        .pipe(Effect.orElseSucceed(() => false));
+                      if (!committed) {
+                        yield* rollbackUncommittedTeamRegistration(store, {
+                          plannedTaskId,
+                          plannedChildThreadId,
+                          commandId,
+                          claimToken: commandId,
+                          checklistItemId: effectiveChecklistItemId,
+                          resumedFromTaskId: resumeFromTaskId,
+                        });
+                      }
+                    }),
+                  ),
                 ),
                 Effect.mapError((error) =>
                   error._tag === "ThreadManagementProviderInstanceDisabledError"
@@ -5849,11 +5970,19 @@ const make = Effect.gen(function* () {
         childRunEvent?.event.type === "run.created" &&
         childRunEvent.event.payload.workspacePreparation !== undefined
       ) {
-        yield* threadLaunch.prepareRun({
-          commandId,
-          threadId: childThreadId,
-          runId: childRunEvent.event.payload.id,
-        });
+        yield* threadLaunch
+          .prepareRun({
+            commandId,
+            threadId: childThreadId,
+            runId: childRunEvent.event.payload.id,
+          })
+          .pipe(
+            Effect.onInterrupt(() =>
+              releaseChildThreadReservations(scope.thread.threadId, childThreadId).pipe(
+                Effect.asVoid,
+              ),
+            ),
+          );
       }
 
       return yield* delegateInput.mode === "wait"
@@ -6072,31 +6201,51 @@ const make = Effect.gen(function* () {
         );
         return subagents.some((task) => task.id === input.taskId && task.status === "cancelled");
       }).pipe(Effect.mapError(threadManagementFailure));
+      const ensureReleaseReservations = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        effect.pipe(
+          Effect.ensuring(
+            releaseChildThreadReservations(scope.thread.threadId, childThreadId).pipe(
+              Effect.asVoid,
+            ),
+          ),
+        );
       if (isTerminalTaskStatus(current.status)) {
+        const terminalStatus = current.status;
         // The child can still run work for another turn, so it is stopped either way.
-        yield* stopWithinLimit;
-        const cancelled = yield* cancelOrphan;
-        if (cancelled) yield* settleCancellation;
-        yield* disposeCompletionDelivery;
-        yield* releaseChildThreadReservations(scope.thread.threadId, childThreadId);
-        return {
-          taskId: input.taskId,
-          status: cancelled ? "cancelled" : current.status,
-        } satisfies OrchestratorMcpTaskCancelResult;
+        return yield* ensureReleaseReservations(
+          Effect.gen(function* () {
+            yield* stopWithinLimit;
+            const cancelled = yield* cancelOrphan;
+            if (cancelled) yield* settleCancellation;
+            yield* disposeCompletionDelivery;
+            return {
+              taskId: input.taskId,
+              status: cancelled ? "cancelled" : terminalStatus,
+            } satisfies OrchestratorMcpTaskCancelResult;
+          }),
+        );
       }
       const child = yield* loadThreadRecords(childThreadId, ["runs"]);
-      if (
-        current.workState !== "waiting_for_children" &&
-        ThreadManagementService.latestActiveRun(child) === undefined &&
-        !child.runs.some(
+      const currentChildRun = child.runs.find((run) => run.id === current.childRunId);
+      const hasInterruptibleChildRun =
+        current.workState === "waiting_for_children" ||
+        ThreadManagementService.latestActiveRun(child) !== undefined ||
+        child.runs.some(
           (run) =>
             run.status === "queued" &&
             (run.delegatedTaskId === input.taskId || run.id === current.childRunId),
-        )
-      ) {
+        );
+      const pendingFailoverOrRestart = hasInterruptibleChildRun
+        ? false
+        : yield* Effect.suspend(() =>
+            threadManagement.delegatedTaskResultPending(
+              childThreadId,
+              currentChildRun?.delegatedTaskId,
+            ),
+          ).pipe(Effect.catchCause(() => Effect.succeed(false)));
+      if (!hasInterruptibleChildRun && !pendingFailoverOrRestart) {
         if (yield* cancelOrphan) {
-          yield* settleCancellation;
-          yield* releaseChildThreadReservations(scope.thread.threadId, childThreadId);
+          yield* ensureReleaseReservations(settleCancellation);
           return { taskId: input.taskId, status: "cancelled" };
         }
         return yield* failure(
@@ -6104,21 +6253,24 @@ const make = Effect.gen(function* () {
           `Delegated task ${input.taskId} has no interruptible child run.`,
         );
       }
-      yield* stopWithinLimit;
-      yield* settleCancellation;
-      yield* disposeCompletionDelivery.pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("orchestrator-mcp.cancel-task.delivery-dispose-failed", {
+      return yield* ensureReleaseReservations(
+        Effect.gen(function* () {
+          yield* stopWithinLimit;
+          yield* settleCancellation;
+          yield* disposeCompletionDelivery.pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("orchestrator-mcp.cancel-task.delivery-dispose-failed", {
+                taskId: input.taskId,
+                cause,
+              }),
+            ),
+          );
+          return {
             taskId: input.taskId,
-            cause,
-          }),
-        ),
+            status: "cancel_requested" as const,
+          };
+        }),
       );
-      yield* releaseChildThreadReservations(scope.thread.threadId, childThreadId);
-      return {
-        taskId: input.taskId,
-        status: "cancel_requested",
-      };
     }),
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
       function* (callerScope, input) {

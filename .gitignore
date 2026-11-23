@@ -15,7 +15,8 @@ build/
 .logs/
 release/
 release-mock/
-.t3
+.ec
+__pycache__/
 .idea/
 apps/web/.playwright
 apps/web/playwright-report
@@ -49,7 +50,7 @@ node_modules/
 *.log
 .env*
 !.env.example
-
+.t3/
 # pnpm content-addressable store; never belongs in the repo.
 .pnpm-store/
 

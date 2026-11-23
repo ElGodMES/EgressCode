@@ -81,7 +81,7 @@ describe("openTerminalLinkInPreview", () => {
     );
 
     await openTerminalLinkInPreview({
-      url: "https://t3.chat/",
+      url: "https://ec.chat/",
       threadRef,
       openPreview,
       fallbackToBrowser: vi.fn(),

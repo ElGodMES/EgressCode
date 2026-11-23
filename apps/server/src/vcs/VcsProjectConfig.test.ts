@@ -20,7 +20,7 @@ describe("VcsProjectConfig", () => {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const root = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-vcs-config-test-",
+          prefix: "ec-vcs-config-test-",
         });
         const configDir = path.join(root, ".eccode");
         const nested = path.join(root, "packages", "app");
@@ -50,7 +50,7 @@ describe("VcsProjectConfig", () => {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const root = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-vcs-config-test-",
+          prefix: "ec-vcs-config-test-",
         });
         const configDir = path.join(root, ".eccode");
         const cwd = path.join(root, "invalid\0child");
@@ -92,7 +92,7 @@ describe("VcsProjectConfig", () => {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const root = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-vcs-config-test-",
+          prefix: "ec-vcs-config-test-",
         });
         const configDir = path.join(root, ".eccode");
         yield* fileSystem.makeDirectory(configDir, { recursive: true });

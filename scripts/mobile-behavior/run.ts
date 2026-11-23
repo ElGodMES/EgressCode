@@ -202,7 +202,7 @@ const command = Command.make(
       .pipe(Effect.retry({ times: 2 }));
     for (let attempt = 0; ; attempt++) {
       const loaded = yield* device
-        .evaluate("typeof __t3Behavior")
+        .evaluate("typeof __ecBehavior")
         .pipe(Effect.orElseSucceed(() => ""));
       if (loaded === "object") break;
       // iOS asks before a URL opens another app; busy hosts can miss the first accept.
@@ -218,7 +218,7 @@ const command = Command.make(
       yield* device.fold(flags.pose === "duo-closed" ? "closed" : "open");
     const forget = (ids: ReadonlyArray<string>) =>
       device
-        .evaluate(`__t3Behavior.forgetEnvironments(${JSON.stringify(ids)})`)
+        .evaluate(`__ecBehavior.forgetEnvironments(${JSON.stringify(ids)})`)
         .pipe(Effect.andThen(Effect.sleep("3 seconds")));
     const pairing = yield* env.pairingUrl();
     yield* device.openUrl(

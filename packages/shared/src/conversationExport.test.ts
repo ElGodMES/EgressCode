@@ -585,6 +585,62 @@ describe("conversation export Markdown", () => {
       /\*\*(?:Branch|Parent Thread)\*\*|## (?:Turn|Checklist|Scratchpad)|\*\*Tokens:\*\*/,
     );
   });
+
+  it("deduplicates childThreadId token totals when multiple subagent entries embed the same child thread", () => {
+    const sharedChild = thread("shared-child", [
+      {
+        runId: "child-run-1",
+        status: "completed",
+        requestedAt,
+        startedAt,
+        completedAt,
+        durationMs: 2_000,
+        turnTokenUsage: {
+          usageStatus: "complete",
+          usageScope: "main_agent",
+          hasSubagents: false,
+          inputTokens: 300,
+          outputTokens: 50,
+        },
+        items: [
+          item(1, {
+            type: "assistant_message",
+            messageId: "child-msg-1",
+            streaming: false,
+            text: "Shared child output",
+          }),
+        ],
+      },
+    ]);
+    const markdown = formatConversationExportMarkdown(
+      exported(
+        thread("root", [
+          {
+            runId: "run-1",
+            status: "completed",
+            requestedAt,
+            startedAt,
+            completedAt,
+            durationMs: 4_000,
+            turnTokenUsage: {
+              usageStatus: "complete",
+              usageScope: "main_agent",
+              hasSubagents: false,
+              inputTokens: 100,
+              outputTokens: 20,
+            },
+            items: [
+              subagent(1, { status: "exported", thread: sharedChild }, "Attempt 1"),
+              subagent(2, { status: "exported", thread: sharedChild }, "Attempt 2"),
+            ],
+          },
+        ]),
+      ),
+    );
+    expect(markdown).toContain(
+      "1 turns · 2 subagents · 100 in / 20 out root tokens (400 in / 70 out team total)",
+    );
+  });
 });
 
 describe("resolveExportDynamicToolLabel", () => {

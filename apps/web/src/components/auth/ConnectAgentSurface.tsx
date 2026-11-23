@@ -317,7 +317,7 @@ export function McpConsent({
             />
             <p className="text-xs text-muted-foreground">
               Get one from Use Egress Code in another app (MCP), Settings → Sharing & access, or{" "}
-              <code>t3 auth pairing create</code> on this machine.
+              <code>ec auth pairing create</code> on this machine.
             </p>
           </div>
         ) : null}

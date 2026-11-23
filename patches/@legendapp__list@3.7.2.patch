@@ -6,7 +6,7 @@ index 4af685dfb961eb0c8a4bf1ae9132c9304cf4fa4d..a50466b8fc8509db2d097b85a09d2109
    }
    return false;
  }
-+// T3 patch: while following the end, a size-only change keeps the end in the same pass that
++// EC patch: while following the end, a size-only change keeps the end in the same pass that
 +// repositions the items. Native end following otherwise runs a frame later, after MVCP has
 +// anchored the top row, so the feed visibly jumps twice.
 +function shouldHoldEndOnSizeChange(ctx, dataChanged) {
@@ -42,7 +42,7 @@ index 4af685dfb961eb0c8a4bf1ae9132c9304cf4fa4d..a50466b8fc8509db2d097b85a09d2109
    const result = {};
    const previousTotalSize = state.totalSize;
    for (const measurement of measurements) {
-+    // T3 patch: Fabric's measure() reports NaN for a container with no layout yet. A NaN size makes
++    // EC patch: Fabric's measure() reports NaN for a container with no layout yet. A NaN size makes
 +    // totalSize NaN, and since NaN !== NaN, useArr$ returns a new snapshot on every read until React
 +    // throws "Maximum update depth exceeded". The container's onLayout reports its real size later.
 +    const measuredSize = state.props.horizontal ? measurement.size.width : measurement.size.height;
@@ -58,7 +58,7 @@ index 9ebfddc183a9b202d35c990a387c9b628feeb185..489050190144997ac72de8f4f7c62194
    }
    return false;
  }
-+// T3 patch: while following the end, a size-only change keeps the end in the same pass that
++// EC patch: while following the end, a size-only change keeps the end in the same pass that
 +// repositions the items. Native end following otherwise runs a frame later, after MVCP has
 +// anchored the top row, so the feed visibly jumps twice.
 +function shouldHoldEndOnSizeChange(ctx, dataChanged) {
@@ -94,7 +94,7 @@ index 9ebfddc183a9b202d35c990a387c9b628feeb185..489050190144997ac72de8f4f7c62194
    const result = {};
    const previousTotalSize = state.totalSize;
    for (const measurement of measurements) {
-+    // T3 patch: Fabric's measure() reports NaN for a container with no layout yet. A NaN size makes
++    // EC patch: Fabric's measure() reports NaN for a container with no layout yet. A NaN size makes
 +    // totalSize NaN, and since NaN !== NaN, useArr$ returns a new snapshot on every read until React
 +    // throws "Maximum update depth exceeded". The container's onLayout reports its real size later.
 +    const measuredSize = state.props.horizontal ? measurement.size.width : measurement.size.height;
@@ -110,7 +110,7 @@ index 515545471e08426fc90856256db9491db0ca4b92..b741735df1fbc0c954ed48f15590abce
  }
  
  // src/core/measureContainersInLayoutEffect.ts
-+// T3 patch: measure rows by their layout box, as ResizeObserver does. getBoundingClientRect
++// EC patch: measure rows by their layout box, as ResizeObserver does. getBoundingClientRect
 +// includes ancestor transforms, so rows that mount while a dialog scales in measure short and
 +// stay packed too tightly until they re-render.
 +function measureContainerLayoutSize(element) {
@@ -163,7 +163,7 @@ index ce08abe7ee62e8940f9c6ff169829244bd6bb736..fce79caef8387e517cbab8051b213cb5
  }
  
  // src/core/measureContainersInLayoutEffect.ts
-+// T3 patch: measure rows by their layout box, as ResizeObserver does. getBoundingClientRect
++// EC patch: measure rows by their layout box, as ResizeObserver does. getBoundingClientRect
 +// includes ancestor transforms, so rows that mount while a dialog scales in measure short and
 +// stay packed too tightly until they re-render.
 +function measureContainerLayoutSize(element) {

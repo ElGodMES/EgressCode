@@ -68,7 +68,7 @@ export class PreviewManager extends Context.Service<
     readonly events: Stream.Stream<PreviewEvent>;
     readonly subscribeEvents: Effect.Effect<PubSub.Subscription<PreviewEvent>, never, Scope.Scope>;
   }
->()("t3/preview/Manager/PreviewManager") {}
+>()("ec/preview/Manager/PreviewManager") {}
 
 interface PreviewSessionState {
   readonly threadId: string;

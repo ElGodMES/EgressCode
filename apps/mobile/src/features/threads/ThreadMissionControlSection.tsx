@@ -135,7 +135,7 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
   return (
     <View testID="thread-mission-control-section" className="gap-3 pb-4 pt-3">
       <View className="flex-row items-center justify-between">
-        <Text className="text-xs font-t3-bold uppercase text-foreground-muted">
+        <Text className="text-xs font-ec-bold uppercase text-foreground-muted">
           <T>Mission Control</T>
         </Text>
         {dagItems.length > 0 ? (
@@ -153,7 +153,7 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
       {dagItems.length > 0 ? (
         <View className="overflow-hidden rounded-2xl border border-border bg-card">
           <View className="border-b border-border px-3.5 py-2">
-            <Text className="text-2xs font-t3-bold uppercase text-foreground-muted">
+            <Text className="text-2xs font-ec-bold uppercase text-foreground-muted">
               <T>Plan checklist</T>
             </Text>
           </View>
@@ -172,7 +172,7 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
       {unlinkedReceipts.length > 0 ? (
         <View className="overflow-hidden rounded-2xl border border-border bg-card">
           <View className="border-b border-border px-3.5 py-2">
-            <Text className="text-2xs font-t3-bold uppercase text-foreground-muted">
+            <Text className="text-2xs font-ec-bold uppercase text-foreground-muted">
               <T>Completion receipts</T>
             </Text>
           </View>
@@ -191,7 +191,7 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
       {entries.length > 0 ? (
         <View className="gap-2">
           <View className="flex-row items-center justify-between">
-            <Text className="text-2xs font-t3-bold uppercase text-foreground-muted">
+            <Text className="text-2xs font-ec-bold uppercase text-foreground-muted">
               <T>Scratchpad notes</T>
             </Text>
             {scratchpad?.truncated ? (
@@ -234,7 +234,7 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
               onPress={() => setShowAllNotes(true)}
               className="self-start rounded-xl bg-subtle px-2.5 py-1 active:opacity-70"
             >
-              <Text className="text-2xs font-t3-medium text-foreground-secondary">
+              <Text className="text-2xs font-ec-medium text-foreground-secondary">
                 {gt(
                   "{count, plural, one {Show {count} earlier note} other {Show {count} earlier notes}}",
                   { count: hiddenEntryCount },
@@ -300,7 +300,7 @@ function ReservationConflictNotice(props: {
           size={14}
           tintColorClassName="accent-warning-foreground"
         />
-        <Text className="text-xs font-t3-bold text-warning-foreground">
+        <Text className="text-xs font-ec-bold text-warning-foreground">
           {gt(
             "{count, plural, one {{count} file reservation conflict} other {{count} file reservation conflicts}}",
             { count: overlappingPaths.length },
@@ -438,7 +438,7 @@ function ChecklistDagRow(props: {
         <SymbolView name={statusSymbol} size={15} tintColorClassName={statusTint} />
       </View>
       <View className="min-w-0 flex-1 gap-1.5">
-        <Text numberOfLines={3} className="text-xs font-t3-medium leading-normal text-foreground">
+        <Text numberOfLines={3} className="text-xs font-ec-medium leading-normal text-foreground">
           {item.text}
         </Text>
 
@@ -451,7 +451,7 @@ function ChecklistDagRow(props: {
           />
           {item.owner ? (
             <View className="rounded-full bg-subtle px-2 py-0.5">
-              <Text className="text-2xs font-t3-medium text-foreground-secondary">
+              <Text className="text-2xs font-ec-medium text-foreground-secondary">
                 {item.owner}
               </Text>
             </View>
@@ -466,10 +466,10 @@ function ChecklistDagRow(props: {
           ) : null}
           {receipt !== null ? (
             <View className="flex-row items-center gap-1">
-              <Text className="text-2xs font-t3-bold text-adaptive-emerald-700-300">
+              <Text className="text-2xs font-ec-bold text-adaptive-emerald-700-300">
                 +{formatDiffCount(receipt.additions)}
               </Text>
-              <Text className="text-2xs font-t3-bold text-adaptive-rose-700-300">
+              <Text className="text-2xs font-ec-bold text-adaptive-rose-700-300">
                 -{formatDiffCount(receipt.deletions)}
               </Text>
             </View>
@@ -485,7 +485,7 @@ function ChecklistDagRow(props: {
         {canOpenPinnedDiff ? (
           <View className="flex-row items-center gap-1 pt-0.5">
             <SymbolView name="file.diff" size={12} tintColorClassName="accent-primary" />
-            <Text className="text-2xs font-t3-bold text-primary-text">
+            <Text className="text-2xs font-ec-bold text-primary-text">
               <T>Open task diff</T>
             </Text>
           </View>
@@ -548,7 +548,7 @@ function UnlinkedReceiptRow(props: {
       }
     >
       <View className="min-w-0 flex-1 gap-1">
-        <Text numberOfLines={1} className="text-xs font-t3-medium text-foreground">
+        <Text numberOfLines={1} className="text-xs font-ec-medium text-foreground">
           {label}
         </Text>
         <View className="flex-row flex-wrap items-center gap-1.5">
@@ -563,10 +563,10 @@ function UnlinkedReceiptRow(props: {
               count: receipt.files.length,
             })}
           </Text>
-          <Text className="text-2xs font-t3-bold text-adaptive-emerald-700-300">
+          <Text className="text-2xs font-ec-bold text-adaptive-emerald-700-300">
             +{formatDiffCount(receipt.additions)}
           </Text>
-          <Text className="text-2xs font-t3-bold text-adaptive-rose-700-300">
+          <Text className="text-2xs font-ec-bold text-adaptive-rose-700-300">
             -{formatDiffCount(receipt.deletions)}
           </Text>
         </View>
@@ -608,7 +608,7 @@ function ScratchpadEntryCard(props: {
         <View className="flex-row flex-wrap items-center justify-between gap-2">
           {entry.author !== null ? (
             <View className="rounded-full bg-subtle px-2 py-0.5">
-              <Text className="text-2xs font-t3-bold text-foreground-secondary">
+              <Text className="text-2xs font-ec-bold text-foreground-secondary">
                 {entry.author}
               </Text>
             </View>
@@ -622,7 +622,7 @@ function ScratchpadEntryCard(props: {
       ) : null}
 
       {entry.heading !== null ? (
-        <Text numberOfLines={2} className="text-xs font-t3-bold text-foreground">
+        <Text numberOfLines={2} className="text-xs font-ec-bold text-foreground">
           {entry.heading}
         </Text>
       ) : null}

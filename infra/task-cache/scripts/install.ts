@@ -11,13 +11,13 @@ import { patchNativeCli } from "../src/nativeHook.js";
 
 const home = NodeOS.homedir();
 const root = NodePath.resolve(import.meta.dirname, "../../..");
-const state = NodePath.join(home, ".config/t3-task-cache");
+const state = NodePath.join(home, ".config/ec-task-cache");
 const nonInteractive = process.argv.includes("--non-interactive");
-const installed = NodePath.join(home, ".local/share/t3-task-cache");
+const installed = NodePath.join(home, ".local/share/ec-task-cache");
 const hookConfig = NodePath.join(home, ".config/vite-plus/run-hook.json");
-const legacySourceLine = '. "$HOME/.config/t3-task-cache/env"';
+const legacySourceLine = '. "$HOME/.config/ec-task-cache/env"';
 const sourceLine =
-  '[ ! -r "$HOME/.config/t3-task-cache/env" ] || . "$HOME/.config/t3-task-cache/env"';
+  '[ ! -r "$HOME/.config/ec-task-cache/env" ] || . "$HOME/.config/ec-task-cache/env"';
 const profiles = [".profile", ".bashrc", ".bash_profile", ".bash_login", ".zshenv", ".zshrc"];
 if (process.argv.includes("--uninstall")) {
   for (const file of profiles) {
@@ -45,7 +45,7 @@ if (process.argv.includes("--uninstall")) {
   }
   await NodeFSP.rm(NodePath.join(state, "credentials.json"), { force: true });
   await NodeFSP.rm(NodePath.join(state, "env"), { force: true });
-  await NodeFSP.rm(NodePath.join(home, ".cache/t3-task-cache/telemetry"), {
+  await NodeFSP.rm(NodePath.join(home, ".cache/ec-task-cache/telemetry"), {
     recursive: true,
     force: true,
   });

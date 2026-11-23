@@ -21,7 +21,8 @@ describe("promptLinkSearchFromParams", () => {
       value: {
         kind: "new",
         prompt: { text: "Fix the bug & add tests = done?", hiddenCharacters: 0 },
-        repository: { owner: "pingdotgg", name: "eccode" },
+        repository: { owner: "ElGodMES", name: "EgressCode" },
+        root: null,
         provider: "codex",
         model: null,
       },

@@ -339,7 +339,7 @@ it.effect("names the click target that matched nothing when the server browser t
         error: {
           _tag: "PreviewAutomationTimeoutError",
           message: "No element matches the target.",
-          detail: { reason: 'No element matches ".definitely-no-such-t3-target".' },
+          detail: { reason: 'No element matches ".definitely-no-such-ec-target".' },
         },
       }),
     ).pipe(Effect.forkScoped);
@@ -349,13 +349,13 @@ it.effect("names the click target that matched nothing when the server browser t
       .invoke<void>({
         scope,
         operation: "click",
-        input: { selector: ".definitely-no-such-t3-target", timeoutMs: 15_000 },
+        input: { selector: ".definitely-no-such-ec-target", timeoutMs: 15_000 },
       })
       .pipe(Effect.flip);
 
     expect(error._tag).toBe("PreviewAutomationTimeoutError");
     expect(error.message).toBe(
-      'Preview automation click timed out after 15000ms. No element matches ".definitely-no-such-t3-target".',
+      'Preview automation click timed out after 15000ms. No element matches ".definitely-no-such-ec-target".',
     );
   }),
 );

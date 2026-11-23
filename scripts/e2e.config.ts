@@ -47,7 +47,7 @@ const resolved = await Effect.gen(function* () {
 }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise);
 
 export const APP_DIR = resolved.appDir;
-/** T3 homes only scenarios use, recreated on every run. `.t3` is gitignored. */
+/** EC homes only scenarios use, recreated on every run. `.ec` is gitignored. */
 export const EC_HOME = resolved.home;
 export const MOBILE_EC_HOME = `${EC_HOME}-mobile`;
 export const MOBILE = resolved.mobile;
@@ -95,7 +95,7 @@ const simlock = (device: string): DeviceProvider => {
         cwd: APP_DIR,
       },
     );
-    const scope = { tenant: "t3-scenarios", runId: `${request.runId}-${request.slot}` };
+    const scope = { tenant: "ec-scenarios", runId: `${request.runId}-${request.slot}` };
     // Simlock takes the lease id from the caller: 32 hex characters.
     const leaseId = (yield* (yield* SecureRandom.SecureRandom).uuidV4()).replaceAll("-", "");
     const lease = yield* call(`The pool leased no ${device}`, () =>
@@ -158,7 +158,7 @@ export default {
         // Lets a scenario put an image on the clipboard for a real keyboard paste.
         permissions: { "clipboard-write": "grant" },
         // Vite answers before the server does; this path is proxied to the server.
-        readyUrl: `http://${LOOPBACK}:{port}/.well-known/t3/environment`,
+        readyUrl: `http://${LOOPBACK}:{port}/.well-known/ec/environment`,
         command: {
           executable: resolved.node,
           args: [startApp, "web", EC_HOME, LOOPBACK, "{port}"],
@@ -174,7 +174,7 @@ export default {
       engine: mobile({
         platform: "ios",
         device: simlock("iPhone 18 Pro"),
-        session: "t3-scenarios",
+        session: "ec-scenarios",
       }),
       app: {
         bundleId: "com.egresscode.app.dev",

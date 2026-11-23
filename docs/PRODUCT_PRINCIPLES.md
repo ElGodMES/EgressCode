@@ -24,7 +24,7 @@ An environment owns its workspace, provider credentials, and runtime state. The 
 architecture lets people connect to that environment over a local network, through Tailscale, or
 through the tunnel built into Egress Code. Build features with those connection paths in mind.
 
-The web client supports a hosted entry point and a local instance served by the `t3` command. The
+The web client supports a hosted entry point and a local instance served by the `ec` command. The
 Electron desktop app bundles a server and can host remote web or mobile connections. The React
 Native clients for iOS and Android connect to an Egress Code server and let users control work
 remotely.

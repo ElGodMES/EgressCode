@@ -636,6 +636,240 @@ describe("resolveSubagentUsageLimitFallback", () => {
       selectionWithStaleOptions,
     );
   });
+
+  it("defers cross-provider failover with a short-burst backoff for transient or <=60s reset windows", () => {
+    const runId = RunId.make("run:short-burst");
+    const taskId = NodeId.make("node:short-burst");
+    const rootNodeId = NodeId.make("node:short-burst-root");
+    const at = DateTime.makeUnsafe(nowMs);
+    const primarySelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6.2-sol",
+    };
+    const sameProviderSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6.2-astra",
+    };
+    const fallbackSelection = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-sonnet-4-6",
+    };
+    const codexProvider: ServerProvider = {
+      instanceId: primarySelection.instanceId,
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Codex",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-10-19T11:55:00.000Z",
+      models: [
+        {
+          slug: "gpt-6.2-sol",
+          name: "GPT 6.2 Sol",
+          isCustom: false,
+          isDefault: true,
+          capabilities: null,
+        },
+        {
+          slug: "gpt-6.2-astra",
+          name: "GPT 6.2 Astra",
+          isCustom: false,
+          isDefault: false,
+          capabilities: null,
+        },
+      ],
+      slashCommands: [],
+      skills: [],
+    };
+    const claudeProvider: ServerProvider = {
+      instanceId: fallbackSelection.instanceId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      displayName: "Claude",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-10-19T11:55:00.000Z",
+      models: [
+        {
+          slug: "claude-sonnet-4-6",
+          name: "Sonnet 4.6",
+          isCustom: false,
+          isDefault: true,
+          capabilities: null,
+        },
+      ],
+      slashCommands: [],
+      skills: [],
+    };
+    const blockedRun = {
+      id: runId,
+      threadId: ThreadId.make("thread:child-short-burst"),
+      userMessageId: MessageId.make("msg:short-burst"),
+      ordinal: PositiveInt.make(1),
+      providerInstanceId: primarySelection.instanceId,
+      providerThreadId: ProviderThreadId.make("provider-thread:child-short-burst"),
+      modelSelection: primarySelection,
+      status: "failed" as const,
+      activeAttemptId: RunAttemptId.make("attempt:short-burst"),
+      rootNodeId,
+      requestedAt: at,
+      startedAt: at,
+      completedAt: at,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    const makeInput = (
+      failure: {
+        readonly message: string;
+        readonly code: string | null;
+        readonly retryable: boolean | null;
+        readonly resetAt: string | null;
+      },
+      options?: {
+        readonly nowMs?: number;
+        readonly fallback?: typeof fallbackSelection;
+      },
+    ) => ({
+      childThread: {
+        projectId: ProjectId.make("project:1"),
+        lineage: {
+          parentThreadId: ThreadId.make("thread:parent"),
+          relationshipToParent: "subagent" as const,
+          rootThreadId: ThreadId.make("thread:parent"),
+        },
+        forkedFrom: {
+          type: "node" as const,
+          threadId: ThreadId.make("thread:parent"),
+          nodeId: taskId,
+        },
+        archivedAt: null,
+        deletedAt: null,
+        settledOverride: null,
+        agentRoles: [
+          {
+            id: "coder",
+            label: "Coder",
+            fallbackModelSelection: options?.fallback ?? fallbackSelection,
+          },
+        ],
+        agentRoleAssignments: { coder: primarySelection },
+        title: "Team Coder",
+      },
+      blockedRun,
+      taskRuns: [blockedRun],
+      turnItems: [
+        {
+          id: TurnItemId.make("item:short-burst-error"),
+          threadId: blockedRun.threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerThreadId: blockedRun.providerThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: PositiveInt.make(1),
+          status: "failed" as const,
+          title: "Rate limit",
+          startedAt: at,
+          completedAt: at,
+          updatedAt: at,
+          type: "error" as const,
+          failure: {
+            class: "usage_limit" as const,
+            ...failure,
+          },
+        },
+      ],
+      runtimeRequests: [],
+      firstUserPrompt: "Act as the implementation sub-agent for this task.\n\nFix it.",
+      parentTask: {
+        id: taskId,
+        origin: "app_owned" as const,
+        result: null,
+        prompt: "Fix it.",
+      },
+      settings: DEFAULT_SERVER_SETTINGS,
+      providers: [codexProvider, claudeProvider],
+      nowMs: options?.nowMs ?? nowMs,
+    });
+
+    // <= 60s reset window defers cross-provider failover until resetAt.
+    const within45s = resolveSubagentUsageLimitFallback(
+      makeInput({
+        message: "Rate limit exceeded.",
+        code: "429",
+        retryable: true,
+        resetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 45_000)),
+      }),
+    ) as { readonly backoffUntilMs?: number } | null;
+    assert.equal(within45s?.backoffUntilMs, nowMs + 45_000);
+
+    const within60s = resolveSubagentUsageLimitFallback(
+      makeInput({
+        message: "Codex usage limit reached.",
+        code: null,
+        retryable: null,
+        resetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 60_000)),
+      }),
+    ) as { readonly backoffUntilMs?: number } | null;
+    assert.equal(within60s?.backoffUntilMs, nowMs + 60_000);
+
+    // > 60s reset window fails over immediately.
+    const over60s = resolveSubagentUsageLimitFallback(
+      makeInput({
+        message: "Codex usage limit reached.",
+        code: null,
+        retryable: null,
+        resetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 61_000)),
+      }),
+    ) as { readonly backoffUntilMs?: number } | null;
+    assert.isUndefined(over60s?.backoffUntilMs);
+
+    // Transient retryable rate limit without resetAt backs off 45s.
+    const transientNoReset = resolveSubagentUsageLimitFallback(
+      makeInput({
+        message: "HTTP 429 too many requests; rate limit exceeded.",
+        code: "429",
+        retryable: true,
+        resetAt: null,
+      }),
+    ) as { readonly backoffUntilMs?: number } | null;
+    assert.equal(transientNoReset?.backoffUntilMs, nowMs + 45_000);
+
+    // Once backoff elapses, failover proceeds immediately.
+    const afterBackoff = resolveSubagentUsageLimitFallback(
+      makeInput(
+        {
+          message: "HTTP 429 too many requests; rate limit exceeded.",
+          code: "429",
+          retryable: true,
+          resetAt: null,
+        },
+        { nowMs: nowMs + 45_000 },
+      ),
+    ) as { readonly backoffUntilMs?: number } | null;
+    assert.isDefined(afterBackoff);
+    assert.isUndefined(afterBackoff?.backoffUntilMs);
+
+    // Same-provider fallback does not wait for cross-provider backoff.
+    const sameProvider = resolveSubagentUsageLimitFallback(
+      makeInput(
+        {
+          message: "HTTP 429 rate limit exceeded.",
+          code: "429",
+          retryable: true,
+          resetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs + 45_000)),
+        },
+        { fallback: sameProviderSelection },
+      ),
+    ) as { readonly backoffUntilMs?: number } | null;
+    assert.isDefined(sameProvider);
+    assert.isUndefined(sameProvider?.backoffUntilMs);
+  });
 });
 
 describe("UsageLimitRecoveryWorker choice sweep", () => {
@@ -988,6 +1222,156 @@ describe("UsageLimitRecoveryWorker choice sweep", () => {
           const recovered = yield* Queue.take(updates);
           assert.deepEqual(recovered, []);
           yield* Fiber.interrupt(watcher);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "parks sweeps until deferredUntilMs when subagent failover backs off on a short-burst rate limit",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        const failovers = yield* Ref.make<ReadonlyArray<string>>([]);
+        const sweeps = yield* Ref.make(0);
+        const backoffUntilMs = nowMs + 45_000;
+        const candidate = failedThread(0, -45_000, {
+          delegatedTaskId: NodeId.make("node:delegated-short-burst"),
+          parentThreadId: ThreadId.make("thread:parent"),
+        });
+        const layer = UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Scheduler.layer,
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getLimitRecoveryCandidates: () =>
+                  Effect.gen(function* () {
+                    yield* Ref.update(sweeps, (count) => count + 1);
+                    const now = DateTime.toEpochMillis(yield* DateTime.now);
+                    return now < backoffUntilMs + 5_000 ? [candidate] : [];
+                  }),
+                getLimitRecoveryWakeAt: () => Effect.succeed(null),
+              }),
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                dispatch: (command) =>
+                  Ref.update(dispatched, (list) => [...list, command]).pipe(
+                    Effect.as({ sequence: 1, replayed: false } as never),
+                  ),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.never,
+                failoverSubagentUsageLimit: (threadId, runId) =>
+                  Effect.gen(function* () {
+                    yield* Ref.update(failovers, (list) => [...list, `${threadId}:${runId}`]);
+                    const currentMs = DateTime.toEpochMillis(yield* DateTime.now);
+                    if (currentMs < backoffUntilMs) {
+                      return { deferredUntilMs: backoffUntilMs } as { readonly replayed?: true };
+                    }
+                    return {};
+                  }),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([alternateProvider]),
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  autoResumeLimitedThreads: true,
+                  snoozeLimitedThreads: false,
+                }),
+                streamChanges: Stream.never,
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          // Initial tick triggers the first failover attempt which returns deferredUntilMs.
+          yield* TestClock.adjust("5 seconds");
+          // Subsequent ticks before 45s must stay parked via DueHint (no extra SQL sweeps).
+          yield* TestClock.adjust("30 seconds");
+          assert.equal((yield* Ref.get(failovers)).length, 1);
+          assert.equal(yield* Ref.get(sweeps), 1);
+          assert.deepEqual(yield* Ref.get(dispatched), []);
+
+          // Once the 45s backoff elapses, DueHint wakes the sweep and completes failover.
+          yield* TestClock.adjust("15 seconds");
+          assert.equal((yield* Ref.get(failovers)).length, 2);
+          assert.deepEqual(yield* Ref.get(dispatched), []);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "re-parks sweeps until the updated deferredUntilMs when subagent failover re-defers",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const failovers = yield* Ref.make<ReadonlyArray<number>>([]);
+        const sweeps = yield* Ref.make(0);
+        const firstBackoffUntilMs = nowMs + 20_000;
+        const secondBackoffUntilMs = nowMs + 45_000;
+        const candidate = failedThread(0, -45_000, {
+          delegatedTaskId: NodeId.make("node:delegated-redefer"),
+          parentThreadId: ThreadId.make("thread:parent"),
+        });
+        const layer = UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Scheduler.layer,
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getLimitRecoveryCandidates: () =>
+                  Effect.gen(function* () {
+                    yield* Ref.update(sweeps, (count) => count + 1);
+                    const now = DateTime.toEpochMillis(yield* DateTime.now);
+                    return now < secondBackoffUntilMs + 5_000 ? [candidate] : [];
+                  }),
+                getLimitRecoveryWakeAt: () => Effect.succeed(null),
+              }),
+              Layer.mock(ThreadManagement.ThreadManagementService)({}),
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.never,
+                failoverSubagentUsageLimit: () =>
+                  Effect.gen(function* () {
+                    const currentMs = DateTime.toEpochMillis(yield* DateTime.now);
+                    yield* Ref.update(failovers, (list) => [...list, currentMs - nowMs]);
+                    if (currentMs < firstBackoffUntilMs) {
+                      return { deferredUntilMs: firstBackoffUntilMs };
+                    }
+                    if (currentMs < secondBackoffUntilMs) {
+                      return { deferredUntilMs: secondBackoffUntilMs };
+                    }
+                    return {};
+                  }),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([alternateProvider]),
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed({
+                  ...DEFAULT_SERVER_SETTINGS,
+                  autoResumeLimitedThreads: true,
+                  snoozeLimitedThreads: false,
+                }),
+                streamChanges: Stream.never,
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          yield* TestClock.adjust("5 seconds");
+          yield* TestClock.adjust("10 seconds");
+          assert.equal((yield* Ref.get(failovers)).length, 1);
+          assert.equal(yield* Ref.get(sweeps), 1);
+
+          // At 20s, DueHint wakes, failover re-defers to 45s, and sweeps re-park through 40s.
+          yield* TestClock.adjust("5 seconds");
+          yield* TestClock.adjust("20 seconds");
+          assert.equal((yield* Ref.get(failovers)).length, 2);
+          assert.equal(yield* Ref.get(sweeps), 2);
+
+          // At 45s, DueHint wakes again and failover completes.
+          yield* TestClock.adjust("5 seconds");
+          assert.equal((yield* Ref.get(failovers)).length, 3);
         }).pipe(Effect.provide(layer));
       }),
   );

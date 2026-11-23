@@ -211,11 +211,16 @@ const openClaudeReplaySession = Effect.fn("openClaudeReplaySession")(function* (
   replayGate?: ProviderReplayGate,
   continuationEnabled = true,
   agentId = "claude-acp",
+  policyOverrides?: {
+    readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+    readonly interactionMode?: "default" | "plan";
+    readonly sandboxPolicy?: unknown;
+  },
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const replayDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-lifecycle-" });
+  const replayDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-claude-lifecycle-" });
   const transcript = yield* decodeAcpReplayTranscript(
     {
       provider: ACP_REGISTRY_PROVIDER,
@@ -275,11 +280,15 @@ const openClaudeReplaySession = Effect.fn("openClaudeReplaySession")(function* (
   );
   const threadId = ThreadId.make("thread-claude-lifecycle");
   const modelSelection = { instanceId, model: "default" } as const;
-  const runtimeMode = "approval-required";
+  const runtimeMode = policyOverrides?.runtimeMode ?? "approval-required";
+  const interactionMode = policyOverrides?.interactionMode ?? "default";
   const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
     runtimeMode,
-    interactionMode: "default",
+    interactionMode,
     cwd: replayDir,
+    ...(policyOverrides?.sandboxPolicy === undefined
+      ? {}
+      : { sandboxPolicy: policyOverrides.sandboxPolicy }),
   });
   const runtime = yield* adapter.openSession({
     threadId,
@@ -303,7 +312,7 @@ const openClaudeReplaySession = Effect.fn("openClaudeReplaySession")(function* (
   const now = yield* DateTime.now;
   const turnInput = (
     ordinal: number,
-    options: { readonly continuation?: boolean } = {},
+    options: { readonly continuation?: boolean; readonly text?: string } = {},
   ): ProviderAdapter.ProviderAdapterV2TurnInput => ({
     appThread: {
       createdBy: "user",
@@ -314,7 +323,7 @@ const openClaudeReplaySession = Effect.fn("openClaudeReplaySession")(function* (
       providerInstanceId: instanceId,
       modelSelection,
       runtimeMode,
-      interactionMode: "default",
+      interactionMode,
       branch: null,
       worktreePath: null,
       activeProviderThreadId: providerThread.id,
@@ -340,7 +349,7 @@ const openClaudeReplaySession = Effect.fn("openClaudeReplaySession")(function* (
         ? { createdBy: "agent" as const, creationSource: "provider" as const }
         : { createdBy: "user" as const, creationSource: "web" as const }),
       messageId: MessageId.make(`message-claude-lifecycle-${ordinal}`),
-      text: "test prompt",
+      text: options.text ?? "test prompt",
       attachments: [],
     },
     modelSelection,
@@ -511,7 +520,7 @@ describe("AcpRegistryAdapterV2", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const replayDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-acp-registry-stored-picks-",
+        prefix: "ec-acp-registry-stored-picks-",
       });
       const statusPath = path.join(replayDir, "status.json");
       const transcript = yield* decodeAcpReplayTranscript(
@@ -1272,7 +1281,7 @@ describe("AcpRegistryAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect("gives HTTP-capable agents T3's MCP server over HTTP", () =>
+  it.effect("gives HTTP-capable agents EC's MCP server over HTTP", () =>
     Effect.gen(function* () {
       const selfInvocation = yield* resolveSelfInvocation();
       const mockAgentPath = yield* (yield* Path.Path).fromFileUrl(
@@ -1373,7 +1382,7 @@ describe("AcpRegistryAdapterV2", () => {
           url: endpoint,
           headers: [
             { name: "Authorization", value: authorization },
-            { name: "t3-tool-exposure", value: "deferred" },
+            { name: "ec-tool-exposure", value: "deferred" },
           ],
         },
       ];
@@ -1421,7 +1430,7 @@ describe("AcpRegistryAdapterV2", () => {
         });
       }
       // Command Code cannot start the stdio bridge on Windows: it spawns MCP commands through
-      // cmd.exe, which splits the unquoted T3 executable path at the space.
+      // cmd.exe, which splits the unquoted EC executable path at the space.
       const commandCode = {
         source: "local",
         commandPath: "C:\\tools\\cmdc.exe",
@@ -1476,7 +1485,7 @@ describe("AcpRegistryAdapterV2", () => {
       });
       // Several agents can run from one directory at once; the spawn env is how
       // a process the agent starts (an MCP server, a shell tool) finds its own
-      // T3 thread, the same way Claude and Codex sessions do.
+      // EC thread, the same way Claude and Codex sessions do.
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const spawnEnvironments: Array<Record<string, unknown> | undefined> = [];
       const capturingSpawner = ChildProcessSpawner.make((command) =>
@@ -2563,6 +2572,150 @@ describe("AcpRegistryAdapterV2", () => {
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
+  it.effect.each([
+    {
+      label: "plan interactionMode with full-access",
+      policyOverrides: { runtimeMode: "full-access" as const, interactionMode: "plan" as const },
+      promptText: "[[egresscode:planner:v1]]\nProduce a plan without editing files.",
+    },
+    {
+      label: "readOnly sandboxPolicy",
+      policyOverrides: {
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        sandboxPolicy: { type: "readOnly" },
+      },
+      promptText: "Inspect the repository.",
+    },
+    {
+      label: "read-only delegated inspector role under full-access",
+      policyOverrides: {
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+      },
+      promptText: "[[egresscode:leaf-inspector:v1]]\nInspect the files.",
+    },
+  ] as const)(
+    "denies Devin exit_plan_mode and workspace edits in $label instead of auto-approving",
+    ({ policyOverrides, promptText }) =>
+      Effect.gen(function* () {
+        const session = yield* openClaudeReplaySession(
+          [
+            ...claudeFrames.open.map((entry) =>
+              entry.frame.method === "initialize" && entry.type === "emit_inbound"
+                ? {
+                    ...entry,
+                    frame: {
+                      ...entry.frame,
+                      result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] },
+                    },
+                  }
+                : entry,
+            ),
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/prompt", params: "<any>" },
+            },
+            claudeFrames.update(CLAUDE_ROOT_SESSION, {
+              sessionUpdate: "tool_call",
+              toolCallId: "exit-plan",
+              title: "Exit plan mode",
+              kind: "switch_mode",
+              status: "pending",
+            }),
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "request",
+                method: "session/request_permission",
+                params: {
+                  sessionId: CLAUDE_ROOT_SESSION,
+                  toolCall: { toolCallId: "exit-plan" },
+                  options: [
+                    {
+                      optionId: "plan_bypass",
+                      name: "Yes, implement plan and bypass permissions",
+                      kind: "allow_once",
+                    },
+                    {
+                      optionId: "plan_accept_edits",
+                      name: "Yes, implement plan and accept edits",
+                      kind: "allow_once",
+                    },
+                    {
+                      optionId: "reject_once",
+                      name: "No, plan needs changes",
+                      kind: "reject_once",
+                    },
+                  ],
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: {
+                kind: "response",
+                method: "session/request_permission",
+                result: { outcome: { outcome: "selected", optionId: "<any>" } },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "request",
+                method: "session/request_permission",
+                params: {
+                  sessionId: CLAUDE_ROOT_SESSION,
+                  toolCall: { toolCallId: "edit-1", kind: "edit", title: "Edit file" },
+                  options: [
+                    { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+                    { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+                  ],
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: {
+                kind: "response",
+                method: "session/request_permission",
+                result: { outcome: { outcome: "selected", optionId: "<any>" } },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "session/prompt",
+                result: { stopReason: "end_turn" },
+              },
+            },
+            claudeFrames.closeRequest,
+            claudeFrames.closed,
+          ],
+          undefined,
+          false,
+          "devin",
+          policyOverrides,
+        );
+        yield* session.runtime.startTurn(session.turnInput(1, { text: promptText }));
+        assert.equal((yield* session.terminal).status, "completed");
+        const answers: Array<unknown> = [];
+        while (answers.length < 2) {
+          const frame = (yield* Queue.take(session.outgoing)) as {
+            readonly result?: { readonly outcome?: unknown };
+          };
+          if (frame.result?.outcome !== undefined) {
+            answers.push(frame.result.outcome);
+          }
+        }
+        assert.deepEqual(answers, [
+          { outcome: "selected", optionId: "reject_once" },
+          { outcome: "selected", optionId: "reject_once" },
+        ]);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.effect("keeps stopped child tools interrupted when a late output chunk arrives", () =>
     Effect.gen(function* () {
       const { update } = claudeFrames;
@@ -2769,7 +2922,7 @@ describe("AcpRegistryAdapterV2", () => {
               ...update("grandchild", {
                 sessionUpdate: "terminal_update",
                 terminalId: "nested-terminal",
-                command: "/usr/bin/node /srv/t3/bin.ts acp-mcp-call orchestrator_capabilities {}",
+                command: "/usr/bin/node /srv/ec/bin.ts acp-mcp-call orchestrator_capabilities {}",
               }),
               label: "nested-output",
             },
@@ -3345,7 +3498,7 @@ describe("AcpRegistryAdapterV2", () => {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const replayDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-copilot-lost-" });
+      const replayDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-copilot-lost-" });
       const scriptPath = yield* path.fromFileUrl(
         new URL("../../../scripts/acp-replay-agent.ts", import.meta.url),
       );

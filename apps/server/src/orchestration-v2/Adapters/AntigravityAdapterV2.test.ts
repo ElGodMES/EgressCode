@@ -8,6 +8,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
+  type ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -23,6 +24,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
@@ -288,7 +290,7 @@ describe("AntigravityAdapterV2 client file system", () => {
       // effect-acp keeps the last handler registered per method; so does this.
       let readTextFile: Parameters<RuntimeService["handleReadTextFile"]>[0] | undefined;
       let writeTextFile: Parameters<RuntimeService["handleWriteTextFile"]>[0] | undefined;
-      const logs = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-antigravity-log-" });
+      const logs = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-antigravity-log-" });
       const requestLog = path.join(logs, "requests.ndjson");
       const crypto = yield* SecureRandom.SecureRandom;
       const instanceId = ProviderInstanceId.make("antigravity-containment-test");
@@ -323,15 +325,15 @@ describe("AntigravityAdapterV2 client file system", () => {
         defaultModel: Effect.undefined,
       });
       const workspace = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-antigravity-workspace-",
+        prefix: "ec-antigravity-workspace-",
       });
       const outside = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-antigravity-outside-",
+        prefix: "ec-antigravity-outside-",
       });
       const outsideFile = path.join(outside, "secret.txt");
       yield* fileSystem.writeFileString(outsideFile, "secret");
       const extraRoot = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-antigravity-extra-",
+        prefix: "ec-antigravity-extra-",
       });
       const extraFile = path.join(extraRoot, "door_list.rs");
       yield* fileSystem.writeFileString(extraFile, "extra-root");
@@ -429,6 +431,65 @@ describe("AntigravityAdapterV2 client file system", () => {
       assert.equal(viaInsideLink.content, "inside");
     }).pipe(Effect.provide(layerSession)),
   );
+
+  it.effect(
+    "allows spill output.txt under profileDirectory and rejects transcript, auth, traversal, and escaping symlinks",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const host = yield* ProviderHost.ProviderHost;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-ag-ws-" });
+        const profileDirectory = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "ec-ag-prof-",
+        });
+        const brainDir = path.join(profileDirectory, "antigravity-acp", "brain");
+        const spillDir = path.join(brainDir, "conv-abc", ".system_generated", "steps", "7");
+        const logsDir = path.join(brainDir, "conv-abc", ".system_generated", "logs");
+        yield* fileSystem.makeDirectory(spillDir, { recursive: true });
+        yield* fileSystem.makeDirectory(logsDir, { recursive: true });
+
+        const spillFile = path.join(spillDir, "output.txt");
+        const transcriptFile = path.join(logsDir, "transcript.jsonl");
+        const authFile = path.join(profileDirectory, "antigravity-acp", "auth.json");
+        yield* fileSystem.writeFileString(spillFile, "spilled tool output");
+        yield* fileSystem.writeFileString(transcriptFile, '{"secret":1}\n');
+        yield* fileSystem.writeFileString(authFile, '{"token":"nope"}');
+
+        const profileFlavor = makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("antigravity-spill-test"),
+          random: yield* SecureRandom.SecureRandom,
+          fileSystem,
+          path,
+          host,
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: () => Effect.die("not spawned"),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+          profileDirectory,
+        });
+        const read = (targetPath: string) =>
+          profileFlavor.clientFileSystem!.readTextFile(
+            { sessionId: "session-spill", path: targetPath },
+            workspace,
+          );
+
+        const spillRes = yield* read(spillFile);
+        assert.equal(spillRes.content, "spilled tool output");
+        assert.isTrue(Exit.isFailure(yield* read(transcriptFile).pipe(Effect.exit)));
+        assert.isTrue(Exit.isFailure(yield* read(authFile).pipe(Effect.exit)));
+        const traversal = `${logsDir}${path.sep}..${path.sep}steps${path.sep}7${path.sep}output.txt`;
+        assert.isTrue(Exit.isFailure(yield* read(traversal).pipe(Effect.exit)));
+
+        const linkStepDir = path.join(brainDir, "conv-abc", ".system_generated", "steps", "8");
+        yield* fileSystem.makeDirectory(linkStepDir, { recursive: true });
+        const escapingLink = path.join(linkStepDir, "output.txt");
+        const linked = yield* fileSystem.symlink(authFile, escapingLink).pipe(Effect.option);
+        if (linked._tag === "Some") {
+          assert.isTrue(Exit.isFailure(yield* read(escapingLink).pipe(Effect.exit)));
+        }
+      }).pipe(Effect.provide(layerSession)),
+  );
 });
 
 describe("AntigravityAdapterV2 workspace changes", () => {
@@ -498,8 +559,8 @@ describe("AntigravityAdapterV2 workspace changes", () => {
         withProcess: (_stop, task) => task,
         defaultModel: Effect.undefined,
       });
-      const workspaceA = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-a-" });
-      const workspaceB = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-b-" });
+      const workspaceA = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-ag-a-" });
+      const workspaceB = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-ag-b-" });
       yield* fileSystem.writeFileString(path.join(workspaceA, "a.txt"), "from a");
       yield* fileSystem.writeFileString(path.join(workspaceB, "b.txt"), "from b");
       const policyFor = (cwd: string) =>
@@ -882,7 +943,7 @@ describe("AntigravityAdapterV2 html_render pages", () => {
 });
 
 describe("AntigravityAdapterV2 subagent reads", () => {
-  it.effect("completes a read T3 served when the agent later fails it with a step error", () =>
+  it.effect("completes a read EC served when the agent later fails it with a step error", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
@@ -892,10 +953,10 @@ describe("AntigravityAdapterV2 subagent reads", () => {
         new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
       );
       const workspace = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-antigravity-reads-",
+        prefix: "ec-antigravity-reads-",
       });
       const outside = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-antigravity-reads-outside-",
+        prefix: "ec-antigravity-reads-outside-",
       });
       const served = path.join(workspace, "served.ts");
       yield* fileSystem.writeFileString(served, "export {};");
@@ -947,7 +1008,7 @@ describe("AntigravityAdapterV2 subagent reads", () => {
                     send(
                       normalizeAntigravitySessionUpdate({ sessionId: "mock-session-1", update }),
                     );
-                  // The agent's own view_file never reaches T3, so it must not take a served read.
+                  // The agent's own view_file never reaches EC, so it must not take a served read.
                   const reads = [
                     ["call_native", served, "Running view_file"],
                     ["call_served", served, "Running client_view_file"],
@@ -1075,7 +1136,7 @@ describe("AntigravityAdapterV2 subagent reads", () => {
             event.turnItem.nativeItemRef?.nativeId === nativeId &&
             event.turnItem.status === status,
         );
-      // T3 completes a served read itself instead of leaving it running until the flush.
+      // EC completes a served read itself instead of leaving it running until the flush.
       assert.isAbove(firstEvent("call_served", "completed"), -1);
       assert.isBelow(firstEvent("call_served", "completed"), firstEvent("call_native", "failed"));
       const failed = { status: "failed" as const, output: stepError };
@@ -1134,7 +1195,7 @@ describe("AntigravityAdapterV2 runtime mode ceiling", () => {
         modelSelection: {
           instanceId,
           model: "gemini-test-low",
-          options: [{ id: "_t3/session-mode", value: pickedMode }],
+          options: [{ id: "_ec/session-mode", value: pickedMode }],
         },
         runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "approval-required",
@@ -1167,7 +1228,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         const mockAgentPath = yield* path.fromFileUrl(
           new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
         );
-        const logs = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-antigravity-log-" });
+        const logs = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-antigravity-log-" });
         const requestLog = path.join(logs, "requests.ndjson");
         type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
         const promptReceived = yield* Deferred.make<Parameters<RuntimeService["prompt"]>[0]>();
@@ -1203,7 +1264,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
           withProcess: (_stop, task) => task,
           defaultModel: Effect.undefined,
         });
-        const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-sp-" });
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-ag-sp-" });
         const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
@@ -1282,6 +1343,227 @@ describe("AntigravityAdapterV2 session system prompt", () => {
           assert.notInclude(append, "systemPrompt");
           assert.include(sent, "<pull_request_linking>");
         }
+      }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapterV2 output leak suppression", () => {
+  it.effect(
+    "suppresses leading echoed orchestrator wrappers, prompt echoes, and spurious cancellation notices while keeping legitimate text and real cancellations",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const crypto = yield* SecureRandom.SecureRandom;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-antigravity-leak-filter-",
+        });
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        let turnCall = 0;
+        const cancelCalled = yield* Deferred.make<void>();
+        const cancelPromptBlocked = yield* Deferred.make<void>();
+        const instanceId = ProviderInstanceId.make("antigravity-output-filter-test");
+        const threadId = ThreadId.make("thread-antigravity-output-filter");
+        const adapter = yield* makeAntigravityAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: (input) =>
+            makeAntigravityAcpRuntime({
+              ...input,
+              childProcessSpawner,
+              spawn: {
+                command: process.execPath,
+                args: [mockAgentPath],
+                cwd: input.cwd,
+                env: { EC_ACP_ANTIGRAVITY: "1" },
+              },
+            }).pipe(
+              Effect.provideService(SecureRandom.SecureRandom, crypto),
+              Effect.map((runtime): RuntimeService => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    sessionUpdate = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                cancel: Deferred.succeed(cancelCalled, undefined).pipe(Effect.asVoid),
+                prompt: (payload, promptOptions) =>
+                  Effect.gen(function* () {
+                    if (promptOptions?.dispatched !== undefined) {
+                      yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                    }
+                    if (sessionUpdate === undefined) {
+                      return yield* Effect.die("the adapter must handle session updates");
+                    }
+                    const sendChunk = (text: string) =>
+                      sessionUpdate!(
+                        normalizeAntigravitySessionUpdate({
+                          sessionId: "mock-session-1",
+                          update: {
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text },
+                          },
+                        }),
+                      );
+                    turnCall += 1;
+                    if (turnCall === 1) {
+                      const echoedPrompt = payload.prompt
+                        .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                        .join("\n");
+                      // Echo the full wrapper-bearing prompt in one chunk (hitting transformSessionUpdate
+                      // before outputFilter) followed by a split spurious cancellation notice.
+                      yield* sendChunk(echoedPrompt);
+                      yield* sendChunk("\n\nThe request was ");
+                      yield* sendChunk("cancelled by the client.\n\n");
+                      yield* sendChunk("Here is the verified fix.");
+                      return { stopReason: "end_turn" as const };
+                    }
+                    if (turnCall === 2) {
+                      yield* sendChunk("The error ");
+                      yield* sendChunk("<ec_code_instructions>Rules</ec_code_instructions> and ");
+                      yield* sendChunk(
+                        '"The request was cancelled by the client." were explained.',
+                      );
+                      return { stopReason: "end_turn" as const };
+                    }
+                    yield* Deferred.succeed(cancelPromptBlocked, undefined);
+                    yield* Deferred.await(cancelCalled);
+                    return { stopReason: "cancelled" as const };
+                  }),
+              })),
+            ),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-antigravity-leak-filter"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events, event)),
+          Effect.forkScoped,
+        );
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const makeTurn = (
+          ordinal: number,
+          text: string,
+        ): ProviderAdapter.ProviderAdapterV2TurnInput => ({
+          appThread: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project-antigravity-leak-filter"),
+            title: "Antigravity Leak Filter",
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: providerThread.id,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          threadId,
+          runId: RunId.make(`run-antigravity-leak-${ordinal}`),
+          runOrdinal: ordinal,
+          providerTurnOrdinal: ordinal,
+          attemptId: RunAttemptId.make(`attempt-antigravity-leak-${ordinal}`),
+          rootNodeId: NodeId.make(`node-antigravity-leak-${ordinal}`),
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make(`message-antigravity-leak-${ordinal}`),
+            text,
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        const collectUntilTerminal = Effect.gen(function* () {
+          const seen: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+          while (true) {
+            const event = yield* Queue.take(events);
+            seen.push(event);
+            if (event.type === "turn.terminal") return seen;
+          }
+        });
+        const assistantText = (seen: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) =>
+          seen
+            .flatMap((event) =>
+              event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+                ? [event.turnItem.text]
+                : [],
+            )
+            .at(-1);
+
+        yield* session.startTurn(
+          makeTurn(
+            1,
+            '[[egresscode:planner:v1]]\n<preinjected_workspace_context root="/repo">\n# Rules\n</preinjected_workspace_context>\n\nInspect the leak.',
+          ),
+        );
+        const turn1 = yield* collectUntilTerminal;
+        assert.equal(assistantText(turn1), "Here is the verified fix.");
+        const turn1Terminal = turn1.at(-1);
+        assert.equal(
+          turn1Terminal?.type === "turn.terminal" ? turn1Terminal.status : null,
+          "completed",
+        );
+
+        yield* session.startTurn(makeTurn(2, "Explain what we fixed."));
+        const turn2 = yield* collectUntilTerminal;
+        assert.equal(
+          assistantText(turn2),
+          'The error <ec_code_instructions>Rules</ec_code_instructions> and "The request was cancelled by the client." were explained.',
+        );
+
+        const turn3Input = makeTurn(3, "Start a turn that will be cancelled.");
+        yield* session.startTurn(turn3Input);
+        yield* Deferred.await(cancelPromptBlocked);
+        let turn3ProviderTurnId: ProviderTurnId | undefined;
+        while (turn3ProviderTurnId === undefined) {
+          const event = yield* Queue.take(events);
+          if (event.type === "provider_turn.updated" && event.providerTurn.ordinal === 3) {
+            turn3ProviderTurnId = event.providerTurn.id;
+          }
+        }
+        yield* session.interruptTurn({
+          providerThread,
+          providerTurnId: turn3ProviderTurnId,
+        });
+        const turn3 = yield* collectUntilTerminal;
+        const turn3Terminal = turn3.at(-1);
+        assert.equal(
+          turn3Terminal?.type === "turn.terminal" ? turn3Terminal.status : null,
+          "interrupted",
+        );
       }).pipe(Effect.provide(layerSession)),
   );
 });

@@ -222,7 +222,7 @@ function ProviderLastChecked({ environmentId }: { environmentId: EnvironmentId }
   );
 }
 
-const EC_CONNECT_NAME = "T3 Connect";
+const EC_CONNECT_NAME = "EC Connect";
 
 function providerEnvironmentDetail(
   environment: EnvironmentPresentation,

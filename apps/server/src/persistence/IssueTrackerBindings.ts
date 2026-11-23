@@ -41,7 +41,7 @@ export class IssueTrackerBindingsRepository extends Context.Service<
       tracker: IssueTrackerKind,
     ) => Effect.Effect<void, IssueTrackerBindingsRepositoryError>;
   }
->()("t3/persistence/IssueTrackerBindings/IssueTrackerBindingsRepository") {}
+>()("ec/persistence/IssueTrackerBindings/IssueTrackerBindingsRepository") {}
 
 function toSqlOrDecodeError(sqlOperation: string, decodeOperation: string) {
   return (cause: unknown): IssueTrackerBindingsRepositoryError =>

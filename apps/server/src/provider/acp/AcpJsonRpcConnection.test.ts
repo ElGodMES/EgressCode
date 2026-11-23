@@ -34,7 +34,7 @@ const mockAgentArgs = [mockAgentPath];
 const mockRuntimeOptions = {
   spawn: { command: mockAgentCommand, args: mockAgentArgs },
   cwd: process.cwd(),
-  clientInfo: { name: "t3-test", version: "0.0.0" },
+  clientInfo: { name: "ec-test", version: "0.0.0" },
   authMethodId: "test",
 } satisfies AcpSessionRuntime.AcpSessionRuntimeOptions;
 
@@ -739,7 +739,7 @@ describe("AcpSessionRuntime", () => {
             env: { EC_ACP_MCP_ACP: "1" },
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
           authMethodId: "test",
           mcpServers: [{ type: "stdio", name: "eccode", command: "/usr/bin/node", args: [] }],
           acpMcpServers: [{ type: "acp", name: "eccode", serverId: "eccode" }],
@@ -793,7 +793,7 @@ describe("AcpSessionRuntime", () => {
             env: { EC_ACP_V2_MANAGEMENT: "1" },
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
           authMethodId: "test",
           requestLogger: (event) =>
             Effect.sync(() => {
@@ -838,7 +838,7 @@ describe("AcpSessionRuntime", () => {
             },
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
           requestLogger: (event) =>
             Effect.sync(() => {
               requestEvents.push(event);
@@ -876,7 +876,7 @@ describe("AcpSessionRuntime", () => {
             },
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
           onInitialized: (initializeResult) =>
             Effect.sync(() => {
               advertisedAuthMethodName = initializeResult.authMethods?.[0]?.name;
@@ -940,7 +940,7 @@ describe("AcpSessionRuntime", () => {
             args: mockAgentArgs,
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
           authMethodId: "test",
         }),
       ),
@@ -971,7 +971,7 @@ describe("AcpSessionRuntime", () => {
             args: mockAgentArgs,
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
           authMethodId: "test",
         }),
       ),
@@ -1021,7 +1021,7 @@ describe("AcpSessionRuntime", () => {
             },
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
           authMethodId: "test",
         }),
       ),
@@ -1082,7 +1082,7 @@ describe("AcpSessionRuntime", () => {
             },
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
           authMethodId: "test",
         }),
       ),
@@ -1128,7 +1128,7 @@ describe("AcpSessionRuntime", () => {
             env: { EC_ACP_EMIT_BACKGROUND_TOOL_DURING_ANSWER: "1" },
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
           authMethodId: "test",
         }),
       ),
@@ -1175,7 +1175,7 @@ describe("AcpSessionRuntime", () => {
             },
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
           authMethodId: "test",
         }),
       ),
@@ -1231,7 +1231,7 @@ describe("AcpSessionRuntime", () => {
           requestEvents.find((event) => event.method === method && event.status === "started")
             ?.payload,
         ).toMatchObject({
-          additionalDirectories: ["/tmp/t3-attachments"],
+          additionalDirectories: ["/tmp/ec-attachments"],
           _meta: { negotiated: "0.0.0" },
         });
       }
@@ -1246,12 +1246,12 @@ describe("AcpSessionRuntime", () => {
               EC_ACP_SESSION_LIFECYCLE: "1",
             },
           },
-          additionalDirectories: ["/tmp/t3-attachments"],
+          additionalDirectories: ["/tmp/ec-attachments"],
           sessionMeta: (initializeResult) => ({
             negotiated: initializeResult.agentInfo?.version ?? "none",
           }),
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
           requestLogger: (event) =>
             Effect.sync(() => {
               requestEvents.push(event);
@@ -1304,7 +1304,7 @@ describe("AcpSessionRuntime", () => {
           },
           cwd: process.cwd(),
           resumeSessionId: "mock-session-1",
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
         }),
       ),
       Effect.scoped,
@@ -1332,7 +1332,7 @@ describe("AcpSessionRuntime", () => {
           },
           cwd: process.cwd(),
           resumeSessionId: "stale-session-id",
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
         }),
       ),
       Effect.scoped,
@@ -1363,7 +1363,7 @@ describe("AcpSessionRuntime", () => {
             },
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
         }),
       ),
       Effect.scoped,
@@ -1400,7 +1400,7 @@ describe("AcpSessionRuntime", () => {
           },
           cwd: process.cwd(),
           resumeSessionId: "mock-session-1",
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
         }),
       ),
       Effect.scoped,
@@ -1434,7 +1434,7 @@ describe("AcpSessionRuntime", () => {
           cwd: process.cwd(),
           resumeSessionId: "mock-session-1",
           sessionLoadReplayIdleGap: "50 millis",
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
         }),
       ),
       Effect.scoped,
@@ -1448,7 +1448,7 @@ describe("AcpSessionRuntime", () => {
       const started = yield* runtime.start();
 
       expect(started.sessionSetupResult._meta).toMatchObject({
-        t3SessionLoadReady: "replay_idle",
+        ecSessionLoadReady: "replay_idle",
       });
     }).pipe(
       Effect.provide(
@@ -1466,7 +1466,7 @@ describe("AcpSessionRuntime", () => {
           resumeSessionId: "mock-session-1",
           sessionLoadReplayIdleGap: "50 millis",
           sessionLoadReplayIdleReadiness: true,
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
         }),
       ),
       Effect.scoped,
@@ -1515,7 +1515,7 @@ describe("AcpSessionRuntime", () => {
             },
           },
           cwd: process.cwd(),
-          clientInfo: { name: "t3-test", version: "0.0.0" },
+          clientInfo: { name: "ec-test", version: "0.0.0" },
         }),
       ),
       Effect.scoped,

@@ -5,7 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@egresscode/shared/Net";
-import { resolveGitWorktreePath, resolveWorktreeT3Home } from "@egresscode/shared/devHome";
+import { resolveGitWorktreePath, resolveWorktreeEcHome } from "@egresscode/shared/devHome";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { resolveSpawnCommand } from "@egresscode/shared/shell";
 import * as Config from "effect/Config";
@@ -293,7 +293,7 @@ interface CreateDevRunnerEnvInput {
   readonly baseEnv: NodeJS.ProcessEnv;
   readonly serverOffset: number;
   readonly webOffset: number;
-  readonly t3Home: string | undefined;
+  readonly ecHome: string | undefined;
   readonly browser: boolean | undefined;
   readonly autoBootstrapProjectFromCwd: boolean | undefined;
   readonly logWebSocketEvents: boolean | undefined;
@@ -307,7 +307,7 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   baseEnv,
   serverOffset,
   webOffset,
-  t3Home,
+  ecHome,
   browser,
   autoBootstrapProjectFromCwd,
   logWebSocketEvents,
@@ -317,7 +317,7 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
 }: CreateDevRunnerEnvInput): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
   const serverPort = port ?? BASE_SERVER_PORT + serverOffset;
   const webPort = BASE_WEB_PORT + webOffset;
-  const configuredBaseDir = t3Home?.trim() || undefined;
+  const configuredBaseDir = ecHome?.trim() || undefined;
   const resolvedBaseDir = yield* resolveBaseDir(configuredBaseDir);
   const isDesktopMode = mode === "dev:desktop";
 
@@ -335,7 +335,7 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
     delete output.ECCODE_HOME;
   }
 
-  // Managed T3 service shells leak launcher variables that make dev servers fail version checks.
+  // Managed EC service shells leak launcher variables that make dev servers fail version checks.
   // Dev-runner servers are never launcher-managed (serviceLauncherClient.ts resolveStartup).
   delete output.EC_SERVICE_LAUNCHER_CONTEXT;
   delete output.EC_BOOT_SERVICE_UNIT;
@@ -377,7 +377,7 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
     delete output.ECCODE_DEV_AUTH_TOKEN;
   }
 
-  // Agent shells inherit the parent T3 server's bind settings; only --host widens the dev server.
+  // Agent shells inherit the parent EC server's bind settings; only --host widens the dev server.
   delete output.ECCODE_LAN;
   if (!isDesktopMode && host !== undefined) {
     output.ECCODE_HOST = host;
@@ -641,7 +641,7 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
     }
     const homeDirectory = yield* HostProcess.HomeDirectory;
     const preferred = path.join(homeDirectory, ".ec", "userdata", "statev2.sqlite");
-    const previous = path.join(homeDirectory, ".t3", "userdata", "statev2.sqlite");
+    const previous = path.join(homeDirectory, ".ec", "userdata", "statev2.sqlite");
     const source = (yield* exists(preferred)) ? preferred : previous;
     // A V1 state.sqlite counts as data too: the server imports it only while
     // statev2.sqlite is missing, so seeding would hide it.
@@ -676,7 +676,7 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
   if (input.mode !== "dev:web") {
     const crate = path.join(repoRoot, "native/resource-monitor");
     const binary =
-      (yield* HostProcess.Platform) === "win32" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
+      (yield* HostProcess.Platform) === "win32" ? "ec-resource-monitor.exe" : "ec-resource-monitor";
     if (
       !(yield* exists(path.join(crate, "target/release", binary))) &&
       !(yield* exists(path.join(crate, "target/debug", binary)))
@@ -716,7 +716,7 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
 
 interface DevRunnerCliInput {
   readonly mode: DevMode;
-  readonly t3Home: string | undefined;
+  readonly ecHome: string | undefined;
   readonly browser: boolean | undefined;
   readonly autoBootstrapProjectFromCwd: boolean | undefined;
   readonly logWebSocketEvents: boolean | undefined;
@@ -774,14 +774,14 @@ export const runDevRunnerWithInput = Effect.fn("dev-runner.runDevRunnerWithInput
 
   const hostEnvironment = yield* HostProcess.Environment;
   // A dev server started inside a worktree defaults to that worktree's own
-  // (gitignored) `.t3` — see @egresscode/shared/devHome for why this must
+  // (gitignored) `.ec` — see @egresscode/shared/devHome for why this must
   // outrank an ambient ECCODE_HOME. `--home-dir` still wins.
-  const worktreeHome = yield* resolveWorktreeT3Home(yield* HostProcess.WorkingDirectory);
+  const worktreeHome = yield* resolveWorktreeEcHome(yield* HostProcess.WorkingDirectory);
   // Trim before choosing: `--home-dir ""` is not a selection, and treating it
   // as one would skip the worktree default and land on the shared home —
   // exactly the outcome this precedence exists to prevent.
-  const resolvedT3Home =
-    (input.t3Home?.trim() || undefined) ??
+  const resolvedEcHome =
+    (input.ecHome?.trim() || undefined) ??
     worktreeHome ??
     (hostEnvironment.ECCODE_HOME?.trim() || undefined);
   const env = yield* createDevRunnerEnv({
@@ -789,7 +789,7 @@ export const runDevRunnerWithInput = Effect.fn("dev-runner.runDevRunnerWithInput
     baseEnv: hostEnvironment,
     serverOffset,
     webOffset,
-    t3Home: resolvedT3Home,
+    ecHome: resolvedEcHome,
     browser: input.browser,
     autoBootstrapProjectFromCwd: input.autoBootstrapProjectFromCwd,
     logWebSocketEvents: input.logWebSocketEvents,
@@ -967,9 +967,9 @@ const devRunnerCli = Command.make("dev-runner", {
   mode: Argument.Literals("mode", DEV_RUNNER_MODES).pipe(
     Argument.withDescription("Development mode to run."),
   ),
-  t3Home: Flag.String("home-dir").pipe(
+  ecHome: Flag.String("home-dir").pipe(
     Flag.withDescription(
-      "Explicit Egress Code data directory; runtime state is stored under userdata (equivalent to ECCODE_HOME). Inside a git worktree this defaults to that worktree's own .t3 so dev state stays off the shared home.",
+      "Explicit Egress Code data directory; runtime state is stored under userdata (equivalent to ECCODE_HOME). Inside a git worktree this defaults to that worktree's own .ec so dev state stays off the shared home.",
     ),
     Flag.optional,
     Flag.map(Option.getOrUndefined),
@@ -991,7 +991,7 @@ const devRunnerCli = Command.make("dev-runner", {
   ),
   host: Flag.String("host").pipe(
     Flag.withDescription(
-      "Server host/interface override (forwards to ECCODE_HOST). Ambient ECCODE_HOST is ignored: agent shells inherit it from the T3 server that spawned them.",
+      "Server host/interface override (forwards to ECCODE_HOST). Ambient ECCODE_HOST is ignored: agent shells inherit it from the EC server that spawned them.",
     ),
     Flag.optional,
     Flag.map(Option.getOrUndefined),
@@ -999,7 +999,7 @@ const devRunnerCli = Command.make("dev-runner", {
   port: Flag.Int("port").pipe(
     Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))),
     Flag.withDescription(
-      "Server port override (forwards to ECCODE_PORT). Ambient ECCODE_PORT is ignored: agent shells inherit it from the T3 server that spawned them.",
+      "Server port override (forwards to ECCODE_PORT). Ambient ECCODE_PORT is ignored: agent shells inherit it from the EC server that spawned them.",
     ),
     Flag.optional,
     Flag.map(Option.getOrUndefined),

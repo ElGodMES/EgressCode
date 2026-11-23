@@ -22,6 +22,7 @@ import {
   isUsageLimitAlternateEligible,
   type UsageLimitCircuitBreaker,
 } from "@egresscode/shared/usageLimits";
+import * as DateTime from "effect/DateTime";
 
 import {
   delegatedRoleFromPrompt,
@@ -34,6 +35,37 @@ import type { ProjectionLimitRecoveryCandidate } from "./ProjectionStore.ts";
 const TEAM_ROLE_PATTERN = /^(?:Brief\s*:\s*)?Team\s+([A-Za-z0-9_-]+)\b/i;
 const LEADING_ROLE_HEADER_PATTERN =
   /^(?:Brief\s*:\s*)?(?:\[([A-Za-z0-9_-]+)\]|([A-Za-z0-9_-]+)\s*[:—-])/i;
+const SHORT_BURST_BACKOFF_MS = 45_000;
+const SHORT_BURST_MAX_RESET_WINDOW_MS = 60_000;
+const TRANSIENT_RATE_LIMIT_PATTERN =
+  /\b(?:429|too\s+many\s+requests|rate[\s_-]*limit(?:ed|s)?|requests?\s+per\s+minute|tokens?\s+per\s+minute|overloaded|try\s+again\s+in\s+(?:a\s+few\s+seconds|\d+\s*(?:s|sec|secs|seconds?)))\b/i;
+
+function resolveShortBurstBackoffUntilMs(input: {
+  readonly blockedRun: OrchestrationV2Run;
+  readonly failure: NonNullable<ReturnType<typeof latestRootProviderFailure>>;
+  readonly targetInstanceId: ModelSelection["instanceId"];
+  readonly nowMs: number;
+}): number | undefined {
+  if (input.targetInstanceId === input.blockedRun.modelSelection.instanceId) {
+    return undefined;
+  }
+  const failedAtMs = DateTime.toEpochMillis(
+    input.blockedRun.completedAt ?? input.blockedRun.startedAt ?? input.blockedRun.requestedAt,
+  );
+  const resetMs = input.failure.resetAt != null ? Date.parse(input.failure.resetAt) : Number.NaN;
+  let backoffUntilMs: number | undefined;
+  if (Number.isFinite(resetMs)) {
+    if (resetMs > failedAtMs && resetMs - failedAtMs <= SHORT_BURST_MAX_RESET_WINDOW_MS) {
+      backoffUntilMs = resetMs;
+    }
+  } else if (
+    input.failure.retryable === true ||
+    TRANSIENT_RATE_LIMIT_PATTERN.test(`${input.failure.code ?? ""} ${input.failure.message}`)
+  ) {
+    backoffUntilMs = failedAtMs + SHORT_BURST_BACKOFF_MS;
+  }
+  return backoffUntilMs !== undefined && backoffUntilMs > input.nowMs ? backoffUntilMs : undefined;
+}
 
 const usageLimitBreakers = new WeakMap<object, UsageLimitCircuitBreaker>();
 
@@ -261,7 +293,11 @@ export function resolveSubagentUsageLimitFallback(input: {
   readonly settings: ServerSettings;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly nowMs: number;
-}): { readonly role: AgentRole; readonly selection: ModelSelection } | null {
+}): {
+  readonly role: AgentRole;
+  readonly selection: ModelSelection;
+  readonly backoffUntilMs?: number;
+} | null {
   const { childThread, blockedRun, parentTask } = input;
   if (
     childThread.lineage.relationshipToParent !== "subagent" ||
@@ -284,10 +320,12 @@ export function resolveSubagentUsageLimitFallback(input: {
   ) {
     return null;
   }
+  const failure =
+    blockedRun === undefined ? null : latestRootProviderFailure(blockedRun, input.turnItems);
   if (
     blockedRun === undefined ||
     blockedRun.status !== "failed" ||
-    latestRootProviderFailure(blockedRun, input.turnItems)?.class !== "usage_limit"
+    failure?.class !== "usage_limit"
   ) {
     return null;
   }
@@ -314,5 +352,14 @@ export function resolveSubagentUsageLimitFallback(input: {
     projectId: childThread.projectId,
     nowMs: input.nowMs,
   });
-  return resolved === null ? null : { role: resolved.role, selection: resolved.selection };
+  if (resolved === null) return null;
+  const backoffUntilMs = resolveShortBurstBackoffUntilMs({
+    blockedRun,
+    failure,
+    targetInstanceId: resolved.selection.instanceId,
+    nowMs: input.nowMs,
+  });
+  return backoffUntilMs === undefined
+    ? { role: resolved.role, selection: resolved.selection }
+    : { role: resolved.role, selection: resolved.selection, backoffUntilMs };
 }

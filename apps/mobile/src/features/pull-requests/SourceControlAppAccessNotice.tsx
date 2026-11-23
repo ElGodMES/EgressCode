@@ -55,7 +55,7 @@ export function SourceControlAppAccessNotice(props: {
         accessibilityRole="link"
         onPress={() => void Linking.openURL(appSignIn.installUrl).catch(() => undefined)}
       >
-        <Text className="text-sm font-t3-bold text-foreground">
+        <Text className="text-sm font-ec-bold text-foreground">
           <T>
             Install on <Var>{owner}</Var>
           </T>

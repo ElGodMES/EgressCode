@@ -556,7 +556,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-empty-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-empty-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
 
         yield* pinClock;
@@ -574,7 +574,7 @@ it.effect("ec_lesson_add appends under today's UTC date and a read returns it", 
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-add-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-add-" });
       const realRoot = yield* fs.realPath(workspaceRoot);
       const text = "Always run validate-js after editing Web JS";
 
@@ -624,7 +624,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-dup-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-dup-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
         const text = "Duplicate lesson should stay idempotent";
 
@@ -670,7 +670,7 @@ it.effect("ec_lesson_add validates live caller even on an exact duplicate hit", 
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-dead-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-dead-" });
       const realRoot = yield* fs.realPath(workspaceRoot);
       const text = "Validate caller before updating duplicate lesson";
       const idleShell: OrchestrationV2ThreadShell = {
@@ -719,7 +719,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-near-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-near-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
 
         yield* pinClock;
@@ -798,7 +798,7 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-neg-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-neg-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
 
         const distinctPairs: ReadonlyArray<readonly [string, string]> = [
@@ -844,7 +844,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-legacy-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-legacy-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
         const lessonsPath = path.join(realRoot, ".agents", "lessons.md");
 
@@ -923,7 +923,7 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-bounds-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-bounds-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
         const asReadEntry = ({ id, date, text }: LessonEntry) => ({ id, date, text });
 
@@ -1019,7 +1019,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-race-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-race-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
         const alternateRootForm = `${realRoot.replaceAll("\\", "/")}/`;
 
@@ -1151,8 +1151,8 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const primary = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-lock-a-" });
-        const secondary = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-lock-b-" });
+        const primary = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-lock-a-" });
+        const secondary = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-lock-b-" });
         const realPrimary = yield* fs.realPath(primary);
         const realSecondary = yield* fs.realPath(secondary);
 
@@ -1285,7 +1285,7 @@ it.effect("ec_lesson_search matches case-insensitively and caps at 20 hits", () 
   Effect.scoped(
     Effect.gen(function* () {
       const workspaceRoot = yield* FileSystem.FileSystem.pipe(
-        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "t3-lesson-search-" })),
+        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "ec-lesson-search-" })),
       );
       const realRoot = yield* FileSystem.FileSystem.pipe(
         Effect.flatMap((fs) => fs.realPath(workspaceRoot)),
@@ -1315,9 +1315,9 @@ it.effect("ec_lesson tools reject unknown roots and list allowed paths", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-root-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-root-" });
       const realRoot = yield* fs.realPath(workspaceRoot);
-      const outsider = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-outsider-" });
+      const outsider = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-outsider-" });
       const realOutsider = yield* fs.realPath(outsider);
 
       yield* pinClock;
@@ -1335,11 +1335,11 @@ it.effect("ec_lesson tools accept delegated worktree roots and reject unrelated 
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-team-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-team-" });
       const realRoot = yield* fs.realPath(workspaceRoot);
-      const worktreeRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-wt-" });
+      const worktreeRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-wt-" });
       const realWorktree = yield* fs.realPath(worktreeRoot);
-      const outsider = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-outside-" });
+      const outsider = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-outside-" });
       const realOutsider = yield* fs.realPath(outsider);
 
       const shells = {
@@ -1384,8 +1384,8 @@ it.effect("lessons stay in separate files per allowed workspace root", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-primary-" });
-      const extraRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-extra-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-primary-" });
+      const extraRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-extra-" });
       const realPrimary = yield* fs.realPath(workspaceRoot);
       const realExtra = yield* fs.realPath(extraRoot);
 
@@ -1433,7 +1433,7 @@ it.effect(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-reject-" });
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-reject-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
         const standingRule = "Never commit secrets to the repository";
         yield* fs.writeFileString(path.join(realRoot, "AGENTS.md"), `# Rules\n\n${standingRule}\n`);

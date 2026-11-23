@@ -1,0 +1,4 @@
+interface:
+  display_name: "EC App Testing"
+  short_description: "Test web and desktop in EC's Browser panel"
+  default_prompt: "Use $test-ec-app to verify the affected web or desktop flow through EC's Browser panel."

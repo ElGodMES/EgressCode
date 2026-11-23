@@ -20,12 +20,16 @@ import {
 } from "@egresscode/contracts";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@egresscode/provider-testing/replayWorkspace";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import { ClaudeProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
@@ -46,7 +50,14 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { readTeamScratchpadNotes, teamScratchpadScope } from "../teamScratchpadStore.ts";
+import {
+  listTeamReservations,
+  mutateTeamChecklist,
+  readTeamChecklist,
+  readTeamScratchpadNotes,
+  reserveTeamFiles,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
@@ -1328,5 +1339,1007 @@ it.effect(
         assert.equal(result.model, "gpt-6.2-astra");
         assert.equal(result.summary, "Completed on Codex Astra fallback.");
       }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect(
+  "backs off ~45s outside thread locks on a short-burst rate limit before failing over a mode:wait subagent",
+  () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("subagent-short-burst-backoff");
+      const turns: Array<RecordedTurn> = [];
+      const { layer } = makeHarness("subagent-short-burst-backoff", cwd, turns);
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const parentThreadId = ThreadId.make("thread:short-burst-parent");
+
+        const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(predicate),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-short-burst-parent"),
+          threadId: parentThreadId,
+          projectId: ProjectId.make("project:short-burst"),
+          title: "Team Lead",
+          modelSelection: { instanceId: codexInstanceId, model: "gpt-6.2-sol" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("configure-short-burst-parent"),
+          threadId: parentThreadId,
+          agentRoles: teamRoles,
+          agentRoleAssignments: sharedAssignments,
+        });
+        const parentRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.threadId === parentThreadId &&
+            event.payload.status === "running",
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start-short-burst-parent"),
+          threadId: parentThreadId,
+          messageId: MessageId.make("message:start-short-burst-parent"),
+          text: "Coordinate implementation.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(parentRunning);
+
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:short-burst"),
+          requestNamespace: "provider-session:short-burst",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "provider-session:short-burst",
+            providerInstanceId: codexInstanceId,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        const childCreated = yield* watch(
+          (event) => event.type === "thread.created" && event.threadId !== parentThreadId,
+        );
+        const childRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.threadId !== parentThreadId &&
+            event.payload.status === "running",
+        );
+        const waitFiber = yield* service
+          .delegateTask(scope, {
+            task: "Implement feature with short-burst backoff.",
+            role: "implementation",
+            target: { providerInstanceId: codexInstanceId, model: "gpt-6.2-sol" },
+            mode: "wait",
+            clientRequestId: "short-burst-wait-task",
+          })
+          .pipe(Effect.forkScoped);
+
+        yield* Fiber.join(childCreated);
+        yield* worker.drain();
+        yield* Fiber.join(childRunning);
+
+        const parentBefore = yield* orchestrator.getThreadProjection(parentThreadId);
+        const task = parentBefore.subagents[0]!;
+        const childThreadId = task.childThreadId!;
+        const primaryTurn = turns.find((entry) => entry.turn.threadId === childThreadId)!;
+        const primaryProviderTurn = (yield* orchestrator.getThreadProjection(childThreadId))
+          .providerTurns[0]!;
+
+        const primaryFailed = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === primaryTurn.turn.runId &&
+            event.payload.status === "failed",
+        );
+        const now = yield* DateTime.now;
+        yield* Queue.offerAll(primaryTurn.events, [
+          {
+            type: "provider_turn.updated",
+            driver: codexDriver,
+            providerTurn: { ...primaryProviderTurn, status: "failed", completedAt: now },
+          },
+          {
+            type: "turn.terminal",
+            driver: codexDriver,
+            providerThreadId: primaryProviderTurn.providerThreadId,
+            providerTurnId: primaryProviderTurn.id,
+            runOrdinal: primaryTurn.turn.runOrdinal,
+            failureItemOrdinal: PositiveInt.make(1),
+            status: "failed",
+            failure: {
+              class: "usage_limit",
+              message: "HTTP 429 rate limit exceeded; too many requests.",
+              code: "429",
+              retryable: true,
+              resetAt: null,
+            },
+            threadDisposition: "reusable",
+          },
+        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>);
+        yield* Fiber.join(primaryFailed);
+        yield* worker.drain();
+
+        // Must NOT have failed over to Claude yet during the ~45s short-burst backoff window.
+        assert.isUndefined(
+          turns.find(
+            (entry) =>
+              entry.turn.threadId === childThreadId && entry.instanceId === claudeInstanceId,
+          ),
+        );
+        // task_status must remain running (never failed) while backing off.
+        const backoffStatus = yield* service.taskStatus(scope, task.id);
+        assert.equal(backoffStatus.status, "running");
+        assert.equal(backoffStatus.workState, "working");
+
+        // Thread locks must NOT be held during backoff: concurrent dispatches on parent & child complete immediately.
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("parent-unlocked-during-backoff"),
+          threadId: parentThreadId,
+          title: "Team Lead (Unlocked)",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("child-unlocked-during-backoff"),
+          threadId: childThreadId,
+          title: "Coder (Unlocked)",
+        });
+
+        // Attempting to resume the task while it is backing off must be rejected as still active.
+        const resumeDuringBackoff = yield* Effect.result(
+          service.delegateTask(scope, {
+            task: "Premature resume during backoff.",
+            resumeFromTaskId: task.id,
+            role: "implementation",
+            target: { providerInstanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+            mode: "async",
+            clientRequestId: "premature-resume-during-backoff",
+          }),
+        );
+        assert.isTrue(Result.isFailure(resumeDuringBackoff));
+
+        // 30 seconds in: still waiting out the 45s burst backoff.
+        yield* TestClock.adjust("30 seconds");
+        yield* worker.drain();
+        assert.isUndefined(
+          turns.find(
+            (entry) =>
+              entry.turn.threadId === childThreadId && entry.instanceId === claudeInstanceId,
+          ),
+        );
+        assert.equal((yield* service.taskStatus(scope, task.id)).status, "running");
+
+        // Remaining 15 seconds elapses -> failover dispatches to Claude.
+        const fallbackRunCreated = yield* watch(
+          (event) =>
+            event.type === "run.created" &&
+            event.threadId === childThreadId &&
+            event.providerInstanceId === claudeInstanceId,
+        );
+        const fallbackRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.threadId === childThreadId &&
+            event.providerInstanceId === claudeInstanceId &&
+            event.payload.status === "running",
+        );
+        yield* TestClock.adjust("15 seconds");
+        yield* Fiber.join(fallbackRunCreated);
+        yield* worker.drain();
+        yield* Fiber.join(fallbackRunning);
+
+        const fallbackTurn = turns.find(
+          (entry) => entry.turn.threadId === childThreadId && entry.instanceId === claudeInstanceId,
+        )!;
+        const childAfterFailover = yield* orchestrator.getThreadProjection(childThreadId);
+        const fallbackProviderTurn = childAfterFailover.providerTurns.find(
+          (candidate) => candidate.runAttemptId === fallbackTurn.turn.attemptId,
+        )!;
+        const fallbackWaiting = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === fallbackTurn.turn.runId &&
+            event.payload.status === "waiting",
+        );
+        const taskFinalized = yield* watch(
+          (event) =>
+            event.type === "subagent.updated" &&
+            event.threadId === parentThreadId &&
+            event.payload.id === task.id &&
+            event.payload.result !== null,
+        );
+        const doneAt = yield* DateTime.now;
+        yield* Queue.offerAll(fallbackTurn.events, [
+          {
+            type: "turn_item.updated",
+            driver: claudeDriver,
+            turnItem: {
+              id: TurnItemId.make("item:short-burst-fallback-answer"),
+              threadId: childThreadId,
+              runId: fallbackTurn.turn.runId,
+              nodeId: fallbackTurn.turn.rootNodeId,
+              providerThreadId: fallbackProviderTurn.providerThreadId,
+              providerTurnId: fallbackProviderTurn.id,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: PositiveInt.make(1),
+              status: "completed",
+              title: null,
+              startedAt: doneAt,
+              completedAt: doneAt,
+              updatedAt: doneAt,
+              type: "assistant_message",
+              messageId: MessageId.make("message:short-burst-fallback-answer"),
+              text: "Recovered after 45s backoff.",
+              streaming: false,
+            },
+          },
+          {
+            type: "provider_turn.updated",
+            driver: claudeDriver,
+            providerTurn: { ...fallbackProviderTurn, status: "completed", completedAt: doneAt },
+          },
+          {
+            type: "turn.terminal",
+            driver: claudeDriver,
+            providerThreadId: fallbackProviderTurn.providerThreadId,
+            providerTurnId: fallbackProviderTurn.id,
+            runOrdinal: fallbackTurn.turn.runOrdinal,
+            status: "completed",
+            failure: null,
+            threadDisposition: "reusable",
+          },
+        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>);
+        yield* Fiber.join(fallbackWaiting);
+        yield* worker.drain();
+        yield* Fiber.join(taskFinalized);
+        yield* worker.drain();
+
+        const waitResult = yield* Fiber.join(waitFiber);
+        assert.equal(waitResult.taskId, task.id);
+        assert.equal(waitResult.status, "completed");
+        assert.equal(waitResult.providerInstanceId, claudeInstanceId);
+        assert.equal(waitResult.summary, "Recovered after 45s backoff.");
+
+        const finalParent = yield* orchestrator.getThreadProjection(parentThreadId);
+        assert.equal(
+          finalParent.subagents.filter((entry) => entry.childThreadId === childThreadId).length,
+          1,
+        );
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect(
+  "deduplicates subagent nodes on usage-limit auto-resume and prevents parent/child task_status split-brain",
+  () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("subagent-dedup-autoresume");
+      const turns: Array<RecordedTurn> = [];
+      const { layer, sweeps } = makeHarness("subagent-dedup-autoresume", cwd, turns);
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const sweep = Effect.andThen(
+          Effect.suspend(() => sweeps.get("usage-limit-recovery")!),
+          worker.drain(),
+        );
+        const parentThreadId = ThreadId.make("thread:dedup-autoresume-parent");
+
+        const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(predicate),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-dedup-parent"),
+          threadId: parentThreadId,
+          projectId: ProjectId.make("project:dedup-autoresume"),
+          title: "Parent Lead",
+          modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const parentRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.threadId === parentThreadId &&
+            event.payload.status === "running",
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start-dedup-parent"),
+          threadId: parentThreadId,
+          messageId: MessageId.make("message:start-dedup-parent"),
+          text: "Run an async subagent.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(parentRunning);
+
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:dedup-autoresume"),
+          requestNamespace: "provider-session:dedup-autoresume",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "provider-session:dedup-autoresume",
+            providerInstanceId: claudeInstanceId,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        const childRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.threadId !== parentThreadId &&
+            event.payload.status === "running",
+        );
+        const launched = yield* service.delegateTask(scope, {
+          task: "Audit module.",
+          target: { providerInstanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+          mode: "async",
+          clientRequestId: "dedup-autoresume-task",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(childRunning);
+
+        const childThreadId = launched.childThreadId!;
+        const primaryTurn = turns.find((entry) => entry.turn.threadId === childThreadId)!;
+        const primaryProviderTurn = (yield* orchestrator.getThreadProjection(childThreadId))
+          .providerTurns[0]!;
+        const failedFinalized = yield* watch(
+          (event) =>
+            event.type === "subagent.updated" &&
+            event.threadId === parentThreadId &&
+            event.payload.id === launched.taskId &&
+            event.payload.status === "failed" &&
+            event.payload.result !== null,
+        );
+        const now = yield* DateTime.now;
+        yield* Queue.offerAll(primaryTurn.events, [
+          {
+            type: "provider_turn.updated",
+            driver: claudeDriver,
+            providerTurn: { ...primaryProviderTurn, status: "failed", completedAt: now },
+          },
+          {
+            type: "turn.terminal",
+            driver: claudeDriver,
+            providerThreadId: primaryProviderTurn.providerThreadId,
+            providerTurnId: primaryProviderTurn.id,
+            runOrdinal: primaryTurn.turn.runOrdinal,
+            failureItemOrdinal: PositiveInt.make(1),
+            status: "failed",
+            failure: {
+              class: "usage_limit",
+              message: "Claude usage limit reached.",
+              code: null,
+              retryable: null,
+              resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 2 })),
+            },
+            threadDisposition: "reusable",
+          },
+        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>);
+        yield* Fiber.join(failedFinalized);
+        yield* worker.drain();
+        // Arm auto-resume.
+        yield* sweep;
+
+        // Advance to resetAt so UsageLimitRecoveryWorker dispatches usageLimitContinuationOfRunId.
+        const resumedRunCreated = yield* watch(
+          (event) => event.type === "run.created" && event.threadId === childThreadId,
+        );
+        const resumedRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.threadId === childThreadId &&
+            event.payload.status === "running",
+        );
+        yield* TestClock.adjust("2 minutes");
+        yield* sweep;
+        yield* Fiber.join(resumedRunCreated);
+        yield* worker.drain();
+        yield* Fiber.join(resumedRunning);
+
+        // Must reuse the single subagent node & turn item (zero duplicates!).
+        const parentMid = yield* orchestrator.getThreadProjection(parentThreadId);
+        const matchingSubagents = parentMid.subagents.filter(
+          (entry) => entry.childThreadId === childThreadId,
+        );
+        assert.equal(matchingSubagents.length, 1);
+        assert.equal(matchingSubagents[0]?.id, launched.taskId);
+        assert.isNull(matchingSubagents[0]?.result);
+        assert.equal(matchingSubagents[0]?.status, "running");
+        assert.equal(
+          parentMid.turnItems.filter(
+            (item) => item.type === "subagent" && item.childThreadId === childThreadId,
+          ).length,
+          1,
+        );
+
+        const childMid = yield* orchestrator.getThreadProjection(childThreadId);
+        const resumedRun = childMid.runs.find(
+          (run) => run.usageLimitContinuationOfRunId === primaryTurn.turn.runId,
+        );
+        assert.equal(resumedRun?.delegatedTaskId, launched.taskId);
+
+        // task_status must report running/working (never failed) while recovery is active.
+        const midStatus = yield* service.taskStatus(scope, launched.taskId);
+        assert.equal(midStatus.status, "running");
+        assert.equal(midStatus.workState, "working");
+
+        // Completing the resumed run settles the single task cleanly.
+        const resumedTurn = turns.findLast((entry) => entry.turn.threadId === childThreadId)!;
+        const resumedProviderTurn = childMid.providerTurns.find(
+          (candidate) => candidate.runAttemptId === resumedTurn.turn.attemptId,
+        )!;
+        const resumedWaiting = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === resumedTurn.turn.runId &&
+            event.payload.status === "waiting",
+        );
+        const resumedFinalized = yield* watch(
+          (event) =>
+            event.type === "subagent.updated" &&
+            event.threadId === parentThreadId &&
+            event.payload.id === launched.taskId &&
+            event.payload.result !== null,
+        );
+        const completedAt = yield* DateTime.now;
+        yield* Queue.offerAll(resumedTurn.events, [
+          {
+            type: "turn_item.updated",
+            driver: claudeDriver,
+            turnItem: {
+              id: TurnItemId.make("item:dedup-resumed-answer"),
+              threadId: childThreadId,
+              runId: resumedTurn.turn.runId,
+              nodeId: resumedTurn.turn.rootNodeId,
+              providerThreadId: resumedProviderTurn.providerThreadId,
+              providerTurnId: resumedProviderTurn.id,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: PositiveInt.make(1),
+              status: "completed",
+              title: null,
+              startedAt: completedAt,
+              completedAt,
+              updatedAt: completedAt,
+              type: "assistant_message",
+              messageId: MessageId.make("message:dedup-resumed-answer"),
+              text: "Audit completed after auto-resume.",
+              streaming: false,
+            },
+          },
+          {
+            type: "provider_turn.updated",
+            driver: claudeDriver,
+            providerTurn: { ...resumedProviderTurn, status: "completed", completedAt },
+          },
+          {
+            type: "turn.terminal",
+            driver: claudeDriver,
+            providerThreadId: resumedProviderTurn.providerThreadId,
+            providerTurnId: resumedProviderTurn.id,
+            runOrdinal: resumedTurn.turn.runOrdinal,
+            status: "completed",
+            failure: null,
+            threadDisposition: "reusable",
+          },
+        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>);
+        yield* Fiber.join(resumedWaiting);
+        yield* worker.drain();
+        yield* Fiber.join(resumedFinalized);
+        yield* worker.drain();
+
+        const finalStatus = yield* service.taskStatus(scope, launched.taskId);
+        assert.equal(finalStatus.status, "completed");
+        assert.equal(finalStatus.summary, "Audit completed after auto-resume.");
+        const parentFinal = yield* orchestrator.getThreadProjection(parentThreadId);
+        assert.equal(
+          parentFinal.subagents.filter((entry) => entry.childThreadId === childThreadId).length,
+          1,
+        );
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect(
+  "serializes concurrent resumeFromTaskId requests with distinct commandIds and rolls back uncommitted reservations on failure",
+  () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("subagent-concurrent-resume");
+      const turns: Array<RecordedTurn> = [];
+      const { layer } = makeHarness("subagent-concurrent-resume", cwd, turns);
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const parentThreadId = ThreadId.make("thread:concurrent-resume-parent");
+
+        const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(predicate),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-concurrent-resume-parent"),
+          threadId: parentThreadId,
+          projectId: ProjectId.make("project:concurrent-resume"),
+          title: "Parent Lead",
+          modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const parentRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.threadId === parentThreadId &&
+            event.payload.status === "running",
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start-concurrent-resume-parent"),
+          threadId: parentThreadId,
+          messageId: MessageId.make("message:start-concurrent-resume-parent"),
+          text: "Coordinate task resume.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(parentRunning);
+
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:concurrent-resume"),
+          requestNamespace: "provider-session:concurrent-resume",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "provider-session:concurrent-resume",
+            providerInstanceId: claudeInstanceId,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        const teamScope = yield* teamScratchpadScope(parentThreadId);
+        const checklist = yield* mutateTeamChecklist(teamScope, {
+          action: "add",
+          text: "Complete slice work",
+        });
+        const checklistItemId = checklist.items[0]!.id;
+
+        const firstRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.threadId !== parentThreadId &&
+            event.payload.status === "running",
+        );
+        const firstTask = yield* service.delegateTask(scope, {
+          task: "Initial attempt.",
+          target: { providerInstanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+          mode: "async",
+          checklistItemId,
+          clientRequestId: "initial-task-for-resume",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(firstRunning);
+
+        const firstChildThreadId = firstTask.childThreadId!;
+        yield* reserveTeamFiles(teamScope, {
+          ownerThreadId: firstChildThreadId,
+          checklistItemId,
+          root: cwd,
+          files: ["apps/server/src/example.ts"],
+        });
+
+        const firstTurn = turns.find((entry) => entry.turn.threadId === firstChildThreadId)!;
+        const firstProviderTurn = (yield* orchestrator.getThreadProjection(firstChildThreadId))
+          .providerTurns[0]!;
+        const firstFinalized = yield* watch(
+          (event) =>
+            event.type === "subagent.updated" &&
+            event.threadId === parentThreadId &&
+            event.payload.id === firstTask.taskId &&
+            event.payload.result !== null,
+        );
+        const now = yield* DateTime.now;
+        yield* Queue.offerAll(firstTurn.events, [
+          {
+            type: "provider_turn.updated",
+            driver: claudeDriver,
+            providerTurn: { ...firstProviderTurn, status: "failed", completedAt: now },
+          },
+          {
+            type: "turn.terminal",
+            driver: claudeDriver,
+            providerThreadId: firstProviderTurn.providerThreadId,
+            providerTurnId: firstProviderTurn.id,
+            runOrdinal: firstTurn.turn.runOrdinal,
+            failureItemOrdinal: PositiveInt.make(1),
+            status: "failed",
+            failure: {
+              class: "provider_error",
+              message: "Worker crashed unexpectedly.",
+              code: "crash",
+              retryable: false,
+              resetAt: null,
+            },
+            threadDisposition: "reusable",
+          },
+        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>);
+        yield* Fiber.join(firstFinalized);
+        yield* worker.drain();
+
+        // Direct orchestrator-level concurrent dispatch with distinct commandIds must admit at most one resume.
+        const parentProjection = yield* orchestrator.getThreadProjection(parentThreadId);
+        const parentRun = parentProjection.runs[0]!;
+        const [directA, directB] = yield* Effect.all(
+          [
+            Effect.result(
+              orchestrator.dispatch({
+                type: "delegated_task.request",
+                commandId: CommandId.make("direct-resume-a"),
+                parentThreadId,
+                parentRunId: parentRun.id,
+                parentNodeId: parentRun.rootNodeId!,
+                task: "Resume A",
+                modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                resumedFromTaskId: firstTask.taskId,
+                createdBy: "agent",
+                creationSource: "mcp",
+              }),
+            ),
+            Effect.result(
+              orchestrator.dispatch({
+                type: "delegated_task.request",
+                commandId: CommandId.make("direct-resume-b"),
+                parentThreadId,
+                parentRunId: parentRun.id,
+                parentNodeId: parentRun.rootNodeId!,
+                task: "Resume B",
+                modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                resumedFromTaskId: firstTask.taskId,
+                createdBy: "agent",
+                creationSource: "mcp",
+              }),
+            ),
+          ],
+          { concurrency: "unbounded" },
+        );
+        const directResults = [directA, directB];
+        assert.equal(directResults.filter(Result.isSuccess).length, 1);
+        assert.equal(directResults.filter(Result.isFailure).length, 1);
+
+        const afterConcurrent = yield* orchestrator.getThreadProjection(parentThreadId);
+        assert.equal(
+          afterConcurrent.subagents.filter((entry) => entry.resumedFromTaskId === firstTask.taskId)
+            .length,
+          1,
+        );
+
+        // Failed MCP resume attempt must roll back uncommitted team checklist claim & reservations.
+        const checklistBefore = yield* readTeamChecklist(teamScope);
+        assert.isDefined(checklistBefore.items.find((item) => item.id === checklistItemId));
+        const failedMcpResume = yield* Effect.result(
+          service.delegateTask(scope, {
+            task: "Duplicate MCP resume after orchestrator already resumed.",
+            resumeFromTaskId: firstTask.taskId,
+            target: { providerInstanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+            mode: "async",
+            clientRequestId: "duplicate-mcp-resume-after-direct",
+          }),
+        );
+        assert.isTrue(Result.isFailure(failedMcpResume));
+        const reservationsAfterRollback = yield* listTeamReservations(teamScope);
+        assert.deepEqual(
+          reservationsAfterRollback.filter((entry) => entry.ownerThreadId !== firstChildThreadId),
+          [],
+        );
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect(
+  "reschedules and keeps cancellable when a subagent failover backoff wakes early and re-defers",
+  () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("subagent-backoff-redeferral");
+      const turns: Array<RecordedTurn> = [];
+      const { layer } = makeHarness("subagent-backoff-redeferral", cwd, turns);
+
+      // Wrap TestClock so the first two 45s backoff sleeps wake 5s early, deterministically
+      // triggering re-deferral on the same (childThreadId, runId) backoff key.
+      let earlyWakesRemaining = 2;
+      const baseClock = yield* Clock.Clock;
+      const earlyWakeClock: Clock.Clock = {
+        ...baseClock,
+        sleep: (duration) => {
+          if (earlyWakesRemaining > 0 && Duration.toMillis(duration) === 45_000) {
+            earlyWakesRemaining -= 1;
+            return baseClock.sleep(Duration.millis(40_000));
+          }
+          return baseClock.sleep(duration);
+        },
+      };
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const parentThreadId = ThreadId.make("thread:redefer-parent");
+
+        const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(predicate),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-redefer-parent"),
+          threadId: parentThreadId,
+          projectId: ProjectId.make("project:redefer"),
+          title: "Team Lead",
+          modelSelection: { instanceId: codexInstanceId, model: "gpt-6.2-sol" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("configure-redefer-parent"),
+          threadId: parentThreadId,
+          agentRoles: teamRoles,
+          agentRoleAssignments: sharedAssignments,
+        });
+        const parentRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.threadId === parentThreadId &&
+            event.payload.status === "running",
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start-redefer-parent"),
+          threadId: parentThreadId,
+          messageId: MessageId.make("message:start-redefer-parent"),
+          text: "Coordinate re-deferral.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(parentRunning);
+
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:redefer"),
+          requestNamespace: "provider-session:redefer",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "provider-session:redefer",
+            providerInstanceId: codexInstanceId,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        // Early wake re-defers for the remaining 5s, then completes failover at 45s.
+        const child1Running = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.threadId !== parentThreadId &&
+            event.payload.status === "running",
+        );
+        const task1 = yield* service.delegateTask(scope, {
+          task: "Implement feature with early-wake re-deferral.",
+          role: "implementation",
+          target: { providerInstanceId: codexInstanceId, model: "gpt-6.2-sol" },
+          mode: "async",
+          clientRequestId: "req-redefer-1",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(child1Running);
+
+        const child1Id = task1.childThreadId!;
+        const primaryTurn1 = turns.find((entry) => entry.turn.threadId === child1Id)!;
+        const primaryProviderTurn1 = (yield* orchestrator.getThreadProjection(child1Id))
+          .providerTurns[0]!;
+        const primary1Failed = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === primaryTurn1.turn.runId &&
+            event.payload.status === "failed",
+        );
+        const now1 = yield* DateTime.now;
+        yield* Queue.offerAll(primaryTurn1.events, [
+          {
+            type: "provider_turn.updated",
+            driver: codexDriver,
+            providerTurn: { ...primaryProviderTurn1, status: "failed", completedAt: now1 },
+          },
+          {
+            type: "turn.terminal",
+            driver: codexDriver,
+            providerThreadId: primaryProviderTurn1.providerThreadId,
+            providerTurnId: primaryProviderTurn1.id,
+            runOrdinal: primaryTurn1.turn.runOrdinal,
+            failureItemOrdinal: PositiveInt.make(1),
+            status: "failed",
+            failure: {
+              class: "usage_limit",
+              message: "HTTP 429 rate limit exceeded; too many requests.",
+              code: "429",
+              retryable: true,
+              resetAt: null,
+            },
+            threadDisposition: "reusable",
+          },
+        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>);
+        yield* Fiber.join(primary1Failed);
+        yield* worker.drain();
+
+        // At 40s: fiber wakes 5s early, sees backoffUntilMs > nowMs, and must re-defer for 5s.
+        yield* TestClock.adjust("40 seconds");
+        yield* worker.drain();
+        assert.isUndefined(
+          turns.find(
+            (entry) => entry.turn.threadId === child1Id && entry.instanceId === claudeInstanceId,
+          ),
+        );
+        assert.equal((yield* service.taskStatus(scope, task1.taskId)).status, "running");
+
+        // At 45s: re-deferred sleep elapses and failover dispatches to Claude.
+        const fallback1Created = yield* watch(
+          (event) =>
+            event.type === "run.created" &&
+            event.threadId === child1Id &&
+            event.providerInstanceId === claudeInstanceId,
+        );
+        yield* TestClock.adjust("5 seconds");
+        yield* worker.drain();
+        assert.isDefined(
+          turns.find(
+            (entry) => entry.turn.threadId === child1Id && entry.instanceId === claudeInstanceId,
+          ),
+        );
+        yield* Fiber.join(fallback1Created);
+
+        // Re-deferred backoff remains tracked and cancellable via cancelTask.
+        const child2Running = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.threadId !== parentThreadId &&
+            event.threadId !== child1Id &&
+            event.payload.status === "running",
+        );
+        const task2 = yield* service.delegateTask(scope, {
+          task: "Implement feature then cancel during re-deferred backoff.",
+          role: "implementation",
+          target: { providerInstanceId: codexInstanceId, model: "gpt-6.2-sol" },
+          mode: "async",
+          clientRequestId: "req-redefer-2",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(child2Running);
+
+        const child2Id = task2.childThreadId!;
+        const primaryTurn2 = turns.find((entry) => entry.turn.threadId === child2Id)!;
+        const primaryProviderTurn2 = (yield* orchestrator.getThreadProjection(child2Id))
+          .providerTurns[0]!;
+        const primary2Failed = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === primaryTurn2.turn.runId &&
+            event.payload.status === "failed",
+        );
+        const now2 = yield* DateTime.now;
+        yield* Queue.offerAll(primaryTurn2.events, [
+          {
+            type: "provider_turn.updated",
+            driver: codexDriver,
+            providerTurn: { ...primaryProviderTurn2, status: "failed", completedAt: now2 },
+          },
+          {
+            type: "turn.terminal",
+            driver: codexDriver,
+            providerThreadId: primaryProviderTurn2.providerThreadId,
+            providerTurnId: primaryProviderTurn2.id,
+            runOrdinal: primaryTurn2.turn.runOrdinal,
+            failureItemOrdinal: PositiveInt.make(1),
+            status: "failed",
+            failure: {
+              class: "usage_limit",
+              message: "HTTP 429 rate limit exceeded; too many requests.",
+              code: "429",
+              retryable: true,
+              resetAt: null,
+            },
+            threadDisposition: "reusable",
+          },
+        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>);
+        yield* Fiber.join(primary2Failed);
+        yield* worker.drain();
+
+        // Wake early at 40s so task 2 enters its re-deferred 5s backoff window.
+        yield* TestClock.adjust("40 seconds");
+        yield* worker.drain();
+        assert.isUndefined(
+          turns.find(
+            (entry) => entry.turn.threadId === child2Id && entry.instanceId === claudeInstanceId,
+          ),
+        );
+
+        // Cancel during the re-deferred window and verify no failover ever fires afterward.
+        yield* service.cancelTask(scope, { taskId: task2.taskId, reason: "Cancel during redefer" });
+        yield* TestClock.adjust("15 seconds");
+        yield* worker.drain();
+        assert.isUndefined(
+          turns.find(
+            (entry) => entry.turn.threadId === child2Id && entry.instanceId === claudeInstanceId,
+          ),
+        );
+      }).pipe(Effect.provide(layer), Effect.provideService(Clock.Clock, earlyWakeClock));
     }),
 );

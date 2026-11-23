@@ -16,7 +16,7 @@ vi.mock("node:os", async (importOriginal) => {
     ...actual,
     networkInterfaces: () => ({
       ...actual.networkInterfaces(),
-      "t3-test": [
+      "ec-test": [
         {
           address: OWN_PUBLIC_IPV4,
           netmask: "255.255.255.0",

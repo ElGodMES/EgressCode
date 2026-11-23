@@ -6,7 +6,7 @@
   <name>Egress Code</name>
   <summary>Desktop GUI for coding agents</summary>
   <developer id="com.egresscode">
-    <name>T3 Tools Inc.</name>
+    <name>Egress Code</name>
   </developer>
   <description>
     <p>
@@ -18,10 +18,10 @@
       Connect from desktop, web, or mobile to continue working remotely.
     </p>
   </description>
-  <launchable type="desktop-id">t3code.desktop</launchable>
-  <icon type="stock">t3code</icon>
+  <launchable type="desktop-id">eccode.desktop</launchable>
+  <icon type="stock">eccode</icon>
   <provides>
-    <binary>t3code</binary>
+    <binary>eccode</binary>
   </provides>
   <categories>
     <category>Development</category>

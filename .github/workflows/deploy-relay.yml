@@ -1,4 +1,4 @@
-name: Deploy T3 Connect relay
+name: Deploy EC Connect relay
 
 on:
   push:
@@ -80,7 +80,7 @@ jobs:
           CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
           APNS_PRIVATE_KEY: ${{ secrets.APNS_PRIVATE_KEY }}
           FCM_SERVICE_ACCOUNT: ${{ secrets.FCM_SERVICE_ACCOUNT }}
-          T3CHAT_LINK_SECRET: ${{ secrets.T3CHAT_LINK_SECRET }}
+          ECCHAT_LINK_SECRET: ${{ secrets.ECCHAT_LINK_SECRET }}
 
       - name: Publish relay deploy commit status
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
