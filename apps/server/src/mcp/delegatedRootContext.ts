@@ -1,4 +1,4 @@
-import { OrchestratorMcpDelegateTaskInput } from "@egresscode/contracts";
+import { OrchestratorMcpDelegateTaskInput, type OrchestrationV2Run } from "@egresscode/contracts";
 import {
   isAbsolutePath,
   isWindowsAbsolutePath,
@@ -1043,16 +1043,63 @@ function findAllowedRootMentionIndex(task: string, root: string): number | undef
   return match === null ? undefined : match.index + match[0].length - match[1]!.length;
 }
 
+/**
+ * The workspace root a thread bound at launch (`workspacePreparation.type: "root"`). The
+ * earliest bound run wins; `undefined` means no run carries a root binding, and `null` means
+ * the earliest bound run's root is unusable (relative or missing), which stops lineage walks.
+ */
+export function boundRunWorkspaceRoot(
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "ordinal" | "workspacePreparation">>,
+): string | null | undefined {
+  let bound: { ordinal: number; root: string | null } | null = null;
+  for (const run of runs) {
+    const prep = run.workspacePreparation;
+    if (prep === undefined || prep.type !== "root") continue;
+    if (bound === null || run.ordinal < bound.ordinal) {
+      const root = prep.root?.trim();
+      bound = {
+        ordinal: run.ordinal,
+        root: root !== undefined && root.length > 0 && isAbsolutePath(root) ? root : null,
+      };
+    }
+  }
+  return bound === null ? undefined : bound.root;
+}
+
 export function resolveWorkspaceTargetRoot(input: {
   readonly task: string;
   readonly worktreeRoot?: string | null | undefined;
+  readonly boundRoot?: string | null | undefined;
+  readonly pinnedRoot?: string | null | undefined;
   readonly projectRoot?: string | null | undefined;
   readonly additionalRoots?: ReadonlyArray<string> | undefined;
+  readonly homeRoot?: string | null | undefined;
+  readonly allowHomeFallback?: boolean | undefined;
 }): string | undefined {
+  // A pinned active worktree checkout is authoritative; task text cannot retarget it.
+  const pinned = input.pinnedRoot?.trim();
+  if (pinned !== undefined && pinned.length > 0 && isAbsolutePath(pinned)) {
+    return pinned;
+  }
+
   const worktreeRoot = input.worktreeRoot?.trim();
+  const boundRoot = input.boundRoot?.trim();
   const projectRoot = input.projectRoot?.trim();
-  const defaultRoot = worktreeRoot || projectRoot;
+  const trimmedHome = input.homeRoot?.trim();
+  const validHomeRoot =
+    trimmedHome !== undefined && trimmedHome.length > 0 && isAbsolutePath(trimmedHome)
+      ? trimmedHome
+      : undefined;
+  const normalizedHomeKey =
+    validHomeRoot !== undefined ? normalizeProjectPathForComparison(validHomeRoot) : undefined;
+  const attachedDefault = worktreeRoot || boundRoot || projectRoot;
+  const defaultRoot =
+    attachedDefault || (input.allowHomeFallback !== false ? validHomeRoot : undefined);
   if (!defaultRoot) return undefined;
+
+  const blockHomeOverride =
+    normalizedHomeKey !== undefined &&
+    normalizeProjectPathForComparison(defaultRoot) !== normalizedHomeKey;
 
   const seen = new Set<string>();
   let bestRoot = defaultRoot;
@@ -1062,6 +1109,7 @@ export function resolveWorkspaceTargetRoot(input: {
     const root = candidate?.trim();
     if (!root || !isAbsolutePath(root)) continue;
     const key = normalizeProjectPathForComparison(root);
+    if (blockHomeOverride && key === normalizedHomeKey) continue;
     if (seen.has(key)) continue;
     seen.add(key);
     const index = findAllowedRootMentionIndex(input.task, root);

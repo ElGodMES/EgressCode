@@ -2792,6 +2792,204 @@ describe("OrchestratorMcpService provider resolution", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect(
+    "defers new worktree delegate context, resolves shared and review delegates to the bound run root, and guards the home fallback boundary",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const boundRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-delegate-bound-" });
+          yield* fs.writeFileString(
+            path.join(boundRoot, "AGENTS.md"),
+            "# Bound Workspace Instructions\nStay in the bound checkout.\n",
+          );
+          const homeRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-delegate-home-" });
+          yield* fs.writeFileString(
+            path.join(homeRoot, "AGENTS.md"),
+            "# Home Fallback Instructions\nFallback only when detached.\n",
+          );
+          const projectRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-delegate-proj-" });
+          const worktreeSha = "cccccccccccccccccccccccccccccccccccccccc";
+          const boundRun = {
+            ...parentProjection([]).runs[0]!,
+            workspacePreparation: { type: "root" as const, root: boundRoot },
+          };
+          const detachedRef = yield* Ref.make(false);
+
+          const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+          const recordedTasks = yield* Ref.make<
+            ReadonlyArray<{
+              readonly id: NodeId;
+              readonly threadId: ThreadId;
+              readonly origin: "app_owned";
+              readonly childThreadId: ThreadId;
+              readonly providerInstanceId: ProviderInstanceId;
+              readonly driver: string;
+              readonly model: string;
+              readonly prompt: string;
+              readonly status: string;
+              readonly result: string | null;
+            }>
+          >([]);
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.succeed(HostProcess.HomeDirectory, homeRoot),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              getThreadRecords: (threadId) =>
+                Ref.get(recordedTasks).pipe(
+                  Effect.map((tasks) =>
+                    threadId === parentThreadId ? parentProjection(tasks) : childProjection,
+                  ),
+                ),
+              getProjectThreadRecords: ({ threadId: requestedThreadId }) =>
+                Ref.get(detachedRef).pipe(
+                  Effect.map((detached) =>
+                    requestedThreadId === parentThreadId
+                      ? ({
+                          ...parentProjection([]),
+                          runs: detached ? [] : [boundRun],
+                        } as never)
+                      : ({ ...childProjection, runs: [] } as never),
+                  ),
+                ),
+              getThreadShell: () => Effect.succeed(null),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  yield* Ref.update(dispatched, (prev) => [...prev, command]);
+                  if (command.type === "delegated_task.request") {
+                    const current = yield* Ref.get(recordedTasks);
+                    const createdTask = {
+                      id: NodeId.make(`node:bound-${current.length + 1}`),
+                      threadId: parentThreadId,
+                      origin: "app_owned" as const,
+                      childThreadId,
+                      providerInstanceId: codexInstanceId,
+                      driver: "codex",
+                      model: "gpt-5.4",
+                      prompt: command.task,
+                      status: "completed",
+                      result: "ok",
+                    };
+                    yield* Ref.set(recordedTasks, [...current, createdTask]);
+                    return {
+                      sequence: current.length + 1,
+                      storedEvents: [{ event: { type: "subagent.updated", payload: createdTask } }],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              additionalWorkspaceRoots: [homeRoot],
+              agentRoleAssignments: {
+                coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                reviewer: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              },
+            }),
+            providerRegistryLayer([
+              providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                model: "gpt-5.4",
+              }),
+            ]),
+            adapterRegistryLayer([codexInstanceId]),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (requestedId) =>
+                Ref.get(detachedRef).pipe(
+                  Effect.map((detached) =>
+                    !detached && requestedId === projectId
+                      ? Option.some({
+                          id: projectId,
+                          title: "Bound Project",
+                          workspaceRoot: projectRoot,
+                        } as Project)
+                      : Option.none(),
+                  ),
+                ),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              prepareRun: () => Effect.void as never,
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () => Effect.succeed({ commitSha: worktreeSha }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* service.delegateTask(scope, {
+              role: "implementation",
+              isolation: "worktree",
+              task: "Implement the isolated change.",
+              mode: "async",
+              clientRequestId: "worktree-deferred",
+            });
+            yield* service.delegateTask(scope, {
+              role: "implementation",
+              isolation: "shared",
+              task: "Implement the shared change.",
+              mode: "async",
+              clientRequestId: "shared-bound",
+            });
+            yield* service.delegateTask(scope, {
+              role: "review",
+              task: `Review the shared diff (ignore ${homeRoot}/.ec/config).`,
+              mode: "async",
+              clientRequestId: "review-bound",
+            });
+            yield* Ref.set(detachedRef, true);
+            yield* service.delegateTask(scope, {
+              role: "review",
+              task: "Review without an attached project.",
+              mode: "async",
+              clientRequestId: "review-home-fallback",
+            });
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provide(dependencies))),
+            Effect.provideService(HostProcess.HomeDirectory, homeRoot),
+          );
+
+          const requests = (yield* Ref.get(dispatched)).filter(
+            (
+              cmd,
+            ): cmd is Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }> =>
+              cmd.type === "delegated_task.request",
+          );
+          assert.lengthOf(requests, 4);
+
+          const worktreePrompt = requests[0]!.task;
+          assert.notInclude(worktreePrompt, "<preinjected_workspace_context");
+          assert.deepEqual(requests[0]!.workspaceStrategy, {
+            type: "worktree",
+            baseRef: worktreeSha,
+            startFromOrigin: false,
+          });
+
+          assert.include(requests[1]!.task, `<preinjected_workspace_context root="${boundRoot}">`);
+          assert.include(requests[1]!.task, "# Bound Workspace Instructions");
+          assert.isUndefined(requests[1]!.workspaceStrategy);
+
+          assert.include(requests[2]!.task, `<preinjected_workspace_context root="${boundRoot}">`);
+          assert.include(requests[2]!.task, "# Bound Workspace Instructions");
+          assert.notInclude(requests[2]!.task, "# Home Fallback Instructions");
+
+          assert.include(requests[3]!.task, `<preinjected_workspace_context root="${homeRoot}">`);
+          assert.include(requests[3]!.task, "# Home Fallback Instructions");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each([
     { env: {}, cap: 3 },
     { env: { ECCODE_MCP_MAX_ACTIVE_LEAF_INSPECTORS: "2" }, cap: 2 },
@@ -9760,6 +9958,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const isolatedWorktreePath = yield* baseFs.makeTempDirectoryScoped({
             prefix: "ec-resume-worktree-iso-",
           });
+          const path = yield* Path.Path;
+          yield* baseFs.writeFileString(
+            path.join(isolatedWorktreePath, "AGENTS.md"),
+            "# Isolated Worktree Rules\nStay inside the resumed checkout.\n",
+          );
           const configLayer = Layer.succeedContext(
             yield* Layer.build(
               ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-worktree-state-" }),
@@ -9994,7 +10197,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             yield* Ref.set(task2FailedRef, true);
             const resume2 = yield* service.delegateTask(resumeScope, {
               resumeFromTaskId: task2Id,
-              task: "Continue isolated worktree attempt 3.",
+              task: `Continue isolated worktree attempt 3 (do not switch to ${workspaceRoot}).`,
               mode: "async",
               clientRequestId: "wt-resume-2",
             });
@@ -10010,6 +10213,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 worktreePath: isolatedWorktreePath,
                 branch: isolatedBranch,
               });
+              assert.include(
+                cmd.task,
+                `<preinjected_workspace_context root="${isolatedWorktreePath}">`,
+              );
+              assert.include(cmd.task, "# Isolated Worktree Rules");
               assert.include(cmd.task, "- worktreeReused: true");
               assert.include(cmd.task, `- originalBaseSha: ${originalBaseSha}`);
             }

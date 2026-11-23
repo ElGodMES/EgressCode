@@ -25,6 +25,7 @@ import {
   OrchestrationV2DomainEvent,
 } from "@egresscode/contracts";
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
+import { PREINJECTED_ROOT_CONTEXT_GUIDANCE } from "../mcp/delegatedTaskModes.ts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -385,6 +386,16 @@ effectIt.effect("restores into a leftover worktree folder that cannot itself be 
               exists: (target: string) => Effect.succeed(!target.endsWith("/.git")),
               readDirectory: () => Effect.succeed(["node_modules"]),
               stat: () => Effect.succeed({ type: "Directory" }),
+              lstat: () => Effect.succeed({ type: "Directory" }),
+              readLink: (target: string) =>
+                Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "InvalidData",
+                    module: "FileSystem",
+                    method: "readLink",
+                    pathOrDescriptor: target,
+                  }),
+                ),
               realPath: (target: string) => Effect.succeed(normalize(target)),
               remove,
             } as never),
@@ -1668,6 +1679,106 @@ effectIt.effect.each([
       expect(sent?.text).not.toContain('<preinjected_team_state checklist="');
       expect(sent?.text).not.toContain("</preinjected_team_state>");
     }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect.each(["injected", "already supplied"] as const)(
+  "injects the bound child worktree context on a delegated thread's first provider turn (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktree = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-delegated-wt-" });
+      yield* fileSystem.writeFileString(
+        path.join(worktree, "AGENTS.md"),
+        "# Child Worktree\nWork inside this checkout.\n",
+      );
+      const supplied =
+        '<preinjected_workspace_context root="/pinned-root">pinned</preinjected_workspace_context>';
+      const text =
+        scenario === "already supplied"
+          ? `Act as the implementation sub-agent for this task.\n\n${supplied}\n\nImplement the fix.`
+          : "Act as the implementation sub-agent for this task.\n\nImplement the fix.";
+      const harness = makeLocalCommandHarness({
+        text,
+        fileSystem,
+        worktreePath: worktree,
+        stateDir: worktree,
+      });
+      const projection = harness.projection();
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+      });
+      yield* harness.start;
+      const sent = harness.startTurn.mock.calls[0]?.[0]?.message;
+      if (scenario === "injected") {
+        expect(sent?.text).toContain(`<preinjected_workspace_context root="${worktree}">`);
+        expect(sent?.text).toContain("Work inside this checkout.");
+        expect(sent?.text).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      } else {
+        expect(sent?.text).toContain(supplied);
+        expect(sent?.text).not.toContain(`root="${worktree}"`);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect("honors a bound run workspacePreparation root for the top-level team context", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const boundRoot = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-top-bound-" });
+    yield* fileSystem.writeFileString(
+      path.join(boundRoot, "AGENTS.md"),
+      "# Bound Root\nBound workspace rules.\n",
+    );
+    const leadInstance = ProviderInstanceId.make("codex");
+    const coderInstance = ProviderInstanceId.make("claude");
+    const builtLead = buildAgentTeamLeadPrompt({
+      selections: [
+        { instanceId: leadInstance, model: "gpt-5.4" },
+        { instanceId: coderInstance, model: "claude-sonnet-4-6" },
+      ],
+      roleAssignments: {
+        orchestrator: { instanceId: leadInstance, model: "gpt-5.4" },
+        coder: { instanceId: coderInstance, model: "claude-sonnet-4-6" },
+      },
+      isFollowUp: false,
+      providerFor: (instanceId) => ({
+        instanceId,
+        displayName: instanceId,
+        enabled: true,
+        isAvailable: true,
+        status: "ready",
+      }),
+    })!;
+    const text = `${builtLead.leadPrompt}\n\nImplement the change`;
+    const harness = makeLocalCommandHarness({
+      text,
+      fileSystem,
+      workspaceRoot: "/tmp/unbound-project",
+      stateDir: boundRoot,
+    });
+    const projection = harness.projection();
+    harness.setProjection({
+      ...projection,
+      runs: projection.runs.map((run) => ({
+        ...run,
+        workspacePreparation: { type: "root" as const, root: boundRoot },
+      })),
+    });
+    yield* harness.start;
+    const sent = harness.startTurn.mock.calls[0]?.[0]?.message;
+    expect(sent?.text).toContain(`<preinjected_workspace_context root="${boundRoot}">`);
+    expect(sent?.text).toContain("Bound workspace rules.");
+    expect(sent?.text).not.toContain('root="/tmp/unbound-project"');
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

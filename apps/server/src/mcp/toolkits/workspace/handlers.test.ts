@@ -17,6 +17,7 @@ import {
   VcsProcessSpawnError,
 } from "@egresscode/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -63,6 +64,7 @@ const environmentId = EnvironmentId.make("environment:workspace");
 const parentThreadId = ThreadId.make("thread:ws-parent");
 const childThreadId = ThreadId.make("thread:ws-child");
 const siblingThreadId = ThreadId.make("thread:ws-sibling");
+const deletedThreadId = ThreadId.make("thread:ws-deleted");
 const projectId = ProjectId.make("project:workspace");
 
 const notGit = (
@@ -208,9 +210,9 @@ const makeLayer = (input: {
               subagents: id === parentThreadId ? subagentsByParent : [],
               messages: [],
             } as never),
-          getProjectThreadRecords: () =>
+          getProjectThreadRecords: (recordInput) =>
             Effect.succeed({
-              thread: shells[parentThreadId] ?? null,
+              thread: shells[recordInput.threadId] ?? null,
               runs: [],
               messages: [],
               turnItems: [],
@@ -219,7 +221,7 @@ const makeLayer = (input: {
               providerTurns: [],
               checkpoints: [],
               pendingRequests: [],
-              subagents: [],
+              subagents: recordInput.threadId === parentThreadId ? subagentsByParent : [],
               transfers: [],
             } as never),
         }),
@@ -2303,6 +2305,83 @@ it.effect("confines each caller to its own workspace along the scratchpad lineag
         const denied = yield* call("ec_ws_read", { path: "shared.txt" });
         expect(denied).toMatchObject({ code: "thread_credential_required" });
       }).pipe(Effect.provide(makeLayer({ workspaceRoot, shells })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("admits delegated worktree roots along the team lineage only", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-team-root-" });
+      const childRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-team-child-" });
+      const siblingRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-team-sibling-" });
+      const deletedRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-team-deleted-" });
+      const unrelatedRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-team-outside-" });
+      yield* fs.writeFileString(path.join(childRoot, "child.txt"), "child worktree\n");
+      yield* fs.writeFileString(path.join(siblingRoot, "sibling.txt"), "sibling worktree\n");
+      yield* fs.writeFileString(path.join(deletedRoot, "stale.txt"), "stale worktree\n");
+
+      const shells = {
+        [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
+        [childThreadId]: {
+          ...liveThreadShell(childThreadId),
+          projectId,
+          worktreePath: childRoot,
+          lineage: {
+            rootThreadId: parentThreadId,
+            parentThreadId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        [siblingThreadId]: {
+          ...liveThreadShell(siblingThreadId),
+          projectId,
+          worktreePath: siblingRoot,
+          lineage: {
+            rootThreadId: parentThreadId,
+            parentThreadId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        [deletedThreadId]: {
+          ...liveThreadShell(deletedThreadId),
+          projectId,
+          worktreePath: deletedRoot,
+          deletedAt: DateTime.makeUnsafe("2026-11-20T00:00:00.000Z"),
+          lineage: {
+            rootThreadId: parentThreadId,
+            parentThreadId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+      };
+
+      // The orchestrator sees every non-deleted delegated worktree.
+      yield* Effect.gen(function* () {
+        const childMap = expectText(yield* call("ec_ws_map", { root: childRoot }));
+        expect(childMap).toContain("child.txt (");
+        const siblingDiff = expectText(yield* call("ec_diff", { root: siblingRoot }));
+        expect(siblingDiff).toBe("0 diff lines (not a git repository)");
+
+        const deletedDenied = yield* call("ec_ws_map", { root: deletedRoot });
+        expect(deletedDenied).toMatchObject({ code: "invalid_request" });
+        const unrelatedDenied = yield* call("ec_diff", { root: unrelatedRoot });
+        expect(unrelatedDenied).toMatchObject({ code: "invalid_request" });
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot, shells })));
+
+      // A worktree-bound delegate reaches its siblings' worktrees but nothing else.
+      yield* Effect.gen(function* () {
+        const siblingMap = expectText(yield* call("ec_ws_map", { root: siblingRoot }));
+        expect(siblingMap).toContain("sibling.txt (");
+        const unrelatedDenied = yield* call("ec_ws_map", { root: unrelatedRoot });
+        expect(unrelatedDenied).toMatchObject({ code: "invalid_request" });
+      }).pipe(
+        Effect.provide(
+          makeLayer({ callerId: childThreadId, subagent: true, workspaceRoot, shells }),
+        ),
+      );
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
 );

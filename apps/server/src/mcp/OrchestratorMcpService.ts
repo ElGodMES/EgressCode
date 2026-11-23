@@ -86,7 +86,7 @@ import {
   latestRootProviderFailure,
   runRanAfter,
 } from "@egresscode/shared/orchestrationV2ThreadError";
-import { normalizeProjectPathForDispatch } from "@egresscode/shared/path";
+import { isAbsolutePath, normalizeProjectPathForDispatch } from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { sanitizeModelSelectionOptions } from "@egresscode/shared/agentTeamSend";
 import { exhaustedUsageWindow } from "@egresscode/shared/usageLimits";
@@ -160,6 +160,7 @@ import * as Metrics from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
 import { acpCallerWaitCapMs } from "./acpCallers.ts";
 import {
+  boundRunWorkspaceRoot,
   createDelegatedRootContextLoader,
   loadPreinjectedRootContext,
   resolveWorkspaceTargetRoot,
@@ -1748,35 +1749,101 @@ const make = Effect.gen(function* () {
     },
   );
 
+  /** Matches the workspace handler lineage walk bound. */
+  const MAX_LINEAGE_DEPTH = 8;
+
+  /**
+   * The workspace root a thread is bound to, resolved the way workspace tools resolve the
+   * caller root: the thread's own worktree, then the earliest run that bound a root at
+   * launch, then the nearest bound ancestor in its lineage.
+   */
+  const resolveThreadBoundWorkspaceRoot = Effect.fn(
+    "OrchestratorMcpService.resolveThreadBoundWorkspaceRoot",
+  )(function* (
+    initialThread: Pick<
+      OrchestrationV2ThreadShell,
+      "id" | "projectId" | "worktreePath" | "lineage" | "delegatedFrom" | "deletedAt"
+    >,
+  ) {
+    let shell = initialThread;
+    for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
+      if (shell.deletedAt != null) break;
+      if (typeof shell.worktreePath === "string" && shell.worktreePath.length > 0) {
+        return shell.worktreePath;
+      }
+      const records = yield* threadManagement
+        .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
+        .pipe(Effect.catchCause(() => Effect.succeed(null)));
+      if (records !== null && Array.isArray(records.runs)) {
+        const bound = boundRunWorkspaceRoot(records.runs);
+        if (bound !== undefined) return bound === null ? undefined : bound;
+      }
+      const parentId =
+        shell.lineage?.relationshipToParent === "subagent"
+          ? (shell.lineage.parentThreadId ?? null)
+          : (shell.delegatedFrom?.threadId ?? null);
+      if (parentId === null) break;
+      const parentShell = yield* threadManagement
+        .getThreadShell(parentId)
+        .pipe(Effect.catchCause(() => Effect.succeed(null)));
+      if (parentShell === null || parentShell.deletedAt != null) break;
+      shell = parentShell;
+    }
+    return undefined;
+  });
+
   const resolveDelegatedTaskTargetRoot = Effect.fn(
     "OrchestratorMcpService.resolveDelegatedTaskTargetRoot",
   )(function* (
-    parentThread: Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath">,
+    parentThread: Pick<
+      OrchestrationV2ThreadShell,
+      "id" | "projectId" | "worktreePath" | "lineage" | "delegatedFrom" | "deletedAt"
+    >,
     taskText: string,
+    options?: {
+      readonly pinnedRoot?: string | null | undefined;
+      readonly allowHomeFallback?: boolean | undefined;
+    },
   ) {
-    const projectOption = yield* projects
-      .getById(parentThread.projectId)
-      .pipe(Effect.catchCause(() => Effect.succeedNone));
-    const project = Option.getOrUndefined(projectOption);
+    const pinned = options?.pinnedRoot?.trim();
+    if (pinned !== undefined && pinned.length > 0 && isAbsolutePath(pinned)) {
+      return resolveWorkspaceTargetRoot({ task: taskText, pinnedRoot: pinned });
+    }
+    const projectLookup = yield* projects.getById(parentThread.projectId).pipe(
+      Effect.map((option) => ({ resolved: true as const, project: Option.getOrUndefined(option) })),
+      Effect.catchCause(() => Effect.succeed({ resolved: false as const, project: undefined })),
+    );
+    const project = projectLookup.project;
     const settings = yield* serverSettings.getSettings.pipe(
+      Effect.catchCause(() => Effect.undefined),
+    );
+    const boundRoot = yield* resolveThreadBoundWorkspaceRoot(parentThread);
+    const homeRoot = yield* HostProcess.HomeDirectory.pipe(
       Effect.catchCause(() => Effect.undefined),
     );
     return resolveWorkspaceTargetRoot({
       task: taskText,
       worktreeRoot: parentThread.worktreePath,
+      boundRoot,
       projectRoot: project?.workspaceRoot,
       additionalRoots:
         settings === undefined
           ? undefined
           : resolveProjectSettings(settings, parentThread.projectId, project).settings
               .additionalWorkspaceRoots,
+      homeRoot,
+      allowHomeFallback: Boolean(options?.allowHomeFallback && projectLookup.resolved),
     });
   });
 
   const loadChildRootContext = Effect.fn("OrchestratorMcpService.loadChildRootContext")(function* (
-    parentThread: Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath">,
+    parentThread: Pick<
+      OrchestrationV2ThreadShell,
+      "id" | "projectId" | "worktreePath" | "lineage" | "delegatedFrom" | "deletedAt"
+    >,
     taskText: string,
     builtTaskText: string,
+    options?: { readonly pinnedRoot?: string | null | undefined },
   ) {
     const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
     const callPath = yield* Effect.serviceOption(Path.Path);
@@ -1786,7 +1853,12 @@ const make = Effect.gen(function* () {
       return undefined;
     }
 
-    const targetRoot = yield* resolveDelegatedTaskTargetRoot(parentThread, taskText);
+    // The agent's home directory may feed preinjected context only when the
+    // thread has no attached workspace at all, and never for git base SHAs.
+    const targetRoot = yield* resolveDelegatedTaskTargetRoot(parentThread, taskText, {
+      pinnedRoot: options?.pinnedRoot,
+      allowHomeFallback: true,
+    });
     if (targetRoot === undefined) {
       return undefined;
     }
@@ -5310,13 +5382,20 @@ const make = Effect.gen(function* () {
                 explicitHandoffTaskIds: delegateInput.handoffTaskIds,
                 store,
               });
-        const preinjectedRootContext = accepted
-          ? undefined
-          : yield* loadChildRootContext(
-              parent.thread,
-              delegateInput.task,
-              taskPrompt(delegateInput),
-            );
+        const preinjectedRootContext =
+          accepted || workspaceStrategy?.type === "worktree"
+            ? undefined
+            : yield* loadChildRootContext(
+                parent.thread,
+                delegateInput.task,
+                taskPrompt(delegateInput),
+                {
+                  pinnedRoot:
+                    workspaceStrategy?.type === "existing_worktree"
+                      ? workspaceStrategy.worktreePath
+                      : undefined,
+                },
+              );
         const promptDelegateInput =
           recoveryContext === undefined
             ? delegateInput

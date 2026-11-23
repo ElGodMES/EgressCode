@@ -15,6 +15,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
@@ -39,6 +40,7 @@ const designerThreadId = ThreadId.make("thread:designer");
 const reviewerThreadId = ThreadId.make("thread:reviewer");
 const plannerThreadId = ThreadId.make("thread:planner");
 const inspectorThreadId = ThreadId.make("thread:inspector");
+const deletedWorkerThreadId = ThreadId.make("thread:deleted-worker");
 const projectId = ProjectId.make("project-verify");
 
 const delegatedRoles: ReadonlyArray<{
@@ -92,6 +94,17 @@ const mockSettings = ServerSettings.ServerSettingsService.layerTest({
   },
 });
 
+const delegatedSubagentRecords = delegatedRoles.map(
+  ({ childThreadId, role }, index) =>
+    ({
+      id: NodeId.make(`task-${index}`),
+      threadId: orchestratorThreadId,
+      childThreadId,
+      origin: "app_owned",
+      prompt: taskPrompt({ role, task: "Verify changes." }),
+    }) as OrchestrationV2Subagent,
+);
+
 const mockThreadManagement = Layer.mock(ThreadManagementService.ThreadManagementService)({
   getThreadShell: (threadId) => Effect.succeed(shellFor(threadId)),
   getThreadRecords: (threadId, _fields, filter) =>
@@ -99,20 +112,17 @@ const mockThreadManagement = Layer.mock(ThreadManagementService.ThreadManagement
       ...idleThreadProjection(shellFor(threadId)),
       subagents:
         threadId === orchestratorThreadId
-          ? delegatedRoles.flatMap(({ childThreadId, role }, index) =>
-              filter?.subagentChildThreadIds?.includes(childThreadId)
-                ? [
-                    {
-                      id: NodeId.make(`task-${index}`),
-                      threadId: orchestratorThreadId,
-                      childThreadId,
-                      origin: "app_owned",
-                      prompt: taskPrompt({ role, task: "Verify changes." }),
-                    } as OrchestrationV2Subagent,
-                  ]
-                : [],
+          ? delegatedSubagentRecords.filter(
+              (task) =>
+                task.childThreadId !== null &&
+                filter?.subagentChildThreadIds?.includes(task.childThreadId) === true,
             )
           : [],
+    }),
+  getProjectThreadRecords: (input) =>
+    Effect.succeed({
+      ...idleThreadProjection(shellFor(input.threadId)),
+      subagents: input.threadId === orchestratorThreadId ? delegatedSubagentRecords : [],
     }),
 });
 
@@ -291,6 +301,8 @@ it.effect.each([
         getThreadShell: (threadId) => Effect.succeed({ ...shellFor(threadId), ...shellOverrides }),
         getThreadRecords: (threadId) =>
           Effect.succeed(idleThreadProjection({ ...shellFor(threadId), ...shellOverrides })),
+        getProjectThreadRecords: (input) =>
+          Effect.succeed(idleThreadProjection({ ...shellFor(input.threadId), ...shellOverrides })),
       }),
       mockProject,
       mockSettings,
@@ -496,20 +508,17 @@ it.effect("ec_verify applies ACP_INLINE_CAP_BYTES for ACP callers and maps error
               ...idleThreadProjection({ ...shellFor(threadId), providerInstanceId }),
               subagents:
                 threadId === orchestratorThreadId
-                  ? delegatedRoles.flatMap(({ childThreadId, role }, index) =>
-                      filter?.subagentChildThreadIds?.includes(childThreadId)
-                        ? [
-                            {
-                              id: NodeId.make(`task-${index}`),
-                              threadId: orchestratorThreadId,
-                              childThreadId,
-                              origin: "app_owned",
-                              prompt: taskPrompt({ role, task: "Verify changes." }),
-                            } as OrchestrationV2Subagent,
-                          ]
-                        : [],
+                  ? delegatedSubagentRecords.filter(
+                      (task) =>
+                        task.childThreadId !== null &&
+                        filter?.subagentChildThreadIds?.includes(task.childThreadId) === true,
                     )
                   : [],
+            }),
+          getProjectThreadRecords: (input) =>
+            Effect.succeed({
+              ...idleThreadProjection({ ...shellFor(input.threadId), providerInstanceId }),
+              subagents: input.threadId === orchestratorThreadId ? delegatedSubagentRecords : [],
             }),
         }),
         mockProject,
@@ -638,6 +647,13 @@ it.effect("ec_verify enforces full-access mode and workspace cwd containment", (
           Effect.succeed(
             idleThreadProjection({ ...shellFor(threadId), interactionMode: "plan" as const }),
           ),
+        getProjectThreadRecords: (input) =>
+          Effect.succeed(
+            idleThreadProjection({
+              ...shellFor(input.threadId),
+              interactionMode: "plan" as const,
+            }),
+          ),
       }),
       mockProject,
       mockSettings,
@@ -667,5 +683,149 @@ it.effect("ec_verify enforces full-access mode and workspace cwd containment", (
       expect(planDenied.failure).toMatchObject({ code: "capability_denied" });
     }
     expect(seen).toHaveLength(0);
+  }),
+);
+
+it.effect("ec_verify and ec_verify_diff admit delegated worktree cwds only", () =>
+  Effect.gen(function* () {
+    const worktreeCwd = "/workspace/verify-worktree-coder";
+    const deletedCwd = "/workspace/verify-worktree-deleted";
+    const worktreeShellFor = (threadId: ThreadId) => {
+      const base = shellFor(threadId);
+      if (threadId === coderThreadId) return { ...base, worktreePath: worktreeCwd };
+      if (threadId === deletedWorkerThreadId) {
+        return {
+          ...base,
+          worktreePath: deletedCwd,
+          deletedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+        };
+      }
+      return base;
+    };
+    const worktreeSubagents: ReadonlyArray<OrchestrationV2Subagent> = [
+      ...delegatedSubagentRecords,
+      {
+        id: NodeId.make("task-deleted"),
+        threadId: orchestratorThreadId,
+        childThreadId: deletedWorkerThreadId,
+        origin: "app_owned",
+        prompt: taskPrompt({ role: "implementation", task: "Verify changes." }),
+      } as OrchestrationV2Subagent,
+    ];
+
+    const seenDiffs: Array<ReviewVerifyDiffInput> = [];
+    const seenVerifies: Array<ScopedVerifyInput> = [];
+    const layer = Layer.mergeAll(
+      McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: (threadId) => Effect.succeed(worktreeShellFor(threadId)),
+        getThreadRecords: (threadId, _fields, filter) =>
+          Effect.succeed({
+            ...idleThreadProjection(worktreeShellFor(threadId)),
+            subagents:
+              threadId === orchestratorThreadId
+                ? worktreeSubagents.filter(
+                    (task) =>
+                      task.childThreadId !== null &&
+                      filter?.subagentChildThreadIds?.includes(task.childThreadId) === true,
+                  )
+                : [],
+          }),
+        getProjectThreadRecords: (input) =>
+          Effect.succeed({
+            ...idleThreadProjection(worktreeShellFor(input.threadId)),
+            subagents: input.threadId === orchestratorThreadId ? worktreeSubagents : [],
+          }),
+      }),
+      mockProject,
+      mockSettings,
+      NodeServices.layer,
+      NodeCrypto.layer,
+      Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+        verifyDiff: (input) =>
+          Effect.sync(() => {
+            seenDiffs.push(input);
+            return {
+              runId: input.runId,
+              cwd: input.cwd,
+              status: "passed" as const,
+              startedAt: "2026-11-22T00:00:00.000Z",
+              completedAt: "2026-11-22T00:00:01.000Z",
+              checks: [],
+              diagnostics: [],
+              truncated: false,
+            };
+          }),
+        verify: (input) =>
+          Effect.sync(() => {
+            seenVerifies.push(input);
+            return {
+              passed: true,
+              exitCode: 0,
+              durationMs: 1,
+              command: "vp test run file.test.ts",
+              counts: { total: 1, passed: 1, failed: 0, skipped: 0, errors: 0, warnings: 0 },
+              failures: [],
+              truncated: false,
+            };
+          }),
+      }),
+    );
+
+    const runDiff = (cwd: string) =>
+      Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify_diff", { cwd: TrimmedNonEmptyString.make(cwd) })
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(reviewerThreadId),
+        ),
+      );
+
+    // A reviewer reaches the coder's delegated worktree, but not deleted
+    // worktrees or unrelated paths.
+    const allowed = yield* runDiff(worktreeCwd);
+    expect(Result.isSuccess(allowed)).toBe(true);
+    expect(seenDiffs).toHaveLength(1);
+    expect(seenDiffs[0]?.cwd).toMatch(/verify-worktree-coder$/);
+
+    for (const deniedCwd of [deletedCwd, "/untrusted/path"]) {
+      const denied = yield* runDiff(deniedCwd);
+      expect(Result.isFailure(denied)).toBe(true);
+      if (Result.isFailure(denied)) {
+        expect(denied.failure).toMatchObject({ code: "capability_denied" });
+      }
+    }
+    expect(seenDiffs).toHaveLength(1);
+
+    const verified = yield* Effect.gen(function* () {
+      const built = yield* ReviewToolkit;
+      return yield* built
+        .handle("ec_verify", {
+          mode: "test",
+          cwd: TrimmedNonEmptyString.make(worktreeCwd),
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.run(Sink.last()),
+          Effect.flatMap(Effect.fromOption),
+          Effect.result,
+        );
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(reviewerThreadId)),
+    );
+    expect(Result.isSuccess(verified)).toBe(true);
+    expect(seenVerifies).toHaveLength(1);
+    expect(seenVerifies[0]?.cwd).toMatch(/verify-worktree-coder$/);
   }),
 );

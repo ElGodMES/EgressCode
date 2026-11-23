@@ -30,8 +30,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -52,6 +54,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import { linkWorktreeNodeModules } from "../workspace/worktreeNodeModules.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
@@ -264,6 +267,8 @@ function failureDetail(error: unknown): string {
 }
 
 const make = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const projects = yield* ProjectService.ProjectService;
   const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
@@ -1064,6 +1069,25 @@ const make = Effect.gen(function* () {
         }
       } else {
         yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
+      }
+      // A synchronous setup may already have installed dependencies, so only
+      // link what is still absent; an async installer could still write into
+      // a link's target, which is the source checkout's own node_modules.
+      if (worktreePath !== null && !(setup.status === "started" && setup.async)) {
+        yield* linkWorktreeNodeModules({
+          sourceRoot: project.workspaceRoot,
+          worktreePath,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Worktree node_modules links were not created", {
+              threadId,
+              worktreePath,
+              cause,
+            }),
+          ),
+        );
       }
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);

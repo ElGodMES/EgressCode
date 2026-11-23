@@ -170,9 +170,9 @@ const makeLayer = (input: {
                 filter.subagentChildThreadIds.includes(task.childThreadId)),
           ),
         }),
-      getProjectThreadRecords: () =>
+      getProjectThreadRecords: (recordInput) =>
         Effect.succeed({
-          thread: shells[parentThreadId] ?? null,
+          thread: shells[recordInput.threadId] ?? null,
           runs: [],
           messages: [],
           turnItems: [],
@@ -181,7 +181,7 @@ const makeLayer = (input: {
           providerTurns: [],
           checkpoints: [],
           pendingRequests: [],
-          subagents: [],
+          subagents: subagentRecords.filter((task) => task.threadId === recordInput.threadId),
           transfers: [],
         } as never),
     }),
@@ -1327,6 +1327,54 @@ it.effect("ec_lesson tools reject unknown roots and list allowed paths", () =>
         expect(String(denied?.message)).toContain(realRoot);
         expect(yield* fs.exists(path.join(realOutsider, ".agents", "lessons.md"))).toBe(false);
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_lesson tools accept delegated worktree roots and reject unrelated paths", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-team-" });
+      const realRoot = yield* fs.realPath(workspaceRoot);
+      const worktreeRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-wt-" });
+      const realWorktree = yield* fs.realPath(worktreeRoot);
+      const outsider = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lesson-outside-" });
+      const realOutsider = yield* fs.realPath(outsider);
+
+      const shells = {
+        [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
+        [childThreadId]: {
+          ...liveThreadShell(childThreadId),
+          projectId,
+          worktreePath: realWorktree,
+          lineage: {
+            rootThreadId: parentThreadId,
+            parentThreadId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+      };
+
+      yield* pinClock;
+      yield* Effect.gen(function* () {
+        const added = yield* call("ec_lesson_add", {
+          root: realWorktree,
+          text: "Delegated worktree lesson entry",
+        });
+        expect(added).toMatchObject({ root: realWorktree });
+
+        const read = yield* call("ec_lesson_read", { root: realWorktree });
+        expect(read).not.toBeNull();
+        expect((read!.lessons as Array<{ text: string }>)[0]?.text).toContain(
+          "Delegated worktree lesson entry",
+        );
+
+        const denied = yield* callWithFailure("ec_lesson_read", { root: realOutsider });
+        expect(denied).toMatchObject({ code: "invalid_request" });
+      }).pipe(
+        Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot, shells })),
+      );
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
 );

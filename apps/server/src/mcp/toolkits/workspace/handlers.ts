@@ -430,12 +430,14 @@ const resolveCallerWorkspaceRoot = Effect.fn("WorkspaceHandlers.resolveCallerWor
   },
 );
 
-const resolveSettingsShell = Effect.fn("WorkspaceHandlers.resolveSettingsShell")(function* (
+/** Caller first, then each live ancestor up to the team root. */
+const resolveLineageShells = Effect.fn("WorkspaceHandlers.resolveLineageShells")(function* (
   initialShell: OrchestrationV2ThreadShell,
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  let shell = initialShell;
+  const shells: OrchestrationV2ThreadShell[] = [initialShell];
   for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
+    const shell = shells[shells.length - 1]!;
     const parentId: ThreadId | null =
       shell.lineage.relationshipToParent === "subagent"
         ? shell.lineage.parentThreadId
@@ -443,9 +445,9 @@ const resolveSettingsShell = Effect.fn("WorkspaceHandlers.resolveSettingsShell")
     if (parentId === null) break;
     const parent = yield* threads.getThreadShell(parentId).pipe(Effect.orElseSucceed(() => null));
     if (parent === null || parent.deletedAt !== null) break;
-    shell = parent;
+    shells.push(parent);
   }
-  return shell;
+  return shells;
 });
 
 const rootBasename = (absolutePath: string) => {
@@ -467,63 +469,87 @@ interface WorkspaceRootsContext {
   readonly allowedRoots: ReadonlyArray<string>;
 }
 
-const resolveWorkspaceRootsContext = Effect.fn("WorkspaceHandlers.resolveWorkspaceRootsContext")(
-  function* () {
-    const scope = yield* McpInvocationContext.McpInvocationContext;
-    const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "Workspace tools");
-    const threads = yield* ThreadManagementService.ThreadManagementService;
-    const projects = yield* ProjectService.ProjectService;
+export const resolveWorkspaceRootsContext = Effect.fn(
+  "WorkspaceHandlers.resolveWorkspaceRootsContext",
+)(function* () {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "Workspace tools");
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const projects = yield* ProjectService.ProjectService;
 
-    const initialShell = yield* threads
-      .getThreadShell(threadScope.thread.threadId)
-      .pipe(Effect.mapError(unavailable));
-    if (initialShell === null || initialShell.deletedAt !== null) {
-      return yield* new OrchestratorMcpFailure({
-        code: "thread_not_found",
-        message: "The calling thread was not found.",
-      });
+  const initialShell = yield* threads
+    .getThreadShell(threadScope.thread.threadId)
+    .pipe(Effect.mapError(unavailable));
+  if (initialShell === null || initialShell.deletedAt !== null) {
+    return yield* new OrchestratorMcpFailure({
+      code: "thread_not_found",
+      message: "The calling thread was not found.",
+    });
+  }
+
+  const defaultRoot = yield* resolveCallerWorkspaceRoot();
+  const lineageShells = yield* resolveLineageShells(initialShell);
+  const settingsShell = lineageShells[lineageShells.length - 1]!;
+  const project = yield* projects
+    .getById(settingsShell.projectId)
+    .pipe(Effect.orElseSucceed(() => Option.none()));
+  if (Option.isNone(project) || project.value.workspaceRoot.trim().length === 0) {
+    return yield* invalidRequest("The calling thread does not have a resolved workspace root.");
+  }
+
+  const settings = yield* ServerSettings.ServerSettingsService.pipe(
+    Effect.flatMap((service) => service.getSettings),
+    Effect.mapError(unavailable),
+  );
+  const additionalWorkspaceRoots = resolveProjectSettings(
+    settings,
+    settingsShell.projectId,
+    project.value,
+  ).settings.additionalWorkspaceRoots;
+
+  const seen = new Set<string>();
+  const allowedRoots: string[] = [];
+  const addRoot = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (trimmed.length === 0) return;
+    const key = normalizeProjectPathForComparison(trimmed);
+    if (seen.has(key)) return;
+    seen.add(key);
+    allowedRoots.push(trimmed);
+  };
+
+  addRoot(defaultRoot);
+  addRoot(project.value.workspaceRoot);
+  for (const root of additionalWorkspaceRoots) {
+    if (!isAbsolutePath(root)) continue;
+    addRoot(root);
+  }
+
+  // Delegated tasks bind their own worktrees; admitting the non-deleted worktree
+  // of every parent, child, and sibling thread keeps the team able to inspect
+  // each other's checkouts without allowing arbitrary paths.
+  for (const lineageShell of lineageShells) {
+    if (lineageShell.worktreePath !== null) {
+      addRoot(lineageShell.worktreePath);
     }
-
-    const defaultRoot = yield* resolveCallerWorkspaceRoot();
-    const settingsShell = yield* resolveSettingsShell(initialShell);
-    const project = yield* projects
-      .getById(settingsShell.projectId)
-      .pipe(Effect.orElseSucceed(() => Option.none()));
-    if (Option.isNone(project) || project.value.workspaceRoot.trim().length === 0) {
-      return yield* invalidRequest("The calling thread does not have a resolved workspace root.");
+    const records = yield* threads
+      .getProjectThreadRecords({ projectId: lineageShell.projectId, threadId: lineageShell.id }, [
+        "subagents",
+      ])
+      .pipe(Effect.orElseSucceed(() => null));
+    if (records === null) continue;
+    for (const task of records.subagents) {
+      if (task.childThreadId === null) continue;
+      const childShell = yield* threads
+        .getThreadShell(task.childThreadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (childShell === null || childShell.deletedAt !== null) continue;
+      if (childShell.worktreePath !== null) addRoot(childShell.worktreePath);
     }
+  }
 
-    const settings = yield* ServerSettings.ServerSettingsService.pipe(
-      Effect.flatMap((service) => service.getSettings),
-      Effect.mapError(unavailable),
-    );
-    const additionalWorkspaceRoots = resolveProjectSettings(
-      settings,
-      settingsShell.projectId,
-      project.value,
-    ).settings.additionalWorkspaceRoots;
-
-    const seen = new Set<string>();
-    const allowedRoots: string[] = [];
-    const addRoot = (candidate: string) => {
-      const trimmed = candidate.trim();
-      if (trimmed.length === 0) return;
-      const key = normalizeProjectPathForComparison(trimmed);
-      if (seen.has(key)) return;
-      seen.add(key);
-      allowedRoots.push(trimmed);
-    };
-
-    addRoot(defaultRoot);
-    addRoot(project.value.workspaceRoot);
-    for (const root of additionalWorkspaceRoots) {
-      if (!isAbsolutePath(root)) continue;
-      addRoot(root);
-    }
-
-    return { defaultRoot, allowedRoots } satisfies WorkspaceRootsContext;
-  },
-);
+  return { defaultRoot, allowedRoots } satisfies WorkspaceRootsContext;
+});
 
 export const resolveSelectedWorkspaceRoot = Effect.fn(
   "WorkspaceHandlers.resolveSelectedWorkspaceRoot",

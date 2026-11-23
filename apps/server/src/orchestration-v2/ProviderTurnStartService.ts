@@ -14,6 +14,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   isCompactionCommandMessage,
+  isDelegatedAppThread,
   parseGoalCommand,
   RunId,
   RunAttemptId,
@@ -21,6 +22,7 @@ import {
   ThreadId,
 } from "@egresscode/contracts";
 import { initialAgentTeamRequest } from "@egresscode/shared/agentTeamSend";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -35,10 +37,12 @@ import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import {
+  boundRunWorkspaceRoot,
   createDelegatedRootContextLoader,
   loadPreinjectedRootContext,
   resolveWorkspaceTargetRoot,
 } from "../mcp/delegatedRootContext.ts";
+import { PREINJECTED_ROOT_CONTEXT_GUIDANCE } from "../mcp/delegatedTaskModes.ts";
 import { resolveTeamThreadIdFromLookup, teamScratchpadScope } from "../teamScratchpadStore.ts";
 import { settleProjectedTeamDelegatedTask } from "../teamTaskLifecycle.ts";
 import {
@@ -1004,10 +1008,14 @@ export const layer: Layer.Layer<
         firstRun?.id === targetRun.id &&
         projection.providerTurns.length === 0
       ) {
-        const project = yield* projects.getById(projection.thread.projectId).pipe(
-          Effect.map(Option.getOrUndefined),
-          Effect.orElseSucceed(() => undefined),
+        const projectLookup = yield* projects.getById(projection.thread.projectId).pipe(
+          Effect.map((option) => ({
+            resolved: true as const,
+            project: Option.getOrUndefined(option),
+          })),
+          Effect.orElseSucceed(() => ({ resolved: false as const, project: undefined })),
         );
+        const project = projectLookup.project;
         const settings = yield* serverSettings.getSettings.pipe(
           Effect.orElseSucceed(() => undefined),
         );
@@ -1037,8 +1045,11 @@ export const layer: Layer.Layer<
           const root = resolveWorkspaceTargetRoot({
             task: teamRequest,
             worktreeRoot: projection.thread.worktreePath,
+            boundRoot: boundRunWorkspaceRoot(projection.runs) ?? undefined,
             projectRoot: project?.workspaceRoot,
             additionalRoots: resolvedProjectSettings?.additionalWorkspaceRoots,
+            homeRoot: yield* HostProcess.HomeDirectory,
+            allowHomeFallback: projectLookup.resolved,
           });
           const teamScope = yield* teamScratchpadScope(projection.thread.id);
           teamContext = yield* loadPreinjectedRootContext(rootContextLoader, {
@@ -1047,6 +1058,29 @@ export const layer: Layer.Layer<
             role: "orchestrator",
             teamScope,
           });
+        }
+      }
+      if (
+        teamContext === undefined &&
+        providerMessage.role === "user" &&
+        firstUserMessage?.id === providerMessage.id &&
+        firstRun?.id === targetRun.id &&
+        projection.providerTurns.length === 0 &&
+        !goalCommand &&
+        !isCompactionCommandMessage(providerMessage) &&
+        projection.thread.worktreePath !== null &&
+        !providerMessage.text.includes("<preinjected_workspace_context") &&
+        isDelegatedAppThread(projection.thread)
+      ) {
+        // Worktree-isolated delegates dispatch before their checkout binds, so the
+        // worktree root context lands here on the first provider turn instead of
+        // baking the parent's root into the stored task prompt.
+        const context = yield* loadPreinjectedRootContext(rootContextLoader, {
+          root: projection.thread.worktreePath,
+          task: providerMessage.text,
+        }).pipe(Effect.catchCause(() => Effect.undefined));
+        if (context !== undefined) {
+          teamContext = `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`;
         }
       }
       const promptNote = [restartNote, modelSwitchNote, teamContext].filter(Boolean).join("\n\n");

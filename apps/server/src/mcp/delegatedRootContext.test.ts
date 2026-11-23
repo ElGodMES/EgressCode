@@ -8,6 +8,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import {
+  boundRunWorkspaceRoot,
   buildOrchestratorToolSignaturesSection,
   createDelegatedRootContextLoader,
   DELEGATED_ROOT_AGENTS_MAX_BYTES,
@@ -20,6 +21,33 @@ import {
   resolveWorkspaceTargetRoot,
   utf8ByteLength,
 } from "./delegatedRootContext.ts";
+
+describe("boundRunWorkspaceRoot", () => {
+  it("returns the earliest bound run's root and treats an unusable bound root as a stop", () => {
+    expect(boundRunWorkspaceRoot([])).toBeUndefined();
+    expect(
+      boundRunWorkspaceRoot([
+        { ordinal: 1, workspacePreparation: { type: "root", root: "/bound" } },
+      ]),
+    ).toBe("/bound");
+    expect(
+      boundRunWorkspaceRoot([
+        { ordinal: 1, workspacePreparation: { type: "worktree", baseRef: "sha" } },
+        { ordinal: 2, workspacePreparation: { type: "root", root: "/bound" } },
+        { ordinal: 3, workspacePreparation: { type: "root", root: "/other" } },
+      ]),
+    ).toBe("/bound");
+    expect(
+      boundRunWorkspaceRoot([
+        { ordinal: 1, workspacePreparation: { type: "root", root: "relative/root" } },
+        { ordinal: 2, workspacePreparation: { type: "root", root: "/bound" } },
+      ]),
+    ).toBeNull();
+    expect(
+      boundRunWorkspaceRoot([{ ordinal: 1, workspacePreparation: { type: "root" } }]),
+    ).toBeNull();
+  });
+});
 
 describe("resolveWorkspaceTargetRoot", () => {
   it("prefers the worktree by default and falls back to the project", () => {
@@ -59,6 +87,101 @@ describe("resolveWorkspaceTargetRoot", () => {
     expect(
       resolveWorkspaceTargetRoot({ ...roots, task: "Ignore C:/Repo-other and relative/root" }),
     ).toBe("C:\\Repo");
+  });
+
+  it("never lets a task-text root mention override a pinned active worktree root", () => {
+    const roots = {
+      pinnedRoot: "/work",
+      projectRoot: "/repo",
+      additionalRoots: ["/repo/extra"],
+      homeRoot: "/home/dev",
+    };
+    expect(
+      resolveWorkspaceTargetRoot({ ...roots, task: "Compare /repo and /repo/extra/src" }),
+    ).toBe("/work");
+    expect(resolveWorkspaceTargetRoot({ task: "Inspect /repo", pinnedRoot: " /work " })).toBe(
+      "/work",
+    );
+    expect(
+      resolveWorkspaceTargetRoot({ task: "Inspect src", pinnedRoot: "relative/work" }),
+    ).toBeUndefined();
+  });
+
+  it("prefers the bound effective root over the project root and keeps explicit additional-root overrides", () => {
+    expect(
+      resolveWorkspaceTargetRoot({
+        task: "Inspect src",
+        boundRoot: "/bound",
+        projectRoot: "/repo",
+      }),
+    ).toBe("/bound");
+    expect(
+      resolveWorkspaceTargetRoot({
+        task: "Audit /extra",
+        boundRoot: "/bound",
+        projectRoot: "/repo",
+        additionalRoots: ["/extra"],
+      }),
+    ).toBe("/extra");
+  });
+
+  it("uses home only when no workspace root is attached and never lets it override an attached non-home root", () => {
+    expect(resolveWorkspaceTargetRoot({ task: "Inspect src", homeRoot: "/home/dev" })).toBe(
+      "/home/dev",
+    );
+    expect(
+      resolveWorkspaceTargetRoot({
+        task: "Inspect src",
+        homeRoot: "/home/dev",
+        allowHomeFallback: false,
+      }),
+    ).toBeUndefined();
+    expect(resolveWorkspaceTargetRoot({ task: "Inspect src" })).toBeUndefined();
+    expect(
+      resolveWorkspaceTargetRoot({
+        task: "Inspect src",
+        homeRoot: "/home/dev",
+        projectRoot: "/repo",
+      }),
+    ).toBe("/repo");
+    expect(
+      resolveWorkspaceTargetRoot({
+        task: "Inspect /home/dev/.ec/config",
+        homeRoot: "/home/dev",
+        projectRoot: "/repo",
+        additionalRoots: ["/home/dev", "/extra"],
+      }),
+    ).toBe("/repo");
+    expect(
+      resolveWorkspaceTargetRoot({
+        task: "Inspect /home/dev/.ec/config and /extra/src",
+        homeRoot: "/home/dev",
+        projectRoot: "/repo",
+        additionalRoots: ["/home/dev", "/extra"],
+      }),
+    ).toBe("/extra");
+    expect(
+      resolveWorkspaceTargetRoot({
+        task: "Inspect /home/dev/.ec/config",
+        homeRoot: "/home/dev",
+        boundRoot: "/bound",
+        projectRoot: "/home/dev",
+      }),
+    ).toBe("/bound");
+    expect(
+      resolveWorkspaceTargetRoot({
+        task: "Inspect src",
+        homeRoot: "/home/dev",
+        additionalRoots: ["/extra"],
+      }),
+    ).toBe("/home/dev");
+    expect(
+      resolveWorkspaceTargetRoot({
+        task: "Audit /extra",
+        homeRoot: "/home/dev",
+        additionalRoots: ["/extra"],
+      }),
+    ).toBe("/extra");
   });
 });
 

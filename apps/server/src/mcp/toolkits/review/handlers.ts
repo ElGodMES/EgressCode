@@ -1,8 +1,4 @@
-import {
-  OrchestratorMcpFailure,
-  type ThreadId,
-  TrimmedNonEmptyString,
-} from "@egresscode/contracts";
+import { OrchestratorMcpFailure, TrimmedNonEmptyString } from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -10,7 +6,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
-import { threadWorkspaceRoot } from "../../../project/threadWorkspaceRoot.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ReviewVerificationService from "../../../review/ReviewVerificationService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
@@ -18,6 +13,7 @@ import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertFullAccess, loadCaller } from "../../threadAccess.ts";
+import { resolveWorkspaceRootsContext } from "../workspace/handlers.ts";
 import { ReviewToolkit } from "./tools.ts";
 
 const normalizePathForComparison = (platform: NodeJS.Platform, value: string) =>
@@ -37,35 +33,29 @@ const isWithinWorkspaceRoot = (
 };
 
 const resolveWorkspaceBoundCwd = Effect.fn("ReviewHandlers.resolveWorkspaceBoundCwd")(function* (
-  toolName: string,
-  threadId: ThreadId,
   requestedCwd: string | undefined,
 ) {
-  const boundRoot = yield* threadWorkspaceRoot(threadId);
-  if (boundRoot === undefined || boundRoot.trim().length === 0) {
-    return yield* new OrchestratorMcpFailure({
-      code: "invalid_request",
-      message: `${toolName} requires a thread bound to a workspace.`,
-    });
-  }
-  if (requestedCwd === undefined) return boundRoot;
+  const context = yield* resolveWorkspaceRootsContext();
+  if (requestedCwd === undefined) return context.defaultRoot;
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
-  const canonicalRoot = yield* fs
-    .realPath(boundRoot)
-    .pipe(Effect.orElseSucceed(() => pathService.resolve(boundRoot)));
-  const candidatePath = pathService.resolve(boundRoot, requestedCwd);
+  const candidatePath = pathService.resolve(context.defaultRoot, requestedCwd);
   const canonicalCandidate = yield* fs
     .realPath(candidatePath)
     .pipe(Effect.orElseSucceed(() => candidatePath));
-  if (!isWithinWorkspaceRoot(pathService, platform, canonicalRoot, canonicalCandidate)) {
-    return yield* new OrchestratorMcpFailure({
-      code: "capability_denied",
-      message: "Requested cwd must be within the calling thread's workspace.",
-    });
+  for (const root of context.allowedRoots) {
+    const canonicalRoot = yield* fs
+      .realPath(root)
+      .pipe(Effect.orElseSucceed(() => pathService.resolve(root)));
+    if (isWithinWorkspaceRoot(pathService, platform, canonicalRoot, canonicalCandidate)) {
+      return candidatePath;
+    }
   }
-  return candidatePath;
+  return yield* new OrchestratorMcpFailure({
+    code: "capability_denied",
+    message: "Requested cwd must be within the calling thread's workspace.",
+  });
 });
 
 const resolveCallerInlineCapBytes = Effect.fn("ReviewHandlers.resolveCallerInlineCapBytes")(
@@ -95,11 +85,7 @@ const handlers = {
         caller,
         "ec_verify_diff runs workspace build and test commands and requires a live full-access/default thread.",
       );
-      const resolvedCwd = yield* resolveWorkspaceBoundCwd(
-        "ec_verify_diff",
-        thread.threadId,
-        input.cwd,
-      );
+      const resolvedCwd = yield* resolveWorkspaceBoundCwd(input.cwd);
       const random = yield* SecureRandom.SecureRandom;
       const runId = TrimmedNonEmptyString.make(yield* random.uuidV4());
       const reviewVerification = yield* ReviewVerificationService.ReviewVerificationService;
@@ -130,13 +116,13 @@ const handlers = {
   ec_verify: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
-      const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "ec_verify");
+      yield* McpInvocationContext.requireThreadScope(scope, "ec_verify");
       const caller = yield* loadCaller();
       yield* assertFullAccess(
         caller,
         "ec_verify runs workspace build and test commands and requires a live full-access/default thread.",
       );
-      const resolvedCwd = yield* resolveWorkspaceBoundCwd("ec_verify", thread.threadId, input.cwd);
+      const resolvedCwd = yield* resolveWorkspaceBoundCwd(input.cwd);
       const maxBytes = yield* resolveCallerInlineCapBytes();
       const reviewVerification = yield* ReviewVerificationService.ReviewVerificationService;
       return yield* reviewVerification

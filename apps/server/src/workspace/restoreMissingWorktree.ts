@@ -14,6 +14,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
+import { removeLeftoverEntry } from "./worktreeNodeModules.ts";
 import { TerminalCwdRecovery } from "../terminal/Manager.ts";
 
 export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateError>()(
@@ -88,8 +89,12 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
                 Effect.forEach(entries, (entry) =>
                   LEFTOVER_WORKTREE_ENTRIES.has(entry)
                     ? fileSystem
-                        .stat(path.join(worktreePath, entry))
-                        .pipe(Effect.map((info) => info.type === "Directory"))
+                        .lstat(path.join(worktreePath, entry))
+                        .pipe(
+                          Effect.map(
+                            (info) => info.type === "Directory" || info.type === "SymbolicLink",
+                          ),
+                        )
                     : Effect.succeed(false),
                 ),
               ),
@@ -188,7 +193,10 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
       Effect.flatMap((entries) =>
         Effect.forEach(
           entries,
-          (entry) => fileSystem.remove(path.join(worktreePath, entry), { recursive: true }),
+          (entry) =>
+            removeLeftoverEntry(path.join(worktreePath, entry)).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+            ),
           { discard: true },
         ),
       ),

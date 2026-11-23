@@ -36,6 +36,7 @@ export const ReviewToolkit = Toolkit.make(
       ThreadManagementService.ThreadManagementService,
       ProjectService.ProjectService,
       ReviewVerificationService.ReviewVerificationService,
+      ServerSettings.ServerSettingsService,
       FileSystem.FileSystem,
       Path.Path,
       SecureRandom.SecureRandom,

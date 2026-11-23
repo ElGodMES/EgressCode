@@ -39,6 +39,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
@@ -139,6 +140,7 @@ interface HarnessOptions {
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly git?: Partial<GitWorkflow.GitWorkflowService["Service"]>;
   readonly isGitRepository?: CheckpointStore.CheckpointStore["Service"]["isGitRepository"];
+  readonly workspaceRoot?: string;
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -185,7 +187,12 @@ function makeHarness(options: HarnessOptions = {}) {
   const generateThreadTitle = vi.fn(
     options.generateTitle ?? (() => Effect.succeed({ title: "Generated title" })),
   );
+  const testProject =
+    options.workspaceRoot === undefined
+      ? project
+      : { ...project, workspaceRoot: options.workspaceRoot };
   const layerExternalServices = Layer.mergeAll(
+    NodeServices.layer,
     WorktreeSetupTracker.layer,
     Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({ get: () => Effect.succeed(null) }),
     Layer.mock(TerminalManager.TerminalManager)({ close: closeTerminal }),
@@ -201,19 +208,19 @@ function makeHarness(options: HarnessOptions = {}) {
       getById: (id) =>
         Effect.succeed(
           id === projectId
-            ? Option.some(project)
+            ? Option.some(testProject)
             : id === otherProjectId
               ? Option.some(otherProject)
               : Option.none(),
         ),
-      getByWorkspaceRoot: () => Effect.succeedSome(project),
+      getByWorkspaceRoot: () => Effect.succeedSome(testProject),
       workspaceScanDirectory: () => Effect.die("unused"),
       snapshot: Effect.die("unused"),
       getShell: () => Effect.die("unused"),
       listShells: () => Effect.die("unused"),
     }),
     Layer.mock(GitWorkflow.GitWorkflowService)({
-      repositoryRoot: () => Effect.succeed(project.workspaceRoot),
+      repositoryRoot: () => Effect.succeed(testProject.workspaceRoot),
       createWorktree,
       renameBranch,
       fetchWorktreeBaseCommit:
@@ -3378,3 +3385,94 @@ it.effect("replays an accepted send after the project disables the instance", ()
     }
   }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerFiles)));
 });
+
+it.effect("links the source node_modules into a fresh worktree when setup does not install", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({
+      prefix: "launch-node-modules-",
+    });
+    const sourceRoot = path.join(directory, "source");
+    const worktreePath = path.join(directory, "worktree");
+    yield* fileSystem.makeDirectory(path.join(sourceRoot, "node_modules"), { recursive: true });
+    yield* fileSystem.writeFileString(path.join(sourceRoot, "node_modules", "marker.txt"), "v1\n");
+    yield* fileSystem.makeDirectory(worktreePath, { recursive: true });
+    const harness = makeHarness({
+      workspaceRoot: sourceRoot,
+      createWorktree: (input) =>
+        Effect.succeed({
+          worktree: { path: worktreePath, refName: input.newRefName, headSha: "abc" },
+        } as never),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const launched = yield* launches.launch(
+        launchInput({
+          command: "command:launch:node-modules",
+          thread: "thread:launch:node-modules",
+          message: "Fix the parser",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      const projection = yield* preparationSettled(launched.threadId);
+      assert.equal(projection.runs[0]?.status, "starting");
+      assert.equal(projection.thread.worktreePath, worktreePath);
+      const link = path.join(worktreePath, "node_modules");
+      assert.equal((yield* fileSystem.lstat(link)).type, "SymbolicLink");
+      assert.equal(yield* fileSystem.readFileString(path.join(link, "marker.txt")), "v1\n");
+    }).pipe(Effect.provide(harness.layer));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("skips the node_modules link while an async setup can still install it", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({
+      prefix: "launch-node-modules-async-",
+    });
+    const sourceRoot = path.join(directory, "source");
+    const worktreePath = path.join(directory, "worktree");
+    yield* fileSystem.makeDirectory(path.join(sourceRoot, "node_modules"), { recursive: true });
+    yield* fileSystem.makeDirectory(worktreePath, { recursive: true });
+    const completion = yield* Deferred.make<{ exitCode: number | null; durationMs: number }>();
+    const harness = makeHarness({
+      workspaceRoot: sourceRoot,
+      createWorktree: (input) =>
+        Effect.succeed({
+          worktree: { path: worktreePath, refName: input.newRefName, headSha: "abc" },
+        } as never),
+      runSetup: () =>
+        Effect.succeed({
+          status: "started" as const,
+          async: true,
+          scriptId: "setup",
+          scriptName: "Setup",
+          scriptCommand: "vp install",
+          terminalId: "setup",
+          cwd: worktreePath,
+          completion: Deferred.await(completion),
+        }),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const launched = yield* launches.launch(
+        launchInput({
+          command: "command:launch:node-modules-async",
+          thread: "thread:launch:node-modules-async",
+          message: "Fix the parser",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      const projection = yield* preparationSettled(launched.threadId);
+      assert.equal(projection.runs[0]?.status, "starting");
+      assert.isTrue(
+        Option.isNone(
+          yield* fileSystem.lstat(path.join(worktreePath, "node_modules")).pipe(Effect.option),
+        ),
+      );
+      yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });
+    }).pipe(Effect.provide(harness.layer));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
