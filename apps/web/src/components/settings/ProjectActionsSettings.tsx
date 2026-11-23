@@ -2,7 +2,7 @@ import { thrownErrorMessage } from "@egresscode/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import { useScopedSettingsWriteAllowed } from "./useScopedSettings";
 import { AuthSettingsWriteScope } from "@egresscode/contracts";
-import { EnvironmentId, type T3ProjectFileScript } from "@egresscode/contracts";
+import { EnvironmentId, type EcProjectFileScript } from "@egresscode/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -87,7 +87,7 @@ export function ProjectActionsSettings() {
           script.name.toLowerCase() === fileScript.name.toLowerCase(),
       ),
   );
-  const importFileScript = async (fileScript: T3ProjectFileScript) => {
+  const importFileScript = async (fileScript: EcProjectFileScript) => {
     const payload: NewProjectScriptInput = {
       name: fileScript.name,
       command: fileScript.command,

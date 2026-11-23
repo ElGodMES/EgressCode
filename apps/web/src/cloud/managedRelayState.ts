@@ -1,12 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  createManagedRelayEcChatLinkRequest,
   createManagedRelayQueryManager,
-  createManagedRelayT3ChatLinkRequest,
   deregisterManagedRelayEnvironment,
   ManagedRelay,
   managedRelaySessionAtom,
   readManagedRelaySnapshotState,
-  unlinkManagedRelayT3Chat,
+  unlinkManagedRelayEcChat,
 } from "@egresscode/client-runtime/relay";
 import {
   createAtomCommandScheduler,
@@ -14,10 +14,10 @@ import {
 } from "@egresscode/client-runtime/state/runtime";
 import {
   DEFAULT_MANAGED_TUNNEL_LIMIT,
-  T3CHAT_PLAN_TUNNEL_LIMITS,
+  ECCHAT_PLAN_TUNNEL_LIMITS,
   type RelayClientDeviceRecord,
   type RelayClientEnvironmentRecord,
-  type RelayT3ChatLinkResponse,
+  type RelayEcChatLinkResponse,
 } from "@egresscode/contracts/relay";
 import type { EnvironmentId } from "@egresscode/contracts";
 import * as Context from "effect/Context";
@@ -67,7 +67,7 @@ export const createManagedRelayT3ChatLinkRequestCommand = createRuntimeCommand(
     scheduler: managedRelayMutationScheduler,
     concurrency: accountSerial,
     execute: (input: { readonly accountId: string }, registry) =>
-      createManagedRelayT3ChatLinkRequest(registry, input),
+      createManagedRelayEcChatLinkRequest(registry, input),
   },
 );
 
@@ -76,23 +76,23 @@ export const unlinkManagedRelayT3ChatCommand = createRuntimeCommand(managedRelay
   scheduler: managedRelayMutationScheduler,
   concurrency: accountSerial,
   execute: (input: { readonly accountId: string }, registry) =>
-    unlinkManagedRelayT3Chat(registry, input),
+    unlinkManagedRelayEcChat(registry, input),
 });
 
 const EMPTY_T3CHAT_LINK_ATOM = Atom.make(
-  AsyncResult.success<RelayT3ChatLinkResponse>({ available: false, link: null }),
+  AsyncResult.success<RelayEcChatLinkResponse>({ available: false, link: null }),
 ).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:web:t3chat-link:null"));
 
 export function useManagedRelayT3ChatLink() {
   const session = useAtomValue(managedRelaySessionAtom);
   const accountId = session?.accountId ?? null;
   const atom = accountId
-    ? managedRelayQueryManager.t3ChatLinkAtom(accountId)
+    ? managedRelayQueryManager.ecChatLinkAtom(accountId)
     : EMPTY_T3CHAT_LINK_ATOM;
   const snapshot = readManagedRelaySnapshotState(useAtomValue(atom));
   const refresh = () => {
     if (accountId) {
-      managedRelayQueryManager.refreshT3ChatLink(appAtomRegistry, accountId);
+      managedRelayQueryManager.refreshEcChatLink(appAtomRegistry, accountId);
     }
   };
 
@@ -151,7 +151,7 @@ export function useManagedRelayDevices() {
 export type ManagedTunnelUpgrade = "link" | "pro" | "premier" | null;
 
 // Mirrors the relay's cap: a manual override is exact, otherwise the T3 Chat plan raises the default.
-function managedTunnelCap(t3Chat: RelayT3ChatLinkResponse): {
+function managedTunnelCap(t3Chat: RelayEcChatLinkResponse): {
   readonly limit: number;
   readonly upgrade: ManagedTunnelUpgrade;
 } {
@@ -161,9 +161,9 @@ function managedTunnelCap(t3Chat: RelayT3ChatLinkResponse): {
   if (!t3Chat.available) return { limit: DEFAULT_MANAGED_TUNNEL_LIMIT, upgrade: null };
   switch (t3Chat.link?.plan) {
     case "premier":
-      return { limit: T3CHAT_PLAN_TUNNEL_LIMITS.premier, upgrade: null };
+      return { limit: ECCHAT_PLAN_TUNNEL_LIMITS.premier, upgrade: null };
     case "pro":
-      return { limit: T3CHAT_PLAN_TUNNEL_LIMITS.pro, upgrade: "premier" };
+      return { limit: ECCHAT_PLAN_TUNNEL_LIMITS.pro, upgrade: "premier" };
     case "free":
       return { limit: DEFAULT_MANAGED_TUNNEL_LIMIT, upgrade: "pro" };
     case undefined:
@@ -176,7 +176,7 @@ export function refreshManagedTunnelUsage() {
   const accountId = appAtomRegistry.get(managedRelaySessionAtom)?.accountId;
   if (!accountId) return;
   managedRelayQueryManager.refreshEnvironments(appAtomRegistry, accountId);
-  managedRelayQueryManager.refreshT3ChatLink(appAtomRegistry, accountId);
+  managedRelayQueryManager.refreshEcChatLink(appAtomRegistry, accountId);
 }
 
 /** Managed tunnels on this account and its cap. Null fields are still loading or failed. */

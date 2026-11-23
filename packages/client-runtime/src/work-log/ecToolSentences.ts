@@ -1,8 +1,8 @@
 import { msg } from "gt-i18n";
 
 /**
- * Whole sentences for each T3 MCP tool row, keyed by the tool's labels from
- * `@egresscode/shared/t3McpToolPresentation`. Resolve with `{ status }`, and for
+ * Whole sentences for each EC MCP tool row, keyed by the tool's labels from
+ * `@egresscode/shared/ecMcpToolPresentation`. Resolve with `{ status }`, and for
  * `changeRequest` also `{ changeRequest, number }`.
  */
 export interface EcToolSentence {
@@ -329,50 +329,50 @@ const EC_TOOL_SENTENCES: ReadonlyMap<string, EcToolSentence> = new Map<string, E
     },
   ],
   [
-    "Create\nCreating\nCreated\nT3 threads",
+    "Create\nCreating\nCreated\nEC threads",
     {
       detail: msg(
-        "{status, select, inProgress {Creating T3 threads} completed {Created T3 threads} failed {Failed to create T3 threads} declined {Declined to create T3 threads} stopped {Stopped creating T3 threads} other {Creating T3 threads}}",
+        "{status, select, inProgress {Creating EC threads} completed {Created EC threads} failed {Failed to create EC threads} declined {Declined to create EC threads} stopped {Stopped creating EC threads} other {Creating EC threads}}",
       ),
     },
   ],
   [
-    "Start\nStarting\nStarted\na T3 thread",
+    "Start\nStarting\nStarted\nan EC thread",
     {
       detail: msg(
-        "{status, select, inProgress {Starting a T3 thread} completed {Started a T3 thread} failed {Failed to start a T3 thread} declined {Declined to start a T3 thread} stopped {Stopped starting a T3 thread} other {Starting a T3 thread}}",
+        "{status, select, inProgress {Starting an EC thread} completed {Started an EC thread} failed {Failed to start an EC thread} declined {Declined to start an EC thread} stopped {Stopped starting an EC thread} other {Starting an EC thread}}",
       ),
     },
   ],
   [
-    "List\nListing\nListed\nT3 threads",
+    "List\nListing\nListed\nEC threads",
     {
       detail: msg(
-        "{status, select, inProgress {Listing T3 threads} completed {Listed T3 threads} failed {Failed to list T3 threads} declined {Declined to list T3 threads} stopped {Stopped listing T3 threads} other {Listing T3 threads}}",
+        "{status, select, inProgress {Listing EC threads} completed {Listed EC threads} failed {Failed to list EC threads} declined {Declined to list EC threads} stopped {Stopped listing EC threads} other {Listing EC threads}}",
       ),
     },
   ],
   [
-    "Read\nReading\nRead\na T3 thread",
+    "Read\nReading\nRead\nan EC thread",
     {
       detail: msg(
-        "{status, select, inProgress {Reading a T3 thread} completed {Read a T3 thread} failed {Failed to read a T3 thread} declined {Declined to read a T3 thread} stopped {Stopped reading a T3 thread} other {Reading a T3 thread}}",
+        "{status, select, inProgress {Reading an EC thread} completed {Read an EC thread} failed {Failed to read an EC thread} declined {Declined to read an EC thread} stopped {Stopped reading an EC thread} other {Reading an EC thread}}",
       ),
     },
   ],
   [
-    "Send\nSending\nSent\nto a T3 thread",
+    "Send\nSending\nSent\nto an EC thread",
     {
       detail: msg(
-        "{status, select, inProgress {Sending to a T3 thread} completed {Sent to a T3 thread} failed {Failed to send to a T3 thread} declined {Declined to send to a T3 thread} stopped {Stopped sending to a T3 thread} other {Sending to a T3 thread}}",
+        "{status, select, inProgress {Sending to an EC thread} completed {Sent to an EC thread} failed {Failed to send to an EC thread} declined {Declined to send to an EC thread} stopped {Stopped sending to an EC thread} other {Sending to an EC thread}}",
       ),
     },
   ],
   [
-    "Wait\nWaiting\nWaited\nfor a T3 thread",
+    "Wait\nWaiting\nWaited\nfor an EC thread",
     {
       detail: msg(
-        "{status, select, inProgress {Waiting for a T3 thread} completed {Waited for a T3 thread} failed {Failed to wait for a T3 thread} declined {Declined to wait for a T3 thread} stopped {Stopped waiting for a T3 thread} other {Waiting for a T3 thread}}",
+        "{status, select, inProgress {Waiting for an EC thread} completed {Waited for an EC thread} failed {Failed to wait for an EC thread} declined {Declined to wait for an EC thread} stopped {Stopped waiting for an EC thread} other {Waiting for an EC thread}}",
       ),
     },
   ],
@@ -393,10 +393,10 @@ const EC_TOOL_SENTENCES: ReadonlyMap<string, EcToolSentence> = new Map<string, E
     },
   ],
   [
-    "Interrupt\nInterrupting\nRequested an interrupt of\na T3 thread",
+    "Interrupt\nInterrupting\nRequested an interrupt of\nan EC thread",
     {
       detail: msg(
-        "{status, select, inProgress {Interrupting a T3 thread} completed {Requested an interrupt of a T3 thread} failed {Failed to interrupt a T3 thread} declined {Declined to interrupt a T3 thread} stopped {Stopped interrupting a T3 thread} other {Interrupting a T3 thread}}",
+        "{status, select, inProgress {Interrupting an EC thread} completed {Requested an interrupt of an EC thread} failed {Failed to interrupt an EC thread} declined {Declined to interrupt an EC thread} stopped {Stopped interrupting an EC thread} other {Interrupting an EC thread}}",
       ),
     },
   ],
@@ -769,10 +769,10 @@ const EC_TOOL_SENTENCES: ReadonlyMap<string, EcToolSentence> = new Map<string, E
     },
   ],
   [
-    "Update\nUpdating\nUpdated\nT3 thread metadata",
+    "Update\nUpdating\nUpdated\nEC thread metadata",
     {
       detail: msg(
-        "{status, select, inProgress {Updating T3 thread metadata} completed {Updated T3 thread metadata} failed {Failed to update T3 thread metadata} declined {Declined to update T3 thread metadata} stopped {Stopped updating T3 thread metadata} other {Updating T3 thread metadata}}",
+        "{status, select, inProgress {Updating EC thread metadata} completed {Updated EC thread metadata} failed {Failed to update EC thread metadata} declined {Declined to update EC thread metadata} stopped {Stopped updating EC thread metadata} other {Updating EC thread metadata}}",
       ),
     },
   ],

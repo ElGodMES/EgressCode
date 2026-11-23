@@ -1,0 +1,20 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "cxxNamespace": ["echighlights"],
+  "ios": {
+    "iosModuleName": "EcHighlightsNative"
+  },
+  "android": {
+    "androidNamespace": ["echighlights"],
+    "androidCxxLibName": "echighlights"
+  },
+  "autolinking": {
+    "EcHighlights": {
+      "all": {
+        "language": "c++",
+        "implementationClassName": "HybridEcHighlights"
+      }
+    }
+  },
+  "ignorePaths": ["node_modules", "Vendor"]
+}

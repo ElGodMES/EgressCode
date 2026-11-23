@@ -14,7 +14,7 @@ const kindOf = (url: string) => sourceControlClients.parseChangeRequestUrl(url)?
 
 describe("sourceControlClients.parseChangeRequestUrl", () => {
   it("reads a GitHub pull request, lower-casing the repository", () => {
-    expect(parse("https://github.com/EgressCode/T3Code/pull/123")).toEqual({
+    expect(parse("https://github.com/ElGodMES/EcCode/pull/123")).toEqual({
       host: "github.com",
       repository: "elgodmes/eccode",
       number: 123,
@@ -26,7 +26,7 @@ describe("sourceControlClients.parseChangeRequestUrl", () => {
       const url = `https://git.cafe/ElGodMES/EgressCode/${path}/23897`;
       expect(parse(url), path).toEqual({
         host: "git.cafe",
-        repository: "ElGodMES/EgressCode",
+        repository: "elgodmes/egresscode",
         number: 23897,
       });
       expect(kindOf(url), path).toBe("gitcafe");
@@ -300,18 +300,18 @@ describe("sourceControlClients.recognizeRemote", () => {
 describe("sourceControlClients repository keys", () => {
   // Persisted as `repositoryIdentity.canonicalKey` and in thread pull request keys.
   it.each([
-    ["git@github.com:EgressCode/T3Code.git", "github.com/elgodmes/eccode"],
+    ["git@github.com:ElGodMES/EcCode.git", "github.com/elgodmes/eccode"],
     ["ssh://git@gitlab.company.com:2222/team/project.git", "gitlab.company.com/team/project"],
     [
-      "git@ssh.dev.azure.com:v3/EgressCode/Platform/T3Code",
+      "git@ssh.dev.azure.com:v3/EgressCode/Platform/EcCode",
       "dev.azure.com/egresscode/platform/_git/eccode",
     ],
     [
-      "EgressCode@vs-ssh.visualstudio.com:v3/EgressCode/Platform/T3Code",
+      "EgressCode@vs-ssh.visualstudio.com:v3/EgressCode/Platform/EcCode",
       "egresscode.visualstudio.com/platform/_git/eccode",
     ],
     [
-      "https://EgressCode.visualstudio.com/DefaultCollection/Platform/_git/T3Code",
+      "https://EgressCode.visualstudio.com/DefaultCollection/Platform/_git/EcCode",
       "egresscode.visualstudio.com/defaultcollection/platform/_git/eccode",
     ],
     ["git@ssh.dev.azure.com:v3/o/p", "ssh.dev.azure.com/v3/o/p"],

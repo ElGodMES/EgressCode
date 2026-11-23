@@ -288,4 +288,31 @@ it.layer(NodeServices.layer)("t3 install", (it) => {
       assert.isFalse(isForegroundPs(""));
     }),
   );
+
+  it.effect("points non-standalone runs to the raw install scripts", () =>
+    Effect.gen(function* () {
+      const { provide } = yield* setup;
+      const nonStandalone = (platform: NodeJS.Platform) =>
+        provide(
+          installCli().pipe(
+            Effect.provideService(HostProcess.IsExecutable, false),
+            Effect.provideService(HostProcess.Platform, platform),
+          ),
+        ).pipe(Effect.flip);
+
+      const linuxError = yield* nonStandalone("linux");
+      assert.equal(linuxError._tag, "CliInstallError");
+      assert.include(
+        linuxError.reason,
+        "curl -fsSL https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.sh | sh",
+      );
+
+      const windowsError = yield* nonStandalone("win32");
+      assert.equal(windowsError._tag, "CliInstallError");
+      assert.include(
+        windowsError.reason,
+        "irm https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.ps1 | iex",
+      );
+    }),
+  );
 });

@@ -15,10 +15,10 @@ import {
   EC_MCP_TOOL_NAMES,
   isEcMcpServerName,
   isMcpToolIdentifier,
-  normalizeT3McpToolLabel,
+  normalizeEcMcpToolLabel,
   parseMcpQualifiedToolName,
   unwrapMcpWrapperToolCall,
-} from "@egresscode/shared/t3McpToolPresentation";
+} from "@egresscode/shared/ecMcpToolPresentation";
 import type {
   OrchestrationV2ProviderThreadNativeMetadata,
   ThreadTokenUsageSnapshot,
@@ -1131,12 +1131,12 @@ function acpMcpFallbackStdin(prefix: string, args: string | undefined): string |
   return pipe?.groups?.hereString ?? pipe?.groups?.body;
 }
 
-// Known T3 inventory gates matches, so server-name separators can stay loose. Kiro titles "@eccode/<tool>".
+// Known EC inventory gates matches, so server-name separators can stay loose. Kiro titles "@eccode/<tool>".
 const EC_MCP_TITLE_CALL =
-  /^(?:@|mcp[-_]{1,2})?(?:t3[-_ ]?code|ec[-_ ]?code)[-_.:/ ]{1,3}(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*)(?::.*)?$/i;
+  /^(?:@|mcp[-_]{1,2})?(?:ec[-_ ]?code|egress[-_ ]?code)[-_.:/ ]{1,3}(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*)(?::.*)?$/i;
 
 const EC_MCP_TITLE_SUFFIX_CALL =
-  /^(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*?)(?: \((?:t3[-_ ]?code|ec[-_ ]?code) MCP Server\)(?::|$)|[-_.](?:t3[-_ ]?code|ec[-_ ]?code)$)/i;
+  /^(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*?)(?: \((?:ec[-_ ]?code|egress[-_ ]?code) MCP Server\)(?::|$)|[-_.](?:ec[-_ ]?code|egress[-_ ]?code)$)/i;
 
 /**
  * glm and Kimi use bare names; Antigravity uses "Running <tool>". Kimi appends
@@ -1210,11 +1210,11 @@ export function extractMcpToolCallIdentity(
     [gooseExtension, gooseToolName],
   ] as const) {
     if (!isEcMcpServerName(originServer) || rawToolName.length === 0) continue;
-    const name = normalizeT3McpToolLabel(rawToolName);
+    const name = normalizeEcMcpToolLabel(rawToolName);
     const qualified = parseMcpQualifiedToolName(name);
     if (qualified) return { server: "eccode", tool: qualified.tool };
     const prefixed =
-      /^(?:@|mcp[-_]{1,2})?(?:t3[-_ ]?code|ec[-_ ]?code|egress[-_ ]?code)(?:[-_]direct)?[-_.:/ ]{1,3}(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*)$/i.exec(
+      /^(?:@|mcp[-_]{1,2})?(?:ec[-_ ]?code|egress[-_ ]?code)(?:[-_]direct)?[-_.:/ ]{1,3}(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*)$/i.exec(
         name,
       )?.groups?.tool;
     if (prefixed && isMcpToolIdentifier(prefixed)) return { server: "eccode", tool: prefixed };
@@ -1260,7 +1260,7 @@ export function extractMcpToolCallIdentity(
   for (const candidate of candidates) {
     const trimmed = candidate.trim().replace(/^Running\s+/i, "");
     const qualified = parseMcpQualifiedToolName(
-      normalizeT3McpToolLabel(trimmed.replace(/:\s*\{[\s\S]*$/u, "")),
+      normalizeEcMcpToolLabel(trimmed.replace(/:\s*\{[\s\S]*$/u, "")),
     );
     if (qualified) {
       return { server: qualified.isEcServer ? "eccode" : qualified.server, tool: qualified.tool };
@@ -1281,7 +1281,7 @@ export function extractMcpToolCallIdentity(
     const isEc = isEcMcpServerName(server);
     const qualifiedTitle = [toolCall.data.title, toolCall.title].some(
       (title) =>
-        typeof title === "string" && parseMcpQualifiedToolName(normalizeT3McpToolLabel(title)),
+        typeof title === "string" && parseMcpQualifiedToolName(normalizeEcMcpToolLabel(title)),
     );
     if ((isEc || qualifiedTitle) && isMcpToolIdentifier(server) && isMcpToolIdentifier(tool)) {
       return { server: isEc ? "eccode" : server, tool };
@@ -1464,7 +1464,7 @@ export function syntheticLoadSessionResponseFromInitialize(
   return {
     ...(modes ? { modes } : {}),
     _meta: {
-      t3SessionLoadReady: "replay_idle",
+      ecSessionLoadReady: "replay_idle",
     },
   };
 }

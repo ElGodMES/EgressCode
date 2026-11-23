@@ -3,9 +3,9 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./t3McpToolPresentationCopy": {
-      "types": "./src/t3McpToolPresentationCopy.ts",
-      "import": "./src/t3McpToolPresentationCopy.ts"
+    "./ecMcpToolPresentationCopy": {
+      "types": "./src/ecMcpToolPresentationCopy.ts",
+      "import": "./src/ecMcpToolPresentationCopy.ts"
     },
     "./usageLimitsCopy": {
       "types": "./src/usageLimitsCopy.ts",
@@ -247,9 +247,9 @@
       "types": "./src/projectSettings.ts",
       "import": "./src/projectSettings.ts"
     },
-    "./t3ProjectFile": {
-      "types": "./src/t3ProjectFile.ts",
-      "import": "./src/t3ProjectFile.ts"
+    "./ecProjectFile": {
+      "types": "./src/ecProjectFile.ts",
+      "import": "./src/ecProjectFile.ts"
     },
     "./orchestrationTiming": {
       "types": "./src/orchestrationTiming.ts",
@@ -511,9 +511,9 @@
       "types": "./src/orchestrationV2Timeline.ts",
       "import": "./src/orchestrationV2Timeline.ts"
     },
-    "./t3McpToolPresentation": {
-      "types": "./src/t3McpToolPresentation.ts",
-      "import": "./src/t3McpToolPresentation.ts"
+    "./ecMcpToolPresentation": {
+      "types": "./src/ecMcpToolPresentation.ts",
+      "import": "./src/ecMcpToolPresentation.ts"
     },
     "./Array": {
       "types": "./src/Array.ts",

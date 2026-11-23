@@ -365,7 +365,7 @@ describe("derived thread state through a streamed message", () => {
     parentCheckpointId: null,
     ordinalWithinScope: ordinal,
     appRunOrdinal: ordinal,
-    ref: CheckpointRef.make(`refs/t3/checkpoint-${ordinal}`),
+    ref: CheckpointRef.make(`refs/ec/checkpoint-${ordinal}`),
     status: "ready",
     files: [],
     capturedAt: v2Now,

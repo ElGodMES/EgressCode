@@ -1,6 +1,6 @@
 import type { OrchestrationV2TurnItem } from "@egresscode/contracts";
 import { HTML_RENDER_TOOL_NAME } from "@egresscode/shared/htmlRender";
-import { resolveT3McpToolId } from "@egresscode/shared/t3McpToolPresentation";
+import { resolveEcMcpToolId } from "@egresscode/shared/ecMcpToolPresentation";
 import { formatReadToolLabel, formatSearchToolLabel } from "@egresscode/shared/toolActivity";
 import {
   MAX_TOOL_OUTPUT_IMAGES,
@@ -37,7 +37,7 @@ type ToolItemBase = Omit<
 function openCodeToolProjectionKind(
   toolName: string,
 ): "command_execution" | "file_change" | "file_search" | "web_search" | "dynamic_tool" {
-  if (toolName.startsWith("mcp__") || resolveT3McpToolId(toolName) !== null) return "dynamic_tool";
+  if (toolName.startsWith("mcp__") || resolveEcMcpToolId(toolName) !== null) return "dynamic_tool";
   const normalized = toolName.toLowerCase();
   if (normalized === "todowrite") {
     return "dynamic_tool";

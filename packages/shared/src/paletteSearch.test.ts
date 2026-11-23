@@ -199,34 +199,34 @@ describe("scoreThreadSearch", () => {
   });
 
   it("finds a branch pasted with the app's worktree prefix", () => {
-    const subject = thread("Cmd+K search", { branch: "t3/cmdk-search-v2" });
-    expect(scoreThreadSearch(foldSearchQuery("t3/cmdk-search-v2"), subject, NOW)).not.toBeNull();
-    expect(scoreThreadSearch(foldSearchQuery("t3/cmdk"), subject, NOW)).not.toBeNull();
+    const subject = thread("Cmd+K search", { branch: "ec/cmdk-search-v2" });
+    expect(scoreThreadSearch(foldSearchQuery("ec/cmdk-search-v2"), subject, NOW)).not.toBeNull();
+    expect(scoreThreadSearch(foldSearchQuery("ec/cmdk"), subject, NOW)).not.toBeNull();
   });
 
   it("ranks a title holding the words above the app's own branch prefix and project name", () => {
     const busy = { activityAt: NOW, opens: { openedAt: NOW, score: 6, picks: [] } };
     expect(
-      rankTitles("t3 connect", [
+      rankTitles("ec connect", [
         thread("Diagnose Connect provisioning failures", {
           ...busy,
-          branch: "t3/diagnose-connect",
+          branch: "ec/diagnose-connect",
           projectTitle: "eccode",
         }),
-        thread("T3 Connect Tunnel Lifecycle Review", { projectTitle: "eccode" }),
+        thread("EC Connect Tunnel Lifecycle Review", { projectTitle: "eccode" }),
       ])[0],
-    ).toBe("T3 Connect Tunnel Lifecycle Review");
+    ).toBe("EC Connect Tunnel Lifecycle Review");
     expect(
       rankTitles("eccode", [
         thread("Fix sidebar lag", { ...busy, projectTitle: "eccode", branch: "eccode/sidebar" }),
-        thread("Egress Code vs Gemini Token Volume", { projectTitle: "slophouse" }),
+        thread("EC Code vs Gemini Token Volume", { projectTitle: "slophouse" }),
       ])[0],
-    ).toBe("Egress Code vs Gemini Token Volume");
+    ).toBe("EC Code vs Gemini Token Volume");
   });
 
   it("matches pull request numbers, branches, and projects with every token somewhere", () => {
     const subject = thread("Trim model lists", {
-      branch: "t3/trim-mcp-models",
+      branch: "ec/trim-mcp-models",
       projectTitle: "eccode",
       pullRequests: [{ number: 22889, title: "Smaller MCP payloads" }],
     });
@@ -247,7 +247,7 @@ describe("scoreThreadSearch", () => {
       [],
     );
     // Words with digits still forgive one.
-    expect(rankTitles("t3coed", [thread("eccode perf audit"), thread("Other")])).toEqual([
+    expect(rankTitles("eccoed", [thread("eccode perf audit"), thread("Other")])).toEqual([
       "eccode perf audit",
     ]);
     expect(rankTitles("oath2", [thread("Fix oauth2 redirect")])).toEqual(["Fix oauth2 redirect"]);
@@ -317,7 +317,7 @@ describe("scoreThreadSearch beyond Latin text and titles", () => {
 
   it("says which field matched when the title does not", () => {
     const subject = thread("Trim model lists", {
-      branch: "t3/cleanup-payloads",
+      branch: "ec/cleanup-payloads",
       pullRequests: [{ number: 22889, title: "Smaller MCP payloads" }],
     });
     for (const query of ["#22889", "pr 22889", "pr22889", "pull request #22889"]) {
@@ -336,12 +336,12 @@ describe("scoreThreadSearch beyond Latin text and titles", () => {
       ranges: [{ start: 0, end: 7 }],
     });
     expect(scoreThreadSearch("trim", subject, NOW)?.explain?.()).toBeUndefined();
-    // Nor is it in the flat t3-<hex> form used when a `t3` branch blocks nested refs.
-    const flat = thread("Add search", { branch: "t3-abcd1234" });
-    expect(scoreThreadSearch("t3", flat, NOW)).toBeNull();
-    expect(scoreThreadSearch("t3 connect", flat, NOW)).toBeNull();
+    // Nor is it in the flat ec-<hex> form used when an `ec` branch blocks nested refs.
+    const flat = thread("Add search", { branch: "ec-abcd1234" });
+    expect(scoreThreadSearch("ec", flat, NOW)).toBeNull();
+    expect(scoreThreadSearch("ec connect", flat, NOW)).toBeNull();
     expect(scoreThreadSearch("abcd1234", flat, NOW)).not.toBeNull();
-    for (const query of ["t3-abcd", "t3-abcd1234 connect", "connect t3-abcd1234"]) {
+    for (const query of ["ec-abcd", "ec-abcd1234 connect", "connect ec-abcd1234"]) {
       expect(scoreThreadSearch(query, { ...flat, projectTitle: "connect" }, NOW)).not.toBeNull();
     }
   });
@@ -371,9 +371,7 @@ describe("scoreThreadSearch beyond Latin text and titles", () => {
     // Short words before a mere prefix are a coincidence.
     expect(rankTitles("inth", [thread("Show skill names in thread overview")])).toEqual([]);
     expect(rankTitles("tos", [thread("Move Client State to Server")])).toEqual([]);
-    expect(rankTitles("t3co", [thread("Egress Code vs Gemini")])).toEqual([
-      "Egress Code vs Gemini",
-    ]);
+    expect(rankTitles("ecco", [thread("EC Code vs Gemini")])).toEqual(["EC Code vs Gemini"]);
     expect(rankTitles('"sidebar lag"', [thread("Fix sidebar lag")])).toEqual(["Fix sidebar lag"]);
     // A pasted query with a separate accent mark matches the composed title.
     expect(rankTitles("cafe\u0301", [thread("Café menu")])).toEqual(["Café menu"]);
@@ -470,7 +468,7 @@ describe("scoreThreadSearch with heavy use and loose input", () => {
       ],
     });
     for (const query of [
-      "eccode#22889",
+      "egresscode#22889",
       "github.com/ElGodMES/EgressCode/pull/22889",
       "https://github.com/ElGodMES/EgressCode/pull/22889/files",
       "5fe6f59c",
@@ -480,7 +478,7 @@ describe("scoreThreadSearch with heavy use and loose input", () => {
     }
     expect(scoreThreadSearch("github.com", subject, NOW)).toBeNull();
     // A number is never cut short.
-    for (const query of ["github.com/ElGodMES/EgressCode/pull/2288", "eccode#2288"]) {
+    for (const query of ["github.com/ElGodMES/EgressCode/pull/2288", "egresscode#2288"]) {
       expect(scoreThreadSearch(foldSearchQuery(query), subject, NOW), query).toBeNull();
     }
   });

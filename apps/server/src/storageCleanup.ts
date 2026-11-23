@@ -21,7 +21,7 @@ import type {
   ThreadId,
 } from "@egresscode/contracts";
 import { resolveWorktreeCleanup } from "@egresscode/shared/projectSettings";
-import { resolveWorktreeT3Home } from "@egresscode/shared/devHome";
+import { resolveWorktreeEcHome } from "@egresscode/shared/devHome";
 import { makeDrainableWorker } from "@egresscode/shared/DrainableWorker";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -1033,7 +1033,7 @@ const make = Effect.gen(function* () {
     // A git worktree's dev home is seeded from real data, so its threads and any
     // copied settings can point at the developer's real worktrees.
     const isWorktreeDevHome =
-      (yield* resolveWorktreeT3Home(config.baseDir)) === path.resolve(config.baseDir);
+      (yield* resolveWorktreeEcHome(config.baseDir)) === path.resolve(config.baseDir);
     for (const directory of isWorktreeDevHome
       ? [config.worktreesDir]
       : managedWorktreesDirectories(

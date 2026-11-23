@@ -1,9 +1,9 @@
 import {
   type EnvironmentId,
   EC_PROJECT_FILE_NAME,
-  type T3ProjectFile,
+  type EcProjectFile,
 } from "@egresscode/contracts";
-import { parseT3ProjectFile } from "@egresscode/shared/t3ProjectFile";
+import { parseEcProjectFile } from "@egresscode/shared/ecProjectFile";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useMessages } from "gt-react";
@@ -30,7 +30,7 @@ type ProjectFileMember = readonly [
 const memberProjectFilesAtom = Atom.family((membersKey: string) => {
   const members = JSON.parse(membersKey) as ReadonlyArray<ProjectFileMember>;
   return Atom.make((get) => {
-    const files = new Map<string, T3ProjectFile | null>();
+    const files = new Map<string, EcProjectFile | null>();
     for (const [environmentId, workspaceRoot, physicalProjectKey] of members) {
       const result = get(
         getProjectFileQueryAtom(environmentId, workspaceRoot, EC_PROJECT_FILE_NAME),
@@ -43,7 +43,7 @@ const memberProjectFilesAtom = Atom.family((membersKey: string) => {
         physicalProjectKey,
         data === null || data.exists === false || data.truncated
           ? null
-          : parseT3ProjectFile(data.contents),
+          : parseEcProjectFile(data.contents),
       );
     }
     return files;

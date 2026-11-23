@@ -7,19 +7,19 @@ import {
   EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER,
   EC_CODE_ORCHESTRATION_SECTIONS,
   EC_CODE_ORCHESTRATION_SECTIONS_RESOLVED_ROSTER,
-  t3AcpPromptWithInstructions,
-  t3OrchestrationPrompt,
-  t3OrchestrationSystemPrompt,
+  ecAcpPromptWithInstructions,
+  ecOrchestrationPrompt,
+  ecOrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
 
-describe("T3 device instructions", () => {
+describe("EC device instructions", () => {
   it("route device work through device_open and give Claude the line that loads the tools", () => {
     for (const intent of ["`device_list`", "`device_open`", "`agent-device`", "ssh", "`hostId`"]) {
       assert.include(EC_CODE_DEVICE_TOOL_INSTRUCTIONS, intent);
     }
     assert.notInclude(EC_CODE_DEVICE_TOOL_INSTRUCTIONS, "ToolSearch");
     const loadLine =
-      " Load them with ToolSearch `select:mcp__t3-code__device_list,mcp__t3-code__device_open,mcp__t3-code__device_screenshot,mcp__t3-code__device_close`.";
+      " Load them with ToolSearch `select:mcp__eccode__device_list,mcp__eccode__device_open,mcp__eccode__device_screenshot,mcp__eccode__device_close`.";
     assert.include(EC_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH, loadLine);
     assert.equal(
       EC_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH.replace(loadLine, ""),
@@ -43,14 +43,14 @@ describe("T3 device instructions", () => {
   });
 
   it("reach OpenCode and Cursor only when the session holds device access", () => {
-    assert.include(t3OrchestrationSystemPrompt(true, true), EC_CODE_DEVICE_TOOL_INSTRUCTIONS);
-    assert.notInclude(t3OrchestrationSystemPrompt(true, false), "## Egress Code devices");
-    assert.isUndefined(t3OrchestrationSystemPrompt(false, true));
+    assert.include(ecOrchestrationSystemPrompt(true, true), EC_CODE_DEVICE_TOOL_INSTRUCTIONS);
+    assert.notInclude(ecOrchestrationSystemPrompt(true, false), "## Egress Code devices");
+    assert.isUndefined(ecOrchestrationSystemPrompt(false, true));
 
     const firstRun = (hasDeviceTools: boolean) =>
-      t3OrchestrationPrompt({
+      ecOrchestrationPrompt({
         prompt: "Check the login screen.",
-        hasT3Mcp: true,
+        hasEcMcp: true,
         hasDeviceTools,
         orchestrationDelivered: false,
         deviceInstructionsDelivered: false,
@@ -59,9 +59,9 @@ describe("T3 device instructions", () => {
     assert.notInclude(firstRun(false), "## Egress Code devices");
 
     const laterRun = (deviceInstructionsDelivered: boolean) =>
-      t3OrchestrationPrompt({
+      ecOrchestrationPrompt({
         prompt: "Check the login screen.",
-        hasT3Mcp: true,
+        hasEcMcp: true,
         hasDeviceTools: true,
         orchestrationDelivered: true,
         deviceInstructionsDelivered,
@@ -74,37 +74,37 @@ describe("T3 device instructions", () => {
   it("reach ACP agents again when device access changes mid-thread", () => {
     const state = {
       interactionMode: "default",
-      hasT3Mcp: true,
+      hasEcMcp: true,
       hasDeviceTools: false,
       rosterResolved: false,
     } as const;
-    const withDevices = t3AcpPromptWithInstructions({
+    const withDevices = ecAcpPromptWithInstructions({
       prompt: "Check the login screen.",
       state: { ...state, hasDeviceTools: true },
       previousState: state,
     });
     assert.include(withDevices, EC_CODE_DEVICE_TOOL_INSTRUCTIONS);
     assert.equal(
-      t3AcpPromptWithInstructions({ prompt: "Again.", state, previousState: state }),
+      ecAcpPromptWithInstructions({ prompt: "Again.", state, previousState: state }),
       "Again.",
     );
     assert.notInclude(
-      t3AcpPromptWithInstructions({ prompt: "Hi.", state }),
+      ecAcpPromptWithInstructions({ prompt: "Hi.", state }),
       "## Egress Code devices",
     );
   });
 });
 
-describe("T3 orchestration instructions", () => {
+describe("EC orchestration instructions", () => {
   const discoveryLine = "Call `orchestrator_capabilities` once per thread";
   const rosterLine = "Teammates are pre-resolved";
 
   it("tell non-team agents to discover capabilities once per thread", () => {
-    assert.include(t3OrchestrationSystemPrompt(true, false), discoveryLine);
+    assert.include(ecOrchestrationSystemPrompt(true, false), discoveryLine);
     assert.include(
-      t3OrchestrationPrompt({
+      ecOrchestrationPrompt({
         prompt: "Check the login screen.",
-        hasT3Mcp: true,
+        hasEcMcp: true,
         hasDeviceTools: false,
         orchestrationDelivered: false,
         deviceInstructionsDelivered: false,
@@ -116,13 +116,13 @@ describe("T3 orchestration instructions", () => {
   });
 
   it("suppress capability discovery for pre-resolved rosters", () => {
-    const resolvedSystem = t3OrchestrationSystemPrompt(true, false, true);
+    const resolvedSystem = ecOrchestrationSystemPrompt(true, false, true);
     assert.include(resolvedSystem, rosterLine);
     assert.notInclude(resolvedSystem, discoveryLine);
 
-    const resolvedPrompt = t3OrchestrationPrompt({
+    const resolvedPrompt = ecOrchestrationPrompt({
       prompt: "Check the login screen.",
-      hasT3Mcp: true,
+      hasEcMcp: true,
       hasDeviceTools: false,
       orchestrationDelivered: false,
       deviceInstructionsDelivered: false,
@@ -174,12 +174,12 @@ describe("T3 orchestration instructions", () => {
   it("trims top-level, browser, desktop and linked-environment prose for delegated subagents", () => {
     const state = {
       interactionMode: "default",
-      hasT3Mcp: true,
+      hasEcMcp: true,
       hasDeviceTools: true,
       rosterResolved: false,
     } as const;
     for (const role of ["inspector", "planner", "coder", "implementation", "reviewer", "review"]) {
-      const subagent = t3AcpPromptWithInstructions({
+      const subagent = ecAcpPromptWithInstructions({
         prompt: "Check the diff.",
         state: { ...state, delegatedRole: role },
       });
@@ -197,27 +197,27 @@ describe("T3 orchestration instructions", () => {
       assert.include(subagent, "ACP fallback");
     }
 
-    const coder = t3AcpPromptWithInstructions({
+    const coder = ecAcpPromptWithInstructions({
       prompt: "Check the diff.",
       state: { ...state, delegatedRole: "coder" },
     });
     assert.include(coder, "ec_thread_read");
     assert.include(coder, "html_preview");
 
-    const inspector = t3AcpPromptWithInstructions({
+    const inspector = ecAcpPromptWithInstructions({
       prompt: "Survey the module.",
       state: { ...state, delegatedRole: "inspector" },
     });
     assert.notInclude(inspector, "ec_thread_read");
 
-    const followup = t3AcpPromptWithInstructions({
+    const followup = ecAcpPromptWithInstructions({
       prompt: "Again.",
       state: { ...state, delegatedRole: "coder" },
       previousState: { ...state, delegatedRole: "inspector" },
     });
     assert.include(followup, "ec_checklist");
 
-    const untrimmed = t3AcpPromptWithInstructions({ prompt: "Go.", state });
+    const untrimmed = ecAcpPromptWithInstructions({ prompt: "Go.", state });
     assert.include(untrimmed, "## Egress Code browser");
     assert.include(untrimmed, "ec_thread_launch");
     assert.include(untrimmed, "Orchestrator leading an agent team");
@@ -226,11 +226,11 @@ describe("T3 orchestration instructions", () => {
   it("reach ACP agents again when the roster becomes pre-resolved mid-thread", () => {
     const state = {
       interactionMode: "default",
-      hasT3Mcp: true,
+      hasEcMcp: true,
       hasDeviceTools: false,
       rosterResolved: false,
     } as const;
-    const resolved = t3AcpPromptWithInstructions({
+    const resolved = ecAcpPromptWithInstructions({
       prompt: "Check the login screen.",
       state: { ...state, rosterResolved: true },
       previousState: state,
@@ -238,7 +238,7 @@ describe("T3 orchestration instructions", () => {
     assert.include(resolved, rosterLine);
     assert.notInclude(resolved, discoveryLine);
     assert.equal(
-      t3AcpPromptWithInstructions({
+      ecAcpPromptWithInstructions({
         prompt: "Again.",
         state: { ...state, rosterResolved: true },
         previousState: { ...state, rosterResolved: true },

@@ -1,0 +1,9 @@
+{
+  "name": "@egresscode/mobile-highlights-native",
+  "version": "0.0.0",
+  "private": true,
+  "types": "./src/EcHighlights.nitro.ts",
+  "peerDependencies": {
+    "react-native-nitro-modules": "*"
+  }
+}

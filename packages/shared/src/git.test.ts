@@ -18,19 +18,19 @@ import {
 
 describe("normalizeGitRemoteUrl", () => {
   it("canonicalizes equivalent GitHub remotes across protocol variants", () => {
-    expect(normalizeGitRemoteUrl("git@github.com:EgressCode/T3Code.git")).toBe(
+    expect(normalizeGitRemoteUrl("git@github.com:ElGodMES/eccode.git")).toBe(
       "github.com/elgodmes/eccode",
     );
-    expect(normalizeGitRemoteUrl("https://github.com/EgressCode/T3Code.git")).toBe(
+    expect(normalizeGitRemoteUrl("https://github.com/ElGodMES/eccode.git")).toBe(
       "github.com/elgodmes/eccode",
     );
-    expect(normalizeGitRemoteUrl("ssh://git@github.com/EgressCode/T3Code")).toBe(
+    expect(normalizeGitRemoteUrl("ssh://git@github.com/ElGodMES/eccode")).toBe(
       "github.com/elgodmes/eccode",
     );
-    expect(normalizeGitRemoteUrl("https://github.com/EgressCode/T3Code.git?view=compact")).toBe(
+    expect(normalizeGitRemoteUrl("https://github.com/ElGodMES/eccode.git?view=compact")).toBe(
       "github.com/elgodmes/eccode",
     );
-    expect(normalizeGitRemoteUrl("https://github.com/EgressCode/T3Code.git#section")).toBe(
+    expect(normalizeGitRemoteUrl("https://github.com/ElGodMES/eccode.git#section")).toBe(
       "github.com/elgodmes/eccode",
     );
     expect(normalizeGitRemoteUrl("https://code.example.test/team/%C3%84pp.git")).toBe(
@@ -52,10 +52,10 @@ describe("normalizeGitRemoteUrl", () => {
   });
 
   it("preserves nested group paths for providers like GitLab", () => {
-    expect(normalizeGitRemoteUrl("git@gitlab.com:EgressCode/platform/T3Code.git")).toBe(
+    expect(normalizeGitRemoteUrl("git@gitlab.com:EgressCode/platform/eccode.git")).toBe(
       "gitlab.com/egresscode/platform/eccode",
     );
-    expect(normalizeGitRemoteUrl("https://gitlab.com/EgressCode/platform/T3Code.git")).toBe(
+    expect(normalizeGitRemoteUrl("https://gitlab.com/EgressCode/platform/eccode.git")).toBe(
       "gitlab.com/egresscode/platform/eccode",
     );
   });
@@ -255,7 +255,7 @@ describe("isTemporaryWorktreeBranch", () => {
     expect(isTemporaryWorktreeBranch("eccode/f4ae4e0e-f971-4d48-c4f2-9cf0aa54ab12")).toBe(false);
   });
 
-  it("matches the flat fallback used when a plain t3 branch exists", () => {
+  it("matches the flat fallback used when a plain ec branch exists", () => {
     const flat = flattenTemporaryWorktreeBranchName(`${WORKTREE_BRANCH_PREFIX}/deadbeef`);
     expect(flat).toBe(`${WORKTREE_BRANCH_PREFIX}-deadbeef`);
     expect(isTemporaryWorktreeBranch(flat)).toBe(true);

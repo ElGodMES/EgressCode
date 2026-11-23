@@ -11,29 +11,30 @@ import {
 
 describe("toolActivity", () => {
   it.each([
-    ["mcp__eccode__ec_ws_search", undefined, "Ec ws search"],
-    ["mcp__eccode__ec_ws_map", "mcp__eccode__ec_ws_map completed", "Ec ws map"],
-    ["eccode.ec_ws_search", null, "Ec ws search"],
-    ["eccode.ec_ws_search", "ec ws search", "Ec ws search"],
-    ["Tool", "mcp__eccode__ec_ws_search", "Ec ws search"],
-    ["mcp::eccode::ec_ws_map", "Map the workspace", "Map the workspace"],
-    [undefined, "mcp::eccode::ec_ws_map", "Ec ws map"],
+    ["mcp__eccode__ec_custom_search", undefined, "Ec custom search"],
+    ["mcp__eccode__ec_custom_map", "mcp__eccode__ec_custom_map completed", "Ec custom map"],
+    ["eccode.ec_custom_search", null, "Ec custom search"],
+    ["eccode.ec_custom_search", "ec custom search", "Ec custom search"],
+    ["Tool", "mcp__eccode__ec_custom_search", "Ec custom search"],
+    ["mcp::eccode::ec_custom_map", "Map the workspace", "Map the workspace"],
+    [undefined, "mcp::eccode::ec_custom_map", "Ec custom map"],
   ])("uses a readable MCP tool title for %s (%s)", (name, retainedTitle, title) => {
     expect(describeDynamicToolTitle(name, {}, retainedTitle)).toEqual({ kind: "title", title });
   });
 
-  it("leaves known checklist and explicit foreign dotted MCP tools to their presenters", () => {
+  it("leaves known EC MCP tools and explicit foreign dotted MCP tools to their presenters", () => {
     expect(describeDynamicToolTitle("mcp__eccode__ec_checklist", {})).toBeUndefined();
+    expect(describeDynamicToolTitle("mcp__eccode__ec_ws_search", {})).toBeUndefined();
     expect(describeDynamicToolTitle("Tool", {}, "mcp__eccode__ec_checklist")).toBeUndefined();
     expect(
-      describeDynamicToolTitle("weather.get_weather", {}, "mcp__eccode__ec_ws_search"),
+      describeDynamicToolTitle("weather.get_weather", {}, "mcp__eccode__ec_custom_search"),
     ).toBeUndefined();
   });
 
   it.each([
-    ["call_mcp_tool", "eccode", "ec_ws_map", "Ec ws map"],
-    ["Running call_mcp_tool", "eccode", "ec_ws_search", "Ec ws search"],
-    ["Tool", "eccode", "ec_ws_read", "Ec ws read"],
+    ["call_mcp_tool", "eccode", "ec_custom_map", "Ec custom map"],
+    ["Running call_mcp_tool", "eccode", "ec_custom_search", "Ec custom search"],
+    ["Tool", "eccode", "ec_custom_read", "Ec custom read"],
     ["Run call_mcp_tool?", "weather", "get_weather", "weather/get_weather"],
   ])("labels %s with the underlying MCP identity", (name, server, tool, title) => {
     expect(describeDynamicToolTitle(name, { ServerName: server, ToolName: tool })).toEqual({
@@ -87,7 +88,7 @@ describe("toolActivity", () => {
 
   it.each([
     "/home/dev/.ec/userdata/providers/antigravity/schema.json",
-    "/home/dev/.t3/userdata/providers/antigravity/schema.json",
+    "/home/dev/.ec/userdata/providers/antigravity/schema.json",
     "C:\\custom-home\\userdata\\providers\\antigravity\\schema.json",
     "file:///C:/Users/dev/.ec/userdata/providers/antigravity/schema.json",
     "~/.ec/userdata/providers/antigravity/schema.json",

@@ -5,8 +5,8 @@ import { DEFAULT_AGENT_ROLES, ProviderInstanceId } from "@egresscode/contracts";
 import { acpInstructionStateForTurn } from "@egresscode/provider-acp/server/adapter";
 import { McpProviderSessions } from "@egresscode/provider-core/server/McpProviderSessions";
 import {
-  t3AcpPromptWithInstructions,
-  type T3AcpInstructionState,
+  ecAcpPromptWithInstructions,
+  type EcAcpInstructionState,
 } from "@egresscode/provider-core/server/orchestrationInstructions";
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import * as Effect from "effect/Effect";
@@ -179,10 +179,10 @@ const codexAdditionalContext = () =>
     .join("");
 
 const acpBaseInstructionState = (interactionMode: "default" | "plan") =>
-  ({ interactionMode, hasT3Mcp: true, hasDeviceTools: true, rosterResolved: false }) as const;
+  ({ interactionMode, hasEcMcp: true, hasDeviceTools: true, rosterResolved: false }) as const;
 
-const acpInstructionBytes = (prompt: string, state: T3AcpInstructionState) =>
-  utf8Bytes(t3AcpPromptWithInstructions({ prompt, state })) - utf8Bytes(prompt);
+const acpInstructionBytes = (prompt: string, state: EcAcpInstructionState) =>
+  utf8Bytes(ecAcpPromptWithInstructions({ prompt, state })) - utf8Bytes(prompt);
 
 const BUDGET_TASK = "Fix the queue.";
 const BUDGET_PREINJECTED_CONTEXT =

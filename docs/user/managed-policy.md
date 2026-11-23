@@ -217,7 +217,7 @@ The limit decides which modes Egress Code asks the provider for. It is not a san
 `clients` lists how the server may run:
 
 - `desktop`: as the desktop app's own server.
-- `local-browser`: as a server only browsers on this machine reach, such as `npx -p t3 ec`.
+- `local-browser`: as a server only browsers on this machine reach, such as `ec`.
 - `remote`: reachable from phones, other computers, and github.com/ElGodMES/EgressCode over the network.
 
 `remote` is the line that matters. A server reachable from the network also accepts browsers on
@@ -291,7 +291,7 @@ The policy controls what Egress Code does. Agents run through each provider's ow
 own configuration, such as `~/.claude`, and which a user can also run outside Egress Code. To restrict
 those CLIs, use their own managed configuration, such as Claude Code's managed settings.
 
-On a managed Windows machine, the desktop app does not run a WSL environment. A Egress Code server a
+On a managed Windows machine, the desktop app does not run a WSL environment. An Egress Code server a
 user starts inside WSL reads `/etc/eccode/policy.json` in that distro, not the Windows policy.
 Deploy the policy file there too if your users run Egress Code in WSL.
 

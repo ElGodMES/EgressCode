@@ -5,7 +5,7 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
   PortSchema,
 } from "@egresscode/contracts";
-import { resolveWorktreeT3Home } from "@egresscode/shared/devHome";
+import { resolveWorktreeEcHome } from "@egresscode/shared/devHome";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { formatHostForUrl, isWildcardHost } from "@egresscode/shared/hostClassification";
 import { DEFAULT_SIGNAL_EXPORT } from "@egresscode/shared/observability";
@@ -50,7 +50,7 @@ import { authScopesFlag } from "./authScopes.ts";
 import { baseDirFlag, DurationFromString } from "./config.ts";
 import { hostShellWord, resolveHostCliCommand } from "./invocation.ts";
 
-const WELL_KNOWN_ENVIRONMENT_PATH = "/.well-known/t3/environment";
+const WELL_KNOWN_ENVIRONMENT_PATH = "/.well-known/ec/environment";
 const PAIR_PROBE_TIMEOUT = Duration.millis(2_500);
 // Tailscale's first HTTPS request may take seconds to provision a certificate.
 const TAILSCALE_PROBE_ATTEMPTS = 5;
@@ -282,7 +282,7 @@ const discoverPairTarget = Effect.fn("pair.discoverPairTarget")(function* (
     // `.t3` counts. Minting opens the target database with this checkout's
     // migrations, so falling back to the shared home could migrate the live
     // install with unreleased schema.
-    const worktreeHome = yield* resolveWorktreeT3Home(yield* HostProcess.WorkingDirectory);
+    const worktreeHome = yield* resolveWorktreeEcHome(yield* HostProcess.WorkingDirectory);
     if (worktreeHome !== undefined) {
       bases.push(worktreeHome);
       inLinkedWorktree = true;

@@ -45,7 +45,7 @@ import * as AcpRegistrySupport from "@egresscode/provider-acp-registry/server/Ac
 import * as AcpRegistryRuntimeCoordinator from "@egresscode/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import { ACP_SESSION_MODE_OPTION_ID } from "@egresscode/provider-acp/server/sessionConfig";
 import * as AcpSessionRuntime from "@egresscode/provider-acp/server/AcpSessionRuntime";
-import { t3AcpPromptWithInstructions } from "@egresscode/provider-core/server/orchestrationInstructions";
+import { ecAcpPromptWithInstructions } from "@egresscode/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@egresscode/provider-core/server/runtimeInstructions";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import {
@@ -1607,11 +1607,11 @@ describe("AcpRegistryAdapterV2", () => {
             type: "text",
             text:
               ordinal === 1
-                ? t3AcpPromptWithInstructions({
+                ? ecAcpPromptWithInstructions({
                     prompt: "test prompt",
                     state: {
                       interactionMode: "default",
-                      hasT3Mcp: false,
+                      hasEcMcp: false,
                       hasDeviceTools: false,
                       rosterResolved: false,
                     },

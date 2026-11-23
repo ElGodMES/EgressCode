@@ -43,7 +43,7 @@ describe("xAiPromptCompleteFromSessionUpdate", () => {
     expect(
       xAiPromptCompleteFromSessionUpdate({
         sessionId: "root",
-        update: { sessionUpdate: "hook_execution", prompt_id: "t3-xai-prompt-1" },
+        update: { sessionUpdate: "hook_execution", prompt_id: "ec-xai-prompt-1" },
       }),
     ).toBeNull();
     expect(
@@ -376,7 +376,7 @@ describe("XAiAcpExtension", () => {
 
     const rendered = grokCall(
       "call-85597c6c-6fb8-4c9c-a6a8-12c4a74ebc96-1",
-      "t3-code__html_render",
+      "ec-code__html_render",
       { path: "a.html" },
       {
         status: "completed",
@@ -1406,7 +1406,7 @@ describe("XAiAcpExtension", () => {
         sessionId: "root-session",
         update: {
           sessionUpdate: "turn_completed",
-          prompt_id: "t3-xai-prompt-1",
+          prompt_id: "ec-xai-prompt-1",
           stop_reason: "end_turn",
         },
       });

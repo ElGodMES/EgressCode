@@ -226,7 +226,7 @@ describe("scratchpad", () => {
     ].join("\n");
     const t1 = "2026-11-20T15:00:00.000Z";
     const t2 = "2026-11-20T15:00:00.000Z";
-    const t3 = "2026-11-20T15:05:00.000Z";
+    const ts3 = "2026-11-20T15:05:00.000Z";
 
     const s1 = appendScratchpadNote(legacy, {
       author: "Coder",
@@ -241,7 +241,7 @@ describe("scratchpad", () => {
     const s3 = appendScratchpadNote(s2.content, {
       author: "Reviewer",
       note: "Newest emoji 🚀日本語 tail",
-      timestamp: t3,
+      timestamp: ts3,
     });
 
     const coderAll = readScratchpadNotes(s3.content, { author: "CODER" });
@@ -261,7 +261,7 @@ describe("scratchpad", () => {
     const huge = appendScratchpadNote("", {
       author: "Coder",
       note: "x".repeat(DEFAULT_SCRATCHPAD_READ_MAX_BYTES + 200),
-      timestamp: t3,
+      timestamp: ts3,
     });
     const defaultBounded = readScratchpadNotes(huge.content);
     expect(defaultBounded.truncated).toBe(true);

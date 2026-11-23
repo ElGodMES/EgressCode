@@ -164,8 +164,8 @@ describe("LinearIssueTracker", () => {
   it.effect("lists a team's issues as summaries keyed by identifier", () =>
     Effect.gen(function* () {
       const { tracker, requests } = fakeLinear({
-        T3Viewer: () => ({ viewer: JULIUS, teams: { nodes: [] } }),
-        T3Issues: (variables) => {
+        EcViewer: () => ({ viewer: JULIUS, teams: { nodes: [] } }),
+        EcIssues: (variables) => {
           expect(variables.filter).toMatchObject({
             team: { key: { eq: "ENG" } },
             state: { type: { nin: ["completed", "canceled", "duplicate"] } },
@@ -224,7 +224,7 @@ describe("LinearIssueTracker", () => {
       // Linear's reset header is an absolute time in epoch milliseconds.
       const resetAt = 4_102_444_800_000;
       const limited = fakeLinear({
-        T3Issues: () =>
+        EcIssues: () =>
           new Response(JSON.stringify({ errors: [{ message: "Rate limited" }] }), {
             status: 429,
             headers: {
@@ -251,23 +251,23 @@ describe("LinearIssueTracker", () => {
       const created: Array<unknown> = [];
       const deleted: Array<unknown> = [];
       const { tracker } = fakeLinear({
-        T3Viewer: () => ({ viewer: JULIUS, teams: { nodes: [] } }),
-        T3Issue: (variables) => {
+        EcViewer: () => ({ viewer: JULIUS, teams: { nodes: [] } }),
+        EcIssue: (variables) => {
           // Linear refuses a page of zero comments, which fails the write that looked the issue up.
           expect(variables.comments).toBeGreaterThan(0);
           return { issue: bareDetail(String(variables.id)) };
         },
-        T3CommentReactions: (variables) => ({
+        EcCommentReactions: (variables) => ({
           comment: {
             issue: { id: variables.id === "cmt_own" ? "iss_ENG-1" : "iss_OPS-9" },
             reactions: [{ id: "r1", emoji: "+1", user: JULIUS }],
           },
         }),
-        T3ReactionCreate: (variables) => {
+        EcReactionCreate: (variables) => {
           created.push(variables.input);
           return { reactionCreate: { success: true } };
         },
-        T3ReactionDelete: (variables) => {
+        EcReactionDelete: (variables) => {
           deleted.push(variables.id);
           return { reactionDelete: { success: true } };
         },
@@ -292,8 +292,8 @@ describe("LinearIssueTracker", () => {
   it.effect("reads an issue with its comments, reactions, history and linked pull requests", () =>
     Effect.gen(function* () {
       const { tracker } = fakeLinear({
-        T3Viewer: () => ({ viewer: JULIUS, teams: { nodes: [] } }),
-        T3Issue: () => ({
+        EcViewer: () => ({ viewer: JULIUS, teams: { nodes: [] } }),
+        EcIssue: () => ({
           issue: issue("ENG-7", {
             comments: {
               nodes: [
@@ -390,7 +390,7 @@ describe("LinearIssueTracker", () => {
       const updates: Array<Record<string, unknown>> = [];
       const { tracker } = fakeLinear(
         {
-          T3Team: () => ({
+          EcTeam: () => ({
             teams: {
               nodes: [
                 {
@@ -413,7 +413,7 @@ describe("LinearIssueTracker", () => {
             },
             issueLabels: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
           }),
-          T3IssueUpdate: (variables) => {
+          EcIssueUpdate: (variables) => {
             updates.push(variables);
             return { issueUpdate: { success: true } };
           },
@@ -427,7 +427,7 @@ describe("LinearIssueTracker", () => {
       expect(unauthenticated.reason).toBe("unauthenticated");
 
       const connected = fakeLinear({
-        T3Team: () => ({
+        EcTeam: () => ({
           teams: {
             nodes: [
               {
@@ -450,8 +450,8 @@ describe("LinearIssueTracker", () => {
           },
           issueLabels: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
         }),
-        T3Issue: (variables) => ({ issue: bareDetail(String(variables.id)) }),
-        T3IssueUpdate: (variables) => {
+        EcIssue: (variables) => ({ issue: bareDetail(String(variables.id)) }),
+        EcIssueUpdate: (variables) => {
           updates.push(variables);
           return { issueUpdate: { success: true } };
         },

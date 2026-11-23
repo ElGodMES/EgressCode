@@ -3,11 +3,11 @@ import type { ToolLifecycleItemType } from "@egresscode/contracts";
 import {
   isEcMcpServerName,
   isMcpToolIdentifier,
-  normalizeT3McpToolLabel,
+  normalizeEcMcpToolLabel,
   parseMcpQualifiedToolName,
-  resolveT3McpToolDefinition,
+  resolveEcMcpToolDefinition,
   unwrapMcpWrapperToolCall,
-} from "./t3McpToolPresentation.ts";
+} from "./ecMcpToolPresentation.ts";
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -61,7 +61,7 @@ export type DynamicToolTitle =
 
 function mcpToolNameForTitle(value: string | null | undefined): string | undefined {
   if (!value) return undefined;
-  const label = normalizeT3McpToolLabel(value);
+  const label = normalizeEcMcpToolLabel(value);
   const qualified = parseMcpQualifiedToolName(label);
   if (qualified) return qualified.tool;
   const dot = label.indexOf(".");
@@ -106,17 +106,17 @@ export function describeDynamicToolTitle(
     mcpToolNameForTitle(trimmedName) ?? (trimmedName?.includes(".") ? undefined : titleTool);
   if (
     !tool ||
-    resolveT3McpToolDefinition(trimmedName, input) ||
-    (!trimmedName?.includes(".") && titleTool && resolveT3McpToolDefinition(title, input))
+    resolveEcMcpToolDefinition(trimmedName, input) ||
+    (!trimmedName?.includes(".") && titleTool && resolveEcMcpToolDefinition(title, input))
   ) {
     return undefined;
   }
   const humanized = tool.replace(/[_-]+/g, " ").trimEnd();
-  const normalizedTitle = title ? normalizeT3McpToolLabel(title).toLowerCase() : undefined;
+  const normalizedTitle = title ? normalizeEcMcpToolLabel(title).toLowerCase() : undefined;
   if (
     title &&
     !titleTool &&
-    normalizedTitle !== normalizeT3McpToolLabel(trimmedName ?? "").toLowerCase() &&
+    normalizedTitle !== normalizeEcMcpToolLabel(trimmedName ?? "").toLowerCase() &&
     normalizedTitle !== tool.toLowerCase() &&
     title !== humanized
   ) {

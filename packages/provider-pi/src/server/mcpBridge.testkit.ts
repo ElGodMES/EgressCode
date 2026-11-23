@@ -55,7 +55,7 @@ export async function loadMcpBridge(
   const tools: RegisteredTool[] = [];
   const requests: Array<{ readonly method: string; readonly params?: unknown }> = [];
   let activeTools = ["read"];
-  let bridgeSourcePath = "/fixture/pi-t3-extension.ts";
+  let bridgeSourcePath = "/fixture/pi-ec-extension.ts";
   const transports: Array<{
     readonly url: string;
     readonly authorization: string;
@@ -86,12 +86,12 @@ export async function loadMcpBridge(
       "async function",
     ),
   );
-  await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
+  await NodeVM.runInNewContext(`${source}\necMcpExtension(pi)`, {
     process: {
       env: {
         EC_MCP_URL: "http://fixture.invalid/mcp",
         EC_MCP_BEARER_TOKEN: "fixture-token",
-        EC_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
+        EC_PI_MCP_EXTENSION_PATH: "/fixture/pi-ec-extension.ts",
         EC_PI_RUNTIME_MODE: options.runtimeMode,
       },
     },

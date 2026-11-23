@@ -1196,12 +1196,12 @@ describe("environment query lifecycle", () => {
       const harness = yield* makeEnvironmentQueryHarness(Effect.void);
       const entry = (name: string): FilesystemBrowseEntry => ({
         name,
-        fullPath: `/tmp/t3-11476-repro/${name}`,
+        fullPath: `/tmp/ec-11476-repro/${name}`,
       });
       let onDisk = [entry("existing")];
       const client = {
         [WS_METHODS.filesystemBrowse]: () =>
-          Effect.sync(() => ({ parentPath: "/tmp/t3-11476-repro/", entries: onDisk })),
+          Effect.sync(() => ({ parentPath: "/tmp/ec-11476-repro/", entries: onDisk })),
       } as unknown as RpcSession.RpcSession["client"];
       yield* SubscriptionRef.set(
         harness.supervisorSession,
@@ -1209,7 +1209,7 @@ describe("environment query lifecycle", () => {
       );
       const atom = createFilesystemEnvironmentAtoms(harness.runtime).browse({
         environmentId: QUERY_ENVIRONMENT.environmentId,
-        input: { partialPath: "/tmp/t3-11476-repro/" },
+        input: { partialPath: "/tmp/ec-11476-repro/" },
       });
       const registry = AtomRegistry.make();
       yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));

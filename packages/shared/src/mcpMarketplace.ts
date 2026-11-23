@@ -13,7 +13,7 @@ export interface MarketplaceStdioServer {
   readonly env?: Readonly<Record<string, string>>;
 }
 
-/** Curated stdio servers. Egress Code did not inherit a marketplace from T3. */
+/** Curated stdio servers. Egress Code did not inherit a marketplace from upstream. */
 export const MCP_MARKETPLACE_SERVERS: readonly McpMarketplaceServer[] = [
   {
     id: "filesystem",

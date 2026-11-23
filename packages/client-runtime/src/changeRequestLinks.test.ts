@@ -42,7 +42,7 @@ describe("findProjectForChangeRequest", () => {
       project({
         canonicalKey: "github.com/ElGodMES/EgressCode",
         provider: SourceControlProviderKind.make("github"),
-        owner: "pingdotgg",
+        owner: "egresscode",
         name: "eccode",
       }),
     ];

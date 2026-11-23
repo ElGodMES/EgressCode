@@ -1,7 +1,7 @@
 import type { AssetResource, OrchestrationV2TurnItem } from "@egresscode/contracts";
 import { commandItemOutput } from "@egresscode/shared/commandOutput";
 import { MCP_APP_OUTPUT_KEY } from "@egresscode/shared/mcpApp";
-import { unwrapMcpWrapperToolCall } from "@egresscode/shared/t3McpToolPresentation";
+import { unwrapMcpWrapperToolCall } from "@egresscode/shared/ecMcpToolPresentation";
 import {
   mcpToolResultOutput,
   toolOutputImageBlocks,

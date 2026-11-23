@@ -16,8 +16,8 @@ describe("connectAuth", () => {
     });
     const parsed = new URL(url);
 
-    expect(parsed.origin).toBe("https://github.com/ElGodMES/EgressCode");
-    expect(parsed.pathname).toBe("/connect");
+    expect(parsed.origin).toBe("https://github.com");
+    expect(parsed.pathname).toBe("/ElGodMES/EgressCode/connect");
     expect(parsed.search).toBe("");
     expect(readConnectAuthorizeRequest(parsed)).toEqual({
       state: "q7mK9xV2pL4nR8sT6wYzAQ",

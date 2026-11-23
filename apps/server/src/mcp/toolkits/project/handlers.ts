@@ -31,7 +31,7 @@ import {
   resolveProjectFileBackedSetting,
   resolveProjectSettings,
 } from "@egresscode/shared/projectSettings";
-import { parseT3ProjectFile } from "@egresscode/shared/t3ProjectFile";
+import { parseEcProjectFile } from "@egresscode/shared/ecProjectFile";
 import { resolveRuntimeMode } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -110,7 +110,7 @@ const projectFileThreadEnvMode = Effect.fn("mcp.projectFileThreadEnvMode")(funct
   return resolveProjectFileBackedSetting(
     "defaultThreadEnvMode",
     null,
-    contents === null ? null : parseT3ProjectFile(contents),
+    contents === null ? null : parseEcProjectFile(contents),
   ).value;
 });
 

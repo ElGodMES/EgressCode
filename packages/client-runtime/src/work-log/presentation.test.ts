@@ -203,7 +203,7 @@ describe("resolveWorkEntryToolPresentation", () => {
     expect(workEntryDisplayIndicatesToolFailure(childFailure)).toBe(false);
   });
   it.each([
-    "mcp__t3-code__preview_click",
+    "mcp__ec-code__preview_click",
     "mcp__ec_code__preview_click",
     "mcp__eccode__preview_click",
     "eccode.preview_click",

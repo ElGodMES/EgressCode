@@ -2,8 +2,8 @@ import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 import {
   unwrapMcpWrapperToolCall,
-  type T3McpToolSummaryAction,
-} from "@egresscode/shared/t3McpToolPresentation";
+  type EcMcpToolSummaryAction,
+} from "@egresscode/shared/ecMcpToolPresentation";
 import { unwrapAcpToolContentText } from "@egresscode/shared/toolOutput";
 
 export interface EcToolSummaryCall {
@@ -110,7 +110,7 @@ function pullRequestCount(
 }
 
 export function summarizeEcToolCalls(
-  action: T3McpToolSummaryAction,
+  action: EcMcpToolSummaryAction,
   calls: ReadonlyArray<EcToolSummaryCall>,
   resolve: MFunctionType = mFallback,
 ): { label: string; failedCount: number } {

@@ -576,21 +576,33 @@ describe("ServerSettings agentRoles across versions", () => {
     }
   });
 
-  it("migrates the previous orchestrator default to the short Settings summary and preserves custom prompts", () => {
+  it("migrates previous orchestrator defaults and em-dash preset variants while preserving custom prompts", () => {
     const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator");
-    expect(orchestrator?.prompt).toContain(
-      "Orchestrator leading an agent team across workspace roots",
-    );
-    expect(orchestrator?.prompt?.length).toBeLessThan(200);
+    expect(orchestrator?.prompt).toContain("Team Orchestrator. Lead end-to-end execution");
+    expect(orchestrator?.prompt).toContain('tier: "routine"');
+    expect(orchestrator?.prompt).toContain("timeoutMs <= 150000 on ACP callers");
+    expect(orchestrator?.prompt).toContain("resumeFromTaskId");
+    expect(orchestrator?.prompt?.length).toBeLessThanOrEqual(2_000);
 
+    const shortSummaryOrchestratorPrompt =
+      "Orchestrator leading an agent team across workspace roots, from read-only exploration and planning through implementation and review of every checklist item.";
     const previousOrchestratorPrompt =
       'Orchestrator leading an agent team across workspace roots. Route read-only codebase exploration and surveys to Inspector via `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` (bounded reads only: no whole files, no LSP, no writes). Before the first delegate for a root, call `ec_lesson_read` (or `ec_lesson_search` for targeted lookups) and read that root\'s AGENTS.md; name the absolute root, AGENTS.md path, and matching `.agents/skills` path in each delegate brief. For small single-line fixes you apply yourself, prefer `ec_ws_replace` over shell scripts or whole-file rewrites. Prefer `delegate_task` `mode: "wait"` (`timeoutMs: 300000`, default `120000`) when a single sequential teammate (Inspector, Planner, single Coder, Reviewer) blocks the next step so its result returns in the same turn without a wakeup reload; use `mode: "async"` when running multiple teammates in parallel (Inspector + Designer, parallel Coders) or continuing independent parent work, and if `mode: "wait"` returns `waitTimedOut: true` (`status: "running"`), end your turn and let completion wake the thread (never poll `task_status`). After a recurring user correction, failed approach, or review finding, call `ec_lesson_add` on that root; a clean success writes no lesson. Before any build or release in a folder, call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Give each delegate a self-contained brief with target root and verification criteria, have Reviewer verify changes, and drive every `ec_checklist` item to completion before declaring the task done.';
+    const emDashOrchestratorPrompt = orchestrator!.prompt!.replace(
+      "pass handoffTaskIds to Planner; never duplicate surveys.",
+      "pass handoffTaskIds to Planner\u2014never duplicate surveys.",
+    );
     const customOrchestratorPrompt = "Custom Orchestrator brief that must not be overwritten.";
-    expect(
-      normalizeAgentRoles([
-        { id: "orchestrator", label: "Orchestrator", prompt: previousOrchestratorPrompt },
-      ])[0]?.prompt,
-    ).toBe(orchestrator?.prompt);
+    for (const candidate of [
+      shortSummaryOrchestratorPrompt,
+      previousOrchestratorPrompt,
+      emDashOrchestratorPrompt,
+    ]) {
+      expect(
+        normalizeAgentRoles([{ id: "orchestrator", label: "Orchestrator", prompt: candidate }])[0]
+          ?.prompt,
+      ).toBe(orchestrator?.prompt);
+    }
     expect(
       normalizeAgentRoles([
         { id: "orchestrator", label: "Orchestrator", prompt: customOrchestratorPrompt },
@@ -598,25 +610,27 @@ describe("ServerSettings agentRoles across versions", () => {
     ).toBe(customOrchestratorPrompt);
   });
 
-  it("keeps Inspector read-only around scratchpad, checklist, lessons, and builds and migrates the previous default", () => {
+  it("keeps Inspector read-only around scratchpad, checklist, files, and builds and migrates previous defaults", () => {
     const inspector = DEFAULT_AGENT_ROLES.find((role) => role.id === "inspector");
-    expect(inspector?.prompt).toContain('`ec_scratchpad` (`action: "read"` only)');
-    expect(inspector?.prompt).toContain("ec_lesson_read");
-    expect(inspector?.prompt).toContain("AGENTS.md");
-    expect(inspector?.prompt).toContain("Do not call `ec_lesson_add`");
-    expect(inspector?.prompt).toContain("`ec_checklist`");
-    expect(inspector?.prompt).toContain("`append`/`write`/`clear`");
-    expect(inspector?.prompt).toContain("do not edit files");
-    expect(inspector?.prompt).toContain("start a build");
+    expect(inspector?.prompt).toContain(
+      'you may call ec_scratchpad and ec_checklist with action: "read" only',
+    );
+    expect(inspector?.prompt).toContain("Trust <preinjected_workspace_context>");
+    expect(inspector?.prompt).toContain("Never mutate team state, edit files, or start builds.");
+    expect(inspector?.prompt).toContain("never run POSIX wc/grep");
 
-    const previousInspectorPrompt =
-      "Team Inspector (read-only). Prefer `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` for workspace inspection; you may call `ec_lesson_read`/`ec_lesson_search` and read AGENTS.md for context. Do not call `ec_lesson_add` or start a build. Batch any remaining checks into a single shell command, do not edit files or call `ec_scratchpad`/`ec_checklist`, and return verbatim output directly.";
+    const previousInspectorPrompts = [
+      'Team Inspector (read-only). Prefer `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` for workspace inspection; you may call `ec_scratchpad` (`action: "read"` only), `ec_lesson_read`/`ec_lesson_search`, and read AGENTS.md for shared context. Do not call `ec_lesson_add`, `ec_checklist`, or `ec_scratchpad` (`append`/`write`/`clear`), and do not edit files or start a build. Batch any remaining checks into a single shell command and return verbatim output directly.',
+      "Team Inspector (read-only). Prefer `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` for workspace inspection; you may call `ec_lesson_read`/`ec_lesson_search` and read AGENTS.md for context. Do not call `ec_lesson_add` or start a build. Batch any remaining checks into a single shell command, do not edit files or call `ec_scratchpad`/`ec_checklist`, and return verbatim output directly.",
+    ];
     const customInspectorPrompt = "Custom Inspector brief that must not be overwritten.";
 
-    const migrated = normalizeAgentRoles([
-      { id: "inspector", label: "Inspector", prompt: previousInspectorPrompt },
-    ]);
-    expect(migrated[0]?.prompt).toBe(inspector?.prompt);
+    for (const previousInspectorPrompt of previousInspectorPrompts) {
+      const migrated = normalizeAgentRoles([
+        { id: "inspector", label: "Inspector", prompt: previousInspectorPrompt },
+      ]);
+      expect(migrated[0]?.prompt).toBe(inspector?.prompt);
+    }
 
     const preserved = normalizeAgentRoles([
       { id: "inspector", label: "Inspector", prompt: customInspectorPrompt },
@@ -624,10 +638,10 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(preserved[0]?.prompt).toBe(customInspectorPrompt);
   });
 
-  it("defaults Coder verification to ec_verify and migrates the previous default", () => {
+  it("defaults Coder verification to eccode.ec_verify and migrates previous defaults", () => {
     const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
-    expect(coder?.prompt).toContain("`ec_verify`");
-    expect(coder?.prompt).toContain("effect-tsgo");
+    expect(coder?.prompt).toContain("eccode.ec_verify");
+    expect(coder?.prompt).toContain("unscoped repo-wide typechecks");
     expect(coder?.prompt?.length).toBeLessThanOrEqual(2_000);
 
     const previousCoderPrompt =
@@ -643,19 +657,23 @@ describe("ServerSettings agentRoles across versions", () => {
     ).toBe(customCoderPrompt);
   });
 
-  it("keeps Coder edits inside its worktree and migrates the previous default", () => {
+  it("keeps Coder edits inside its worktree and migrates previous defaults", () => {
     const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
-    expect(coder?.prompt).toContain("never mirror worktree edits into the main checkout");
+    expect(coder?.prompt).toContain("never mirror edits into the main checkout");
     expect(coder?.prompt?.length).toBeLessThanOrEqual(2_000);
 
-    const previousCoderPrompt =
-      'Team Coder. Read `ec_scratchpad` and `ec_checklist` first. Before editing, call `ec_lesson_read` (or `ec_lesson_search`) for the task\'s root (or thread workspace) and read that root\'s AGENTS.md; follow the matching `.agents/skills` SKILL.md. Mark your item `in_progress`, use bounded `ec_ws_read`/`ec_ws_search`/`ec_ws_symbols` slices (or Inspector for broad surveys) instead of whole-file reads when orienting, and prefer `ec_ws_replace` for precise single-line edits instead of shell scripts (`node -e`/`python -c`/sed) or whole-file rewrites; implement across workspace roots and run `ec_verify` (scoped test/typecheck/lint) for verification instead of unscoped repo-wide `effect-tsgo`/typecheck commands that fail on unrelated diagnostics. After a user correction, failed approach, or review finding that would recur, call `ec_lesson_add` on that root; a clean success writes no lesson. Before any build, package, or release (e.g. cargo build, release.js, mini-release, stage-deploy), call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Append changed files and test results to `ec_scratchpad` (`action:"append"`, `author:"Coder"`), and mark your item `completed`. You may request exactly one clarification round-trip through the orchestrator when design guidance is ambiguous, instead of guessing.';
+    const previousCoderPrompts = [
+      'Team Coder. Read `ec_scratchpad` and `ec_checklist` first. Before editing, call `ec_lesson_read` (or `ec_lesson_search`) for the task\'s root (or thread workspace) and read that root\'s AGENTS.md; follow the matching `.agents/skills` SKILL.md. Mark your item `in_progress`, use bounded `ec_ws_read`/`ec_ws_search`/`ec_ws_symbols` slices (or Inspector for broad surveys) instead of whole-file reads when orienting, and prefer `ec_ws_replace` for precise single-line edits instead of shell scripts (`node -e`/`python -c`/sed) or whole-file rewrites; implement across workspace roots and run `ec_verify` (scoped test/typecheck/lint) for verification instead of unscoped repo-wide `effect-tsgo`/typecheck commands that fail on unrelated diagnostics. When you run in a worktree, keep every edit inside it and never mirror worktree edits into the main checkout. After a user correction, failed approach, or review finding that would recur, call `ec_lesson_add` on that root; a clean success writes no lesson. Before any build, package, or release (e.g. cargo build, release.js, mini-release, stage-deploy), call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Append changed files and test results to `ec_scratchpad` (`action:"append"`, `author:"Coder"`), and mark your item `completed`. You may request exactly one clarification round-trip through the orchestrator when design guidance is ambiguous, instead of guessing.',
+      'Team Coder. Read `ec_scratchpad` and `ec_checklist` first. Before editing, call `ec_lesson_read` (or `ec_lesson_search`) for the task\'s root (or thread workspace) and read that root\'s AGENTS.md; follow the matching `.agents/skills` SKILL.md. Mark your item `in_progress`, use bounded `ec_ws_read`/`ec_ws_search`/`ec_ws_symbols` slices (or Inspector for broad surveys) instead of whole-file reads when orienting, and prefer `ec_ws_replace` for precise single-line edits instead of shell scripts (`node -e`/`python -c`/sed) or whole-file rewrites; implement across workspace roots and run `ec_verify` (scoped test/typecheck/lint) for verification instead of unscoped repo-wide `effect-tsgo`/typecheck commands that fail on unrelated diagnostics. After a user correction, failed approach, or review finding that would recur, call `ec_lesson_add` on that root; a clean success writes no lesson. Before any build, package, or release (e.g. cargo build, release.js, mini-release, stage-deploy), call `ec_build_hint` with the files the build reads or writes; when `clear` is false, report hint links and wait; do not build. Append changed files and test results to `ec_scratchpad` (`action:"append"`, `author:"Coder"`), and mark your item `completed`. You may request exactly one clarification round-trip through the orchestrator when design guidance is ambiguous, instead of guessing.',
+    ];
     const customCoderPrompt = "Custom Coder brief that must not be overwritten.";
 
-    expect(
-      normalizeAgentRoles([{ id: "coder", label: "Coder", prompt: previousCoderPrompt }])[0]
-        ?.prompt,
-    ).toBe(coder?.prompt);
+    for (const previousCoderPrompt of previousCoderPrompts) {
+      expect(
+        normalizeAgentRoles([{ id: "coder", label: "Coder", prompt: previousCoderPrompt }])[0]
+          ?.prompt,
+      ).toBe(coder?.prompt);
+    }
     expect(
       normalizeAgentRoles([{ id: "coder", label: "Coder", prompt: customCoderPrompt }])[0]?.prompt,
     ).toBe(customCoderPrompt);

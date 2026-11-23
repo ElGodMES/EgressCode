@@ -54,8 +54,8 @@ export const installCli = Effect.fn("cli.install.install")(function* () {
   const windows = platform === "win32";
   if (Option.isNone(runtime)) {
     const script = windows
-      ? "irm https://github.com/ElGodMES/EgressCode/blob/cursor/antigravity-extra-workspace-roots/scripts/install.ps1 | iex"
-      : "curl -fsSL https://github.com/ElGodMES/EgressCode/blob/cursor/antigravity-extra-workspace-roots/scripts/install.sh | sh";
+      ? "irm https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.ps1 | iex"
+      : "curl -fsSL https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.sh | sh";
     return yield* new CliInstallError({
       reason: `Only the standalone t3 can install itself. Use \`${script}\`, or Settings in the desktop app.`,
     });

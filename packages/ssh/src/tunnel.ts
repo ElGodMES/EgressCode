@@ -105,7 +105,7 @@ const REMOTE_LAUNCH_TIMEOUT_MS =
   REMOTE_OWNER_WAIT_MS +
   REMOTE_LAUNCH_BASE_TIMEOUT_MS;
 
-export interface RemoteT3RunnerOptions {
+export interface RemoteEcRunnerOptions {
   readonly nodeScriptPath?: string | null;
   readonly nodeEngineRange?: string | null;
   readonly archiveVersion?: string | null;
@@ -113,7 +113,7 @@ export interface RemoteT3RunnerOptions {
 }
 
 export interface SshEnvironmentManagerOptions {
-  readonly resolveCliRunner?: Effect.Effect<RemoteT3RunnerOptions>;
+  readonly resolveCliRunner?: Effect.Effect<RemoteEcRunnerOptions>;
   // Identifies this install to the remote across edits of a connection; null when unknown.
   readonly resolveLauncherId?: Effect.Effect<string | null>;
 }
@@ -148,11 +148,11 @@ type SshEnvironmentEffectError =
   | SshPasswordPromptError
   | NetService.NetError;
 
-function isNodeScriptRunner(runner: RemoteT3RunnerOptions | undefined): boolean {
+function isNodeScriptRunner(runner: RemoteEcRunnerOptions | undefined): boolean {
   return Boolean(runner?.nodeScriptPath?.trim());
 }
 
-function sshRunnerLogFields(runner: RemoteT3RunnerOptions | undefined) {
+function sshRunnerLogFields(runner: RemoteEcRunnerOptions | undefined) {
   if (runner?.nodeScriptPath?.trim()) {
     return { runner: "node-script", nodeScriptPath: runner.nodeScriptPath.trim() };
   }
@@ -477,15 +477,15 @@ if [ -n "$EC_NODE_SCRIPT_PATH" ]; then
 fi
 EC_ARCHIVE_VERSION=@@EC_ARCHIVE_VERSION@@
 if [ -z "$EC_ARCHIVE_VERSION" ]; then
-  printf 'No t3 release version was provided for the remote runtime.\\n' >&2
+  printf 'No ec release version was provided for the remote runtime.\\n' >&2
   exit 1
 fi
 # Self-contained release archive: no Node, npm, or compiler on the remote.
-# Unpacked into the pinned-runtime layout so \`t3 service install\` reuses it.
+# Unpacked into the pinned-runtime layout so \`ec service install\` reuses it.
 EC_RELEASE_BASE_URL=@@EC_RELEASE_BASE_URL@@
 EC_RUNTIME_DIR="$HOME/.ec/runtime/versions/$EC_ARCHIVE_VERSION"
 ec_runtime_ready() {
-  [ -x "$EC_RUNTIME_DIR/t3" ] && [ "$(cat "$EC_RUNTIME_DIR/.install-complete" 2>/dev/null)" = "$EC_ARCHIVE_VERSION" ]
+  [ -x "$EC_RUNTIME_DIR/ec" ] && [ "$(cat "$EC_RUNTIME_DIR/.install-complete" 2>/dev/null)" = "$EC_ARCHIVE_VERSION" ]
 }
 if ! ec_runtime_ready; then
   mkdir -p "$HOME/.ec/runtime/versions"
@@ -510,7 +510,7 @@ if ! ec_runtime_ready; then
       fi
     fi
     if [ "$EC_LOCK_WAITED" -ge @@EC_ARCHIVE_LOCK_WAIT_SECONDS@@ ]; then
-      printf 'Another t3 %s installation has held %s for too long.\\n' "$EC_ARCHIVE_VERSION" "$EC_LOCK" >&2
+      printf 'Another ec %s installation has held %s for too long.\\n' "$EC_ARCHIVE_VERSION" "$EC_LOCK" >&2
       exit 1
     fi
     sleep 1
@@ -524,9 +524,9 @@ if ! ec_runtime_ready; then
     "Darwin arm64") EC_PLATFORM_KEY="darwin-arm64" ;;
     "Linux arm64" | "Linux aarch64") EC_PLATFORM_KEY="linux-arm64" ;;
     "Linux x86_64" | "Linux amd64") EC_PLATFORM_KEY="linux-x64" ;;
-    *) printf 'Remote host %s has no t3 release archive.\\n' "$(uname -s) $(uname -m)" >&2; exit 1 ;;
+    *) printf 'Remote host %s has no ec release archive.\\n' "$(uname -s) $(uname -m)" >&2; exit 1 ;;
   esac
-  EC_ARCHIVE="t3-$EC_ARCHIVE_VERSION-$EC_PLATFORM_KEY.tar.gz"
+  EC_ARCHIVE="ec-$EC_ARCHIVE_VERSION-$EC_PLATFORM_KEY.tar.gz"
   EC_STAGING="$(mktemp -d "$HOME/.ec/runtime/versions/.staging-XXXXXX")"
   trap 'rm -rf "$EC_STAGING" "$EC_LOCK"' EXIT
   ec_fetch() {
@@ -534,7 +534,7 @@ if ! ec_runtime_ready; then
     elif command -v wget >/dev/null 2>&1; then wget -q --timeout=30 --tries=1 "$1" -O "$2"
     else printf 'Remote host needs curl or wget to download %s.\\n' "$EC_ARCHIVE" >&2; exit 1
     fi || {
-      printf 'Could not download t3 %s from %s. If this host cannot reach it, install t3 %s on it with https://github.com/ElGodMES/EgressCode/blob/cursor/antigravity-extra-workspace-roots/scripts/install.sh (ECCODE_VERSION=%s; ECCODE_RELEASE_BASE_URL selects a mirror).\\n' "$EC_ARCHIVE_VERSION" "$1" "$EC_ARCHIVE_VERSION" "$EC_ARCHIVE_VERSION" >&2
+      printf 'Could not download ec %s from %s. If this host cannot reach it, install ec %s on it with https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.sh (ECCODE_VERSION=%s; ECCODE_RELEASE_BASE_URL selects a mirror).\\n' "$EC_ARCHIVE_VERSION" "$1" "$EC_ARCHIVE_VERSION" "$EC_ARCHIVE_VERSION" >&2
       exit 1
     }
   }
@@ -559,8 +559,8 @@ if ! ec_runtime_ready; then
   rm -f "$EC_STAGING/$EC_ARCHIVE" "$EC_STAGING/SHA256SUMS"
   # Prove the binary runs here (libc, arch) before marking it ready, or every
   # later launch would exec a broken install instead of retrying.
-  if ! "$EC_STAGING/t3" --version >/dev/null 2>&1; then
-    printf 'The t3 %s executable does not run on this host.\\n' "$EC_ARCHIVE_VERSION" >&2; exit 1
+  if ! "$EC_STAGING/ec" --version >/dev/null 2>&1; then
+    printf 'The ec %s executable does not run on this host.\\n' "$EC_ARCHIVE_VERSION" >&2; exit 1
   fi
   printf '%s\\n' "$EC_ARCHIVE_VERSION" > "$EC_STAGING/.install-complete"
   rm -rf "$EC_RUNTIME_DIR"
@@ -570,7 +570,7 @@ if [ -n "\${EC_LOCK:-}" ]; then
   rm -rf "$EC_LOCK"
   trap - EXIT
 fi
-exec "$EC_RUNTIME_DIR/t3" "$@"
+exec "$EC_RUNTIME_DIR/ec" "$@"
 `;
 
 // kill -0 also passes for a zombie, a reused PID and, on Linux, a thread ID,
@@ -598,8 +598,8 @@ PORT_FILE="$STATE_DIR/port"
 PID_FILE="$STATE_DIR/pid"
 MANAGED_FILE="$STATE_DIR/managed"
 LOG_FILE="$STATE_DIR/server.log"
-RUNNER_FILE="$STATE_DIR/run-t3.sh"
-RUNNER_NEXT="$STATE_DIR/run-t3.next.$$"
+RUNNER_FILE="$STATE_DIR/run-ec.sh"
+RUNNER_NEXT="$STATE_DIR/run-ec.next.$$"
 LAUNCH_LOCK="$DEFAULT_SERVER_HOME/ssh-launch/.launch.lock"
 LAUNCH_BREAK_LOCK="$LAUNCH_LOCK.break"
 mkdir -p "$STATE_DIR"
@@ -664,9 +664,9 @@ while ! (set -C; printf '%s\\n' "$$" >"$LAUNCH_LOCK") 2>/dev/null; do
   fi
   if [ "$LAUNCH_LOCK_WAITED" -ge @@EC_LAUNCH_LOCK_WAIT_SECONDS@@ ]; then
     if [ -e "$LAUNCH_BREAK_LOCK" ]; then
-      printf 'A T3 server launch stopped while recovering %s. If no launch is running, delete %s.\\n' "$LAUNCH_LOCK" "$LAUNCH_BREAK_LOCK" >&2
+      printf 'An EC server launch stopped while recovering %s. If no launch is running, delete %s.\\n' "$LAUNCH_LOCK" "$LAUNCH_BREAK_LOCK" >&2
     else
-      printf 'Another T3 server launch has held %s for too long.\\n' "$LAUNCH_LOCK" >&2
+      printf 'Another EC server launch has held %s for too long.\\n' "$LAUNCH_LOCK" >&2
     fi
     exit 1
   fi
@@ -865,7 +865,7 @@ if adopt_default_server && [ -n "$ADOPTED_PID" ] && [ -n "$LAUNCHER_ID" ]; then
     printf 'external\\n' >"$SIBLING_DIR/managed"
     rm -f "$SIBLING_DIR/pid"
     RUNNER_CHANGED=1
-    if cmp -s "$RUNNER_FILE" "$SIBLING_DIR/run-t3.sh"; then
+    if cmp -s "$RUNNER_FILE" "$SIBLING_DIR/run-ec.sh"; then
       RUNNER_CHANGED=0
     fi
     break
@@ -891,7 +891,7 @@ elif [ -n "$REMOTE_PORT" ] && managed_server_running "$REMOTE_PID"; then
     REMOTE_PORT=""
     REMOTE_MANAGED=""
   elif ! wait_ready "@@EC_READY_TIMEOUT_MS@@"; then
-    printf 'Remote T3 server is still running but did not become ready. Retry the connection; the server was left running.\\n' >&2
+    printf 'Remote EC server is still running but did not become ready. Retry the connection; the server was left running.\\n' >&2
     exit 1
   fi
 else
@@ -955,7 +955,7 @@ while [ -z "$REMOTE_PORT" ] && ! managed_server_running "$(cat "$PID_FILE" 2>/de
   REMOTE_PORT=""
   REMOTE_MANAGED=""
   if [ "$OWNER_WAITED" -ge @@EC_READY_TIMEOUT_SECONDS@@ ] || [ "$(date +%s)" -ge "$OWNER_DEADLINE" ]; then
-    printf 'A T3 server or boot service holds %s but did not become ready, so no second server was started. Retry once it has started.\\n' "$DEFAULT_SERVER_HOME" >&2
+    printf 'An EC server or boot service holds %s but did not become ready, so no second server was started. Retry once it has started.\\n' "$DEFAULT_SERVER_HOME" >&2
     exit 1
   fi
   sleep 1
@@ -984,7 +984,7 @@ if [ -z "$REMOTE_PORT" ]; then
     rm -f "$STATE_DIR/launcher"
   fi
   if ! wait_ready "@@EC_READY_TIMEOUT_MS@@"; then
-    printf 'Remote T3 server did not become ready on 127.0.0.1:%s.\\n' "$REMOTE_PORT" >&2
+    printf 'Remote EC server did not become ready on 127.0.0.1:%s.\\n' "$REMOTE_PORT" >&2
     if [ -s "$LOG_FILE" ]; then
       tail -n 80 "$LOG_FILE" >&2 2>/dev/null || true
     else
@@ -1010,7 +1010,7 @@ printf '{"remotePort":%s,"serverKind":"%s"}\\n' "$REMOTE_PORT" "\${REMOTE_MANAGE
 const REMOTE_PAIRING_SCRIPT = `set -eu
 STATE_DIR="$HOME/.ec/ssh-launch/@@EC_STATE_KEY@@"
 DEFAULT_SERVER_HOME="$HOME/.ec"
-RUNNER_FILE="$STATE_DIR/run-t3.sh"
+RUNNER_FILE="$STATE_DIR/run-ec.sh"
 mkdir -p "$STATE_DIR"
 cat >"$RUNNER_FILE" <<'SH'
 @@EC_RUNNER_SCRIPT@@
@@ -1036,7 +1036,7 @@ if [ "$REMOTE_MANAGED" != "external" ] && managed_server_running "$REMOTE_PID"; 
     sleep 0.1
   done
   if kill -0 "$REMOTE_PID" 2>/dev/null; then
-    printf 'Remote T3 server with PID %s did not stop within 2 seconds. Its ownership files were kept.\\n' "$REMOTE_PID" >&2
+    printf 'Remote EC server with PID %s did not stop within 2 seconds. Its ownership files were kept.\\n' "$REMOTE_PID" >&2
     exit 1
   fi
 fi
@@ -1057,7 +1057,7 @@ export class SshInvalidArchiveVersionError extends Schema.TaggedError<SshInvalid
   { archiveVersion: Schema.String },
 ) {
   override get message(): string {
-    return `'${this.archiveVersion}' is not an exact t3 version and cannot name a runtime directory.`;
+    return `'${this.archiveVersion}' is not an exact ec version and cannot name a runtime directory.`;
   }
 }
 
@@ -1072,11 +1072,11 @@ export class SshMissingRunnerError extends Schema.TaggedError<SshMissingRunnerEr
   {},
 ) {
   override get message(): string {
-    return "A remote t3 runner needs an archive version or a node script path.";
+    return "A remote ec runner needs an archive version or a node script path.";
   }
 }
 
-export function buildRemoteT3RunnerScript(input?: RemoteT3RunnerOptions): string {
+export function buildRemoteEcRunnerScript(input?: RemoteEcRunnerOptions): string {
   const nodeScriptPath = input?.nodeScriptPath?.trim() || "";
   const archiveVersion = input?.archiveVersion?.trim() || "";
   if (nodeScriptPath === "" && archiveVersion === "") {
@@ -1102,7 +1102,7 @@ export function buildRemoteT3RunnerScript(input?: RemoteT3RunnerOptions): string
   );
 }
 
-export function buildRemoteNodeEnvScript(input?: RemoteT3RunnerOptions): string {
+export function buildRemoteNodeEnvScript(input?: RemoteEcRunnerOptions): string {
   return stripTrailingNewlines(
     applyScriptPlaceholders(REMOTE_NODE_ENV_SCRIPT, {
       EC_NODE_ENGINE_RANGE: shellSingleQuote(input?.nodeEngineRange?.trim() || ""),
@@ -1111,14 +1111,14 @@ export function buildRemoteNodeEnvScript(input?: RemoteT3RunnerOptions): string 
   );
 }
 
-export function buildRemoteLaunchScript(input?: RemoteT3RunnerOptions): string {
+export function buildRemoteLaunchScript(input?: RemoteEcRunnerOptions): string {
   return applyScriptPlaceholders(REMOTE_LAUNCH_SCRIPT, {
     EC_UPDATE_MARKER_FILE: DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
     EC_UPDATE_TTL_MS: String(DESKTOP_UPDATE_IN_PROGRESS_TTL_MS),
     EC_UPDATE_TTL_SECONDS: String(DESKTOP_UPDATE_IN_PROGRESS_TTL_MS / 1000),
     EC_ARCHIVE_MODE: isNodeScriptRunner(input) ? "0" : "1",
     EC_NODE_ENV_SCRIPT: buildRemoteNodeEnvScript(input),
-    EC_RUNNER_SCRIPT: stripTrailingNewlines(buildRemoteT3RunnerScript(input)),
+    EC_RUNNER_SCRIPT: stripTrailingNewlines(buildRemoteEcRunnerScript(input)),
     EC_PICK_PORT_SCRIPT: stripTrailingNewlines(REMOTE_PICK_PORT_SCRIPT),
     EC_WAIT_READY_SCRIPT: stripTrailingNewlines(REMOTE_WAIT_READY_SCRIPT),
     EC_MANAGED_SERVER_RUNNING_SCRIPT: REMOTE_MANAGED_SERVER_RUNNING_SCRIPT,
@@ -1134,10 +1134,10 @@ export function buildRemoteLaunchScript(input?: RemoteT3RunnerOptions): string {
   });
 }
 
-function buildRemotePairingScript(stateKey: string, input?: RemoteT3RunnerOptions): string {
+function buildRemotePairingScript(stateKey: string, input?: RemoteEcRunnerOptions): string {
   return applyScriptPlaceholders(REMOTE_PAIRING_SCRIPT, {
     EC_STATE_KEY: stateKey,
-    EC_RUNNER_SCRIPT: stripTrailingNewlines(buildRemoteT3RunnerScript(input)),
+    EC_RUNNER_SCRIPT: stripTrailingNewlines(buildRemoteEcRunnerScript(input)),
   });
 }
 
@@ -1158,7 +1158,7 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
   function* (
     target: DesktopSshEnvironmentTarget,
     input?: SshAuth.SshAuthOptions,
-    runner?: RemoteT3RunnerOptions,
+    runner?: RemoteEcRunnerOptions,
     launcherId?: string | null,
   ): Effect.fn.Return<
     { readonly remotePort: number; readonly remoteServerKind: "external" | "managed" | null },
@@ -1232,7 +1232,7 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
 export const issueRemotePairingToken = Effect.fn("ssh/tunnel.issueRemotePairingToken")(function* (
   target: DesktopSshEnvironmentTarget,
   input?: SshAuth.SshAuthOptions,
-  runner?: RemoteT3RunnerOptions,
+  runner?: RemoteEcRunnerOptions,
 ): Effect.fn.Return<
   {
     readonly credential: string;
@@ -1838,7 +1838,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
   const createTunnelEntry = Effect.fn("ssh/tunnel.ensureTunnelEntry.create")(function* (input: {
     readonly key: string;
     readonly resolvedTarget: DesktopSshEnvironmentTarget;
-    readonly runner?: RemoteT3RunnerOptions;
+    readonly runner?: RemoteEcRunnerOptions;
   }): Effect.fn.Return<SshTunnelEntry, SshEnvironmentEffectError, SshEnvironmentEffectContext> {
     yield* Effect.logDebug("ssh.environment.tunnel.create.start", {
       ...sshTargetLogFields(input.resolvedTarget),
@@ -1956,7 +1956,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
   const ensureTunnelEntry = Effect.fn("ssh/tunnel.ensureTunnelEntry")(function* (
     key: string,
     resolvedTarget: DesktopSshEnvironmentTarget,
-    runner?: RemoteT3RunnerOptions,
+    runner?: RemoteEcRunnerOptions,
   ): Effect.fn.Return<SshTunnelEntry, SshEnvironmentEffectError, SshEnvironmentEffectContext> {
     const entry = tunnels.get(key) ?? null;
 

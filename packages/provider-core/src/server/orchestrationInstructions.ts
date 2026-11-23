@@ -15,7 +15,7 @@ const EC_CODE_ACP_SUBAGENT_ROLES: ReadonlySet<string> = new Set([
 ]);
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
-const t3CodeOrchestrationSections = (
+const ecCodeOrchestrationSections = (
   rosterResolved: boolean,
   delegatedRole?: string,
 ): ReadonlyArray<string> => {
@@ -23,7 +23,7 @@ const t3CodeOrchestrationSections = (
   return [
     `## Egress Code orchestration
 
-Ordinary coding tasks need no T3 tools.
+Ordinary coding tasks need no EC tools.
 
 - Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. A native type on another provider's model counts too. Background agent: \`delegate_task\`, never a background \`Agent\`. Workflow only when asked.
 ${rosterResolved ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET : EC_CODE_ORCHESTRATION_DISCOVERY_BULLET}
@@ -51,12 +51,12 @@ ${rosterResolved ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET : EC_CODE_ORCHES
       ...(subagent
         ? []
         : [
-            "- Another machine: `ec_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools.",
+            "- Another machine: `ec_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to EC tools.",
             '- Unlinked ("delegate this to my vps"): `ec_environment_link` with a `hint` from the user\'s words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.',
           ]),
       "- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.",
       '- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p \'\' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.',
-      "- T3 tools may load late. Try the name once before you call it absent.",
+      "- EC tools may load late. Try the name once before you call it absent.",
     ].join("\n"),
     subagent
       ? `### Visuals
@@ -70,10 +70,10 @@ ${rosterResolved ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET : EC_CODE_ORCHES
   ];
 };
 
-export const EC_CODE_ORCHESTRATION_SECTIONS = t3CodeOrchestrationSections(false);
+export const EC_CODE_ORCHESTRATION_SECTIONS = ecCodeOrchestrationSections(false);
 
 /** Same sections with capability discovery suppressed: agent-team rosters are pre-resolved. */
-export const EC_CODE_ORCHESTRATION_SECTIONS_RESOLVED_ROSTER = t3CodeOrchestrationSections(true);
+export const EC_CODE_ORCHESTRATION_SECTIONS_RESOLVED_ROSTER = ecCodeOrchestrationSections(true);
 
 export const EC_CODE_ORCHESTRATION_INSTRUCTIONS = `
 
@@ -109,12 +109,12 @@ export const EC_CODE_DEVICE_TOOL_INSTRUCTIONS = deviceToolInstructions("");
 
 /** Claude Code defers MCP tools behind ToolSearch, so Claude's copy says how to load them. */
 export const EC_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH = deviceToolInstructions(
-  ` Load them with ToolSearch \`select:${EC_CODE_DEVICE_TOOLS.map((tool) => `mcp__t3-code__${tool}`).join(",")}\`.`,
+  ` Load them with ToolSearch \`select:${EC_CODE_DEVICE_TOOLS.map((tool) => `mcp__eccode__${tool}`).join(",")}\`.`,
 );
 
 // ACP only: some ACP agents accept the injected MCP server but never expose
 // its tools, so they need the terminal transport other harnesses never use.
-const EC_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the T3 tools are absent and \`EC_ACP_MCP_NODE\` is present, call them through the terminal: \`ELECTRON_RUN_AS_NODE=1 "$EC_ACP_MCP_NODE" \${EC_ACP_MCP_ENTRYPOINT:+"$EC_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (\`EC_ACP_MCP_ENTRYPOINT\` is unset for a standalone executable). Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'\`. On Windows cmd.exe, do not put JSON that contains ^ on the command line (^ is an escape): pipe the JSON with \`acp-mcp-call <tool> -\` or pass \`@path\` to a UTF-8 file.`;
+const EC_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the EC tools are absent and \`EC_ACP_MCP_NODE\` is present, call them through the terminal: \`ELECTRON_RUN_AS_NODE=1 "$EC_ACP_MCP_NODE" \${EC_ACP_MCP_ENTRYPOINT:+"$EC_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (\`EC_ACP_MCP_ENTRYPOINT\` is unset for a standalone executable). Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'\`. On Windows cmd.exe, do not put JSON that contains ^ on the command line (^ is an escape): pipe the JSON with \`acp-mcp-call <tool> -\` or pass \`@path\` to a UTF-8 file.`;
 
 const EC_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS = `## Egress Code interaction mode: Default
 
@@ -124,9 +124,9 @@ const EC_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## Egress Code interaction mode: Pla
 
 Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until Egress Code supplies a different interaction-mode instruction.`;
 
-export interface T3AcpInstructionState {
+export interface EcAcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
-  readonly hasT3Mcp: boolean;
+  readonly hasEcMcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly rosterResolved: boolean;
   /**
@@ -138,16 +138,16 @@ export interface T3AcpInstructionState {
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
-export function t3AcpPromptWithInstructions(input: {
+export function ecAcpPromptWithInstructions(input: {
   readonly prompt: string;
-  readonly state: T3AcpInstructionState;
-  readonly previousState?: T3AcpInstructionState;
+  readonly state: EcAcpInstructionState;
+  readonly previousState?: EcAcpInstructionState;
 }): string {
   // Native slash commands must remain at the start of the prompt.
   if (input.prompt.trimStart().startsWith("/")) return input.prompt;
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
-    input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
+    input.previousState.hasEcMcp === input.state.hasEcMcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.rosterResolved === input.state.rosterResolved &&
     input.previousState.delegatedRole === input.state.delegatedRole
@@ -161,12 +161,12 @@ export function t3AcpPromptWithInstructions(input: {
     input.state.interactionMode === "plan"
       ? EC_CODE_ACP_PLAN_MODE_INSTRUCTIONS
       : EC_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
-    ...(input.state.hasT3Mcp
+    ...(input.state.hasEcMcp
       ? [
           ...(subagent ? [] : [EC_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()]),
           ...(input.state.hasDeviceTools && !subagent ? [EC_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
           (subagent
-            ? `\n${t3CodeOrchestrationSections(
+            ? `\n${ecCodeOrchestrationSections(
                 input.state.rosterResolved,
                 input.state.delegatedRole,
               ).join("\n\n")}\n`
@@ -188,35 +188,35 @@ const orchestrationInstructions = (hasDeviceTools: boolean, rosterResolved = fal
   return hasDeviceTools ? `${instructions}\n${EC_CODE_DEVICE_TOOL_INSTRUCTIONS}\n` : instructions;
 };
 
-function prependT3OrchestrationInstructions(prompt: string, instructions: string): string {
+function prependEcOrchestrationInstructions(prompt: string, instructions: string): string {
   return `<ec_code_orchestration_instructions>${instructions.trim()}</ec_code_orchestration_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
 }
 
 /** For providers whose instructions ride on the prompt, so a compacted conversation loses them. */
-export function t3OrchestrationPrompt(input: {
+export function ecOrchestrationPrompt(input: {
   readonly prompt: string;
-  readonly hasT3Mcp: boolean;
+  readonly hasEcMcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly orchestrationDelivered: boolean;
   readonly deviceInstructionsDelivered: boolean;
   readonly rosterResolved?: boolean;
 }): string {
-  if (!input.hasT3Mcp) return input.prompt;
+  if (!input.hasEcMcp) return input.prompt;
   if (!input.orchestrationDelivered) {
-    return prependT3OrchestrationInstructions(
+    return prependEcOrchestrationInstructions(
       input.prompt,
       orchestrationInstructions(input.hasDeviceTools, input.rosterResolved === true),
     );
   }
   return input.hasDeviceTools && !input.deviceInstructionsDelivered
-    ? prependT3OrchestrationInstructions(input.prompt, EC_CODE_DEVICE_TOOL_INSTRUCTIONS)
+    ? prependEcOrchestrationInstructions(input.prompt, EC_CODE_DEVICE_TOOL_INSTRUCTIONS)
     : input.prompt;
 }
 
-export function t3OrchestrationSystemPrompt(
-  hasT3Mcp: boolean,
+export function ecOrchestrationSystemPrompt(
+  hasEcMcp: boolean,
   hasDeviceTools: boolean,
   rosterResolved = false,
 ): string | undefined {
-  return hasT3Mcp ? orchestrationInstructions(hasDeviceTools, rosterResolved) : undefined;
+  return hasEcMcp ? orchestrationInstructions(hasDeviceTools, rosterResolved) : undefined;
 }

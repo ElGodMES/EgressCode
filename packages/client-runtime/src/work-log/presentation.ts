@@ -12,15 +12,15 @@ import {
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
 import {
   isEcMcpServerName,
-  normalizeT3McpToolLabel,
+  normalizeEcMcpToolLabel,
   parseMcpQualifiedToolName,
-  resolveT3McpSummaryAction,
-  resolveT3McpToolDefinition,
+  resolveEcMcpSummaryAction,
+  resolveEcMcpToolDefinition,
   unwrapMcpWrapperToolCall,
   unwrapMcpWrapperToolDetail,
-  type T3McpToolDefinition,
-  type T3McpToolSummaryAction,
-} from "@egresscode/shared/t3McpToolPresentation";
+  type EcMcpToolDefinition,
+  type EcMcpToolSummaryAction,
+} from "@egresscode/shared/ecMcpToolPresentation";
 import { classifyMarkdownImageSource } from "@egresscode/client-runtime/markdown-images";
 import { resolveMediaSource } from "@egresscode/client-runtime/media-source";
 import { sourceControlClients } from "@egresscode/client-runtime/source-control-clients";
@@ -143,7 +143,7 @@ export type ToolGroupSummaryKind =
   | "mixed";
 
 export function normalizeCompactToolLabel(value: string): string {
-  const label = normalizeT3McpToolLabel(value);
+  const label = normalizeEcMcpToolLabel(value);
   const qualified = parseMcpQualifiedToolName(label);
   return qualified ? qualified.tool.replace(/[_-]+/g, " ").trimEnd() : label;
 }
@@ -189,23 +189,23 @@ function workEntryToolName(entry: WorkEntryToolIdentityFields): string | undefin
   if (name) {
     if (
       name.includes(".") ||
-      parseMcpQualifiedToolName(normalizeT3McpToolLabel(name)) ||
-      resolveT3McpToolDefinition(name)
+      parseMcpQualifiedToolName(normalizeEcMcpToolLabel(name)) ||
+      resolveEcMcpToolDefinition(name)
     ) {
       return name;
     }
     for (const title of [item?.title, entry.toolTitle, entry.label]) {
       if (
         title &&
-        parseMcpQualifiedToolName(normalizeT3McpToolLabel(title))?.isEcServer &&
-        resolveT3McpToolDefinition(title)
+        parseMcpQualifiedToolName(normalizeEcMcpToolLabel(title))?.isEcServer &&
+        resolveEcMcpToolDefinition(title)
       ) {
         return title;
       }
     }
     return name;
   }
-  return resolveT3McpToolDefinition(entry.toolTitle) ? entry.toolTitle : entry.label;
+  return resolveEcMcpToolDefinition(entry.toolTitle) ? entry.toolTitle : entry.label;
 }
 
 function workEntryRawToolInput(
@@ -255,8 +255,8 @@ function parseToolInputRecord(value: unknown): Record<string, unknown> | null {
   return typeof record.toolName === "string" ? asRecord(record.args) : record;
 }
 
-function resolveT3McpToolPresentation(
-  definition: T3McpToolDefinition | null,
+function resolveEcMcpToolPresentation(
+  definition: EcMcpToolDefinition | null,
   status: string | undefined,
   data: unknown,
   resolve: MFunctionType,
@@ -345,9 +345,9 @@ export function resolveWorkEntryToolPresentation(
 ) {
   const rawInput = workEntryToolInput(entry);
   const parsedInput = parseToolInputRecord(rawInput);
-  const definition = resolveT3McpToolDefinition(workEntryToolName(entry), parsedInput ?? rawInput);
+  const definition = resolveEcMcpToolDefinition(workEntryToolName(entry), parsedInput ?? rawInput);
   const status = entry.toolLifecycleStatus ?? fallbackStatus;
-  return resolveT3McpToolPresentation(
+  return resolveEcMcpToolPresentation(
     definition,
     definition && ecToolResultIndicatesFailure(workEntryToolOutput(entry)) ? "failed" : status,
     parsedInput ?? entry.toolData,
@@ -384,7 +384,7 @@ function workEntryIndicatesToolFailureFromOutput(
   // "that exit code 2 is expected" as a failed tool.
   if (!workLogEntryIsToolLike(entry) || entry.itemType === "reasoning") return false;
   if (
-    resolveT3McpToolDefinition(workEntryToolName(entry)) &&
+    resolveEcMcpToolDefinition(workEntryToolName(entry)) &&
     ecToolResultIndicatesFailure(workEntryToolOutput(entry))
   ) {
     return true;
@@ -488,7 +488,7 @@ function workLogEntryIsLocalCodeSearch(entry: WorkLogPresentationEntry): boolean
   return (
     entry.itemType === "file_search" ||
     (entry.itemType === "web_search" &&
-      /\bgrep\b/i.test(normalizeT3McpToolLabel(entry.toolTitle ?? entry.label)))
+      /\bgrep\b/i.test(normalizeEcMcpToolLabel(entry.toolTitle ?? entry.label)))
   );
 }
 
@@ -741,7 +741,7 @@ function ecToolSummaryCall(entry: WorkLogPresentationEntry): EcToolSummaryCall {
   };
 }
 
-function summaryActionPriority(action: ToolGroupAction | T3McpToolSummaryAction): number {
+function summaryActionPriority(action: ToolGroupAction | EcMcpToolSummaryAction): number {
   switch (action) {
     case "command":
     case "edit":
@@ -810,35 +810,35 @@ export function summarizeToolGroup(
   }
   entries = toolEntries;
   const groups = new Map<
-    ToolGroupAction | T3McpToolSummaryAction,
+    ToolGroupAction | EcMcpToolSummaryAction,
     {
       action: ToolGroupAction;
-      t3Action: T3McpToolSummaryAction | null;
+      ecAction: EcMcpToolSummaryAction | null;
       entries: WorkLogPresentationEntry[];
     }
   >();
   const sources = new Map<string, ToolActivitySource>();
   for (const entry of entries) {
-    const t3Action = resolveT3McpSummaryAction(
+    const ecAction = resolveEcMcpSummaryAction(
       workEntryToolName(entry),
       ecToolSummaryCall(entry).input,
     );
-    if (entry.toolSource && t3Action === null) {
+    if (entry.toolSource && ecAction === null) {
       sources.set(entry.toolSource.key, entry.toolSource);
       continue;
     }
     const action = toolGroupAction(entry);
-    const key = t3Action ?? action;
+    const key = ecAction ?? action;
     const group = groups.get(key);
     if (group) group.entries.push(entry);
-    else groups.set(key, { action, t3Action, entries: [entry] });
+    else groups.set(key, { action, ecAction, entries: [entry] });
   }
   const summaries = [...groups].map(([action, group], index) => ({
     index,
     count: group.entries.length,
     priority: summaryActionPriority(action),
-    ...(group.t3Action
-      ? summarizeEcToolCalls(group.t3Action, group.entries.map(ecToolSummaryCall), resolve)
+    ...(group.ecAction
+      ? summarizeEcToolCalls(group.ecAction, group.entries.map(ecToolSummaryCall), resolve)
       : {
           label: toolGroupActionLabel(
             group.action,
@@ -872,7 +872,7 @@ export function summarizeToolGroup(
   const sourcedCount = entries.filter(
     (entry) =>
       entry.toolSource !== undefined &&
-      resolveT3McpToolDefinition(workEntryToolName(entry)) === null,
+      resolveEcMcpToolDefinition(workEntryToolName(entry)) === null,
   ).length;
   const remainingCount =
     entries.length - sourcedCount - selected.reduce((count, group) => count + group.count, 0);

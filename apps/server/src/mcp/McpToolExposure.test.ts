@@ -1,7 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { EC_MCP_TOOL_NAMES } from "@egresscode/shared/t3McpToolPresentation";
+import { EC_MCP_TOOL_NAMES } from "@egresscode/shared/ecMcpToolPresentation";
 import { McpProviderSessions } from "@egresscode/provider-core/server/McpProviderSessions";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

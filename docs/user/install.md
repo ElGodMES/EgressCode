@@ -11,13 +11,13 @@ launch Egress Code and configure providers afterwards.
 ## Command line
 
 ```bash
-curl -fsSL https://github.com/ElGodMES/EgressCode/blob/cursor/antigravity-extra-workspace-roots/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.sh | sh
 ```
 
 On Windows, in PowerShell:
 
 ```powershell
-irm https://github.com/ElGodMES/EgressCode/blob/cursor/antigravity-extra-workspace-roots/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.ps1 | iex
 ```
 
 This installs the `ec` command to `~/.local/bin`. If that folder is not on your
@@ -46,13 +46,6 @@ If `ec` or `ec start` reports an already running server, run the `ec pair`
 command it names and open the pairing URL to connect to that server. Stop it
 before starting a replacement, or use a different `--base-dir` for an
 independent server.
-
-To try Egress Code once without installing it, run `npx -p t3@latest ec` instead (needs
-Node.js for `npx`). It offers to install the `ec` command first. If you say no,
-it asks again at the next minor release, and `npx -p t3 ec install` installs it later.
-`npx -p t3 ec` always runs the version npm picked, even when an `ec` is installed. On
-the nightly train, run your installed `ec` (for example `ec connect`), not
-`npx -p t3 ec`, which runs the latest stable release.
 
 ### Intel Macs
 
@@ -109,7 +102,7 @@ in-app updater.
 
 ### Nix (nixpkgs)
 
-Egress Code is maintained in [nixpkgs](https://github.com/NixOS/nixpkgs/tree/nixos-unstable/pkgs/by-name/t3/eccode).
+Egress Code is maintained in [nixpkgs](https://github.com/NixOS/nixpkgs).
 The command above installs from `nixos-unstable` and requires Nix 2.30 or later with
 `nix-command` and `flakes` enabled. Launch the desktop app with `eccode-desktop`;
 the package also includes the `ec` command.
@@ -173,7 +166,7 @@ Install Egress Code from the
 [App Store](https://apps.apple.com/us/app/eccode-remote-claude-more/id6787819824) or
 [Google Play](https://play.google.com/store/apps/details?id=com.egresscode.app).
 The phone connects to a server on another machine. Follow
-[remote access](./remote-access.md) to link it through T3 Connect or a pairing URL.
+[remote access](./remote-access.md) to link it with a pairing URL or code.
 
 Store links and QR codes are also available in **Settings → About → Mobile app**
 on web and desktop. The store apps work with both stable and Nightly servers. Test builds are optional:
@@ -246,19 +239,19 @@ their original values.
 For provider-specific setup and accounts, see [Codex](./providers-codex.md),
 [Claude](./providers-claude.md), [OpenCode](./providers-opencode.md),
 [Antigravity](./providers-antigravity.md), [Kiro](./providers-kiro.md),
-[Pi](./providers-pi.md), [Muse Code](./providers-muse.md), and [fx](./providers-fx.md).
+[Pi](./providers-pi.md), [Muse Code](./providers-muse.md), [fx](./providers-fx.md), and [ACP Registry](./providers-acp.md).
 
 ### Provider check timeouts
 
 If a provider works in its CLI but Egress Code reports a timeout while checking it,
-allow more time in the T3 server's environment. For example, give Codex and
+allow more time in the Egress Code server's environment. For example, give Codex and
 Claude readiness checks 60 seconds:
 
 ```bash
 ECCODE_CODEX_PROBE_TIMEOUT_MS=60000 ECCODE_CLAUDE_PROBE_TIMEOUT_MS=60000 ec serve
 ```
 
-For a remote environment, set these on the machine running the T3 server.
+For a remote environment, set these on the machine running the Egress Code server.
 Keep them in your launcher or service configuration to retain them across
 updates, then restart the server. For systemd, add
 `Environment=ECCODE_CODEX_PROBE_TIMEOUT_MS=60000` under `[Service]` in a service

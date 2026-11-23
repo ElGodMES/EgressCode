@@ -74,9 +74,9 @@ import type { ThreadRunSummary } from "@egresscode/client-runtime/state/shell";
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
 import {
   isEcMcpServerName,
-  resolveT3McpToolDefinition,
+  resolveEcMcpToolDefinition,
   unwrapMcpWrapperToolCall,
-} from "@egresscode/shared/t3McpToolPresentation";
+} from "@egresscode/shared/ecMcpToolPresentation";
 import { duplicateDelegateTaskItemIds } from "@egresscode/client-runtime/state/subagent-display";
 import { htmlRenderReferencesEqual, type HtmlRenderReference } from "@egresscode/shared/htmlRender";
 import { mcpAppReferencesEqual, type McpAppReference } from "@egresscode/shared/mcpApp";
@@ -220,7 +220,7 @@ export function threadReadTargetId(entry: Pick<WorkLogEntry, "structuredPayload"
       ? `eccode.${wrapper.toolName}`
       : `${wrapper.serverName}/${wrapper.toolName}`
     : item.toolName;
-  if (resolveT3McpToolDefinition(toolName)?.summaryAction !== "thread-read") return null;
+  if (resolveEcMcpToolDefinition(toolName)?.summaryAction !== "thread-read") return null;
   const input = wrapper?.argumentsRecord ?? item.input;
   const threadId =
     input !== null && typeof input === "object" && "threadId" in input ? input.threadId : null;

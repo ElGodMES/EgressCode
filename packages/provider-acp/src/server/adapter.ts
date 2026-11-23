@@ -40,7 +40,7 @@ import { delegatedRoleFromPrompt } from "@egresscode/shared/delegatedPrompt";
 import { HTML_RENDER_TOOL_NAME } from "@egresscode/shared/htmlRender";
 import { modelSelectionsEqual } from "@egresscode/shared/model";
 import { type SelfInvocation, selfInvocationArgs } from "@egresscode/shared/nodeRuntime";
-import { resolveT3McpToolId } from "@egresscode/shared/t3McpToolPresentation";
+import { resolveEcMcpToolId } from "@egresscode/shared/ecMcpToolPresentation";
 import {
   compactDynamicToolOutput,
   htmlRenderFromToolItem,
@@ -116,8 +116,8 @@ import {
 } from "./sessionConfig.ts";
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
-  t3AcpPromptWithInstructions,
-  type T3AcpInstructionState,
+  ecAcpPromptWithInstructions,
+  type EcAcpInstructionState,
 } from "@egresscode/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@egresscode/provider-core/server/runtimeInstructions";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
@@ -360,15 +360,15 @@ export function acpTurnPayloadTokenUsage(
 
 export interface AcpPromptDelivery {
   readonly sessionId: string;
-  readonly instructionState: T3AcpInstructionState | undefined;
+  readonly instructionState: EcAcpInstructionState | undefined;
   readonly runtimeInstructions: string | undefined;
   readonly compactionMarker: symbol | undefined;
 }
 
 export function recordDeliveredInstructionState(
-  current: Map<string, T3AcpInstructionState>,
+  current: Map<string, EcAcpInstructionState>,
   delivery: AcpPromptDelivery,
-): Map<string, T3AcpInstructionState> {
+): Map<string, EcAcpInstructionState> {
   const { instructionState } = delivery;
   if (instructionState === undefined) return current;
   return new Map(current).set(delivery.sessionId, instructionState);
@@ -401,11 +401,11 @@ export function clearDeliveredCompactionMarker(
  * later turns keep the delivered session role. Only anchored leading markers count.
  */
 export function acpInstructionStateForTurn(input: {
-  readonly base: Omit<T3AcpInstructionState, "delegatedRole">;
+  readonly base: Omit<EcAcpInstructionState, "delegatedRole">;
   readonly messageText: string;
   readonly inlineContextLength?: number | undefined;
-  readonly previousState?: T3AcpInstructionState | undefined;
-}): T3AcpInstructionState {
+  readonly previousState?: EcAcpInstructionState | undefined;
+}): EcAcpInstructionState {
   const rawMessageText =
     input.inlineContextLength !== undefined && input.inlineContextLength > 0
       ? input.messageText.slice(input.inlineContextLength)
@@ -523,7 +523,7 @@ export interface AcpAdapterV2Flavor {
   >;
   readonly requiresSignIn?: (cause: unknown) => boolean;
   /**
-   * Runs before attachment paths, T3 instructions and native slash-command detection,
+   * Runs before attachment paths, EC instructions and native slash-command detection,
    * so a rewrite can turn the user's text into a native command.
    */
   readonly rewriteUserText?: (
@@ -537,7 +537,7 @@ export interface AcpAdapterV2Flavor {
     EffectAcpSchema.InitializeRequest["clientCapabilities"]
   >["_meta"];
   readonly mcpOverHttp?: boolean;
-  /** The agent has no tool search of its own, so T3 lists optional tools on demand. */
+  /** The agent has no tool search of its own, so EC lists optional tools on demand. */
   readonly deferMcpTools?: boolean;
   readonly normalizeSessionUpdate?: (
     notification: EffectAcpSchema.SessionNotification,
@@ -640,7 +640,7 @@ export interface AcpAdapterV2Flavor {
         ) => EffectAcpSchema.RequestPermissionResponse | undefined;
       }
     | undefined;
-  /** Grok Auto asks only about classifier refusals; T3 policy must not auto-approve them. */
+  /** Grok Auto asks only about classifier refusals; EC policy must not auto-approve them. */
   readonly permissionDisposition?: (
     policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
     request: EffectAcpSchema.RequestPermissionRequest,
@@ -648,7 +648,7 @@ export interface AcpAdapterV2Flavor {
   readonly approvalOptions?: (
     request: EffectAcpSchema.RequestPermissionRequest,
   ) => ReadonlyArray<ProviderApprovalOption>;
-  /** Options T3 may answer with; the rest (e.g. Devin's bypass-permissions plan exit) are never sent. */
+  /** Options EC may answer with; the rest (e.g. Devin's bypass-permissions plan exit) are never sent. */
   readonly answerablePermissionOptions?: (
     request: EffectAcpSchema.RequestPermissionRequest,
   ) => ReadonlyArray<EffectAcpSchema.PermissionOption>;
@@ -782,7 +782,7 @@ export interface AcpAdapterV2Flavor {
    */
   readonly supportsImagePrompts?: boolean;
   /**
-   * True when this session's native system prompt carries T3's PR-linking instructions, so
+   * True when this session's native system prompt carries EC's PR-linking instructions, so
    * turns omit them. Must use the same negotiated check that sent them on session setup.
    */
   readonly sessionCarriesPullRequestLinking?: (
@@ -1114,7 +1114,7 @@ function acpMcpContext(
     authorization: session.authorizationHeader,
     processEnvironment: {
       // The thread id every process the agent starts inherits, so a tool run
-      // from its shell can find its T3 thread. Claude and Codex sessions set
+      // from its shell can find its EC thread. Claude and Codex sessions set
       // the same variable (PortScanner.AGENT_THREAD_ENV; a string literal here
       // because this package cannot reach apps/server).
       ECCODE_THREAD_ID: session.threadId,
@@ -2412,13 +2412,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const configuredRuntimeMode = yield* Ref.make<
           ProviderAdapter.ProviderAdapterV2RuntimePolicy["runtimeMode"] | null
         >(null);
-        const promptInstructionStates = yield* Ref.make(new Map<string, T3AcpInstructionState>());
+        const promptInstructionStates = yield* Ref.make(new Map<string, EcAcpInstructionState>());
         const promptRuntimeInstructions = yield* Ref.make(new Map<string, string>());
         // Unique markers keep delayed prompt completions from clearing later compactions.
         const compactionMarkers = yield* Ref.make(new Map<string, symbol>());
         // ACP may patch a completed compaction again; each compaction id marks its session once.
         const completedCompactionIds = yield* Ref.make(new Set<string>());
-        // The next prompt in a compacted session resends T3's instructions and runtime notes.
+        // The next prompt in a compacted session resends EC's instructions and runtime notes.
         // Only root sessions get prompts, so a marker on a child session is never read.
         const markSessionCompacted = Effect.fn("AcpAdapterV2.markSessionCompacted")(function* (
           sessionId: string,
@@ -4713,7 +4713,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const toolName = `${mcpIdentity.server}.${mcpIdentity.tool}`;
             const input = acpMcpToolCallInput(mcpIdentity, rawInputRecord);
             let output = rawOutput === undefined ? undefined : acpMcpToolCallOutput(rawOutput);
-            const isHtmlRender = resolveT3McpToolId(toolName) === HTML_RENDER_TOOL_NAME;
+            const isHtmlRender = resolveEcMcpToolId(toolName) === HTML_RENDER_TOOL_NAME;
             const isError =
               compactDynamicToolOutput(output)?.isError === true ||
               compactDynamicToolOutput(rawOutputRecord?.result)?.isError === true;
@@ -6625,7 +6625,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const waiting = turnAttached;
           turnAttached = yield* Deferred.make<boolean>();
           yield* Deferred.succeed(waiting, false);
-          // session/cancel does not end the agent's MCP calls; T3 runs them, so it stops them.
+          // session/cancel does not end the agent's MCP calls; EC runs them, so it stops them.
           if (options.stopMcpCalls && runtimeMcpBridge !== undefined) {
             yield* runtimeMcpBridge.stopCalls;
           }
@@ -7123,8 +7123,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               Effect.fail(
                 EffectAcpErrors.AcpRequestError.internalError(
                   disposition === "ask"
-                    ? `The active T3 runtime policy requires approval for ${operation}. Request permission with session/request_permission before retrying.`
-                    : `The active T3 runtime policy does not allow ${operation}.`,
+                    ? `The active EC runtime policy requires approval for ${operation}. Request permission with session/request_permission before retrying.`
+                    : `The active EC runtime policy does not allow ${operation}.`,
                 ),
               ),
             ),
@@ -8823,10 +8823,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
           const baseInstructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
-            hasT3Mcp: mcpSession !== undefined,
+            hasEcMcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             rosterResolved: mcpSession?.capabilities?.has("resolved-roster") === true,
-          } satisfies T3AcpInstructionState;
+          } satisfies EcAcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
               ? turnInput.message.text
@@ -8900,7 +8900,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             inlineContextLength: turnInput.inlineContextLength,
             previousState: previousInstructionState,
           });
-          const text = t3AcpPromptWithInstructions({
+          const text = ecAcpPromptWithInstructions({
             prompt: messageText,
             state: instructionState,
             ...(previousInstructionState === undefined || compactionMarker !== undefined
@@ -8972,7 +8972,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(activeSessionSetup, null);
           yield* Ref.set(activeSelection, null);
           yield* Ref.set(activeInteractionMode, null);
-          // A failed prompt may have been dropped, so the fresh runtime sends T3's notes again.
+          // A failed prompt may have been dropped, so the fresh runtime sends EC's notes again.
           yield* Ref.set(promptInstructionStates, new Map());
           yield* Ref.set(promptRuntimeInstructions, new Map());
           yield* Ref.set(compactionMarkers, new Map());

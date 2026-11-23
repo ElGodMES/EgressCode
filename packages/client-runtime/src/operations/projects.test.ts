@@ -38,10 +38,10 @@ describe("add project shared logic", () => {
 
   it("asks for a repository name when GitHub input is only an owner path", () => {
     const github = SourceControlProviderKind.make("github");
-    expect(githubIncompleteOwnerRepositoryMessage(github, "pingdotgg/")).toBe(
+    expect(githubIncompleteOwnerRepositoryMessage(github, "egresscode/")).toBe(
       "Enter the full owner/repository name.",
     );
-    expect(githubIncompleteOwnerRepositoryMessage(github, "  pingdotgg//  ")).toBe(
+    expect(githubIncompleteOwnerRepositoryMessage(github, "  egresscode//  ")).toBe(
       "Enter the full owner/repository name.",
     );
     expect(githubIncompleteOwnerRepositoryMessage(github, "mona-cat_octo/")).toBe(
@@ -51,7 +51,7 @@ describe("add project shared logic", () => {
     for (const input of [
       "ElGodMES/EgressCode",
       "mona-cat_octo/repo",
-      "pingdotgg",
+      "egresscode",
       "https://github.com/ElGodMES/EgressCode.git",
       "git@github.com:ElGodMES/EgressCode.git",
     ]) {
@@ -97,12 +97,12 @@ describe("add project shared logic", () => {
 
   it("clones the repository when given a page URL copied from the browser", () => {
     for (const [pageUrl, pageRoute, repository] of [
-      ["https://github.com/ElGodMES/EgressCode/tree/main", "/tree/", "eccode"],
+      ["https://github.com/ElGodMES/EgressCode/tree/main", "/tree/", "EgressCode"],
       ["https://gitlab.com/gitlab-org/gitlab-runner/-/tree/main", "/-/", "gitlab-runner"],
-      ["https://git.cafe/ElGodMES/EgressCode/tree/main", "/tree/", "eccode"],
+      ["https://git.cafe/ElGodMES/EgressCode/tree/main", "/tree/", "EgressCode"],
       ["https://gitlab.example.test/g/p/-/blob/main/src/branch/x", "/-/", "p"],
       ["https://code.company.test/g/p/-/tree/main", "/-/", "p"],
-      ["https://github.com/ElGodMES/EgressCode/tree/release.git", "/tree/", "eccode"],
+      ["https://github.com/ElGodMES/EgressCode/tree/release.git", "/tree/", "EgressCode"],
     ] as const) {
       const cloneUrl = normalizePastedCloneUrl(pageUrl);
       expect(cloneUrl).not.toContain(pageRoute);

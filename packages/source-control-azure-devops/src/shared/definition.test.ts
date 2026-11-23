@@ -127,9 +127,9 @@ describe("Azure DevOps repository keys", () => {
 
   it("gives a repository the same key over SSH as over HTTPS", () => {
     for (const remote of [
-      "git@ssh.dev.azure.com:v3/EgressCode/Platform/T3Code",
-      "ssh://git@ssh.dev.azure.com:22/v3/EgressCode/Platform/T3Code",
-      "https://EgressCode@dev.azure.com/EgressCode/Platform/_git/T3Code",
+      "git@ssh.dev.azure.com:v3/EgressCode/Platform/EcCode",
+      "ssh://git@ssh.dev.azure.com:22/v3/EgressCode/Platform/EcCode",
+      "https://EgressCode@dev.azure.com/EgressCode/Platform/_git/EcCode",
     ]) {
       expect(registry.repositoryKeyFromRemote(remote), remote).toBe(
         "dev.azure.com/egresscode/platform/_git/eccode",
@@ -198,8 +198,8 @@ describe("Azure DevOps repository keys", () => {
 
   it("keeps the organization in the host for the legacy visualstudio.com remotes", () => {
     for (const remote of [
-      "EgressCode@vs-ssh.visualstudio.com:v3/EgressCode/Platform/T3Code",
-      "https://EgressCode.visualstudio.com/Platform/_git/T3Code",
+      "EgressCode@vs-ssh.visualstudio.com:v3/EgressCode/Platform/EcCode",
+      "https://EgressCode.visualstudio.com/Platform/_git/EcCode",
     ]) {
       expect(registry.repositoryKeyFromRemote(remote), remote).toBe(
         "egresscode.visualstudio.com/platform/_git/eccode",

@@ -6,10 +6,10 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { EC_PROJECT_FILE_NAME, type T3ProjectFile } from "@egresscode/contracts";
-import { T3ProjectFileFromJson } from "@egresscode/shared/t3ProjectFile";
+import { EC_PROJECT_FILE_NAME, type EcProjectFile } from "@egresscode/contracts";
+import { EcProjectFileFromJson } from "@egresscode/shared/ecProjectFile";
 
-const decodeT3ProjectFileJson = Schema.decodeEffect(T3ProjectFileFromJson);
+const decodeT3ProjectFileJson = Schema.decodeEffect(EcProjectFileFromJson);
 
 export class T3ProjectFileLoadError extends Schema.TaggedError<T3ProjectFileLoadError>()(
   "T3ProjectFileLoadError",
@@ -29,7 +29,7 @@ export class T3ProjectFileLoader extends Context.Service<
   T3ProjectFileLoader,
   {
     /** Never fails; missing/unreadable/invalid files return none, with warnings for invalid files. */
-    readonly load: (workspaceRoot: string) => Effect.Effect<Option.Option<T3ProjectFile>>;
+    readonly load: (workspaceRoot: string) => Effect.Effect<Option.Option<EcProjectFile>>;
   }
 >()("t3/project/T3ProjectFileLoader") {}
 
@@ -68,7 +68,7 @@ export const make = Effect.gen(function* () {
         }),
       );
       if (Option.isNone(raw)) {
-        return Option.none<T3ProjectFile>();
+        return Option.none<EcProjectFile>();
       }
       return yield* decodeT3ProjectFileJson(raw.value).pipe(
         Effect.asSome,
@@ -81,7 +81,7 @@ export const make = Effect.gen(function* () {
                 filePath,
                 cause: error,
               }),
-            ).pipe(Effect.as(Option.none<T3ProjectFile>())),
+            ).pipe(Effect.as(Option.none<EcProjectFile>())),
         }),
       );
     },

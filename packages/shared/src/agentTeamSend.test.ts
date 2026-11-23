@@ -128,7 +128,16 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(leadPrompt.startsWith("You are leading an agent team.")).toBe(true);
     expect(hasAgentTeamLeadPreamble(leadPrompt)).toBe(true);
     expect(new TextEncoder().encode(leadPrompt).length).toBeLessThan(4200);
-    for (const behavior of ["checklistItemId", "recordToScratchpad", "handoffTaskIds"]) {
+    for (const behavior of [
+      "checklistItemId",
+      "recordToScratchpad",
+      "handoffTaskIds",
+      'tier: "routine"',
+      'tier: "complex"',
+      "timeoutMs <= 150000",
+      'isolation: "worktree"',
+      "resumeFromTaskId",
+    ]) {
       expect(leadPrompt).toContain(behavior);
     }
     expect(leadPrompt).toContain(

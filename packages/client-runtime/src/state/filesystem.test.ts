@@ -71,10 +71,10 @@ describe("filesystem read access", () => {
 
 describe("filesystem browse model", () => {
   it("derives the browse target and navigation state", () => {
-    expect(getFilesystemBrowsePath("~/projects/t3")).toEqual({
+    expect(getFilesystemBrowsePath("~/projects/ec")).toEqual({
       isBrowsing: true,
       directoryPath: "~/projects/",
-      filterQuery: "t3",
+      filterQuery: "ec",
       parentPath: "~/",
       canBrowseUp: true,
     });
@@ -108,7 +108,7 @@ describe("filesystem browse model", () => {
     });
     expect(getFilesystemBrowseTabCompletion([], "x")).toBeNull();
     // The list also shows substring and fuzzy matches; Tab completes only the typed name.
-    expect(getFilesystemBrowseTabCompletion([entry("eccode"), entry("my-eccode")], "t3")).toEqual({
+    expect(getFilesystemBrowseTabCompletion([entry("eccode"), entry("my-eccode")], "ec")).toEqual({
       name: "eccode",
       isComplete: true,
     });
@@ -118,7 +118,7 @@ describe("filesystem browse model", () => {
         "op",
       ),
     ).toEqual({ name: "Open", isComplete: false });
-    expect(getFilesystemBrowseTabCompletion([entry("eccode")], "tcd")).toBeNull();
+    expect(getFilesystemBrowseTabCompletion([entry("eccode")], "ecd")).toBeNull();
   });
 
   it("matches folder names stored decomposed, as macOS Finder names them", () => {
@@ -170,7 +170,7 @@ describe("browse navigation", () => {
 });
 
 describe("browse entry filtering", () => {
-  const entries = ["my-eccode", "eccode", "cotton", "T3Code-old", ".ec", "docs"].map((name) => ({
+  const entries = ["my-eccode", "eccode", "cotton", "EcCode-old", ".ec", "docs"].map((name) => ({
     name,
     fullPath: `~/code/${name}`,
   }));
@@ -178,13 +178,13 @@ describe("browse entry filtering", () => {
     filterFilesystemBrowseEntries(entries, query).visibleEntries.map((entry) => entry.name);
 
   it("keeps every visible entry in order for an empty query", () => {
-    expect(names("")).toEqual(["my-eccode", "eccode", "cotton", "T3Code-old", "docs"]);
+    expect(names("")).toEqual(["my-eccode", "eccode", "cotton", "EcCode-old", "docs"]);
   });
 
   it("matches substrings and subsequences, best match first", () => {
-    expect(names("code")).toEqual(["eccode", "T3Code-old", "my-eccode"]);
-    expect(names("t3c")).toEqual(["eccode", "T3Code-old", "my-eccode"]);
-    expect(names("tcd")).toEqual(["eccode", "T3Code-old", "my-eccode"]);
+    expect(names("code")).toEqual(["eccode", "EcCode-old", "my-eccode"]);
+    expect(names("ecc")).toEqual(["eccode", "EcCode-old", "my-eccode"]);
+    expect(names("ecd")).toEqual(["eccode", "EcCode-old", "my-eccode"]);
     expect(names("xyz")).toEqual([]);
   });
 
@@ -200,7 +200,7 @@ describe("browse entry filtering", () => {
   });
 
   it("shows dot folders only when the query starts with a dot", () => {
-    expect(names("t3")).not.toContain(".ec");
+    expect(names("ec")).not.toContain(".ec");
     expect(filterFilesystemBrowseEntries(entries, ".ec")).toEqual({
       visibleEntries: [entries[4]],
       exactEntry: entries[4],

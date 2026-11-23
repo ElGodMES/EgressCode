@@ -11,7 +11,7 @@ import type {
 import { formatModelSlugName, resolveSelectableModel } from "@egresscode/shared/model";
 import { stripDelegatedPromptMarker } from "@egresscode/shared/delegatedPrompt";
 import { fileBasename } from "@egresscode/shared/path";
-import { resolveT3McpToolDefinition } from "@egresscode/shared/t3McpToolPresentation";
+import { resolveEcMcpToolDefinition } from "@egresscode/shared/ecMcpToolPresentation";
 import { compactDynamicToolOutput } from "@egresscode/shared/toolOutput";
 import { ecToolResultIndicatesFailure } from "../ecToolSummary.ts";
 import { resolveModelShortName } from "../providerClients.ts";
@@ -262,7 +262,7 @@ export function duplicateDelegateTaskItemIds(
       item.type !== "dynamic_tool" ||
       item.runId === null ||
       (item.status !== "running" && item.status !== "completed") ||
-      resolveT3McpToolDefinition(item.toolName)?.summaryAction !== "delegate"
+      resolveEcMcpToolDefinition(item.toolName)?.summaryAction !== "delegate"
     )
       continue;
     const children = childrenByRun.get(item.runId);

@@ -198,7 +198,7 @@ describe("V2 environment commands", () => {
             parentCheckpointId: null,
             ordinalWithinScope: 0,
             appRunOrdinal: null,
-            ref: CheckpointRef.make("refs/t3/thread-start"),
+            ref: CheckpointRef.make("refs/ec/thread-start"),
             status: "ready",
             files: [],
             capturedAt: v2Now,

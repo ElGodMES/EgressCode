@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="184" viewBox="0 0 880 184" role="img" aria-labelledby="title desc">
+  <title id="title">Egress Code</title>
+  <desc id="desc">Egress Code logo: a white geometric E mark in a black app tile with blueprint construction lines, the eyebrow Open-source agent control plane, and pills reading 10+ harnesses + ACP, Desktop, Web, Mobile, and BYO subscription, MIT.</desc>
+  <defs>
+    <clipPath id="card">
+      <rect x="0.5" y="0.5" width="879" height="183" rx="16"/>
+    </clipPath>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M24 0H0V24" fill="none" stroke="#E2E8F0" stroke-width="1"/>
+    </pattern>
+    <radialGradient id="glow" cx="760" cy="20" r="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4F46E5" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#4F46E5" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.22"/>
+    </filter>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="879" height="183" rx="16" fill="#F8FAFC"/>
+  <g clip-path="url(#card)">
+    <rect width="880" height="184" fill="url(#grid)"/>
+    <rect width="880" height="184" fill="url(#glow)"/>
+  </g>
+  <rect x="0.5" y="0.5" width="879" height="183" rx="16" fill="none" stroke="#CBD5E1"/>
+
+  <!-- Blueprint construction geometry -->
+  <g fill="none" stroke="#0284C7" stroke-opacity="0.5" stroke-width="1">
+    <path d="M14 36H170M14 148H170M36 14V170M148 14V170" stroke-dasharray="3 3" stroke-opacity="0.3"/>
+    <path d="M66 18V56M118 18V56" stroke-dasharray="2 3" stroke-opacity="0.4"/>
+    <path d="M66 24H118M66 21V27M118 21V27"/>
+    <path d="M30 36H42M36 30V42M142 36H154M148 30V42M30 148H42M36 142V154M142 148H154M148 142V154"/>
+  </g>
+  <text x="92" y="16" text-anchor="middle" fill="#0369A1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="8" letter-spacing="0.8">10 x 12 UNIT</text>
+
+  <!-- App tile with canonical E mark -->
+  <rect x="36.5" y="36.5" width="111" height="111" rx="26" fill="#09090B" stroke="#0F172A" filter="url(#shadow)"/>
+  <path transform="translate(66 60.8) scale(5.2)" d="M0 0H10V2.5H2.5V4.75H8.5V7.25H2.5V9.5H10V12H0Z" fill="#FFFFFF"/>
+
+  <!-- Lockup -->
+  <text x="180" y="62" fill="#4F46E5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" letter-spacing="1.54">OPEN-SOURCE AGENT CONTROL PLANE</text>
+  <text x="178" y="110" fill="#09090B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="46" font-weight="700" letter-spacing="-1.84">Egress Code</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" letter-spacing="0.4" text-anchor="middle" fill="#334155">
+    <rect x="180.5" y="130.5" width="160" height="24" rx="6" fill="#FFFFFF" stroke="#CBD5E1"/>
+    <text x="260.5" y="146.5">10+ HARNESSES + ACP</text>
+    <rect x="350.5" y="130.5" width="180" height="24" rx="6" fill="#FFFFFF" stroke="#CBD5E1"/>
+    <text x="440.5" y="146.5">DESKTOP · WEB · MOBILE</text>
+    <rect x="540.5" y="130.5" width="180" height="24" rx="6" fill="#FFFFFF" stroke="#CBD5E1"/>
+    <text x="630.5" y="146.5">BYO SUBSCRIPTION · MIT</text>
+  </g>
+</svg>

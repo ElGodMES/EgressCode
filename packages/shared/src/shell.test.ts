@@ -79,7 +79,7 @@ describe("readEnvironmentFromLoginShell", () => {
     "captures Nushell PATH and multiline values without external tools",
     () => {
       const shell = process.env.EC_TEST_NU_PATH!;
-      const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-nu-env-"));
+      const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "ec-nu-env-"));
       try {
         const toolPath = NodePath.join(home, "nu tools", "bin");
         const extraToolPath = NodePath.join(home, "extra-tools", "bin");
@@ -125,7 +125,7 @@ describe("readEnvironmentFromLoginShell", () => {
   it.runIf(NodeFS.existsSync("/bin/bash"))(
     "captures values when the profile replaces PATH and a DEBUG trap echoes commands",
     () => {
-      const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-bash-env-"));
+      const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "ec-bash-env-"));
       try {
         const tools = NodePath.join(home, "tools 'quoted $dir");
         NodeFS.mkdirSync(tools);
@@ -545,7 +545,7 @@ effectIt.layer(NodeServices.layer)("resolveCommandPath", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const cwd = yield* fs.makeTempDirectoryScoped({ directory: ".", prefix: "t3-path-" });
+        const cwd = yield* fs.makeTempDirectoryScoped({ directory: ".", prefix: "ec-path-" });
         const directory = `${cwd}/bin \u00a0"`;
         yield* fs.makeDirectory(directory);
         const executable = `${directory}/audit-command`;
@@ -603,7 +603,7 @@ effectIt.layer(NodeServices.layer)("resolveCommandPath", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-case-sensitive-path-" });
+        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "ec-case-sensitive-path-" });
         const executable = path.join(cwd, "audit-command.cmd");
         yield* fs.writeFileString(executable, "@echo off\n");
 
@@ -877,7 +877,7 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const prefix = yield* fs.makeTempDirectoryScoped({ prefix: "t3-npm-shim-" });
+        const prefix = yield* fs.makeTempDirectoryScoped({ prefix: "ec-npm-shim-" });
         const shim = path.join(prefix, "opencode.cmd");
         const executable = path.join(prefix, "node_modules", "opencode-ai", "bin", "opencode.exe");
         yield* fs.makeDirectory(path.dirname(executable), { recursive: true });
@@ -1097,7 +1097,7 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const repoRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vp-win-" });
+        const repoRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-vp-win-" });
         const packageDir = path.join(repoRoot, "packages", "shared");
         const binDir = path.join(repoRoot, "node_modules", ".bin");
         const vpShim = path.join(binDir, "vp.cmd");
@@ -1147,7 +1147,7 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const repoRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vp-posix-" });
+      const repoRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-vp-posix-" });
       const packageDir = path.join(repoRoot, "packages", "shared");
       const vpBin = path.join(repoRoot, "node_modules", ".bin", "vp");
       yield* fs.makeDirectory(packageDir, { recursive: true });
@@ -1440,10 +1440,10 @@ describe("pathSetupCommand", () => {
       `mkdir -p ~/.config/fish && printf '\\n%s\\n' 'fish_add_path --append --path $HOME/.local/bin' >> ~/.config/fish/config.fish`,
     ],
     [
-      "/opt/t3/bin",
+      "/opt/ec/bin",
       "/bin/zsh",
       "linux",
-      `printf '\\n%s\\n' 'export PATH="$PATH:/opt/t3/bin"' >> ~/.zshrc`,
+      `printf '\\n%s\\n' 'export PATH="$PATH:/opt/ec/bin"' >> ~/.zshrc`,
     ],
     ["/Users/theo/.local/bin", "/bin/tcsh", "darwin", undefined],
     ["/Users/theo/.local/bin", "/bin/bash", "darwin", undefined],
@@ -1457,7 +1457,7 @@ describe("pathSetupCommand", () => {
   });
 
   it("writes the startup file fish and zsh read, under XDG_CONFIG_HOME or ZDOTDIR", () => {
-    const setup = { directory: "/opt/t3/bin", home: "/home/theo", shell: "/usr/bin/fish" } as const;
+    const setup = { directory: "/opt/ec/bin", home: "/home/theo", shell: "/usr/bin/fish" } as const;
     expect(pathSetup({ ...setup, platform: "linux", configHome: "/home/theo/cfg" })?.file).toBe(
       "/home/theo/cfg/fish/config.fish",
     );

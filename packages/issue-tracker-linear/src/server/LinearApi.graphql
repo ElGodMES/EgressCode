@@ -92,7 +92,7 @@ fragment LinearPageInfo on PageInfo {
   endCursor
 }
 
-query T3Viewer {
+query EcViewer {
   viewer {
     ...LinearUser
   }
@@ -105,7 +105,7 @@ query T3Viewer {
   }
 }
 
-query T3Issues($first: Int!, $after: String, $filter: IssueFilter!, $orderBy: PaginationOrderBy!) {
+query EcIssues($first: Int!, $after: String, $filter: IssueFilter!, $orderBy: PaginationOrderBy!) {
   issues(first: $first, after: $after, filter: $filter, orderBy: $orderBy) {
     nodes {
       ...LinearIssue
@@ -116,7 +116,7 @@ query T3Issues($first: Int!, $after: String, $filter: IssueFilter!, $orderBy: Pa
   }
 }
 
-query T3Issue($id: String!, $comments: Int!) {
+query EcIssue($id: String!, $comments: Int!) {
   issue(id: $id) {
     ...LinearIssue
     team {
@@ -180,7 +180,7 @@ query T3Issue($id: String!, $comments: Int!) {
   }
 }
 
-query T3Comments($id: String!, $first: Int!, $after: String) {
+query EcComments($id: String!, $first: Int!, $after: String) {
   issue(id: $id) {
     comments(first: $first, after: $after, orderBy: createdAt) {
       nodes {
@@ -193,7 +193,7 @@ query T3Comments($id: String!, $first: Int!, $after: String) {
   }
 }
 
-query T3Team($key: String!) {
+query EcTeam($key: String!) {
   teams(first: 1, filter: { key: { eq: $key } }) {
     nodes {
       id
@@ -246,7 +246,7 @@ query T3Team($key: String!) {
   }
 }
 
-mutation T3IssueCreate($input: IssueCreateInput!) {
+mutation EcIssueCreate($input: IssueCreateInput!) {
   issueCreate(input: $input) {
     success
     issue {
@@ -256,31 +256,31 @@ mutation T3IssueCreate($input: IssueCreateInput!) {
   }
 }
 
-mutation T3IssueUpdate($id: String!, $input: IssueUpdateInput!) {
+mutation EcIssueUpdate($id: String!, $input: IssueUpdateInput!) {
   issueUpdate(id: $id, input: $input) {
     success
   }
 }
 
-mutation T3CommentCreate($input: CommentCreateInput!) {
+mutation EcCommentCreate($input: CommentCreateInput!) {
   commentCreate(input: $input) {
     success
   }
 }
 
-mutation T3ReactionCreate($input: ReactionCreateInput!) {
+mutation EcReactionCreate($input: ReactionCreateInput!) {
   reactionCreate(input: $input) {
     success
   }
 }
 
-mutation T3ReactionDelete($id: String!) {
+mutation EcReactionDelete($id: String!) {
   reactionDelete(id: $id) {
     success
   }
 }
 
-query T3IssueReactions($id: String!) {
+query EcIssueReactions($id: String!) {
   issue(id: $id) {
     reactions {
       ...LinearReaction
@@ -288,7 +288,7 @@ query T3IssueReactions($id: String!) {
   }
 }
 
-query T3CommentReactions($id: String!) {
+query EcCommentReactions($id: String!) {
   comment(id: $id) {
     issue {
       id

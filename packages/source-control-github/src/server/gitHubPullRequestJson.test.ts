@@ -829,7 +829,7 @@ describe("review thread decoding", () => {
         reviewJson({
           requested: [
             {
-              combinedSlug: "pingdotgg/ping-devs",
+              combinedSlug: "egresscode/ping-devs",
               teamName: "Ping Devs",
               teamAvatarUrl: "https://avatars.githubusercontent.com/t/6692390?s=400&v=4",
             },
@@ -843,7 +843,7 @@ describe("review thread decoding", () => {
 
     expect(result.reviewers).toEqual([
       {
-        login: "pingdotgg/ping-devs",
+        login: "egresscode/ping-devs",
         name: "Ping Devs",
         avatarUrl: "https://avatars.githubusercontent.com/t/6692390?s=400&v=4",
       },
@@ -951,7 +951,7 @@ describe("review thread decoding", () => {
             id: "PRRT_all_hidden",
             path: "apps/web/src/main.tsx",
             comments: {
-              nodes: [{ id: "t3", createdAt: "2026-07-01T00:00:00Z", isMinimized: true }],
+              nodes: [{ id: "t4", createdAt: "2026-07-01T00:00:00Z", isMinimized: true }],
             },
           },
         ]),

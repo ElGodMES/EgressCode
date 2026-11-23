@@ -41,7 +41,7 @@ import * as HostProcess from "@egresscode/shared/HostProcess";
 import { compactTraceAttributes } from "@egresscode/shared/observability";
 import { decodeJsonResult } from "@egresscode/shared/schemaJson";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@egresscode/shared/shell";
-import { parseT3ProjectFile } from "@egresscode/shared/t3ProjectFile";
+import { parseEcProjectFile } from "@egresscode/shared/ecProjectFile";
 import { resolveProjectFileBackedSetting } from "@egresscode/shared/projectSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
@@ -5273,7 +5273,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { allowNonZeroExit: true },
     );
     if (projectFile.exitCode !== 0) return null;
-    const file = parseT3ProjectFile(projectFile.stdout);
+    const file = parseEcProjectFile(projectFile.stdout);
     if (file === null) {
       yield* Effect.logWarning("t3.json is invalid; checking out the full worktree", { cwd, ref });
       return null;
@@ -5628,7 +5628,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               ).pipe(
                 Effect.flatMap((result) => {
                   if (result.exitCode !== 0) return Effect.succeed(null);
-                  const file = parseT3ProjectFile(result.stdout);
+                  const file = parseEcProjectFile(result.stdout);
                   return file === null
                     ? Effect.logWarning("t3.json is invalid; initializing submodules recursively", {
                         worktreePath,
@@ -5640,7 +5640,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         );
     if (hasSubmodules && submoduleMode.value === "none" && progress?.onSubmodulesDisabled) {
       yield* progress.onSubmodulesDisabled({
-        source: submoduleMode.source === "t3.json" ? "t3.json" : "settings",
+        source: submoduleMode.source === "ec.json" ? "t3.json" : "settings",
       });
     }
     if (submoduleMode.value !== "none") {

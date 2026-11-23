@@ -47,7 +47,7 @@ const bitbucketPullRequest = {
     branch: { name: "main" },
     repository: {
       full_name: "ElGodMES/EgressCode",
-      workspace: { slug: "pingdotgg" },
+      workspace: { slug: "elgodmes" },
     },
   },
 };
@@ -669,7 +669,7 @@ it.effect("creates pull requests using the official REST payload shape", () => {
       description: "PR body",
       source: {
         branch: { name: "feature/provider" },
-        repository: { full_name: "owner/eccode" },
+        repository: { full_name: "owner/EgressCode" },
       },
       destination: {
         branch: { name: "main" },

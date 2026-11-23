@@ -304,7 +304,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     ? yield* makeKimiPromptOutcomeWatch(options.environment.KIMI_CODE_HOME)
     : undefined;
   const copilotRouting = isCopilot ? makeCopilotSubagentRouting() : undefined;
-  // Offer T3's HTTP MCP endpoint whenever the agent advertises mcpCapabilities.http (except
+  // Offer EC's HTTP MCP endpoint whenever the agent advertises mcpCapabilities.http (except
   // codex-acp and pi-acp, which drop injected HTTP servers); stdio remains the negotiated fallback.
   const useHttpMcpServers = prefersHttpMcpTransport(options.settings);
   const flavor: AcpAdapterV2Flavor = {

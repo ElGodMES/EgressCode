@@ -45,12 +45,12 @@ import {
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
 import {
   isEcMcpServerName,
-  resolveT3McpToolDefinition,
+  resolveEcMcpToolDefinition,
   unwrapMcpWrapperToolCall,
-  type T3McpToolLogo,
-  type T3McpToolPresentation,
-} from "@egresscode/shared/t3McpToolPresentation";
-import { resolveT3McpToolPresentation } from "@egresscode/shared/t3McpToolPresentationCopy";
+  type EcMcpToolLogo,
+  type EcMcpToolPresentation,
+} from "@egresscode/shared/ecMcpToolPresentation";
+import { resolveEcMcpToolPresentation } from "@egresscode/shared/ecMcpToolPresentationCopy";
 import type {
   ChatAttachment,
   MessageId,
@@ -134,7 +134,7 @@ export interface ThreadFeedActivity {
     | "warning"
     | "wrench"
     | "zap";
-  readonly logo: T3McpToolLogo | null;
+  readonly logo: EcMcpToolLogo | null;
   readonly toolLike: boolean;
   readonly prominent: boolean;
   readonly status: "success" | "failure" | "neutral" | null;
@@ -639,7 +639,7 @@ function itemIcon(item: OrchestrationV2TurnItem): ThreadFeedActivity["icon"] {
 function itemToolPresentation(
   item: OrchestrationV2TurnItem,
   resolve: MessageResolver,
-): T3McpToolPresentation | null {
+): EcMcpToolPresentation | null {
   if (item.type !== "dynamic_tool") {
     return null;
   }
@@ -650,18 +650,18 @@ function itemToolPresentation(
   });
   if (wrapper) {
     return isEcMcpServerName(wrapper.serverName)
-      ? resolveT3McpToolPresentation(`eccode.${wrapper.toolName}`, wrapper.argumentsRecord, resolve)
+      ? resolveEcMcpToolPresentation(`eccode.${wrapper.toolName}`, wrapper.argumentsRecord, resolve)
       : null;
   }
   return (
-    resolveT3McpToolPresentation(item.toolName, item.input, resolve) ??
-    resolveT3McpToolPresentation(item.title, item.input, resolve)
+    resolveEcMcpToolPresentation(item.toolName, item.input, resolve) ??
+    resolveEcMcpToolPresentation(item.title, item.input, resolve)
   );
 }
 
 function itemSummary(
   item: OrchestrationV2TurnItem,
-  toolPresentation: T3McpToolPresentation | null,
+  toolPresentation: EcMcpToolPresentation | null,
   resolve: MessageResolver,
 ): string {
   if (item.type === "notification") return item.summary;
@@ -2608,7 +2608,7 @@ export function buildThreadFeed(
     } else if (
       item.type === "subagent" ||
       (item.type === "dynamic_tool" &&
-        resolveT3McpToolDefinition(item.toolName)?.summaryAction === "delegate" &&
+        resolveEcMcpToolDefinition(item.toolName)?.summaryAction === "delegate" &&
         !workEntryDisplayIndicatesToolFailure({
           id: item.id,
           createdAt: "",

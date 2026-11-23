@@ -1,19 +1,19 @@
 import {
   EC_PROJECT_FILE_NAME,
   type EnvironmentId,
-  type T3ProjectFile,
-  type T3ProjectFileScript,
+  type EcProjectFile,
+  type EcProjectFileScript,
 } from "@egresscode/contracts";
-import { parseT3ProjectFile } from "@egresscode/shared/t3ProjectFile";
+import { parseEcProjectFile } from "@egresscode/shared/ecProjectFile";
 
 import { useProjectFileQuery } from "~/components/files/projectFilesQueryState";
 
-const NO_SCRIPTS: ReadonlyArray<T3ProjectFileScript> = [];
+const NO_SCRIPTS: ReadonlyArray<EcProjectFileScript> = [];
 
 export interface T3ProjectFileState {
   status: "loading" | "missing" | "invalid" | "valid";
-  file: T3ProjectFile | null;
-  scripts: ReadonlyArray<T3ProjectFileScript>;
+  file: EcProjectFile | null;
+  scripts: ReadonlyArray<EcProjectFileScript>;
 }
 
 export function useT3ProjectFileState(
@@ -30,7 +30,7 @@ export function useT3ProjectFileState(
       scripts: NO_SCRIPTS,
     } as const;
   }
-  const file = parseT3ProjectFile(contents);
+  const file = parseEcProjectFile(contents);
   if (file === null) {
     return { status: "invalid", file: null, scripts: NO_SCRIPTS } as const;
   }
@@ -40,6 +40,6 @@ export function useT3ProjectFileState(
 export function useT3ProjectFileScripts(
   environmentId: EnvironmentId,
   cwd: string | null,
-): ReadonlyArray<T3ProjectFileScript> {
+): ReadonlyArray<EcProjectFileScript> {
   return useT3ProjectFileState(environmentId, cwd).scripts;
 }

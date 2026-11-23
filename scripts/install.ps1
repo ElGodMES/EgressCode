@@ -1,13 +1,13 @@
 # Installs the Egress Code CLI from a GitHub Release archive on Windows. Needs
 # only PowerShell 5.1+; no Node, npm, or compiler.
 #
-#   irm https://github.com/ElGodMES/EgressCode/blob/cursor/antigravity-extra-workspace-roots/scripts/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.ps1 | iex
 #
 # Environment:
 #   ECCODE_CHANNEL           release train to follow: stable, nightly, or preview
 #                            (default: stable; preview is a maintainers' test train)
 #   ECCODE_VERSION           exact version to install (overrides ECCODE_CHANNEL)
-#   ECCODE_HOME              T3 home directory (default: ~\.t3)
+#   ECCODE_HOME              T3 home directory (default: ~\.ec)
 #   ECCODE_INSTALL_BIN_DIR   where t3.exe is linked (default: ~\.local\bin)
 #   ECCODE_RELEASE_BASE_URL  mirror for releases/download (default: GitHub)
 #

@@ -12,10 +12,10 @@ import remarkParse from "remark-parse";
 import { unified } from "unified";
 
 import {
-  normalizeT3McpToolLabel,
+  normalizeEcMcpToolLabel,
   parseMcpQualifiedToolName,
-  resolveT3McpToolDefinition,
-} from "./t3McpToolPresentation.ts";
+  resolveEcMcpToolDefinition,
+} from "./ecMcpToolPresentation.ts";
 import { dynamicToolTitle } from "./toolActivity.ts";
 
 type DynamicToolItem = Pick<
@@ -24,15 +24,15 @@ type DynamicToolItem = Pick<
 >;
 
 export function resolveExportDynamicToolLabel({ toolName, title, input }: DynamicToolItem) {
-  const definition = resolveT3McpToolDefinition(toolName, input);
+  const definition = resolveEcMcpToolDefinition(toolName, input);
   const authoritative =
     toolName &&
     (toolName.includes(".") ||
-      parseMcpQualifiedToolName(normalizeT3McpToolLabel(toolName)) ||
+      parseMcpQualifiedToolName(normalizeEcMcpToolLabel(toolName)) ||
       definition);
   const titleDefinition =
-    !authoritative && title && parseMcpQualifiedToolName(normalizeT3McpToolLabel(title))?.isEcServer
-      ? resolveT3McpToolDefinition(title, input)
+    !authoritative && title && parseMcpQualifiedToolName(normalizeEcMcpToolLabel(title))?.isEcServer
+      ? resolveEcMcpToolDefinition(title, input)
       : null;
   const effectiveName = (titleDefinition ? title : toolName) ?? null;
   return {
@@ -418,7 +418,7 @@ function renderItem(item: ConversationExportItem, level: number): string {
       const input = item.input === undefined ? "" : `**Input**\n${toolPayload(item.input)}`;
       const output = item.output === undefined ? "" : `**Output**\n${toolPayload(item.output)}`;
       return details(
-        `🔧 Tool: ${summaryCode(effectiveName ? normalizeT3McpToolLabel(effectiveName) : displayName)}`,
+        `🔧 Tool: ${summaryCode(effectiveName ? normalizeEcMcpToolLabel(effectiveName) : displayName)}`,
         [effectiveName && displayName !== effectiveName ? plain(displayName) : "", input, output]
           .filter(Boolean)
           .join("\n\n"),

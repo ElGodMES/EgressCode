@@ -124,10 +124,6 @@ If you decline the restart for a background service installed by an older
 release, the service can stay down after a crash or reboot until you run
 `ec service restart`.
 
-If you run the server with `npx` rather than an installed `ec`, there is
-nothing to update on the host: stop the server and relaunch it as
-`npx -p t3@<client-version> ec` with the same subcommand and options.
-
 ## If an update fails
 
 Keep the client open until it reconnects or reports a failure. A failed service
@@ -137,7 +133,7 @@ update can roll back to the previous version. If the update still fails:
 2. Check that you updated the server's machine, not only the device you are using.
 3. For a command-line server, stop it and relaunch the exact version shown in the notice.
 
-Only one server can use a T3 home directory at a time. If startup reports that
+Only one server can use an Egress Code home directory at a time. If startup reports that
 another server owns it, stop that server before retrying, or use a separate home
 directory and pair with the running server.
 
@@ -156,7 +152,7 @@ from Applications again.
 
 ## If the desktop app does not start
 
-If the desktop app's server keeps failing at startup, Egress Code shows a "Egress Code
+If the desktop app's server keeps failing at startup, Egress Code shows an "Egress Code
 could not start" window instead of the app. If a newer version is available,
 choose **Update** to install it. If not, the window links to the last version
 that started on your computer. Download and install it to go back. Use **Copy

@@ -7,7 +7,7 @@ import {
   workEntryMcpWrapper,
   workEntryToolInput,
 } from "@egresscode/client-runtime/work-log/presentation";
-import { unwrapMcpWrapperToolDetail } from "@egresscode/shared/t3McpToolPresentation";
+import { unwrapMcpWrapperToolDetail } from "@egresscode/shared/ecMcpToolPresentation";
 import { isJavaScriptReplTool } from "@egresscode/shared/toolActivity";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { m, type MessageResolver } from "../../i18n/messages";

@@ -1,0 +1,17 @@
+{
+  "name": "@egresscode/mobile-review-diff-native",
+  "version": "0.0.0",
+  "private": true,
+  "expo-module": {
+    "ios": {
+      "modules": [
+        "EcReviewDiffModule"
+      ]
+    },
+    "android": {
+      "modules": [
+        "expo.modules.ecreviewdiff.EcReviewDiffModule"
+      ]
+    }
+  }
+}

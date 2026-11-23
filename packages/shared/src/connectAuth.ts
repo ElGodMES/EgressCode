@@ -24,7 +24,7 @@ export function buildConnectAuthorizeRequestUrl(input: {
   readonly challenge: string;
   readonly loopbackPort: number;
 }): string {
-  const url = new URL(CONNECT_AUTHORIZE_PATH, input.hostedAppUrl);
+  const url = new URL(`${input.hostedAppUrl.replace(/\/+$/, "")}${CONNECT_AUTHORIZE_PATH}`);
   url.hash = new URLSearchParams([
     [CONNECT_AUTH_STATE_PARAM, input.state],
     [CONNECT_AUTH_CHALLENGE_PARAM, input.challenge],

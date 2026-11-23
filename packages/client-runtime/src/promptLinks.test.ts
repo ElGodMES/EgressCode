@@ -29,27 +29,27 @@ describe("findPromptLinkProjects", () => {
     const projects = [
       {
         id: "fork",
-        repositoryIdentity: identity("github.com/ElGodMES/EgressCode", "github.com/me/eccode"),
+        repositoryIdentity: identity("github.com/egresscode/eccode", "github.com/me/eccode"),
       },
       { id: "none", repositoryIdentity: null },
-      { id: "recent", repositoryIdentity: identity("github.com/ElGodMES/EgressCode") },
-      { id: "older", repositoryIdentity: identity("github.com/ElGodMES/EgressCode") },
+      { id: "recent", repositoryIdentity: identity("github.com/egresscode/eccode") },
+      { id: "older", repositoryIdentity: identity("github.com/egresscode/eccode") },
     ];
     const ids = (owner: string, name: string) =>
       findPromptLinkProjects(projects, { owner, name }).map((project) => project.id);
-    expect(ids("pingdotgg", "eccode")).toEqual(["recent", "older"]);
+    expect(ids("egresscode", "eccode")).toEqual(["recent", "older"]);
     expect(ids("me", "eccode")).toEqual(["fork"]);
     expect(ids("gitlab", "x")).toEqual([]);
   });
 
   it("matches a checkout of the repository's GitCafe mirror", () => {
     const projects = [
-      { id: "gitcafe", repositoryIdentity: identity("git.cafe/ElGodMES/EgressCode") },
-      { id: "staging", repositoryIdentity: identity("staging.git.cafe/ElGodMES/EgressCode") },
-      { id: "gitlab", repositoryIdentity: identity("gitlab.com/ElGodMES/EgressCode") },
+      { id: "gitcafe", repositoryIdentity: identity("git.cafe/egresscode/eccode") },
+      { id: "staging", repositoryIdentity: identity("staging.git.cafe/egresscode/eccode") },
+      { id: "gitlab", repositoryIdentity: identity("gitlab.com/egresscode/eccode") },
     ];
     expect(
-      findPromptLinkProjects(projects, { owner: "pingdotgg", name: "eccode" }).map(
+      findPromptLinkProjects(projects, { owner: "egresscode", name: "eccode" }).map(
         (project) => project.id,
       ),
     ).toEqual(["gitcafe", "staging"]);

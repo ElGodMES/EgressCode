@@ -1,11 +1,11 @@
 import { isWorkspaceImagePreviewPath } from "@egresscode/shared/mediaPreview";
 import {
   isEcMcpServerName,
-  normalizeT3McpToolLabel,
+  normalizeEcMcpToolLabel,
   parseMcpQualifiedToolName,
   unwrapMcpWrapperToolCall,
   unwrapMcpWrapperToolDetail,
-} from "@egresscode/shared/t3McpToolPresentation";
+} from "@egresscode/shared/ecMcpToolPresentation";
 import { COMPUTER_USE_TOOL_SOURCE, dynamicToolSurface } from "@egresscode/shared/toolActivity";
 import type {
   ToolActivityIcon,
@@ -145,10 +145,10 @@ export function extractToolActivityPresentation(
       : undefined;
   const qualified = !retainedSource
     ? ((dynamicToolName
-        ? parseMcpQualifiedToolName(normalizeT3McpToolLabel(dynamicToolName))
+        ? parseMcpQualifiedToolName(normalizeEcMcpToolLabel(dynamicToolName))
         : null) ??
       (!dynamicToolName?.includes(".") && dynamicToolTitle
-        ? parseMcpQualifiedToolName(normalizeT3McpToolLabel(dynamicToolTitle))
+        ? parseMcpQualifiedToolName(normalizeEcMcpToolLabel(dynamicToolTitle))
         : null))
     : null;
   const server = wrapper

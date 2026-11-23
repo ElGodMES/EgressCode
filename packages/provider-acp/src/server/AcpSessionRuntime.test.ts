@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  t3AcpPromptWithInstructions,
-  type T3AcpInstructionState,
+  ecAcpPromptWithInstructions,
+  type EcAcpInstructionState,
 } from "@egresscode/provider-core/server/orchestrationInstructions";
 
 import {
@@ -164,13 +164,13 @@ describe("ACP turn token usage and prompt instruction delivery", () => {
   });
 
   it("records delivered instructions once so the next prompt does not re-inject them", () => {
-    const state: T3AcpInstructionState = {
+    const state: EcAcpInstructionState = {
       interactionMode: "default",
-      hasT3Mcp: true,
+      hasEcMcp: true,
       hasDeviceTools: false,
       rosterResolved: false,
     };
-    const first = t3AcpPromptWithInstructions({ prompt: "Start work.", state });
+    const first = ecAcpPromptWithInstructions({ prompt: "Start work.", state });
     expect(first).toContain("<ec_code_instructions>");
 
     const marker = Symbol("compaction");
@@ -185,7 +185,7 @@ describe("ACP turn token usage and prompt instruction delivery", () => {
     expect(recordDeliveredRuntimeInstructions(new Map(), delivery).get("session-1")).toBe(
       "runtime notes",
     );
-    const continuation = t3AcpPromptWithInstructions({
+    const continuation = ecAcpPromptWithInstructions({
       prompt: "Continue.",
       state,
       previousState: states.get("session-1")!,
@@ -210,14 +210,14 @@ describe("ACP turn token usage and prompt instruction delivery", () => {
   it("trims instructions for delegated subagent turns and keeps full instructions top-level", () => {
     const base = {
       interactionMode: "default",
-      hasT3Mcp: true,
+      hasEcMcp: true,
       hasDeviceTools: true,
       rosterResolved: false,
     } as const;
     const topLevelPrompt = "Fix the login bug.";
     const topLevel = acpInstructionStateForTurn({ base, messageText: topLevelPrompt });
     expect(topLevel.delegatedRole).toBeUndefined();
-    const full = t3AcpPromptWithInstructions({ prompt: topLevelPrompt, state: topLevel });
+    const full = ecAcpPromptWithInstructions({ prompt: topLevelPrompt, state: topLevel });
     for (const prose of [
       "## Egress Code browser",
       "computer_screenshot",
@@ -240,7 +240,7 @@ describe("ACP turn token usage and prompt instruction delivery", () => {
     for (const [prompt, role] of roles) {
       const state = acpInstructionStateForTurn({ base, messageText: prompt });
       expect(state.delegatedRole).toBe(role);
-      const trimmed = t3AcpPromptWithInstructions({ prompt, state });
+      const trimmed = ecAcpPromptWithInstructions({ prompt, state });
       expect(trimmed).toContain("<ec_code_instructions>");
       for (const prose of [
         "## Egress Code browser",
@@ -263,7 +263,7 @@ describe("ACP turn token usage and prompt instruction delivery", () => {
       });
       expect(followUp).toEqual(state);
       expect(
-        t3AcpPromptWithInstructions({
+        ecAcpPromptWithInstructions({
           prompt: "Also update the test.",
           state: followUp,
           previousState: state,
@@ -286,7 +286,7 @@ describe("ACP turn token usage and prompt instruction delivery", () => {
   it("detects delegatedRole when Turn 1 prepends inline context with inlineContextLength", () => {
     const base = {
       interactionMode: "default",
-      hasT3Mcp: true,
+      hasEcMcp: true,
       hasDeviceTools: true,
       rosterResolved: false,
     } as const;
@@ -303,7 +303,7 @@ describe("ACP turn token usage and prompt instruction delivery", () => {
     });
     expect(state.delegatedRole).toBe("implementation");
 
-    const trimmed = t3AcpPromptWithInstructions({ prompt: fullText, state });
+    const trimmed = ecAcpPromptWithInstructions({ prompt: fullText, state });
     expect(trimmed).toContain("<ec_code_instructions>");
     for (const prose of [
       "## Egress Code browser",

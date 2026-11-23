@@ -1,6 +1,5 @@
 import {
   type AgentRole,
-  DEFAULT_AGENT_ROLES,
   type ModelSelection,
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskInput,
@@ -317,12 +316,6 @@ function resolveDelegatedRoleBrief(
   const matched = findDelegatedRole(options.roles, role.toLowerCase());
   const prompt = matched?.prompt?.trim();
   if (!prompt) return undefined;
-  if (role === "inspector") {
-    const defaultInspectorPrompt = DEFAULT_AGENT_ROLES.find(
-      (candidate) => candidate.id === "inspector",
-    )?.prompt?.trim();
-    if (prompt === defaultInspectorPrompt) return undefined;
-  }
   return task.includes(prompt) ? undefined : prompt;
 }
 

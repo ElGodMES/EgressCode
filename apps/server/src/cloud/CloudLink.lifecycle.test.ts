@@ -321,7 +321,7 @@ describe("releaseManagedTunnelOnShutdown", () => {
               origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
             },
             HttpServerRequest.fromWeb(
-              new Request("http://127.0.0.1:3773/api/t3-connect/link-proof"),
+              new Request("http://127.0.0.1:3773/api/ec-connect/link-proof"),
             ),
           )
           .pipe(

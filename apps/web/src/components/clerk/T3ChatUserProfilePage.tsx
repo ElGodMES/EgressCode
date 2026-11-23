@@ -1,4 +1,4 @@
-import { T3CHAT_PLAN_TUNNEL_LIMITS, type RelayT3ChatLink } from "@egresscode/contracts/relay";
+import { ECCHAT_PLAN_TUNNEL_LIMITS, type RelayEcChatLink } from "@egresscode/contracts/relay";
 import { MessageSquareIcon } from "lucide-react";
 import { T, useGT, Var } from "gt-react";
 import type { ReactNode } from "react";
@@ -13,18 +13,18 @@ import {
 } from "./ClerkUserProfilePage";
 import { useT3ChatLink } from "./useT3ChatLink";
 
-function planLabel(link: RelayT3ChatLink): ReactNode {
+function planLabel(link: RelayEcChatLink): ReactNode {
   switch (link.plan) {
     case "premier":
       return (
         <T>
-          Premier · up to <Var>{T3CHAT_PLAN_TUNNEL_LIMITS.premier}</Var> tunnels
+          Premier · up to <Var>{ECCHAT_PLAN_TUNNEL_LIMITS.premier}</Var> tunnels
         </T>
       );
     case "pro":
       return (
         <T>
-          Pro · up to <Var>{T3CHAT_PLAN_TUNNEL_LIMITS.pro}</Var> tunnels.{" "}
+          Pro · up to <Var>{ECCHAT_PLAN_TUNNEL_LIMITS.pro}</Var> tunnels.{" "}
           <a
             className="underline"
             href={T3CHAT_SUBSCRIPTION_URL}
@@ -33,7 +33,7 @@ function planLabel(link: RelayT3ChatLink): ReactNode {
           >
             Upgrade on T3 Chat
           </a>{" "}
-          to Premier for <Var>{T3CHAT_PLAN_TUNNEL_LIMITS.premier}</Var>.
+          to Premier for <Var>{ECCHAT_PLAN_TUNNEL_LIMITS.premier}</Var>.
         </T>
       );
     case "free":
@@ -67,7 +67,7 @@ export function T3ChatUserProfilePage() {
       title="T3 Chat"
       description={gt(
         "Link a paid T3 Chat account for more T3 Connect tunnels: up to {pro} with Pro, {premier} with Premier.",
-        { pro: T3CHAT_PLAN_TUNNEL_LIMITS.pro, premier: T3CHAT_PLAN_TUNNEL_LIMITS.premier },
+        { pro: ECCHAT_PLAN_TUNNEL_LIMITS.pro, premier: ECCHAT_PLAN_TUNNEL_LIMITS.premier },
       )}
       action={
         <ClerkUserProfileRefreshButton

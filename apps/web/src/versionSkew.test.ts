@@ -29,14 +29,14 @@ describe("versionSkew", () => {
     ).toBe("npm install --global --prefix '/opt/maria'\\''s node' t3@0.0.45");
     expect(
       manualServerUpdateCommand("0.0.45", {
-        kind: "t3-launcher",
+        kind: "ec-launcher",
         launcher: "t3",
         baseDir: "/home/u/.ec",
       }),
     ).toBe("'t3' update --base-dir '/home/u/.ec' 0.0.45");
     expect(
       manualServerUpdateCommand("0.0.45", {
-        kind: "t3-launcher",
+        kind: "ec-launcher",
         launcher: "/opt/maria's bin/t3",
         baseDir: "/data/t3 home",
       }),
