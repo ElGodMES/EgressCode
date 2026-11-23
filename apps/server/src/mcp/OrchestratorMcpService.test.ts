@@ -11622,4 +11622,241 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "rolls back team registration and ignores rejected command receipts when delegated_task.request is rejected",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-delegate-rejected-receipt-ws-",
+          });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), {
+                prefix: "ec-delegate-rejected-receipt-state-",
+              }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:delegate-rejected-receipt");
+          const testParentThreadId = ThreadId.make("thread:delegate-rejected-receipt-parent");
+          const missingAdapterInstanceId = ProviderInstanceId.make("codex-missing-adapter");
+          const disabledInstanceId = ProviderInstanceId.make("codex-disabled");
+          const rejectedScope = makeResumeScope(testParentThreadId, "rejected-receipt");
+
+          const codexAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+            instanceId: codexInstanceId,
+            driver: ProviderDriverKind.make("codex"),
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: () =>
+              Effect.die("This test verifies rejected command receipt handling before execution."),
+          };
+          const layerRegistry = Layer.succeed(
+            ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+            ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+              list: () => Effect.succeed([codexInstanceId, missingAdapterInstanceId]),
+              get: (instanceId) =>
+                instanceId === codexInstanceId
+                  ? Effect.succeed(codexAdapter)
+                  : Effect.fail(
+                      new ProviderAdapterRegistry.ProviderAdapterRegistryLookupError({
+                        instanceId,
+                      }),
+                    ),
+            }),
+          );
+          const providers: ReadonlyArray<ServerProvider> = [
+            readyCodexProvider(),
+            {
+              ...readyCodexProvider(),
+              instanceId: missingAdapterInstanceId,
+            },
+          ];
+          const layerDatabase = SqlitePersistence.layerMemory;
+          const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
+          const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
+            {
+              name: "mcp-delegate-rejected-receipt",
+              runtimePolicyOverride: { cwd: workspaceRoot },
+            },
+            layerRegistry,
+            { databaseLayer: layerDatabase, runEffectWorker: false },
+          );
+          const layerSettings = ServerSettings.layerTest({
+            providerInstances: {
+              [codexInstanceId]: { driver: "codex", enabled: true },
+              [missingAdapterInstanceId]: { driver: "codex", enabled: true },
+              [disabledInstanceId]: { driver: "codex", enabled: false },
+            },
+          });
+          const layerThreads = ThreadManagementService.layer.pipe(
+            Layer.provideMerge(layerOrchestrator),
+            Layer.provide(
+              LegacyV1ThreadImporter.layer.pipe(
+                Layer.provide(layerOrchestrator),
+                Layer.provide(layerDatabase),
+              ),
+            ),
+            Layer.provideMerge(layerReceipts),
+            Layer.provideMerge(layerSettings),
+          );
+          const layerTest = OrchestratorMcpService.layer.pipe(
+            Layer.provideMerge(layerThreads),
+            Layer.provideMerge(configLayer),
+            Layer.provide(
+              Layer.mergeAll(
+                NodeServices.layer,
+                NodeCrypto.layer,
+                layerRegistry,
+                layerSettings,
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Effect.succeed(providers),
+                  refreshInstance: () => Effect.succeed(providers),
+                }),
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: () =>
+                    Effect.succeedSome({
+                      id: testProjectId,
+                      title: "Rejected Receipt Project",
+                      workspaceRoot,
+                    } as Project),
+                }),
+                Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+                Layer.mock(GitVcsDriver.GitVcsDriver)({
+                  resolveCommit: () =>
+                    Effect.succeed({ commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+                }),
+                Layer.mock(SecretRequests.SecretRequests)({}),
+                Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threads = yield* ThreadManagementService.ThreadManagementService;
+            const receiptStore = yield* CommandReceiptStore.CommandReceiptStoreV2;
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make("rejected-receipt:parent:create"),
+              threadId: testParentThreadId,
+              projectId: testProjectId,
+              title: "Rejected receipt parent",
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: workspaceRoot,
+            });
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make("rejected-receipt:parent:start"),
+              threadId: testParentThreadId,
+              messageId: MessageId.make("rejected-receipt:parent:message"),
+              text: "Delegate work against a missing adapter.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            });
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [{ id: "item-rejected", text: "Rejected checklist item", status: "pending" }],
+            });
+
+            const rejectedRequest = {
+              role: "implementation" as const,
+              task: "Attempt delegation to an instance whose adapter lookup fails.",
+              mode: "async" as const,
+              target: {
+                providerInstanceId: missingAdapterInstanceId,
+                model: "gpt-5.4",
+              },
+              checklistItemId: "item-rejected",
+              clientRequestId: "rejected-key-1",
+            };
+            const rejectedError = yield* service
+              .delegateTask(rejectedScope, rejectedRequest)
+              .pipe(Effect.flip);
+            assert.equal(rejectedError.code, "orchestration_error");
+
+            const rejectedCommandId = CommandId.make(
+              `command:mcp:${encodeURIComponent(rejectedScope.requestNamespace)}:delegate-task:${encodeURIComponent("rejected-key-1")}`,
+            );
+            const storedRejectedReceipt = yield* receiptStore.getByCommandId(rejectedCommandId);
+            assert.isTrue(Option.isSome(storedRejectedReceipt));
+            if (Option.isSome(storedRejectedReceipt)) {
+              assert.equal(storedRejectedReceipt.value.status, "rejected");
+            }
+            assert.isFalse(yield* threads.hasReceipt(rejectedCommandId));
+
+            const afterRejectedChecklist = (yield* readTeamChecklist(scratchpadScope)).items[0];
+            assert.equal(afterRejectedChecklist?.status, "pending");
+            assert.isUndefined(afterRejectedChecklist?.claim);
+            const afterRejectedContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              IdAllocator.derive.delegatedTaskNode({ commandId: rejectedCommandId }),
+              rejectedCommandId,
+            );
+            assert.isUndefined(afterRejectedContext);
+
+            const replayError = yield* service
+              .delegateTask(rejectedScope, rejectedRequest)
+              .pipe(Effect.flip);
+            assert.equal(replayError.code, "orchestration_error");
+            const afterReplayChecklist = (yield* readTeamChecklist(scratchpadScope)).items[0];
+            assert.equal(afterReplayChecklist?.status, "pending");
+            assert.isUndefined(afterReplayChecklist?.claim);
+            const afterReplayContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              IdAllocator.derive.delegatedTaskNode({ commandId: rejectedCommandId }),
+              rejectedCommandId,
+            );
+            assert.isUndefined(afterReplayContext);
+
+            const accepted = yield* service.delegateTask(rejectedScope, {
+              role: "implementation",
+              task: "Retry delegation on a healthy provider adapter.",
+              mode: "async",
+              target: {
+                providerInstanceId: codexInstanceId,
+                model: "gpt-5.4",
+              },
+              checklistItemId: "item-rejected",
+              clientRequestId: "retry-key-2",
+            });
+            const afterAccepted = yield* orchestrator.getThreadProjection(testParentThreadId);
+            assert.equal(afterAccepted.subagents.length, 1);
+            assert.equal(afterAccepted.subagents[0]?.id, accepted.taskId);
+            const afterAcceptedChecklist = (yield* readTeamChecklist(scratchpadScope)).items[0];
+            assert.equal(afterAcceptedChecklist?.status, "in_progress");
+
+            const acceptedCommandId = CommandId.make(
+              `command:mcp:${encodeURIComponent(rejectedScope.requestNamespace)}:delegate-task:${encodeURIComponent("retry-key-2")}`,
+            );
+            const disabledForRejected = yield* threads
+              .assertProviderInstanceEnabled({
+                projectId: testProjectId,
+                commandId: rejectedCommandId,
+                instanceId: disabledInstanceId,
+              })
+              .pipe(Effect.flip);
+            assert.equal(disabledForRejected._tag, "ThreadManagementProviderInstanceDisabledError");
+            yield* threads.assertProviderInstanceEnabled({
+              projectId: testProjectId,
+              commandId: acceptedCommandId,
+              instanceId: disabledInstanceId,
+            });
+          }).pipe(Effect.provide(layerTest));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
