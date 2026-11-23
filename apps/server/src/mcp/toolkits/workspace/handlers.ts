@@ -5,7 +5,9 @@ import { OrchestratorMcpFailure, type OrchestrationV2ThreadShell } from "@egress
 import { isAbsolutePath, normalizeProjectPathForComparison } from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import type { ThreadId } from "@egresscode/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -28,6 +30,12 @@ import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts"
 import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
 import { unavailable } from "../../threadAccess.ts";
 import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
+import { isAntigravitySpillOutputRelativePath } from "../../LeafInspectorGuardrails.ts";
+import {
+  type McpSanitizerRootContext,
+  resolveNativePathIdentity,
+  sanitizeWinPath,
+} from "../../McpArgumentSanitizer.ts";
 import { type IgnoreFile, parseIgnoreFile } from "../../../workspace/IgnorePatterns.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -367,8 +375,247 @@ const walkWorkspace = Effect.fn("WorkspaceHandlers.walkWorkspace")(function* (
  * workspace: a delegate in its own worktree is confined to it, while one sharing
  * the parent's checkout resolves the same root its parent does.
  */
-const resolveCallerWorkspaceRoot = Effect.fn("WorkspaceHandlers.resolveCallerWorkspaceRoot")(
-  function* () {
+/** Injectable test seam for resolving native OS path identity (e.g. UNC behind mapped drive). */
+export const WorkspaceNativePathIdentity = Context.Reference<
+  (candidatePath: string) => string | undefined
+>("ec/mcp/WorkspaceNativePathIdentity", {
+  defaultValue: () => resolveNativePathIdentity,
+});
+
+const isExplicitWindowsPath = (value: string): boolean =>
+  value.includes("\\") ||
+  /^[a-zA-Z]:/.test(value) ||
+  /^\/[a-zA-Z]:(\/|$)/.test(value) ||
+  /^\/\/\?\//.test(value) ||
+  /^\/{2,}[^/]+\/[^/]+/.test(value);
+
+const isMsysDrivePath = (value: string): boolean => /^\/[a-zA-Z](\/|$)/.test(value);
+
+const isWindowsShapedRoot = (value: string): boolean =>
+  isExplicitWindowsPath(value) || /^[a-zA-Z]:/.test(value);
+
+const stripOuterQuotes = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      const inner = trimmed.slice(1, -1);
+      if (inner.trim().length > 0) return inner;
+    }
+  }
+  return trimmed;
+};
+
+const hasRawDotDotSegment = (raw: string): boolean =>
+  stripOuterQuotes(raw)
+    .split(/[/\\]+/)
+    .some((segment) => segment === "..");
+
+const sanitizePosixPathInput = (raw: string): string => {
+  const unquoted = stripOuterQuotes(raw);
+  if (unquoted.length === 0) return unquoted;
+  const collapsed = unquoted.replace(/\/+/g, "/");
+  if (collapsed.length > 1 && collapsed.endsWith("/")) {
+    const stripped = collapsed.replace(/\/+$/, "");
+    return stripped.length > 0 ? stripped : "/";
+  }
+  return collapsed;
+};
+
+const sanitizePathInput = (
+  raw: string,
+  options?: { readonly allowMsysDrive?: boolean | undefined },
+): string => {
+  const unquoted = stripOuterQuotes(raw);
+  if (unquoted.length === 0) return unquoted;
+  if (
+    isExplicitWindowsPath(unquoted) ||
+    (options?.allowMsysDrive === true && isMsysDrivePath(unquoted))
+  ) {
+    return sanitizeWinPath(unquoted);
+  }
+  return sanitizePosixPathInput(unquoted);
+};
+
+const preprocessToSlashWithoutDotDot = (raw: string, allowMsysDrive: boolean): string => {
+  let value = stripOuterQuotes(raw).replaceAll("\\", "/");
+  if (/^\/{2,}/.test(value)) {
+    value = `//${value.replace(/^\/+/, "").replace(/\/+/g, "/")}`;
+  } else {
+    value = value.replace(/\/+/g, "/");
+  }
+  if (/^\/\/\?\/UNC\//i.test(value)) {
+    value = `//${value.slice("//?/UNC/".length)}`;
+  } else if (/^\/\/\?\/([a-zA-Z]:)(\/|$)/.test(value)) {
+    value = value.slice("//?/".length);
+  }
+  if (/^\/([a-zA-Z]):(\/|$)/.test(value)) {
+    value = value.slice(1);
+  }
+  if (allowMsysDrive) {
+    const msysMatch = /^\/([a-zA-Z])(\/.*)?$/.exec(value);
+    if (msysMatch !== null) {
+      value = `${msysMatch[1]!.toUpperCase()}:${msysMatch[2] ?? "/"}`;
+    }
+  }
+  const driveMatch = /^([a-zA-Z]):(.*)$/.exec(value);
+  if (driveMatch !== null) {
+    value = `${driveMatch[1]!.toUpperCase()}:${driveMatch[2]!}`;
+  }
+  return value;
+};
+
+const segmentsEscapeBelowBase = (rawSegments: ReadonlyArray<string>): boolean => {
+  let depth = 0;
+  for (const segment of rawSegments) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      depth -= 1;
+      if (depth < 0) return true;
+    } else {
+      depth += 1;
+    }
+  }
+  return false;
+};
+
+const hasEscapingDotDotSegment = (
+  rootAbsolute: string,
+  rawInput: string,
+  allowMsysDrive: boolean,
+): boolean => {
+  const pre = preprocessToSlashWithoutDotDot(rawInput, allowMsysDrive);
+  if (!pre.split("/").includes("..")) return false;
+  const isAbs = isAbsolutePath(pre) || /^[a-zA-Z]:(\/|$)/.test(pre) || pre.startsWith("//");
+  if (!isAbs) {
+    return segmentsEscapeBelowBase(pre.split("/"));
+  }
+  const preRoot = preprocessToSlashWithoutDotDot(rootAbsolute, allowMsysDrive).replace(/\/+$/, "");
+  const winMode = isWindowsShapedRoot(preRoot) || isWindowsShapedRoot(pre);
+  const cmpRoot = winMode ? preRoot.toLowerCase() : preRoot;
+  const cmpPre = winMode ? pre.toLowerCase() : pre;
+  const prefix = cmpRoot === "" || cmpRoot.endsWith("/") ? cmpRoot : `${cmpRoot}/`;
+  if (cmpPre === cmpRoot) return false;
+  if (!cmpPre.startsWith(prefix)) return true;
+  return segmentsEscapeBelowBase(pre.slice(prefix.length).split("/"));
+};
+
+const normalizeRootForComparison = (value: string): string => {
+  const sanitized = sanitizePathInput(value);
+  if (isWindowsShapedRoot(sanitized)) {
+    return sanitized.replaceAll("/", "\\").toLowerCase();
+  }
+  return sanitized;
+};
+
+const relativeWithinRoot = (root: string, candidate: string): string | undefined => {
+  const winMode = isWindowsShapedRoot(root) || isWindowsShapedRoot(candidate);
+  const normRoot = sanitizePathInput(root);
+  const normCandidate = sanitizePathInput(candidate);
+  const sep = winMode ? "\\" : "/";
+  const rootSepNorm = winMode ? normRoot.replaceAll("/", "\\") : normRoot;
+  const candSepNorm = winMode ? normCandidate.replaceAll("/", "\\") : normCandidate;
+  const cmpRoot = winMode ? rootSepNorm.toLowerCase() : rootSepNorm;
+  const cmpCand = winMode ? candSepNorm.toLowerCase() : candSepNorm;
+
+  if (cmpCand === cmpRoot) return "";
+  const rootPrefix = cmpRoot.endsWith(sep) ? cmpRoot : `${cmpRoot}${sep}`;
+  if (!cmpCand.startsWith(rootPrefix)) return undefined;
+
+  const posixRelative = candSepNorm.slice(rootPrefix.length).replaceAll("\\", "/");
+  if (
+    posixRelative === ".." ||
+    posixRelative.startsWith("../") ||
+    posixRelative.split("/").includes("..") ||
+    isAbsolutePath(posixRelative)
+  ) {
+    return undefined;
+  }
+  return posixRelative;
+};
+
+const joinCanonicalRootAndRelative = (canonicalRoot: string, relativePosix: string): string => {
+  if (relativePosix.length === 0) return canonicalRoot;
+  if (isWindowsShapedRoot(canonicalRoot)) {
+    const base = /^[a-zA-Z]:\\$/.test(canonicalRoot)
+      ? canonicalRoot
+      : canonicalRoot.replace(/\\+$/, "");
+    const suffix = relativePosix.replaceAll("/", "\\");
+    return base.endsWith("\\") ? `${base}${suffix}` : `${base}\\${suffix}`;
+  }
+  const base = canonicalRoot === "/" ? "/" : canonicalRoot.replace(/\/+$/, "");
+  return base.endsWith("/") ? `${base}${relativePosix}` : `${base}/${relativePosix}`;
+};
+
+const isBlockingReadLinkError = (error: unknown): boolean => {
+  if (typeof error !== "object" || error === null) return false;
+  const reason = "reason" in error ? (error as { readonly reason?: unknown }).reason : undefined;
+  if (reason === "PermissionDenied") return true;
+  const cause = "cause" in error ? (error as { readonly cause?: unknown }).cause : undefined;
+  const code =
+    typeof cause === "object" && cause !== null && "code" in cause
+      ? (cause as { readonly code?: unknown }).code
+      : undefined;
+  return code === "ELOOP" || code === "EACCES" || code === "EPERM";
+};
+
+/**
+ * Fail-closed deepest-existing-ancestor canonicalization: walks up only past
+ * genuinely missing entries (`readLink` fails and `exists` returns `false`),
+ * rejecting dangling symlinks, symlink loops, and unreadable links.
+ */
+const canonicalizeFilesystemPath = Effect.fn("WorkspaceHandlers.canonicalizeFilesystemPath")(
+  function* (rawPath: string) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    if (rawPath.includes("\0")) {
+      return yield* invalidRequest(`Path '${rawPath}' contains a NUL byte.`);
+    }
+    const resolved = isExplicitWindowsPath(rawPath)
+      ? sanitizeWinPath(rawPath)
+      : path.resolve(rawPath);
+    let candidate = resolved;
+    const missingSuffix: Array<string> = [];
+    while (true) {
+      const canonical = yield* fileSystem.realPath(candidate).pipe(Effect.option);
+      if (Option.isSome(canonical)) {
+        return missingSuffix.length === 0
+          ? canonical.value
+          : path.join(canonical.value, ...missingSuffix);
+      }
+      const entryBlocksWalk = yield* fileSystem.readLink(candidate).pipe(
+        Effect.as(true),
+        Effect.catch((error) =>
+          isBlockingReadLinkError(error)
+            ? Effect.succeed(true)
+            : fileSystem.exists(candidate).pipe(Effect.orElseSucceed(() => true)),
+        ),
+      );
+      const parent = path.dirname(candidate);
+      if (entryBlocksWalk || parent === candidate) {
+        return yield* invalidRequest(`Path '${rawPath}' cannot be canonicalized.`);
+      }
+      missingSuffix.unshift(path.basename(candidate));
+      candidate = parent;
+    }
+  },
+);
+
+interface CallerWorkspaceBinding {
+  readonly root: string;
+  readonly boundViaWorktree: boolean;
+  readonly boundViaExplicitRoot: boolean;
+}
+
+const resolveCallerWorkspaceBinding = Effect.fn("WorkspaceHandlers.resolveCallerWorkspaceBinding")(
+  function* (): Effect.fn.Return<
+    CallerWorkspaceBinding,
+    OrchestratorMcpFailure,
+    | McpInvocationContext.McpInvocationContext
+    | ThreadManagementService.ThreadManagementService
+    | ProjectService.ProjectService
+  > {
     const scope = yield* McpInvocationContext.McpInvocationContext;
     const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "Workspace tools");
     const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -386,7 +633,13 @@ const resolveCallerWorkspaceRoot = Effect.fn("WorkspaceHandlers.resolveCallerWor
     let shell: OrchestrationV2ThreadShell = initialShell;
 
     for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
-      if (shell.worktreePath !== null) return shell.worktreePath;
+      if (shell.worktreePath !== null) {
+        return {
+          root: shell.worktreePath,
+          boundViaWorktree: true,
+          boundViaExplicitRoot: false,
+        };
+      }
       const records = yield* threads
         .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
         .pipe(Effect.orElseSucceed(() => null));
@@ -404,7 +657,13 @@ const resolveCallerWorkspaceRoot = Effect.fn("WorkspaceHandlers.resolveCallerWor
           }
         }
         if (bound !== null) {
-          if (bound.root !== null) return bound.root;
+          if (bound.root !== null) {
+            return {
+              root: bound.root,
+              boundViaWorktree: false,
+              boundViaExplicitRoot: true,
+            };
+          }
           break;
         }
       }
@@ -426,7 +685,11 @@ const resolveCallerWorkspaceRoot = Effect.fn("WorkspaceHandlers.resolveCallerWor
     if (Option.isNone(project) || project.value.workspaceRoot.trim().length === 0) {
       return yield* invalidRequest("The calling thread does not have a resolved workspace root.");
     }
-    return project.value.workspaceRoot;
+    return {
+      root: project.value.workspaceRoot,
+      boundViaWorktree: false,
+      boundViaExplicitRoot: false,
+    };
   },
 );
 
@@ -464,9 +727,14 @@ const rootLabelFor = (absolutePath: string, allowedRoots: ReadonlyArray<string>)
   return parent === undefined ? base : `${parent}/${base}`;
 };
 
-interface WorkspaceRootsContext {
+export interface WorkspaceRootsContext {
   readonly defaultRoot: string;
   readonly allowedRoots: ReadonlyArray<string>;
+  readonly writableRoots: ReadonlyArray<string>;
+  readonly isWorktreeIsolated: boolean;
+  readonly realPathByAllowedRoot: ReadonlyMap<string, string>;
+  readonly nativeIdentityByAllowedRoot: ReadonlyMap<string, string>;
+  readonly canonicalRootByAliasKey: ReadonlyMap<string, string>;
 }
 
 export const resolveWorkspaceRootsContext = Effect.fn(
@@ -476,6 +744,8 @@ export const resolveWorkspaceRootsContext = Effect.fn(
   const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "Workspace tools");
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const projects = yield* ProjectService.ProjectService;
+  const path = yield* Path.Path;
+  const resolveNativeIdentity = yield* WorkspaceNativePathIdentity;
 
   const initialShell = yield* threads
     .getThreadShell(threadScope.thread.threadId)
@@ -487,7 +757,7 @@ export const resolveWorkspaceRootsContext = Effect.fn(
     });
   }
 
-  const defaultRoot = yield* resolveCallerWorkspaceRoot();
+  const binding = yield* resolveCallerWorkspaceBinding();
   const lineageShells = yield* resolveLineageShells(initialShell);
   const settingsShell = lineageShells[lineageShells.length - 1]!;
   const project = yield* projects
@@ -507,22 +777,81 @@ export const resolveWorkspaceRootsContext = Effect.fn(
     project.value,
   ).settings.additionalWorkspaceRoots;
 
-  const seen = new Set<string>();
+  const allowMsysDrive = path.sep === "\\";
   const allowedRoots: string[] = [];
-  const addRoot = (candidate: string) => {
-    const trimmed = candidate.trim();
-    if (trimmed.length === 0) return;
-    const key = normalizeProjectPathForComparison(trimmed);
-    if (seen.has(key)) return;
-    seen.add(key);
-    allowedRoots.push(trimmed);
-  };
+  const realPathByAllowedRoot = new Map<string, string>();
+  const nativeIdentityByAllowedRoot = new Map<string, string>();
+  const canonicalRootByAliasKey = new Map<string, string>();
 
-  addRoot(defaultRoot);
-  addRoot(project.value.workspaceRoot);
+  const registerRoot = Effect.fn("WorkspaceHandlers.registerRoot")(function* (
+    rawCandidate: string,
+    required: boolean,
+  ) {
+    if (rawCandidate.includes("\0") || hasRawDotDotSegment(rawCandidate)) {
+      if (required) {
+        return yield* invalidRequest(`Workspace root '${rawCandidate}' is not valid.`);
+      }
+      return undefined;
+    }
+    const configured = sanitizePathInput(rawCandidate, { allowMsysDrive });
+    if (configured.length === 0 || !isAbsolutePath(configured)) {
+      if (required) {
+        return yield* invalidRequest("The calling thread does not have a resolved workspace root.");
+      }
+      return undefined;
+    }
+    const realExit = yield* Effect.exit(canonicalizeFilesystemPath(configured));
+    if (Exit.isFailure(realExit)) {
+      if (required) {
+        return yield* invalidRequest(
+          `Workspace root '${rawCandidate}' could not be canonicalized.`,
+        );
+      }
+      return undefined;
+    }
+    const realRoot = realExit.value;
+    const rawNativeId = resolveNativeIdentity(configured) ?? resolveNativeIdentity(realRoot);
+    const nativeId =
+      rawNativeId !== undefined && rawNativeId.trim().length > 0
+        ? sanitizePathInput(rawNativeId, { allowMsysDrive })
+        : undefined;
+
+    const configuredKey = normalizeRootForComparison(configured);
+    const realKey = normalizeRootForComparison(realRoot);
+    const nativeKey = nativeId !== undefined ? normalizeRootForComparison(nativeId) : undefined;
+
+    const existing =
+      canonicalRootByAliasKey.get(configuredKey) ??
+      canonicalRootByAliasKey.get(realKey) ??
+      (nativeKey !== undefined ? canonicalRootByAliasKey.get(nativeKey) : undefined);
+
+    if (existing !== undefined) {
+      canonicalRootByAliasKey.set(configuredKey, existing);
+      canonicalRootByAliasKey.set(realKey, existing);
+      if (nativeKey !== undefined) {
+        canonicalRootByAliasKey.set(nativeKey, existing);
+        if (!nativeIdentityByAllowedRoot.has(existing) && nativeId !== undefined) {
+          nativeIdentityByAllowedRoot.set(existing, nativeId);
+        }
+      }
+      return existing;
+    }
+
+    allowedRoots.push(configured);
+    realPathByAllowedRoot.set(configured, realRoot);
+    canonicalRootByAliasKey.set(configuredKey, configured);
+    canonicalRootByAliasKey.set(realKey, configured);
+    if (nativeId !== undefined && nativeKey !== undefined) {
+      nativeIdentityByAllowedRoot.set(configured, nativeId);
+      canonicalRootByAliasKey.set(nativeKey, configured);
+    }
+    return configured;
+  });
+
+  const defaultRoot = (yield* registerRoot(binding.root, true))!;
+  const canonicalProjectRoot = yield* registerRoot(project.value.workspaceRoot, false);
   for (const root of additionalWorkspaceRoots) {
-    if (!isAbsolutePath(root)) continue;
-    addRoot(root);
+    yield* registerRoot(root, false);
   }
 
   // Delegated tasks bind their own worktrees; admitting the non-deleted worktree
@@ -530,7 +859,7 @@ export const resolveWorkspaceRootsContext = Effect.fn(
   // each other's checkouts without allowing arbitrary paths.
   for (const lineageShell of lineageShells) {
     if (lineageShell.worktreePath !== null) {
-      addRoot(lineageShell.worktreePath);
+      yield* registerRoot(lineageShell.worktreePath, false);
     }
     const records = yield* threads
       .getProjectThreadRecords({ projectId: lineageShell.projectId, threadId: lineageShell.id }, [
@@ -544,57 +873,325 @@ export const resolveWorkspaceRootsContext = Effect.fn(
         .getThreadShell(task.childThreadId)
         .pipe(Effect.orElseSucceed(() => null));
       if (childShell === null || childShell.deletedAt !== null) continue;
-      if (childShell.worktreePath !== null) addRoot(childShell.worktreePath);
+      if (childShell.worktreePath !== null) {
+        yield* registerRoot(childShell.worktreePath, false);
+      }
     }
   }
 
-  return { defaultRoot, allowedRoots } satisfies WorkspaceRootsContext;
+  const isWorktreeIsolated =
+    binding.boundViaWorktree ||
+    (binding.boundViaExplicitRoot &&
+      canonicalProjectRoot !== undefined &&
+      canonicalProjectRoot !== defaultRoot);
+  const writableRoots: ReadonlyArray<string> = isWorktreeIsolated ? [defaultRoot] : allowedRoots;
+
+  return {
+    defaultRoot,
+    allowedRoots,
+    writableRoots,
+    isWorktreeIsolated,
+    realPathByAllowedRoot,
+    nativeIdentityByAllowedRoot,
+    canonicalRootByAliasKey,
+  } satisfies WorkspaceRootsContext;
 });
+
+const matchAllowedRootFromContext = Effect.fn("WorkspaceHandlers.matchAllowedRootFromContext")(
+  function* (context: WorkspaceRootsContext, root: string) {
+    if (root.includes("\0")) {
+      return yield* invalidRequest(`Workspace root '${root}' contains a NUL byte.`);
+    }
+    if (hasRawDotDotSegment(root)) {
+      return yield* invalidRequest(
+        `Workspace root '${root}' must not contain '..' segments. Allowed roots: ${context.allowedRoots.join(", ")}.`,
+      );
+    }
+    const path = yield* Path.Path;
+    const allowMsysDrive =
+      path.sep === "\\" || context.allowedRoots.some((candidate) => isWindowsShapedRoot(candidate));
+    const sanitized = sanitizePathInput(root, { allowMsysDrive });
+    if (sanitized.length === 0) return context.defaultRoot;
+    if (!isAbsolutePath(sanitized)) {
+      return yield* invalidRequest(
+        `Workspace root '${root}' must be an absolute path. Allowed roots: ${context.allowedRoots.join(", ")}.`,
+      );
+    }
+    const canonicalReal = yield* canonicalizeFilesystemPath(sanitized).pipe(
+      Effect.mapError(() =>
+        invalidRequest(
+          `Workspace root '${root}' is not allowed. Allowed roots: ${context.allowedRoots.join(", ")}.`,
+        ),
+      ),
+    );
+    const resolveNativeIdentity = yield* WorkspaceNativePathIdentity;
+    const rawNativeId = resolveNativeIdentity(sanitized) ?? resolveNativeIdentity(canonicalReal);
+    const nativeId =
+      rawNativeId !== undefined && rawNativeId.trim().length > 0
+        ? sanitizePathInput(rawNativeId, { allowMsysDrive })
+        : undefined;
+
+    const selected =
+      context.canonicalRootByAliasKey.get(normalizeRootForComparison(canonicalReal)) ??
+      (nativeId !== undefined
+        ? context.canonicalRootByAliasKey.get(normalizeRootForComparison(nativeId))
+        : undefined) ??
+      context.canonicalRootByAliasKey.get(normalizeRootForComparison(sanitized));
+    if (selected === undefined) {
+      return yield* invalidRequest(
+        `Workspace root '${root}' is not allowed. Allowed roots: ${context.allowedRoots.join(", ")}.`,
+      );
+    }
+    return selected;
+  },
+);
 
 export const resolveSelectedWorkspaceRoot = Effect.fn(
   "WorkspaceHandlers.resolveSelectedWorkspaceRoot",
 )(function* (root: string | undefined) {
   const context = yield* resolveWorkspaceRootsContext();
-  if (root === undefined) return context.defaultRoot;
-  const trimmed = root.trim();
-  if (trimmed.length === 0) return context.defaultRoot;
-  if (!isAbsolutePath(trimmed)) {
-    return yield* invalidRequest(
-      `Workspace root '${root}' must be an absolute path. Allowed roots: ${context.allowedRoots.join(", ")}.`,
-    );
-  }
-  const wanted = normalizeProjectPathForComparison(trimmed);
-  const selected = context.allowedRoots.find(
-    (candidate) => normalizeProjectPathForComparison(candidate) === wanted,
-  );
-  if (selected === undefined) {
-    return yield* invalidRequest(
-      `Workspace root '${root}' is not allowed. Allowed roots: ${context.allowedRoots.join(", ")}.`,
-    );
+  if (root === undefined || root.trim().length === 0) return context.defaultRoot;
+  return yield* matchAllowedRootFromContext(context, root);
+});
+
+const resolveSelectedWritableWorkspaceRoot = Effect.fn(
+  "WorkspaceHandlers.resolveSelectedWritableWorkspaceRoot",
+)(function* (root: string | undefined) {
+  const context = yield* resolveWorkspaceRootsContext();
+  const selected =
+    root === undefined || root.trim().length === 0
+      ? context.defaultRoot
+      : yield* matchAllowedRootFromContext(context, root);
+  if (!context.writableRoots.includes(selected)) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: `Workspace root '${selected}' is read-only for this worktree-isolated thread. Writes are confined to '${context.defaultRoot}'.`,
+    });
   }
   return selected;
+});
+
+/**
+ * Resolves a relative or absolute path strictly inside one of `context.allowedRoots`
+ * using fail-closed canonicalization and returns the path re-rooted under the
+ * matching allowed root's configured canonical casing/form.
+ */
+export const resolvePathWithinAllowedRoots = Effect.fn(
+  "WorkspaceHandlers.resolvePathWithinAllowedRoots",
+)(function* (context: WorkspaceRootsContext, requestedPath: string) {
+  if (requestedPath.includes("\0")) return undefined;
+  const path = yield* Path.Path;
+  const resolveNativeIdentity = yield* WorkspaceNativePathIdentity;
+  const allowMsysDrive =
+    path.sep === "\\" || context.allowedRoots.some((candidate) => isWindowsShapedRoot(candidate));
+  const sanitized = sanitizePathInput(requestedPath, { allowMsysDrive });
+  if (sanitized.length === 0) return context.defaultRoot;
+
+  const isAbs = isAbsolutePath(sanitized);
+  if (!isAbs && hasEscapingDotDotSegment(context.defaultRoot, requestedPath, allowMsysDrive)) {
+    return undefined;
+  }
+  const candidatePath = isAbs ? sanitized : path.resolve(context.defaultRoot, sanitized);
+  const canonicalExit = yield* Effect.exit(canonicalizeFilesystemPath(candidatePath));
+  if (Exit.isFailure(canonicalExit)) return undefined;
+  const canonicalCandidate = canonicalExit.value;
+
+  const rawNativeCandidate =
+    resolveNativeIdentity(candidatePath) ?? resolveNativeIdentity(canonicalCandidate);
+  const nativeCandidate =
+    rawNativeCandidate !== undefined && rawNativeCandidate.trim().length > 0
+      ? sanitizePathInput(rawNativeCandidate, { allowMsysDrive })
+      : undefined;
+
+  let bestMatch: { readonly configuredRoot: string; readonly relative: string } | undefined;
+  for (const allowedRoot of context.allowedRoots) {
+    const realRoot = context.realPathByAllowedRoot.get(allowedRoot);
+    let relative =
+      realRoot !== undefined ? relativeWithinRoot(realRoot, canonicalCandidate) : undefined;
+    if (relative === undefined && nativeCandidate !== undefined) {
+      const nativeRoot = context.nativeIdentityByAllowedRoot.get(allowedRoot);
+      if (nativeRoot !== undefined) {
+        relative = relativeWithinRoot(nativeRoot, nativeCandidate);
+      }
+    }
+    if (relative === undefined) continue;
+    if (isAbs && hasEscapingDotDotSegment(allowedRoot, requestedPath, allowMsysDrive)) {
+      const nativeRoot = context.nativeIdentityByAllowedRoot.get(allowedRoot);
+      if (
+        nativeRoot === undefined ||
+        hasEscapingDotDotSegment(nativeRoot, requestedPath, allowMsysDrive)
+      ) {
+        continue;
+      }
+    }
+    if (bestMatch === undefined || allowedRoot.length > bestMatch.configuredRoot.length) {
+      bestMatch = { configuredRoot: allowedRoot, relative };
+    }
+  }
+  if (bestMatch === undefined) return undefined;
+  return joinCanonicalRootAndRelative(bestMatch.configuredRoot, bestMatch.relative);
+});
+
+const resolveCanonicalAntigravityProvidersDir = Effect.fn(
+  "WorkspaceHandlers.resolveCanonicalAntigravityProvidersDir",
+)(function* () {
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  if (Option.isNone(serverConfig)) return undefined;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const dir = path.join(serverConfig.value.stateDir, "providers", "antigravity");
+  const canonical = yield* fileSystem.realPath(dir).pipe(Effect.option);
+  return Option.isSome(canonical) ? canonical.value : undefined;
+});
+
+const extractAntigravityBrainRelativeSpillPath = (
+  canonicalAntigravityDir: string,
+  candidatePath: string,
+): string | undefined => {
+  const relFromProviders = relativeWithinRoot(canonicalAntigravityDir, candidatePath);
+  if (relFromProviders === undefined || relFromProviders.length === 0) return undefined;
+  const segments = relFromProviders.split("/");
+  if (segments.length < 4) return undefined;
+  const accountId = segments[0];
+  if (
+    accountId === undefined ||
+    accountId.length === 0 ||
+    accountId === "." ||
+    accountId === ".."
+  ) {
+    return undefined;
+  }
+  if (segments[1] !== "antigravity-acp" || segments[2] !== "brain") return undefined;
+  const brainRelative = segments.slice(3).join("/");
+  return isAntigravitySpillOutputRelativePath(brainRelative) ? brainRelative : undefined;
+};
+
+const resolveAntigravitySpillReadScope = Effect.fn(
+  "WorkspaceHandlers.resolveAntigravitySpillReadScope",
+)(function* (rawRoot: string | undefined, rawPath: string) {
+  if (rawPath.includes("\0") || (rawRoot !== undefined && rawRoot.includes("\0"))) {
+    return undefined;
+  }
+  if (hasRawDotDotSegment(rawPath) || (rawRoot !== undefined && hasRawDotDotSegment(rawRoot))) {
+    return undefined;
+  }
+  const canonicalAntigravityDir = yield* resolveCanonicalAntigravityProvidersDir();
+  if (canonicalAntigravityDir === undefined) return undefined;
+
+  const path = yield* Path.Path;
+  const allowMsysDrive = path.sep === "\\" || isWindowsShapedRoot(canonicalAntigravityDir);
+  const sanitizedPath = sanitizePathInput(rawPath, { allowMsysDrive });
+  if (sanitizedPath.length === 0) return undefined;
+
+  let candidateTarget: string;
+  let canonicalRoot: string | undefined;
+  if (rawRoot !== undefined && rawRoot.trim().length > 0) {
+    const sanitizedRoot = sanitizePathInput(rawRoot, { allowMsysDrive });
+    if (!isAbsolutePath(sanitizedRoot)) return undefined;
+    const rootExit = yield* Effect.exit(canonicalizeFilesystemPath(sanitizedRoot));
+    if (Exit.isFailure(rootExit)) return undefined;
+    canonicalRoot = rootExit.value;
+    candidateTarget = isAbsolutePath(sanitizedPath)
+      ? sanitizedPath
+      : path.resolve(canonicalRoot, sanitizedPath);
+  } else {
+    if (!isAbsolutePath(sanitizedPath)) return undefined;
+    candidateTarget = sanitizedPath;
+  }
+
+  const targetExit = yield* Effect.exit(canonicalizeFilesystemPath(candidateTarget));
+  if (Exit.isFailure(targetExit)) return undefined;
+  const realTarget = targetExit.value;
+
+  const brainRelative = extractAntigravityBrainRelativeSpillPath(
+    canonicalAntigravityDir,
+    realTarget,
+  );
+  if (brainRelative === undefined) return undefined;
+
+  const relative =
+    canonicalRoot !== undefined && !isAbsolutePath(sanitizedPath)
+      ? (relativeWithinRoot(canonicalRoot, realTarget) ?? brainRelative)
+      : brainRelative;
+
+  return {
+    root: canonicalRoot ?? canonicalAntigravityDir,
+    target: realTarget,
+    relative,
+  };
+});
+
+/** Builds an `McpSanitizerRootContext` for pre-validation tool sanitization. */
+export const resolveWorkspaceSanitizerContext = Effect.fn(
+  "WorkspaceHandlers.resolveWorkspaceSanitizerContext",
+)(function* (options?: { readonly confineToWritable?: boolean | undefined }) {
+  const roots = yield* resolveWorkspaceRootsContext();
+  const resolveNativeIdentity = yield* WorkspaceNativePathIdentity;
+  const spillRoot = yield* resolveCanonicalAntigravityProvidersDir();
+  return {
+    defaultRoot: roots.defaultRoot,
+    allowedRoots: roots.allowedRoots,
+    nativeIdentityByAllowedRoot: roots.nativeIdentityByAllowedRoot,
+    resolveNativeIdentity,
+    worktreeConfinementRoot:
+      options?.confineToWritable === true && roots.isWorktreeIsolated
+        ? roots.defaultRoot
+        : undefined,
+    isAllowedSpillReadPath:
+      spillRoot === undefined
+        ? undefined
+        : (sanitizedPath: string) =>
+            !sanitizedPath.includes("\0") &&
+            !hasRawDotDotSegment(sanitizedPath) &&
+            extractAntigravityBrainRelativeSpillPath(spillRoot, sanitizedPath) !== undefined,
+  } satisfies McpSanitizerRootContext;
 });
 
 /** Every path a tool touches must resolve inside the real workspace root. */
 export const resolveInsideWorkspace = Effect.fn("WorkspaceHandlers.resolveInsideWorkspace")(
   function* (rootAbsolute: string, inputPath: string | undefined) {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const realRoot = yield* fileSystem
-      .realPath(rootAbsolute)
-      .pipe(Effect.orElseSucceed(() => rootAbsolute));
-    const resolved =
-      inputPath === undefined || inputPath === "" || inputPath === "."
-        ? realRoot
-        : path.resolve(realRoot, inputPath);
-    const realTarget = yield* fileSystem
-      .realPath(resolved)
-      .pipe(Effect.orElseSucceed(() => resolved));
-    const relative = path.relative(realRoot, realTarget);
-    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-      return yield* invalidRequest(`Path '${inputPath ?? "."}' escapes the workspace.`);
+    if (rootAbsolute.includes("\0")) {
+      return yield* invalidRequest(`Workspace root '${rootAbsolute}' contains a NUL byte.`);
     }
-    return { root: realRoot, target: realTarget, relative: relative.split(path.sep).join("/") };
+    if (inputPath !== undefined && inputPath.includes("\0")) {
+      return yield* invalidRequest(`Path '${inputPath}' contains a NUL byte.`);
+    }
+    const path = yield* Path.Path;
+    const resolveNativeIdentity = yield* WorkspaceNativePathIdentity;
+    const allowMsysDrive = path.sep === "\\" || isWindowsShapedRoot(rootAbsolute);
+    const sanitizedRoot = sanitizePathInput(rootAbsolute, { allowMsysDrive });
+    const realRoot = yield* canonicalizeFilesystemPath(sanitizedRoot);
+
+    if (inputPath === undefined || inputPath === "" || inputPath === ".") {
+      return { root: realRoot, target: realRoot, relative: "" };
+    }
+    if (
+      hasEscapingDotDotSegment(sanitizedRoot, inputPath, allowMsysDrive) &&
+      hasEscapingDotDotSegment(realRoot, inputPath, allowMsysDrive)
+    ) {
+      return yield* invalidRequest(`Path '${inputPath}' escapes the workspace.`);
+    }
+    const sanitizedInput = sanitizePathInput(inputPath, { allowMsysDrive });
+    if (sanitizedInput === "" || sanitizedInput === ".") {
+      return { root: realRoot, target: realRoot, relative: "" };
+    }
+    const resolved = isAbsolutePath(sanitizedInput)
+      ? sanitizedInput
+      : path.resolve(realRoot, sanitizedInput);
+    const realTarget = yield* canonicalizeFilesystemPath(resolved);
+
+    let relative = relativeWithinRoot(realRoot, realTarget);
+    if (relative === undefined) {
+      const nativeRoot = resolveNativeIdentity(sanitizedRoot) ?? resolveNativeIdentity(realRoot);
+      const nativeTarget = resolveNativeIdentity(resolved) ?? resolveNativeIdentity(realTarget);
+      if (nativeRoot !== undefined && nativeTarget !== undefined) {
+        relative = relativeWithinRoot(nativeRoot, nativeTarget);
+      }
+    }
+    if (relative === undefined) {
+      return yield* invalidRequest(`Path '${inputPath}' escapes the workspace.`);
+    }
+    return { root: realRoot, target: realTarget, relative };
   },
 );
 
@@ -2359,7 +2956,7 @@ const handlers = {
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_read>) =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
-        const root = yield* resolveSelectedWorkspaceRoot(input.root);
+        const rootsContext = yield* resolveWorkspaceRootsContext();
         const hasPath = input.path !== undefined;
         const hasRange = hasAnyReadRangeParam(input);
         const hasReads = input.reads !== undefined;
@@ -2372,11 +2969,43 @@ const handlers = {
         if (!hasReads && !hasPath) {
           return yield* invalidRequest("Pass `path` or a non-empty `reads` array.");
         }
+
+        const rootSelection =
+          input.root === undefined || input.root.trim().length === 0
+            ? { ok: true as const, root: rootsContext.defaultRoot }
+            : yield* matchAllowedRootFromContext(rootsContext, input.root).pipe(
+                Effect.map((root) => ({ ok: true as const, root })),
+                Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+              );
+
+        const resolveReadTarget = Effect.fn("WorkspaceToolkit.resolveReadTarget")(function* (
+          targetPath: string,
+          sliceLabel?: string,
+        ) {
+          if (rootSelection.ok) {
+            const inside = yield* resolveInsideWorkspace(rootSelection.root, targetPath).pipe(
+              Effect.map((scope) => ({ ok: true as const, scope })),
+              Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+            );
+            if (inside.ok) return inside.scope;
+            const spill = yield* resolveAntigravitySpillReadScope(undefined, targetPath);
+            if (spill !== undefined) return spill;
+            return yield* sliceLabel === undefined
+              ? inside.error
+              : invalidRequest(`${sliceLabel}: ${inside.error.message}`);
+          }
+          const spill = yield* resolveAntigravitySpillReadScope(input.root, targetPath);
+          if (spill !== undefined) return spill;
+          return yield* sliceLabel === undefined
+            ? rootSelection.error
+            : invalidRequest(`${sliceLabel}: ${rootSelection.error.message}`);
+        });
+
         const inlineCapBytes = yield* resolveCallerInlineCapBytes();
 
         if (!hasReads) {
           const singlePath = input.path!;
-          const scope = yield* resolveInsideWorkspace(root, singlePath);
+          const scope = yield* resolveReadTarget(singlePath);
           const info = yield* fileSystem.stat(scope.target).pipe(Effect.orElseSucceed(() => null));
           if (info === null || info.type !== "File") {
             return yield* invalidRequest(`Path '${singlePath}' is not a file in the workspace.`);
@@ -2433,9 +3062,7 @@ const handlers = {
         for (let index = 0; index < slices.length; index += 1) {
           const slice = slices[index]!;
           const sliceLabel = `reads[${index}] ('${slice.path}')`;
-          const scope = yield* resolveInsideWorkspace(root, slice.path).pipe(
-            Effect.mapError((error) => invalidRequest(`${sliceLabel}: ${error.message}`)),
-          );
+          const scope = yield* resolveReadTarget(slice.path, sliceLabel);
           const fileKey = normalizeProjectPathForComparison(scope.target);
           let loaded = loadedFiles.get(fileKey);
           if (loaded === undefined) {
@@ -2511,46 +3138,45 @@ const handlers = {
   ec_ws_replace: McpToolAccess.actsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_replace>) =>
       Effect.gen(function* () {
-        const root = yield* resolveSelectedWorkspaceRoot(input.root);
+        const root = yield* resolveSelectedWritableWorkspaceRoot(input.root);
+        const targetScope = yield* resolveInsideWorkspace(root, input.path);
+        if (targetScope.relative.length === 0) {
+          return yield* invalidRequest(`Path '${input.path}' is not a file in the workspace.`);
+        }
         let overlaps: ReadonlyArray<TeamReservationOverlap> = [];
-        if (!isAbsolutePath(input.path)) {
-          const targetScope = yield* resolveInsideWorkspace(root, input.path);
-          if (targetScope.relative.length > 0) {
-            const invocation = yield* McpInvocationContext.McpInvocationContext;
-            const callerId = invocation.thread?.threadId;
-            const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-            if (callerId !== undefined && Option.isSome(serverConfig)) {
-              const teamThreadId = yield* resolveTeamThreadId(callerId);
-              if (teamThreadId !== null) {
-                overlaps = yield* teamScratchpadScope(teamThreadId).pipe(
-                  Effect.flatMap((teamScope) =>
-                    findOverlappingTeamReservations(teamScope, {
-                      root,
-                      files: [targetScope.relative],
-                      excludeOwnerThreadId: callerId,
-                    }),
-                  ),
-                  Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
-                );
-              }
-            }
+        const invocation = yield* McpInvocationContext.McpInvocationContext;
+        const callerId = invocation.thread?.threadId;
+        const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+        if (callerId !== undefined && Option.isSome(serverConfig)) {
+          const teamThreadId = yield* resolveTeamThreadId(callerId);
+          if (teamThreadId !== null) {
+            overlaps = yield* teamScratchpadScope(teamThreadId).pipe(
+              Effect.flatMap((teamScope) =>
+                findOverlappingTeamReservations(teamScope, {
+                  root,
+                  files: [targetScope.relative],
+                  excludeOwnerThreadId: callerId,
+                }),
+              ),
+              Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+            );
           }
-          const blocking = overlaps.find((item) => item.reservation.mode === "block");
-          if (blocking !== undefined) {
-            const ownerDisplay = blocking.reservation.ownerLabel
-              ? `${blocking.reservation.ownerLabel} (${blocking.reservation.ownerThreadId})`
-              : blocking.reservation.ownerThreadId;
-            return yield* new OrchestratorMcpFailure({
-              code: "capability_denied",
-              message: `File '${targetScope.relative}' is reserved in 'block' mode by ${ownerDisplay} (reservation '${blocking.reservation.id}'). Coordinate with the owner or wait until the reservation is released.`,
-            });
-          }
+        }
+        const blocking = overlaps.find((item) => item.reservation.mode === "block");
+        if (blocking !== undefined) {
+          const ownerDisplay = blocking.reservation.ownerLabel
+            ? `${blocking.reservation.ownerLabel} (${blocking.reservation.ownerThreadId})`
+            : blocking.reservation.ownerThreadId;
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `File '${targetScope.relative}' is reserved in 'block' mode by ${ownerDisplay} (reservation '${blocking.reservation.id}'). Coordinate with the owner or wait until the reservation is released.`,
+          });
         }
         const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
         const result = yield* files
           .replaceText({
-            cwd: root,
-            relativePath: input.path,
+            cwd: targetScope.root,
+            relativePath: targetScope.relative,
             line: input.line,
             oldText: input.old,
             newText: input.new,

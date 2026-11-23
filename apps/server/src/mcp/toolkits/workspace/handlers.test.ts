@@ -97,7 +97,11 @@ const makeLayer = (input: {
   readonly workspaceSearchContents?: WorkspaceEntries.WorkspaceEntries["Service"]["searchContents"];
   readonly mutationGate?: Effect.Effect<void>;
   readonly mutationQueue?: Effect.Effect<void>;
-  readonly configLayer?: Layer.Layer<ServerConfig.ServerConfig>;
+  readonly configLayer?:
+    | ReturnType<typeof ServerConfig.ServerConfig.layerTest>
+    | Layer.Layer<ServerConfig.ServerConfig>;
+  readonly fileSystem?: FileSystem.FileSystem;
+  readonly nativePathIdentity?: (candidatePath: string) => string | undefined;
 }) => {
   const baseParentShell = { ...liveThreadShell(parentThreadId), projectId };
   const shells =
@@ -261,7 +265,19 @@ const makeLayer = (input: {
             ),
         }),
         layerWorkspaceEntries,
-      ).pipe(Layer.provideMerge(NodeServices.layer)),
+        input.nativePathIdentity === undefined
+          ? Layer.empty
+          : Layer.succeed(WorkspaceHandlers.WorkspaceNativePathIdentity, input.nativePathIdentity),
+      ).pipe(
+        Layer.provideMerge(
+          input.fileSystem === undefined
+            ? NodeServices.layer
+            : Layer.merge(
+                NodeServices.layer,
+                Layer.succeed(FileSystem.FileSystem, input.fileSystem),
+              ),
+        ),
+      ),
     ),
   );
 };
@@ -4748,4 +4764,484 @@ it.live(
         }).pipe(Effect.provide(liveLayer));
       }),
     ).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+it.effect(
+  "resolveInsideWorkspace fails closed on dangling/unreadable/escaping symlinks, traversal, NUL bytes, and sibling prefix collisions",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const realFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* realFs.makeTempDirectoryScoped({ prefix: "ec-ws-sec-" });
+        const repoDir = path.join(baseDir, "Repo");
+        const siblingDir = path.join(baseDir, "Repo2");
+        yield* realFs.makeDirectory(path.join(repoDir, "sub"), { recursive: true });
+        yield* realFs.makeDirectory(siblingDir, { recursive: true });
+        yield* realFs.writeFileString(path.join(repoDir, "sub", "ok.txt"), "ok\n");
+        yield* realFs.writeFileString(path.join(siblingDir, "secret.txt"), "secret\n");
+
+        const realRepo = yield* realFs.realPath(repoDir);
+        const realSibling = yield* realFs.realPath(siblingDir);
+        const escapingLink = path.resolve(realRepo, "escape-link");
+        const danglingLink = path.resolve(realRepo, "dangling-link");
+        const unreadableLink = path.resolve(realRepo, "unreadable-link");
+
+        const wrappedFs: FileSystem.FileSystem = {
+          ...realFs,
+          realPath: (target) => {
+            const resolved = path.resolve(target);
+            if (resolved === escapingLink) return Effect.succeed(realSibling);
+            if (resolved.startsWith(`${escapingLink}${path.sep}`)) {
+              return Effect.succeed(
+                path.join(realSibling, resolved.slice(escapingLink.length + 1)),
+              );
+            }
+            if (resolved === danglingLink || resolved.startsWith(`${danglingLink}${path.sep}`)) {
+              return Effect.fail({ _tag: "SystemError", reason: "NotFound" } as never);
+            }
+            if (resolved === unreadableLink) {
+              return Effect.fail({ _tag: "SystemError", reason: "PermissionDenied" } as never);
+            }
+            return realFs.realPath(target);
+          },
+          readLink: (target) => {
+            const resolved = path.resolve(target);
+            if (resolved === danglingLink) {
+              return Effect.succeed(path.join(realSibling, "missing.txt"));
+            }
+            if (resolved === escapingLink) return Effect.succeed(realSibling);
+            if (resolved === unreadableLink) {
+              return Effect.fail({ _tag: "SystemError", reason: "PermissionDenied" } as never);
+            }
+            return realFs.readLink(target);
+          },
+        };
+
+        const runResolve = (inputPath: string) =>
+          Effect.exit(WorkspaceHandlers.resolveInsideWorkspace(realRepo, inputPath)).pipe(
+            Effect.provideService(FileSystem.FileSystem, wrappedFs),
+          );
+
+        for (const badPath of [
+          "escape-link/secret.txt",
+          "escape-link/missing/new.ts",
+          "dangling-link",
+          "dangling-link/child.txt",
+          "unreadable-link",
+          "../Repo/sub/ok.txt",
+          "sub/../../Repo2/secret.txt",
+          "sub/ok\0.txt",
+          path.join(realSibling, "secret.txt"),
+        ]) {
+          const exit = yield* runResolve(badPath);
+          expect(Exit.isFailure(exit), `expected failure for ${badPath}`).toBe(true);
+        }
+
+        const okExit = yield* runResolve("sub/../sub/ok.txt");
+        expect(Exit.isSuccess(okExit)).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_replace confines writes to isolated worktree and enforces reservations on absolute paths",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const mainRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-wt-main-" });
+        const childRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-wt-child-" });
+        const siblingRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-wt-sib-" });
+        yield* fs.writeFileString(path.join(mainRoot, "main.txt"), "main line\n");
+        yield* fs.writeFileString(path.join(childRoot, "child.txt"), "child line\n");
+        yield* fs.writeFileString(path.join(childRoot, "reserved.ts"), "export const v = 1;\n");
+        yield* fs.writeFileString(path.join(siblingRoot, "sibling.txt"), "sibling line\n");
+
+        const realMain = yield* fs.realPath(mainRoot);
+        const realChild = yield* fs.realPath(childRoot);
+        const realSibling = yield* fs.realPath(siblingRoot);
+
+        const shells = {
+          [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
+          [childThreadId]: {
+            ...liveThreadShell(childThreadId),
+            projectId,
+            worktreePath: realChild,
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent" as const,
+            },
+          },
+          [siblingThreadId]: {
+            ...liveThreadShell(siblingThreadId),
+            projectId,
+            worktreePath: realSibling,
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent" as const,
+            },
+          },
+        };
+
+        const configLayer = ServerConfig.ServerConfig.layerTest(process.cwd(), {
+          prefix: "ec-ws-wt-cfg-",
+        });
+        const childLayer = makeLayer({
+          callerId: childThreadId,
+          subagent: true,
+          workspaceRoot: realMain,
+          shells,
+          configLayer,
+        });
+
+        yield* Effect.gen(function* () {
+          // Peer holds a block reservation on childRoot/reserved.ts.
+          const teamScope = yield* teamScratchpadScope(parentThreadId);
+          yield* reserveTeamFiles(teamScope, {
+            ownerThreadId: siblingThreadId,
+            root: realChild,
+            files: ["reserved.ts"],
+            mode: "block",
+          });
+
+          // Read-only inspection of main checkout and sibling worktree still works.
+          expect(
+            expectText(yield* call("ec_ws_read", { root: realMain, path: "main.txt" })),
+          ).toContain("main line");
+          expect(
+            expectText(yield* call("ec_ws_read", { root: realSibling, path: "sibling.txt" })),
+          ).toContain("sibling line");
+
+          // Writing to main checkout or sibling worktree is blocked.
+          const mainWrite = yield* call("ec_ws_replace", {
+            root: realMain,
+            path: "main.txt",
+            line: 1,
+            old: "main",
+            new: "hacked",
+          });
+          expect(mainWrite).toMatchObject({ code: "capability_denied" });
+          expect(yield* fs.readFileString(path.join(realMain, "main.txt"))).toBe("main line\n");
+
+          const siblingWrite = yield* call("ec_ws_replace", {
+            root: realSibling,
+            path: "sibling.txt",
+            line: 1,
+            old: "sibling",
+            new: "hacked",
+          });
+          expect(siblingWrite).toMatchObject({ code: "capability_denied" });
+          expect(yield* fs.readFileString(path.join(realSibling, "sibling.txt"))).toBe(
+            "sibling line\n",
+          );
+
+          // Absolute path targeting main checkout without explicit root is rejected.
+          const absMainWrite = yield* call("ec_ws_replace", {
+            path: path.join(realMain, "main.txt"),
+            line: 1,
+            old: "main",
+            new: "hacked",
+          });
+          expect(absMainWrite).toMatchObject({ code: "invalid_request" });
+
+          // Absolute path inside child worktree still enforces block-mode peer reservation.
+          const absReservedWrite = yield* call("ec_ws_replace", {
+            path: path.join(realChild, "reserved.ts"),
+            line: 1,
+            old: "1",
+            new: "2",
+          });
+          expect(absReservedWrite).toMatchObject({ code: "capability_denied" });
+          expect(yield* fs.readFileString(path.join(realChild, "reserved.ts"))).toBe(
+            "export const v = 1;\n",
+          );
+
+          // Unreserved absolute path inside own worktree succeeds.
+          const ownAbsWrite = expectText(
+            yield* call("ec_ws_replace", {
+              path: path.join(realChild, "child.txt"),
+              line: 1,
+              old: "child",
+              new: "updated",
+            }),
+          );
+          expect(ownAbsWrite).toContain("updated line");
+          expect(yield* fs.readFileString(path.join(realChild, "child.txt"))).toBe(
+            "updated line\n",
+          );
+        }).pipe(Effect.provide(childLayer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_read allows Antigravity spill output.txt read-only while blocking transcripts, auth files, symlinks, and other tools",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const realFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* realFs.makeTempDirectoryScoped({ prefix: "ec-ws-spill-ws-" });
+        const outsideDir = yield* realFs.makeTempDirectoryScoped({ prefix: "ec-ws-spill-out-" });
+        const configBaseDir = yield* realFs.makeTempDirectoryScoped({ prefix: "ec-ws-spill-cfg-" });
+        const configLayer = ServerConfig.ServerConfig.layerTest(process.cwd(), configBaseDir);
+
+        const stateDir = yield* ServerConfig.ServerConfig.pipe(
+          Effect.map((cfg) => cfg.stateDir),
+          Effect.provide(configLayer.pipe(Layer.provide(NodeServices.layer))),
+        );
+        const brainDir = path.join(
+          stateDir,
+          "providers",
+          "antigravity",
+          "acct-1",
+          "antigravity-acp",
+          "brain",
+        );
+        const stepDir = path.join(brainDir, "conv-1", ".system_generated", "steps", "7");
+        const logsDir = path.join(brainDir, "conv-1", ".system_generated", "logs");
+        yield* realFs.makeDirectory(stepDir, { recursive: true });
+        yield* realFs.makeDirectory(logsDir, { recursive: true });
+
+        const spillFile = path.join(stepDir, "output.txt");
+        const transcriptFile = path.join(logsDir, "transcript.jsonl");
+        const authFile = path.join(
+          stateDir,
+          "providers",
+          "antigravity",
+          "acct-1",
+          "antigravity-acp",
+          "auth.json",
+        );
+        const outsideSecret = path.join(outsideDir, "secret.txt");
+        yield* realFs.writeFileString(spillFile, "line1\nline2\nline3\n");
+        yield* realFs.writeFileString(transcriptFile, '{"secret":true}\n');
+        yield* realFs.writeFileString(authFile, '{"token":"secret"}\n');
+        yield* realFs.writeFileString(outsideSecret, "top-secret\n");
+
+        const symlinkEscapeSpill = path.join(
+          brainDir,
+          "conv-1",
+          ".system_generated",
+          "steps",
+          "8",
+          "output.txt",
+        );
+        const danglingSpill = path.join(
+          brainDir,
+          "conv-1",
+          ".system_generated",
+          "steps",
+          "9",
+          "output.txt",
+        );
+        const realOutsideSecret = yield* realFs.realPath(outsideSecret);
+        const resolvedEscape = path.resolve(symlinkEscapeSpill);
+        const resolvedDangling = path.resolve(danglingSpill);
+
+        const wrappedFs: FileSystem.FileSystem = {
+          ...realFs,
+          realPath: (target) => {
+            const resolved = path.resolve(target);
+            if (resolved === resolvedEscape) return Effect.succeed(realOutsideSecret);
+            if (resolved === resolvedDangling) {
+              return Effect.fail({ _tag: "SystemError", reason: "NotFound" } as never);
+            }
+            return realFs.realPath(target);
+          },
+          readLink: (target) => {
+            const resolved = path.resolve(target);
+            if (resolved === resolvedEscape) return Effect.succeed(realOutsideSecret);
+            if (resolved === resolvedDangling) {
+              return Effect.succeed(path.join(outsideDir, "missing.txt"));
+            }
+            return realFs.readLink(target);
+          },
+        };
+
+        const layer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot,
+          configLayer,
+          fileSystem: wrappedFs,
+        });
+
+        yield* Effect.gen(function* () {
+          // Absolute path read of spill output.txt works with line range.
+          const absRead = expectText(
+            yield* call("ec_ws_read", { path: spillFile, start_line: 2, end_line: 3 }),
+          );
+          expect(absRead).toContain("2| line2\n3| line3");
+
+          // Spill root + relative path works.
+          const rootRead = expectText(
+            yield* call("ec_ws_read", { root: stepDir, path: "output.txt" }),
+          );
+          expect(rootRead).toContain("1| line1");
+
+          // Batch reads with spill output.txt works.
+          const batchRead = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: spillFile, start_line: 1, end_line: 1 }],
+            }),
+          );
+          expect(batchRead).toContain("1| line1");
+
+          // Rejects transcript.jsonl, auth.json, .. traversal, symlink escapes, and dangling links.
+          for (const deniedInput of [
+            { path: transcriptFile },
+            { path: authFile },
+            { root: stepDir, path: "../../../../auth.json" },
+            { path: path.join(stepDir, "..", "..", "logs", "transcript.jsonl") },
+            { path: symlinkEscapeSpill },
+            { path: danglingSpill },
+          ]) {
+            const denied = yield* call("ec_ws_read", deniedInput);
+            expect(denied).toMatchObject({ code: "invalid_request" });
+          }
+
+          // Non-ec_ws_read tools reject spill files/dirs fail-closed.
+          const replaceDenied = yield* call("ec_ws_replace", {
+            path: spillFile,
+            line: 1,
+            old: "line1",
+            new: "tampered",
+          });
+          expect(replaceDenied).toMatchObject({ code: "invalid_request" });
+
+          const searchDenied = yield* call("ec_ws_search", { root: stepDir, query: "line1" });
+          expect(searchDenied).toMatchObject({ code: "invalid_request" });
+
+          const mapDenied = yield* call("ec_ws_map", { root: stepDir });
+          expect(mapDenied).toMatchObject({ code: "invalid_request" });
+        }).pipe(Effect.provide(layer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "canonicalizes Windows root casing, mapped-drive and UNC aliases, and builds sanitizer context",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const realFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const backingDir = yield* realFs.makeTempDirectoryScoped({ prefix: "ec-ws-alias-" });
+        yield* realFs.makeDirectory(path.join(backingDir, "src"), { recursive: true });
+        yield* realFs.writeFileString(
+          path.join(backingDir, "src", "index.ts"),
+          "export const x = 1;\n",
+        );
+
+        const mappedDriveRoot = "Z:\\MappedRepo";
+        const uncAliasRoot = "\\\\fileserver\\share\\MappedRepo";
+        const siblingPrefixRoot = "Z:\\MappedRepo2";
+        const danglingSubdir = "Z:\\MappedRepo\\dangling-cwd";
+
+        const isMapped = (value: string) =>
+          value.replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase() ===
+          mappedDriveRoot.toLowerCase();
+        const isUnc = (value: string) =>
+          value.replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase() ===
+          uncAliasRoot.toLowerCase();
+        const isDangling = (value: string) =>
+          value.replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase() ===
+          danglingSubdir.toLowerCase();
+
+        const wrappedFs: FileSystem.FileSystem = {
+          ...realFs,
+          realPath: (target) => {
+            if (isMapped(target)) return Effect.succeed(mappedDriveRoot);
+            if (isUnc(target)) return Effect.succeed(uncAliasRoot);
+            if (isDangling(target)) {
+              return Effect.fail({ _tag: "SystemError", reason: "NotFound" } as never);
+            }
+            const norm = target.replaceAll("/", "\\");
+            if (norm.toLowerCase().startsWith(`${mappedDriveRoot.toLowerCase()}\\`)) {
+              return Effect.succeed(`${mappedDriveRoot}${norm.slice(mappedDriveRoot.length)}`);
+            }
+            if (norm.toLowerCase().startsWith(`${uncAliasRoot.toLowerCase()}\\`)) {
+              return Effect.succeed(`${uncAliasRoot}${norm.slice(uncAliasRoot.length)}`);
+            }
+            if (norm.toLowerCase() === siblingPrefixRoot.toLowerCase()) {
+              return Effect.succeed(siblingPrefixRoot);
+            }
+            return realFs.realPath(target);
+          },
+          readLink: (target) => {
+            if (isDangling(target)) return Effect.succeed("C:\\outside\\missing");
+            return realFs.readLink(target);
+          },
+        };
+
+        const nativeIdentity = (candidatePath: string): string | undefined => {
+          const norm = candidatePath.replaceAll("/", "\\").replace(/\\+$/, "");
+          if (isMapped(norm) || isUnc(norm)) return uncAliasRoot;
+          if (norm.toLowerCase().startsWith(`${mappedDriveRoot.toLowerCase()}\\`)) {
+            return `${uncAliasRoot}${norm.slice(mappedDriveRoot.length)}`;
+          }
+          if (norm.toLowerCase().startsWith(`${uncAliasRoot.toLowerCase()}\\`)) {
+            return `${uncAliasRoot}${norm.slice(uncAliasRoot.length)}`;
+          }
+          return undefined;
+        };
+
+        // 1. Configured root is mapped drive Z:\MappedRepo; mixed-case and UNC aliases substitute Z:\MappedRepo.
+        const mappedLayer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot: mappedDriveRoot,
+          fileSystem: wrappedFs,
+          nativePathIdentity: nativeIdentity,
+        });
+        yield* Effect.gen(function* () {
+          expect(yield* WorkspaceHandlers.resolveSelectedWorkspaceRoot("z:/mappedrepo/")).toBe(
+            mappedDriveRoot,
+          );
+          expect(yield* WorkspaceHandlers.resolveSelectedWorkspaceRoot(uncAliasRoot)).toBe(
+            mappedDriveRoot,
+          );
+          expect(
+            yield* WorkspaceHandlers.resolveSelectedWorkspaceRoot("//fileserver/share/mappedrepo/"),
+          ).toBe(mappedDriveRoot);
+
+          const siblingExit = yield* Effect.exit(
+            WorkspaceHandlers.resolveSelectedWorkspaceRoot(siblingPrefixRoot),
+          );
+          expect(Exit.isFailure(siblingExit)).toBe(true);
+
+          const ctx = yield* WorkspaceHandlers.resolveWorkspaceRootsContext();
+          expect(
+            yield* WorkspaceHandlers.resolvePathWithinAllowedRoots(
+              ctx,
+              "//fileserver/share/mappedrepo/src",
+            ),
+          ).toBe("Z:\\MappedRepo\\src");
+          expect(
+            yield* WorkspaceHandlers.resolvePathWithinAllowedRoots(ctx, danglingSubdir),
+          ).toBeUndefined();
+
+          const sanitizerCtx = yield* WorkspaceHandlers.resolveWorkspaceSanitizerContext();
+          expect(sanitizerCtx.defaultRoot).toBe(mappedDriveRoot);
+          expect(sanitizerCtx.nativeIdentityByAllowedRoot?.get(mappedDriveRoot)).toBe(uncAliasRoot);
+          expect(sanitizerCtx.worktreeConfinementRoot).toBeUndefined();
+        }).pipe(Effect.provide(mappedLayer));
+
+        // 2. Configured root is UNC \\fileserver\share\MappedRepo; mapped drive z:/mappedrepo substitutes UNC.
+        const uncLayer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot: uncAliasRoot,
+          fileSystem: wrappedFs,
+          nativePathIdentity: nativeIdentity,
+        });
+        yield* Effect.gen(function* () {
+          expect(yield* WorkspaceHandlers.resolveSelectedWorkspaceRoot("z:/mappedrepo/")).toBe(
+            uncAliasRoot,
+          );
+        }).pipe(Effect.provide(uncLayer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );

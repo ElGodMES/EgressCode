@@ -12,6 +12,7 @@ import {
   type RunId,
   OrchestratorMcpFailure,
   type ThreadId,
+  TrimmedNonEmptyString,
 } from "@egresscode/contracts";
 import { isWindowsRenameLock } from "@egresscode/shared/atomicWrite";
 import * as HostProcess from "@egresscode/shared/HostProcess";
@@ -69,6 +70,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "./config.ts";
+import { sanitizeWinPath } from "./mcp/McpArgumentSanitizer.ts";
 import { unavailable } from "./mcp/threadAccess.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
 import { toWorkspaceRelativePosixPath } from "./review/verificationDiagnostics.ts";
@@ -691,11 +693,67 @@ const buildItemsWithStableIds = (
   return { ok: true, items: built };
 };
 
+const stripOuterRootQuotes = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      const inner = trimmed.slice(1, -1);
+      if (inner.trim().length > 0) return inner;
+    }
+  }
+  return trimmed;
+};
+
+const isExplicitWindowsRootShape = (value: string): boolean =>
+  value.includes("\\") ||
+  /^[a-zA-Z]:/.test(value) ||
+  /^\/[a-zA-Z]:(\/|$)/.test(value) ||
+  /^\/\/\?\//.test(value) ||
+  /^\/{2,}[^/]+\/[^/]+/.test(value);
+
+const canonicalizeTeamRootPath = (raw: string): string => {
+  const unquoted = stripOuterRootQuotes(raw);
+  if (unquoted.length === 0) return "";
+  if (isExplicitWindowsRootShape(unquoted)) {
+    return sanitizeWinPath(unquoted);
+  }
+  if (unquoted.startsWith("/")) {
+    const collapsed = unquoted.replace(/\/+/g, "/");
+    if (collapsed.length > 1 && collapsed.endsWith("/")) {
+      const stripped = collapsed.replace(/\/+$/, "");
+      return stripped.length > 0 ? stripped : "/";
+    }
+    return collapsed;
+  }
+  return unquoted;
+};
+
+const canonicalizeOptionalTeamRoot = (raw: string | undefined): string | undefined => {
+  if (raw === undefined) return undefined;
+  const canonical = canonicalizeTeamRootPath(raw);
+  return canonical.length > 0 ? canonical : raw;
+};
+
 export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChecklist")(function* (
   scope: TeamScratchpadScope,
-  input: TeamChecklistMutationInput,
+  rawInput: TeamChecklistMutationInput,
   shouldUpdate?: (item: ChecklistItem) => boolean,
 ) {
+  const input: TeamChecklistMutationInput = {
+    ...rawInput,
+    ...(rawInput.root !== undefined ? { root: canonicalizeOptionalTeamRoot(rawInput.root) } : {}),
+    ...(rawInput.items !== undefined
+      ? {
+          items: rawInput.items.map((item) =>
+            item.root !== undefined
+              ? { ...item, root: canonicalizeOptionalTeamRoot(item.root) }
+              : item,
+          ),
+        }
+      : {}),
+  };
   return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
     Effect.gen(function* () {
       const existing = parseScratchpad(current.raw);
@@ -1353,11 +1411,14 @@ function activeReservationsAt(
 function normalizeReservationRoot(
   root: string,
 ): { readonly ok: true; readonly root: string } | { readonly ok: false; readonly message: string } {
-  const trimmed = root.trim();
-  if (trimmed.length === 0 || !isAbsolutePath(trimmed)) {
+  if (root.includes("\0")) {
     return { ok: false, message: "Reservation path must be an absolute workspace folder path." };
   }
-  return { ok: true, root: normalizeProjectPathForDispatch(trimmed) };
+  const canonical = canonicalizeTeamRootPath(root);
+  if (canonical.length === 0 || !isAbsolutePath(canonical)) {
+    return { ok: false, message: "Reservation path must be an absolute workspace folder path." };
+  }
+  return { ok: true, root: normalizeProjectPathForDispatch(canonical) };
 }
 
 function normalizeReservationFiles(
@@ -1373,15 +1434,16 @@ function normalizeReservationFiles(
   const seen = new Set<string>();
   for (const rawEntry of files) {
     const trimmed = rawEntry.trim();
-    if (trimmed.length === 0 || trimmed.startsWith("~")) {
+    if (trimmed.length === 0 || trimmed.startsWith("~") || trimmed.includes("\0")) {
       return { ok: false, message: "Reservation entries must be valid file or folder paths." };
     }
     let normalizedEntry: string;
-    if (isAbsolutePath(trimmed)) {
-      const relative = toWorkspaceRelativePosixPath(normalizedRoot, trimmed);
+    const sanitizedAbsCandidate = canonicalizeTeamRootPath(trimmed);
+    if (isAbsolutePath(sanitizedAbsCandidate)) {
+      const relative = toWorkspaceRelativePosixPath(normalizedRoot, sanitizedAbsCandidate);
       normalizedEntry =
         relative === undefined
-          ? normalizeProjectPathForDispatch(trimmed).replaceAll("\\", "/")
+          ? normalizeProjectPathForDispatch(sanitizedAbsCandidate).replaceAll("\\", "/")
           : relative === ""
             ? "."
             : relative;
@@ -1405,8 +1467,15 @@ function normalizeReservationFiles(
 }
 
 function resolveReservationComparisonPath(root: string, entry: string): string {
+  const canonicalRoot = canonicalizeTeamRootPath(root);
+  const effectiveRoot = canonicalRoot.length > 0 ? canonicalRoot : root;
+  const canonicalEntry = entry === "." ? "." : canonicalizeTeamRootPath(entry);
   const resolved =
-    entry === "." ? root : isAbsolutePath(entry) ? entry : resolveWorkspaceFilePath(entry, root);
+    entry === "."
+      ? effectiveRoot
+      : isAbsolutePath(canonicalEntry)
+        ? canonicalEntry
+        : resolveWorkspaceFilePath(entry, effectiveRoot);
   return normalizeProjectPathForComparison(resolved);
 }
 
@@ -1610,7 +1679,7 @@ export const reserveTeamFiles = Effect.fn("TeamScratchpadStore.reserveTeamFiles"
         existing = active.find(
           (candidate) =>
             candidate.ownerThreadId === input.ownerThreadId &&
-            normalizeProjectPathForComparison(candidate.root) ===
+            normalizeProjectPathForComparison(canonicalizeTeamRootPath(candidate.root)) ===
               normalizeProjectPathForComparison(rootCheck.root) &&
             candidate.files.length === filesCheck.files.length &&
             candidate.files.every((file) => filesCheck.files.includes(file)),
@@ -1941,18 +2010,24 @@ export const listTeamCompletionReceipts = Effect.fn(
 export const recordTeamCompletionReceipt = Effect.fn(
   "TeamScratchpadStore.recordTeamCompletionReceipt",
 )(function* (scope: TeamScratchpadScope, receipt: CompletionReceiptSummary) {
+  const canonicalRoot = canonicalizeTeamRootPath(receipt.root);
+  const normalizedReceipt: CompletionReceiptSummary =
+    canonicalRoot.length > 0 && canonicalRoot !== receipt.root
+      ? { ...receipt, root: TrimmedNonEmptyString.make(canonicalRoot) }
+      : receipt;
   return yield* withTeamFileMutation(scope.dir, scope.receiptsPath, (current) =>
     Effect.sync(() => {
       const existing = decodeReceiptsJson(current.raw);
       const next = [
-        receipt,
+        normalizedReceipt,
         ...existing.filter(
-          (candidate) => candidate.taskId !== receipt.taskId && candidate.id !== receipt.id,
+          (candidate) =>
+            candidate.taskId !== normalizedReceipt.taskId && candidate.id !== normalizedReceipt.id,
         ),
       ].slice(0, MAX_TEAM_RECEIPTS);
       return {
         nextContent: encodeReceiptsJson(next),
-        result: receipt,
+        result: normalizedReceipt,
       };
     }),
   );
@@ -2053,7 +2128,11 @@ function pruneDelegatedTaskContexts(
 
 export const recordTeamDelegatedTaskContext = Effect.fn(
   "TeamScratchpadStore.recordTeamDelegatedTaskContext",
-)(function* (scope: TeamScratchpadScope, entry: TeamDelegatedTaskContext) {
+)(function* (scope: TeamScratchpadScope, rawEntry: TeamDelegatedTaskContext) {
+  const entry: TeamDelegatedTaskContext =
+    rawEntry.root !== undefined
+      ? { ...rawEntry, root: canonicalizeOptionalTeamRoot(rawEntry.root) }
+      : rawEntry;
   const path = yield* Path.Path;
   const filePath = path.join(scope.dir, TEAM_DELEGATED_TASKS_FILE_NAME);
   return yield* withTeamFileMutation(scope.dir, filePath, (current) =>

@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { Tool } from "effect/ai";
 
+import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
@@ -19,6 +20,11 @@ import { isLeafInspectorPrompt } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertLiveCaller, type Caller, loadCaller } from "../../threadAccess.ts";
+import {
+  resolvePathWithinAllowedRoots,
+  resolveWorkspaceRootsContext,
+  type WorkspaceRootsContext,
+} from "../workspace/handlers.ts";
 import { ScratchpadToolkit } from "./tools.ts";
 
 const MAX_LINEAGE_DEPTH = 8;
@@ -202,6 +208,29 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
   };
 });
 
+const resolveOptionalWorkspaceRootsContext = Effect.fn(
+  "ScratchpadHandlers.resolveOptionalWorkspaceRootsContext",
+)(function* () {
+  const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
+  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  if (Option.isNone(projects) || Option.isNone(settings)) {
+    return undefined;
+  }
+  return yield* resolveWorkspaceRootsContext().pipe(
+    Effect.provideService(ProjectService.ProjectService, projects.value),
+    Effect.provideService(ServerSettings.ServerSettingsService, settings.value),
+    Effect.orElseSucceed(() => undefined),
+  );
+});
+
+const canonicalizeChecklistRootInput = Effect.fn(
+  "ScratchpadHandlers.canonicalizeChecklistRootInput",
+)(function* (rawRoot: string, rootsContext: WorkspaceRootsContext | undefined) {
+  if (rootsContext === undefined || rawRoot.trim().length === 0) return rawRoot;
+  const matched = yield* resolvePathWithinAllowedRoots(rootsContext, rawRoot);
+  return matched ?? rawRoot;
+});
+
 const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (
   input: Tool.Parameters<typeof ScratchpadToolkit.tools.ec_checklist>,
 ) {
@@ -215,8 +244,28 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (
   }
 
   yield* requireMutatingChecklistCaller();
+  const hasRootInput =
+    input.root !== undefined || input.items?.some((item) => item.root !== undefined) === true;
+  const rootsContext = hasRootInput ? yield* resolveOptionalWorkspaceRootsContext() : undefined;
+  const canonicalRoot =
+    input.root !== undefined
+      ? yield* canonicalizeChecklistRootInput(input.root, rootsContext)
+      : undefined;
+  const canonicalItems =
+    input.items !== undefined
+      ? yield* Effect.forEach(input.items, (item) =>
+          item.root !== undefined
+            ? canonicalizeChecklistRootInput(item.root, rootsContext).pipe(
+                Effect.map((root) => ({ ...item, root })),
+              )
+            : Effect.succeed(item),
+        )
+      : undefined;
+
   const result = yield* mutateTeamChecklist(scope, {
     ...input,
+    ...(canonicalRoot !== undefined ? { root: canonicalRoot } : {}),
+    ...(canonicalItems !== undefined ? { items: canonicalItems } : {}),
     action: input.action,
   }).pipe(
     Effect.catchTags({

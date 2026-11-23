@@ -1,10 +1,7 @@
 import { OrchestratorMcpFailure, TrimmedNonEmptyString } from "@egresscode/contracts";
-import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
-import * as Path from "effect/Path";
 
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ReviewVerificationService from "../../../review/ReviewVerificationService.ts";
@@ -13,44 +10,20 @@ import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertFullAccess, loadCaller } from "../../threadAccess.ts";
-import { resolveWorkspaceRootsContext } from "../workspace/handlers.ts";
+import {
+  resolvePathWithinAllowedRoots,
+  resolveWorkspaceRootsContext,
+} from "../workspace/handlers.ts";
 import { ReviewToolkit } from "./tools.ts";
-
-const normalizePathForComparison = (platform: NodeJS.Platform, value: string) =>
-  platform === "win32" ? value.toLowerCase() : value;
-
-const isWithinWorkspaceRoot = (
-  pathService: Path.Path,
-  platform: NodeJS.Platform,
-  root: string,
-  candidate: string,
-) => {
-  const rel = pathService.relative(
-    normalizePathForComparison(platform, root),
-    normalizePathForComparison(platform, candidate),
-  );
-  return rel === "" || (!rel.startsWith("..") && !pathService.isAbsolute(rel));
-};
 
 const resolveWorkspaceBoundCwd = Effect.fn("ReviewHandlers.resolveWorkspaceBoundCwd")(function* (
   requestedCwd: string | undefined,
 ) {
   const context = yield* resolveWorkspaceRootsContext();
   if (requestedCwd === undefined) return context.defaultRoot;
-  const fs = yield* FileSystem.FileSystem;
-  const pathService = yield* Path.Path;
-  const platform = yield* HostProcess.Platform;
-  const candidatePath = pathService.resolve(context.defaultRoot, requestedCwd);
-  const canonicalCandidate = yield* fs
-    .realPath(candidatePath)
-    .pipe(Effect.orElseSucceed(() => candidatePath));
-  for (const root of context.allowedRoots) {
-    const canonicalRoot = yield* fs
-      .realPath(root)
-      .pipe(Effect.orElseSucceed(() => pathService.resolve(root)));
-    if (isWithinWorkspaceRoot(pathService, platform, canonicalRoot, canonicalCandidate)) {
-      return candidatePath;
-    }
+  const resolved = yield* resolvePathWithinAllowedRoots(context, requestedCwd);
+  if (resolved !== undefined) {
+    return resolved;
   }
   return yield* new OrchestratorMcpFailure({
     code: "capability_denied",
