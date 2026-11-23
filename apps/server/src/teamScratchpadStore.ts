@@ -1441,12 +1441,13 @@ function normalizeReservationFiles(
     const sanitizedAbsCandidate = canonicalizeTeamRootPath(trimmed);
     if (isAbsolutePath(sanitizedAbsCandidate)) {
       const relative = toWorkspaceRelativePosixPath(normalizedRoot, sanitizedAbsCandidate);
-      normalizedEntry =
-        relative === undefined
-          ? normalizeProjectPathForDispatch(sanitizedAbsCandidate).replaceAll("\\", "/")
-          : relative === ""
-            ? "."
-            : relative;
+      if (relative === undefined) {
+        return {
+          ok: false,
+          message: `Reservation path '${trimmed}' escapes root '${normalizedRoot}'.`,
+        };
+      }
+      normalizedEntry = relative === "" ? "." : relative;
     } else {
       const resolved = resolveWorkspaceFilePath(trimmed, normalizedRoot);
       const relative = toWorkspaceRelativePosixPath(normalizedRoot, resolved);

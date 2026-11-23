@@ -28,7 +28,7 @@ const BuildHintSchema = Schema.Struct({
 
 export const BuildHintToolkit = Toolkit.make(
   Tool.make("ec_build_hint", {
-    description: "Check live-thread/reservation overlap; `reserve`/`release`.",
+    description: "Check/reserve/release file overlap.",
     parameters: Schema.Struct({
       action: Schema.optionalKey(Schema.Literals(["check", "reserve", "release"])),
       path: Schema.optionalKey(
@@ -57,7 +57,7 @@ export const BuildHintToolkit = Toolkit.make(
     failure: OrchestratorMcpFailure,
     dependencies,
   })
-    .annotate(Tool.Title, "Build path conflict hint")
+    .annotate(Tool.Title, "Build hint")
     .annotate(Tool.Readonly, true)
     .annotate(Tool.Destructive, false)
     .annotate(Tool.Idempotent, true)

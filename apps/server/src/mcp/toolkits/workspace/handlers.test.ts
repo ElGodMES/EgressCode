@@ -214,6 +214,7 @@ const makeLayer = (input: {
           getThreadRecords: (id) =>
             Effect.succeed({
               thread: shells[id] ?? null,
+              runs: [],
               subagents: id === parentThreadId ? subagentsByParent : [],
               messages: [],
             } as never),
@@ -410,8 +411,9 @@ it.effect("ec_ws_map keeps ancestor directories when search can reach nested fil
         expect(hits).toBe(
           [
             "1/1 hits",
-            "visible/deep/marker.ts (typescript)",
-            "1:14| export const marker = true;",
+            "visible/deep/marker.ts",
+            "  [const marker L1-L1]",
+            "  1:14| export const marker = true;",
           ].join("\n"),
         );
       }).pipe(Effect.provide(layer));
@@ -441,8 +443,9 @@ it.effect("ec_ws_search returns indexed content hits when WorkspaceEntries succe
         expect(result).toBe(
           [
             "1/1 hits",
-            "apps/server/handlers.ts (typescript)",
-            "1:7| const MAX_WALK_ENTRIES = 20_000;",
+            "apps/server/handlers.ts",
+            "  [const MAX_WALK_ENTRIES L1-L1]",
+            "  1:7| const MAX_WALK_ENTRIES = 20_000;",
           ].join("\n"),
         );
       }).pipe(
@@ -497,8 +500,9 @@ it.effect(
           expect(result).toBe(
             [
               "1/1 hits",
-              "apps/server/handlers.ts (typescript)",
-              "1:7| const scopedMarker = 1;",
+              "apps/server/handlers.ts",
+              "  [const scopedMarker L1-L1]",
+              "  1:7| const scopedMarker = 1;",
             ].join("\n"),
           );
         }).pipe(
@@ -550,8 +554,9 @@ it.effect("ec_ws_search walks a directory when a truncated index has no in-scope
         expect(result).toBe(
           [
             "1/1 hits",
-            "apps/server/handlers.ts (typescript)",
-            "1:7| const starvedMarker = 1;",
+            "apps/server/handlers.ts",
+            "  [const starvedMarker L1-L1]",
+            "  1:7| const starvedMarker = 1;",
           ].join("\n"),
         );
       }).pipe(
@@ -603,9 +608,11 @@ it.effect(
           expect(result).toBe(
             [
               "2/2 hits",
-              "apps/server/handlers.ts (typescript)",
-              "1:7| const exactFileMarker = 1;",
-              "2:14| const café = exactFileMarker;",
+              "apps/server/handlers.ts",
+              "  [const exactFileMarker L1-L1]",
+              "  1:7| const exactFileMarker = 1;",
+              "  [const caf L2-L2]",
+              "  2:14| const café = exactFileMarker;",
             ].join("\n"),
           );
 
@@ -614,13 +621,15 @@ it.effect(
             yield* call("ec_ws_search", {
               query: "1;$",
               path: "apps/server/handlers.ts",
+              context_lines: 0,
             }),
           );
           expect(endAnchor).toBe(
             [
               "1/1 hits",
-              "apps/server/handlers.ts (typescript)",
-              "1:25| const exactFileMarker = 1;",
+              "apps/server/handlers.ts",
+              "  [const exactFileMarker L1-L1]",
+              "  1:25| const exactFileMarker = 1;",
             ].join("\n"),
           );
 
@@ -739,7 +748,7 @@ it.effect(
           // .ignore negation overrides .gitignore.
           expect(
             expectText(yield* call("ec_ws_search", { query: "needle", path: "important.log" })),
-          ).toBe(["1/1 hits", "important.log (text)", "1:1| needle"].join("\n"));
+          ).toBe(["1/1 hits", "important.log", "  1:1| needle"].join("\n"));
           expect(indexCalls).toBe(0);
 
           // Binary single file reports count incomplete (not exact 0).
@@ -750,12 +759,14 @@ it.effect(
 
           // Eligible oversized file (>512 KiB) delegates to WorkspaceEntries index.
           const oversizedHit = expectText(
-            yield* call("ec_ws_search", { query: "needle", path: "large.txt" }),
+            yield* call("ec_ws_search", {
+              query: "needle",
+              path: "large.txt",
+              context_lines: 0,
+            }),
           );
           expect(indexCalls).toBe(1);
-          expect(oversizedHit).toBe(
-            ["1/1 hits", "large.txt (text)", "2:1| needle here"].join("\n"),
-          );
+          expect(oversizedHit).toBe(["1/1 hits", "large.txt", "  2:1| needle here"].join("\n"));
         }).pipe(
           Effect.provide(
             makeLayer({
@@ -988,12 +999,14 @@ it.effect(
           expect(overlapping).toBe(
             [
               "2/2 hits",
-              "alpha.ts (typescript)",
-              "1- const one = 1;",
-              "2:7| const needle = 2;",
-              "3- const middle = 2.5;",
-              "4:7| const needleTwo = 3;",
-              "5- const five = 5;",
+              "alpha.ts",
+              "  [const needle L2-L2]",
+              "  1- const one = 1;",
+              "  2:7| const needle = 2;",
+              "  3- const middle = 2.5;",
+              "  [const needleTwo L4-L4]",
+              "  4:7| const needleTwo = 3;",
+              "  5- const five = 5;",
             ].join("\n"),
           );
 
@@ -1005,23 +1018,25 @@ it.effect(
               contextLines: 1,
             }),
           );
-          expect(camelContext).toContain("3- const middle = 2.5;");
+          expect(camelContext).toContain("  3- const middle = 2.5;");
 
-          const all = expectText(yield* call("ec_ws_search", { query: "needle" }));
+          const all = expectText(
+            yield* call("ec_ws_search", { query: "needle", limit: 50, context_lines: 0 }),
+          );
           const allLines = all.split("\n");
           // 60 in many.md + 2 in alpha.ts; ignored/ skipped by .gitignore.
           expect(allLines[0]).toBe("50/62 hits, truncated, next_cursor=50");
-          expect(all).toContain("alpha.ts (typescript)");
-          expect(all).toContain("many.md (markdown)");
+          expect(all).toContain("\nalpha.ts\n");
+          expect(all).toContain("\nmany.md\n");
           expect(all).not.toContain("ignored/skip.ts");
-          // Count actual match rows (`<line>:<col>| `).
-          const hitRows = allLines.filter((line) => /^\d+:\d+\| /.test(line));
+          // Count actual match rows (`  <line>:<col>| `).
+          const hitRows = allLines.filter((line) => /^  \d+:\d+\| /.test(line));
           expect(hitRows).toHaveLength(50);
 
-          const regex = expectText(yield* call("ec_ws_search", { query: "line 2$" }));
-          expect(regex).toBe(
-            ["1/1 hits", "many.md (markdown)", "2:11| needle on line 2"].join("\n"),
+          const regex = expectText(
+            yield* call("ec_ws_search", { query: "line 2$", context_lines: 0 }),
           );
+          expect(regex).toBe(["1/1 hits", "many.md", "  2:11| needle on line 2"].join("\n"));
 
           const literal = expectText(
             yield* call("ec_ws_search", {
@@ -1040,7 +1055,7 @@ it.effect("ec_ws_search accepts pattern, glob, and limit", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-search-alias-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-search-glob-" });
       yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
       yield* fs.writeFileString(
         path.join(workspaceRoot, "src", "carton_zpl.rs"),
@@ -1073,7 +1088,7 @@ it.effect("ec_ws_search accepts pattern, glob, and limit", () =>
           }),
         );
         expect(zpl).toBe(
-          ["2/2 hits", "src/carton_zpl.rs (rust)", "1:1| Pw label", "2:1| LL next"].join("\n"),
+          ["2/2 hits", "src/carton_zpl.rs", "  1:1| Pw label", "  2:1| LL next"].join("\n"),
         );
 
         const braced = expectText(
@@ -1085,16 +1100,16 @@ it.effect("ec_ws_search accepts pattern, glob, and limit", () =>
         expect(braced).toBe(
           [
             "2/2 hits",
-            "src/carton_print_confirm.rs (rust)",
-            "1:1| keep me",
-            "src/windows_printer.rs (rust)",
-            "1:1| keep me",
+            "src/carton_print_confirm.rs",
+            "  1:1| keep me",
+            "src/windows_printer.rs",
+            "  1:1| keep me",
           ].join("\n"),
         );
 
         const capped = expectText(yield* call("ec_ws_search", { query: "keep me", limit: 1 }));
         expect(capped.split("\n")[0]).toBe("1/3 hits, truncated, next_cursor=1");
-        expect(capped.split("\n").filter((line) => /^\d+:\d+\| /.test(line))).toHaveLength(1);
+        expect(capped.split("\n").filter((line) => /^  \d+:\d+\| /.test(line))).toHaveLength(1);
 
         for (const [glob, expectedFiles] of [
           ["*.ts", ["root.ts", "src/file.ts", "src/nested/file.ts"]],
@@ -1107,7 +1122,8 @@ it.effect("ec_ws_search accepts pattern, glob, and limit", () =>
           const result = expectText(yield* call("ec_ws_search", { query: "glob needle", glob }));
           const files = result
             .split("\n")
-            .flatMap((line) => /^(.+) \((?:typescript|tsx)\)$/.exec(line)?.[1] ?? []);
+            .slice(1)
+            .filter((line) => !line.startsWith("  "));
           expect(files.sort(), glob).toEqual(expectedFiles);
         }
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
@@ -1155,8 +1171,9 @@ it.effect(
           expect(directTarget).toBe(
             [
               "1/1 hits",
-              "zzz-late/target.ts (typescript)",
-              "1:33| export const useRootHitMarker = ROOT_HIT_MARKER + 1;",
+              "zzz-late/target.ts",
+              "  [const useRootHitMarker L1-L1]",
+              "  1:33| export const useRootHitMarker = ROOT_HIT_MARKER + 1;",
             ].join("\n"),
           );
 
@@ -1169,10 +1186,12 @@ it.effect(
           expect(rootHits).toBe(
             [
               "2/2 hits",
-              "early/first.ts (typescript)",
-              "1:14| export const ROOT_HIT_MARKER = 1;",
-              "zzz-late/target.ts (typescript)",
-              "1:33| export const useRootHitMarker = ROOT_HIT_MARKER + 1;",
+              "early/first.ts",
+              "  [const ROOT_HIT_MARKER L1-L1]",
+              "  1:14| export const ROOT_HIT_MARKER = 1;",
+              "zzz-late/target.ts",
+              "  [const useRootHitMarker L1-L1]",
+              "  1:33| export const useRootHitMarker = ROOT_HIT_MARKER + 1;",
             ].join("\n"),
           );
         }).pipe(
@@ -1245,10 +1264,12 @@ it.effect(
           expect(result).toBe(
             [
               "2/2 hits",
-              "apps/server/keep.gen.ts (typescript)",
-              "1:7| const subMarker = 2;",
-              "apps/server/live.ts (typescript)",
-              "1:7| const subMarker = 4;",
+              "apps/server/keep.gen.ts",
+              "  [const subMarker L1-L1]",
+              "  1:7| const subMarker = 2;",
+              "apps/server/live.ts",
+              "  [const subMarker L1-L1]",
+              "  1:7| const subMarker = 4;",
             ].join("\n"),
           );
         }).pipe(
@@ -1325,22 +1346,39 @@ it.effect(
         const extractMatchBodies = (text: string): string[] =>
           text
             .split("\n")
-            .filter((line) => /^\d+:\d+\| /.test(line))
-            .map((line) => line.replace(/^\d+:\d+\| /, ""));
+            .filter((line) => /^  \d+:\d+\| /.test(line))
+            .map((line) => line.replace(/^  \d+:\d+\| /, ""));
 
         yield* Effect.gen(function* () {
           const page1 = expectText(
-            yield* call("ec_ws_search", { query: "pageNeedle", literal: true }),
+            yield* call("ec_ws_search", {
+              query: "pageNeedle",
+              literal: true,
+              limit: 50,
+              context_lines: 0,
+            }),
           );
           expect(page1.split("\n")[0]).toBe("50/120 hits, truncated, next_cursor=50");
 
           const page2 = expectText(
-            yield* call("ec_ws_search", { query: "pageNeedle", literal: true, cursor: "50" }),
+            yield* call("ec_ws_search", {
+              query: "pageNeedle",
+              literal: true,
+              limit: 50,
+              context_lines: 0,
+              cursor: "50",
+            }),
           );
           expect(page2.split("\n")[0]).toBe("50/120 hits, offset=50, truncated, next_cursor=100");
 
           const page2ByOffset = expectText(
-            yield* call("ec_ws_search", { query: "pageNeedle", literal: true, offset: 50 }),
+            yield* call("ec_ws_search", {
+              query: "pageNeedle",
+              literal: true,
+              limit: 50,
+              context_lines: 0,
+              offset: 50,
+            }),
           );
           expect(page2ByOffset).toBe(page2);
 
@@ -1348,6 +1386,8 @@ it.effect(
             yield* call("ec_ws_search", {
               query: "pageNeedle",
               literal: true,
+              limit: 50,
+              context_lines: 0,
               offset: 50,
               cursor: "50",
             }),
@@ -1355,7 +1395,13 @@ it.effect(
           expect(page2MatchingBoth).toBe(page2);
 
           const page3 = expectText(
-            yield* call("ec_ws_search", { query: "pageNeedle", literal: true, cursor: "100" }),
+            yield* call("ec_ws_search", {
+              query: "pageNeedle",
+              literal: true,
+              limit: 50,
+              context_lines: 0,
+              cursor: "100",
+            }),
           );
           expect(page3.split("\n")[0]).toBe("20/120 hits, offset=100");
 
@@ -1920,15 +1966,15 @@ it.effect(
 
           const first = expectText(yield* call("ec_ws_read", { path: "big.txt" }));
           const firstLines = first.split("\n");
-          expect(firstLines[0]).toMatch(/^big\.txt L1-200\/300 \(text, \d+B, truncated\)$/);
+          expect(firstLines[0]).toMatch(/^big\.txt L1-120\/300 \(text, \d+B, truncated\)$/);
           expect(firstLines[1]).toBe("1| line 1");
-          expect(firstLines.at(-1)).toBe("200| line 200");
+          expect(firstLines.at(-1)).toBe("120| line 120");
 
           const ranged = expectText(
             yield* call("ec_ws_read", {
               path: "big.txt",
               start_line: 250,
-              max_lines: 500,
+              max_lines: 200,
             }),
           );
           expect(ranged.split("\n")[0]).toMatch(
@@ -1942,6 +1988,7 @@ it.effect(
               path: "big.txt",
               startLine: 10,
               endLine: 20,
+              force: true,
             }),
           );
           expect(camelCaseRanged.split("\n")[0]).toMatch(
@@ -1956,6 +2003,7 @@ it.effect(
               path: "big.txt",
               StartLine: 1,
               EndLine: 50,
+              force: true,
             }),
           );
           expect(pascalCaseRanged.split("\n")[0]).toMatch(
@@ -1972,6 +2020,7 @@ it.effect(
               max_lines: 3,
               maxLines: 8,
               MaxLines: 12,
+              force: true,
             }),
           );
           expect(precedence.split("\n")[0]).toMatch(
@@ -1983,6 +2032,7 @@ it.effect(
               path: "big.txt",
               start_line: 20,
               end_line: 10,
+              force: true,
             }),
           );
           expect(reversed.split("\n")[0]).toMatch(
@@ -2095,15 +2145,17 @@ it.effect(
           expect(String((outputCapExceeded as { message: string }).message)).toContain("reads[0]");
           expect(String((outputCapExceeded as { message: string }).message)).toContain("65536");
 
-          // Reject empty reads, >8 slices, neither form, mixed form, and escape inside batch.
+          // Reject empty reads, >6 slices, neither form, mixed form, and escape inside batch.
           expect(yield* call("ec_ws_read", { reads: [] })).toMatchObject({
             code: "invalid_request",
           });
-          expect(
-            yield* call("ec_ws_read", {
-              reads: Array.from({ length: 9 }, () => ({ path: "src/a.ts", max_lines: 1 })),
-            }),
-          ).toMatchObject({ code: "invalid_request" });
+          const tooManySlices = yield* call("ec_ws_read", {
+            reads: Array.from({ length: 7 }, () => ({ path: "src/a.ts", max_lines: 1 })),
+          });
+          expect(AiError.isAiError(tooManySlices)).toBe(true);
+          if (AiError.isAiError(tooManySlices)) {
+            expect(tooManySlices.reason._tag).toBe("ToolParameterValidationError");
+          }
           expect(yield* call("ec_ws_read", {})).toMatchObject({ code: "invalid_request" });
           expect(
             yield* call("ec_ws_read", {
@@ -2538,9 +2590,7 @@ it.effect("optional absolute workspace root selects allowed extra folders", () =
             query: "extra marker",
           }),
         );
-        expect(extraSearch).toBe(
-          ["1/1 hits", "extra-only.txt (text)", "1:1| extra marker"].join("\n"),
-        );
+        expect(extraSearch).toBe(["1/1 hits", "extra-only.txt", "  1:1| extra marker"].join("\n"));
 
         const extraRead = expectText(
           yield* call("ec_ws_read", { root: realExtra, path: "extra-only.txt" }),
@@ -2830,14 +2880,6 @@ it.effect("ec_ws_replace rejects missing, ambiguous and out-of-range matches wit
           new: "x",
         });
         expect(pastEnd).toMatchObject({ code: "invalid_request" });
-
-        const newlineInNew = yield* call("ec_ws_replace", {
-          path: "file.txt",
-          line: 1,
-          old: "alpha",
-          new: "a\nb",
-        });
-        expect(newlineInNew).toMatchObject({ code: "invalid_request" });
 
         // A rejected call leaves the file bytes alone.
         expect(yield* fs.readFile(target)).toEqual(bytesBefore);
@@ -3310,6 +3352,653 @@ it.effect("ec_ws_replace serializes concurrent edits to different lines of one f
       }).pipe(Effect.provide(layer));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_replace fails closed with file-changed when a concurrent write mutates the file before CAS recheck",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-cas-" });
+        const target = path.join(workspaceRoot, "cas.ts");
+        yield* fs.writeFileString(target, "first = 1;\nsecond = 2;\n");
+
+        const concurrentWithLine = "concurrent-with-line = 99;\nsecond = 2;\n";
+        yield* Effect.gen(function* () {
+          const withLine = yield* call("ec_ws_replace", {
+            path: "cas.ts",
+            line: 1,
+            old: "first",
+            new: "one",
+          });
+          expect(withLine).toMatchObject({ code: "invalid_request" });
+          const withLineMessage = (withLine as { message: string }).message;
+          expect(withLineMessage).toContain(
+            "The file changed while the edit was being prepared; retry.",
+          );
+          expect(withLineMessage).toContain("Re-read line 1 with ec_ws_read before retrying.");
+          expect(yield* fs.readFileString(target)).toBe(concurrentWithLine);
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              mutationGate: fs.writeFileString(target, concurrentWithLine).pipe(Effect.orDie),
+            }),
+          ),
+        );
+
+        const concurrentWithoutLine = "concurrent-without-line = 100;\nsecond = 2;\n";
+        yield* Effect.gen(function* () {
+          const withoutLine = yield* call("ec_ws_replace", {
+            path: "cas.ts",
+            old: "second",
+            new: "two",
+          });
+          expect(withoutLine).toMatchObject({ code: "invalid_request" });
+          const withoutLineMessage = (withoutLine as { message: string }).message;
+          expect(withoutLineMessage).toContain(
+            "The file changed while the edit was being prepared; retry.",
+          );
+          expect(withoutLineMessage).toContain(
+            "Re-read target lines with ec_ws_read and supply `line` or more context before retrying.",
+          );
+          expect(yield* fs.readFileString(target)).toBe(concurrentWithoutLine);
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              mutationGate: fs.writeFileString(target, concurrentWithoutLine).pipe(Effect.orDie),
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_ws_replace rejects files exceeding the 32 MiB size limit before reading", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-size-" });
+      const oversizedPath = path.join(workspaceRoot, "oversized.txt");
+      yield* fs.writeFileString(oversizedPath, "header\n");
+      yield* Effect.promise(() => NodeFS.promises.truncate(oversizedPath, 32 * 1024 * 1024 + 1));
+
+      yield* Effect.gen(function* () {
+        const rejected = yield* call("ec_ws_replace", {
+          path: "oversized.txt",
+          line: 1,
+          old: "header",
+          new: "updated",
+        });
+        expect(rejected).toMatchObject({ code: "invalid_request" });
+        expect((rejected as { message: string }).message).toContain(
+          "exceeds the 33554432 byte replace limit",
+        );
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_replace supports multi-line replacements preserving, adding, deleting lines and capping previews",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-ml-" });
+        const target = path.join(workspaceRoot, "multi.ts");
+        yield* fs.writeFileString(target, "line1\nline2\nline3\nline4\n");
+
+        yield* Effect.gen(function* () {
+          // Preserve line count.
+          const sameCount = expectText(
+            yield* call("ec_ws_replace", {
+              path: "multi.ts",
+              line: 2,
+              old: "line2\nline3",
+              new: "two\nthree",
+            }),
+          );
+          expect(sameCount).toBe(
+            [
+              "OK multi.ts (1 replacement, L2-3, +2 -2)",
+              "- line2",
+              "- line3",
+              "+ two",
+              "+ three",
+            ].join("\n"),
+          );
+          expect(yield* fs.readFileString(target)).toBe("line1\ntwo\nthree\nline4\n");
+
+          // Unchanged multi-line reports full matched span.
+          const unchanged = expectText(
+            yield* call("ec_ws_replace", {
+              path: "multi.ts",
+              line: 2,
+              old: "two\nthree",
+              new: "two\nthree",
+            }),
+          );
+          expect(unchanged).toBe("OK multi.ts (0 replacements, L2-3, +0 -0, unchanged)");
+
+          // Add lines (new has more lines than old).
+          const added = expectText(
+            yield* call("ec_ws_replace", {
+              path: "multi.ts",
+              line: 2,
+              old: "two\nthree",
+              new: "2a\n2b\n3a\n3b",
+            }),
+          );
+          expect(added).toBe(
+            [
+              "OK multi.ts (1 replacement, L2-3, +4 -2)",
+              "- two",
+              "- three",
+              "+ 2a",
+              "+ 2b",
+              "+ 3a",
+              "+ 3b",
+            ].join("\n"),
+          );
+          expect(yield* fs.readFileString(target)).toBe("line1\n2a\n2b\n3a\n3b\nline4\n");
+
+          // Remove lines (new has fewer lines than old).
+          const shrunk = expectText(
+            yield* call("ec_ws_replace", {
+              path: "multi.ts",
+              line: 2,
+              old: "2a\n2b\n3a",
+              new: "merged",
+            }),
+          );
+          expect(shrunk).toBe(
+            ["OK multi.ts (1 replacement, L2-4, +1 -3)", "- 2a", "- 2b", "- 3a", "+ merged"].join(
+              "\n",
+            ),
+          );
+          expect(yield* fs.readFileString(target)).toBe("line1\nmerged\n3b\nline4\n");
+
+          // Whole-line deletion (old consumes trailing newline, new is empty).
+          const deleted = expectText(
+            yield* call("ec_ws_replace", {
+              path: "multi.ts",
+              line: 2,
+              old: "merged\n3b\n",
+              new: "",
+            }),
+          );
+          expect(deleted).toBe(
+            ["OK multi.ts (1 replacement, L2-3, +0 -2)", "- merged", "- 3b"].join("\n"),
+          );
+          expect(yield* fs.readFileString(target)).toBe("line1\nline4\n");
+
+          // Join two lines by removing a line break.
+          const joined = expectText(
+            yield* call("ec_ws_replace", {
+              path: "multi.ts",
+              line: 1,
+              old: "line1\n",
+              new: "line1 ",
+            }),
+          );
+          expect(joined).toBe(
+            [
+              "OK multi.ts (1 replacement, L1-2, +1 -2)",
+              "- line1",
+              "- line4",
+              "+ line1 line4",
+            ].join("\n"),
+          );
+          expect(yield* fs.readFileString(target)).toBe("line1 line4\n");
+
+          // Preview capping when replacement adds more than 12 lines.
+          const sixteenLines = Array.from({ length: 16 }, (_, idx) => `item-${idx + 1}`).join("\n");
+          const capped = expectText(
+            yield* call("ec_ws_replace", {
+              path: "multi.ts",
+              line: 1,
+              old: "line1 line4",
+              new: sixteenLines,
+            }),
+          );
+          expect(capped).toBe(
+            [
+              "OK multi.ts (1 replacement, L1-1, +16 -1)",
+              "- line1 line4",
+              "+ item-1",
+              "+ item-2",
+              "+ item-3",
+              "+ item-4",
+              "+ item-5",
+              "+ item-6",
+              "  ... (4 lines omitted)",
+              "+ item-11",
+              "+ item-12",
+              "+ item-13",
+              "+ item-14",
+              "+ item-15",
+              "+ item-16",
+            ].join("\n"),
+          );
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_replace normalizes and preserves CRLF, LF, mixed EOLs, bare CR, trailing newlines and BOM",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-eol-" });
+
+        const crlfPath = path.join(workspaceRoot, "win.txt");
+        yield* fs.writeFile(crlfPath, Buffer.from("one\r\ntwo\r\nthree\r\n", "utf8"));
+
+        const lfPath = path.join(workspaceRoot, "unix.txt");
+        yield* fs.writeFile(lfPath, Buffer.from("one\ntwo\nthree\n", "utf8"));
+
+        const mixedCrlfPath = path.join(workspaceRoot, "mixed-crlf.txt");
+        yield* fs.writeFile(mixedCrlfPath, Buffer.from("keep-lf\na\r\nb\r\ntail-crlf\r\n", "utf8"));
+
+        const mixedLfPath = path.join(workspaceRoot, "mixed-lf.txt");
+        yield* fs.writeFile(mixedLfPath, Buffer.from("keep-crlf\r\na\nb\ntail-lf\n", "utf8"));
+
+        const tiePath = path.join(workspaceRoot, "mixed-tie.txt");
+        yield* fs.writeFile(tiePath, Buffer.from("first\r\nsecond\n", "utf8"));
+
+        const singleNoEolPath = path.join(workspaceRoot, "single.txt");
+        yield* fs.writeFile(singleNoEolPath, Buffer.from("solo", "utf8"));
+
+        const bareCrPath = path.join(workspaceRoot, "bare-cr.txt");
+        yield* fs.writeFile(bareCrPath, Buffer.from("alpha\rbeta\rgamma\r", "utf8"));
+
+        const eofNoNlPath = path.join(workspaceRoot, "eof-nonl.txt");
+        yield* fs.writeFile(eofNoNlPath, Buffer.from("head\nmid\ntail", "utf8"));
+
+        const bomMlPath = path.join(workspaceRoot, "bom-ml.txt");
+        yield* fs.writeFile(
+          bomMlPath,
+          Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("top\r\nmid\r\nend\r\n")]),
+        );
+
+        yield* Effect.gen(function* () {
+          // Windows CRLF file edited with LF old/new preserves CRLF across entire file.
+          const crlfRes = expectText(
+            yield* call("ec_ws_replace", {
+              path: "win.txt",
+              line: 2,
+              old: "two\nthree",
+              new: "2\n2.5\n3",
+            }),
+          );
+          expect(crlfRes).toContain("OK win.txt (1 replacement, L2-3, +3 -2)");
+          expect(Buffer.from(yield* fs.readFile(crlfPath))).toEqual(
+            Buffer.from("one\r\n2\r\n2.5\r\n3\r\n", "utf8"),
+          );
+
+          // Trailing newline at EOF is preserved when old consumes EOF newline and new omits it.
+          expectText(
+            yield* call("ec_ws_replace", {
+              path: "win.txt",
+              line: 4,
+              old: "3\n",
+              new: "final",
+            }),
+          );
+          expect(Buffer.from(yield* fs.readFile(crlfPath))).toEqual(
+            Buffer.from("one\r\n2\r\n2.5\r\nfinal\r\n", "utf8"),
+          );
+
+          // Unix LF file edited with CRLF old/new preserves LF across entire file.
+          const lfRes = expectText(
+            yield* call("ec_ws_replace", {
+              path: "unix.txt",
+              line: 1,
+              old: "one\r\ntwo",
+              new: "1\r\n1.5\r\n2",
+            }),
+          );
+          expect(lfRes).toContain("OK unix.txt (1 replacement, L1-2, +3 -2)");
+          expect(Buffer.from(yield* fs.readFile(lfPath))).toEqual(
+            Buffer.from("1\n1.5\n2\nthree\n", "utf8"),
+          );
+
+          // Mixed-EOL dominant CRLF uses CRLF for replacement without churning untouched LF line.
+          expectText(
+            yield* call("ec_ws_replace", {
+              path: "mixed-crlf.txt",
+              line: 2,
+              old: "a\nb",
+              new: "x\ny",
+            }),
+          );
+          expect(Buffer.from(yield* fs.readFile(mixedCrlfPath))).toEqual(
+            Buffer.from("keep-lf\nx\r\ny\r\ntail-crlf\r\n", "utf8"),
+          );
+
+          // Mixed-EOL dominant LF uses LF for replacement without churning untouched CRLF line.
+          expectText(
+            yield* call("ec_ws_replace", {
+              path: "mixed-lf.txt",
+              line: 2,
+              old: "a\r\nb",
+              new: "x\r\ny",
+            }),
+          );
+          expect(Buffer.from(yield* fs.readFile(mixedLfPath))).toEqual(
+            Buffer.from("keep-crlf\r\nx\ny\ntail-lf\n", "utf8"),
+          );
+
+          // Mixed-EOL tie defaults to LF without churning untouched CRLF.
+          expectText(
+            yield* call("ec_ws_replace", {
+              path: "mixed-tie.txt",
+              line: 2,
+              old: "second",
+              new: "2a\r\n2b",
+            }),
+          );
+          expect(Buffer.from(yield* fs.readFile(tiePath))).toEqual(
+            Buffer.from("first\r\n2a\n2b\n", "utf8"),
+          );
+
+          // Single-line file with no newlines defaults to LF and keeps no trailing newline.
+          expectText(
+            yield* call("ec_ws_replace", {
+              path: "single.txt",
+              line: 1,
+              old: "solo",
+              new: "part1\r\npart2",
+            }),
+          );
+          expect(Buffer.from(yield* fs.readFile(singleNoEolPath))).toEqual(
+            Buffer.from("part1\npart2", "utf8"),
+          );
+
+          // Bare CR normalization in file, old, and new.
+          expectText(
+            yield* call("ec_ws_replace", {
+              path: "bare-cr.txt",
+              line: 1,
+              old: "alpha\rbeta",
+              new: "A\rB",
+            }),
+          );
+          expect(Buffer.from(yield* fs.readFile(bareCrPath))).toEqual(
+            Buffer.from("A\nB\rgamma\r", "utf8"),
+          );
+
+          // Absence of trailing newline preserved on multi-line edit at EOF.
+          expectText(
+            yield* call("ec_ws_replace", {
+              path: "eof-nonl.txt",
+              line: 2,
+              old: "mid\ntail",
+              new: "m2\nt2",
+            }),
+          );
+          expect(Buffer.from(yield* fs.readFile(eofNoNlPath))).toEqual(
+            Buffer.from("head\nm2\nt2", "utf8"),
+          );
+
+          // UTF-8 BOM preserved on multi-line edit starting at line 1 with CRLF.
+          const bomRes = expectText(
+            yield* call("ec_ws_replace", {
+              path: "bom-ml.txt",
+              line: 1,
+              old: "top\nmid",
+              new: "TOP\nMID\nEXTRA",
+            }),
+          );
+          expect(bomRes).toContain("OK bom-ml.txt (1 replacement, L1-2, +3 -2)");
+          const bomOut = Buffer.from(yield* fs.readFile(bomMlPath));
+          expect(Array.from(bomOut.subarray(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
+          expect(bomOut.subarray(3).toString("utf8")).toBe("TOP\r\nMID\r\nEXTRA\r\nend\r\n");
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_replace anchors exact line, drifts within +-5 lines, and fails closed with actual lines",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-drift-" });
+
+        // Exact line wins over identical blocks nearby or elsewhere in the file.
+        const dupPath = path.join(workspaceRoot, "dup.txt");
+        yield* fs.writeFileString(dupPath, "dup-a\ndup-b\nmid\ndup-a\ndup-b\nfoot\n");
+
+        // Ambiguous on exact line must fail immediately without drifting to a unique line nearby.
+        const ambigExactPath = path.join(workspaceRoot, "ambig-exact.txt");
+        yield* fs.writeFileString(ambigExactPath, "tok\ntok tok\nother\n");
+
+        // Drift window test file (12 lines).
+        const driftPath = path.join(workspaceRoot, "drift.txt");
+        const driftInitial =
+          [
+            "alpha",
+            "l2",
+            "l3",
+            "l4",
+            "l5",
+            "unique-mid-1",
+            "unique-mid-2",
+            "l8",
+            "l9",
+            "l10",
+            "repeat-near",
+            "repeat-near",
+          ].join("\n") + "\n";
+        yield* fs.writeFileString(driftPath, driftInitial);
+
+        yield* Effect.gen(function* () {
+          // Exact multi-line match at line 4 wins even though identical block exists at line 1 (within -5).
+          const exactWin = expectText(
+            yield* call("ec_ws_replace", {
+              path: "dup.txt",
+              line: 4,
+              old: "dup-a\ndup-b",
+              new: "patched-a\npatched-b",
+            }),
+          );
+          expect(exactWin).toContain("OK dup.txt (1 replacement, L4-5, +2 -2)");
+          expect(yield* fs.readFileString(dupPath)).toBe(
+            "dup-a\ndup-b\nmid\npatched-a\npatched-b\nfoot\n",
+          );
+
+          // Ambiguous on exact line 2 fails closed immediately without drifting to line 1.
+          const ambigExactBefore = yield* fs.readFile(ambigExactPath);
+          const ambigExact = yield* call("ec_ws_replace", {
+            path: "ambig-exact.txt",
+            line: 2,
+            old: "tok",
+            new: "x",
+          });
+          expect(ambigExact).toMatchObject({ code: "invalid_request" });
+          expect(String((ambigExact as { message: string }).message)).toContain("2| tok tok");
+          expect(yield* fs.readFile(ambigExactPath)).toEqual(ambigExactBefore);
+
+          // Outside +-5 window fails closed (alpha is on line 1, asked line 10 -> 9 lines away)
+          // and returns actual lines around line 10.
+          const driftBefore = yield* fs.readFile(driftPath);
+          const tooFar = yield* call("ec_ws_replace", {
+            path: "drift.txt",
+            line: 10,
+            old: "alpha",
+            new: "ALPHA",
+          });
+          expect(tooFar).toMatchObject({ code: "invalid_request" });
+          const tooFarMsg = String((tooFar as { message: string }).message);
+          expect(tooFarMsg).toContain("10| l10");
+          expect(tooFarMsg).toContain("Re-read line 10");
+
+          // Just outside +-5 boundary (line 7 -> window L2-12, alpha is on line 1) fails closed.
+          const boundaryMiss = yield* call("ec_ws_replace", {
+            path: "drift.txt",
+            line: 7,
+            old: "alpha",
+            new: "ALPHA",
+          });
+          expect(boundaryMiss).toMatchObject({ code: "invalid_request" });
+          expect(String((boundaryMiss as { message: string }).message)).toContain(
+            "7| unique-mid-2",
+          );
+
+          // Ambiguous inside +-5 window (asked line 9, repeat-near on lines 11 and 12) fails closed
+          // and returns actual lines around line 9.
+          const windowAmbig = yield* call("ec_ws_replace", {
+            path: "drift.txt",
+            line: 9,
+            old: "repeat-near",
+            new: "fixed",
+          });
+          expect(windowAmbig).toMatchObject({ code: "invalid_request" });
+          const windowAmbigMsg = String((windowAmbig as { message: string }).message);
+          expect(windowAmbigMsg).toContain("11| repeat-near");
+          expect(windowAmbigMsg).toContain("12| repeat-near");
+
+          // line > lineCount fails closed as line-past-end even when old is unique.
+          const pastEnd = yield* call("ec_ws_replace", {
+            path: "drift.txt",
+            line: 13,
+            old: "alpha",
+            new: "ALPHA",
+          });
+          expect(pastEnd).toMatchObject({ code: "invalid_request" });
+          expect(yield* fs.readFile(driftPath)).toEqual(driftBefore);
+
+          // Unique drift at exact +5 boundary (asked line 6, alpha is on line 1 -> -5 offset).
+          const driftBack = expectText(
+            yield* call("ec_ws_replace", {
+              path: "drift.txt",
+              line: 6,
+              old: "alpha",
+              new: "ALPHA",
+            }),
+          );
+          expect(driftBack).toBe("OK drift.txt (1 replacement, L1-1, +1 -1)\n- alpha\n+ ALPHA");
+
+          // Unique multi-line drift at exact +5 forward boundary (asked line 1, match starts at line 6).
+          const driftForward = expectText(
+            yield* call("ec_ws_replace", {
+              path: "drift.txt",
+              line: 1,
+              old: "unique-mid-1\nunique-mid-2",
+              new: "MID-1\nMID-2",
+            }),
+          );
+          expect(driftForward).toBe(
+            [
+              "OK drift.txt (1 replacement, L6-7, +2 -2)",
+              "- unique-mid-1",
+              "- unique-mid-2",
+              "+ MID-1",
+              "+ MID-2",
+            ].join("\n"),
+          );
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_replace supports omitted line for unique matches and fails closed on missing or ambiguous",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-ws-replace-noline-",
+        });
+        const target = path.join(workspaceRoot, "noline.ts");
+        yield* fs.writeFileString(
+          target,
+          "const a = 1;\nconst dup = 0;\nfunction run() {\n  return 42;\n}\nconst dup = 0;\n",
+        );
+
+        yield* Effect.gen(function* () {
+          // Unique multi-line match without line reports actual matched span.
+          const matched = expectText(
+            yield* call("ec_ws_replace", {
+              path: "noline.ts",
+              old: "function run() {\n  return 42;\n}",
+              new: "function run() {\n  return 99;\n}",
+            }),
+          );
+          expect(matched).toBe(
+            [
+              "OK noline.ts (1 replacement, L3-5, +3 -3)",
+              "- function run() {",
+              "-   return 42;",
+              "- }",
+              "+ function run() {",
+              "+   return 99;",
+              "+ }",
+            ].join("\n"),
+          );
+
+          const bytesAfterMatch = yield* fs.readFile(target);
+
+          // 0 matches without line fails closed and asks for line or more context.
+          const missing = yield* call("ec_ws_replace", {
+            path: "noline.ts",
+            old: "does-not-exist",
+            new: "x",
+          });
+          expect(missing).toMatchObject({ code: "invalid_request" });
+          expect(String((missing as { message: string }).message)).toContain("line");
+
+          // >1 matches without line fails closed without writing and asks for line or more context.
+          const ambiguous = yield* call("ec_ws_replace", {
+            path: "noline.ts",
+            old: "const dup = 0;",
+            new: "const dup = 1;",
+          });
+          expect(ambiguous).toMatchObject({ code: "invalid_request" });
+          expect(String((ambiguous as { message: string }).message)).toContain("line");
+
+          // Path confinement still applies when line is omitted.
+          const escape = yield* call("ec_ws_replace", {
+            path: "../outside.txt",
+            old: "a",
+            new: "b",
+          });
+          expect(escape).toMatchObject({ code: "invalid_request" });
+
+          // Character limits still apply when line is omitted with multi-line payload.
+          const overOld = yield* call("ec_ws_replace", {
+            path: "noline.ts",
+            old: `${"a\n".repeat(4_001)}`,
+            new: "ok",
+          });
+          expect(AiError.isAiError(overOld)).toBe(true);
+          const overNew = yield* call("ec_ws_replace", {
+            path: "noline.ts",
+            old: "const a = 1;",
+            new: `${"b\n".repeat(8_001)}`,
+          });
+          expect(AiError.isAiError(overNew)).toBe(true);
+
+          expect(yield* fs.readFile(target)).toEqual(bytesAfterMatch);
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -3887,7 +4576,9 @@ it.effect(
           }),
         ]) {
           yield* Effect.gen(function* () {
-            const uncappedSingle = expectText(yield* call("ec_ws_read", { path: "src/large.ts" }));
+            const uncappedSingle = expectText(
+              yield* call("ec_ws_read", { path: "src/large.ts", max_lines: 200 }),
+            );
             expect(Buffer.byteLength(uncappedSingle, "utf8")).toBeGreaterThan(ACP_INLINE_CAP_BYTES);
             expect(uncappedSingle.split("\n")[0]).toMatch(/^src\/large\.ts L1-200\/200 /);
             expect(uncappedSingle).not.toContain("next_start_line=");
@@ -3960,8 +4651,8 @@ it.effect(
         const extractHitBodies = (text: string): string[] =>
           text
             .split("\n")
-            .filter((line) => /^\d+:\d+\| /.test(line))
-            .map((line) => line.replace(/^\d+:\d+\| /, ""));
+            .filter((line) => /^  \d+:\d+\| /.test(line))
+            .map((line) => line.replace(/^  \d+:\d+\| /, ""));
 
         for (const searchLayer of [
           // Directory walk path (antigravity)
@@ -4030,18 +4721,32 @@ it.effect(
           }).pipe(Effect.provide(searchLayer));
         }
 
-        // Non-ACP caller receives all 45 hits (>10 KiB) in one uncapped page.
+        // Non-ACP callers also respect the universal 9,000-byte anti-spill cap and paginate cleanly.
         yield* Effect.gen(function* () {
-          const uncapped = expectText(
-            yield* call("ec_ws_search", {
-              query: "inlineNeedle",
-              literal: true,
-              context_lines: 1,
-            }),
-          );
-          expect(Buffer.byteLength(uncapped, "utf8")).toBeGreaterThan(ACP_INLINE_CAP_BYTES);
-          expect(uncapped.split("\n")[0]).toBe("45/45 hits");
-          expect(extractHitBodies(uncapped)).toHaveLength(45);
+          const seen: string[] = [];
+          let cursor: string | undefined;
+          let pages = 0;
+          do {
+            pages += 1;
+            const page = expectText(
+              yield* call("ec_ws_search", {
+                query: "inlineNeedle",
+                literal: true,
+                limit: 50,
+                context_lines: 1,
+                ...(cursor === undefined ? {} : { cursor }),
+              }),
+            );
+            expect(Buffer.byteLength(page, "utf8")).toBeLessThanOrEqual(9_000);
+            seen.push(...extractHitBodies(page));
+            const header = page.split("\n")[0]!;
+            const cursorMatch = /next_cursor=(\d+)/.exec(header);
+            cursor = cursorMatch === null ? undefined : cursorMatch[1]!;
+          } while (cursor !== undefined);
+
+          expect(pages).toBeGreaterThan(1);
+          expect(seen).toHaveLength(45);
+          expect(new Set(seen).size).toBe(45);
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -5242,6 +5947,578 @@ it.effect(
             uncAliasRoot,
           );
         }).pipe(Effect.provide(uncLayer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_read enforces 120-line default, 200-line slice cap, 6-slice batch limit, and 600-line batch ceiling",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-read-limits-" });
+        for (const name of ["f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt", "f6.txt"]) {
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, name),
+            Array.from({ length: 260 }, (_, i) => `${name}:line ${i + 1}`).join("\n") + "\n",
+          );
+        }
+
+        yield* Effect.gen(function* () {
+          // Default read returns 120 lines.
+          const def = expectText(yield* call("ec_ws_read", { path: "f1.txt" }));
+          const defLines = def.split("\n");
+          expect(defLines[0]).toMatch(/^f1\.txt L1-120\/260 \(text, \d+B, truncated\)$/);
+          expect(defLines).toHaveLength(121);
+          expect(defLines.at(-1)).toBe("120| f1.txt:line 120");
+
+          // end_line > 200 lines from start_line clamps to 200 lines.
+          const endClamped = expectText(
+            yield* call("ec_ws_read", { path: "f2.txt", start_line: 10, end_line: 260 }),
+          );
+          expect(endClamped.split("\n")[0]).toMatch(
+            /^f2\.txt L10-209\/260 \(text, \d+B, truncated\)$/,
+          );
+          expect(endClamped.split("\n")).toHaveLength(201);
+
+          // max_lines > 200 rejected by schema validation.
+          const overMaxLines = yield* call("ec_ws_read", { path: "f2.txt", max_lines: 201 });
+          expect(AiError.isAiError(overMaxLines)).toBe(true);
+
+          // 7 slices rejected; 6 slices accepted.
+          const overSlices = yield* call("ec_ws_read", {
+            reads: Array.from({ length: 7 }, () => ({ path: "f1.txt", max_lines: 1 })),
+          });
+          expect(AiError.isAiError(overSlices)).toBe(true);
+
+          // Combined 600-line ceiling across 5 slices: 200 + 200 + 150 + clamped(50) + omitted(0).
+          const cappedBatch = expectText(
+            yield* call("ec_ws_read", {
+              reads: [
+                { path: "f1.txt", start_line: 1, max_lines: 200, force: true },
+                { path: "f2.txt", start_line: 1, max_lines: 200, force: true },
+                { path: "f3.txt", start_line: 1, max_lines: 150 },
+                { path: "f4.txt", start_line: 10, max_lines: 100 },
+                { path: "f5.txt", start_line: 25, max_lines: 40 },
+              ],
+            }),
+          );
+          const blocks = cappedBatch.split("\n\n");
+          expect(blocks).toHaveLength(5);
+          expect(blocks[0]!.split("\n")[0]).toMatch(/^f1\.txt L1-200\/260 /);
+          expect(blocks[1]!.split("\n")[0]).toMatch(/^f2\.txt L1-200\/260 /);
+          expect(blocks[2]!.split("\n")[0]).toMatch(/^f3\.txt L1-150\/260 /);
+          // 4th slice clamped to remaining 50 lines (L10-59) with batch_line_cap + next_start_line=60.
+          const block4Lines = blocks[3]!.split("\n");
+          expect(block4Lines[0]).toMatch(
+            /^f4\.txt L10-59\/260 \(text, \d+B, truncated, batch_line_cap, next_start_line=60\)$/,
+          );
+          expect(block4Lines).toHaveLength(51);
+          // 5th slice omitted with 0 lines, batch_line_cap, next_start_line=25.
+          expect(blocks[4]).toMatch(
+            /^f5\.txt L25-24\/260 \(text, \d+B, truncated, batch_line_cap, next_start_line=25\)$/,
+          );
+          // Omitted slice f5.txt was NOT falsely marked as read in run state.
+          const followUp = expectText(
+            yield* call("ec_ws_read", { path: "f5.txt", start_line: 25, max_lines: 5 }),
+          );
+          expect(followUp).not.toContain("already read earlier");
+          expect(followUp).toContain("25| f5.txt:line 25");
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_read supports symbol targeting, mixed batches, oversized symbol truncation, and unknown symbol hints",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-read-symbol-" });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "service.ts"),
+          [
+            'import { helperUtil } from "./helper.ts";',
+            'export { reexportedOp } from "./ops.ts";',
+            "",
+            "// leading note",
+            "export function computeTotal(a: number, b: number): number {",
+            "  return helperUtil(a) + b;",
+            "}",
+            "// trailing note",
+            "",
+            "export class OrderService {",
+            "  process(id: string) {",
+            "    return computeTotal(id.length, 1);",
+            "  }",
+            "}",
+          ].join("\n") + "\n",
+        );
+        const bigBody = Array.from({ length: 230 }, (_, i) => `  const step${i} = ${i};`).join(
+          "\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "hugeFn.ts"),
+          `export function megaProcessor() {\n${bigBody}\n  return step0;\n}\n`,
+        );
+        yield* fs.writeFileString(path.join(workspaceRoot, "notes.txt"), "plain text\nline 2\n");
+
+        yield* Effect.gen(function* () {
+          // Single symbol read with context_lines.
+          const fnRead = expectText(
+            yield* call("ec_ws_read", {
+              path: "service.ts",
+              symbol: "computeTotal",
+              context_lines: 1,
+            }),
+          );
+          const fnLines = fnRead.split("\n");
+          expect(fnLines[0]).toMatch(
+            /^service\.ts \[fn computeTotal L5-L7\] L4-8\/14 \(typescript, \d+B, truncated\)$/,
+          );
+          expect(fnLines[1]).toBe("4| // leading note");
+          expect(fnLines[2]).toBe(
+            "5| export function computeTotal(a: number, b: number): number {",
+          );
+          expect(fnLines.at(-1)).toBe("8| // trailing note");
+
+          // Mixed batch: line range + symbol-targeted slice in one reads call.
+          const mixed = expectText(
+            yield* call("ec_ws_read", {
+              reads: [
+                { path: "service.ts", start_line: 1, end_line: 2 },
+                { path: "service.ts", symbol: "OrderService.process" },
+              ],
+            }),
+          );
+          expect(mixed).toContain("service.ts L1-2/14");
+          expect(mixed).toContain("service.ts [method OrderService.process L11-L13] L11-13/14");
+          expect(mixed).toContain("12|     return computeTotal(id.length, 1);");
+
+          // Oversized symbol (>200 lines) truncates at 200 with symbol_truncated + next_start_line=201.
+          const oversized = expectText(
+            yield* call("ec_ws_read", { path: "hugeFn.ts", symbol: "megaProcessor" }),
+          );
+          const oversizedLines = oversized.split("\n");
+          expect(oversizedLines[0]).toMatch(
+            /^hugeFn\.ts \[fn megaProcessor L1-L233\] L1-200\/233 \(typescript, \d+B, truncated, symbol_truncated, next_start_line=201\)$/,
+          );
+          expect(oversizedLines).toHaveLength(201);
+
+          // Combining symbol with start_line or end_line fails cleanly.
+          expect(
+            yield* call("ec_ws_read", {
+              path: "service.ts",
+              symbol: "computeTotal",
+              start_line: 1,
+            }),
+          ).toMatchObject({ code: "invalid_request" });
+          expect(
+            yield* call("ec_ws_read", { path: "service.ts", symbol: "computeTotal", end_line: 10 }),
+          ).toMatchObject({ code: "invalid_request" });
+
+          // Unsupported file extension fails with actionable message.
+          const unsupported = yield* call("ec_ws_read", { path: "notes.txt", symbol: "anything" });
+          expect(unsupported).toMatchObject({ code: "invalid_request" });
+          expect(String((unsupported as { message: string }).message)).toContain("start_line");
+
+          // Unknown symbol lists closest symbols and imported/re-exported source module hints.
+          const importedMiss = yield* call("ec_ws_read", {
+            path: "service.ts",
+            symbol: "helperUtil",
+          });
+          expect(importedMiss).toMatchObject({ code: "invalid_request" });
+          expect(String((importedMiss as { message: string }).message)).toContain("./helper.ts");
+
+          const typoMiss = yield* call("ec_ws_read", {
+            path: "service.ts",
+            symbol: "computeTotl",
+          });
+          expect(typoMiss).toMatchObject({ code: "invalid_request" });
+          expect(String((typoMiss as { message: string }).message)).toContain(
+            "fn computeTotal L5-L7",
+          );
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_search defaults to limit 20, context_lines 1, anti-spill <= 9000B, and annotates enclosing symbols across languages",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-search-v2-" });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "app.ts"),
+          [
+            "export function handleAuth() {",
+            "  const before = 1;",
+            "  const token = 'polyglotNeedle';",
+            "  const after = 2;",
+            "  return token;",
+            "}",
+          ].join("\n") + "\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "lib.rs"),
+          [
+            "pub fn parse_frame() -> &'static str {",
+            "    let a = 1;",
+            '    let s = "polyglotNeedle";',
+            "    s",
+            "}",
+          ].join("\n") + "\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "worker.py"),
+          ["def run_job():", "    x = 1", '    val = "polyglotNeedle"', "    return val"].join(
+            "\n",
+          ) + "\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "main.go"),
+          [
+            "package main",
+            "func serveHTTP() string {",
+            '    msg := "polyglotNeedle"',
+            "    return msg",
+            "}",
+          ].join("\n") + "\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "many.txt"),
+          Array.from(
+            { length: 40 },
+            (_, i) => `bulkLine_${i + 1} ${"x".repeat(200)} bulkNeedle_${i + 1}`,
+          ).join("\n") + "\n",
+        );
+
+        yield* Effect.gen(function* () {
+          // Enclosing symbol annotations + default context_lines=1 across TS, Rust, Python, Go.
+          const polyglot = expectText(
+            yield* call("ec_ws_search", { query: "polyglotNeedle", literal: true }),
+          );
+          expect(polyglot).toContain("  [fn handleAuth L1-L6]");
+          expect(polyglot).toContain("  2-   const before = 1;");
+          expect(polyglot).toContain("  3:18|   const token = 'polyglotNeedle';");
+          expect(polyglot).toContain("  4-   const after = 2;");
+          expect(polyglot).toContain("  [fn parse_frame L1-L5]");
+          expect(polyglot).toContain("  [fn run_job L1-L4]");
+          expect(polyglot).toContain("  [fn serveHTTP L2-L5]");
+
+          // Default limit is 20 and output stays well under 10,240B even for non-ACP callers.
+          const bulkDefault = expectText(
+            yield* call("ec_ws_search", { query: "bulkNeedle", literal: true }),
+          );
+          expect(bulkDefault.split("\n")[0]).toMatch(/^20\/40 hits, truncated, next_cursor=20$/);
+          expect(Buffer.byteLength(bulkDefault, "utf8")).toBeLessThanOrEqual(9_000);
+
+          // Even with explicit limit=50 on long lines, output caps <= 9,000B (anti-spill) with next_cursor.
+          const bulk50 = expectText(
+            yield* call("ec_ws_search", { query: "bulkNeedle", literal: true, limit: 50 }),
+          );
+          expect(Buffer.byteLength(bulk50, "utf8")).toBeLessThanOrEqual(9_000);
+          expect(bulk50.split("\n")[0]).toMatch(/^\d+\/40 hits, truncated, next_cursor=\d+$/);
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_read deduplicates repeated reads per run, charges 0 batch lines for stubs, invalidates on edit, and supports force: true",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-read-dedup-" });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "doc.ts"),
+          Array.from({ length: 100 }, (_, i) => `export const line_${i + 1} = ${i + 1};`).join(
+            "\n",
+          ) + "\n",
+        );
+        for (const name of ["p1.txt", "p2.txt", "p3.txt"]) {
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, name),
+            Array.from({ length: 200 }, (_, i) => `${name}:${i + 1}`).join("\n") + "\n",
+          );
+        }
+
+        yield* Effect.gen(function* () {
+          // 1. First read returns full content.
+          const first = expectText(
+            yield* call("ec_ws_read", { path: "doc.ts", start_line: 1, end_line: 50 }),
+          );
+          expect(first).toContain("1| export const line_1 = 1;");
+
+          // 2. Identical and strictly covered sub-range return 1-line dedup stub.
+          const exactDup = expectText(
+            yield* call("ec_ws_read", { path: "doc.ts", start_line: 1, end_line: 50 }),
+          );
+          expect(exactDup).toBe(
+            "doc.ts: already read earlier in this run at L1-L50; pass force: true to re-read",
+          );
+          const subDup = expectText(
+            yield* call("ec_ws_read", { path: "doc.ts", start_line: 10, end_line: 25 }),
+          );
+          expect(subDup).toBe(
+            "doc.ts: already read earlier in this run at L1-L50; pass force: true to re-read",
+          );
+
+          // 3. Dedup stubs contribute 0 lines against the 600-line batch ceiling (200+200+200 + stub = 600).
+          const batchWithStub = expectText(
+            yield* call("ec_ws_read", {
+              reads: [
+                { path: "doc.ts", start_line: 5, end_line: 20 },
+                { path: "p1.txt", start_line: 1, max_lines: 200 },
+                { path: "p2.txt", start_line: 1, max_lines: 200 },
+                { path: "p3.txt", start_line: 1, max_lines: 200 },
+              ],
+            }),
+          );
+          const blocks = batchWithStub.split("\n\n");
+          expect(blocks).toHaveLength(4);
+          expect(blocks[0]).toBe(
+            "doc.ts: already read earlier in this run at L1-L50; pass force: true to re-read",
+          );
+          expect(blocks[3]!.split("\n")[0]).toMatch(/^p3\.txt L1-200\/200 /);
+          expect(blocks[3]).not.toContain("batch_line_cap");
+
+          // 4. force: true bypasses dedup (both single and batch call-level / slice-level).
+          const forcedSingle = expectText(
+            yield* call("ec_ws_read", {
+              path: "doc.ts",
+              start_line: 10,
+              end_line: 12,
+              force: true,
+            }),
+          );
+          expect(forcedSingle).toContain("10| export const line_10 = 10;");
+
+          const forcedCallLevel = expectText(
+            yield* call("ec_ws_read", {
+              force: true,
+              reads: [{ path: "doc.ts", start_line: 10, end_line: 12 }],
+            }),
+          );
+          expect(forcedCallLevel).toContain("10| export const line_10 = 10;");
+
+          // 5. Editing the file via ec_ws_replace invalidates dedup automatically.
+          expectText(
+            yield* call("ec_ws_replace", {
+              path: "doc.ts",
+              line: 10,
+              old: "line_10 = 10",
+              new: "line_10 = 999",
+            }),
+          );
+          const afterEdit = expectText(
+            yield* call("ec_ws_read", { path: "doc.ts", start_line: 10, end_line: 12 }),
+          );
+          expect(afterEdit).toContain("10| export const line_10 = 999;");
+
+          // 6. Intra-batch dedup: repeating a range later in the same batch returns a 1-line stub.
+          const intraBatch = expectText(
+            yield* call("ec_ws_read", {
+              reads: [
+                { path: "doc.ts", start_line: 60, end_line: 70 },
+                { path: "doc.ts", start_line: 62, end_line: 68 },
+              ],
+            }),
+          );
+          const intraBlocks = intraBatch.split("\n\n");
+          expect(intraBlocks).toHaveLength(2);
+          expect(intraBlocks[0]).toContain("60| export const line_60 = 60;");
+          expect(intraBlocks[1]).toBe(
+            "doc.ts: already read earlier in this run at L60-L70; pass force: true to re-read",
+          );
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_read and ec_ws_search enforce leaf-inspector read budget with soft warnings and hard capability_denied blocks",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-ws-inspector-budget-",
+        });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "small.ts"),
+          "export const alpha = 'budgetNeedle';\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "large.txt"),
+          Array.from({ length: 400 }, (_, i) => `budgetLine ${i + 1}`).join("\n") + "\n",
+        );
+
+        // 1. Call-count budget: soft warning at 18th call, hard block on 26th call.
+        yield* Effect.gen(function* () {
+          for (let i = 1; i <= 17; i += 1) {
+            const out = expectText(
+              yield* call("ec_ws_search", { query: "budgetNeedle", literal: true }),
+            );
+            expect(out).not.toContain("[inspector_budget:");
+          }
+          const call18 = expectText(yield* call("ec_ws_read", { path: "small.ts", force: true }));
+          expect(call18).toContain("[inspector_budget: 18/25 calls,");
+
+          for (let i = 19; i <= 25; i += 1) {
+            const out = expectText(
+              yield* call("ec_ws_search", { query: "budgetNeedle", literal: true }),
+            );
+            expect(out).toContain(`[inspector_budget: ${i}/25 calls,`);
+          }
+
+          const blockedRead = yield* call("ec_ws_read", { path: "small.ts", force: true });
+          expect(blockedRead).toMatchObject({ code: "capability_denied" });
+          expect(String((blockedRead as { message: string }).message)).toContain(
+            "Leaf-inspector read budget exhausted",
+          );
+          const blockedSearch = yield* call("ec_ws_search", {
+            query: "budgetNeedle",
+            literal: true,
+          });
+          expect(blockedSearch).toMatchObject({ code: "capability_denied" });
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: childThreadId,
+              delegatedRole: "inspector",
+              workspaceRoot,
+            }),
+          ),
+        );
+
+        // 2. Line-count budget: soft warning at 2,000 lines, hard block past 3,000 lines.
+        yield* Effect.gen(function* () {
+          // 9 calls * 200 lines = 1,800 lines -> no warning yet.
+          for (let i = 1; i <= 9; i += 1) {
+            const out = expectText(
+              yield* call("ec_ws_read", {
+                path: "large.txt",
+                start_line: 1,
+                max_lines: 200,
+                force: true,
+              }),
+            );
+            expect(out).not.toContain("[inspector_budget:");
+          }
+          // 10th call -> 2,000 lines -> soft warning appended.
+          const at2000 = expectText(
+            yield* call("ec_ws_read", {
+              path: "large.txt",
+              start_line: 1,
+              max_lines: 200,
+              force: true,
+            }),
+          );
+          expect(at2000).toContain("[inspector_budget: 10/25 calls, 2000/3000 lines");
+
+          // 5 more calls * 200 = 3,000 lines total -> next call blocked.
+          for (let i = 11; i <= 15; i += 1) {
+            expectText(
+              yield* call("ec_ws_read", {
+                path: "large.txt",
+                start_line: 1,
+                max_lines: 200,
+                force: true,
+              }),
+            );
+          }
+          const blockedByLines = yield* call("ec_ws_read", {
+            path: "large.txt",
+            start_line: 1,
+            max_lines: 10,
+            force: true,
+          });
+          expect(blockedByLines).toMatchObject({ code: "capability_denied" });
+          expect(String((blockedByLines as { message: string }).message)).toContain("3000/3,000");
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: siblingThreadId,
+              delegatedRole: "inspector",
+              workspaceRoot,
+            }),
+          ),
+        );
+
+        // 3. Non-inspector caller is unaffected past 26 calls.
+        yield* Effect.gen(function* () {
+          for (let i = 1; i <= 26; i += 1) {
+            const out = expectText(
+              yield* call("ec_ws_search", { query: "budgetNeedle", literal: true }),
+            );
+            expect(out).not.toContain("[inspector_budget:");
+          }
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+
+        // 4. Antigravity ACP inspector with soft warning still fits <= ACP_INLINE_CAP_BYTES.
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "wide-inspector.txt"),
+          Array.from({ length: 200 }, (_, i) => `row_${i + 1}_${"w".repeat(120)}`).join("\n") +
+            "\n",
+        );
+        yield* Effect.gen(function* () {
+          for (let i = 1; i <= 17; i += 1) {
+            expectText(yield* call("ec_ws_search", { query: "budgetNeedle", literal: true }));
+          }
+          const cappedWithWarning = expectText(
+            yield* call("ec_ws_read", {
+              path: "wide-inspector.txt",
+              start_line: 1,
+              max_lines: 200,
+              force: true,
+            }),
+          );
+          expect(cappedWithWarning).toContain("[inspector_budget: 18/25 calls,");
+          expect(Buffer.byteLength(cappedWithWarning, "utf8")).toBeLessThanOrEqual(
+            ACP_INLINE_CAP_BYTES,
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: ThreadId.make("thread-acp-inspector"),
+              delegatedRole: "inspector",
+              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              workspaceRoot,
+            }),
+          ),
+        );
+
+        // 5. Failing probes (missing path / invalid regex) also count toward the 25-call cap.
+        yield* Effect.gen(function* () {
+          for (let i = 1; i <= 25; i += 1) {
+            const err =
+              i % 2 === 0
+                ? yield* call("ec_ws_read", { path: `missing_${i}.ts` })
+                : yield* call("ec_ws_search", { query: "[" });
+            expect(err).toMatchObject({ code: "invalid_request" });
+          }
+          const blockedAfterErrors = yield* call("ec_ws_read", { path: "small.ts" });
+          expect(blockedAfterErrors).toMatchObject({ code: "capability_denied" });
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: ThreadId.make("thread-error-probe-inspector"),
+              delegatedRole: "inspector",
+              workspaceRoot,
+            }),
+          ),
+        );
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

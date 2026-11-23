@@ -8,6 +8,8 @@ import type {
   FilesystemGetMetadataResult,
   ProjectReadFileInput,
   ProjectReadFileResult,
+  ProjectReadFileSliceInput,
+  ProjectReadFileSliceResult,
   ProjectWriteFileInput,
   ProjectWriteFileResult,
 } from "@egresscode/contracts";
@@ -27,12 +29,20 @@ import * as Schema from "effect/Schema";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
+import { makeReadFileSlice } from "./WorkspaceFileSlicePreview.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
+const WORKSPACE_REPLACE_MAX_FILE_BYTES = 32 * 1024 * 1024;
 const REPLACE_EXCERPT_RADIUS = 80;
+const REPLACE_LINE_DRIFT_WINDOW = 5;
+const REPLACE_MULTILINE_LINE_MAX_CHARS = 240;
+const REPLACE_ERROR_LINE_MAX_CHARS = 200;
+
+const normalizeLineEndings = (text: string): string =>
+  text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 
 // NTFS reaches .git through trailing dots/spaces, stream suffixes and GIT~1; compare uppercased names.
 const isGitMetadataName = (segment: string) => {
@@ -145,7 +155,10 @@ export const WORKSPACE_REPLACE_NEW_MAX_LENGTH_MESSAGE =
 export interface WorkspaceReplaceTextResult {
   readonly relativePath: string;
   readonly line: number;
-  /** The line's text clipped to a short window around the match, before and after. */
+  readonly endLine: number;
+  readonly removedLines: number;
+  readonly addedLines: number;
+  /** The edited lines' text clipped for preview, before and after. */
   readonly before: string;
   readonly after: string;
   readonly changed: boolean;
@@ -164,6 +177,15 @@ export class WorkspaceFileSystem extends Context.Service<
       ProjectReadFileResult,
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
     >;
+    /** Reads a bounded line or symbol slice strictly inside a known workspace. */
+    readonly readFileSlice: (
+      input: ProjectReadFileSliceInput,
+    ) => Effect.Effect<
+      ProjectReadFileSliceResult,
+      | WorkspaceFileSystemError
+      | WorkspacePaths.WorkspacePathOutsideRootError
+      | KnownWorkspaces.UnknownWorkspaceError
+    >;
     /** Writes inside a known workspace only. */
     readonly writeFile: (
       input: ProjectWriteFileInput,
@@ -173,11 +195,11 @@ export class WorkspaceFileSystem extends Context.Service<
       | WorkspacePaths.WorkspacePathOutsideRootError
       | KnownWorkspaces.UnknownWorkspaceError
     >;
-    /** Replaces a unique literal match on one 1-based line; every byte outside it is preserved. */
+    /** Replaces a unique literal match (single- or multi-line) with EOL preservation. */
     readonly replaceText: (input: {
       readonly cwd: string;
       readonly relativePath: string;
-      readonly line: number;
+      readonly line?: number | undefined;
       readonly oldText: string;
       readonly newText: string;
     }) => Effect.Effect<
@@ -234,6 +256,7 @@ async function startsWithUtf8Bom(filePath: string): Promise<boolean> {
 const readExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileBytes")(function* (
   input: { readonly cwd: string; readonly relativePath: string },
   realTargetPath: string,
+  maxBytes?: number,
 ) {
   const operationError =
     (operation: WorkspaceFileSystemOperationError["operation"]) => (cause: unknown) =>
@@ -245,6 +268,14 @@ const readExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileByt
         operation,
         cause,
       });
+  const fileTooLarge = (size: number) =>
+    new WorkspaceFileReplaceError({
+      workspaceRoot: input.cwd,
+      relativePath: input.relativePath,
+      resolvedPath: realTargetPath,
+      failure: "invalid-input",
+      detail: `File size (${size} bytes) exceeds the ${maxBytes} byte replace limit.`,
+    });
   const initialStat = yield* Effect.tryPromise({
     try: () => NodeFSP.stat(realTargetPath),
     catch: (cause) =>
@@ -265,6 +296,9 @@ const readExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileByt
       relativePath: input.relativePath,
       resolvedPath: realTargetPath,
     });
+  }
+  if (maxBytes !== undefined && initialStat.size > maxBytes) {
+    return yield* fileTooLarge(initialStat.size);
   }
   return yield* Effect.acquireUseRelease(
     Effect.tryPromise({
@@ -299,6 +333,9 @@ const readExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileByt
             relativePath: input.relativePath,
             resolvedPath: realTargetPath,
           });
+        }
+        if (maxBytes !== undefined && stat.size > maxBytes) {
+          return yield* fileTooLarge(stat.size);
         }
         return yield* Effect.tryPromise({
           try: () => handle.readFile(),
@@ -848,7 +885,7 @@ export const make = Effect.gen(function* () {
         failure,
         detail,
       });
-    if (!Number.isInteger(input.line) || input.line < 1) {
+    if (input.line !== undefined && (!Number.isInteger(input.line) || input.line < 1)) {
       return yield* reject(
         "invalid-input",
         `Line must be a positive 1-based integer, got ${input.line}.`,
@@ -863,19 +900,12 @@ export const make = Effect.gen(function* () {
     if (input.newText.length > WORKSPACE_REPLACE_MAX_NEW_CHARS) {
       return yield* reject("invalid-input", WORKSPACE_REPLACE_NEW_MAX_LENGTH_MESSAGE);
     }
-    if (
-      input.oldText.includes("\n") ||
-      input.oldText.includes("\r") ||
-      input.newText.includes("\n") ||
-      input.newText.includes("\r")
-    ) {
-      return yield* reject(
-        "invalid-input",
-        "Search and replacement text must not contain CR or LF.",
-      );
-    }
 
-    const fileBytes = yield* readExistingFileBytes(input, realTargetPath);
+    const fileBytes = yield* readExistingFileBytes(
+      input,
+      realTargetPath,
+      WORKSPACE_REPLACE_MAX_FILE_BYTES,
+    );
     yield* mutationGate;
     const binaryError = () =>
       new WorkspaceBinaryFileError({
@@ -884,108 +914,283 @@ export const make = Effect.gen(function* () {
         resolvedPath: realTargetPath,
       });
     if (fileBytes.includes(0)) return yield* binaryError();
-    // Same 'binary' as readFile: a splice never decodes, but a file it cannot
-    // decode is not text it should edit.
-    yield* Effect.try({
-      try: () => new TextDecoder("utf-8", { fatal: true }).decode(fileBytes),
+
+    // A leading UTF-8 BOM belongs to the file, not line 1's text; stripping it before
+    // decode keeps edits from consuming it and ignoreBOM preserves exact body round-trip.
+    const hasBom =
+      fileBytes.length >= 3 &&
+      fileBytes[0] === 0xef &&
+      fileBytes[1] === 0xbb &&
+      fileBytes[2] === 0xbf;
+    const bodyBytes = hasBom ? fileBytes.subarray(3) : fileBytes;
+    const rawBody = yield* Effect.try({
+      try: () => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bodyBytes),
       catch: binaryError,
     });
 
-    // Lines are byte ranges ending before each \n; a final newline starts no line.
-    let lineStart = 0;
-    let lineNumber = 0;
-    let lineEnd = -1;
-    for (let index = 0; index <= fileBytes.length; index += 1) {
-      const atEnd = index === fileBytes.length;
-      if (!atEnd && fileBytes[index] !== 0x0a) continue;
-      if (atEnd && index === lineStart) break;
-      lineNumber += 1;
-      if (lineNumber === input.line) {
-        lineEnd = index;
+    let normBody: string;
+    let normToRaw: Int32Array | null;
+    let detectedEol: "\r\n" | "\n";
+    if (!rawBody.includes("\r")) {
+      normBody = rawBody;
+      normToRaw = null;
+      detectedEol = "\n";
+    } else {
+      normBody = normalizeLineEndings(rawBody);
+      normToRaw = new Int32Array(normBody.length + 1);
+      let crlfCount = 0;
+      let lfCount = 0;
+      let normPos = 0;
+      for (let rawPos = 0; rawPos < rawBody.length;) {
+        normToRaw[normPos] = rawPos;
+        const ch = rawBody.charCodeAt(rawPos);
+        if (ch === 0x0d) {
+          if (rawPos + 1 < rawBody.length && rawBody.charCodeAt(rawPos + 1) === 0x0a) {
+            crlfCount += 1;
+            rawPos += 2;
+          } else {
+            rawPos += 1;
+          }
+        } else {
+          if (ch === 0x0a) lfCount += 1;
+          rawPos += 1;
+        }
+        normPos += 1;
+      }
+      normToRaw[normPos] = rawBody.length;
+      detectedEol = crlfCount > lfCount ? "\r\n" : "\n";
+    }
+    const hadTrailingNewline = normBody.endsWith("\n");
+
+    // Lines end before each \n; a trailing newline does not start an extra empty line.
+    const lineStarts: number[] = [];
+    const lineContentEnds: number[] = [];
+    const lineFullEnds: number[] = [];
+    for (let start = 0; start < normBody.length;) {
+      const nl = normBody.indexOf("\n", start);
+      if (nl === -1) {
+        lineStarts.push(start);
+        lineContentEnds.push(normBody.length);
+        lineFullEnds.push(normBody.length);
         break;
       }
-      lineStart = index + 1;
+      lineStarts.push(start);
+      lineContentEnds.push(nl);
+      lineFullEnds.push(nl + 1);
+      start = nl + 1;
     }
-    if (lineEnd === -1) {
-      return yield* reject("line-past-end", `Line ${input.line} does not exist.`);
+    const lineCount = lineStarts.length;
+
+    const lineNumberAtOffset = (offset: number): number => {
+      let lo = 0;
+      let hi = lineCount - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >>> 1;
+        if (lineStarts[mid]! <= offset) {
+          lo = mid;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return lo + 1;
+    };
+
+    const normOld = normalizeLineEndings(input.oldText);
+    const normNew = normalizeLineEndings(input.newText);
+
+    const findMatchesStartingInLineRange = (
+      firstLine: number,
+      lastLine: number,
+      maxCount: number,
+    ): number[] => {
+      if (lineCount === 0 || firstLine > lastLine) return [];
+      const startOffset = lineStarts[firstLine - 1]!;
+      const endOffsetExclusive = lineFullEnds[lastLine - 1]!;
+      const matches: number[] = [];
+      for (let searchFrom = startOffset; searchFrom < endOffsetExclusive;) {
+        const at = normBody.indexOf(normOld, searchFrom);
+        if (at === -1 || at >= endOffsetExclusive) break;
+        matches.push(at);
+        if (matches.length >= maxCount) break;
+        searchFrom = at + 1;
+      }
+      return matches;
+    };
+
+    const formatAroundLines = (startLine: number, endLine: number): string => {
+      const lines: string[] = [];
+      for (let lineNo = startLine; lineNo <= endLine; lineNo += 1) {
+        const idx = lineNo - 1;
+        const raw = normBody.slice(lineStarts[idx]!, lineContentEnds[idx]!);
+        const clipped =
+          raw.length > REPLACE_ERROR_LINE_MAX_CHARS
+            ? `${raw.slice(0, REPLACE_ERROR_LINE_MAX_CHARS)}...`
+            : raw;
+        lines.push(`${lineNo}| ${clipped}`);
+      }
+      return lines.join("\n");
+    };
+
+    let matchStart: number;
+    let matchedLine: number;
+    if (input.line !== undefined) {
+      if (input.line > lineCount) {
+        return yield* reject(
+          "line-past-end",
+          `Line ${input.line} does not exist (file has ${lineCount} ${lineCount === 1 ? "line" : "lines"}).`,
+        );
+      }
+      const windowStart = Math.max(1, input.line - REPLACE_LINE_DRIFT_WINDOW);
+      const windowEnd = Math.min(lineCount, input.line + REPLACE_LINE_DRIFT_WINDOW);
+      const exactMatches = findMatchesStartingInLineRange(input.line, input.line, 2);
+      if (exactMatches.length === 1) {
+        matchStart = exactMatches[0]!;
+        matchedLine = input.line;
+      } else if (exactMatches.length > 1) {
+        return yield* reject(
+          "match-ambiguous",
+          `Line ${input.line} contains the search text more than once.\nActual lines (L${windowStart}-${windowEnd}):\n${formatAroundLines(windowStart, windowEnd)}`,
+        );
+      } else {
+        const windowMatches = findMatchesStartingInLineRange(windowStart, windowEnd, 2);
+        if (windowMatches.length === 1) {
+          matchStart = windowMatches[0]!;
+          matchedLine = lineNumberAtOffset(matchStart);
+        } else if (windowMatches.length === 0) {
+          return yield* reject(
+            "match-missing",
+            `Line ${input.line} does not contain the search text (also checked L${windowStart}-${windowEnd}).\nActual lines (L${windowStart}-${windowEnd}):\n${formatAroundLines(windowStart, windowEnd)}`,
+          );
+        } else {
+          return yield* reject(
+            "match-ambiguous",
+            `Search text matched multiple times near line ${input.line} (L${windowStart}-${windowEnd}).\nActual lines (L${windowStart}-${windowEnd}):\n${formatAroundLines(windowStart, windowEnd)}`,
+          );
+        }
+      }
+    } else {
+      const allMatches = findMatchesStartingInLineRange(1, lineCount, 2);
+      if (allMatches.length === 1) {
+        matchStart = allMatches[0]!;
+        matchedLine = lineNumberAtOffset(matchStart);
+      } else if (allMatches.length === 0) {
+        return yield* reject("match-missing", "Search text was not found in the file.");
+      } else {
+        return yield* reject(
+          "match-ambiguous",
+          "Search text matched multiple locations in the file; supply `line` or more surrounding context.",
+        );
+      }
     }
 
-    // A leading UTF-8 BOM belongs to the file, not line 1's text: starting the
-    // range after it keeps a match from consuming bytes the splice must keep.
+    const matchEnd = matchStart + normOld.length;
+    let effectiveNormNew = normNew;
     if (
-      input.line === 1 &&
-      fileBytes[0] === 0xef &&
-      fileBytes[1] === 0xbb &&
-      fileBytes[2] === 0xbf
+      hadTrailingNewline &&
+      matchEnd === normBody.length &&
+      normOld.endsWith("\n") &&
+      normNew.length > 0 &&
+      !normNew.endsWith("\n")
     ) {
-      lineStart = 3;
+      effectiveNormNew = `${normNew}\n`;
     }
 
-    // `old` cannot span a line boundary (no \n), so byte matches inside the range are the rule.
-    const oldBytes = Buffer.from(input.oldText, "utf8");
-    let matchIndex = -1;
-    let occurrences = 0;
-    for (let searchFrom = lineStart; ;) {
-      const at = fileBytes.indexOf(oldBytes, searchFrom);
-      if (at === -1 || at >= lineEnd) break;
-      occurrences += 1;
-      if (occurrences > 1) break;
-      matchIndex = at;
-      searchFrom = at + 1; // overlaps count toward ambiguity
+    const firstLineIdx = matchedLine - 1;
+    const prefixOnFirstLine = normBody.slice(lineStarts[firstLineIdx]!, matchStart);
+    const lastCharLineIdx = lineNumberAtOffset(matchEnd - 1) - 1;
+    let endLine: number;
+    let beforeLines: string[];
+    let afterLines: string[];
+    if (!normOld.endsWith("\n") || matchEnd < lineFullEnds[lastCharLineIdx]!) {
+      endLine = lastCharLineIdx + 1;
+      const suffixOnLastLine = normBody.slice(matchEnd, lineContentEnds[lastCharLineIdx]!);
+      beforeLines = (prefixOnFirstLine + normOld + suffixOnLastLine).split("\n");
+      afterLines = (prefixOnFirstLine + effectiveNormNew + suffixOnLastLine).split("\n");
+    } else {
+      const beforeCore = (prefixOnFirstLine + normOld.slice(0, -1)).split("\n");
+      const afterRaw = prefixOnFirstLine + effectiveNormNew;
+      if (afterRaw === "") {
+        endLine = lastCharLineIdx + 1;
+        beforeLines = beforeCore;
+        afterLines = [];
+      } else if (afterRaw.endsWith("\n") || lastCharLineIdx + 1 >= lineCount) {
+        endLine = lastCharLineIdx + 1;
+        beforeLines = beforeCore;
+        afterLines = (afterRaw.endsWith("\n") ? afterRaw.slice(0, -1) : afterRaw).split("\n");
+      } else {
+        endLine = lastCharLineIdx + 2;
+        const nextLine = normBody.slice(
+          lineStarts[lastCharLineIdx + 1]!,
+          lineContentEnds[lastCharLineIdx + 1]!,
+        );
+        beforeLines = [...beforeCore, nextLine];
+        afterLines = (afterRaw + nextLine).split("\n");
+      }
     }
-    if (occurrences === 0) {
-      return yield* reject("match-missing", `Line ${input.line} does not contain the search text.`);
-    }
-    if (occurrences > 1) {
-      return yield* reject(
-        "match-ambiguous",
-        `Line ${input.line} contains the search text more than once.`,
-      );
+    const removedLines = beforeLines.length;
+    const addedLines = afterLines.length;
+
+    let before: string;
+    let after: string;
+    if (removedLines === 1 && addedLines === 1) {
+      const excerpt = (text: string, matchOffset: number, matchLength: number) =>
+        text.slice(
+          Math.max(0, matchOffset - REPLACE_EXCERPT_RADIUS),
+          Math.min(text.length, matchOffset + matchLength + REPLACE_EXCERPT_RADIUS),
+        );
+      const oldSpanLength = normOld.endsWith("\n") ? normOld.length - 1 : normOld.length;
+      const newSpanLength = effectiveNormNew.endsWith("\n")
+        ? effectiveNormNew.length - 1
+        : effectiveNormNew.length;
+      before = excerpt(beforeLines[0]!, prefixOnFirstLine.length, oldSpanLength);
+      after = excerpt(afterLines[0]!, prefixOnFirstLine.length, newSpanLength);
+    } else {
+      const clipLine = (text: string) =>
+        text.length > REPLACE_MULTILINE_LINE_MAX_CHARS
+          ? `${text.slice(0, REPLACE_MULTILINE_LINE_MAX_CHARS)}...`
+          : text;
+      before = beforeLines.map(clipLine).join("\n");
+      after = afterLines.map(clipLine).join("\n");
     }
 
-    const lineText = fileBytes.subarray(lineStart, lineEnd).toString("utf8");
-    const matchCharStart = fileBytes.subarray(lineStart, matchIndex).toString("utf8").length;
-    const excerpt = (text: string, matchStart: number, matchLength: number) =>
-      text.slice(
-        Math.max(0, matchStart - REPLACE_EXCERPT_RADIUS),
-        Math.min(text.length, matchStart + matchLength + REPLACE_EXCERPT_RADIUS),
-      );
-    const before = excerpt(lineText, matchCharStart, input.oldText.length);
-    const afterLine =
-      lineText.slice(0, matchCharStart) +
-      input.newText +
-      lineText.slice(matchCharStart + input.oldText.length);
-    const after = excerpt(afterLine, matchCharStart, input.newText.length);
-
-    if (input.oldText === input.newText) {
+    if (normOld === effectiveNormNew) {
       return {
         relativePath: target.relativePath,
-        line: input.line,
+        line: matchedLine,
+        endLine,
+        removedLines,
+        addedLines,
         before,
         after,
         changed: false,
       };
     }
 
-    const nextBytes = Buffer.concat([
-      fileBytes.subarray(0, matchIndex),
-      Buffer.from(input.newText, "utf8"),
-      fileBytes.subarray(matchIndex + oldBytes.length),
-    ]);
+    const encodedNew =
+      detectedEol === "\r\n" ? effectiveNormNew.replaceAll("\n", "\r\n") : effectiveNormNew;
+    const rawMatchStart = normToRaw ? normToRaw[matchStart]! : matchStart;
+    const rawMatchEnd = normToRaw ? normToRaw[matchEnd]! : matchEnd;
+    const splicedBody = rawBody.slice(0, rawMatchStart) + encodedNew + rawBody.slice(rawMatchEnd);
+    const bodyOut = Buffer.from(splicedBody, "utf8");
+    const nextBytes = hasBom ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), bodyOut]) : bodyOut;
     const fileChanged = () =>
       reject("file-changed", "The file changed while the edit was being prepared; retry.");
-    const recheck = yield* readExistingFileBytes(input, realTargetPath).pipe(
+    const recheck = yield* readExistingFileBytes(
+      input,
+      realTargetPath,
+      WORKSPACE_REPLACE_MAX_FILE_BYTES,
+    ).pipe(
       Effect.mapError((error) =>
         error._tag === "WorkspacePathNotFileError" ||
-        (error._tag === "WorkspaceFileReplaceError" && error.failure === "file-missing")
+        (error._tag === "WorkspaceFileReplaceError" &&
+          (error.failure === "file-missing" || error.failure === "invalid-input"))
           ? fileChanged()
           : error,
       ),
     );
     if (!recheck.equals(fileBytes)) return yield* fileChanged();
-    // O_TRUNC requires O_CREAT on Windows, so the open is write-only without
-    // create — a file removed after the check fails here instead of being
-    // recreated — and the truncate is an explicit call on the handle.
+    // O_TRUNC requires O_CREAT on Windows, so open write-only without create (a removed
+    // file fails instead of being recreated) and truncate explicitly on the handle.
     yield* Effect.acquireUseRelease(
       Effect.tryPromise({
         try: () =>
@@ -1038,16 +1243,30 @@ export const make = Effect.gen(function* () {
     );
     return {
       relativePath: target.relativePath,
-      line: input.line,
+      line: matchedLine,
+      endLine,
+      removedLines,
+      addedLines,
       before,
       after,
       changed: true,
     };
   });
 
+  const readFileSlice = makeReadFileSlice({
+    path,
+    knownWorkspaces,
+    toHostPath,
+    isServerInternalPath,
+    makeOperationError: (fields) => new WorkspaceFileSystemOperationError(fields),
+    makePathEscapeError: (fields) => new WorkspaceFilePathEscapeError(fields),
+    makeNotFileError: (fields) => new WorkspacePathNotFileError(fields),
+  });
+
   return WorkspaceFileSystem.of({
     getMetadata,
     readFile,
+    readFileSlice,
     writeFile: (input) => withMutation(writeFile(input)),
     replaceText: (input) => withMutation(replaceText(input)),
   });

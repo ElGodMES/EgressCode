@@ -33,6 +33,14 @@ export interface FormatSearchHit {
   readonly context: string;
   readonly before?: ReadonlyArray<string> | undefined;
   readonly after?: ReadonlyArray<string> | undefined;
+  readonly enclosingSymbol?:
+    | {
+        readonly kind: string;
+        readonly name: string;
+        readonly startLine: number;
+        readonly endLine: number;
+      }
+    | undefined;
 }
 
 export interface FormatSearchInput {
@@ -74,11 +82,18 @@ export interface FormatReadBlockInput {
   readonly nextStartLine?: number | undefined;
   readonly lineClipped?: boolean | undefined;
   readonly lines: ReadonlyArray<string>;
+  readonly symbolHeader?: string | undefined;
+  readonly symbolTruncated?: boolean | undefined;
+  readonly batchLineCap?: boolean | undefined;
+  readonly dedupStub?: string | undefined;
 }
 
 export interface FormatReplaceInput {
   readonly path: string;
   readonly line: number;
+  readonly endLine?: number | undefined;
+  readonly removedLines?: number | undefined;
+  readonly addedLines?: number | undefined;
   readonly before: string;
   readonly after: string;
   readonly changed: boolean;
@@ -152,12 +167,21 @@ export const formatPathLabel = (value: string): string =>
     : value;
 
 export const formatReadBlock = (input: FormatReadBlockInput): string => {
+  if (input.dedupStub !== undefined) {
+    return stripTrailingCr(input.dedupStub);
+  }
   const flags: string[] = [];
   if (input.truncated) flags.push("truncated");
+  if (input.symbolTruncated === true) flags.push("symbol_truncated");
+  if (input.batchLineCap === true) flags.push("batch_line_cap");
   if (input.lineClipped === true) flags.push("line_truncated");
   if (input.nextStartLine !== undefined) flags.push(`next_start_line=${input.nextStartLine}`);
   const flagSuffix = flags.length > 0 ? `, ${flags.join(", ")}` : "";
-  const header = `${formatPathLabel(input.path)} L${input.startLine}-${input.endLine}/${input.totalLines} (${input.language}, ${input.sizeBytes}B${flagSuffix})`;
+  const symbolPart =
+    input.symbolHeader !== undefined && input.symbolHeader.length > 0
+      ? ` ${input.symbolHeader}`
+      : "";
+  const header = `${formatPathLabel(input.path)}${symbolPart} L${input.startLine}-${input.endLine}/${input.totalLines} (${input.language}, ${input.sizeBytes}B${flagSuffix})`;
   if (input.lines.length === 0) return header;
   const rows = [header];
   for (let index = 0; index < input.lines.length; index += 1) {
@@ -166,15 +190,19 @@ export const formatReadBlock = (input: FormatReadBlockInput): string => {
   return rows.join("\n");
 };
 
-const formatOmittedReadStub = (input: FormatReadBlockInput): string =>
-  formatReadBlock({
+const formatOmittedReadStub = (input: FormatReadBlockInput): string => {
+  if (input.dedupStub !== undefined) return formatReadBlock(input);
+  return formatReadBlock({
     ...input,
     endLine: input.startLine - 1,
     truncated: true,
+    ...(input.symbolHeader !== undefined ? { symbolTruncated: true } : {}),
     nextStartLine:
-      input.totalLines > 0 && input.startLine <= input.totalLines ? input.startLine : undefined,
+      input.nextStartLine ??
+      (input.totalLines > 0 && input.startLine <= input.totalLines ? input.startLine : undefined),
     lines: [],
   });
+};
 
 export const fitReadBlockToByteCap = (
   input: FormatReadBlockInput,
@@ -183,7 +211,9 @@ export const fitReadBlockToByteCap = (
 ): string => {
   const uncapped = formatReadBlock(input);
   if (utf8ByteLength(uncapped) <= maxBytes) return uncapped;
-  if (input.lines.length === 0) return sliceUtf8Prefix(uncapped, maxBytes);
+  if (input.dedupStub !== undefined || input.lines.length === 0) {
+    return sliceUtf8Prefix(uncapped, maxBytes);
+  }
 
   const candidateForCount = (count: number): string => {
     const endLine = input.startLine + count - 1;
@@ -191,6 +221,7 @@ export const fitReadBlockToByteCap = (
       ...input,
       endLine,
       truncated: true,
+      ...(input.symbolHeader !== undefined ? { symbolTruncated: true } : {}),
       nextStartLine: endLine < input.totalLines ? endLine + 1 : undefined,
       lines: input.lines.slice(0, count),
     });
@@ -219,6 +250,7 @@ export const fitReadBlockToByteCap = (
     ...input,
     endLine: input.startLine,
     truncated: true,
+    ...(input.symbolHeader !== undefined ? { symbolTruncated: true } : {}),
     lineClipped: true,
     nextStartLine: input.startLine < input.totalLines ? input.startLine + 1 : undefined,
     lines: [],
@@ -240,7 +272,9 @@ export const formatCappedReadBlocks = (
   if (utf8ByteLength(uncappedJoined) <= maxBytes) return uncappedJoined;
 
   const stubs = inputs.map((item) =>
-    item.lines.length === 0 ? formatReadBlock(item) : formatOmittedReadStub(item),
+    item.dedupStub !== undefined || item.lines.length === 0
+      ? formatReadBlock(item)
+      : formatOmittedReadStub(item),
   );
   const trailingBytes = new Array<number>(inputs.length).fill(0);
   for (let index = inputs.length - 2; index >= 0; index -= 1) {
@@ -265,7 +299,40 @@ export const formatCappedReadBlocks = (
   return utf8ByteLength(joined) <= maxBytes ? joined : sliceUtf8Prefix(joined, maxBytes);
 };
 
-const formatSearchResult = (input: FormatSearchInput): string => {
+export const countReadBlockContentLines = (text: string): number => {
+  if (text.length === 0) return 0;
+  let count = 0;
+  for (const block of text.split("\n\n")) {
+    if (block.length === 0) continue;
+    const lines = block.split("\n");
+    if (lines.length > 1) {
+      count += lines.length - 1;
+    }
+  }
+  return count;
+};
+
+export const MAX_SEARCH_LINE_CHARS = 240;
+
+const clipSearchLine = (line: string): string => {
+  const clean = stripTrailingCr(line);
+  if (clean.length <= MAX_SEARCH_LINE_CHARS) return clean;
+  let end = MAX_SEARCH_LINE_CHARS - 1;
+  if (end > 0) {
+    const code = clean.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return `${clean.slice(0, end)}…`;
+};
+
+const enclosingSymbolKey = (symbol: FormatSearchHit["enclosingSymbol"]): string | null =>
+  symbol === undefined
+    ? null
+    : `${symbol.kind}|${symbol.name}|${symbol.startLine}|${symbol.endLine}`;
+
+export const formatSearchResult = (input: FormatSearchInput): string => {
   const flags: string[] = [];
   if (input.offset !== undefined && input.offset > 0) flags.push(`offset=${input.offset}`);
   if (input.truncated) flags.push("truncated");
@@ -276,70 +343,111 @@ const formatSearchResult = (input: FormatSearchInput): string => {
   const lines = [`${input.hits.length}/${denominator} hits${suffix}`];
   if (input.hits.length === 0) return lines[0]!;
 
-  const groups = new Map<string, { readonly language: string; readonly hits: FormatSearchHit[] }>();
+  const groups = new Map<string, FormatSearchHit[]>();
   for (const hit of input.hits) {
     const existing = groups.get(hit.file);
     if (existing === undefined) {
-      groups.set(hit.file, { language: hit.language, hits: [hit] });
+      groups.set(hit.file, [hit]);
     } else {
-      existing.hits.push(hit);
+      existing.push(hit);
     }
   }
 
-  for (const [file, group] of groups) {
-    lines.push(`${formatPathLabel(file)} (${group.language})`);
-    const rowsByLine = new Map<
-      number,
-      | {
-          readonly kind: "hit";
-          readonly line: number;
-          readonly column: number;
-          readonly text: string;
-        }
-      | { readonly kind: "context"; readonly line: number; readonly text: string }
-    >();
-    for (const hit of group.hits) {
-      if (hit.before !== undefined) {
-        const firstBeforeLine = hit.line - hit.before.length;
-        for (let index = 0; index < hit.before.length; index += 1) {
-          const lineNumber = firstBeforeLine + index;
-          if (!rowsByLine.has(lineNumber)) {
-            rowsByLine.set(lineNumber, {
-              kind: "context",
-              line: lineNumber,
-              text: stripTrailingCr(hit.before[index]!),
-            });
-          }
-        }
-      }
-      const existing = rowsByLine.get(hit.line);
-      if (existing === undefined || existing.kind === "context") {
-        rowsByLine.set(hit.line, {
-          kind: "hit",
-          line: hit.line,
-          column: hit.column,
-          text: stripTrailingCr(hit.context),
-        });
-      }
-      if (hit.after !== undefined) {
-        for (let index = 0; index < hit.after.length; index += 1) {
-          const lineNumber = hit.line + 1 + index;
-          if (!rowsByLine.has(lineNumber)) {
-            rowsByLine.set(lineNumber, {
-              kind: "context",
-              line: lineNumber,
-              text: stripTrailingCr(hit.after[index]!),
-            });
-          }
-        }
+  for (const [file, fileHits] of groups) {
+    lines.push(formatPathLabel(file));
+    const fileHitLines = new Set<number>(fileHits.map((hit) => hit.line));
+    const emittedLines = new Set<number>();
+
+    const clusters: Array<{
+      readonly key: string | null;
+      readonly symbol: FormatSearchHit["enclosingSymbol"];
+      readonly hits: FormatSearchHit[];
+    }> = [];
+    for (const hit of fileHits) {
+      const key = enclosingSymbolKey(hit.enclosingSymbol);
+      const last = clusters.at(-1);
+      if (last !== undefined && last.key === key) {
+        last.hits.push(hit);
+      } else {
+        clusters.push({ key, symbol: hit.enclosingSymbol, hits: [hit] });
       }
     }
-    const ordered = Array.from(rowsByLine.values()).sort((left, right) => left.line - right.line);
-    for (const row of ordered) {
-      if (row.kind === "hit") {
-        lines.push(`${row.line}:${row.column}| ${row.text}`);
-      } else {
-        lines.push(`${row.line}- ${row.text}`);
+
+    for (const cluster of clusters) {
+      if (cluster.symbol !== undefined) {
+        lines.push(
+          `  [${cluster.symbol.kind} ${cluster.symbol.name} L${cluster.symbol.startLine}-L${cluster.symbol.endLine}]`,
+        );
+      }
+      const clusterHitLines = new Set<number>(cluster.hits.map((hit) => hit.line));
+      const rowsByLine = new Map<
+        number,
+        | {
+            readonly kind: "hit";
+            readonly line: number;
+            readonly column: number;
+            readonly text: string;
+          }
+        | { readonly kind: "context"; readonly line: number; readonly text: string }
+      >();
+
+      for (const hit of cluster.hits) {
+        if (hit.before !== undefined) {
+          const firstBeforeLine = hit.line - hit.before.length;
+          for (let index = 0; index < hit.before.length; index += 1) {
+            const lineNumber = firstBeforeLine + index;
+            if (
+              emittedLines.has(lineNumber) ||
+              (fileHitLines.has(lineNumber) && !clusterHitLines.has(lineNumber))
+            ) {
+              continue;
+            }
+            if (!rowsByLine.has(lineNumber)) {
+              rowsByLine.set(lineNumber, {
+                kind: "context",
+                line: lineNumber,
+                text: clipSearchLine(hit.before[index]!),
+              });
+            }
+          }
+        }
+        const existing = rowsByLine.get(hit.line);
+        if (existing === undefined || existing.kind === "context") {
+          rowsByLine.set(hit.line, {
+            kind: "hit",
+            line: hit.line,
+            column: hit.column,
+            text: clipSearchLine(hit.context),
+          });
+        }
+        if (hit.after !== undefined) {
+          for (let index = 0; index < hit.after.length; index += 1) {
+            const lineNumber = hit.line + 1 + index;
+            if (
+              emittedLines.has(lineNumber) ||
+              (fileHitLines.has(lineNumber) && !clusterHitLines.has(lineNumber))
+            ) {
+              continue;
+            }
+            if (!rowsByLine.has(lineNumber)) {
+              rowsByLine.set(lineNumber, {
+                kind: "context",
+                line: lineNumber,
+                text: clipSearchLine(hit.after[index]!),
+              });
+            }
+          }
+        }
+      }
+
+      const ordered = Array.from(rowsByLine.values()).sort((left, right) => left.line - right.line);
+      for (const row of ordered) {
+        emittedLines.add(row.line);
+        if (row.kind === "hit") {
+          lines.push(`  ${row.line}:${row.column}| ${row.text}`);
+        } else {
+          lines.push(`  ${row.line}- ${row.text}`);
+        }
       }
     }
   }
@@ -389,10 +497,21 @@ export const formatCappedSearchResult = (input: FormatSearchInput, maxBytes?: nu
   const ellipsisTemplate = candidateForHits([{ ...bareHit, context: "…" }], 1);
   const contextBudget = maxBytes - utf8ByteLength(ellipsisTemplate);
   if (contextBudget > 0) {
-    const clipped = sliceUtf8Prefix(stripTrailingCr(bareHit.context), contextBudget);
+    const clipped = sliceUtf8Prefix(clipSearchLine(bareHit.context), contextBudget);
     return candidateForHits([{ ...bareHit, context: `${clipped}…` }], 1);
   }
   return sliceUtf8Prefix(ellipsisTemplate, maxBytes);
+};
+
+export const countSearchResultLines = (text: string): number => {
+  if (text.length === 0) return 0;
+  let count = 0;
+  for (const line of text.split("\n")) {
+    if (/^  \d+(?::\d+\||-)/.test(line)) {
+      count += 1;
+    }
+  }
+  return count;
 };
 
 const appendTreeLines = (
@@ -540,15 +659,37 @@ export const formatRecentResult = (input: FormatRecentInput): string => {
   return lines.join("\n");
 };
 
+const MAX_REPLACE_PREVIEW_LINES_PER_SIDE = 12;
+const REPLACE_PREVIEW_EDGE_LINES = 6;
+
+const formatReplaceDiffSide = (prefix: "-" | "+", text: string, lineCount: number): string[] => {
+  if (lineCount <= 0) return [];
+  const rawLines = text.split("\n");
+  if (rawLines.length <= MAX_REPLACE_PREVIEW_LINES_PER_SIDE) {
+    return rawLines.map((line) => `${prefix} ${stripTrailingCr(line)}`);
+  }
+  const head = rawLines
+    .slice(0, REPLACE_PREVIEW_EDGE_LINES)
+    .map((line) => `${prefix} ${stripTrailingCr(line)}`);
+  const tail = rawLines
+    .slice(-REPLACE_PREVIEW_EDGE_LINES)
+    .map((line) => `${prefix} ${stripTrailingCr(line)}`);
+  const omitted = rawLines.length - REPLACE_PREVIEW_EDGE_LINES * 2;
+  return [...head, `  ... (${omitted} lines omitted)`, ...tail];
+};
+
 export const formatReplaceResult = (input: FormatReplaceInput): string => {
   const pathLabel = formatPathLabel(input.path);
+  const endLine = input.endLine ?? input.line;
   if (!input.changed) {
-    return `OK ${pathLabel} (0 replacements, L${input.line}-${input.line}, +0 -0, unchanged)`;
+    return `OK ${pathLabel} (0 replacements, L${input.line}-${endLine}, +0 -0, unchanged)`;
   }
+  const removedLines = input.removedLines ?? 1;
+  const addedLines = input.addedLines ?? 1;
   return [
-    `OK ${pathLabel} (1 replacement, L${input.line}-${input.line}, +1 -1)`,
-    `- ${stripTrailingCr(input.before)}`,
-    `+ ${stripTrailingCr(input.after)}`,
+    `OK ${pathLabel} (1 replacement, L${input.line}-${endLine}, +${addedLines} -${removedLines})`,
+    ...formatReplaceDiffSide("-", input.before, removedLines),
+    ...formatReplaceDiffSide("+", input.after, addedLines),
   ].join("\n");
 };
 

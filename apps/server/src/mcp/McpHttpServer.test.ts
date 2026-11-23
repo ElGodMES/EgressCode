@@ -16,6 +16,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderInteractionMode,
+  RunId,
   RuntimeMode,
   ThreadId,
 } from "@egresscode/contracts";
@@ -82,6 +83,7 @@ import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
+import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import { WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
 
@@ -2900,7 +2902,10 @@ it.effect(
           // Raw multiline + regex + quotes + backslashes text, no outer quotes, no \n escapes, no structuredContent.
           const readOkRes = yield* callA("tools/call", {
             name: "ec_ws_read",
-            arguments: { path: "regex.ts" },
+            arguments:
+              protocolVersion === "2026-07-28"
+                ? { path: "regex.ts", force: true }
+                : { path: "regex.ts" },
           });
           expect(readOkRes.status).toBe(200);
           const readOk = readOkRes.body;
@@ -2917,9 +2922,9 @@ it.effect(
           // Unadvertised camelCase/PascalCase aliases remain accepted at runtime (top-level and reads.items)
           // while unknown-argument errors list only canonical advertised keys.
           for (const args of [
-            { path: "regex.ts", startLine: 1, endLine: 1, maxLines: 1 },
-            { path: "regex.ts", StartLine: 1, EndLine: 1, MaxLines: 1 },
-            { reads: [{ path: "regex.ts", startLine: 1, EndLine: 1, maxLines: 1 }] },
+            { path: "regex.ts", startLine: 1, endLine: 1, maxLines: 1, force: true },
+            { path: "regex.ts", StartLine: 1, EndLine: 1, MaxLines: 1, force: true },
+            { reads: [{ path: "regex.ts", startLine: 1, EndLine: 1, maxLines: 1, force: true }] },
           ]) {
             const aliasRes = yield* callA("tools/call", { name: "ec_ws_read", arguments: args });
             expect(aliasRes.status).toBe(200);
@@ -2958,20 +2963,26 @@ it.effect(
 
           // Malformed input yields InvalidParams: JSON-RPC -32602 on 2025-06-18,
           // and InvalidToolInput CallToolResult (isError: true) per MCP 2026-07-28.
-          const badArgsRes = yield* callA("tools/call", {
-            name: "ec_ws_replace",
-            arguments: { path: "regex.ts", line: "not-a-number", old: "title", new: "name" },
-          });
-          expect(badArgsRes.status).toBe(200);
-          if (protocolVersion === "2025-06-18") {
-            expect(badArgsRes.body.result).toBeUndefined();
-            expect(badArgsRes.body.error?.code).toBe(-32602);
-          } else {
-            expect(badArgsRes.body.error).toBeUndefined();
-            expect(badArgsRes.body.result?.isError).toBe(true);
-            expect(badArgsRes.body.result?.content?.[0]?.text).toMatch(
-              /^Invalid parameters for tool 'ec_ws_replace':/,
-            );
+          for (const badArgs of [
+            { path: "regex.ts", line: "not-a-number", old: "title", new: "name" },
+            { path: "regex.ts", line: 0, old: "title", new: "name" },
+            { path: "regex.ts", new: "name" },
+          ]) {
+            const badArgsRes = yield* callA("tools/call", {
+              name: "ec_ws_replace",
+              arguments: badArgs,
+            });
+            expect(badArgsRes.status).toBe(200);
+            if (protocolVersion === "2025-06-18") {
+              expect(badArgsRes.body.result).toBeUndefined();
+              expect(badArgsRes.body.error?.code).toBe(-32602);
+            } else {
+              expect(badArgsRes.body.error).toBeUndefined();
+              expect(badArgsRes.body.result?.isError).toBe(true);
+              expect(badArgsRes.body.result?.content?.[0]?.text).toMatch(
+                /^Invalid parameters for tool 'ec_ws_replace':/,
+              );
+            }
           }
 
           const limitFilePath = path.join(workspaceA, "limit.txt");
@@ -3021,6 +3032,61 @@ it.effect(
             "OK limit.txt (1 replacement, L1-1, +1 -1)",
           );
           expect(yield* fs.readFileString(limitFilePath)).toBe(`${"B".repeat(16_000)}\n`);
+
+          // Multi-line old/new with omitted line and CRLF preservation over HTTP.
+          const multiFilePath = path.join(workspaceA, "multiline.txt");
+          yield* fs.writeFileString(multiFilePath, "header\r\nalpha\r\nbeta\r\nfooter\r\n");
+
+          const multiOmittedLineRes = yield* callA("tools/call", {
+            name: "ec_ws_replace",
+            arguments: {
+              path: "multiline.txt",
+              old: "alpha\nbeta",
+              new: "one\ntwo\nthree",
+            },
+          });
+          expect(multiOmittedLineRes.status).toBe(200);
+          expect(multiOmittedLineRes.body.error).toBeUndefined();
+          expect(multiOmittedLineRes.body.result?.isError).toBe(false);
+          expect("structuredContent" in (multiOmittedLineRes.body.result ?? {})).toBe(false);
+          expect(multiOmittedLineRes.body.result?.content?.[0]?.text).toBe(
+            [
+              "OK multiline.txt (1 replacement, L2-3, +3 -2)",
+              "- alpha",
+              "- beta",
+              "+ one",
+              "+ two",
+              "+ three",
+            ].join("\n"),
+          );
+          expect(yield* fs.readFileString(multiFilePath)).toBe(
+            "header\r\none\r\ntwo\r\nthree\r\nfooter\r\n",
+          );
+
+          const multiAnchoredRes = yield* callA("tools/call", {
+            name: "ec_ws_replace",
+            arguments: {
+              path: "multiline.txt",
+              line: 2,
+              old: "one\ntwo",
+              new: "first\nsecond",
+            },
+          });
+          expect(multiAnchoredRes.status).toBe(200);
+          expect(multiAnchoredRes.body.error).toBeUndefined();
+          expect(multiAnchoredRes.body.result?.isError).toBe(false);
+          expect(multiAnchoredRes.body.result?.content?.[0]?.text).toBe(
+            [
+              "OK multiline.txt (1 replacement, L2-3, +2 -2)",
+              "- one",
+              "- two",
+              "+ first",
+              "+ second",
+            ].join("\n"),
+          );
+          expect(yield* fs.readFileString(multiFilePath)).toBe(
+            "header\r\nfirst\r\nsecond\r\nthree\r\nfooter\r\n",
+          );
 
           // Standard toolkit control still serializes JSON text + structuredContent.
           const controlRes = yield* callA("tools/call", {
@@ -3091,8 +3157,8 @@ it.effect(
           expect(JSON.stringify(attrs)).not.toContain("regex.ts");
         }
 
-        // Analytics records failed workspace calls (2 declared missing.ts + 2 unknownArg + 2 badArgs + 4 overLimit + 1 crossRead + 1 deniedReplace = 12) and skips successes.
-        const recordedEvents = yield* Effect.forEach(Array.from({ length: 12 }), () =>
+        // Analytics records failed workspace calls (2 declared missing.ts + 2 unknownArg + 6 badArgs + 4 overLimit + 1 crossRead + 1 deniedReplace = 16) and skips successes.
+        const recordedEvents = yield* Effect.forEach(Array.from({ length: 16 }), () =>
           Queue.take(analyticsQueue),
         );
         expect(recordedEvents.every((entry) => entry.event === "mcp.tool.invoked")).toBe(true);
@@ -3102,6 +3168,10 @@ it.effect(
           "ec_ws_read",
           "ec_ws_read",
           "ec_ws_read",
+          "ec_ws_replace",
+          "ec_ws_replace",
+          "ec_ws_replace",
+          "ec_ws_replace",
           "ec_ws_replace",
           "ec_ws_replace",
           "ec_ws_replace",
@@ -3265,12 +3335,23 @@ it.effect("formats concise single-line parameter validation errors over HTTP", (
           },
           {
             tool: "ec_ws_search",
-            args: { query: "foo", cursor: 50 },
+            args: { query: "foo", glob: 50 },
+            expected: [
+              "Invalid parameters for tool 'ec_ws_search':",
+              "glob",
+              "must be a string",
+              "got number",
+            ],
+            forbidden: ["inputSchema", "properties", "case_sensitive"],
+          },
+          {
+            tool: "ec_ws_search",
+            args: { query: "foo", cursor: true },
             expected: [
               "Invalid parameters for tool 'ec_ws_search':",
               "cursor",
               "must be a string",
-              "got number",
+              "got boolean",
             ],
             forbidden: ["inputSchema", "properties", "case_sensitive"],
           },
@@ -3452,6 +3533,605 @@ it.effect(
         yield* Fiber.interrupt(fiber);
         const exit = yield* Fiber.await(fiber);
         expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "sanitizes pre-validation arguments, enforces worktree confinement, allows spill reads, and records quiet span telemetry over HTTP",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceMain = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-san-main-" });
+        const workspaceWorktree = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-san-wt-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-san-base-" });
+        const stateDir = path.join(baseDir, "userdata");
+        const canonicalMain = yield* fs.realPath(workspaceMain);
+        const canonicalWorktree = yield* fs.realPath(workspaceWorktree);
+
+        yield* fs.makeDirectory(path.join(workspaceMain, "sub"), { recursive: true });
+        yield* fs.writeFileString(path.join(workspaceMain, "sub", "nested.txt"), "nested line\n");
+        yield* fs.writeFileString(path.join(workspaceMain, "sub", "abs.txt"), "abs line\n");
+        yield* fs.writeFileString(
+          path.join(workspaceMain, "match.ts"),
+          "export const SAN_NEEDLE = 1;\n",
+        );
+        yield* fs.writeFileString(path.join(workspaceMain, "main-only.txt"), "main secret\n");
+        yield* fs.writeFileString(
+          path.join(workspaceMain, "big.txt"),
+          `${Array.from({ length: 600 }, (_, i) => `row ${i + 1}`).join("\n")}\n`,
+        );
+        yield* fs.writeFileString(path.join(workspaceWorktree, "wt-only.txt"), "worktree line\n");
+
+        const spillDir = path.join(
+          stateDir,
+          "providers",
+          "antigravity",
+          "acct-1",
+          "antigravity-acp",
+          "brain",
+          "conv-1",
+          ".system_generated",
+          "steps",
+          "step-7",
+        );
+        yield* fs.makeDirectory(spillDir, { recursive: true });
+        const spillOutputPath = path.join(spillDir, "output.txt");
+        const spillTranscriptPath = path.join(
+          stateDir,
+          "providers",
+          "antigravity",
+          "acct-1",
+          "antigravity-acp",
+          "brain",
+          "conv-1",
+          "transcript.jsonl",
+        );
+        yield* fs.writeFileString(spillOutputPath, "spill line 1\nspill line 2\n");
+        yield* fs.writeFileString(spillTranscriptPath, '{"secret":true}\n');
+
+        const projectId = ProjectId.make("project-san");
+        const mainThread = ThreadId.make("thread-san-main");
+        const wtThread = ThreadId.make("thread-san-wt");
+        const mainScope: McpInvocationContext.McpThreadInvocationScope = {
+          environmentId,
+          requestNamespace: "san-main",
+          thread: {
+            threadId: mainThread,
+            providerSessionId: "san-main",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const wtScope: McpInvocationContext.McpThreadInvocationScope = {
+          environmentId,
+          requestNamespace: "san-wt",
+          thread: {
+            threadId: wtThread,
+            providerSessionId: "san-wt",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const scopes = new Map([
+          ["mainToken", mainScope],
+          ["wtToken", wtScope],
+        ]);
+        const shellFor = (id: ThreadId) => ({
+          ...McpToolAccessTestkit.liveThreadShell(id),
+          projectId,
+          worktreePath: id === wtThread ? canonicalWorktree : null,
+        });
+
+        const traced = recordSpans();
+        const serverConfigLayer = ServerConfig.layerTest(canonicalMain, baseDir);
+        const serverLayer = McpHttpServer.layerMcpTransport(
+          McpHttpServer.layerWorkspaceToolkit,
+        ).pipe(
+          Layer.provide(
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) => Effect.succeed(shellFor(id)),
+              getThreadRecords: (id) =>
+                Effect.succeed(McpToolAccessTestkit.idleThreadProjection(shellFor(id))),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  thread: null,
+                  runs: [],
+                  messages: [],
+                  turnItems: [],
+                  providerSessions: [],
+                  providerThreads: [],
+                  providerTurns: [],
+                  checkpoints: [],
+                  pendingRequests: [],
+                  subagents: [],
+                  transfers: [],
+                } as never),
+            }),
+          ),
+          Layer.provide(
+            makeWorkspaceSupportLayer({
+              projects: { [projectId]: canonicalMain },
+              threadProjects: { [mainThread]: projectId, [wtThread]: projectId },
+            }),
+          ),
+          Layer.provide(serverConfigLayer),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              resolve: (token) => Effect.succeed(scopes.get(token)),
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+              authenticate: () => Effect.undefined,
+            }),
+          ),
+        );
+
+        yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.build,
+          Effect.withTracer(traced.tracer),
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+
+        const callToolFor = (token: string) =>
+          Effect.gen(function* () {
+            const headers = {
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${token}`,
+              "mcp-protocol-version": "2025-06-18",
+            };
+            const init = yield* httpClient.post("/mcp", {
+              headers,
+              body: HttpBody.text(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "initialize",
+                  params: {
+                    protocolVersion: "2025-06-18",
+                    capabilities: {},
+                    clientInfo: { name: "san-test", version: "1.0.0" },
+                  },
+                }),
+                "application/json",
+              ),
+            });
+            const sessionId = init.headers["mcp-session-id"]!;
+            let nextId = 2;
+            return (name: string, args: Record<string, unknown>) =>
+              httpClient
+                .post("/mcp", {
+                  headers: { ...headers, "mcp-session-id": sessionId },
+                  body: HttpBody.text(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: nextId++,
+                      method: "tools/call",
+                      params: { name, arguments: args },
+                    }),
+                    "application/json",
+                  ),
+                })
+                .pipe(
+                  Effect.flatMap((res) => res.json),
+                  Effect.map(
+                    (body) =>
+                      body as {
+                        readonly error?: { readonly code: number; readonly message: string };
+                        readonly result?: {
+                          readonly isError?: boolean;
+                          readonly content?: ReadonlyArray<{
+                            readonly type: string;
+                            readonly text?: string;
+                          }>;
+                        };
+                      },
+                  ),
+                );
+          });
+
+        const callMain = yield* callToolFor("mainToken");
+        const callWt = yield* callToolFor("wtToken");
+
+        // 1. ec_ws_search with file_glob alias + numeric cursor: 0.
+        const spansBeforeSearch = traced.spans.length;
+        const searchRes = yield* callMain("ec_ws_search", {
+          file_glob: "*.ts",
+          cursor: 0,
+          query: "SAN_NEEDLE",
+        });
+        expect(searchRes.error).toBeUndefined();
+        expect(searchRes.result?.isError).toBe(false);
+        const searchText = searchRes.result?.content?.[0]?.text ?? "";
+        expect(searchText).toContain("match.ts");
+        expect(searchText).not.toContain("coerced");
+        const searchSpan = traced.spans
+          .slice(spansBeforeSearch)
+          .find((span) => span.name === "mcp.tool.ec_ws_search");
+        const searchAttrs = Object.fromEntries(searchSpan?.attributes ?? []);
+        expect(searchAttrs["mcp.sanitizer.coercions_count"]).toBe(2);
+        expect(searchAttrs["mcp.sanitizer.coercion_kinds"]).toBe(
+          "cursor_number_to_string,search_file_glob_alias",
+        );
+        expect(JSON.stringify(searchAttrs)).not.toContain("SAN_NEEDLE");
+        expect(JSON.stringify(searchAttrs)).not.toContain(canonicalMain);
+
+        // 2. ec_ws_read with end_line > 500 clamped cleanly before schema validation.
+        const spansBeforeBigRead = traced.spans.length;
+        const bigReadRes = yield* callMain("ec_ws_read", {
+          path: "big.txt",
+          start_line: 1,
+          end_line: 600,
+        });
+        expect(bigReadRes.error).toBeUndefined();
+        expect(bigReadRes.result?.isError).toBe(false);
+        const bigReadText = bigReadRes.result?.content?.[0]?.text ?? "";
+        expect(bigReadText).toContain("big.txt L1-200/600");
+        const bigReadSpan = traced.spans
+          .slice(spansBeforeBigRead)
+          .find((span) => span.name === "mcp.tool.ec_ws_read");
+        const bigReadAttrs = Object.fromEntries(bigReadSpan?.attributes ?? []);
+        expect(bigReadAttrs["mcp.sanitizer.coercions_count"]).toBe(1);
+        expect(bigReadAttrs["mcp.sanitizer.coercion_kinds"]).toBe("read_end_line_clamped");
+
+        // 3. Lowercase/mixed-slash root casing + root subpath auto-splitting.
+        const spansBeforeSplit = traced.spans.length;
+        const mangledSubRoot =
+          path.sep === "\\"
+            ? `${canonicalMain.toLowerCase().replaceAll("\\", "\\\\")}/sub`
+            : `${canonicalMain}//sub/`;
+        const splitRes = yield* callMain("ec_ws_read", {
+          root: mangledSubRoot,
+          path: "nested.txt",
+        });
+        expect(splitRes.error).toBeUndefined();
+        expect(splitRes.result?.isError).toBe(false);
+        expect(splitRes.result?.content?.[0]?.text).toContain("1| nested line");
+        const splitSpan = traced.spans
+          .slice(spansBeforeSplit)
+          .find((span) => span.name === "mcp.tool.ec_ws_read");
+        const splitAttrs = Object.fromEntries(splitSpan?.attributes ?? []);
+        expect(Number(splitAttrs["mcp.sanitizer.coercions_count"])).toBeGreaterThanOrEqual(2);
+        expect(String(splitAttrs["mcp.sanitizer.coercion_kinds"])).toContain("root_subpath_split");
+        expect(JSON.stringify(splitAttrs)).not.toContain("nested.txt");
+
+        // Clean call emits zero sanitizer span attributes.
+        const spansBeforeClean = traced.spans.length;
+        const cleanRes = yield* callMain("ec_ws_read", { path: "match.ts" });
+        expect(cleanRes.result?.isError).toBe(false);
+        const cleanSpan = traced.spans
+          .slice(spansBeforeClean)
+          .find((span) => span.name === "mcp.tool.ec_ws_read");
+        const cleanAttrs = Object.fromEntries(cleanSpan?.attributes ?? []);
+        expect(cleanAttrs["mcp.sanitizer.coercions_count"]).toBeUndefined();
+        expect(cleanAttrs["mcp.sanitizer.coercion_kinds"]).toBeUndefined();
+
+        // 4. Omitted root with absolute path inside allowed root succeeds,
+        //    and worktree-isolated thread is confined to its own worktree.
+        const spansBeforeMainAbs = traced.spans.length;
+        const mainAbsRes = yield* callMain("ec_ws_read", {
+          path: path.join(canonicalMain, "sub", "abs.txt"),
+        });
+        expect(mainAbsRes.result?.isError).toBe(false);
+        expect(mainAbsRes.result?.content?.[0]?.text).toContain("1| abs line");
+        const mainAbsSpan = traced.spans
+          .slice(spansBeforeMainAbs)
+          .find((span) => span.name === "mcp.tool.ec_ws_read");
+        const mainAbsAttrs = Object.fromEntries(mainAbsSpan?.attributes ?? []);
+        expect(String(mainAbsAttrs["mcp.sanitizer.coercion_kinds"])).toContain(
+          "root_inferred_from_abs_path",
+        );
+
+        const wtAbsInsideRes = yield* callWt("ec_ws_read", {
+          path: path.join(canonicalWorktree, "wt-only.txt"),
+        });
+        expect(wtAbsInsideRes.result?.isError).toBe(false);
+        expect(wtAbsInsideRes.result?.content?.[0]?.text).toContain("1| worktree line");
+
+        const wtAbsMainRes = yield* callWt("ec_ws_read", {
+          path: path.join(canonicalMain, "main-only.txt"),
+        });
+        expect(wtAbsMainRes.error).toBeUndefined();
+        expect(wtAbsMainRes.result?.isError).toBe(true);
+        expect(wtAbsMainRes.result?.content?.[0]?.text).toMatch(/^invalid_request: /);
+
+        // 5. Read-only Antigravity spill-file read succeeds; replace and transcript.jsonl are rejected.
+        const spillReadRes = yield* callMain("ec_ws_read", { path: spillOutputPath });
+        expect(spillReadRes.error).toBeUndefined();
+        expect(spillReadRes.result?.isError).toBe(false);
+        expect(spillReadRes.result?.content?.[0]?.text).toContain("1| spill line 1");
+
+        const spillReplaceRes = yield* callMain("ec_ws_replace", {
+          path: spillOutputPath,
+          line: 1,
+          old: "spill line 1",
+          new: "mutated",
+        });
+        expect(spillReplaceRes.result?.isError).toBe(true);
+        expect(yield* fs.readFileString(spillOutputPath)).toBe("spill line 1\nspill line 2\n");
+
+        const transcriptReadRes = yield* callMain("ec_ws_read", { path: spillTranscriptPath });
+        expect(transcriptReadRes.result?.isError).toBe(true);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer))),
+);
+
+it.effect(
+  "enforces leaf-inspector budget, ec_ws_read deduplication without disk re-reads, and activeRunId reset",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-insp-" });
+        const canonicalWorkspace = yield* fs.realPath(workspace);
+        const notesPath = path.join(canonicalWorkspace, "notes.txt");
+        yield* fs.writeFileString(
+          notesPath,
+          `${Array.from({ length: 120 }, (_, i) => `line ${i + 1}`).join("\n")}\n`,
+        );
+
+        let notesDiskReads = 0;
+        const countedFs = Layer.succeed(
+          FileSystem.FileSystem,
+          FileSystem.FileSystem.of({
+            ...fs,
+            readFile: (filePath) => {
+              if (filePath.endsWith("notes.txt")) notesDiskReads += 1;
+              return fs.readFile(filePath);
+            },
+            readFileString: (filePath, encoding) => {
+              if (filePath.endsWith("notes.txt")) notesDiskReads += 1;
+              return fs.readFileString(filePath, encoding);
+            },
+          }),
+        );
+
+        const projectId = ProjectId.make("project-insp");
+        const parentThreadId = ThreadId.make("thread-insp-parent");
+        const inspectorThreadId = ThreadId.make("thread-insp-child");
+        let activeRunId = RunId.make("run-insp-1");
+
+        const inspectorScope: McpInvocationContext.McpThreadInvocationScope = {
+          environmentId,
+          requestNamespace: "insp-session",
+          thread: {
+            threadId: inspectorThreadId,
+            providerSessionId: "insp-session",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        const shellFor = (id: ThreadId) => {
+          const base = {
+            ...McpToolAccessTestkit.liveThreadShell(id),
+            projectId,
+            activeRunId: id === inspectorThreadId ? activeRunId : null,
+          };
+          return id === inspectorThreadId
+            ? {
+                ...base,
+                lineage: {
+                  rootThreadId: parentThreadId,
+                  parentThreadId,
+                  relationshipToParent: "subagent" as const,
+                },
+              }
+            : base;
+        };
+
+        const traced = recordSpans();
+        const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (id) => Effect.succeed(shellFor(id)),
+          getThreadRecords: (id, _fields, filter) =>
+            Effect.sync(() => {
+              const projection = McpToolAccessTestkit.idleThreadProjection(shellFor(id));
+              return {
+                ...projection,
+                runs:
+                  id === inspectorThreadId
+                    ? [
+                        {
+                          id: activeRunId,
+                          ordinal: activeRunId === "run-insp-1" ? 1 : 2,
+                          status: "running",
+                        } as never,
+                      ]
+                    : [],
+                subagents:
+                  id === parentThreadId &&
+                  filter?.subagentChildThreadIds?.includes(inspectorThreadId)
+                    ? [
+                        {
+                          childThreadId: inspectorThreadId,
+                          prompt: taskPrompt({ role: "inspector", task: "Inspect workspace." }),
+                        } as OrchestrationV2Subagent,
+                      ]
+                    : [],
+              };
+            }),
+          getProjectThreadRecords: () =>
+            Effect.succeed({
+              thread: null,
+              runs: [],
+              messages: [],
+              turnItems: [],
+              providerSessions: [],
+              providerThreads: [],
+              providerTurns: [],
+              checkpoints: [],
+              pendingRequests: [],
+              subagents: [],
+              transfers: [],
+            } as never),
+        });
+
+        const serverConfigLayer = ServerConfig.layerTest(canonicalWorkspace, {
+          prefix: "ec-mcp-insp-cfg-",
+        });
+        const workspaceSupport = makeWorkspaceSupportLayer({
+          projects: { [projectId]: canonicalWorkspace },
+          threadProjects: { [parentThreadId]: projectId, [inspectorThreadId]: projectId },
+        });
+        const scratchpadLayer = McpHttpServer.toolkitRegistration(
+          ScratchpadToolkit,
+          McpToolAccess.toLayer(ScratchpadToolkit, {
+            ec_scratchpad: McpToolAccess.reads(() =>
+              Effect.succeed({ byteLength: 10, revision: "rev-1", exists: true, notes: "notes" }),
+            ),
+            ec_checklist: McpToolAccess.reads(() =>
+              Effect.succeed({ revision: "rev-1", items: [] }),
+            ),
+          }),
+        );
+
+        const serverLayer = Layer.mergeAll(
+          McpHttpServer.layerWorkspaceToolkit,
+          scratchpadLayer,
+        ).pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(countedFs),
+          Layer.provide(threadsLayer),
+          Layer.provide(workspaceSupport),
+          Layer.provide(serverConfigLayer),
+          Layer.provide(ServerSettings.layerTest()),
+        );
+
+        const serverContext = yield* Layer.build(serverLayer).pipe(
+          Effect.withTracer(traced.tracer),
+        );
+        const server = Context.get(serverContext, McpServer.McpServer);
+
+        const callInspector = (name: string, args: Record<string, unknown>) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, inspectorScope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+              Effect.provide(countedFs),
+              Effect.withTracer(traced.tracer),
+            );
+
+        const textOf = (result: McpSchema.CallToolResult) =>
+          result.content
+            .filter(
+              (block): block is { readonly type: "text"; readonly text: string } =>
+                block.type === "text",
+            )
+            .map((block) => block.text)
+            .join("\n");
+
+        // Call 1: fresh disk read, clean output (no budget warning).
+        const r1 = yield* callInspector("ec_ws_read", {
+          path: "notes.txt",
+          start_line: 1,
+          end_line: 40,
+        });
+        expect(r1.isError).toBe(false);
+        expect(textOf(r1)).toContain("1| line 1");
+        expect(textOf(r1)).not.toContain("[Inspector budget warning:");
+        expect(notesDiskReads).toBe(1);
+
+        // Call 2: exact duplicate short-circuits without hitting disk.
+        const spansBeforeDedup = traced.spans.length;
+        const r2 = yield* callInspector("ec_ws_read", {
+          path: "notes.txt",
+          start_line: 1,
+          end_line: 40,
+        });
+        expect(r2.isError).toBe(false);
+        expect(textOf(r2)).toContain("already read earlier in this run");
+        expect(notesDiskReads).toBe(1);
+        const dedupSpan = traced.spans
+          .slice(spansBeforeDedup)
+          .find((span) => span.name === "mcp.tool.ec_ws_read");
+        const dedupAttrs = Object.fromEntries(dedupSpan?.attributes ?? []);
+        expect(dedupAttrs["mcp.inspector.call_count"]).toBe(2);
+        expect(dedupAttrs["mcp.inspector.deduped_slices"]).toBe(1);
+        expect(dedupAttrs["mcp.inspector.budget_blocked"]).toBeUndefined();
+
+        // Call 3: partial overlap trims prefix [25..40] and fetches only [41..60].
+        const r3 = yield* callInspector("ec_ws_read", {
+          path: "notes.txt",
+          start_line: 25,
+          end_line: 60,
+        });
+        expect(r3.isError).toBe(false);
+        expect(textOf(r3)).toContain("[notes.txt L25-40 already read earlier in this run]");
+        expect(textOf(r3)).toContain("notes.txt L41-60/120");
+        expect(notesDiskReads).toBe(2);
+
+        // Calls 4..17 stay clean without budget warnings.
+        for (let callNum = 4; callNum <= 17; callNum += 1) {
+          const res = yield* callInspector("ec_ws_search", { query: `line ${callNum}` });
+          expect(res.isError).toBe(false);
+          expect(textOf(res)).not.toContain("[Inspector budget warning:");
+        }
+
+        // Calls 18..25 append the inspector budget wrap-up warning.
+        for (let callNum = 18; callNum <= 25; callNum += 1) {
+          const res = yield* callInspector("ec_ws_search", { query: `line ${callNum}` });
+          expect(res.isError).toBe(false);
+          expect(textOf(res)).toContain(`[Inspector budget warning: call ${callNum}/25.`);
+        }
+
+        // Call 26 blocks ec_ws_search with actionable synthesis prompt and span telemetry.
+        const spansBeforeBlock = traced.spans.length;
+        const r26 = yield* callInspector("ec_ws_search", { query: "line 26" });
+        expect(r26.isError).toBe(true);
+        expect(textOf(r26)).toContain("capability_denied:");
+        expect(textOf(r26)).toContain("Inspector budget exceeded: call 26/25");
+        const blockSpan = traced.spans
+          .slice(spansBeforeBlock)
+          .find((span) => span.name === "mcp.tool.ec_ws_search");
+        const blockAttrs = Object.fromEntries(blockSpan?.attributes ?? []);
+        expect(blockAttrs["mcp.inspector.call_count"]).toBe(26);
+        expect(blockAttrs["mcp.inspector.budget_blocked"]).toBe(true);
+
+        // Call 27 blocks ec_ws_read without reading disk.
+        const readsBeforeBlockedRead = notesDiskReads;
+        const r27 = yield* callInspector("ec_ws_read", {
+          path: "notes.txt",
+          start_line: 80,
+          end_line: 100,
+        });
+        expect(r27.isError).toBe(true);
+        expect(textOf(r27)).toContain("Inspector budget exceeded: call 27/25");
+        expect(notesDiskReads).toBe(readsBeforeBlockedRead);
+
+        // Call 28: ec_scratchpad(action: "read") remains allowed after budget is exceeded.
+        const r28 = yield* callInspector("ec_scratchpad", { action: "read" });
+        expect(r28.isError).toBe(false);
+        expect(r28.structuredContent).toEqual({
+          byteLength: 10,
+          revision: "rev-1",
+          exists: true,
+          notes: "notes",
+        });
+
+        // Advancing activeRunId resets both call budget and ec_ws_read deduplication.
+        activeRunId = RunId.make("run-insp-2");
+        const resetRead = yield* callInspector("ec_ws_read", {
+          path: "notes.txt",
+          start_line: 1,
+          end_line: 40,
+        });
+        expect(resetRead.isError).toBe(false);
+        expect(textOf(resetRead)).toContain("1| line 1");
+        expect(textOf(resetRead)).not.toContain("already read earlier in this run");
+        expect(textOf(resetRead)).not.toContain("[Inspector budget warning:");
+        expect(notesDiskReads).toBe(readsBeforeBlockedRead + 1);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

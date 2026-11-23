@@ -1,0 +1,767 @@
+import type { OrchestrationV2Run, RunId, ThreadId } from "@egresscode/contracts";
+import { normalizeProjectPathForComparison } from "@egresscode/shared/path";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+
+import * as ServerConfig from "../config.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { type DelegatedLineageRole, resolveCallerDelegatedRole } from "./delegatedRoleLineage.ts";
+import * as McpInvocationContext from "./McpInvocationContext.ts";
+
+export const INSPECTOR_SOFT_CALL_WARN = 18;
+export const INSPECTOR_HARD_CALL_CAP = 25;
+export const INSPECTOR_SOFT_LINE_WARN = 2_000;
+export const INSPECTOR_HARD_LINE_CAP = 3_000;
+
+const MAX_STATE_DIRS = 16;
+const MAX_RUN_STATES = 256;
+const MAX_THREAD_LEDGERS = 128;
+const MAX_LEDGER_FILES_PER_THREAD = 48;
+const MAX_LEDGER_UTF8_BYTES = 1_600;
+const MAX_SYMBOLS_PER_INTERVAL = 3;
+const DEFAULT_STATE_DIR_BUCKET = "__default__";
+
+const ACTIVE_RUN_STATUSES = [
+  "preparing",
+  "starting",
+  "running",
+  "waiting",
+] as const satisfies ReadonlyArray<OrchestrationV2Run["status"]>;
+
+const ACTIVE_RUN_STATUS_SET = new Set<OrchestrationV2Run["status"]>(ACTIVE_RUN_STATUSES);
+
+const LEDGER_HEADER =
+  "<workspace_read_ledger>\nVisited workspace ranges earlier in this session (re-read only if needed):\n";
+const LEDGER_FOOTER = "\n</workspace_read_ledger>";
+
+const utf8Encoder = new TextEncoder();
+
+export interface WorkspaceCallerIdentity {
+  readonly threadId: ThreadId | undefined;
+  readonly runId: RunId | undefined;
+  readonly runKey: string | undefined;
+  readonly delegatedRole: DelegatedLineageRole | undefined;
+}
+
+export interface CheckReadSliceInput {
+  readonly runKey: string | undefined;
+  readonly threadId: ThreadId | string | undefined;
+  readonly canonicalRoot: string;
+  readonly relPath: string;
+  readonly displayPath: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly fileSignature: string;
+  readonly force?: boolean;
+}
+
+export type CheckReadSliceResult =
+  | { readonly deduplicated: false }
+  | {
+      readonly deduplicated: true;
+      readonly coveredStartLine: number;
+      readonly coveredEndLine: number;
+      readonly stub: string;
+    };
+
+export interface RecordReadSliceInput {
+  readonly runKey: string | undefined;
+  readonly threadId: ThreadId | string | undefined;
+  readonly canonicalRoot: string;
+  readonly relPath: string;
+  readonly displayPath: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly fileSignature: string;
+  readonly symbolLabel?: string;
+}
+
+export type InspectorReadBudgetCheckResult =
+  | { readonly allowed: true; readonly calls: number; readonly lines: number }
+  | {
+      readonly allowed: false;
+      readonly calls: number;
+      readonly lines: number;
+      readonly message: string;
+    };
+
+export interface InspectorReadUsageResult {
+  readonly calls: number;
+  readonly lines: number;
+  readonly softWarning: string | undefined;
+}
+
+export interface WorkspaceRunStateShape {
+  readonly checkReadSlice: (input: CheckReadSliceInput) => CheckReadSliceResult;
+  readonly recordReadSlice: (input: RecordReadSliceInput) => void;
+  readonly consumeCompactionLedger: (
+    threadId: ThreadId | string,
+    compactionMarkerKey: string,
+  ) => string | undefined;
+  readonly clearThreadLedger: (threadId: ThreadId | string) => void;
+  readonly syncThreadContextBoundary: (
+    threadId: ThreadId | string,
+    boundaryOrdinal: number,
+  ) => void;
+  readonly hasThreadState: (threadId: ThreadId | string) => boolean;
+  readonly checkInspectorReadBudget: (runKey: string | undefined) => InspectorReadBudgetCheckResult;
+  readonly recordInspectorReadUsage: (
+    runKey: string | undefined,
+    returnedLines: number,
+  ) => InspectorReadUsageResult;
+  readonly getCachedDelegatedRole: (runKey: string) => {
+    readonly resolved: boolean;
+    readonly role: DelegatedLineageRole | undefined;
+  };
+  readonly setCachedDelegatedRole: (runKey: string, role: DelegatedLineageRole | undefined) => void;
+}
+
+interface ReadLineInterval {
+  startLine: number;
+  endLine: number;
+}
+
+interface RunFileReadState {
+  fileSignature: string;
+  intervals: Array<ReadLineInterval>;
+}
+
+interface RunStateEntry {
+  compactionEpoch: number;
+  files: Map<string, RunFileReadState>;
+  inspectorCalls: number;
+  inspectorLines: number;
+  delegatedRoleResolved: boolean;
+  delegatedRole: DelegatedLineageRole | undefined;
+}
+
+interface LedgerSymbolAnnotation {
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly label: string;
+}
+
+interface ThreadLedgerFileEntry {
+  displayPath: string;
+  fileSignature: string;
+  intervals: Array<ReadLineInterval>;
+  symbols: Array<LedgerSymbolAnnotation>;
+}
+
+interface ThreadLedgerEntry {
+  compactionEpoch: number;
+  lastConsumedCompactionMarkerKey: string | undefined;
+  lastContextBoundaryOrdinal: number;
+  files: BoundedLruMap<string, ThreadLedgerFileEntry>;
+}
+
+class BoundedLruMap<K, V> {
+  readonly #maxEntries: number;
+  readonly #map = new Map<K, V>();
+
+  constructor(maxEntries: number) {
+    this.#maxEntries = maxEntries;
+  }
+
+  get size(): number {
+    return this.#map.size;
+  }
+
+  get(key: K): V | undefined {
+    const value = this.#map.get(key);
+    if (value === undefined) return undefined;
+    this.#map.delete(key);
+    this.#map.set(key, value);
+    return value;
+  }
+
+  peek(key: K): V | undefined {
+    return this.#map.get(key);
+  }
+
+  set(key: K, value: V): void {
+    if (this.#map.has(key)) {
+      this.#map.delete(key);
+    }
+    this.#map.set(key, value);
+    while (this.#map.size > this.#maxEntries) {
+      const oldestKey = this.#map.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#map.delete(oldestKey);
+    }
+  }
+
+  delete(key: K): boolean {
+    return this.#map.delete(key);
+  }
+
+  clear(): void {
+    this.#map.clear();
+  }
+
+  entries(): IterableIterator<[K, V]> {
+    return this.#map.entries();
+  }
+
+  values(): IterableIterator<V> {
+    return this.#map.values();
+  }
+}
+
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).byteLength;
+}
+
+function fnv1a32Hex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+export function computeWorkspaceFileSignature(
+  mtimeMs: number,
+  sizeBytes: number,
+  content: string,
+): string {
+  const normalizedMtime = Number.isFinite(mtimeMs) ? Math.trunc(mtimeMs) : 0;
+  const normalizedSize = Number.isFinite(sizeBytes) ? Math.trunc(sizeBytes) : 0;
+  return `${normalizedMtime}:${normalizedSize}:${fnv1a32Hex(content)}`;
+}
+
+function normalizeFileKey(canonicalRoot: string, relPath: string): string {
+  const rootKey = normalizeProjectPathForComparison(canonicalRoot);
+  const relKey = relPath.replaceAll("\\", "/").replace(/^\/+/, "");
+  return `${rootKey}\0${relKey}`;
+}
+
+function normalizeStateDirKey(stateDir: string | undefined): string {
+  if (typeof stateDir !== "string" || stateDir.trim().length === 0) {
+    return DEFAULT_STATE_DIR_BUCKET;
+  }
+  return normalizeProjectPathForComparison(stateDir);
+}
+
+function coalesceIntervals(
+  existing: ReadonlyArray<ReadLineInterval>,
+  next: ReadLineInterval,
+): Array<ReadLineInterval> {
+  const sorted = [...existing, { startLine: next.startLine, endLine: next.endLine }].sort(
+    (a, b) => a.startLine - b.startLine || a.endLine - b.endLine,
+  );
+  const merged: Array<ReadLineInterval> = [];
+  for (const interval of sorted) {
+    const previous = merged.at(-1);
+    if (previous === undefined || interval.startLine > previous.endLine + 1) {
+      merged.push({ startLine: interval.startLine, endLine: interval.endLine });
+    } else if (interval.endLine > previous.endLine) {
+      previous.endLine = interval.endLine;
+    }
+  }
+  return merged;
+}
+
+function formatLedgerFileLine(entry: ThreadLedgerFileEntry): string {
+  const renderedRanges = entry.intervals.map((interval) => {
+    const labels: Array<string> = [];
+    for (const sym of entry.symbols) {
+      if (sym.startLine <= interval.endLine && sym.endLine >= interval.startLine) {
+        if (!labels.includes(sym.label)) {
+          labels.push(sym.label);
+          if (labels.length >= MAX_SYMBOLS_PER_INTERVAL) break;
+        }
+      }
+    }
+    const base = `L${interval.startLine}-L${interval.endLine}`;
+    return labels.length > 0 ? `${base} [${labels.join(", ")}]` : base;
+  });
+  return `- ${entry.displayPath}: ${renderedRanges.join(", ")}`;
+}
+
+function clipUtf8Line(line: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (utf8ByteLength(line) <= maxBytes) return line;
+  const suffix = "...";
+  const suffixBytes = utf8ByteLength(suffix);
+  if (maxBytes <= suffixBytes) return "";
+  const targetBytes = maxBytes - suffixBytes;
+  let low = 0;
+  let high = line.length;
+  while (low < high) {
+    const mid = (low + high + 1) >>> 1;
+    if (utf8ByteLength(line.slice(0, mid)) <= targetBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return `${line.slice(0, low)}${suffix}`;
+}
+
+function renderCompactionLedger(
+  files: BoundedLruMap<string, ThreadLedgerFileEntry>,
+): string | undefined {
+  if (files.size === 0) return undefined;
+  const baseBytes = utf8ByteLength(LEDGER_HEADER) + utf8ByteLength(LEDGER_FOOTER);
+  let remainingBytes = MAX_LEDGER_UTF8_BYTES - baseBytes;
+  if (remainingBytes <= 0) return undefined;
+
+  // Iterate most-recently-read files first so overflow keeps the freshest ranges.
+  const recentEntries = [...files.values()].reverse();
+  const lines: Array<string> = [];
+  for (const entry of recentEntries) {
+    const line = formatLedgerFileLine(entry);
+    const separatorBytes = lines.length > 0 ? 1 : 0;
+    const neededBytes = separatorBytes + utf8ByteLength(line);
+    if (neededBytes <= remainingBytes) {
+      lines.push(line);
+      remainingBytes -= neededBytes;
+      continue;
+    }
+    if (lines.length === 0) {
+      const clipped = clipUtf8Line(line, remainingBytes);
+      if (clipped.length > 0) {
+        lines.push(clipped);
+      }
+    }
+    break;
+  }
+
+  if (lines.length === 0) return undefined;
+  return `${LEDGER_HEADER}${lines.join("\n")}${LEDGER_FOOTER}`;
+}
+
+function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
+  const runStates = new BoundedLruMap<string, RunStateEntry>(MAX_RUN_STATES);
+  const threadLedgers = new BoundedLruMap<string, ThreadLedgerEntry>(MAX_THREAD_LEDGERS);
+
+  const getOrCreateThreadLedger = (threadId: string): ThreadLedgerEntry => {
+    const existing = threadLedgers.get(threadId);
+    if (existing !== undefined) return existing;
+    const created: ThreadLedgerEntry = {
+      compactionEpoch: 0,
+      lastConsumedCompactionMarkerKey: undefined,
+      lastContextBoundaryOrdinal: 0,
+      files: new BoundedLruMap<string, ThreadLedgerFileEntry>(MAX_LEDGER_FILES_PER_THREAD),
+    };
+    threadLedgers.set(threadId, created);
+    return created;
+  };
+
+  const currentCompactionEpoch = (threadId: string | undefined): number => {
+    if (threadId === undefined) return 0;
+    return threadLedgers.peek(threadId)?.compactionEpoch ?? 0;
+  };
+
+  const getOrCreateRunState = (runKey: string, epoch: number): RunStateEntry => {
+    const existing = runStates.get(runKey);
+    if (existing !== undefined) {
+      if (existing.compactionEpoch !== epoch) {
+        existing.files.clear();
+        existing.compactionEpoch = epoch;
+      }
+      return existing;
+    }
+    const created: RunStateEntry = {
+      compactionEpoch: epoch,
+      files: new Map<string, RunFileReadState>(),
+      inspectorCalls: 0,
+      inspectorLines: 0,
+      delegatedRoleResolved: false,
+      delegatedRole: undefined,
+    };
+    runStates.set(runKey, created);
+    return created;
+  };
+
+  const clearRunDedupForThread = (threadId: string): void => {
+    const prefix = `${threadId}::`;
+    for (const [key, entry] of runStates.entries()) {
+      if (key.startsWith(prefix)) {
+        entry.files.clear();
+      }
+    }
+  };
+
+  const checkReadSlice = (input: CheckReadSliceInput): CheckReadSliceResult => {
+    if (input.startLine < 1 || input.endLine < input.startLine) {
+      return { deduplicated: false };
+    }
+    const threadId = input.threadId;
+    const fileKey = normalizeFileKey(input.canonicalRoot, input.relPath);
+    const epoch = currentCompactionEpoch(threadId);
+
+    // Check and invalidate stale thread ledger signature if file changed.
+    if (threadId !== undefined) {
+      const ledger = threadLedgers.peek(threadId);
+      const ledgerFile = ledger?.files.peek(fileKey);
+      if (ledgerFile !== undefined && ledgerFile.fileSignature !== input.fileSignature) {
+        ledger?.files.delete(fileKey);
+      }
+    }
+
+    if (input.runKey === undefined) {
+      return { deduplicated: false };
+    }
+
+    const runState = runStates.get(input.runKey);
+    if (runState === undefined) {
+      return { deduplicated: false };
+    }
+    if (runState.compactionEpoch !== epoch) {
+      runState.files.clear();
+      runState.compactionEpoch = epoch;
+      return { deduplicated: false };
+    }
+
+    const fileState = runState.files.get(fileKey);
+    if (fileState === undefined) {
+      return { deduplicated: false };
+    }
+    if (fileState.fileSignature !== input.fileSignature) {
+      runState.files.delete(fileKey);
+      return { deduplicated: false };
+    }
+
+    if (input.force === true) {
+      return { deduplicated: false };
+    }
+
+    for (const interval of fileState.intervals) {
+      if (interval.startLine <= input.startLine && input.endLine <= interval.endLine) {
+        return {
+          deduplicated: true,
+          coveredStartLine: interval.startLine,
+          coveredEndLine: interval.endLine,
+          stub: `${input.displayPath}: already read earlier in this run at L${interval.startLine}-L${interval.endLine}; pass force: true to re-read`,
+        };
+      }
+    }
+    return { deduplicated: false };
+  };
+
+  const recordReadSlice = (input: RecordReadSliceInput): void => {
+    if (input.startLine < 1 || input.endLine < input.startLine) {
+      return;
+    }
+    const threadId = input.threadId;
+    const fileKey = normalizeFileKey(input.canonicalRoot, input.relPath);
+    const epoch = currentCompactionEpoch(threadId);
+
+    if (input.runKey !== undefined) {
+      const runState = getOrCreateRunState(input.runKey, epoch);
+      const existingFile = runState.files.get(fileKey);
+      if (existingFile === undefined || existingFile.fileSignature !== input.fileSignature) {
+        runState.files.set(fileKey, {
+          fileSignature: input.fileSignature,
+          intervals: [{ startLine: input.startLine, endLine: input.endLine }],
+        });
+      } else {
+        existingFile.intervals = coalesceIntervals(existingFile.intervals, {
+          startLine: input.startLine,
+          endLine: input.endLine,
+        });
+      }
+    }
+
+    if (threadId !== undefined) {
+      const ledger = getOrCreateThreadLedger(threadId);
+      const existingLedgerFile = ledger.files.get(fileKey);
+      const symbolAnnotation =
+        input.symbolLabel !== undefined && input.symbolLabel.trim().length > 0
+          ? {
+              startLine: input.startLine,
+              endLine: input.endLine,
+              label: input.symbolLabel.trim(),
+            }
+          : undefined;
+      if (
+        existingLedgerFile === undefined ||
+        existingLedgerFile.fileSignature !== input.fileSignature
+      ) {
+        ledger.files.set(fileKey, {
+          displayPath: input.displayPath,
+          fileSignature: input.fileSignature,
+          intervals: [{ startLine: input.startLine, endLine: input.endLine }],
+          symbols: symbolAnnotation === undefined ? [] : [symbolAnnotation],
+        });
+      } else {
+        existingLedgerFile.displayPath = input.displayPath;
+        existingLedgerFile.intervals = coalesceIntervals(existingLedgerFile.intervals, {
+          startLine: input.startLine,
+          endLine: input.endLine,
+        });
+        if (
+          symbolAnnotation !== undefined &&
+          !existingLedgerFile.symbols.some(
+            (existing) =>
+              existing.label === symbolAnnotation.label &&
+              existing.startLine === symbolAnnotation.startLine &&
+              existing.endLine === symbolAnnotation.endLine,
+          )
+        ) {
+          existingLedgerFile.symbols.push(symbolAnnotation);
+        }
+        ledger.files.set(fileKey, existingLedgerFile);
+      }
+    }
+  };
+
+  const consumeCompactionLedger = (
+    threadId: ThreadId | string,
+    compactionMarkerKey: string,
+  ): string | undefined => {
+    if (compactionMarkerKey.length === 0) return undefined;
+    const ledger = getOrCreateThreadLedger(threadId);
+    if (ledger.lastConsumedCompactionMarkerKey === compactionMarkerKey) {
+      return undefined;
+    }
+    ledger.lastConsumedCompactionMarkerKey = compactionMarkerKey;
+    ledger.compactionEpoch += 1;
+    clearRunDedupForThread(threadId);
+    return renderCompactionLedger(ledger.files);
+  };
+
+  const clearThreadLedger = (threadId: ThreadId | string): void => {
+    const ledger = threadLedgers.peek(threadId);
+    if (ledger !== undefined) {
+      ledger.files.clear();
+      ledger.lastConsumedCompactionMarkerKey = undefined;
+      ledger.compactionEpoch += 1;
+    }
+    clearRunDedupForThread(threadId);
+  };
+
+  const syncThreadContextBoundary = (
+    threadId: ThreadId | string,
+    boundaryOrdinal: number,
+  ): void => {
+    if (boundaryOrdinal <= 0) return;
+    const ledger = threadLedgers.get(threadId);
+    if (ledger === undefined) {
+      const created = getOrCreateThreadLedger(threadId);
+      created.lastContextBoundaryOrdinal = boundaryOrdinal;
+      return;
+    }
+    if (boundaryOrdinal > ledger.lastContextBoundaryOrdinal) {
+      ledger.files.clear();
+      ledger.lastConsumedCompactionMarkerKey = undefined;
+      ledger.compactionEpoch += 1;
+      ledger.lastContextBoundaryOrdinal = boundaryOrdinal;
+      clearRunDedupForThread(threadId);
+    }
+  };
+
+  const hasThreadState = (threadId: ThreadId | string): boolean => {
+    const ledger = threadLedgers.peek(threadId);
+    return ledger !== undefined && ledger.files.size > 0;
+  };
+
+  const checkInspectorReadBudget = (runKey: string | undefined): InspectorReadBudgetCheckResult => {
+    if (runKey === undefined) {
+      return { allowed: true, calls: 0, lines: 0 };
+    }
+    const runState = runStates.peek(runKey);
+    const calls = runState?.inspectorCalls ?? 0;
+    const lines = runState?.inspectorLines ?? 0;
+    if (calls >= INSPECTOR_HARD_CALL_CAP || lines >= INSPECTOR_HARD_LINE_CAP) {
+      return {
+        allowed: false,
+        calls,
+        lines,
+        message: `Leaf-inspector read budget exhausted (${calls}/${INSPECTOR_HARD_CALL_CAP} calls, ${lines}/3,000 lines). Do not call ec_ws_read or ec_ws_search again; synthesize your evidence brief from the gathered findings and finish now.`,
+      };
+    }
+    return { allowed: true, calls, lines };
+  };
+
+  const recordInspectorReadUsage = (
+    runKey: string | undefined,
+    returnedLines: number,
+  ): InspectorReadUsageResult => {
+    if (runKey === undefined) {
+      return { calls: 0, lines: 0, softWarning: undefined };
+    }
+    const existing = runStates.get(runKey);
+    const runState = existing ?? getOrCreateRunState(runKey, 0);
+    runState.inspectorCalls += 1;
+    const addedLines = Number.isFinite(returnedLines) ? Math.max(0, Math.trunc(returnedLines)) : 0;
+    runState.inspectorLines += addedLines;
+    const calls = runState.inspectorCalls;
+    const lines = runState.inspectorLines;
+    const softWarning =
+      calls >= INSPECTOR_SOFT_CALL_WARN || lines >= INSPECTOR_SOFT_LINE_WARN
+        ? `\n\n[inspector_budget: ${calls}/${INSPECTOR_HARD_CALL_CAP} calls, ${lines}/${INSPECTOR_HARD_LINE_CAP} lines - wrap up exploration and synthesize your evidence brief soon]`
+        : undefined;
+    return { calls, lines, softWarning };
+  };
+
+  const getCachedDelegatedRole = (runKey: string) => {
+    const runState = runStates.peek(runKey);
+    if (runState === undefined || !runState.delegatedRoleResolved) {
+      return { resolved: false, role: undefined };
+    }
+    return { resolved: true, role: runState.delegatedRole };
+  };
+
+  const setCachedDelegatedRole = (runKey: string, role: DelegatedLineageRole | undefined): void => {
+    const existing = runStates.get(runKey);
+    const runState = existing ?? getOrCreateRunState(runKey, 0);
+    runState.delegatedRoleResolved = true;
+    runState.delegatedRole = role;
+  };
+
+  return {
+    checkReadSlice,
+    recordReadSlice,
+    consumeCompactionLedger,
+    clearThreadLedger,
+    syncThreadContextBoundary,
+    hasThreadState,
+    checkInspectorReadBudget,
+    recordInspectorReadUsage,
+    getCachedDelegatedRole,
+    setCachedDelegatedRole,
+  };
+}
+
+const defaultStoresByStateDir = new BoundedLruMap<string, WorkspaceRunStateShape>(MAX_STATE_DIRS);
+
+function getDefaultStoreForStateDir(stateDir: string | undefined): WorkspaceRunStateShape {
+  const key = normalizeStateDirKey(stateDir);
+  const existing = defaultStoresByStateDir.get(key);
+  if (existing !== undefined) return existing;
+  const created = makeWorkspaceRunStateStore();
+  defaultStoresByStateDir.set(key, created);
+  return created;
+}
+
+export class WorkspaceRunState extends Context.Service<WorkspaceRunState, WorkspaceRunStateShape>()(
+  "ec/mcp/WorkspaceRunState",
+) {
+  static readonly layerTest = (): Layer.Layer<WorkspaceRunState> =>
+    Layer.sync(WorkspaceRunState, makeWorkspaceRunStateStore);
+}
+
+export const resolveWorkspaceRunState = Effect.fn("WorkspaceRunState.resolve")(
+  function* (options?: {
+    readonly layerService?: Option.Option<WorkspaceRunStateShape>;
+    readonly fallbackStateDir?: string;
+  }) {
+    const callService = yield* Effect.serviceOption(WorkspaceRunState);
+    if (Option.isSome(callService)) return callService.value;
+    if (options?.layerService !== undefined && Option.isSome(options.layerService)) {
+      return options.layerService.value;
+    }
+    const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const stateDir = Option.isSome(serverConfig)
+      ? serverConfig.value.stateDir
+      : options?.fallbackStateDir;
+    return getDefaultStoreForStateDir(stateDir);
+  },
+);
+
+function selectActiveOrLatestRunId(runs: ReadonlyArray<OrchestrationV2Run>): RunId | undefined {
+  let latestActive: OrchestrationV2Run | undefined;
+  let latestAny: OrchestrationV2Run | undefined;
+  for (const candidate of runs) {
+    if (latestAny === undefined || candidate.ordinal > latestAny.ordinal) {
+      latestAny = candidate;
+    }
+    if (
+      ACTIVE_RUN_STATUS_SET.has(candidate.status) &&
+      (latestActive === undefined || candidate.ordinal > latestActive.ordinal)
+    ) {
+      latestActive = candidate;
+    }
+  }
+  return latestActive?.id ?? latestAny?.id;
+}
+
+export const resolveWorkspaceCallerIdentity = Effect.fn("WorkspaceRunState.resolveCallerIdentity")(
+  function* (storeOverride?: WorkspaceRunStateShape): Effect.fn.Return<WorkspaceCallerIdentity> {
+    const invocationOption = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+    if (Option.isNone(invocationOption)) {
+      return {
+        threadId: undefined,
+        runId: undefined,
+        runKey: undefined,
+        delegatedRole: undefined,
+      };
+    }
+    const scope = invocationOption.value;
+    const threadCaller = scope.thread;
+    if (threadCaller === undefined) {
+      return {
+        threadId: undefined,
+        runId: undefined,
+        runKey: undefined,
+        delegatedRole: undefined,
+      };
+    }
+    const threadId = threadCaller.threadId;
+    const providerSessionId = threadCaller.providerSessionId;
+    const threadsOption = yield* Effect.serviceOption(
+      ThreadManagementService.ThreadManagementService,
+    );
+
+    let runId: RunId | undefined;
+    let callerThreadRecord: Parameters<typeof resolveCallerDelegatedRole>[2] | undefined;
+
+    if (Option.isSome(threadsOption)) {
+      const threads = threadsOption.value;
+      const records = yield* Effect.suspend(() =>
+        threads.getThreadRecords(threadId, ["runs"], {
+          runStatuses: ACTIVE_RUN_STATUSES,
+          includeLatestRun: true,
+        }),
+      ).pipe(Effect.catchCause(() => Effect.undefined));
+      if (records !== undefined) {
+        runId = selectActiveOrLatestRunId(records.runs);
+        callerThreadRecord = records.thread;
+      }
+    }
+
+    const runKey =
+      runId !== undefined
+        ? `${threadId}::run:${runId}`
+        : `${threadId}::session:${providerSessionId && providerSessionId.length > 0 ? providerSessionId : "default"}`;
+
+    const store = storeOverride ?? (yield* resolveWorkspaceRunState());
+    const cachedRole = store.getCachedDelegatedRole(runKey);
+    if (cachedRole.resolved) {
+      return {
+        threadId,
+        runId,
+        runKey,
+        delegatedRole: cachedRole.role,
+      };
+    }
+
+    let delegatedRole: DelegatedLineageRole | undefined;
+    if (Option.isSome(threadsOption)) {
+      const threads = threadsOption.value;
+      const resolved = yield* Effect.suspend(() =>
+        resolveCallerDelegatedRole(scope, threads, callerThreadRecord),
+      ).pipe(
+        Effect.map((role) => ({ ok: true as const, role })),
+        Effect.catchCause(() => Effect.succeed({ ok: false as const, role: undefined })),
+      );
+      if (resolved.ok) {
+        delegatedRole = resolved.role;
+        store.setCachedDelegatedRole(runKey, delegatedRole);
+      }
+    }
+
+    return {
+      threadId,
+      runId,
+      runKey,
+      delegatedRole,
+    };
+  },
+);

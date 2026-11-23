@@ -127,39 +127,41 @@ const INSPECTOR_STANDING_PREAMBLE = `Call ec_lesson_read for the root named in t
 
 const INSPECTOR_PREINJECTED_STANDING_PREAMBLE = `You may call ec_scratchpad or ec_checklist with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_scratchpad (append/write/clear), or ec_checklist (add_item/update_item/remove_item/set/add/update/clear). Do not edit files or start builds.`;
 
-const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only); your MCP tool list is trimmed to your core read surface: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, ec_lesson_read, ec_lesson_search, ec_scratchpad (action: "read" only), and ec_checklist (action: "read" only). You may run at most one bounded shell command when ec_ws_* cannot answer. PR, issue, CI, preview, theme, and workbench MCP tools are omitted. Never call delegate_task, task_status, task_cancel, orchestrator_capabilities, ec_thread_launch, create_threads, ec_thread_send, ec_scratchpad (append/write/clear), ec_checklist (add_item/update_item/remove_item/set/add/update/clear), ec_lesson_add, ec_build_hint, pull_request_*, list_issues, read_issue, ci_logs, preview_*, ec_theme_*, component_workbench, device_*, or any tool that writes. Do not delegate further.`;
+const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only); your MCP tool list is trimmed to your core read surface: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, ec_lesson_read, ec_lesson_search, ec_scratchpad (action: "read" only), and ec_checklist (action: "read" only). Run at most one bounded shell command when ec_ws_* cannot answer. PR, issue, CI, preview, theme, and workbench MCP tools are omitted. Never call delegate_task, thread/task control, or write tools. Server read cap: soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines. Do not delegate further.`;
 
-const PLANNER_TOOL_SURFACE_GUARDRAIL = `Your initial MCP tool list is trimmed to core planning, bounded workspace, and team-state tools (ec_ws_*, ec_lesson_*, ec_scratchpad, ec_checklist, ec_build_hint, delegate_task, task_status); PR, issue, CI, preview, theme, and workbench tools are omitted up front and reachable via tool_search when deferred.`;
+const PLANNER_TOOL_SURFACE_GUARDRAIL = `Initial MCP tools: ec_ws_*, ec_lesson_*, ec_scratchpad, ec_checklist, ec_build_hint, delegate_task, task_status. PR, issue, CI, preview, theme, and workbench tools are omitted up front; use tool_search when deferred.`;
 
 const INSPECTOR_TOOL_MAP = [
-  "Native -> eccode tools (use exact names):",
-  "- Search/grep -> `eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string` from `next_cursor`).",
-  "- Read files -> `eccode.ec_ws_read` (`<=2` slices per `reads` call, `max_lines <= 500`, omit `<line>| ` prefix).",
+  "Native -> eccode tools (`eccode.*`):",
+  "- Search -> `eccode.ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend] spans).",
+  "- Read -> `eccode.ec_ws_read` (<=6 slices/call, max_lines<=200 (default 120, 600-line batch cap), { path, symbol, context_lines? }, force: true bypasses dedup, omit `<line>| `).",
   "- Tree/symbols/recent -> `eccode.ec_ws_map`, `eccode.ec_ws_symbols`, `eccode.ec_ws_recent`.",
   '- Shared context -> `eccode.ec_scratchpad` (`action: "read"` only).',
 ].join("\n");
 
 const PLANNER_TOOL_MAP = [
-  "Native -> eccode tools (use exact names):",
-  '- Survey child -> `eccode.delegate_task` (`role: "inspector"`, `title`, `mode: "wait"`), `eccode.task_status`.',
-  '- Plan/notes -> `eccode.ec_checklist`, `eccode.ec_scratchpad` (`action: "append"`), `eccode.ec_build_hint`.',
-  "- Bounded reads -> `eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`), `eccode.ec_ws_read` (`<=2` slices per call).",
+  "Native -> eccode tools (`eccode.*`):",
+  '- Survey -> `delegate_task` (`role: "inspector"`, `title`, `mode: "wait"`), `task_status`.',
+  '- Plan -> `ec_checklist`, `ec_scratchpad` (`action: "append"`), `ec_build_hint`.',
+  "- Search -> `ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]).",
+  "- Read -> `ec_ws_read` (<=6 slices/call, max_lines<=200 (120 def, 600 batch), { path, symbol, context_lines? }, force: true).",
 ].join("\n");
 
 const CODER_TOOL_MAP = [
-  "Native -> eccode tools (use exact names):",
-  "- Search/read -> `eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`), `eccode.ec_ws_read` (`<=2` slices per call).",
-  "- Edit -> `eccode.ec_ws_replace` (single-line, omit `<line>| ` prefix).",
-  "- Verify/diff -> `eccode.ec_verify`, `eccode.ec_diff` (`paths`, `cursor: string`).",
-  '- Team state -> `eccode.ec_scratchpad` (`action: "append"`), `eccode.ec_checklist`, `eccode.ec_build_hint`.',
+  "Native -> eccode tools (`eccode.*`):",
+  "- `ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend].",
+  "- `ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true.",
+  "- `ec_ws_replace`: multi-line, omit `<line>| `.",
+  "- `ec_verify`, `ec_diff` (paths, cursor: string).",
+  '- `ec_scratchpad` (`action: "append"`), `ec_checklist`, `ec_build_hint`.',
 ].join("\n");
 
 const REVIEWER_TOOL_MAP = [
-  "Native -> eccode tools (use exact names):",
-  "- Diff -> `eccode.ec_diff` (`paths`, `cursor: string`).",
-  "- Verify -> `eccode.ec_verify` (or `eccode.ec_verify_diff`).",
-  "- Search/read -> `eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`), `eccode.ec_ws_read` (`<=2` slices per call).",
-  '- Notes -> `eccode.ec_scratchpad` (`action: "read"` or `"append"`).',
+  "Native -> eccode tools (`eccode.*`):",
+  "- `ec_diff` (paths, cursor: string), `ec_verify`/`ec_verify_diff`.",
+  "- `ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend].",
+  "- `ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true.",
+  '- `ec_scratchpad` ("read"/"append").',
 ].join("\n");
 
 const LEAF_INSPECTOR_HANDOFF = `Finish with a synthesized evidence brief for the parent (not raw search dumps): up to 5 findings, each with absolute path:line, a one-line evidence quote, and what was checked; then unresolved questions and coverage limits (roots/paths searched, truncation, index fallback). Keep verbose tool output in this child context only.`;

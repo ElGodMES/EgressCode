@@ -827,5 +827,28 @@ it.effect("ec_verify and ec_verify_diff admit delegated worktree cwds only", () 
     expect(Result.isSuccess(verified)).toBe(true);
     expect(seenVerifies).toHaveLength(1);
     expect(seenVerifies[0]?.cwd).toMatch(/verify-worktree-coder$/);
+
+    const coderMainCheckoutDenied = yield* Effect.gen(function* () {
+      const built = yield* ReviewToolkit;
+      return yield* built
+        .handle("ec_verify", {
+          mode: "test",
+          cwd: TrimmedNonEmptyString.make("/workspace/verify-repo"),
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.run(Sink.last()),
+          Effect.flatMap(Effect.fromOption),
+          Effect.result,
+        );
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(coderThreadId)),
+    );
+    expect(Result.isFailure(coderMainCheckoutDenied)).toBe(true);
+    if (Result.isFailure(coderMainCheckoutDenied)) {
+      expect(coderMainCheckoutDenied.failure).toMatchObject({ code: "capability_denied" });
+    }
+    expect(seenVerifies).toHaveLength(1);
   }),
 );

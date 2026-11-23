@@ -9,9 +9,18 @@ import {
   ProjectFaviconPath,
   ReceivedProjectIcon,
   StoredProjectIcon,
+  PROJECT_READ_FILE_SLICE_DEFAULT_MAX_LINES,
+  PROJECT_READ_FILE_SLICE_MAX_BYTES,
+  PROJECT_READ_FILE_SLICE_MAX_LINES,
+  PROJECT_READ_FILE_SLICE_MAX_SOURCE_BYTES,
+  PROJECT_READ_FILE_SLICE_PATH_MAX_LENGTH,
+  PROJECT_READ_FILE_SLICE_SYMBOL_MAX_LENGTH,
   ProjectReadFileError,
   ProjectReadFileInput,
   ProjectReadFileResult,
+  ProjectReadFileSliceInput,
+  ProjectReadFileSliceResult,
+  ProjectReadFileSliceStatus,
   ProjectCreatePayload,
   ProjectUpdatePayload,
   ProjectMutation,
@@ -21,6 +30,7 @@ import {
   ProjectWriteFileInput,
   ProjectWriteFileResult,
 } from "./project.ts";
+import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
 
 const decodeProjectCreatePayload = Schema.decodeUnknownSync(ProjectCreatePayload);
 const decodeProjectUpdatePayload = Schema.decodeUnknownSync(ProjectUpdatePayload);
@@ -220,3 +230,151 @@ effectIt.effect("an icon kind from a newer server shows the default icon", () =>
     assert.strictEqual(broken._tag, "Failure");
   }),
 );
+
+describe("project readFileSlice contract", () => {
+  const decodeSliceInput = Schema.decodeUnknownEffect(ProjectReadFileSliceInput);
+  const decodeSliceResult = Schema.decodeUnknownEffect(ProjectReadFileSliceResult);
+  const decodeSliceStatus = Schema.decodeUnknownEffect(ProjectReadFileSliceStatus);
+
+  it("exports agreed slice bounds constants and registers the RPC method", () => {
+    expect(PROJECT_READ_FILE_SLICE_MAX_LINES).toBe(500);
+    expect(PROJECT_READ_FILE_SLICE_DEFAULT_MAX_LINES).toBe(200);
+    expect(PROJECT_READ_FILE_SLICE_MAX_BYTES).toBe(64 * 1024);
+    expect(PROJECT_READ_FILE_SLICE_MAX_SOURCE_BYTES).toBe(8 * 1024 * 1024);
+    expect(PROJECT_READ_FILE_SLICE_PATH_MAX_LENGTH).toBe(1000);
+    expect(PROJECT_READ_FILE_SLICE_SYMBOL_MAX_LENGTH).toBe(256);
+    expect(WS_METHODS.projectsReadFileSlice).toBe("projects.readFileSlice");
+    expect(WsRpcGroup.requests.has(WS_METHODS.projectsReadFileSlice)).toBe(true);
+  });
+
+  effectIt.effect("decodes valid line-range and symbol slice inputs", () =>
+    Effect.gen(function* () {
+      const rangeInput = yield* decodeSliceInput({
+        cwd: " /workspace ",
+        path: "src/app.ts",
+        startLine: 10,
+        endLine: 40,
+        maxLines: 200,
+        toolCallTimestampMs: 1_700_000_000_000,
+      });
+      assert.deepEqual(rangeInput, {
+        cwd: "/workspace",
+        path: "src/app.ts",
+        startLine: 10,
+        endLine: 40,
+        maxLines: 200,
+        toolCallTimestampMs: 1_700_000_000_000,
+      });
+
+      const symbolInput = yield* decodeSliceInput({
+        cwd: "/workspace",
+        path: " src/app.ts",
+        symbol: " parseSlices ",
+        contextLines: 5,
+      });
+      assert.deepEqual(symbolInput, {
+        cwd: "/workspace",
+        path: " src/app.ts",
+        symbol: "parseSlices",
+        contextLines: 5,
+      });
+    }),
+  );
+
+  effectIt.effect("rejects out-of-bounds slice inputs", () =>
+    Effect.gen(function* () {
+      const invalidInputs = [
+        { cwd: "/workspace", path: "src/app.ts", maxLines: 501 },
+        { cwd: "/workspace", path: "src/app.ts", maxLines: 0 },
+        { cwd: "/workspace", path: "src/app.ts", startLine: 0 },
+        { cwd: "/workspace", path: "src/app.ts", endLine: 0 },
+        { cwd: "/workspace", path: "src/app.ts", contextLines: -1 },
+        { cwd: "/workspace", path: "src/app.ts", contextLines: 51 },
+        { cwd: "/workspace", path: "src/app.ts", toolCallTimestampMs: -1 },
+        { cwd: "/workspace", path: "src/app.ts", toolCallTimestampMs: Number.POSITIVE_INFINITY },
+        { cwd: "/workspace", path: "x".repeat(PROJECT_READ_FILE_SLICE_PATH_MAX_LENGTH + 1) },
+        {
+          cwd: "/workspace",
+          path: "src/app.ts",
+          symbol: "s".repeat(PROJECT_READ_FILE_SLICE_SYMBOL_MAX_LENGTH + 1),
+        },
+      ];
+      for (const candidate of invalidInputs) {
+        const exit = yield* Effect.exit(decodeSliceInput(candidate));
+        assert.strictEqual(exit._tag, "Failure");
+      }
+    }),
+  );
+
+  effectIt.effect("decodes normal, missing/empty, and symbol-not-found slice results", () =>
+    Effect.gen(function* () {
+      for (const status of [
+        "ok",
+        "missing_root",
+        "missing_file",
+        "binary_file",
+        "too_large",
+        "symbol_not_found",
+        "past_eof",
+      ] as const) {
+        assert.strictEqual(yield* decodeSliceStatus(status), status);
+      }
+
+      const okResult = yield* decodeSliceResult({
+        status: "ok",
+        exists: true,
+        resolvedRelativePath: "src/app.ts",
+        startLine: 10,
+        endLine: 12,
+        totalLines: 100,
+        clampedToEof: false,
+        pastEof: false,
+        truncated: false,
+        contents: "line10\nline11\nline12",
+        byteLength: 20,
+        mtimeMs: 1_700_000_000_000,
+        modifiedSinceRead: false,
+        resolvedSymbolName: "renderApp",
+      });
+      assert.strictEqual(okResult.status, "ok");
+      assert.strictEqual(okResult.resolvedSymbolName, "renderApp");
+
+      const missingResult = yield* decodeSliceResult({
+        status: "missing_file",
+        exists: false,
+        resolvedRelativePath: "src/deleted.ts",
+        startLine: 1,
+        endLine: 0,
+        totalLines: 0,
+        clampedToEof: false,
+        pastEof: false,
+        truncated: false,
+        contents: "",
+        byteLength: 0,
+        mtimeMs: null,
+        modifiedSinceRead: false,
+      });
+      assert.strictEqual(missingResult.exists, false);
+      assert.strictEqual(missingResult.endLine, 0);
+      assert.isNull(missingResult.mtimeMs);
+
+      const symbolMissing = yield* decodeSliceResult({
+        status: "symbol_not_found",
+        exists: true,
+        resolvedRelativePath: "src/app.ts",
+        startLine: 1,
+        endLine: 0,
+        totalLines: 45,
+        clampedToEof: false,
+        pastEof: false,
+        truncated: false,
+        contents: "",
+        byteLength: 0,
+        mtimeMs: 1_700_000_000_123,
+        modifiedSinceRead: true,
+        symbolNotFound: true,
+      });
+      assert.strictEqual(symbolMissing.symbolNotFound, true);
+    }),
+  );
+});

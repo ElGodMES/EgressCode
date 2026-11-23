@@ -110,6 +110,14 @@ import { useAssetUrl } from "../../state/assets";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import { startShimmerSteps } from "./work-shimmer-steps";
+import {
+  parseEcWsReadSlicesFromWorkEntry,
+  resolveEcWsReadTimestampMs,
+} from "@egresscode/client-runtime/work-log/ec-ws-read-slices";
+import {
+  EcWsReadSlicePreview,
+  resolveThreadWorkGroupFixedItemSize,
+} from "./ec-ws-read-slice-preview";
 
 const SHIMMER_WIDTH = 72;
 const SHIMMER_ICON_AND_GAP_WIDTH = 30;
@@ -481,6 +489,16 @@ interface ThreadWorkLogProps {
 }
 
 export function ThreadWorkLog(props: ThreadWorkLogProps) {
+  const [openSliceRows, setOpenSliceRows] = useState<Readonly<Record<string, boolean>>>({});
+  const handleSliceOpenChange = (rowId: string, open: boolean) => {
+    setOpenSliceRows((current) => {
+      if (Boolean(current[rowId]) === open) return current;
+      const next = { ...current };
+      if (open) next[rowId] = true;
+      else delete next[rowId];
+      return next;
+    });
+  };
   const renderRow = (row: ThreadFeedActivity) => (
     <ThreadWorkLogRow
       key={row.id}
@@ -489,9 +507,11 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
       copied={props.copiedRowId === row.id}
       expanded={props.expandedRows[row.id] ?? false}
       environmentId={props.environmentId}
+      workspaceRoot={props.workspaceRoot}
       iconSubtleColor={props.iconSubtleColor}
       onCopyRow={props.onCopyRow}
       onToggleRow={props.onToggleRow}
+      onSliceOpenChange={handleSliceOpenChange}
       renderImage={props.renderImage}
       renderReasoning={props.renderReasoning}
       onPressPreview={props.onPressPreview}
@@ -541,6 +561,8 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
           activities={props.activities}
           edgeFadeColor={props.edgeFadeColor}
           expandedRows={props.expandedRows}
+          openSliceRows={openSliceRows}
+          workspaceRoot={props.workspaceRoot}
           groupId={props.anchorKey}
           rowSizing={props.rowSizing}
           scrollPositions={props.scrollPositions}
@@ -611,6 +633,8 @@ function ThreadWorkGroupList(props: {
   readonly activities: ReadonlyArray<ThreadFeedActivity>;
   readonly edgeFadeColor: string;
   readonly expandedRows: Readonly<Record<string, boolean>>;
+  readonly openSliceRows: Readonly<Record<string, boolean>>;
+  readonly workspaceRoot?: string | null | undefined;
   readonly groupId: string;
   readonly rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
   readonly scrollPositions: Map<string, ThreadWorkGroupScrollPosition>;
@@ -685,9 +709,16 @@ function ThreadWorkGroupList(props: {
     };
   }, [handleMetricsChange]);
   const getFixedItemSize = (row: ThreadFeedActivity, index: number) =>
-    props.expandedRows[row.id] || props.rowSizing.fixedRowHeight === undefined
-      ? undefined
-      : props.rowSizing.fixedRowHeight + (index < props.activities.length - 1 ? WORK_ROW_GAP : 0);
+    resolveThreadWorkGroupFixedItemSize({
+      row,
+      index,
+      activityCount: props.activities.length,
+      expandedRows: props.expandedRows,
+      openSliceRows: props.openSliceRows,
+      fixedRowHeight: props.rowSizing.fixedRowHeight,
+      rowGap: WORK_ROW_GAP,
+      workspaceRoot: props.workspaceRoot,
+    });
   const renderItem = ({ item, index }: { item: ThreadFeedActivity; index: number }) => (
     <View className={index < props.activities.length - 1 ? "pb-px" : undefined}>
       {props.renderRow(item)}
@@ -880,6 +911,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     readonly row: ThreadFeedActivity;
     readonly copied: boolean;
     readonly expanded: boolean;
+    readonly onSliceOpenChange?: ((rowId: string, open: boolean) => void) | undefined;
   },
 ) {
   const { row, expanded } = props;
@@ -1052,6 +1084,18 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const failed = row.status === "failure";
   const toolIcon = row.workEntry.toolIcon ?? row.workEntry.toolSource?.icon;
   const icon = reasoning ? "brain" : (toolPresentation?.icon ?? workRowSymbolName(row.icon));
+  const ecWsReadSlices = parseEcWsReadSlicesFromWorkEntry(row.workEntry, {
+    workspaceRoot: props.workspaceRoot,
+  });
+  const ecWsReadTimestampMs =
+    ecWsReadSlices !== null
+      ? resolveEcWsReadTimestampMs({
+          completedAt: row.projectedItem.item.completedAt,
+          updatedAt: row.projectedItem.item.updatedAt,
+          startedAt: row.projectedItem.item.startedAt,
+          createdAt: row.createdAt,
+        })
+      : undefined;
 
   return (
     <Animated.View
@@ -1181,6 +1225,16 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
           </View>
         </View>
       </WorkLogPressable>
+
+      {ecWsReadSlices !== null ? (
+        <EcWsReadSlicePreview
+          environmentId={props.environmentId}
+          threadId={row.projectedItem.item.threadId}
+          slices={ecWsReadSlices}
+          toolCallTimestampMs={ecWsReadTimestampMs}
+          onOpenChange={(open) => props.onSliceOpenChange?.(row.id, open)}
+        />
+      ) : null}
 
       {expanded &&
       (reasoning ||

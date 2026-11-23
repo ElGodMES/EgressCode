@@ -133,6 +133,17 @@ it.effect(
         expect(released.released).toBe(true);
         expect(yield* listTeamReservations(scope)).toHaveLength(0);
 
+        // Cross-root absolute entries are rejected just like relative .. escapes.
+        const crossRootExit = yield* Effect.exit(
+          reserveTeamFiles(scope, {
+            ownerThreadId: ownerA,
+            root: "C:\\Github\\EgressCode",
+            files: ["C:\\Github\\OtherRepo\\apps\\server\\src\\index.ts"],
+            mode: "block",
+          }),
+        );
+        expect(crossRootExit._tag).toBe("Failure");
+
         // Completion receipts canonicalize root before persisting.
         const receipt = decodeCompletionReceiptSummary({
           id: TrimmedNonEmptyString.make("rcpt-1"),

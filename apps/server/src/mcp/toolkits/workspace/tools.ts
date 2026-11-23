@@ -31,7 +31,13 @@ const WorkspacePath = Schema.optional(Schema.String.check(Schema.isMaxLength(1_0
 
 const PositiveLine = Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)));
 const MaxReadLines = Schema.optional(
-  Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(500)),
+  Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(200)),
+);
+const ReadSymbol = Schema.optional(
+  Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+);
+const ReadContextLines = Schema.optional(
+  Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(20)),
 );
 
 const ReadSlice = Schema.Struct({
@@ -45,6 +51,10 @@ const ReadSlice = Schema.Struct({
   max_lines: MaxReadLines,
   maxLines: MaxReadLines,
   MaxLines: MaxReadLines,
+  symbol: ReadSymbol,
+  context_lines: ReadContextLines,
+  contextLines: ReadContextLines,
+  force: Schema.optional(Schema.Boolean),
 });
 
 const workspaceTool = <
@@ -77,8 +87,8 @@ const workspaceTool = <
 
 export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_map", {
-    title: "Map the workspace tree",
-    description: "Workspace tree; `refresh` rebuilds.",
+    title: "Workspace tree",
+    description: "Workspace tree.",
     parameters: {
       root: WorkspaceRoot,
       path: WorkspacePath,
@@ -90,8 +100,8 @@ export const WorkspaceToolkit = Toolkit.make(
     success: Schema.String,
   }),
   workspaceTool("ec_ws_search", {
-    title: "Search workspace contents",
-    description: "Search workspace contents.",
+    title: "Search workspace",
+    description: "Search workspace text.",
     parameters: {
       query: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
       pattern: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
@@ -116,8 +126,8 @@ export const WorkspaceToolkit = Toolkit.make(
     success: Schema.String,
   }).annotate(UnadvertisedAliases, new Set(["pattern", "caseSensitive", "contextLines"])),
   workspaceTool("ec_ws_symbols", {
-    title: "Find symbol definitions and references",
-    description: "Rust/TS symbols; else text search.",
+    title: "Workspace symbols",
+    description: "Rust/TS symbols.",
     parameters: {
       name: Schema.optional(Schema.String.check(Schema.isMaxLength(256))),
       root: WorkspaceRoot,
@@ -130,8 +140,8 @@ export const WorkspaceToolkit = Toolkit.make(
     success: Schema.String,
   }).annotate(UnadvertisedAliases, new Set(["include_diagnostics", "includeDiagnostics"])),
   workspaceTool("ec_ws_read", {
-    title: "Read workspace file slices",
-    description: "Read file slices; `<line>| ` prefix is display only (omit in ec_ws_replace).",
+    title: "Read slices",
+    description: "Read slices/symbol; omit `<line>| ` in ec_ws_replace.",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))),
@@ -144,21 +154,33 @@ export const WorkspaceToolkit = Toolkit.make(
       max_lines: MaxReadLines,
       maxLines: MaxReadLines,
       MaxLines: MaxReadLines,
-      reads: Schema.optional(Schema.Array(ReadSlice)),
+      symbol: ReadSymbol,
+      context_lines: ReadContextLines,
+      contextLines: ReadContextLines,
+      force: Schema.optional(Schema.Boolean),
+      reads: Schema.optional(Schema.Array(ReadSlice).check(Schema.isMaxLength(6))),
     },
     success: Schema.String,
   }).annotate(
     UnadvertisedAliases,
-    new Set(["startLine", "StartLine", "endLine", "EndLine", "maxLines", "MaxLines"]),
+    new Set([
+      "startLine",
+      "StartLine",
+      "endLine",
+      "EndLine",
+      "maxLines",
+      "MaxLines",
+      "contextLines",
+    ]),
   ),
   workspaceTool("ec_ws_replace", {
-    title: "Replace text on one line of a workspace file",
+    title: "Replace text",
     mutation: true,
-    description: "Replace `old`→`new` on unique 1-based `line`.",
+    description: "Multi-line `old`->`new`, CRLF/LF.",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)),
-      line: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+      line: PositiveLine,
       old: Schema.String.check(
         Schema.isMinLength(1),
         Schema.isMaxLength(WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_OLD_CHARS, {
@@ -174,8 +196,8 @@ export const WorkspaceToolkit = Toolkit.make(
     success: Schema.String,
   }),
   workspaceTool("ec_ws_recent", {
-    title: "List recently changed workspace files",
-    description: "Files in last N non-merge commits.",
+    title: "Recent files",
+    description: "Recent git files.",
     parameters: {
       root: WorkspaceRoot,
       commits: Schema.optional(
@@ -185,8 +207,8 @@ export const WorkspaceToolkit = Toolkit.make(
     success: Schema.String,
   }),
   workspaceTool("ec_diff", {
-    title: "Show workspace git diff",
-    description: "Workspace git diff.",
+    title: "Git diff",
+    description: "Git diff.",
     parameters: {
       root: WorkspaceRoot,
       paths: Schema.optional(

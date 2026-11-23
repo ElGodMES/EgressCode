@@ -171,6 +171,12 @@ export function createProjectEnvironmentAtoms<R, E>(
       staleTimeMs: 15_000,
     }),
     readFile,
+    readFileSlice: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:projects:read-file-slice",
+      tag: WS_METHODS.projectsReadFileSlice,
+      staleTimeMs: 10_000,
+      idleTtlMs: 2 * 60_000,
+    }),
     optimisticFile: (target: OptimisticProjectFileTarget) =>
       optimisticFileFamily(optimisticProjectFileKey(target)),
     create: createEnvironmentCommand(runtime, {

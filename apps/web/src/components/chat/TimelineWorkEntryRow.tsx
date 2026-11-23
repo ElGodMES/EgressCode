@@ -25,9 +25,14 @@ import {
   turnItemHasDetail,
   turnItemNeedsDetailFetch,
 } from "@egresscode/client-runtime/work-log/item-detail";
+import {
+  parseEcWsReadSlicesFromWorkEntry,
+  resolveEcWsReadTimestampMs,
+} from "@egresscode/client-runtime/work-log/ec-ws-read-slices";
 import { claudeSkillInvocation } from "@egresscode/shared/toolActivity";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
-import { memo, use, useState, type KeyboardEvent } from "react";
+import { memo, use, useEffect, useState, type KeyboardEvent } from "react";
+import { EcWsReadSlicePreview } from "./EcWsReadSlicePreview";
 import {
   workEntryDisplayIndicatesToolFailure,
   workEntrySignalsSevereFailure,
@@ -300,15 +305,50 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const [expanded, setExpanded] = useState(
     () => groupView?.state.expandedEntries.has(workEntry.id) ?? false,
   );
+  const [slicePreviewOpen, setSlicePreviewOpen] = useState(false);
+  const effectiveWorkspaceRoot = workspaceRoot ?? ctx.workspaceRoot ?? ctx.markdownCwd;
+  const ecWsReadSlices = parseEcWsReadSlicesFromWorkEntry(workEntry, {
+    workspaceRoot: effectiveWorkspaceRoot,
+  });
+  const ecWsReadTurnItem = workEntry.projectedItem?.item ?? workEntry.structuredPayload;
+  const ecWsReadTimestampMs =
+    ecWsReadSlices !== null
+      ? resolveEcWsReadTimestampMs({
+          completedAt: ecWsReadTurnItem?.completedAt,
+          updatedAt: ecWsReadTurnItem?.updatedAt,
+          startedAt: ecWsReadTurnItem?.startedAt,
+          createdAt: workEntry.createdAt,
+        })
+      : undefined;
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- keeps group height expansion synced with open inline slice previews
+  useEffect(() => {
+    if (!groupView || !slicePreviewOpen) return;
+    groupView.state.expandedEntries.add(workEntry.id);
+    return () => {
+      if (!expanded) {
+        groupView.state.expandedEntries.delete(workEntry.id);
+      }
+    };
+  }, [slicePreviewOpen, expanded, groupView, workEntry.id]);
   const onInitialOutputReady = () => {
     if (groupView) groupView.onContentReady?.(workEntry.id);
     else props.onContentReady?.();
+  };
+  const handleSlicePreviewOpenChange = (open: boolean) => {
+    setSlicePreviewOpen(open);
+    if (groupView) {
+      if (open || expanded) groupView.state.expandedEntries.add(workEntry.id);
+      else groupView.state.expandedEntries.delete(workEntry.id);
+      if (!expanded) groupView.onToggleEntry(!open, workEntry.id);
+    } else if (!expanded) {
+      props.onToggleEntry?.(!open);
+    }
   };
   const toggleExpanded = () => {
     const next = !expanded;
     if (groupView) {
       groupView.onToggleEntry(!next, workEntry.id);
-      if (next) groupView.state.expandedEntries.add(workEntry.id);
+      if (next || slicePreviewOpen) groupView.state.expandedEntries.add(workEntry.id);
       else groupView.state.expandedEntries.delete(workEntry.id);
     } else {
       props.onToggleEntry?.(!next);
@@ -672,6 +712,19 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         </>
       }
     >
+      {ecWsReadSlices !== null && ecWsReadSlices.length > 0 ? (
+        <EcWsReadSlicePreview
+          slices={ecWsReadSlices}
+          environmentId={ctx.activeThreadEnvironmentId}
+          threadRef={threadRef}
+          workspaceRoot={effectiveWorkspaceRoot}
+          resolvedTheme={ctx.resolvedTheme}
+          toolCallTimestampMs={ecWsReadTimestampMs}
+          isGuestView={ctx.turnItemSource !== undefined}
+          onOpenChange={handleSlicePreviewOpenChange}
+          onContentReady={onInitialOutputReady}
+        />
+      ) : null}
       {expanded && viewedImage && threadRef ? (
         <WorkLogDetails kind="media">
           <ChatMarkdownAssetImage

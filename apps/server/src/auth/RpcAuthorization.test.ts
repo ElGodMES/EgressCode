@@ -897,3 +897,70 @@ it.effect(
       ]);
     }),
 );
+
+it.effect("gates projects.readFileSlice behind filesystem:read scope", () =>
+  Effect.gen(function* () {
+    expect(requiredScopeForRpcMethod(WS_METHODS.projectsReadFileSlice)).toBe(
+      AuthFilesystemReadScope,
+    );
+
+    const tested = [WS_METHODS.projectsReadFileSlice] as const;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+          !(tested as ReadonlyArray<string>).includes(tag),
+      ),
+    );
+    const handled: Array<string> = [];
+    const handlers = group.toLayerHandler(WS_METHODS.projectsReadFileSlice, ({ path }) =>
+      Effect.sync(() => {
+        handled.push(path);
+        return {
+          status: "ok" as const,
+          exists: true,
+          resolvedRelativePath: path,
+          startLine: 1,
+          endLine: 1,
+          totalLines: 1,
+          clampedToEof: false,
+          pastEof: false,
+          truncated: false,
+          contents: "line 1",
+          byteLength: 6,
+          mtimeMs: null,
+          modifiedSinceRead: false,
+        };
+      }),
+    );
+
+    const denied = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        handlers.pipe(Layer.provideMerge(RpcAuthorization.layer([AuthOrchestrationReadScope]))),
+      ),
+    );
+    expect(
+      yield* Effect.flip(
+        denied[WS_METHODS.projectsReadFileSlice]({
+          cwd: TrimmedNonEmptyString.make("/repo"),
+          path: "src/index.ts",
+        }),
+      ),
+    ).toMatchObject({
+      _tag: "EnvironmentAuthorizationError",
+      requiredPermission: AuthFilesystemReadScope,
+    });
+    expect(handled).toEqual([]);
+
+    const allowed = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        handlers.pipe(Layer.provideMerge(RpcAuthorization.layer([AuthFilesystemReadScope]))),
+      ),
+    );
+    const result = yield* allowed[WS_METHODS.projectsReadFileSlice]({
+      cwd: TrimmedNonEmptyString.make("/repo"),
+      path: "src/index.ts",
+    });
+    expect(result.status).toBe("ok");
+    expect(handled).toEqual(["src/index.ts"]);
+  }),
+);

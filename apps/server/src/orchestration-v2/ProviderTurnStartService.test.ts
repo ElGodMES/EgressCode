@@ -28,6 +28,11 @@ import {
 } from "@egresscode/contracts";
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import {
+  computeWorkspaceFileSignature,
+  resolveWorkspaceRunState,
+} from "../mcp/WorkspaceRunState.ts";
+
+import {
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   PREINJECTED_STANDING_CHILD_PREAMBLE,
   STANDING_CHILD_PREAMBLE,
@@ -4357,5 +4362,412 @@ effectIt.effect(
       expect(updatedTargetRun?.status).toBe("running");
       expect(updatedTargetRun?.startedAt).toEqual(DateTime.makeUnsafe("2026-09-04T12:00:10Z"));
       expect(updatedTargetRun?.workStartedAt).toEqual(turn1At);
+    }),
+);
+
+effectIt.effect("adds 0 bytes to Turn 1 prompts when no compaction has occurred", () =>
+  Effect.gen(function* () {
+    const stateDir = "/tmp/ws-ledger-turn1-zero-bytes";
+    const prompt = "Inspect the server startup.";
+    const harness = makeLocalCommandHarness({
+      text: prompt,
+      stateDir,
+    });
+    yield* harness.start;
+
+    expect(harness.startTurn).toHaveBeenCalledTimes(1);
+    expect(harness.startTurn.mock.calls[0]![0].message.text).toBe(prompt);
+  }),
+);
+
+effectIt.effect(
+  "injects workspace_read_ledger once after a completed compaction, bumps compactionEpoch, and only re-injects after a new compaction",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = "/tmp/ws-ledger-compaction-once";
+      const harness = makeLocalCommandHarness({
+        text: "Continue after compaction.",
+        stateDir,
+      });
+      const initial = harness.projection();
+      const threadId = initial.thread.id;
+      const run1Id = RunId.make("run-pre-compaction-1");
+      const run1Key = `${threadId}::run:${run1Id}`;
+      const sig = computeWorkspaceFileSignature(10_000, 120, "export function boot() {}");
+
+      const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });
+      store.recordReadSlice({
+        runKey: run1Key,
+        threadId,
+        canonicalRoot: "/repo",
+        relPath: "apps/server/src/main.ts",
+        displayPath: "apps/server/src/main.ts",
+        startLine: 10,
+        endLine: 85,
+        fileSignature: sig,
+        symbolLabel: "fn boot",
+      });
+      expect(
+        store.checkReadSlice({
+          runKey: run1Key,
+          threadId,
+          canonicalRoot: "/repo",
+          relPath: "apps/server/src/main.ts",
+          displayPath: "apps/server/src/main.ts",
+          startLine: 10,
+          endLine: 85,
+          fileSignature: sig,
+        }).deduplicated,
+      ).toBe(true);
+
+      const compaction1: OrchestrationV2TurnItem = {
+        id: TurnItemId.make("turn-item-compaction-1"),
+        threadId,
+        runId: run1Id,
+        nodeId: initial.runs[0]!.rootNodeId!,
+        providerThreadId: initial.providerThreads[0]!.id,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 5,
+        status: "completed",
+        title: "Compacted context",
+        startedAt: initial.updatedAt,
+        completedAt: initial.updatedAt,
+        updatedAt: initial.updatedAt,
+        type: "compaction",
+        driver: initial.providerThreads[0]!.driver,
+      };
+
+      const startTurnOnCurrentProjection = () =>
+        Effect.gen(function* () {
+          const svc = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+          const currentRun = harness
+            .projection()
+            .runs.find((candidate) => candidate.status === "starting")!;
+          yield* svc.start({ threadId, runId: currentRun.id });
+        }).pipe(Effect.provide(harness.layer));
+
+      // Turn 2 (right after compaction 1): injects ledger once and invalidates raw dedup
+      harness.setProjection({
+        ...initial,
+        runs: [
+          {
+            ...initial.runs[0]!,
+            id: run1Id,
+            ordinal: 1,
+            status: "completed",
+            completedAt: initial.updatedAt,
+          },
+          initial.runs[0]!,
+        ],
+        turnItems: [compaction1],
+      });
+      yield* startTurnOnCurrentProjection();
+
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      const turn2Text = harness.startTurn.mock.calls[0]![0].message.text;
+      expect(turn2Text).toContain("<workspace_read_ledger>");
+      expect(turn2Text).toContain("- apps/server/src/main.ts: L10-L85 [fn boot]");
+      expect(turn2Text).toContain("</workspace_read_ledger>");
+      // Raw dedup was invalidated by compactionEpoch bump
+      expect(
+        store.checkReadSlice({
+          runKey: run1Key,
+          threadId,
+          canonicalRoot: "/repo",
+          relPath: "apps/server/src/main.ts",
+          displayPath: "apps/server/src/main.ts",
+          startLine: 10,
+          endLine: 85,
+          fileSignature: sig,
+        }).deduplicated,
+      ).toBe(false);
+
+      // Turn 3 (same compaction 1, no new compaction): does NOT re-inject ledger
+      const run3Id = RunId.make("run-after-compaction-3");
+      const msg3Id = MessageId.make("msg-after-compaction-3");
+      const attempt3Id = RunAttemptId.make("attempt-after-compaction-3");
+      const afterTurn2 = harness.projection();
+      harness.setProjection({
+        ...afterTurn2,
+        runs: [
+          ...afterTurn2.runs.map((candidate) => ({ ...candidate, status: "completed" as const })),
+          {
+            ...initial.runs[0]!,
+            id: run3Id,
+            ordinal: 3,
+            userMessageId: msg3Id,
+            activeAttemptId: attempt3Id,
+            status: "starting",
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        attempts: [
+          ...afterTurn2.attempts,
+          {
+            ...initial.attempts[0]!,
+            id: attempt3Id,
+            runId: run3Id,
+            status: "pending",
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        messages: [
+          ...afterTurn2.messages,
+          {
+            ...initial.messages[0]!,
+            id: msg3Id,
+            runId: run3Id,
+            text: "Follow up without compaction.",
+          },
+        ],
+        turnItems: [compaction1],
+      });
+      yield* startTurnOnCurrentProjection();
+
+      expect(harness.startTurn).toHaveBeenCalledTimes(2);
+      const turn3Text = harness.startTurn.mock.calls[1]![0].message.text;
+      expect(turn3Text).toBe("Follow up without compaction.");
+      expect(turn3Text).not.toContain("<workspace_read_ledger>");
+
+      // Turn 4 (after a SECOND compaction completes): injects ledger once again
+      const compaction2: OrchestrationV2TurnItem = {
+        ...compaction1,
+        id: TurnItemId.make("turn-item-compaction-2"),
+        runId: run3Id,
+        ordinal: 12,
+      };
+      const run4Id = RunId.make("run-after-compaction-4");
+      const msg4Id = MessageId.make("msg-after-compaction-4");
+      const attempt4Id = RunAttemptId.make("attempt-after-compaction-4");
+      const afterTurn3 = harness.projection();
+      harness.setProjection({
+        ...afterTurn3,
+        runs: [
+          ...afterTurn3.runs.map((candidate) => ({ ...candidate, status: "completed" as const })),
+          {
+            ...initial.runs[0]!,
+            id: run4Id,
+            ordinal: 4,
+            userMessageId: msg4Id,
+            activeAttemptId: attempt4Id,
+            status: "starting",
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        attempts: [
+          ...afterTurn3.attempts,
+          {
+            ...initial.attempts[0]!,
+            id: attempt4Id,
+            runId: run4Id,
+            status: "pending",
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        messages: [
+          ...afterTurn3.messages,
+          {
+            ...initial.messages[0]!,
+            id: msg4Id,
+            runId: run4Id,
+            text: "Continue after second compaction.",
+          },
+        ],
+        turnItems: [compaction1, compaction2],
+      });
+      yield* startTurnOnCurrentProjection();
+
+      expect(harness.startTurn).toHaveBeenCalledTimes(3);
+      const turn4Text = harness.startTurn.mock.calls[2]![0].message.text;
+      expect(turn4Text).toContain("<workspace_read_ledger>");
+      expect(turn4Text).toContain("- apps/server/src/main.ts: L10-L85 [fn boot]");
+    }),
+);
+
+effectIt.effect(
+  "injects workspace_read_ledger on recovery handoff onto a fresh native session when no compaction turnItem exists",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = "/tmp/ws-ledger-recovery-handoff";
+      const harness = makeLocalCommandHarness({
+        text: "Continue on recovered session.",
+        stateDir,
+        modelSwitch: { from: "gpt-5.4" },
+        allowRecoveryHandoff: true,
+      });
+      const initial = harness.projection();
+      const baseThread = initial.providerThreads[0]!;
+      const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });
+      store.recordReadSlice({
+        runKey: `${initial.thread.id}::run:${initial.runs[0]!.id}`,
+        threadId: initial.thread.id,
+        canonicalRoot: "/repo",
+        relPath: "apps/server/src/config.ts",
+        displayPath: "apps/server/src/config.ts",
+        startLine: 1,
+        endLine: 60,
+        fileSignature: computeWorkspaceFileSignature(11_000, 90, "export const config = {};"),
+      });
+
+      harness.setProjection({
+        ...initial,
+        runs: initial.runs.map((candidate, index) =>
+          index === 0 ? { ...candidate, startedAt: initial.updatedAt } : candidate,
+        ),
+        providerThreads: [
+          {
+            ...baseThread,
+            nativeThreadRef: {
+              driver: baseThread.driver,
+              nativeId: "native-before-recovery",
+              strength: "strong" as const,
+            },
+          },
+        ],
+      });
+
+      harness.open.mockReturnValue(
+        Effect.succeed({
+          driver: baseThread.driver,
+          providerSession: harness.providerSession,
+          ensureThread: () =>
+            Effect.succeed({
+              ...baseThread,
+              nativeThreadRef: {
+                driver: baseThread.driver,
+                nativeId: "native-after-recovery",
+                strength: "strong" as const,
+              },
+            }),
+          resumeThread: () =>
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterEventStreamError({
+                driver: baseThread.driver,
+                providerSessionId: harness.providerSession.id,
+                cause: "native session evicted",
+              }),
+            ),
+          startTurn: harness.startTurn,
+        } as never),
+      );
+
+      yield* harness.start;
+
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      const sentText = harness.startTurn.mock.calls[0]![0].message.text;
+      expect(sentText).toContain("TURN_1_HISTORY_SUMMARY");
+      expect(sentText).toContain("<workspace_read_ledger>");
+      expect(sentText).toContain("- apps/server/src/config.ts: L1-L60");
+    }),
+);
+
+effectIt.effect(
+  "wipes visited workspace ledger on a non-scheduled freshContext boundary reset",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = "/tmp/ws-ledger-fresh-context-reset";
+      const harness = makeLocalCommandHarness({
+        text: "Start fresh.",
+        stateDir,
+      });
+      const initial = harness.projection();
+      const threadId = initial.thread.id;
+      const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });
+      store.recordReadSlice({
+        runKey: `${threadId}::run:run-pre-reset`,
+        threadId,
+        canonicalRoot: "/repo",
+        relPath: "apps/server/src/stale.ts",
+        displayPath: "apps/server/src/stale.ts",
+        startLine: 1,
+        endLine: 40,
+        fileSignature: computeWorkspaceFileSignature(12_000, 40, "stale"),
+      });
+
+      harness.setProjection({
+        ...initial,
+        runs: [
+          {
+            ...initial.runs[0]!,
+            freshContext: true,
+          },
+        ],
+      });
+
+      yield* harness.start;
+
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      expect(harness.startTurn.mock.calls[0]![0].message.text).toBe("Start fresh.");
+      expect(
+        store.consumeCompactionLedger(threadId, "compaction:after-fresh-reset"),
+      ).toBeUndefined();
+    }),
+);
+
+effectIt.effect(
+  "does not inject or consume workspace_read_ledger during a /compact command turn itself",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = "/tmp/ws-ledger-skip-compact-command";
+      const harness = makeLocalCommandHarness({
+        text: "/compact",
+        stateDir,
+        previousMessages: ["Initial conversation turn"],
+      });
+      const initial = harness.projection();
+      const threadId = initial.thread.id;
+      const run1Id = RunId.make("run-before-compact-cmd");
+      const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });
+      store.recordReadSlice({
+        runKey: `${threadId}::run:${run1Id}`,
+        threadId,
+        canonicalRoot: "/repo",
+        relPath: "apps/server/src/keep.ts",
+        displayPath: "apps/server/src/keep.ts",
+        startLine: 1,
+        endLine: 30,
+        fileSignature: computeWorkspaceFileSignature(13_000, 30, "keep"),
+      });
+      const priorCompaction: OrchestrationV2TurnItem = {
+        id: TurnItemId.make("turn-item-prior-compaction"),
+        threadId,
+        runId: run1Id,
+        nodeId: initial.runs[0]!.rootNodeId!,
+        providerThreadId: initial.providerThreads[0]!.id,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 3,
+        status: "completed",
+        title: "Compacted context",
+        startedAt: initial.updatedAt,
+        completedAt: initial.updatedAt,
+        updatedAt: initial.updatedAt,
+        type: "compaction",
+        driver: initial.providerThreads[0]!.driver,
+      };
+      harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+      harness.setProjection({
+        ...initial,
+        turnItems: [priorCompaction],
+      });
+
+      yield* harness.start;
+
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      expect(harness.startTurn.mock.calls[0]![0].message.text).toBe("/compact");
+      // Ledger was NOT consumed during /compact so the next turn after compaction still receives it
+      expect(
+        store.consumeCompactionLedger(
+          threadId,
+          `compaction:${priorCompaction.id}:${priorCompaction.ordinal}`,
+        ),
+      ).toContain("- apps/server/src/keep.ts: L1-L30");
     }),
 );

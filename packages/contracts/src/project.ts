@@ -21,6 +21,12 @@ const PROJECT_SEARCH_CONTENTS_MAX_LIMIT = 500;
 export const PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH = 256;
 const PROJECT_WRITE_FILE_PATH_MAX_LENGTH = 512;
 const PROJECT_READ_FILE_PATH_MAX_LENGTH = 512;
+export const PROJECT_READ_FILE_SLICE_MAX_LINES = 500;
+export const PROJECT_READ_FILE_SLICE_DEFAULT_MAX_LINES = 200;
+export const PROJECT_READ_FILE_SLICE_MAX_BYTES = 64 * 1024;
+export const PROJECT_READ_FILE_SLICE_MAX_SOURCE_BYTES = 8 * 1024 * 1024;
+export const PROJECT_READ_FILE_SLICE_PATH_MAX_LENGTH = 1000;
+export const PROJECT_READ_FILE_SLICE_SYMBOL_MAX_LENGTH = 256;
 
 export const ProjectScriptIcon = Schema.Literals([
   "play",
@@ -455,6 +461,55 @@ export const ProjectReadFileResult = Schema.Struct({
   exists: Schema.optional(Schema.Boolean),
 });
 export type ProjectReadFileResult = typeof ProjectReadFileResult.Type;
+
+export const ProjectReadFileSliceInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  path: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_READ_FILE_SLICE_PATH_MAX_LENGTH)),
+  startLine: Schema.optional(PositiveInt),
+  endLine: Schema.optional(PositiveInt),
+  maxLines: Schema.optional(
+    PositiveInt.check(Schema.isLessThanOrEqualTo(PROJECT_READ_FILE_SLICE_MAX_LINES)),
+  ),
+  symbol: Schema.optional(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_READ_FILE_SLICE_SYMBOL_MAX_LENGTH)),
+  ),
+  contextLines: Schema.optional(NonNegativeInt.check(Schema.isLessThanOrEqualTo(50))),
+  toolCallTimestampMs: Schema.optional(
+    Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0)),
+  ),
+});
+export type ProjectReadFileSliceInput = typeof ProjectReadFileSliceInput.Type;
+
+export const ProjectReadFileSliceStatus = Schema.Literals([
+  "ok",
+  "missing_root",
+  "missing_file",
+  "binary_file",
+  "too_large",
+  "symbol_not_found",
+  "past_eof",
+]);
+export type ProjectReadFileSliceStatus = typeof ProjectReadFileSliceStatus.Type;
+
+export const ProjectReadFileSliceResult = Schema.Struct({
+  status: ProjectReadFileSliceStatus,
+  exists: Schema.Boolean,
+  resolvedRelativePath: Schema.String,
+  startLine: PositiveInt,
+  endLine: NonNegativeInt,
+  totalLines: NonNegativeInt,
+  clampedToEof: Schema.Boolean,
+  pastEof: Schema.Boolean,
+  truncated: Schema.Boolean,
+  // Raw slice lines joined with "\n", without "<line>| " prefixes.
+  contents: Schema.String,
+  byteLength: NonNegativeInt,
+  mtimeMs: Schema.NullOr(Schema.Number),
+  modifiedSinceRead: Schema.Boolean,
+  symbolNotFound: Schema.optional(Schema.Boolean),
+  resolvedSymbolName: Schema.optional(Schema.String),
+});
+export type ProjectReadFileSliceResult = typeof ProjectReadFileSliceResult.Type;
 
 export const ProjectFileFailure = Schema.Literals([
   "workspace_path_outside_root",

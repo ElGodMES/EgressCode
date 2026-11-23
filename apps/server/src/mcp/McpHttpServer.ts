@@ -54,6 +54,12 @@ import {
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
 import { advertisedJsonSchema, UnadvertisedAliases } from "./advertisedJsonSchema.ts";
+import {
+  buildInspectorRunKey,
+  type LeafInspectorCallPlan,
+  LeafInspectorGuardrails,
+} from "./LeafInspectorGuardrails.ts";
+import { type McpSanitizerRootContext, sanitizeToolArguments } from "./McpArgumentSanitizer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
@@ -1610,15 +1616,295 @@ const withToolAnalytics =
     return yield* registration.pipe(Effect.provideService(McpServer.McpServer, recordingServer));
   });
 
+const WORKSPACE_READ_MAX_LINES = 200;
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const hasExplicitMaxLines = (record: Record<string, unknown>): boolean =>
+  record.max_lines !== undefined || record.maxLines !== undefined || record.MaxLines !== undefined;
+
+const hasExplicitEndLine = (record: Record<string, unknown>): boolean =>
+  record.end_line !== undefined || record.endLine !== undefined || record.EndLine !== undefined;
+
+const clampSliceMaxLines = (
+  slice: unknown,
+  rawSlice: unknown,
+  requireSynthesizedFromEndLine: boolean,
+): { readonly slice: unknown; readonly clamped: boolean } => {
+  if (!isPlainRecord(slice)) return { slice, clamped: false };
+  if (typeof slice.max_lines !== "number" || slice.max_lines <= WORKSPACE_READ_MAX_LINES) {
+    return { slice, clamped: false };
+  }
+  if (requireSynthesizedFromEndLine) {
+    if (
+      !isPlainRecord(rawSlice) ||
+      hasExplicitMaxLines(rawSlice) ||
+      !hasExplicitEndLine(rawSlice)
+    ) {
+      return { slice, clamped: false };
+    }
+  }
+  const next: Record<string, unknown> = { ...slice, max_lines: WORKSPACE_READ_MAX_LINES };
+  const rawStart = next.start_line ?? next.startLine ?? next.StartLine;
+  const effectiveStart =
+    typeof rawStart === "number" && Number.isInteger(rawStart) && rawStart >= 1 ? rawStart : 1;
+  const clampedEnd = effectiveStart + WORKSPACE_READ_MAX_LINES - 1;
+  for (const endKey of ["end_line", "endLine", "EndLine"] as const) {
+    if (typeof next[endKey] === "number" && next[endKey] > clampedEnd) {
+      next[endKey] = clampedEnd;
+    }
+  }
+  return { slice: next, clamped: true };
+};
+
+const clampSynthesizedReadArgs = (
+  toolName: string,
+  rawArgs: unknown,
+  sanitizedArgs: unknown,
+  coercions: ReadonlyArray<string>,
+): { readonly args: unknown; readonly coercions: ReadonlyArray<string> } => {
+  if (
+    toolName !== "ec_ws_read" ||
+    (!coercions.includes("read_end_line_normalized") &&
+      !coercions.includes("read_end_line_clamped")) ||
+    !isPlainRecord(sanitizedArgs)
+  ) {
+    return { args: sanitizedArgs, coercions };
+  }
+  let clampedAny = false;
+  let next: Record<string, unknown> = sanitizedArgs;
+  const top = clampSliceMaxLines(next, rawArgs, true);
+  if (top.clamped) {
+    next = top.slice as Record<string, unknown>;
+    clampedAny = true;
+  }
+  if (Array.isArray(next.reads)) {
+    const rawReads = isPlainRecord(rawArgs) && Array.isArray(rawArgs.reads) ? rawArgs.reads : [];
+    let readsChanged = false;
+    const updatedReads = next.reads.map((entry, index) => {
+      const res = clampSliceMaxLines(entry, rawReads[index], true);
+      if (res.clamped) {
+        readsChanged = true;
+        clampedAny = true;
+      }
+      return res.slice;
+    });
+    if (readsChanged) {
+      next = { ...next, reads: updatedReads };
+    }
+  }
+  if (!clampedAny) {
+    return { args: sanitizedArgs, coercions };
+  }
+  const nextCoercions = coercions.includes("read_end_line_clamped")
+    ? coercions
+    : [...coercions, "read_end_line_clamped"].sort();
+  return { args: next, coercions: nextCoercions };
+};
+
+const clampGuardrailTrimmedReadArgs = (toolName: string, args: unknown): unknown => {
+  if (toolName !== "ec_ws_read" || !isPlainRecord(args)) return args;
+  let next: Record<string, unknown> = args;
+  const top = clampSliceMaxLines(next, undefined, false);
+  if (top.clamped) {
+    next = top.slice as Record<string, unknown>;
+  }
+  if (Array.isArray(next.reads)) {
+    let readsChanged = false;
+    const updatedReads = next.reads.map((entry) => {
+      const res = clampSliceMaxLines(entry, undefined, false);
+      if (res.clamped) readsChanged = true;
+      return res.slice;
+    });
+    if (readsChanged) {
+      next = { ...next, reads: updatedReads };
+    }
+  }
+  return next;
+};
+
+const ROOT_CONTEXT_TOOLS = new Set([
+  "ec_ws_map",
+  "ec_ws_search",
+  "ec_ws_symbols",
+  "ec_ws_read",
+  "ec_ws_replace",
+  "ec_ws_recent",
+  "ec_diff",
+  "ec_lesson_read",
+  "ec_lesson_search",
+  "ec_lesson_add",
+  "ec_verify",
+  "ec_verify_diff",
+  "ec_checklist",
+  "ec_build_hint",
+]);
+
+interface ServerGuardrailsState {
+  readonly guardrails: LeafInspectorGuardrails;
+  readonly roleByScope: WeakMap<
+    McpInvocationContext.McpInvocationScope,
+    Effect.Effect<DelegatedLineageRole | undefined>
+  >;
+}
+
+const guardrailsStateByServerTools = new WeakMap<object, ServerGuardrailsState>();
+
+const getServerGuardrailsState = (
+  server: McpServer.McpServer["Service"],
+): ServerGuardrailsState => {
+  let state = guardrailsStateByServerTools.get(server.tools);
+  if (state === undefined) {
+    state = {
+      guardrails: new LeafInspectorGuardrails(),
+      roleByScope: new WeakMap(),
+    };
+    guardrailsStateByServerTools.set(server.tools, state);
+  }
+  return state;
+};
+
+const omitRequestScopedServices = Context.omit(
+  McpInvocationContext.McpInvocationContext,
+  Scope.Scope,
+  Tracer.ParentSpan,
+);
+
+const resolveOptionalSanitizerContext = (
+  toolName: string,
+  scope: McpInvocationContext.McpInvocationScope | undefined,
+  mergedServices: Context.Context<never>,
+): Effect.Effect<McpSanitizerRootContext | undefined> => {
+  if (!ROOT_CONTEXT_TOOLS.has(toolName) || scope?.thread === undefined) {
+    return Effect.undefined;
+  }
+  const threads = Context.getOption(
+    mergedServices,
+    ThreadManagementService.ThreadManagementService,
+  );
+  const projects = Context.getOption(mergedServices, ProjectService.ProjectService);
+  const serverSettings = Context.getOption(mergedServices, ServerSettings.ServerSettingsService);
+  const fileSystem = Context.getOption(mergedServices, FileSystem.FileSystem);
+  const path = Context.getOption(mergedServices, Path.Path);
+  if (
+    Option.isNone(threads) ||
+    Option.isNone(projects) ||
+    Option.isNone(serverSettings) ||
+    Option.isNone(fileSystem) ||
+    Option.isNone(path)
+  ) {
+    return Effect.undefined;
+  }
+  const serverConfig = Context.getOption(mergedServices, ServerConfig.ServerConfig);
+  const nativeIdentity = Context.get(mergedServices, WorkspaceHandlers.WorkspaceNativePathIdentity);
+  let effect = WorkspaceHandlers.resolveWorkspaceSanitizerContext({
+    confineToWritable: true,
+  }).pipe(
+    Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+    Effect.provideService(ThreadManagementService.ThreadManagementService, threads.value),
+    Effect.provideService(ProjectService.ProjectService, projects.value),
+    Effect.provideService(ServerSettings.ServerSettingsService, serverSettings.value),
+    Effect.provideService(FileSystem.FileSystem, fileSystem.value),
+    Effect.provideService(Path.Path, path.value),
+    Effect.provideService(WorkspaceHandlers.WorkspaceNativePathIdentity, nativeIdentity),
+  );
+  if (Option.isSome(serverConfig)) {
+    effect = effect.pipe(Effect.provideService(ServerConfig.ServerConfig, serverConfig.value));
+  }
+  return effect.pipe(
+    Effect.catch(() => Effect.undefined),
+    Effect.catchDefect(() => Effect.undefined),
+  );
+};
+
+const resolveCachedDelegatedRole = Effect.fnUntraced(function* (
+  state: ServerGuardrailsState,
+  scope: McpInvocationContext.McpInvocationScope | undefined,
+  mergedServices: Context.Context<never>,
+): Effect.fn.Return<DelegatedLineageRole | undefined> {
+  if (scope?.thread === undefined) return undefined;
+  const cached = state.roleByScope.get(scope);
+  if (cached !== undefined) return yield* cached;
+  const threads = Context.getOption(
+    mergedServices,
+    ThreadManagementService.ThreadManagementService,
+  );
+  if (Option.isNone(threads)) return undefined;
+  const computed = yield* Effect.cached(
+    resolveCallerDelegatedRole(scope, threads.value).pipe(
+      Effect.catch(() => Effect.undefined),
+      Effect.catchDefect(() => Effect.undefined),
+    ),
+  );
+  state.roleByScope.set(scope, computed);
+  return yield* computed;
+});
+
+const withUpdatedCallToolContent = (
+  result: McpSchema.CallToolResult,
+  content: McpSchema.CallToolResult["content"],
+): McpSchema.CallToolResult =>
+  new McpSchema.CallToolResult({
+    content,
+    ...(result.isError === undefined ? {} : { isError: result.isError }),
+    ...(result.structuredContent === undefined
+      ? {}
+      : { structuredContent: result.structuredContent }),
+    ...(result._meta === undefined ? {} : { _meta: result._meta }),
+  });
+
+const applyInspectorAfterCall = (
+  guardrails: LeafInspectorGuardrails,
+  plan: LeafInspectorCallPlan,
+  result: McpSchema.CallToolResult,
+): McpSchema.CallToolResult => {
+  if (result.structuredContent !== undefined) {
+    const after = guardrails.afterCall(plan, "");
+    if (!after.telemetry.budgetWarningAppended || after.output.length === 0) {
+      return result;
+    }
+    return withUpdatedCallToolContent(result, [
+      ...result.content,
+      { type: "text", text: after.output },
+    ]);
+  }
+  const firstTextIndex = result.content.findIndex((block) => block.type === "text");
+  const rawOutput =
+    firstTextIndex >= 0 && result.content[firstTextIndex]?.type === "text"
+      ? result.content[firstTextIndex].text
+      : "";
+  const after = guardrails.afterCall(plan, rawOutput);
+  if (after.output === rawOutput) {
+    return result;
+  }
+  if (firstTextIndex < 0) {
+    return withUpdatedCallToolContent(result, [
+      ...result.content,
+      { type: "text", text: after.output },
+    ]);
+  }
+  const updatedContent = result.content.map((block, index) =>
+    index === firstTextIndex ? { type: "text" as const, text: after.output } : block,
+  );
+  return withUpdatedCallToolContent(result, updatedContent);
+};
+
 /** Each tool call gets a span named for its tool; arguments stay out, as they carry prompts and IDs. */
 const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, R>(
   registration: Effect.Effect<A, E, R>,
 ) {
   const server = yield* McpServer.McpServer;
+  const guardrailsState = getServerGuardrailsState(server);
+  const registrationServices = omitRequestScopedServices(yield* Effect.context<never>());
   const tracingServer = McpServer.McpServer.of({
     ...server,
     addTool: Effect.fn("McpServer.addTool")(function (options) {
       const name = options.tool.name;
+      const baseServices =
+        options.services === undefined
+          ? registrationServices
+          : Context.merge(registrationServices, options.services);
       return server.addTool({
         ...options,
         // Never the current span: Toolkit.handle annotates that one with the raw arguments.
@@ -1632,7 +1918,86 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                 "mcp.tool.name": name,
               },
             },
-            () => options.handle(payload),
+            (span) =>
+              Effect.withFiber((fiber) =>
+                Effect.gen(function* () {
+                  const mergedServices = Context.merge(baseServices, fiber.context);
+                  const scope = Option.getOrUndefined(
+                    Context.getOption(mergedServices, McpInvocationContext.McpInvocationContext),
+                  );
+                  const sanitizerContext = yield* resolveOptionalSanitizerContext(
+                    name,
+                    scope,
+                    mergedServices,
+                  );
+                  const rawSanitized = sanitizeToolArguments(name, payload, sanitizerContext);
+                  const sanitized = clampSynthesizedReadArgs(
+                    name,
+                    payload,
+                    rawSanitized.args,
+                    rawSanitized.coercions,
+                  );
+                  if (sanitized.coercions.length > 0) {
+                    span.attribute("mcp.sanitizer.coercions_count", sanitized.coercions.length);
+                    span.attribute("mcp.sanitizer.coercion_kinds", sanitized.coercions.join(","));
+                  }
+                  const role = yield* resolveCachedDelegatedRole(
+                    guardrailsState,
+                    scope,
+                    mergedServices,
+                  );
+                  if (role !== "inspector" || scope?.thread === undefined) {
+                    return yield* options.handle(sanitized.args);
+                  }
+                  const threads = Context.getOption(
+                    mergedServices,
+                    ThreadManagementService.ThreadManagementService,
+                  );
+                  const activeRunId = Option.isNone(threads)
+                    ? null
+                    : yield* threads.value.getThreadShell(scope.thread.threadId).pipe(
+                        Effect.map((shell) => shell?.activeRunId ?? null),
+                        Effect.orElseSucceed(() => null),
+                        Effect.catchDefect(() => Effect.succeed(null)),
+                      );
+                  const runKey = buildInspectorRunKey(
+                    scope.thread.threadId,
+                    activeRunId,
+                    scope.requestNamespace,
+                  );
+                  const decision = guardrailsState.guardrails.beforeCall({
+                    runKey,
+                    toolName: name,
+                    args: sanitized.args,
+                    canonicalRoot: sanitizerContext?.defaultRoot,
+                  });
+                  span.attribute("mcp.inspector.call_count", decision.telemetry.callCount);
+                  if (decision.telemetry.dedupedSliceCount > 0) {
+                    span.attribute(
+                      "mcp.inspector.deduped_slices",
+                      decision.telemetry.dedupedSliceCount,
+                    );
+                  }
+                  if (decision.telemetry.budgetBlocked) {
+                    span.attribute("mcp.inspector.budget_blocked", true);
+                  }
+                  if (decision.action === "block") {
+                    return plainTextToolResult(`capability_denied: ${decision.message}`, true);
+                  }
+                  if (decision.action === "short_circuit") {
+                    return plainTextToolResult(decision.output);
+                  }
+                  const effectiveArgs =
+                    decision.telemetry.dedupedSliceCount > 0
+                      ? clampGuardrailTrimmedReadArgs(name, decision.args)
+                      : decision.args;
+                  const result = yield* options.handle(effectiveArgs);
+                  if (result instanceof McpSchema.InputRequired || result.isError === true) {
+                    return result;
+                  }
+                  return applyInspectorAfterCall(guardrailsState.guardrails, decision.plan, result);
+                }),
+              ),
           ),
       });
     }),

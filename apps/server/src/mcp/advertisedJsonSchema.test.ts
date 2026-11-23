@@ -63,20 +63,78 @@ it("advertises only string enum values, which Gemini requires", () => {
 
 it("omits UnadvertisedAliases from top-level and nested object properties", () => {
   const schema = advertisedJsonSchema(WorkspaceToolkit.tools.ec_ws_read) as {
-    properties?: Record<string, unknown>;
+    properties?: Record<string, Record<string, unknown>>;
   };
-  const topKeys = Object.keys(schema.properties ?? {});
-  const readsSchema = schema.properties?.reads as {
-    items?: { properties?: Record<string, unknown> };
+  const topProperties = schema.properties ?? {};
+  const topKeys = Object.keys(topProperties);
+  const readsSchema = topProperties.reads as {
+    maxItems?: number;
+    items?: { properties?: Record<string, Record<string, unknown>> };
   };
-  const itemKeys = Object.keys(readsSchema?.items?.properties ?? {});
+  const itemProperties = readsSchema?.items?.properties ?? {};
+  const itemKeys = Object.keys(itemProperties);
 
-  for (const alias of ["startLine", "StartLine", "endLine", "EndLine", "maxLines", "MaxLines"]) {
+  for (const alias of [
+    "startLine",
+    "StartLine",
+    "endLine",
+    "EndLine",
+    "maxLines",
+    "MaxLines",
+    "contextLines",
+  ]) {
     expect(topKeys).not.toContain(alias);
     expect(itemKeys).not.toContain(alias);
   }
   expect(topKeys).toEqual(
-    expect.arrayContaining(["root", "path", "start_line", "end_line", "max_lines", "reads"]),
+    expect.arrayContaining([
+      "root",
+      "path",
+      "start_line",
+      "end_line",
+      "max_lines",
+      "symbol",
+      "context_lines",
+      "force",
+      "reads",
+    ]),
   );
-  expect(itemKeys).toEqual(expect.arrayContaining(["path", "start_line", "end_line", "max_lines"]));
+  expect(itemKeys).toEqual(
+    expect.arrayContaining([
+      "path",
+      "start_line",
+      "end_line",
+      "max_lines",
+      "symbol",
+      "context_lines",
+      "force",
+    ]),
+  );
+
+  expect(topProperties.max_lines).toMatchObject({ type: "integer", minimum: 1, maximum: 200 });
+  expect(itemProperties.max_lines).toMatchObject({ type: "integer", minimum: 1, maximum: 200 });
+  expect(readsSchema.maxItems).toBe(6);
+  expect(topProperties.symbol).toMatchObject({ type: "string", minLength: 1, maxLength: 256 });
+  expect(itemProperties.symbol).toMatchObject({ type: "string", minLength: 1, maxLength: 256 });
+  expect(topProperties.context_lines).toMatchObject({ type: "integer", minimum: 0, maximum: 20 });
+  expect(itemProperties.context_lines).toMatchObject({ type: "integer", minimum: 0, maximum: 20 });
+  expect(topProperties.force).toMatchObject({ type: "boolean" });
+  expect(itemProperties.force).toMatchObject({ type: "boolean" });
+
+  const decodeRead = Schema.decodeUnknownSync(WorkspaceToolkit.tools.ec_ws_read.parametersSchema);
+  expect(
+    decodeRead({
+      path: "src/app.ts",
+      symbol: "run",
+      contextLines: 3,
+      force: true,
+      reads: [{ path: "src/b.ts", symbol: "helper", contextLines: 2, force: false }],
+    }),
+  ).toMatchObject({
+    path: "src/app.ts",
+    symbol: "run",
+    contextLines: 3,
+    force: true,
+    reads: [{ path: "src/b.ts", symbol: "helper", contextLines: 2, force: false }],
+  });
 });

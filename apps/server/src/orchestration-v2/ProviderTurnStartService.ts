@@ -53,6 +53,7 @@ import {
   reconcilePreinjectedStandingPreamble,
 } from "../mcp/delegatedTaskModes.ts";
 import { isLessonRole } from "../mcp/toolkits/lesson/tools.ts";
+import { resolveWorkspaceRunState, WorkspaceRunState } from "../mcp/WorkspaceRunState.ts";
 import { resolveTeamThreadIdFromLookup, teamScratchpadScope } from "../teamScratchpadStore.ts";
 import { settleProjectedTeamDelegatedTask } from "../teamTaskLifecycle.ts";
 import {
@@ -296,6 +297,7 @@ export const layer: Layer.Layer<
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const layerWorkspaceRunState = yield* Effect.serviceOption(WorkspaceRunState);
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -1129,8 +1131,11 @@ export const layer: Layer.Layer<
       ) {
         teamContext = yield* loadDelegatedWorktreeContext();
       }
+      let compactionLedgerNote: string | undefined;
       const buildPromptNote = () =>
-        [restartNote, modelSwitchNote, teamContext].filter(Boolean).join("\n\n");
+        [restartNote, modelSwitchNote, teamContext, compactionLedgerNote]
+          .filter(Boolean)
+          .join("\n\n");
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
@@ -1895,6 +1900,101 @@ export const layer: Layer.Layer<
         });
         return;
       }
+      const workspaceRunState = yield* resolveWorkspaceRunState({
+        layerService: layerWorkspaceRunState,
+        fallbackStateDir: serverConfig.stateDir,
+      });
+      let workspaceBoundaryOrdinal = 0;
+      const freshContextRuns = projection.runs.filter(
+        (candidate) => candidate.freshContext === true,
+      );
+      if (freshContextRuns.length > 0) {
+        const missingFreshRunIds = freshContextRuns
+          .filter((candidate) => candidate.id !== run.id)
+          .map((candidate) => candidate.id);
+        const freshRunItems =
+          missingFreshRunIds.length === 0
+            ? projection.turnItems
+            : yield* projectionStore
+                .getThreadRecords(input.threadId, ["turnItems"], {
+                  turnItemTypes: ["user_message"],
+                  turnItemRunIds: missingFreshRunIds,
+                })
+                .pipe(
+                  Effect.map((records) => [...projection.turnItems, ...records.turnItems]),
+                  Effect.catchCause(() => Effect.succeed(projection.turnItems)),
+                );
+        workspaceBoundaryOrdinal = contextBoundaryOrdinal({
+          runs: projection.runs,
+          turnItems: freshRunItems,
+        });
+        workspaceRunState.syncThreadContextBoundary(projection.thread.id, workspaceBoundaryOrdinal);
+      }
+      if (
+        !isCompactionCommandMessage(providerMessage) &&
+        !goalCommand &&
+        workspaceRunState.hasThreadState(projection.thread.id)
+      ) {
+        const runOrdinalById = new Map(
+          projection.runs.map((candidate) => [candidate.id, candidate.ordinal] as const),
+        );
+        const persistedCompactions = yield* projectionStore
+          .getThreadRecords(input.threadId, ["turnItems"], {
+            turnItemTypes: ["compaction"],
+            turnItemStatuses: ["completed"],
+          })
+          .pipe(
+            Effect.map((records) => records.turnItems),
+            Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<OrchestrationV2TurnItem>)),
+          );
+        const compactionItemsById = new Map<string, OrchestrationV2TurnItem>();
+        for (const item of [...projection.turnItems, ...persistedCompactions]) {
+          if (item.type !== "compaction" || item.status !== "completed") continue;
+          const itemRunOrdinal = item.runId === null ? 0 : (runOrdinalById.get(item.runId) ?? 0);
+          if (workspaceBoundaryOrdinal > 0 && itemRunOrdinal < workspaceBoundaryOrdinal) continue;
+          compactionItemsById.set(item.id, item);
+        }
+        let latestCompaction: OrchestrationV2TurnItem | undefined;
+        for (const item of compactionItemsById.values()) {
+          if (
+            latestCompaction === undefined ||
+            item.ordinal > latestCompaction.ordinal ||
+            (item.ordinal === latestCompaction.ordinal && item.id > latestCompaction.id)
+          ) {
+            latestCompaction = item;
+          }
+        }
+        if (latestCompaction !== undefined) {
+          compactionLedgerNote = workspaceRunState.consumeCompactionLedger(
+            projection.thread.id,
+            `compaction:${latestCompaction.id}:${latestCompaction.ordinal}`,
+          );
+        }
+        if (compactionLedgerNote === undefined) {
+          const recoveryHandoffMarker =
+            resumeFellBack && recoveryTurnItem?.type === "handoff"
+              ? `handoff:${recoveryTurnItem.contextHandoffId}`
+              : (() => {
+                  const eligibleHandoff = effectiveHandoffs.findLast(
+                    (handoff) =>
+                      handoff.strategy === "full_thread_summary" ||
+                      handoff.strategy === "checkpoint_summary" ||
+                      ((!sameNativeThread || providerThread.nativeThreadRef === null) &&
+                        handoff.strategy !== "fork_delta_summary" &&
+                        handoff.strategy !== "manual_context"),
+                  );
+                  return eligibleHandoff === undefined
+                    ? undefined
+                    : `handoff:${eligibleHandoff.id}`;
+                })();
+          if (recoveryHandoffMarker !== undefined) {
+            compactionLedgerNote = workspaceRunState.consumeCompactionLedger(
+              projection.thread.id,
+              recoveryHandoffMarker,
+            );
+          }
+        }
+      }
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
       const runningProviderThread: OrchestrationV2ProviderThread = {
         ...loadedProviderThread,
@@ -2103,7 +2203,7 @@ export const layer: Layer.Layer<
           const basePromptNote = buildPromptNote();
           const effectivePromptNote =
             teamContext !== undefined && hasPreinjectedWorkspaceContextTag(inlineDeliveryContext)
-              ? [restartNote, modelSwitchNote].filter(Boolean).join("\n\n")
+              ? [restartNote, modelSwitchNote, compactionLedgerNote].filter(Boolean).join("\n\n")
               : basePromptNote;
           const hasPreinjectedInPrompt =
             hasPreinjectedWorkspaceContextTag(effectivePromptNote) ||

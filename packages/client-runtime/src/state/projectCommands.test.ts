@@ -6,6 +6,8 @@ import {
   ProjectReadFileError,
   ProjectReadFileInput,
   ProjectReadFileResult,
+  ProjectReadFileSliceInput,
+  ProjectReadFileSliceResult,
   ThreadId,
   type AuthSessionState,
   type ScopedProjectRef,
@@ -32,6 +34,8 @@ import { createProjectEnvironmentAtoms } from "./projectCommands.ts";
 
 const decodeReadFileInput = Schema.decodeUnknownSync(ProjectReadFileInput);
 const decodeReadFileResult = Schema.decodeUnknownSync(ProjectReadFileResult);
+const decodeReadFileSliceInput = Schema.decodeUnknownSync(ProjectReadFileSliceInput);
+const decodeReadFileSliceResult = Schema.decodeUnknownSync(ProjectReadFileSliceResult);
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
 vi.mock("./session.ts", () => ({
   createEnvironmentSessionAtoms: () => ({ sessionStateAtom: sessions }),
@@ -48,6 +52,7 @@ const PROJECT = {
 
 const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const metadataRequests: string[][] = [];
+  const sliceRequests: Array<ProjectReadFileSliceInput> = [];
   const file = { byteLength: 5 };
   const readResponse = {
     wait: Effect.void as Effect.Effect<void, ProjectReadFileError>,
@@ -78,6 +83,25 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
                     }
                   : { relativePath: "foo", byteLength, contents: "old", truncated: false },
               );
+            }),
+          [WS_METHODS.projectsReadFileSlice]: (input: ProjectReadFileSliceInput) =>
+            Effect.sync(() => {
+              sliceRequests.push(decodeReadFileSliceInput(input));
+              return decodeReadFileSliceResult({
+                status: "ok",
+                exists: true,
+                resolvedRelativePath: input.path,
+                startLine: input.startLine ?? 1,
+                endLine: input.endLine ?? 10,
+                totalLines: 50,
+                clampedToEof: false,
+                pastEof: false,
+                truncated: false,
+                contents: "line1\nline2",
+                byteLength: 11,
+                mtimeMs: 1_700_000_000_000,
+                modifiedSinceRead: false,
+              });
             }),
           [WS_METHODS.projectsWriteFile]: () =>
             Effect.sync(() => {
@@ -143,7 +167,15 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const openScratch = Effect.promise(() =>
     commands.openScratch.run(registry, { environmentId: ENVIRONMENT_ID, input: {} }),
   );
-  return { registry, storedProject, openScratch, commands, metadataRequests, readResponse };
+  return {
+    registry,
+    storedProject,
+    openScratch,
+    commands,
+    metadataRequests,
+    sliceRequests,
+    readResponse,
+  };
 });
 
 describe("writeFile metadata", () => {
@@ -372,6 +404,43 @@ describe("openScratch", () => {
       registry.set(storedProject, PROJECT);
       const result = yield* Fiber.join(opening);
       expect(result).toMatchObject({ _tag: "Success", value: PROJECT });
+    }),
+  );
+});
+
+describe("readFileSlice", () => {
+  it.effect("fetches a file slice via projects.readFileSlice without seeding fileMetadata", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const input = {
+        cwd: "/repo",
+        path: "src/app.ts",
+        startLine: 10,
+        endLine: 25,
+        toolCallTimestampMs: 1_700_000_000_000,
+      };
+      const result = yield* AtomRegistry.getResult(
+        h.registry,
+        h.commands.readFileSlice({ environmentId: ENVIRONMENT_ID, input }),
+        { suspendOnWaiting: true },
+      );
+
+      expect(h.sliceRequests).toEqual([input]);
+      expect(result).toMatchObject({
+        status: "ok",
+        exists: true,
+        resolvedRelativePath: "src/app.ts",
+        startLine: 10,
+        endLine: 25,
+        contents: "line1\nline2",
+      });
+
+      const metadata = h.commands.fileMetadata({
+        environmentId: ENVIRONMENT_ID,
+        input: { path: "/repo/src/app.ts" },
+      });
+      yield* AtomRegistry.getResult(h.registry, metadata, { suspendOnWaiting: true });
+      expect(h.metadataRequests).toEqual([["/repo/src/app.ts"]]);
     }),
   );
 });

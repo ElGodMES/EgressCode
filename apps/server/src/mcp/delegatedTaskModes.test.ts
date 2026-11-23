@@ -373,8 +373,9 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   expect(inspector.startsWith(LEAF_INSPECTOR_PROMPT_MARKER)).toBe(true);
   expect(countOccurrences(inspector, "Native -> eccode tools")).toBe(1);
   for (const snippet of [
-    "`eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string` from `next_cursor`)",
-    "`eccode.ec_ws_read` (`<=2` slices per `reads` call, `max_lines <= 500`, omit `<line>| ` prefix)",
+    "soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines",
+    "`eccode.ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend] spans)",
+    "`eccode.ec_ws_read` (<=6 slices/call, max_lines<=200 (default 120, 600-line batch cap), { path, symbol, context_lines? }, force: true bypasses dedup, omit `<line>| `)",
     "`eccode.ec_ws_map`",
     "`eccode.ec_ws_symbols`",
     "`eccode.ec_ws_recent`",
@@ -382,6 +383,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   ]) {
     expect(inspector).toContain(snippet);
   }
+  expect(inspector).not.toContain("`ec_ws_replace`");
   expect(inspector).not.toContain("`eccode.ec_ws_replace`");
 
   const planner = taskPrompt(
@@ -391,13 +393,13 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   expect(planner.startsWith(PLANNER_PROMPT_MARKER)).toBe(true);
   expect(countOccurrences(planner, "Native -> eccode tools")).toBe(1);
   for (const snippet of [
-    '`eccode.delegate_task` (`role: "inspector"`, `title`, `mode: "wait"`)',
-    "`eccode.task_status`",
-    "`eccode.ec_checklist`",
-    '`eccode.ec_scratchpad` (`action: "append"`)',
-    "`eccode.ec_build_hint`",
-    "`eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`)",
-    "`eccode.ec_ws_read` (`<=2` slices per call)",
+    '`delegate_task` (`role: "inspector"`, `title`, `mode: "wait"`)',
+    "`task_status`",
+    "`ec_checklist`",
+    '`ec_scratchpad` (`action: "append"`)',
+    "`ec_build_hint`",
+    "`ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend])",
+    "`ec_ws_read` (<=6 slices/call, max_lines<=200 (120 def, 600 batch), { path, symbol, context_lines? }, force: true)",
   ]) {
     expect(planner).toContain(snippet);
   }
@@ -411,14 +413,14 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     expect(delegatedRoleFromPrompt(prompt)).toBe(role);
     expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
     for (const snippet of [
-      "`eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`)",
-      "`eccode.ec_ws_read` (`<=2` slices per call)",
-      "`eccode.ec_ws_replace` (single-line, omit `<line>| ` prefix)",
-      "`eccode.ec_verify`",
-      "`eccode.ec_diff` (`paths`, `cursor: string`)",
-      '`eccode.ec_scratchpad` (`action: "append"`)',
-      "`eccode.ec_checklist`",
-      "`eccode.ec_build_hint`",
+      "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]",
+      "`ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true",
+      "`ec_ws_replace`: multi-line, omit `<line>| `",
+      "`ec_verify`",
+      "`ec_diff` (paths, cursor: string)",
+      '`ec_scratchpad` (`action: "append"`)',
+      "`ec_checklist`",
+      "`ec_build_hint`",
     ]) {
       expect(prompt).toContain(snippet);
     }
@@ -433,14 +435,14 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     expect(delegatedRoleFromPrompt(prompt)).toBe(role);
     expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
     for (const snippet of [
-      "`eccode.ec_diff` (`paths`, `cursor: string`)",
-      "`eccode.ec_verify` (or `eccode.ec_verify_diff`)",
-      "`eccode.ec_ws_search` (`context_lines <= 5`, `cursor: string`)",
-      "`eccode.ec_ws_read` (`<=2` slices per call)",
-      '`eccode.ec_scratchpad` (`action: "read"` or `"append"`)',
+      "`ec_diff` (paths, cursor: string), `ec_verify`/`ec_verify_diff`",
+      "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]",
+      "`ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true",
+      '`ec_scratchpad` ("read"/"append")',
     ]) {
       expect(prompt).toContain(snippet);
     }
+    expect(prompt).not.toContain("`ec_ws_replace`");
     expect(prompt).not.toContain("`eccode.ec_ws_replace`");
   }
 

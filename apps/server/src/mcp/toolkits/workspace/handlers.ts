@@ -40,6 +40,15 @@ import { type IgnoreFile, parseIgnoreFile } from "../../../workspace/IgnorePatte
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
+  computeWorkspaceFileSignature,
+  resolveWorkspaceCallerIdentity,
+  resolveWorkspaceRunState,
+  type WorkspaceCallerIdentity,
+  type WorkspaceRunStateShape,
+} from "../../WorkspaceRunState.ts";
+import {
+  countReadBlockContentLines,
+  countSearchResultLines,
   fitReadBlockToByteCap,
   formatCappedReadBlocks,
   formatCappedSearchResult,
@@ -54,9 +63,17 @@ import {
   type FormatReadBlockInput,
   type FormatRecentEntry,
   type FormatSearchHit,
+  type FormatSearchInput,
   type FormatSymbolHit,
   type SymbolRelationKind,
 } from "./format.ts";
+import {
+  detectSymbolLanguage,
+  findEnclosingSymbolSpan,
+  resolveSymbolTarget,
+  scanSymbolSpans,
+  type SymbolSpan,
+} from "./symbolSpans.ts";
 import {
   collectWorkspaceDiagnostics,
   makeWorkspaceSymbolGraph,
@@ -70,13 +87,20 @@ import { WorkspaceToolkit } from "./tools.ts";
 const MAX_LINEAGE_DEPTH = 8;
 const MAX_WALK_ENTRIES = 20_000;
 const MAX_MAP_CACHE_ROOTS = 8;
+const DEFAULT_SEARCH_HITS = 20;
 const MAX_SEARCH_HITS = 50;
+const DEFAULT_SEARCH_CONTEXT_LINES = 1;
+const DEFAULT_SEARCH_CAP_BYTES = 9_000;
 const MAX_MATCHES_PER_FILE = 1_000;
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
 const MAX_READ_FILE_BYTES = 8 * 1024 * 1024;
-const MAX_BATCH_READ_SLICES = 8;
+const DEFAULT_READ_LINES = 120;
+const MAX_READ_LINES = 200;
+const MAX_BATCH_READ_SLICES = 6;
+const MAX_BATCH_READ_LINES = 600;
 const MAX_BATCH_READ_SOURCE_BYTES = MAX_READ_FILE_BYTES;
 const MAX_BATCH_READ_OUTPUT_BYTES = 64 * 1024;
+const INSPECTOR_WARNING_RESERVE_BYTES = 160;
 const MAX_CONTEXT_LINE_CHARS = 400;
 const MAX_SYMBOL_HITS = 50;
 const MAX_RECENT_FILES = 200;
@@ -978,12 +1002,18 @@ const resolveSelectedWritableWorkspaceRoot = Effect.fn(
  */
 export const resolvePathWithinAllowedRoots = Effect.fn(
   "WorkspaceHandlers.resolvePathWithinAllowedRoots",
-)(function* (context: WorkspaceRootsContext, requestedPath: string) {
+)(function* (
+  context: WorkspaceRootsContext,
+  requestedPath: string,
+  options?: { readonly writableOnly?: boolean },
+) {
   if (requestedPath.includes("\0")) return undefined;
+  const candidateRoots =
+    options?.writableOnly === true ? context.writableRoots : context.allowedRoots;
   const path = yield* Path.Path;
   const resolveNativeIdentity = yield* WorkspaceNativePathIdentity;
   const allowMsysDrive =
-    path.sep === "\\" || context.allowedRoots.some((candidate) => isWindowsShapedRoot(candidate));
+    path.sep === "\\" || candidateRoots.some((candidate) => isWindowsShapedRoot(candidate));
   const sanitized = sanitizePathInput(requestedPath, { allowMsysDrive });
   if (sanitized.length === 0) return context.defaultRoot;
 
@@ -1004,7 +1034,7 @@ export const resolvePathWithinAllowedRoots = Effect.fn(
       : undefined;
 
   let bestMatch: { readonly configuredRoot: string; readonly relative: string } | undefined;
-  for (const allowedRoot of context.allowedRoots) {
+  for (const allowedRoot of candidateRoots) {
     const realRoot = context.realPathByAllowedRoot.get(allowedRoot);
     let relative =
       realRoot !== undefined ? relativeWithinRoot(realRoot, canonicalCandidate) : undefined;
@@ -1708,6 +1738,21 @@ const walkEligibleSearchFiles = Effect.fn("WorkspaceHandlers.walkEligibleSearchF
   return { files: eligibleFiles, walkTruncated };
 });
 
+const toEnclosingSymbol = (
+  spans: ReadonlyArray<SymbolSpan> | undefined,
+  line: number,
+): FormatSearchHit["enclosingSymbol"] => {
+  if (spans === undefined || spans.length === 0) return undefined;
+  const span = findEnclosingSymbolSpan(spans, line);
+  if (span === undefined) return undefined;
+  return {
+    kind: span.kind,
+    name: span.qualifiedName ?? span.name,
+    startLine: span.startLine,
+    endLine: span.endLine,
+  };
+};
+
 const searchWorkspaceByWalk = Effect.fn("WorkspaceHandlers.searchWorkspaceByWalk")(
   function* (input: {
     readonly context_lines: number;
@@ -1745,8 +1790,9 @@ const searchWorkspaceByWalk = Effect.fn("WorkspaceHandlers.searchWorkspaceByWalk
       }
       if (isBinaryBytes(bytes)) continue;
       const text = Buffer.from(bytes).toString("utf8");
+      const fileLines = splitSourceLines(text);
       const found = searchFileLinesWindowed(
-        splitSourceLines(text),
+        fileLines,
         input.matcher,
         input.context_lines,
         windowStart,
@@ -1756,8 +1802,16 @@ const searchWorkspaceByWalk = Effect.fn("WorkspaceHandlers.searchWorkspaceByWalk
       totalMatches += found.fileMatches;
       if (found.hits.length > 0) {
         const language = languageOf(candidate.path);
+        const symbolLang = detectSymbolLanguage(candidate.path);
+        const spans = symbolLang !== undefined ? scanSymbolSpans(symbolLang, fileLines) : undefined;
         for (const hit of found.hits) {
-          hits.push({ file: candidate.path, language, ...hit });
+          const enclosingSymbol = toEnclosingSymbol(spans, hit.line);
+          hits.push({
+            file: candidate.path,
+            language,
+            ...hit,
+            ...(enclosingSymbol === undefined ? {} : { enclosingSymbol }),
+          });
         }
       }
     }
@@ -1776,37 +1830,57 @@ const searchWorkspaceByWalk = Effect.fn("WorkspaceHandlers.searchWorkspaceByWalk
   },
 );
 
-const attachSearchContextLines = Effect.fn("WorkspaceHandlers.attachSearchContextLines")(function* (
-  hits: Array<LineHit & { file: string; language: string }>,
-  input: {
-    readonly context_lines: number;
-    readonly root: string;
-  },
-) {
-  if (input.context_lines === 0 || hits.length === 0) return hits;
-  const fileSystem = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const byFile = new Map<string, Array<LineHit & { file: string; language: string }>>();
-  for (const hit of hits) {
-    const group = byFile.get(hit.file);
-    if (group === undefined) byFile.set(hit.file, [hit]);
-    else group.push(hit);
-  }
-  for (const [file, fileHits] of byFile) {
-    const target = path.join(input.root, file);
-    const info = yield* fileSystem.stat(target).pipe(Effect.orElseSucceed(() => null));
-    if (info === null || Number(info.size) > MAX_READ_FILE_BYTES) continue;
-    const text = yield* fileSystem.readFileString(target).pipe(Effect.orElseSucceed(() => null));
-    if (text === null) continue;
-    const lines = splitSourceLines(text);
-    for (const hit of fileHits) {
-      const index = hit.line - 1;
-      hit.before = lines.slice(Math.max(0, index - input.context_lines), index).map(cutLine);
-      hit.after = lines.slice(index + 1, index + 1 + input.context_lines).map(cutLine);
+type MutableSearchHit = LineHit & {
+  file: string;
+  language: string;
+  enclosingSymbol?: FormatSearchHit["enclosingSymbol"];
+};
+
+const attachSearchContextAndSymbols = Effect.fn("WorkspaceHandlers.attachSearchContextAndSymbols")(
+  function* (
+    hits: Array<MutableSearchHit>,
+    input: {
+      readonly context_lines: number;
+      readonly root: string;
+    },
+  ) {
+    if (hits.length === 0) return hits;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const byFile = new Map<string, Array<MutableSearchHit>>();
+    for (const hit of hits) {
+      const group = byFile.get(hit.file);
+      if (group === undefined) byFile.set(hit.file, [hit]);
+      else group.push(hit);
     }
-  }
-  return hits;
-});
+    for (const [file, fileHits] of byFile) {
+      const symbolLang = detectSymbolLanguage(file);
+      if (input.context_lines === 0 && symbolLang === undefined) continue;
+      const target = path.join(input.root, file);
+      const info = yield* fileSystem.stat(target).pipe(Effect.orElseSucceed(() => null));
+      if (info === null || Number(info.size) > MAX_READ_FILE_BYTES) continue;
+      const text = yield* fileSystem.readFileString(target).pipe(Effect.orElseSucceed(() => null));
+      if (text === null) continue;
+      const lines = splitSourceLines(text);
+      const spans =
+        symbolLang !== undefined && Number(info.size) <= MAX_SEARCH_FILE_BYTES
+          ? scanSymbolSpans(symbolLang, lines)
+          : undefined;
+      for (const hit of fileHits) {
+        if (input.context_lines > 0) {
+          const index = hit.line - 1;
+          hit.before = lines.slice(Math.max(0, index - input.context_lines), index).map(cutLine);
+          hit.after = lines.slice(index + 1, index + 1 + input.context_lines).map(cutLine);
+        }
+        const enclosingSymbol = toEnclosingSymbol(spans, hit.line);
+        if (enclosingSymbol !== undefined) {
+          hit.enclosingSymbol = enclosingSymbol;
+        }
+      }
+    }
+    return hits;
+  },
+);
 
 const mapIndexedContentMatches = (
   matches: ReadonlyArray<{
@@ -1823,7 +1897,7 @@ const mapIndexedContentMatches = (
   hitCap: number,
   ignoreLayers?: ReadonlyMap<string, IgnoreLayer>,
 ): {
-  hits: Array<LineHit & { file: string; language: string }>;
+  hits: Array<MutableSearchHit>;
   scopedMatchCount: number;
 } => {
   const scoped = matches
@@ -1842,11 +1916,11 @@ const mapIndexedContentMatches = (
         compareSearchFilePaths(left.path, right.path) || left.lineNumber - right.lineNumber,
     );
   const windowMatches = scoped.slice(offset, offset + hitCap);
-  const hits: Array<LineHit & { file: string; language: string }> = [];
+  const hits: Array<MutableSearchHit> = [];
   for (const match of windowMatches) {
     const range = match.matchRanges[0];
     const column = (range?.start ?? 0) + 1;
-    const hit: LineHit & { file: string; language: string } = {
+    const hit: MutableSearchHit = {
       file: match.path,
       language: languageOf(match.path),
       line: match.lineNumber,
@@ -1906,21 +1980,30 @@ const parseSearchOffset = (input: {
   return { ok: true, offset: cursorOffset ?? input.offset ?? 0 };
 };
 
-const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function* (input: {
-  readonly query?: string | undefined;
-  readonly pattern?: string | undefined;
-  readonly glob?: string | undefined;
-  readonly limit?: number | undefined;
-  readonly offset?: number | undefined;
-  readonly cursor?: string | undefined;
-  readonly root?: string | undefined;
-  readonly path?: string | undefined;
-  readonly literal?: boolean | undefined;
-  readonly case_sensitive?: boolean | undefined;
-  readonly caseSensitive?: boolean | undefined;
-  readonly context_lines?: number | undefined;
-  readonly contextLines?: number | undefined;
-}) {
+interface GuardedWorkspaceInvocation {
+  readonly runState: WorkspaceRunStateShape;
+  readonly caller: WorkspaceCallerIdentity;
+  readonly isInspector: boolean;
+}
+
+const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function* (
+  input: {
+    readonly query?: string | undefined;
+    readonly pattern?: string | undefined;
+    readonly glob?: string | undefined;
+    readonly limit?: number | undefined;
+    readonly offset?: number | undefined;
+    readonly cursor?: string | undefined;
+    readonly root?: string | undefined;
+    readonly path?: string | undefined;
+    readonly literal?: boolean | undefined;
+    readonly case_sensitive?: boolean | undefined;
+    readonly caseSensitive?: boolean | undefined;
+    readonly context_lines?: number | undefined;
+    readonly contextLines?: number | undefined;
+  },
+  { runState, caller, isInspector }: GuardedWorkspaceInvocation,
+) {
   const query = input.query ?? input.pattern;
   if (query === undefined) {
     return yield* invalidRequest("Pass `query` or `pattern`.");
@@ -1935,8 +2018,9 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
   if (matcher === null) {
     return yield* invalidRequest(`Invalid regular expression '${query}'.`);
   }
-  const hitCap = Math.min(MAX_SEARCH_HITS, input.limit ?? MAX_SEARCH_HITS);
-  const contextLines = input.context_lines ?? input.contextLines ?? 0;
+
+  const hitCap = Math.min(MAX_SEARCH_HITS, input.limit ?? DEFAULT_SEARCH_HITS);
+  const contextLines = input.context_lines ?? input.contextLines ?? DEFAULT_SEARCH_CONTEXT_LINES;
   const root = yield* resolveSelectedWorkspaceRoot(input.root);
   const scope = yield* resolveInsideWorkspace(root, input.path);
   const scopeInfo = yield* fileSystem.stat(scope.target).pipe(Effect.orElseSucceed(() => null));
@@ -1944,23 +2028,37 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     return yield* invalidRequest(`Path '${input.path ?? "."}' does not exist in the workspace.`);
   }
   const inlineCapBytes = yield* resolveCallerInlineCapBytes();
+  const baseSearchCapBytes = Math.min(
+    inlineCapBytes ?? DEFAULT_SEARCH_CAP_BYTES,
+    DEFAULT_SEARCH_CAP_BYTES,
+  );
+  const searchCapBytes = isInspector
+    ? Math.max(256, baseSearchCapBytes - INSPECTOR_WARNING_RESERVE_BYTES)
+    : baseSearchCapBytes;
+
+  const finalizeSearchOutput = (searchInput: FormatSearchInput): string => {
+    const formatted = formatCappedSearchResult(searchInput, searchCapBytes);
+    if (!isInspector) return formatted;
+    const usage = runState.recordInspectorReadUsage(
+      caller.runKey,
+      countSearchResultLines(formatted),
+    );
+    return usage.softWarning === undefined ? formatted : `${formatted}${usage.softWarning}`;
+  };
 
   if (scopeInfo.type === "File") {
     if (
       !fileMatchesGlob(scope.relative, input.glob) ||
       !(yield* isSingleFileEligibleForSearch(scope.root, scope.relative))
     ) {
-      return formatCappedSearchResult(
-        {
-          totalHits: 0,
-          totalMatches: 0,
-          offset,
-          truncated: false,
-          countComplete: true,
-          hits: [],
-        },
-        inlineCapBytes,
-      );
+      return finalizeSearchOutput({
+        totalHits: 0,
+        totalMatches: 0,
+        offset,
+        truncated: false,
+        countComplete: true,
+        hits: [],
+      });
     }
 
     const language = languageOf(scope.relative);
@@ -1968,62 +2066,60 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     if (!oversized) {
       const bytes = yield* fileSystem.readFile(scope.target).pipe(Effect.orElseSucceed(() => null));
       if (bytes === null) {
-        return formatCappedSearchResult(
-          {
+        return finalizeSearchOutput({
+          totalHits: 0,
+          totalMatches: 0,
+          offset,
+          truncated: false,
+          countComplete: false,
+          hits: [],
+        });
+      }
+      if (bytes.byteLength > MAX_SEARCH_FILE_BYTES) {
+        oversized = true;
+      } else {
+        if (isBinaryBytes(bytes)) {
+          return finalizeSearchOutput({
             totalHits: 0,
             totalMatches: 0,
             offset,
             truncated: false,
             countComplete: false,
             hits: [],
-          },
-          inlineCapBytes,
-        );
-      }
-      if (bytes.byteLength > MAX_SEARCH_FILE_BYTES) {
-        oversized = true;
-      } else {
-        if (isBinaryBytes(bytes)) {
-          return formatCappedSearchResult(
-            {
-              totalHits: 0,
-              totalMatches: 0,
-              offset,
-              truncated: false,
-              countComplete: false,
-              hits: [],
-            },
-            inlineCapBytes,
-          );
+          });
         }
         const text = Buffer.from(bytes).toString("utf8");
+        const fileLines = splitSourceLines(text);
         const found = searchFileLinesWindowed(
-          splitSourceLines(text),
+          fileLines,
           matcher,
           contextLines,
           offset,
           offset + hitCap,
           0,
         );
-        const shownHits: FormatSearchHit[] = found.hits.map((hit) => ({
-          file: scope.relative,
-          language,
-          ...hit,
-        }));
+        const symbolLang = found.hits.length > 0 ? detectSymbolLanguage(scope.relative) : undefined;
+        const spans = symbolLang !== undefined ? scanSymbolSpans(symbolLang, fileLines) : undefined;
+        const shownHits: FormatSearchHit[] = found.hits.map((hit) => {
+          const enclosingSymbol = toEnclosingSymbol(spans, hit.line);
+          return {
+            file: scope.relative,
+            language,
+            ...hit,
+            ...(enclosingSymbol === undefined ? {} : { enclosingSymbol }),
+          };
+        });
         const hasMore = offset + shownHits.length < found.fileMatches;
         const nextCursor = hasMore ? String(offset + shownHits.length) : undefined;
-        return formatCappedSearchResult(
-          {
-            totalHits: found.fileMatches,
-            totalMatches: found.fileMatches,
-            offset,
-            nextCursor,
-            truncated: hasMore,
-            countComplete: true,
-            hits: shownHits,
-          },
-          inlineCapBytes,
-        );
+        return finalizeSearchOutput({
+          totalHits: found.fileMatches,
+          totalMatches: found.fileMatches,
+          offset,
+          nextCursor,
+          truncated: hasMore,
+          countComplete: true,
+          hits: shownHits,
+        });
       }
     }
 
@@ -2049,7 +2145,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
           offset,
           hitCap,
         );
-        const hits = yield* attachSearchContextLines(mapped.hits, {
+        const hits = yield* attachSearchContextAndSymbols(mapped.hits, {
           context_lines: contextLines,
           root: scope.root,
         });
@@ -2058,31 +2154,25 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
         const totalMatches = mapped.scopedMatchCount;
         const hasMore = offset + hits.length < totalMatches;
         const nextCursor = hasMore ? String(offset + hits.length) : undefined;
-        return formatCappedSearchResult(
-          {
-            totalHits: totalMatches,
-            totalMatches,
-            offset,
-            nextCursor,
-            truncated: hasMore || !countComplete,
-            countComplete,
-            hits,
-          },
-          inlineCapBytes,
-        );
+        return finalizeSearchOutput({
+          totalHits: totalMatches,
+          totalMatches,
+          offset,
+          nextCursor,
+          truncated: hasMore || !countComplete,
+          countComplete,
+          hits,
+        });
       }
     }
-    return formatCappedSearchResult(
-      {
-        totalHits: 0,
-        totalMatches: 0,
-        offset,
-        truncated: false,
-        countComplete: false,
-        hits: [],
-      },
-      inlineCapBytes,
-    );
+    return finalizeSearchOutput({
+      totalHits: 0,
+      totalMatches: 0,
+      offset,
+      truncated: false,
+      countComplete: false,
+      hits: [],
+    });
   }
 
   const indexedUnderRelative = scope.relative;
@@ -2121,25 +2211,22 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
         hitCap,
         ignoreLayers,
       );
-      const hits = yield* attachSearchContextLines(mapped.hits, {
+      const hits = yield* attachSearchContextAndSymbols(mapped.hits, {
         context_lines: contextLines,
         root: scope.root,
       });
       const totalMatches = mapped.scopedMatchCount;
       const hasMore = offset + hits.length < totalMatches;
       const nextCursor = hasMore ? String(offset + hits.length) : undefined;
-      return formatCappedSearchResult(
-        {
-          totalHits: totalMatches,
-          totalMatches,
-          offset,
-          nextCursor,
-          truncated: hasMore,
-          countComplete: true,
-          hits,
-        },
-        inlineCapBytes,
-      );
+      return finalizeSearchOutput({
+        totalHits: totalMatches,
+        totalMatches,
+        offset,
+        nextCursor,
+        truncated: hasMore,
+        countComplete: true,
+        hits,
+      });
     }
   }
   const walked = yield* searchWorkspaceByWalk({
@@ -2150,7 +2237,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     offset,
     hitCap,
   });
-  return formatCappedSearchResult(walked, inlineCapBytes);
+  return finalizeSearchOutput(walked);
 });
 
 const KEYWORDS_TS = new Set([
@@ -2584,9 +2671,14 @@ interface ReadRangeInput {
   readonly max_lines?: number | undefined;
   readonly maxLines?: number | undefined;
   readonly MaxLines?: number | undefined;
+  readonly symbol?: string | undefined;
+  readonly context_lines?: number | undefined;
+  readonly contextLines?: number | undefined;
+  readonly force?: boolean | undefined;
 }
 
-const hasAnyReadRangeParam = (input: ReadRangeInput): boolean =>
+const hasAnySingleReadParam = (input: ReadRangeInput): boolean =>
+  input.symbol !== undefined ||
   input.start_line !== undefined ||
   input.startLine !== undefined ||
   input.StartLine !== undefined ||
@@ -2597,13 +2689,25 @@ const hasAnyReadRangeParam = (input: ReadRangeInput): boolean =>
   input.maxLines !== undefined ||
   input.MaxLines !== undefined;
 
+const hasExplicitLineBounds = (input: ReadRangeInput): boolean =>
+  input.start_line !== undefined ||
+  input.startLine !== undefined ||
+  input.StartLine !== undefined ||
+  input.end_line !== undefined ||
+  input.endLine !== undefined ||
+  input.EndLine !== undefined;
+
 const normalizeReadRange = (input: ReadRangeInput, totalLines: number) => {
   const startLine = input.start_line ?? input.startLine ?? input.StartLine ?? 1;
   const endLine = input.end_line ?? input.endLine ?? input.EndLine;
   const explicitMaxLines = input.max_lines ?? input.maxLines ?? input.MaxLines;
-  const maxLines =
+  const maxLines = Math.min(
     explicitMaxLines ??
-    (endLine !== undefined ? Math.min(Math.max(1, endLine - startLine + 1), 500) : 200);
+      (endLine !== undefined
+        ? Math.min(Math.max(1, endLine - startLine + 1), MAX_READ_LINES)
+        : DEFAULT_READ_LINES),
+    MAX_READ_LINES,
+  );
   const startIndex = Math.min(startLine - 1, totalLines);
   const endIndex = Math.min(startIndex + maxLines, totalLines);
   return {
@@ -2612,6 +2716,165 @@ const normalizeReadRange = (input: ReadRangeInput, totalLines: number) => {
     startLine: startIndex + 1,
     endLine: endIndex,
     truncated: !(startIndex === 0 && endIndex === totalLines),
+  };
+};
+
+interface LoadedReadFile {
+  readonly sizeBytes: number;
+  readonly text: string;
+  readonly lines: ReadonlyArray<string>;
+  readonly fileSignature: string;
+  spans?: ReadonlyArray<SymbolSpan>;
+}
+
+const lineNumberAtOffset = (text: string, offset: number): number => {
+  let line = 1;
+  const limit = Math.min(offset, text.length);
+  for (let index = 0; index < limit; index += 1) {
+    if (text.charCodeAt(index) === 10) line += 1;
+  }
+  return line;
+};
+
+const findImportedBindingHints = (
+  lang: "typescript" | "rust",
+  text: string,
+  symbolQuery: string,
+): ReadonlyArray<string> => {
+  const stripped = stripNonCode(lang, text);
+  const bindings =
+    lang === "typescript" ? scanTypeScriptBindings(stripped, text) : scanRustBindings(stripped);
+  const lower = symbolQuery.toLowerCase();
+  const hints: string[] = [];
+  const seen = new Set<string>();
+  for (const binding of bindings) {
+    if (binding.kind !== "import" && binding.kind !== "reexport") continue;
+    if (
+      binding.local !== symbolQuery &&
+      binding.imported !== symbolQuery &&
+      binding.local.toLowerCase() !== lower &&
+      binding.imported.toLowerCase() !== lower
+    ) {
+      continue;
+    }
+    const line = lineNumberAtOffset(text, binding.offset);
+    const sourcePart = binding.source !== undefined ? ` from "${binding.source}"` : "";
+    const entry = `${binding.kind} ${binding.local}${sourcePart} (L${line})`;
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      hints.push(entry);
+      if (hints.length >= 3) break;
+    }
+  }
+  return hints;
+};
+
+const formatSymbolSpanHint = (span: SymbolSpan): string =>
+  `${span.kind} ${span.qualifiedName ?? span.name} L${span.startLine}-L${span.endLine}`;
+
+interface ResolvedSlicePlan {
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly lines: ReadonlyArray<string>;
+  readonly truncated: boolean;
+  readonly symbolHeader?: string | undefined;
+  readonly symbolTruncated?: boolean | undefined;
+  readonly nextStartLine?: number | undefined;
+  readonly symbolLabel?: string | undefined;
+}
+
+const resolveSlicePlan = (input: {
+  readonly slice: ReadRangeInput;
+  readonly topContextLines: number | undefined;
+  readonly targetPath: string;
+  readonly relativePath: string;
+  readonly loaded: LoadedReadFile;
+  readonly slicePrefix: string;
+}):
+  | { readonly ok: true; readonly plan: ResolvedSlicePlan }
+  | { readonly ok: false; readonly error: OrchestratorMcpFailure } => {
+  const rawSymbol = input.slice.symbol;
+  if (rawSymbol === undefined) {
+    const range = normalizeReadRange(input.slice, input.loaded.lines.length);
+    return {
+      ok: true,
+      plan: {
+        startLine: range.startLine,
+        endLine: range.endLine,
+        lines: input.loaded.lines.slice(range.startIndex, range.endIndex),
+        truncated: range.truncated,
+      },
+    };
+  }
+
+  const symbolQuery = rawSymbol.trim();
+  const lang = detectSymbolLanguage(input.targetPath);
+  if (lang === undefined) {
+    return {
+      ok: false,
+      error: invalidRequest(
+        `${input.slicePrefix}Symbol-targeted read is not supported for '${input.relativePath}' (unsupported file extension). Use \`start_line\`/\`end_line\` or \`ec_ws_search\` instead.`,
+      ),
+    };
+  }
+
+  if (input.loaded.spans === undefined) {
+    input.loaded.spans = scanSymbolSpans(lang, input.loaded.lines);
+  }
+  const resolved = resolveSymbolTarget(input.loaded.spans, symbolQuery);
+  if (resolved.status === "not_found") {
+    const parts: string[] = [
+      `${input.slicePrefix}Symbol '${symbolQuery}' was not found in '${input.relativePath}'.`,
+    ];
+    if (lang === "typescript" || lang === "rust") {
+      const importHints = findImportedBindingHints(lang, input.loaded.text, symbolQuery);
+      if (importHints.length > 0) {
+        parts.push(`Matching imports/re-exports in this file: ${importHints.join(", ")}.`);
+      }
+    }
+    const suggestions =
+      resolved.suggestions.length > 0 ? resolved.suggestions : input.loaded.spans.slice(0, 5);
+    if (suggestions.length > 0) {
+      parts.push(
+        `Closest symbols in '${input.relativePath}': ${suggestions.map(formatSymbolSpanHint).join(", ")}.`,
+      );
+    } else {
+      parts.push(
+        "No symbols were detected in this file; use `start_line`/`end_line` or `ec_ws_search`.",
+      );
+    }
+    return { ok: false, error: invalidRequest(parts.join(" ")) };
+  }
+
+  const span = resolved.span;
+  const totalLines = input.loaded.lines.length;
+  const contextLines =
+    input.slice.context_lines ?? input.slice.contextLines ?? input.topContextLines ?? 0;
+  const desiredStartLine = Math.max(1, span.startLine - contextLines);
+  const desiredEndLine = Math.min(totalLines, span.endLine + contextLines);
+  const explicitMaxLines = input.slice.max_lines ?? input.slice.maxLines ?? input.slice.MaxLines;
+  const perSliceCap = Math.min(explicitMaxLines ?? MAX_READ_LINES, MAX_READ_LINES);
+  const actualEndLine = Math.min(desiredEndLine, desiredStartLine + perSliceCap - 1);
+  const symbolTruncated = actualEndLine < desiredEndLine;
+  const truncated = symbolTruncated || !(desiredStartLine === 1 && actualEndLine === totalLines);
+  const symbolDisplayName = span.qualifiedName ?? span.name;
+  const symbolHeader = `[${span.kind} ${symbolDisplayName} L${span.startLine}-L${span.endLine}]`;
+  const symbolLabel = `${span.kind} ${symbolDisplayName}`;
+  const nextStartLine =
+    symbolTruncated && actualEndLine < totalLines ? actualEndLine + 1 : undefined;
+
+  return {
+    ok: true,
+    plan: {
+      startLine: desiredStartLine,
+      endLine: actualEndLine,
+      lines: input.loaded.lines.slice(desiredStartLine - 1, actualEndLine),
+      truncated,
+      symbolHeader,
+      ...(symbolTruncated ? { symbolTruncated: true } : {}),
+      ...(nextStartLine !== undefined ? { nextStartLine } : {}),
+      symbolLabel,
+    },
   };
 };
 
@@ -2702,6 +2965,36 @@ const gitLogRecent = Effect.fn("WorkspaceHandlers.gitLogRecent")(function* (
   });
 });
 
+const guardInspectorReadOrSearch = Effect.fn("WorkspaceHandlers.guardInspectorReadOrSearch")(
+  function* <A, E, R>(
+    run: (
+      invocation: GuardedWorkspaceInvocation,
+    ) => Effect.Effect<A, E | OrchestratorMcpFailure, R>,
+  ) {
+    const runState = yield* resolveWorkspaceRunState();
+    const caller = yield* resolveWorkspaceCallerIdentity(runState);
+    const isInspector = caller.delegatedRole === "inspector" && caller.runKey !== undefined;
+    if (isInspector) {
+      const budgetCheck = runState.checkInspectorReadBudget(caller.runKey);
+      if (!budgetCheck.allowed) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: budgetCheck.message,
+        });
+      }
+    }
+    return yield* run({ runState, caller, isInspector }).pipe(
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          if (isInspector) {
+            runState.recordInspectorReadUsage(caller.runKey, 0);
+          }
+        }),
+      ),
+    );
+  },
+);
+
 const handlers = {
   ec_ws_map: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_map>) =>
@@ -2752,7 +3045,8 @@ const handlers = {
       }),
   ),
   ec_ws_search: McpToolAccess.readsAsCaller(
-    (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_search>) => searchWorkspace(input),
+    (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_search>) =>
+      guardInspectorReadOrSearch((invocation) => searchWorkspace(input, invocation)),
   ),
   ec_ws_symbols: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_symbols>) =>
@@ -2954,186 +3248,465 @@ const handlers = {
   ),
   ec_ws_read: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_read>) =>
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const rootsContext = yield* resolveWorkspaceRootsContext();
-        const hasPath = input.path !== undefined;
-        const hasRange = hasAnyReadRangeParam(input);
-        const hasReads = input.reads !== undefined;
+      guardInspectorReadOrSearch(({ runState, caller, isInspector }) =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const rootsContext = yield* resolveWorkspaceRootsContext();
+          const hasPath = input.path !== undefined;
+          const hasSingleParam = hasAnySingleReadParam(input);
+          const hasReads = input.reads !== undefined;
+          const topContextLines = input.context_lines ?? input.contextLines;
 
-        if (hasReads && (hasPath || hasRange)) {
-          return yield* invalidRequest(
-            "Pass either top-level `path` (with optional line range) or `reads`, not both.",
-          );
-        }
-        if (!hasReads && !hasPath) {
-          return yield* invalidRequest("Pass `path` or a non-empty `reads` array.");
-        }
+          if (hasReads && (hasPath || hasSingleParam)) {
+            return yield* invalidRequest(
+              "Pass either top-level `path` (with optional line range or `symbol`) or `reads`, not both.",
+            );
+          }
+          if (!hasReads && !hasPath) {
+            return yield* invalidRequest("Pass `path` or a non-empty `reads` array.");
+          }
+          if (!hasReads && input.symbol !== undefined && hasExplicitLineBounds(input)) {
+            return yield* invalidRequest(
+              "Cannot combine `symbol` with `start_line` or `end_line`. Pass either `symbol` (with optional `context_lines`/`max_lines`) or a line range.",
+            );
+          }
+          if (hasReads) {
+            if (input.reads.length === 0) {
+              return yield* invalidRequest(
+                `\`reads\` must contain between 1 and ${MAX_BATCH_READ_SLICES} slices.`,
+              );
+            }
+            if (input.reads.length > MAX_BATCH_READ_SLICES) {
+              return yield* invalidRequest(
+                `\`reads\` accepts at most ${MAX_BATCH_READ_SLICES} slices (got ${input.reads.length}). Split into smaller batches.`,
+              );
+            }
+            for (let index = 0; index < input.reads.length; index += 1) {
+              const slice = input.reads[index]!;
+              if (slice.symbol !== undefined && hasExplicitLineBounds(slice)) {
+                return yield* invalidRequest(
+                  `reads[${index}] ('${slice.path}'): Cannot combine \`symbol\` with \`start_line\` or \`end_line\`. Pass either \`symbol\` (with optional \`context_lines\`/\`max_lines\`) or a line range.`,
+                );
+              }
+            }
+          }
 
-        const rootSelection =
-          input.root === undefined || input.root.trim().length === 0
-            ? { ok: true as const, root: rootsContext.defaultRoot }
-            : yield* matchAllowedRootFromContext(rootsContext, input.root).pipe(
-                Effect.map((root) => ({ ok: true as const, root })),
+          const rootSelection =
+            input.root === undefined || input.root.trim().length === 0
+              ? { ok: true as const, root: rootsContext.defaultRoot }
+              : yield* matchAllowedRootFromContext(rootsContext, input.root).pipe(
+                  Effect.map((root) => ({ ok: true as const, root })),
+                  Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+                );
+
+          const resolveReadTarget = Effect.fn("WorkspaceToolkit.resolveReadTarget")(function* (
+            targetPath: string,
+            sliceLabel?: string,
+          ) {
+            if (rootSelection.ok) {
+              const inside = yield* resolveInsideWorkspace(rootSelection.root, targetPath).pipe(
+                Effect.map((scope) => ({ ok: true as const, scope })),
                 Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
               );
-
-        const resolveReadTarget = Effect.fn("WorkspaceToolkit.resolveReadTarget")(function* (
-          targetPath: string,
-          sliceLabel?: string,
-        ) {
-          if (rootSelection.ok) {
-            const inside = yield* resolveInsideWorkspace(rootSelection.root, targetPath).pipe(
-              Effect.map((scope) => ({ ok: true as const, scope })),
-              Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
-            );
-            if (inside.ok) return inside.scope;
-            const spill = yield* resolveAntigravitySpillReadScope(undefined, targetPath);
+              if (inside.ok) return inside.scope;
+              const spill = yield* resolveAntigravitySpillReadScope(undefined, targetPath);
+              if (spill !== undefined) return spill;
+              return yield* sliceLabel === undefined
+                ? inside.error
+                : invalidRequest(`${sliceLabel}: ${inside.error.message}`);
+            }
+            const spill = yield* resolveAntigravitySpillReadScope(input.root, targetPath);
             if (spill !== undefined) return spill;
             return yield* sliceLabel === undefined
-              ? inside.error
-              : invalidRequest(`${sliceLabel}: ${inside.error.message}`);
-          }
-          const spill = yield* resolveAntigravitySpillReadScope(input.root, targetPath);
-          if (spill !== undefined) return spill;
-          return yield* sliceLabel === undefined
-            ? rootSelection.error
-            : invalidRequest(`${sliceLabel}: ${rootSelection.error.message}`);
-        });
+              ? rootSelection.error
+              : invalidRequest(`${sliceLabel}: ${rootSelection.error.message}`);
+          });
 
-        const inlineCapBytes = yield* resolveCallerInlineCapBytes();
+          const rawInlineCapBytes = yield* resolveCallerInlineCapBytes();
+          const effectiveInlineCapBytes =
+            rawInlineCapBytes === undefined
+              ? undefined
+              : isInspector
+                ? Math.max(256, rawInlineCapBytes - INSPECTOR_WARNING_RESERVE_BYTES)
+                : rawInlineCapBytes;
 
-        if (!hasReads) {
-          const singlePath = input.path!;
-          const scope = yield* resolveReadTarget(singlePath);
-          const info = yield* fileSystem.stat(scope.target).pipe(Effect.orElseSucceed(() => null));
-          if (info === null || info.type !== "File") {
-            return yield* invalidRequest(`Path '${singlePath}' is not a file in the workspace.`);
+          interface PendingReadRecord {
+            readonly canonicalRoot: string;
+            readonly relPath: string;
+            readonly displayPath: string;
+            readonly fileSignature: string;
+            readonly blockIndex: number;
+            readonly requestedStartLine: number;
+            readonly symbolLabel?: string | undefined;
           }
-          if (Number(info.size) > MAX_READ_FILE_BYTES) {
-            return yield* invalidRequest(
-              `'${singlePath}' is ${info.size} bytes; reads are capped at ${MAX_READ_FILE_BYTES} bytes. Use ec_ws_search to locate the section you need.`,
+
+          const finalizeReadOutput = (
+            formatted: string,
+            isBatch: boolean,
+            pendingRecords: ReadonlyArray<PendingReadRecord>,
+          ): string => {
+            const renderedBlocks = isBatch ? formatted.split("\n\n") : [formatted];
+            for (const record of pendingRecords) {
+              const rendered = renderedBlocks[record.blockIndex];
+              if (rendered === undefined) continue;
+              const renderedRows = rendered.split("\n");
+              if (renderedRows.length <= 1) continue;
+              if (renderedRows[0]!.includes("line_truncated")) continue;
+              const contentLineCount = renderedRows.length - 1;
+              const returnedStartLine = record.requestedStartLine;
+              const returnedEndLine = returnedStartLine + contentLineCount - 1;
+              runState.recordReadSlice({
+                runKey: caller.runKey,
+                threadId: caller.threadId,
+                canonicalRoot: record.canonicalRoot,
+                relPath: record.relPath,
+                displayPath: record.displayPath,
+                startLine: returnedStartLine,
+                endLine: returnedEndLine,
+                fileSignature: record.fileSignature,
+                ...(record.symbolLabel === undefined ? {} : { symbolLabel: record.symbolLabel }),
+              });
+            }
+            if (!isInspector) return formatted;
+            const usage = runState.recordInspectorReadUsage(
+              caller.runKey,
+              countReadBlockContentLines(formatted),
             );
-          }
-          const bytes = yield* fileSystem
-            .readFile(scope.target)
-            .pipe(Effect.mapError(() => ioFailure(`Failed to read '${singlePath}'.`)));
-          if (bytes.byteLength > MAX_READ_FILE_BYTES) {
-            return yield* invalidRequest(
-              `'${singlePath}' is ${bytes.byteLength} bytes; reads are capped at ${MAX_READ_FILE_BYTES} bytes. Use ec_ws_search to locate the section you need.`,
-            );
-          }
-          const lines = splitSourceLines(Buffer.from(bytes).toString("utf8"));
-          const range = normalizeReadRange(input, lines.length);
-          const blockInput: FormatReadBlockInput = {
-            path: scope.relative,
-            language: languageOf(scope.relative),
-            sizeBytes: bytes.byteLength,
-            startLine: range.startLine,
-            endLine: range.endLine,
-            totalLines: lines.length,
-            truncated: range.truncated,
-            lines: lines.slice(range.startIndex, range.endIndex),
+            return usage.softWarning === undefined ? formatted : `${formatted}${usage.softWarning}`;
           };
-          return inlineCapBytes === undefined
-            ? formatReadBlock(blockInput)
-            : fitReadBlockToByteCap(blockInput, inlineCapBytes);
-        }
 
-        const slices = input.reads;
-        if (slices.length === 0) {
-          return yield* invalidRequest("`reads` must contain between 1 and 8 slices.");
-        }
-        if (slices.length > MAX_BATCH_READ_SLICES) {
-          return yield* invalidRequest(
-            `\`reads\` accepts at most ${MAX_BATCH_READ_SLICES} slices (got ${slices.length}). Split into smaller batches.`,
-          );
-        }
-
-        const loadedFiles = new Map<
-          string,
-          { readonly sizeBytes: number; readonly lines: ReadonlyArray<string> }
-        >();
-        let aggregateSourceBytes = 0;
-        let aggregateOutputBytes = 0;
-        const blockInputs: FormatReadBlockInput[] = [];
-        const blocks: string[] = [];
-
-        for (let index = 0; index < slices.length; index += 1) {
-          const slice = slices[index]!;
-          const sliceLabel = `reads[${index}] ('${slice.path}')`;
-          const scope = yield* resolveReadTarget(slice.path, sliceLabel);
-          const fileKey = normalizeProjectPathForComparison(scope.target);
-          let loaded = loadedFiles.get(fileKey);
-          if (loaded === undefined) {
+          if (!hasReads) {
+            const singlePath = input.path!;
+            const scope = yield* resolveReadTarget(singlePath);
             const info = yield* fileSystem
               .stat(scope.target)
               .pipe(Effect.orElseSucceed(() => null));
             if (info === null || info.type !== "File") {
-              return yield* invalidRequest(
-                `${sliceLabel}: Path '${slice.path}' is not a file in the workspace.`,
-              );
+              return yield* invalidRequest(`Path '${singlePath}' is not a file in the workspace.`);
             }
-            const statSize = Number(info.size);
-            if (
-              statSize > MAX_READ_FILE_BYTES ||
-              aggregateSourceBytes + statSize > MAX_BATCH_READ_SOURCE_BYTES
-            ) {
+            if (Number(info.size) > MAX_READ_FILE_BYTES) {
               return yield* invalidRequest(
-                `${sliceLabel}: exceeds the ${MAX_BATCH_READ_SOURCE_BYTES}-byte batch source cap (${aggregateSourceBytes + statSize} bytes across distinct files). Request fewer files or read larger files individually.`,
+                `'${singlePath}' is ${info.size} bytes; reads are capped at ${MAX_READ_FILE_BYTES} bytes. Use ec_ws_search to locate the section you need.`,
               );
             }
             const bytes = yield* fileSystem
               .readFile(scope.target)
-              .pipe(
-                Effect.mapError(() => ioFailure(`${sliceLabel}: Failed to read '${slice.path}'.`)),
-              );
-            if (
-              bytes.byteLength > MAX_READ_FILE_BYTES ||
-              aggregateSourceBytes + bytes.byteLength > MAX_BATCH_READ_SOURCE_BYTES
-            ) {
+              .pipe(Effect.mapError(() => ioFailure(`Failed to read '${singlePath}'.`)));
+            if (bytes.byteLength > MAX_READ_FILE_BYTES) {
               return yield* invalidRequest(
-                `${sliceLabel}: exceeds the ${MAX_BATCH_READ_SOURCE_BYTES}-byte batch source cap (${aggregateSourceBytes + bytes.byteLength} bytes across distinct files). Request fewer files or read larger files individually.`,
+                `'${singlePath}' is ${bytes.byteLength} bytes; reads are capped at ${MAX_READ_FILE_BYTES} bytes. Use ec_ws_search to locate the section you need.`,
               );
             }
-            aggregateSourceBytes += bytes.byteLength;
-            loaded = {
+            const text = Buffer.from(bytes).toString("utf8");
+            const mtimeMs = Option.getOrUndefined(info.mtime)?.getTime() ?? 0;
+            const loaded: LoadedReadFile = {
               sizeBytes: bytes.byteLength,
-              lines: splitSourceLines(Buffer.from(bytes).toString("utf8")),
+              text,
+              lines: splitSourceLines(text),
+              fileSignature: computeWorkspaceFileSignature(mtimeMs, bytes.byteLength, text),
             };
-            loadedFiles.set(fileKey, loaded);
+            const resolvedPlan = resolveSlicePlan({
+              slice: input,
+              topContextLines,
+              targetPath: scope.target,
+              relativePath: scope.relative,
+              loaded,
+              slicePrefix: "",
+            });
+            if (!resolvedPlan.ok) {
+              return yield* resolvedPlan.error;
+            }
+            const plan = resolvedPlan.plan;
+            const effectiveForce = input.force ?? false;
+            const dedup =
+              plan.lines.length > 0
+                ? runState.checkReadSlice({
+                    runKey: caller.runKey,
+                    threadId: caller.threadId,
+                    canonicalRoot: scope.root,
+                    relPath: scope.relative,
+                    displayPath: scope.relative,
+                    startLine: plan.startLine,
+                    endLine: plan.endLine,
+                    fileSignature: loaded.fileSignature,
+                    force: effectiveForce,
+                  })
+                : { deduplicated: false as const };
+
+            const blockInput: FormatReadBlockInput = dedup.deduplicated
+              ? {
+                  path: scope.relative,
+                  language: languageOf(scope.relative),
+                  sizeBytes: loaded.sizeBytes,
+                  startLine: plan.startLine,
+                  endLine: plan.endLine,
+                  totalLines: loaded.lines.length,
+                  truncated: false,
+                  lines: [],
+                  dedupStub: dedup.stub,
+                }
+              : {
+                  path: scope.relative,
+                  language: languageOf(scope.relative),
+                  sizeBytes: loaded.sizeBytes,
+                  startLine: plan.startLine,
+                  endLine: plan.endLine,
+                  totalLines: loaded.lines.length,
+                  truncated: plan.truncated,
+                  ...(plan.symbolHeader === undefined ? {} : { symbolHeader: plan.symbolHeader }),
+                  ...(plan.symbolTruncated === true ? { symbolTruncated: true } : {}),
+                  ...(plan.nextStartLine === undefined
+                    ? {}
+                    : { nextStartLine: plan.nextStartLine }),
+                  lines: plan.lines,
+                };
+
+            const formatted =
+              effectiveInlineCapBytes === undefined
+                ? formatReadBlock(blockInput)
+                : fitReadBlockToByteCap(blockInput, effectiveInlineCapBytes);
+            const pendingRecords: PendingReadRecord[] =
+              !dedup.deduplicated && plan.lines.length > 0
+                ? [
+                    {
+                      canonicalRoot: scope.root,
+                      relPath: scope.relative,
+                      displayPath: scope.relative,
+                      fileSignature: loaded.fileSignature,
+                      blockIndex: 0,
+                      requestedStartLine: plan.startLine,
+                      symbolLabel: plan.symbolLabel,
+                    },
+                  ]
+                : [];
+            return finalizeReadOutput(formatted, false, pendingRecords);
           }
 
-          const range = normalizeReadRange(slice, loaded.lines.length);
-          const blockInput: FormatReadBlockInput = {
-            path: scope.relative,
-            language: languageOf(scope.relative),
-            sizeBytes: loaded.sizeBytes,
-            startLine: range.startLine,
-            endLine: range.endLine,
-            totalLines: loaded.lines.length,
-            truncated: range.truncated,
-            lines: loaded.lines.slice(range.startIndex, range.endIndex),
-          };
-          if (inlineCapBytes !== undefined) {
-            blockInputs.push(blockInput);
-            continue;
-          }
-          const block = formatReadBlock(blockInput);
-          const addedBytes = Buffer.byteLength(block, "utf8") + (blocks.length > 0 ? 2 : 0);
-          if (aggregateOutputBytes + addedBytes > MAX_BATCH_READ_OUTPUT_BYTES) {
-            return yield* invalidRequest(
-              `${sliceLabel}: batch output exceeds the ${MAX_BATCH_READ_OUTPUT_BYTES}-byte limit (${aggregateOutputBytes + addedBytes} bytes). Narrow line ranges (start_line/end_line/max_lines) or split into smaller batches.`,
-            );
-          }
-          aggregateOutputBytes += addedBytes;
-          blocks.push(block);
-        }
+          const slices = input.reads;
+          const loadedFiles = new Map<string, LoadedReadFile>();
+          const batchIntervalsByFile = new Map<
+            string,
+            Array<{ readonly startLine: number; readonly endLine: number }>
+          >();
+          let aggregateSourceBytes = 0;
+          let aggregateOutputBytes = 0;
+          let remainingBatchLines = MAX_BATCH_READ_LINES;
+          const blockInputs: FormatReadBlockInput[] = [];
+          const blocks: string[] = [];
+          const pendingRecords: PendingReadRecord[] = [];
 
-        return inlineCapBytes === undefined
-          ? blocks.join("\n\n")
-          : formatCappedReadBlocks(blockInputs, inlineCapBytes);
-      }),
+          for (let index = 0; index < slices.length; index += 1) {
+            const slice = slices[index]!;
+            const sliceLabel = `reads[${index}] ('${slice.path}')`;
+            const scope = yield* resolveReadTarget(slice.path, sliceLabel);
+            const fileKey = normalizeProjectPathForComparison(scope.target);
+            let loaded = loadedFiles.get(fileKey);
+            if (loaded === undefined) {
+              const info = yield* fileSystem
+                .stat(scope.target)
+                .pipe(Effect.orElseSucceed(() => null));
+              if (info === null || info.type !== "File") {
+                return yield* invalidRequest(
+                  `${sliceLabel}: Path '${slice.path}' is not a file in the workspace.`,
+                );
+              }
+              const statSize = Number(info.size);
+              if (
+                statSize > MAX_READ_FILE_BYTES ||
+                aggregateSourceBytes + statSize > MAX_BATCH_READ_SOURCE_BYTES
+              ) {
+                return yield* invalidRequest(
+                  `${sliceLabel}: exceeds the ${MAX_BATCH_READ_SOURCE_BYTES}-byte batch source cap (${aggregateSourceBytes + statSize} bytes across distinct files). Request fewer files or read larger files individually.`,
+                );
+              }
+              const bytes = yield* fileSystem
+                .readFile(scope.target)
+                .pipe(
+                  Effect.mapError(() =>
+                    ioFailure(`${sliceLabel}: Failed to read '${slice.path}'.`),
+                  ),
+                );
+              if (
+                bytes.byteLength > MAX_READ_FILE_BYTES ||
+                aggregateSourceBytes + bytes.byteLength > MAX_BATCH_READ_SOURCE_BYTES
+              ) {
+                return yield* invalidRequest(
+                  `${sliceLabel}: exceeds the ${MAX_BATCH_READ_SOURCE_BYTES}-byte batch source cap (${aggregateSourceBytes + bytes.byteLength} bytes across distinct files). Request fewer files or read larger files individually.`,
+                );
+              }
+              aggregateSourceBytes += bytes.byteLength;
+              const text = Buffer.from(bytes).toString("utf8");
+              const mtimeMs = Option.getOrUndefined(info.mtime)?.getTime() ?? 0;
+              loaded = {
+                sizeBytes: bytes.byteLength,
+                text,
+                lines: splitSourceLines(text),
+                fileSignature: computeWorkspaceFileSignature(mtimeMs, bytes.byteLength, text),
+              };
+              loadedFiles.set(fileKey, loaded);
+            }
+
+            const resolvedPlan = resolveSlicePlan({
+              slice,
+              topContextLines,
+              targetPath: scope.target,
+              relativePath: scope.relative,
+              loaded,
+              slicePrefix: `${sliceLabel}: `,
+            });
+            if (!resolvedPlan.ok) {
+              return yield* resolvedPlan.error;
+            }
+            const plan = resolvedPlan.plan;
+            const effectiveForce = slice.force ?? input.force ?? false;
+
+            let dedupStub: string | undefined;
+            if (!effectiveForce && plan.lines.length > 0) {
+              const runDedup = runState.checkReadSlice({
+                runKey: caller.runKey,
+                threadId: caller.threadId,
+                canonicalRoot: scope.root,
+                relPath: scope.relative,
+                displayPath: scope.relative,
+                startLine: plan.startLine,
+                endLine: plan.endLine,
+                fileSignature: loaded.fileSignature,
+                force: false,
+              });
+              if (runDedup.deduplicated) {
+                dedupStub = runDedup.stub;
+              } else if (effectiveInlineCapBytes === undefined) {
+                const priorIntervals = batchIntervalsByFile.get(fileKey);
+                const covered = priorIntervals?.find(
+                  (interval) =>
+                    interval.startLine <= plan.startLine && interval.endLine >= plan.endLine,
+                );
+                if (covered !== undefined) {
+                  dedupStub = `${scope.relative}: already read earlier in this run at L${covered.startLine}-L${covered.endLine}; pass force: true to re-read`;
+                }
+              }
+            }
+
+            let blockInput: FormatReadBlockInput;
+            if (dedupStub !== undefined) {
+              blockInput = {
+                path: scope.relative,
+                language: languageOf(scope.relative),
+                sizeBytes: loaded.sizeBytes,
+                startLine: plan.startLine,
+                endLine: plan.endLine,
+                totalLines: loaded.lines.length,
+                truncated: false,
+                lines: [],
+                dedupStub,
+              };
+            } else if (plan.lines.length === 0) {
+              blockInput = {
+                path: scope.relative,
+                language: languageOf(scope.relative),
+                sizeBytes: loaded.sizeBytes,
+                startLine: plan.startLine,
+                endLine: plan.endLine,
+                totalLines: loaded.lines.length,
+                truncated: plan.truncated,
+                ...(plan.symbolHeader === undefined ? {} : { symbolHeader: plan.symbolHeader }),
+                lines: [],
+              };
+            } else if (remainingBatchLines === 0) {
+              blockInput = {
+                path: scope.relative,
+                language: languageOf(scope.relative),
+                sizeBytes: loaded.sizeBytes,
+                startLine: plan.startLine,
+                endLine: plan.startLine - 1,
+                totalLines: loaded.lines.length,
+                truncated: true,
+                ...(plan.symbolHeader === undefined
+                  ? {}
+                  : { symbolHeader: plan.symbolHeader, symbolTruncated: true }),
+                batchLineCap: true,
+                nextStartLine: plan.startLine,
+                lines: [],
+              };
+            } else if (plan.lines.length > remainingBatchLines) {
+              const clampedLines = plan.lines.slice(0, remainingBatchLines);
+              const clampedEndLine = plan.startLine + clampedLines.length - 1;
+              remainingBatchLines = 0;
+              blockInput = {
+                path: scope.relative,
+                language: languageOf(scope.relative),
+                sizeBytes: loaded.sizeBytes,
+                startLine: plan.startLine,
+                endLine: clampedEndLine,
+                totalLines: loaded.lines.length,
+                truncated: true,
+                ...(plan.symbolHeader === undefined
+                  ? {}
+                  : { symbolHeader: plan.symbolHeader, symbolTruncated: true }),
+                batchLineCap: true,
+                nextStartLine: clampedEndLine + 1,
+                lines: clampedLines,
+              };
+            } else {
+              remainingBatchLines -= plan.lines.length;
+              blockInput = {
+                path: scope.relative,
+                language: languageOf(scope.relative),
+                sizeBytes: loaded.sizeBytes,
+                startLine: plan.startLine,
+                endLine: plan.endLine,
+                totalLines: loaded.lines.length,
+                truncated: plan.truncated,
+                ...(plan.symbolHeader === undefined ? {} : { symbolHeader: plan.symbolHeader }),
+                ...(plan.symbolTruncated === true ? { symbolTruncated: true } : {}),
+                ...(plan.nextStartLine === undefined ? {} : { nextStartLine: plan.nextStartLine }),
+                lines: plan.lines,
+              };
+            }
+
+            if (dedupStub === undefined && blockInput.lines.length > 0) {
+              pendingRecords.push({
+                canonicalRoot: scope.root,
+                relPath: scope.relative,
+                displayPath: scope.relative,
+                fileSignature: loaded.fileSignature,
+                blockIndex: index,
+                requestedStartLine: blockInput.startLine,
+                symbolLabel: plan.symbolLabel,
+              });
+              if (effectiveInlineCapBytes === undefined) {
+                const existing = batchIntervalsByFile.get(fileKey);
+                const entry = {
+                  startLine: blockInput.startLine,
+                  endLine: blockInput.startLine + blockInput.lines.length - 1,
+                };
+                if (existing === undefined) batchIntervalsByFile.set(fileKey, [entry]);
+                else existing.push(entry);
+              }
+            }
+
+            if (effectiveInlineCapBytes !== undefined) {
+              blockInputs.push(blockInput);
+              continue;
+            }
+            const block = formatReadBlock(blockInput);
+            const addedBytes = Buffer.byteLength(block, "utf8") + (blocks.length > 0 ? 2 : 0);
+            if (aggregateOutputBytes + addedBytes > MAX_BATCH_READ_OUTPUT_BYTES) {
+              return yield* invalidRequest(
+                `${sliceLabel}: batch output exceeds the ${MAX_BATCH_READ_OUTPUT_BYTES}-byte limit (${aggregateOutputBytes + addedBytes} bytes). Narrow line ranges (start_line/end_line/max_lines) or split into smaller batches.`,
+              );
+            }
+            aggregateOutputBytes += addedBytes;
+            blocks.push(block);
+          }
+
+          const formatted =
+            effectiveInlineCapBytes === undefined
+              ? blocks.join("\n\n")
+              : formatCappedReadBlocks(blockInputs, effectiveInlineCapBytes);
+          return finalizeReadOutput(formatted, true, pendingRecords);
+        }),
+      ),
   ),
   ec_ws_replace: McpToolAccess.actsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_replace>) =>
@@ -3182,25 +3755,36 @@ const handlers = {
             newText: input.new,
           })
           .pipe(
-            Effect.mapError((error) =>
-              error._tag === "WorkspaceFileSystemOperationError"
-                ? ioFailure(error.message)
-                : error._tag === "UnknownWorkspaceError"
-                  ? new OrchestratorMcpFailure({
-                      code: "capability_denied",
-                      message: error.message,
-                    })
-                  : error._tag === "WorkspaceFileReplaceError" &&
-                      (error.failure === "match-missing" || error.failure === "file-changed")
-                    ? invalidRequest(
-                        `${error.message} Re-read line ${input.line} with ec_ws_read before retrying.`,
-                      )
-                    : invalidRequest(error.message),
-            ),
+            Effect.mapError((error) => {
+              if (error._tag === "WorkspaceFileSystemOperationError") {
+                return ioFailure(error.message);
+              }
+              if (error._tag === "UnknownWorkspaceError") {
+                return new OrchestratorMcpFailure({
+                  code: "capability_denied",
+                  message: error.message,
+                });
+              }
+              if (
+                error._tag === "WorkspaceFileReplaceError" &&
+                (error.failure === "match-missing" || error.failure === "file-changed")
+              ) {
+                const retryHint =
+                  input.line !== undefined
+                    ? `Re-read line ${input.line} with ec_ws_read before retrying.`
+                    : "Re-read target lines with ec_ws_read and supply `line` or more context before retrying.";
+                const separator = error.message.includes("\n") ? "\n" : " ";
+                return invalidRequest(`${error.message}${separator}${retryHint}`);
+              }
+              return invalidRequest(error.message);
+            }),
           );
         const formatted = formatReplaceResult({
           path: result.relativePath,
           line: result.line,
+          endLine: result.endLine,
+          removedLines: result.removedLines,
+          addedLines: result.addedLines,
           before: result.before,
           after: result.after,
           changed: result.changed,

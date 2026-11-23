@@ -21,7 +21,9 @@ const resolveWorkspaceBoundCwd = Effect.fn("ReviewHandlers.resolveWorkspaceBound
 ) {
   const context = yield* resolveWorkspaceRootsContext();
   if (requestedCwd === undefined) return context.defaultRoot;
-  const resolved = yield* resolvePathWithinAllowedRoots(context, requestedCwd);
+  const resolved = yield* resolvePathWithinAllowedRoots(context, requestedCwd, {
+    writableOnly: context.isWorktreeIsolated,
+  });
   if (resolved !== undefined) {
     return resolved;
   }
