@@ -36,6 +36,7 @@ import {
   type TurnTokenUsage,
 } from "@egresscode/contracts";
 import { AgentScope, AgentScopeThreadId } from "@egresscode/shared/AgentScope";
+import { delegatedRoleFromPrompt } from "@egresscode/shared/delegatedPrompt";
 import { HTML_RENDER_TOOL_NAME } from "@egresscode/shared/htmlRender";
 import { modelSelectionsEqual } from "@egresscode/shared/model";
 import { type SelfInvocation, selfInvocationArgs } from "@egresscode/shared/nodeRuntime";
@@ -341,6 +342,81 @@ export function acpPerTurnPromptUsage(
     ...(cacheCreationTokens === undefined ? {} : { cacheCreationTokens }),
     ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
   };
+}
+
+/**
+ * Token usage for a provider-turn payload. Running turns expose cumulative
+ * mid-turn spend so budget guards see it; before any sample arrives they omit it.
+ */
+export function acpTurnPayloadTokenUsage(
+  usage: EffectAcpSchema.Usage | null | undefined,
+  hasSubagents: boolean,
+  status: OrchestrationV2ProviderTurn["status"],
+  geminiUsage = false,
+): TurnTokenUsage | undefined {
+  if (usage == null && (status === "running" || status === "pending")) return undefined;
+  return acpPerTurnPromptUsage(usage, hasSubagents, status, geminiUsage);
+}
+
+export interface AcpPromptDelivery {
+  readonly sessionId: string;
+  readonly instructionState: T3AcpInstructionState | undefined;
+  readonly runtimeInstructions: string | undefined;
+  readonly compactionMarker: symbol | undefined;
+}
+
+export function recordDeliveredInstructionState(
+  current: Map<string, T3AcpInstructionState>,
+  delivery: AcpPromptDelivery,
+): Map<string, T3AcpInstructionState> {
+  const { instructionState } = delivery;
+  if (instructionState === undefined) return current;
+  return new Map(current).set(delivery.sessionId, instructionState);
+}
+
+export function recordDeliveredRuntimeInstructions(
+  current: Map<string, string>,
+  delivery: AcpPromptDelivery,
+): Map<string, string> {
+  const { runtimeInstructions } = delivery;
+  if (runtimeInstructions === undefined) return current;
+  return new Map(current).set(delivery.sessionId, runtimeInstructions);
+}
+
+/** Clears only the compaction marker this prompt observed; a newer compaction survives. */
+export function clearDeliveredCompactionMarker(
+  current: Map<string, symbol>,
+  delivery: AcpPromptDelivery,
+): Map<string, symbol> {
+  const { sessionId, instructionState, compactionMarker } = delivery;
+  if (instructionState === undefined || compactionMarker === undefined) return current;
+  if (current.get(sessionId) !== compactionMarker) return current;
+  const updated = new Map(current);
+  updated.delete(sessionId);
+  return updated;
+}
+
+/**
+ * Turn 1 of a delegated child leads with a role marker (after any `inlineContextLength` prefix);
+ * later turns keep the delivered session role. Only anchored leading markers count.
+ */
+export function acpInstructionStateForTurn(input: {
+  readonly base: Omit<T3AcpInstructionState, "delegatedRole">;
+  readonly messageText: string;
+  readonly inlineContextLength?: number | undefined;
+  readonly previousState?: T3AcpInstructionState | undefined;
+}): T3AcpInstructionState {
+  const rawMessageText =
+    input.inlineContextLength !== undefined && input.inlineContextLength > 0
+      ? input.messageText.slice(input.inlineContextLength)
+      : input.messageText;
+  const delegatedRole =
+    delegatedRoleFromPrompt(rawMessageText) ??
+    (rawMessageText !== input.messageText
+      ? delegatedRoleFromPrompt(input.messageText)
+      : undefined) ??
+    input.previousState?.delegatedRole;
+  return delegatedRole === undefined ? input.base : { ...input.base, delegatedRole };
 }
 
 function nonNegativeTokenCount(value: unknown): number | undefined {
@@ -1704,6 +1780,8 @@ interface ActiveAcpTurn {
   promptSentAt: number | null;
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
   readonly promptStarted: Deferred.Deferred<void, never>;
+  /** Prompt parts recorded once the prompt is accepted, never re-injected later. */
+  pendingPromptDelivery: AcpPromptDelivery | undefined;
   promptUsage: EffectAcpSchema.Usage | undefined;
   readonly usageBySessionId: Map<string, EffectAcpSchema.Usage>;
   tokenUsage: OrchestrationV2ProviderTurnTokenUsage | undefined;
@@ -5687,6 +5765,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               agentWork = { sessionUpdate: "state_update", state: "running" };
               if (context !== null) {
                 context.workAccepted = true;
+                yield* recordDeliveredPromptInstructions(context);
                 if (!context.finalized) return;
               }
             }
@@ -6943,6 +7022,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (!(yield* Deferred.isDone(context.promptDispatched))) return;
           if (!promptStarts(notification.update)) return;
           yield* Deferred.succeed(context.promptStarted, undefined);
+          yield* recordDeliveredPromptInstructions(context);
         });
         const projectAcpRuntimeSessionUpdateEffect =
           /* Provider events include streaming deltas; avoid a span for each update. */
@@ -7504,6 +7584,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       return;
                     if (notice.state === "running") {
                       context.workAccepted = true;
+                      yield* recordDeliveredPromptInstructions(context);
                     } else if (context.workAccepted) {
                       yield* Deferred.succeed(context.foregroundIdle, undefined);
                       yield* finalizeTurn(context, "completed");
@@ -8277,31 +8358,30 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           context: ActiveAcpTurn,
           status: OrchestrationV2ProviderTurn["status"],
           completedAt: DateTime.Utc | null,
-        ): OrchestrationV2ProviderTurn => ({
-          id: context.providerTurnId,
-          providerThreadId: context.input.providerThread.id,
-          nodeId: context.input.rootNodeId,
-          runAttemptId: context.input.attemptId,
-          nativeTurnRef:
-            context.nativePromptId === undefined
-              ? { driver, nativeId: context.nativeTurnId, strength: "weak" }
-              : { driver, nativeId: context.nativePromptId, strength: "strong" },
-          ordinal: context.input.providerTurnOrdinal,
-          status,
-          startedAt: context.startedAt,
-          completedAt,
-          ...(context.tokenUsage === undefined ? {} : { tokenUsage: context.tokenUsage }),
-          ...(status === "running" || status === "pending"
-            ? {}
-            : {
-                turnTokenUsage: acpPerTurnPromptUsage(
-                  context.promptUsage ?? context.usageBySessionId.get(context.nativeThreadId),
-                  context.subagents.size > 0,
-                  status,
-                  flavor.geminiPromptUsage,
-                ),
-              }),
-        });
+        ): OrchestrationV2ProviderTurn => {
+          const turnTokenUsage = acpTurnPayloadTokenUsage(
+            context.promptUsage ?? context.usageBySessionId.get(context.nativeThreadId),
+            context.subagents.size > 0,
+            status,
+            flavor.geminiPromptUsage,
+          );
+          return {
+            id: context.providerTurnId,
+            providerThreadId: context.input.providerThread.id,
+            nodeId: context.input.rootNodeId,
+            runAttemptId: context.input.attemptId,
+            nativeTurnRef:
+              context.nativePromptId === undefined
+                ? { driver, nativeId: context.nativeTurnId, strength: "weak" }
+                : { driver, nativeId: context.nativePromptId, strength: "strong" },
+            ordinal: context.input.providerTurnOrdinal,
+            status,
+            startedAt: context.startedAt,
+            completedAt,
+            ...(context.tokenUsage === undefined ? {} : { tokenUsage: context.tokenUsage }),
+            ...(turnTokenUsage === undefined ? {} : { turnTokenUsage }),
+          };
+        };
 
         const terminalizeOpenRunOwnedItems = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
@@ -8741,7 +8821,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           sessionId: string,
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
-          const instructionState = {
+          const baseInstructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
@@ -8814,6 +8894,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // while the prompt is prepared still resends the notes in this prompt.
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
+          const instructionState = acpInstructionStateForTurn({
+            base: baseInstructionState,
+            messageText: turnInput.message.text,
+            inlineContextLength: turnInput.inlineContextLength,
+            previousState: previousInstructionState,
+          });
           const text = t3AcpPromptWithInstructions({
             prompt: messageText,
             state: instructionState,
@@ -8853,6 +8939,26 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
             compactionMarker,
           };
+        });
+
+        // Called the moment a prompt is accepted into session history (start
+        // marker or accepted work), not only on terminal success: a cancelled
+        // or errored turn must not re-inject a second instruction block.
+        const recordDeliveredPromptInstructions = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+        ) {
+          const delivery = context.pendingPromptDelivery;
+          if (delivery === undefined) return;
+          context.pendingPromptDelivery = undefined;
+          yield* Ref.update(promptInstructionStates, (current) =>
+            recordDeliveredInstructionState(current, delivery),
+          );
+          yield* Ref.update(promptRuntimeInstructions, (current) =>
+            recordDeliveredRuntimeInstructions(current, delivery),
+          );
+          yield* Ref.update(compactionMarkers, (current) =>
+            clearDeliveredCompactionMarker(current, delivery),
+          );
         });
 
         const restartRuntimeAfterTeardownIfRequired = Effect.fnUntraced(function* (
@@ -9077,6 +9183,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               promptSettled: false,
               promptSettledStatus: null,
               workAccepted: false,
+              pendingPromptDelivery:
+                promptParts === null
+                  ? undefined
+                  : {
+                      sessionId: requestedSessionId,
+                      instructionState: promptParts.instructionState,
+                      runtimeInstructions: promptParts.runtimeInstructions,
+                      compactionMarker: promptParts.compactionMarker,
+                    },
               promptWireSettled,
               promptDispatched,
               foregroundIdle: yield* Deferred.make<void>(),
@@ -9186,6 +9301,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     });
                     agentWork = liveWork;
                     context.workAccepted = true;
+                    yield* recordDeliveredPromptInstructions(context);
                     yield* settleIdleWork(context);
                   }),
                 );
@@ -9206,7 +9322,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   Effect.suspend(() => {
                     if (rootForegroundWork === "idle") return finalizeTurn(context, "completed");
                     context.workAccepted = true;
-                    return Effect.void;
+                    return recordDeliveredPromptInstructions(context);
                   }),
                 );
                 return;
@@ -9286,6 +9402,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     // Record delivery only for this runtime: a replacement can reuse the session id.
                     // Grok cancels locally, refusals discard the prompt, and errors need a retry.
                     // Native compaction sends no prompt, and the compacted session needs the notes.
+                    // Covers prompts that completed without an accepted-work signal.
                     if (compactSession !== undefined) {
                       yield* markSessionCompacted(requestedSessionId);
                     } else if (
@@ -9293,30 +9410,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       result.stopReason !== "refusal" &&
                       result.stopReason !== "error"
                     ) {
-                      yield* Ref.update(promptInstructionStates, (current) => {
-                        if (promptParts?.instructionState === undefined) return current;
-                        const updated = new Map(current);
-                        updated.set(requestedSessionId, promptParts.instructionState);
-                        return updated;
-                      });
-                      yield* Ref.update(promptRuntimeInstructions, (current) => {
-                        if (promptParts?.runtimeInstructions === undefined) return current;
-                        const updated = new Map(current);
-                        updated.set(requestedSessionId, promptParts.runtimeInstructions);
-                        return updated;
-                      });
-                      yield* Ref.update(compactionMarkers, (current) => {
-                        if (promptParts?.instructionState === undefined) return current;
-                        const observedMarker = promptParts.compactionMarker;
-                        if (
-                          observedMarker === undefined ||
-                          current.get(requestedSessionId) !== observedMarker
-                        )
-                          return current;
-                        const updated = new Map(current);
-                        updated.delete(requestedSessionId);
-                        return updated;
-                      });
+                      yield* recordDeliveredPromptInstructions(context);
                     }
                     if (context.finalized || followsAgentWorkState) return;
                     // ACP v2 reports a failed prompt through its idle stop reason, not an RPC error.

@@ -1,7 +1,11 @@
 import { OrchestratorMcpFailure } from "@egresscode/contracts";
+import { utf8TailSlice } from "@egresscode/shared/scratchpad";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import type { Tool } from "effect/ai";
 
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import {
   mutateTeamChecklist,
   mutateTeamScratchpad,
@@ -10,6 +14,7 @@ import {
   resolveTeamThreadId,
   teamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
+import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
 import { isLeafInspectorPrompt } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -106,6 +111,58 @@ const requireMutatingChecklistCaller = Effect.fn(
   yield* assertLiveCaller(context);
 });
 
+const resolveCallerInlineCapBytes = Effect.fn("ScratchpadHandlers.resolveCallerInlineCapBytes")(
+  function* () {
+    const invocation = yield* McpInvocationContext.McpInvocationContext;
+    const providerInstanceId = invocation.thread?.providerInstanceId;
+    if (providerInstanceId === undefined) return undefined;
+    const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const providers = Option.isSome(registry) ? yield* registry.value.getProviders : undefined;
+    const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    const settings = Option.isSome(settingsService)
+      ? yield* settingsService.value.getSettings.pipe(Effect.orElseSucceed(() => undefined))
+      : undefined;
+    return acpCallerInlineCapBytes({
+      providerInstanceId,
+      providers,
+      providerInstances: settings?.providerInstances,
+    });
+  },
+);
+
+const scratchpadInlineHint = (capBytes: number) =>
+  `[Older scratchpad text omitted to fit the ${capBytes}-byte ACP inline budget. Narrow the read with ec_scratchpad(action: "read", author, since, tail, maxBytes).]`;
+
+// Bounds the serialized response (JSON escapes included), keeping the newest
+// notes since reads return the scratchpad tail.
+function capScratchpadReadForInline<
+  T extends { readonly notes: string; readonly truncated: boolean },
+>(response: T, capBytes: number): T {
+  const serializedBytes = (value: T) => Buffer.byteLength(JSON.stringify(value), "utf8");
+  if (serializedBytes(response) <= capBytes) return response;
+  const hint = scratchpadInlineHint(capBytes);
+  const withTail = (tail: string): T => ({
+    ...response,
+    truncated: true,
+    notes: tail.length === 0 ? hint : `${hint}\n\n${tail}`,
+  });
+  let best = withTail("");
+  if (serializedBytes(best) > capBytes) return best;
+  let low = 0;
+  let high = Buffer.byteLength(response.notes, "utf8");
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidate = withTail(utf8TailSlice(response.notes, mid));
+    if (serializedBytes(candidate) <= capBytes) {
+      low = mid;
+      best = candidate;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
+}
+
 const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
   input: Tool.Parameters<typeof ScratchpadToolkit.tools.ec_scratchpad>,
 ) {
@@ -118,13 +175,17 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       author: input.author,
       maxBytes: input.maxBytes,
     });
-    return {
+    const response = {
       byteLength: result.byteLength,
       revision: result.revision,
       exists: result.exists,
       notes: result.notes,
       truncated: result.truncated,
     };
+    const inlineCapBytes = yield* resolveCallerInlineCapBytes();
+    return inlineCapBytes === undefined
+      ? response
+      : capScratchpadReadForInline(response, inlineCapBytes);
   }
 
   yield* requireMutatingScratchpadCaller();

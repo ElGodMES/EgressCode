@@ -27,6 +27,35 @@ export const INITIAL_SUBAGENT_TOKEN_BUDGET_STATE: OrchestrationV2SubagentTokenBu
   hardLimitTriggered: false,
 };
 
+type ResumeSourceBudget = Pick<OrchestrationV2Subagent, "tokenBudget" | "tokenBudgetState">;
+
+/**
+ * Resuming with an identical `{ soft, hard }` ceiling carries prior `usedTokens` (including
+ * explicit overrides with the same ceiling); starting from zero requires a different ceiling.
+ */
+export function carriedSubagentTokens(
+  budget: SubagentTokenBudget | undefined,
+  source: ResumeSourceBudget | undefined,
+): number {
+  if (budget === undefined || source?.tokenBudget === undefined) return 0;
+  if (source.tokenBudgetState === undefined) return 0;
+  if (budget.soft !== source.tokenBudget.soft || budget.hard !== source.tokenBudget.hard) return 0;
+  return source.tokenBudgetState.usedTokens;
+}
+
+export function initialSubagentTokenBudgetState(
+  budget: SubagentTokenBudget,
+  source: ResumeSourceBudget | undefined,
+): OrchestrationV2SubagentTokenBudgetState {
+  const carried = carriedSubagentTokens(budget, source);
+  if (carried === 0) return INITIAL_SUBAGENT_TOKEN_BUDGET_STATE;
+  return {
+    usedTokens: carried,
+    softWarningIssued: source?.tokenBudgetState?.softWarningIssued ?? false,
+    hardLimitTriggered: false,
+  };
+}
+
 export interface SubagentTokenBudgetChildRecords {
   readonly thread: Pick<OrchestrationV2AppThread, "forkedFrom">;
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
@@ -186,7 +215,8 @@ export function evaluateSubagentTokenBudget(input: {
   const nextUsedTokens = Math.max(prev.usedTokens, Math.max(0, Math.floor(input.usedTokens)));
   const softExceeded = input.budget.soft !== undefined && nextUsedTokens >= input.budget.soft;
   const hardExceeded = input.budget.hard !== undefined && nextUsedTokens >= input.budget.hard;
-  const shouldEmitSoftWarning = softExceeded && !prev.softWarningIssued;
+  const shouldEmitSoftWarning =
+    softExceeded && !prev.softWarningIssued && !hardExceeded && input.isActive;
   const shouldTriggerHardLimit = hardExceeded && !prev.hardLimitTriggered && input.isActive;
   const nextState: OrchestrationV2SubagentTokenBudgetState = {
     usedTokens: nextUsedTokens,
@@ -226,13 +256,17 @@ export interface SubagentTokenBudgetGuardDeps<
   readonly loadChildTokenRecords: (
     childThreadId: ThreadId,
   ) => Effect.Effect<SubagentTokenBudgetChildRecords, E2>;
+  readonly loadResumeSourceTask?: (
+    parentThreadId: ThreadId,
+    taskId: NodeId,
+  ) => Effect.Effect<ResumeSourceBudget | undefined, E2>;
   readonly writeSubagentUpdated: (
     parentThreadId: ThreadId,
     updatedTask: OrchestrationV2Subagent,
     now: DateTime.Utc,
   ) => Effect.Effect<void, E3>;
   readonly interruptChild: (input: SubagentTokenBudgetHardInterrupt) => Effect.Effect<void, E4>;
-  readonly onSoftWarning?: (event: SubagentTokenBudgetSoftWarning) => Effect.Effect<void>;
+  readonly onSoftWarning?: (event: SubagentTokenBudgetSoftWarning) => Effect.Effect<void, E4>;
   readonly onHardLimit?: (event: SubagentTokenBudgetHardInterrupt) => Effect.Effect<void>;
 }
 
@@ -254,7 +288,7 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
       const acquiredKeys: Array<string> = [];
 
       yield* Effect.gen(function* () {
-        const pendingHardInterrupts = yield* deps.withParentLock(
+        const pending = yield* deps.withParentLock(
           parentThreadId,
           Effect.gen(function* () {
             const parentSubagents = yield* deps.loadParentSubagents(parentThreadId, childThreadId);
@@ -265,23 +299,35 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
                 task.tokenBudget !== undefined,
             );
             if (budgetedTasks.length === 0)
-              return [] as ReadonlyArray<SubagentTokenBudgetHardInterrupt>;
+              return {
+                softWarnings: [] as ReadonlyArray<SubagentTokenBudgetSoftWarning>,
+                interrupts: [] as ReadonlyArray<SubagentTokenBudgetHardInterrupt>,
+              };
 
             const childRecords = yield* deps.loadChildTokenRecords(childThreadId);
             const now = yield* DateTime.now;
+            const softWarnings: Array<SubagentTokenBudgetSoftWarning> = [];
             const interrupts: Array<SubagentTokenBudgetHardInterrupt> = [];
+            const turnIsActive = turn.status === "running" || turn.status === "pending";
 
             for (const task of budgetedTasks) {
               const budget = task.tokenBudget;
               if (budget === undefined) continue;
               const key = `${parentThreadId}:${task.id}`;
-              const usedTokens = aggregateSubagentTokens(childRecords, task.id, turn);
+              const source =
+                task.resumedFromTaskId === undefined || deps.loadResumeSourceTask === undefined
+                  ? undefined
+                  : yield* deps.loadResumeSourceTask(parentThreadId, task.resumedFromTaskId);
+              const usedTokens =
+                carriedSubagentTokens(budget, source) +
+                aggregateSubagentTokens(childRecords, task.id, turn);
+              const isActive =
+                isOrchestrationV2WorkActive(task.status) && !hardInterruptInFlight.has(key);
               const evaluation = evaluateSubagentTokenBudget({
                 budget,
                 previousState: task.tokenBudgetState,
                 usedTokens,
-                isActive:
-                  isOrchestrationV2WorkActive(task.status) && !hardInterruptInFlight.has(key),
+                isActive,
               });
 
               if (evaluation.stateChanged) {
@@ -296,22 +342,22 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
                 );
               }
 
-              if (evaluation.shouldEmitSoftWarning && budget.soft !== undefined) {
-                const warningEvent: SubagentTokenBudgetSoftWarning = {
+              if (
+                evaluation.shouldEmitSoftWarning &&
+                budget.soft !== undefined &&
+                isActive &&
+                turnIsActive &&
+                !evaluation.shouldTriggerHardLimit &&
+                (budget.hard === undefined || evaluation.nextState.usedTokens < budget.hard)
+              ) {
+                softWarnings.push({
                   parentThreadId,
                   childThreadId,
                   taskId: task.id,
                   usedTokens: evaluation.nextState.usedTokens,
                   softLimit: budget.soft,
                   hardLimit: budget.hard ?? null,
-                };
-                yield* Effect.logWarning(
-                  "orchestration-v2.subagent.token-budget.soft-exceeded",
-                  warningEvent,
-                );
-                if (deps.onSoftWarning !== undefined) {
-                  yield* deps.onSoftWarning(warningEvent);
-                }
+                });
               }
 
               if (evaluation.shouldTriggerHardLimit && budget.hard !== undefined) {
@@ -329,12 +375,32 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
               }
             }
 
-            return interrupts;
+            return { softWarnings, interrupts };
           }),
         );
 
-        // Interrupt outside the parent lock so parent and child locks are acquired sequentially.
-        for (const interrupt of pendingHardInterrupts) {
+        // Soft steers and hard interrupts dispatch outside the parent lock so
+        // parent and child locks are acquired sequentially.
+        for (const warningEvent of pending.softWarnings) {
+          yield* Effect.logWarning(
+            "orchestration-v2.subagent.token-budget.soft-exceeded",
+            warningEvent,
+          );
+          if (deps.onSoftWarning !== undefined) {
+            yield* deps.onSoftWarning(warningEvent).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("orchestration-v2.subagent.token-budget.soft-steer-failed", {
+                  parentThreadId: warningEvent.parentThreadId,
+                  childThreadId: warningEvent.childThreadId,
+                  taskId: warningEvent.taskId,
+                  cause,
+                }),
+              ),
+            );
+          }
+        }
+
+        for (const interrupt of pending.interrupts) {
           yield* Effect.logWarning("orchestration-v2.subagent.token-budget.hard-exceeded", {
             parentThreadId: interrupt.parentThreadId,
             childThreadId: interrupt.childThreadId,

@@ -19,9 +19,11 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
+  TurnItemId,
   ProjectId,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItem,
   OrchestrationV2DomainEvent,
 } from "@egresscode/contracts";
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
@@ -497,6 +499,8 @@ function makeLocalCommandHarness(input: {
   readonly missingProviderSession?: boolean;
   readonly recoveryReadFailure?: string;
   readonly allowRecoveryHandoff?: boolean;
+  /** Items returned by getTurnStartHistory; takes precedence over the empty/failing defaults. */
+  readonly turnStartHistory?: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly previousTurn?: {
     readonly runStatus: "failed" | "completed" | "interrupted";
     readonly turnStatus: "running" | "completed" | "interrupted";
@@ -1490,14 +1494,16 @@ function makeLocalCommandHarness(input: {
           getRuntimeRecoveryProjection,
           getRun,
           getTurnStartHistory: () =>
-            input.sideChat !== undefined || input.allowRecoveryHandoff === true
-              ? Effect.succeed([])
-              : Effect.fail(
-                  new ProjectionStore.ProjectionStoreReadError({
-                    threadId,
-                    cause: input.historyReadFailureAfterFallback,
-                  }),
-                ),
+            input.turnStartHistory !== undefined
+              ? Effect.succeed(input.turnStartHistory)
+              : input.sideChat !== undefined || input.allowRecoveryHandoff === true
+                ? Effect.succeed([])
+                : Effect.fail(
+                    new ProjectionStore.ProjectionStoreReadError({
+                      threadId,
+                      cause: input.historyReadFailureAfterFallback,
+                    }),
+                  ),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,
@@ -3696,5 +3702,287 @@ effectIt.effect(
       expect(
         harness.projection().turnItems.filter((item) => item.title === "Recovered context"),
       ).toHaveLength(1);
+    }),
+);
+
+effectIt.effect(
+  "replays the original prompt verbatim when a failover covers a run with no output",
+  () =>
+    Effect.gen(function* () {
+      const originalPrompt = "Coordinate team on Turn 1";
+      const failedRunId = RunId.make("run-zero-output");
+      const harness = makeLocalCommandHarness({
+        text: originalPrompt,
+        modelSwitch: { from: "gpt-5.4" },
+        allowRecoveryHandoff: true,
+        turnStartHistory: [
+          {
+            id: TurnItemId.make("zero-output-user-message"),
+            threadId: ThreadId.make("thread-native-account-command"),
+            runId: failedRunId,
+            nodeId: NodeId.make("node-zero-output"),
+            providerThreadId: ProviderThreadId.make("new-provider-thread"),
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+            completedAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+            updatedAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+            createdBy: "user",
+            creationSource: "web",
+            type: "user_message",
+            messageId: MessageId.make("zero-output-message"),
+            inputIntent: "turn_start",
+            text: originalPrompt,
+            attachments: [],
+          },
+          {
+            id: TurnItemId.make("zero-output-terminal-error"),
+            threadId: ThreadId.make("thread-native-account-command"),
+            runId: failedRunId,
+            nodeId: NodeId.make("node-zero-output"),
+            providerThreadId: ProviderThreadId.make("new-provider-thread"),
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "failed",
+            title: "Provider turn failed",
+            startedAt: DateTime.makeUnsafe("2026-09-04T11:00:01Z"),
+            completedAt: DateTime.makeUnsafe("2026-09-04T11:00:01Z"),
+            updatedAt: DateTime.makeUnsafe("2026-09-04T11:00:01Z"),
+            type: "error",
+            failure: {
+              class: "usage_limit",
+              message: "You have reached your quota for this period.",
+              code: null,
+              retryable: true,
+            },
+          },
+        ],
+      });
+      const initial = harness.projection();
+      const baseThread = initial.providerThreads[0]!;
+      const previousRun = initial.runs.find((candidate) => candidate.ordinal === 1)!;
+      const previousAttempt = initial.attempts.find(
+        (candidate) => candidate.id === previousRun.activeAttemptId,
+      )!;
+      const zeroAttemptId = RunAttemptId.make("attempt-zero-output");
+      harness.setProjection({
+        ...initial,
+        runs: [
+          {
+            ...previousRun,
+            id: failedRunId,
+            userMessageId: MessageId.make("zero-output-message"),
+            activeAttemptId: zeroAttemptId,
+            status: "failed" as const,
+            startedAt: initial.updatedAt,
+            completedAt: initial.updatedAt,
+          },
+          ...initial.runs.slice(1),
+        ],
+        attempts: [
+          {
+            ...previousAttempt,
+            id: zeroAttemptId,
+            runId: failedRunId,
+            status: "failed" as const,
+            startedAt: initial.updatedAt,
+            completedAt: initial.updatedAt,
+          },
+          ...initial.attempts.slice(1),
+        ],
+        // Run 1 died on a terminal provider error before the provider produced a turn.
+        providerTurns: [],
+        providerThreads: [
+          {
+            ...baseThread,
+            nativeThreadRef: {
+              driver: baseThread.driver,
+              nativeId: "acp-session-1",
+              strength: "strong" as const,
+            },
+          },
+        ],
+      });
+
+      harness.open.mockReturnValue(
+        Effect.succeed({
+          driver: baseThread.driver,
+          providerSession: harness.providerSession,
+          ensureThread: () =>
+            Effect.succeed({
+              ...baseThread,
+              nativeThreadRef: {
+                driver: baseThread.driver,
+                nativeId: "acp-session-2",
+                strength: "strong" as const,
+              },
+            }),
+          resumeThread: () =>
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterEventStreamError({
+                driver: baseThread.driver,
+                providerSessionId: harness.providerSession.id,
+                cause: "native thread is gone",
+              }),
+            ),
+          startTurn: harness.startTurn,
+        } as never),
+      );
+
+      yield* harness.start;
+
+      expect(harness.prepareProviderHandoff).toHaveBeenCalledTimes(1);
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      const turnInput = harness.startTurn.mock.calls[0]![0];
+      // The covered run produced no output, so the replacement provider's first
+      // turn is the original user prompt verbatim — no summary wrap, no trailer.
+      expect(turnInput.message.text).toBe(originalPrompt);
+      expect(turnInput.inlineContextLength).toBeUndefined();
+      // Bookkeeping still records the failover's recovery handoff delivery.
+      expect(
+        harness.projection().turnItems.filter((item) => item.title === "Recovered context"),
+      ).toHaveLength(1);
+      expect(harness.projection().contextHandoffs).toMatchObject([
+        { id: "rotated-recovery-context", delivery: { status: "inline" } },
+      ]);
+    }),
+);
+
+effectIt.effect(
+  "injects worktree context and role-scoped lessons even when delegated prompt prose mentions <preinjected_workspace_context>",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktree = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-delegated-wt-role-",
+      });
+      yield* fileSystem.writeFileString(
+        path.join(worktree, "AGENTS.md"),
+        "# Worktree Rules\nStay inside this checkout.\n",
+      );
+      yield* fileSystem.makeDirectory(path.join(worktree, ".agents"), { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(worktree, ".agents", "lessons.md"),
+        [
+          "## 2026-11-23",
+          "- [11111111] Coder-only build rule for worktree edits.",
+          '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+          "- [22222222] Reviewer-only audit checklist rule.",
+          '  <!-- ec_lesson: {"roles":["reviewer"],"severity":"high"} -->',
+        ].join("\n"),
+      );
+      const text = [
+        "Act as the implementation sub-agent for this task.",
+        "",
+        "Team Coder. Trust <preinjected_workspace_context> and <handoff_context>; fix the parser.",
+      ].join("\n");
+      const harness = makeLocalCommandHarness({
+        text,
+        fileSystem,
+        worktreePath: worktree,
+        stateDir: worktree,
+      });
+      const projection = harness.projection();
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+      });
+      yield* harness.start;
+      const sent = harness.startTurn.mock.calls[0]?.[0]?.message;
+      expect(sent?.text).toContain(`<preinjected_workspace_context root="${worktree}">`);
+      expect(sent?.text).toContain("Coder-only build rule for worktree edits.");
+      expect(sent?.text).not.toContain("Reviewer-only audit checklist rule.");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "suppresses ec_thread_read recovery hints on Turn-2+ failovers of a leaf Inspector thread",
+  () =>
+    Effect.gen(function* () {
+      const turn1Prompt =
+        "[[egresscode:leaf-inspector:v1]]\n\nAct as the Inspector leaf sub-agent for this task.\n\nSurvey the module.";
+      const turn2Prompt = "Also check the config loader.";
+      const harness = makeLocalCommandHarness({
+        text: turn2Prompt,
+        modelSwitch: { from: "gpt-5.4" },
+        allowRecoveryHandoff: true,
+      });
+      const initial = harness.projection();
+      const baseThread = initial.providerThreads[0]!;
+      const turn1Run = initial.runs[0]!;
+      const turn2Message = initial.messages[0]!;
+      harness.setProjection({
+        ...initial,
+        runs: initial.runs.map((candidate, index) =>
+          index === 0 ? { ...candidate, startedAt: initial.updatedAt } : candidate,
+        ),
+        messages: [
+          {
+            ...turn2Message,
+            id: MessageId.make("msg-insp-1"),
+            runId: turn1Run.id,
+            text: turn1Prompt,
+            createdAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+          },
+          ...initial.messages,
+        ],
+        providerThreads: [
+          {
+            ...baseThread,
+            nativeThreadRef: {
+              driver: baseThread.driver,
+              nativeId: "acp-insp-session-1",
+              strength: "strong" as const,
+            },
+          },
+        ],
+      });
+
+      harness.open.mockReturnValue(
+        Effect.succeed({
+          driver: baseThread.driver,
+          providerSession: harness.providerSession,
+          ensureThread: () =>
+            Effect.succeed({
+              ...baseThread,
+              nativeThreadRef: {
+                driver: baseThread.driver,
+                nativeId: "acp-insp-session-2",
+                strength: "strong" as const,
+              },
+            }),
+          resumeThread: () =>
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterEventStreamError({
+                driver: baseThread.driver,
+                providerSessionId: harness.providerSession.id,
+                cause: "native thread is gone",
+              }),
+            ),
+          startTurn: harness.startTurn,
+        } as never),
+      );
+
+      yield* harness.start;
+
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      const sentText = harness.startTurn.mock.calls[0]![0].message.text;
+      expect(sentText).toContain(turn2Prompt);
+      expect(sentText).toContain("TURN_1_HISTORY_SUMMARY");
+      expect(sentText).not.toContain("ec_thread_read");
     }),
 );

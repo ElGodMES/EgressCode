@@ -150,7 +150,7 @@ import {
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
 import {
-  INITIAL_SUBAGENT_TOKEN_BUDGET_STATE,
+  initialSubagentTokenBudgetState,
   makeSubagentTokenBudgetGuard,
 } from "./SubagentTokenBudgetGuard.ts";
 import { EventSinkV2 } from "./EventSink.ts";
@@ -9742,6 +9742,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         interactionMode: command.interactionMode,
         ...(command.workspaceStrategy === undefined ? {} : { branch: null, worktreePath: null }),
       };
+      const resumeSourceTask =
+        command.resumedFromTaskId === undefined || command.tokenBudget === undefined
+          ? undefined
+          : (yield* projectionStore
+              .getThreadRecords(command.parentThreadId, ["subagents"], {
+                subagentIds: [command.resumedFromTaskId],
+              })
+              .pipe(mapDispatchError(command))).subagents.find(
+              (candidate) => candidate.id === command.resumedFromTaskId,
+            );
       const task: OrchestrationV2Subagent = {
         id: taskNodeId,
         threadId: command.parentThreadId,
@@ -9766,7 +9776,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? {}
           : {
               tokenBudget: command.tokenBudget,
-              tokenBudgetState: INITIAL_SUBAGENT_TOKEN_BUDGET_STATE,
+              tokenBudgetState: initialSubagentTokenBudgetState(
+                command.tokenBudget,
+                resumeSourceTask,
+              ),
             }),
         status: "running",
         result: null,
@@ -17118,6 +17131,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           subagentChildThreadIds: [childThreadId],
         })
         .pipe(Effect.map((records) => records.subagents)),
+    loadResumeSourceTask: (parentThreadId, taskId) =>
+      projectionStore
+        .getThreadRecords(parentThreadId, ["subagents"], { subagentIds: [taskId] })
+        .pipe(
+          Effect.map((records) => records.subagents.find((candidate) => candidate.id === taskId)),
+        ),
     loadChildTokenRecords: (childThreadId) =>
       projectionStore.getThreadRecords(childThreadId, [
         "runs",
@@ -17138,6 +17157,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: updatedTask,
         },
       ]),
+    onSoftWarning: (warning) =>
+      dispatchWithReceipt({
+        type: "message.dispatch",
+        commandId: CommandId.make(
+          `command:token-budget-soft:${warning.parentThreadId}:${warning.taskId}`,
+        ),
+        threadId: warning.childThreadId,
+        messageId: MessageId.make(
+          `message:token-budget-soft:${warning.parentThreadId}:${warning.taskId}`,
+        ),
+        text: [
+          `Your delegated task is near its token budget: ${warning.usedTokens} used of ${warning.softLimit} soft limit${
+            warning.hardLimit === null ? "" : ` (hard limit ${warning.hardLimit})`
+          }.`,
+          "Wrap up now: finish the current step, write your final summary, and end your turn without starting new work.",
+        ].join(" "),
+        attachments: [],
+        createdBy: "system",
+        creationSource: "server",
+        deliveryIntent: "steer",
+        dispatchMode: { type: "start_immediately" },
+      }).pipe(Effect.asVoid),
     interruptChild: ({ commandId, childThreadId, reason }) =>
       dispatchWithReceipt({
         type: "thread.stop",

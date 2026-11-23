@@ -4,9 +4,24 @@ const EC_CODE_ORCHESTRATION_DISCOVERY_BULLET = `- Call \`orchestrator_capabiliti
 
 const EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET = `- Teammates are pre-resolved: pass each one's \`providerInstanceId\` and \`model\` directly to \`delegate_task\` without calling \`orchestrator_capabilities\` (and do not call \`task_status\` after \`mode: "wait"\`). Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.`;
 
+/** Delegated roles whose trimmed MCP surface drops top-level-only tools. */
+const EC_CODE_ACP_SUBAGENT_ROLES: ReadonlySet<string> = new Set([
+  "inspector",
+  "planner",
+  "coder",
+  "implementation",
+  "reviewer",
+  "review",
+]);
+
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
-const t3CodeOrchestrationSections = (rosterResolved: boolean): ReadonlyArray<string> => [
-  `## Egress Code orchestration
+const t3CodeOrchestrationSections = (
+  rosterResolved: boolean,
+  delegatedRole?: string,
+): ReadonlyArray<string> => {
+  const subagent = delegatedRole !== undefined && EC_CODE_ACP_SUBAGENT_ROLES.has(delegatedRole);
+  return [
+    `## Egress Code orchestration
 
 Ordinary coding tasks need no T3 tools.
 
@@ -15,22 +30,45 @@ ${rosterResolved ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET : EC_CODE_ORCHES
 - Every new delegate review or re-check is a new \`delegate_task\` (brief, findings, objections), never a \`ec_thread_send\`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, \`task_cancel\` the extras. Start no replacement.
 - Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`ec_thread_interrupt\` on a \`childThreadId\`.
 - As a subagent or child, do the work yourself. Start no subagents unless your task says to.
-- Non-trivial or multi-step work: track ordered tasks in \`ec_checklist\` (keep at most one item \`in_progress\` at a time) and record shared findings, decisions, failed attempts, and handoffs in \`ec_scratchpad\` (use \`action:"append"\` so existing notes are preserved).
-- Orchestrator leading an agent team: drive all checklist items; use \`mode:"wait"\` (\`timeoutMs:300000\`) for one sequential blocker and \`mode:"async"\` for parallel work. On wake, call \`task_status\`; after each task, append \`ec_scratchpad\`, update \`ec_checklist\`, and dispatch next ready tasks. Never stop after planning or one task; finish only when all items are verified.
+- Non-trivial or multi-step work: track ordered tasks in \`ec_checklist\` (keep at most one item \`in_progress\` at a time) and record shared findings, decisions, failed attempts, and handoffs in \`ec_scratchpad\` (use \`action:"append"\` so existing notes are preserved).${
+      subagent
+        ? ""
+        : `
+- Orchestrator leading an agent team: drive all checklist items; use \`mode:"wait"\` (\`timeoutMs:300000\`) for one sequential blocker and \`mode:"async"\` for parallel work. On wake, call \`task_status\`; after each task, append \`ec_scratchpad\`, update \`ec_checklist\`, and dispatch next ready tasks. Never stop after planning or one task; finish only when all items are verified.`
+    }
 - Workspace exploration: route read-only codebase surveys to a leaf Inspector via \`delegate_task\` with \`role:"inspector"\` (one active per thread; \`mode:"wait"\` when you need the brief). Workers and the orchestrator may delegate; the Inspector child is read-only and cannot delegate further. For a quick slice yourself, use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\`. Do not pull whole files into context, open an LSP, or write through those tools. One \`ec_ws_map\` discovers \`roots\`; pass \`root\` for another folder; read \`ec_lesson_read\` for that root; call \`ec_build_hint\` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.`,
-  `- \`ec_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
-- Given a thread id, \`ec_thread_read\` it before you answer about it. Asked to settle a thread, this one too: \`ec_thread_organize\`.
-- Another machine: \`ec_environment_links\` lists linked ones. Pass its \`environmentId\` and that machine's \`threadId\` to T3 tools.
-- Unlinked ("delegate this to my vps"): \`ec_environment_link\` with a \`hint\` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
-- In your reply, mention a thread by its \`link\`, verbatim, never a plain title or bare id.
-- A login, token, PIN, pairing code or sudo password only the user can give: call \`request_secret\`, not a chat ask or a handoff. Not for access you have. Sudo: if \`sudo -n <cmd>\` needs a password, use \`delivery: "file"\` and run \`sudo -S -p '' <cmd> < "$file"\`; the password takes stdin, so give other input as a file argument. Asked only to schedule: \`schedule_task\` without running its prompt.
-- T3 tools may load late. Try the name once before you call it absent.`,
-  `### Visuals and preview
+    [
+      ...(subagent
+        ? []
+        : [
+            '- `ec_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don\'t bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.',
+          ]),
+      ...(subagent && delegatedRole === "inspector"
+        ? []
+        : [
+            "- Given a thread id, `ec_thread_read` it before you answer about it. Asked to settle a thread, this one too: `ec_thread_organize`.",
+          ]),
+      ...(subagent
+        ? []
+        : [
+            "- Another machine: `ec_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools.",
+            '- Unlinked ("delegate this to my vps"): `ec_environment_link` with a `hint` from the user\'s words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.',
+          ]),
+      "- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.",
+      '- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p \'\' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.',
+      "- T3 tools may load late. Try the name once before you call it absent.",
+    ].join("\n"),
+    subagent
+      ? `### Visuals
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.`
+      : `### Visuals and preview
 
 - Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.
 - Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
 - This Windows desktop: \`computer_screenshot\` first, then \`computer_click\`, \`computer_type\`, \`computer_key\`, and \`computer_scroll\`. Pass that image's width and height with x and y. Look again after the screen changes. These tools can click any window, including this app, and they exist only on Windows.`,
-];
+  ];
+};
 
 export const EC_CODE_ORCHESTRATION_SECTIONS = t3CodeOrchestrationSections(false);
 
@@ -91,6 +129,12 @@ export interface T3AcpInstructionState {
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly rosterResolved: boolean;
+  /**
+   * Delegated child role (e.g. "coder", "inspector"). Subagent surfaces drop
+   * top-level-only prose: browser preview_*, Windows desktop computer_*,
+   * device tools, top-level thread launch, and linked-environment bullets.
+   */
+  readonly delegatedRole?: string;
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
@@ -105,21 +149,30 @@ export function t3AcpPromptWithInstructions(input: {
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
-    input.previousState.rosterResolved === input.state.rosterResolved
+    input.previousState.rosterResolved === input.state.rosterResolved &&
+    input.previousState.delegatedRole === input.state.delegatedRole
   ) {
     return input.prompt;
   }
+  const subagent =
+    input.state.delegatedRole !== undefined &&
+    EC_CODE_ACP_SUBAGENT_ROLES.has(input.state.delegatedRole);
   const instructions = [
     input.state.interactionMode === "plan"
       ? EC_CODE_ACP_PLAN_MODE_INSTRUCTIONS
       : EC_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
     ...(input.state.hasT3Mcp
       ? [
-          EC_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
-          ...(input.state.hasDeviceTools ? [EC_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          (input.state.rosterResolved
-            ? EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER
-            : EC_CODE_ORCHESTRATION_INSTRUCTIONS
+          ...(subagent ? [] : [EC_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()]),
+          ...(input.state.hasDeviceTools && !subagent ? [EC_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
+          (subagent
+            ? `\n${t3CodeOrchestrationSections(
+                input.state.rosterResolved,
+                input.state.delegatedRole,
+              ).join("\n\n")}\n`
+            : input.state.rosterResolved
+              ? EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER
+              : EC_CODE_ORCHESTRATION_INSTRUCTIONS
           ).trim(),
           EC_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
         ]

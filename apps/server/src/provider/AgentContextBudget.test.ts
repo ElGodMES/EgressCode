@@ -2,7 +2,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { DEFAULT_AGENT_ROLES, ProviderInstanceId } from "@egresscode/contracts";
+import { acpInstructionStateForTurn } from "@egresscode/provider-acp/server/adapter";
 import { McpProviderSessions } from "@egresscode/provider-core/server/McpProviderSessions";
+import {
+  t3AcpPromptWithInstructions,
+  type T3AcpInstructionState,
+} from "@egresscode/provider-core/server/orchestrationInstructions";
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -21,6 +26,7 @@ import {
   formatCompactToolSignature,
   ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
 } from "../mcp/delegatedRootContext.ts";
+import { taskPrompt } from "../mcp/delegatedTaskModes.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as McpToolExposure from "../mcp/McpToolExposure.ts";
@@ -172,6 +178,56 @@ const codexAdditionalContext = () =>
     .map((entry) => entry.value)
     .join("");
 
+const acpBaseInstructionState = (interactionMode: "default" | "plan") =>
+  ({ interactionMode, hasT3Mcp: true, hasDeviceTools: true, rosterResolved: false }) as const;
+
+const acpInstructionBytes = (prompt: string, state: T3AcpInstructionState) =>
+  utf8Bytes(t3AcpPromptWithInstructions({ prompt, state })) - utf8Bytes(prompt);
+
+const BUDGET_TASK = "Fix the queue.";
+const BUDGET_PREINJECTED_CONTEXT =
+  '<preinjected_workspace_context root="/workspace">\n### AGENTS.md\n# Workspace\n</preinjected_workspace_context>';
+
+const DELEGATED_TURN1_ROLES = [
+  { key: "Inspector", role: "inspector", interactionMode: "default" },
+  { key: "Planner", role: "planner", interactionMode: "plan" },
+  { key: "Coder", role: "implementation", interactionMode: "default" },
+  { key: "Reviewer", role: "review", interactionMode: "default" },
+] as const;
+
+/** A delegated child's Turn 1 as an ACP agent receives it, with and without role trimming. */
+const delegatedTurn1 = ({ role, interactionMode }: (typeof DELEGATED_TURN1_ROLES)[number]) => {
+  const prompt = taskPrompt(
+    { role, task: BUDGET_TASK },
+    { preinjectedRootContext: BUDGET_PREINJECTED_CONTEXT },
+  );
+  const base = acpBaseInstructionState(interactionMode);
+  return {
+    wrapperBytes:
+      utf8Bytes(prompt) - utf8Bytes(BUDGET_TASK) - utf8Bytes(BUDGET_PREINJECTED_CONTEXT),
+    instructionBytes: acpInstructionBytes(
+      prompt,
+      acpInstructionStateForTurn({ base, messageText: prompt }),
+    ),
+    untrimmedInstructionBytes: acpInstructionBytes(prompt, base),
+  };
+};
+
+const acpContextMeasurements = () => {
+  const measured: Record<string, number> = {
+    acpPromptInstructionsBytes: acpInstructionBytes(
+      BUDGET_TASK,
+      acpBaseInstructionState("default"),
+    ),
+  };
+  for (const entry of DELEGATED_TURN1_ROLES) {
+    const turn1 = delegatedTurn1(entry);
+    measured[`acp${entry.key}PromptInstructionsBytes`] = turn1.instructionBytes;
+    measured[`delegated${entry.key}Turn1WrapperBytes`] = turn1.wrapperBytes;
+  }
+  return measured;
+};
+
 const layerAdvertisedTools = McpHttpServer.layerTools.pipe(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
   Layer.provide(toolHandlerServices),
@@ -216,6 +272,7 @@ it.effect("agent context matches the committed budget", () =>
           })),
         ),
       ),
+      ...acpContextMeasurements(),
     };
 
     expect(measured.mcpToolListJsonBytes).toBeLessThanOrEqual(75_100);
@@ -225,6 +282,21 @@ it.effect("agent context matches the committed budget", () =>
     ).toEqual(budget);
   }).pipe(Effect.provide(layerAdvertisedTools)),
 );
+
+it("keeps every delegated role's ACP Turn 1 smaller than the untrimmed and top-level instructions", () => {
+  const topLevel = acpInstructionBytes(BUDGET_TASK, acpBaseInstructionState("default"));
+  for (const entry of DELEGATED_TURN1_ROLES) {
+    const turn1 = delegatedTurn1(entry);
+    expect(turn1.instructionBytes, `${entry.key} vs untrimmed`).toBeLessThan(
+      turn1.untrimmedInstructionBytes,
+    );
+    expect(turn1.instructionBytes, `${entry.key} vs top-level`).toBeLessThan(topLevel);
+    // Trimmed instructions plus the whole role wrapper still undercut the untrimmed instructions alone.
+    expect(turn1.instructionBytes + turn1.wrapperBytes, `${entry.key} Turn 1 total`).toBeLessThan(
+      turn1.untrimmedInstructionBytes,
+    );
+  }
+});
 
 it.effect("keeps delegated role eager and deferred tools/list surfaces within inline budgets", () =>
   Effect.gen(function* () {

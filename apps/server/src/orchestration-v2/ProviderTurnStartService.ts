@@ -22,6 +22,10 @@ import {
   ThreadId,
 } from "@egresscode/contracts";
 import { initialAgentTeamRequest } from "@egresscode/shared/agentTeamSend";
+import {
+  delegatedRoleFromPrompt,
+  normalizeDelegatedRole,
+} from "@egresscode/shared/delegatedPrompt";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import * as Cause from "effect/Cause";
@@ -42,7 +46,12 @@ import {
   loadPreinjectedRootContext,
   resolveWorkspaceTargetRoot,
 } from "../mcp/delegatedRootContext.ts";
-import { PREINJECTED_ROOT_CONTEXT_GUIDANCE } from "../mcp/delegatedTaskModes.ts";
+import {
+  hasPreinjectedWorkspaceContextTag,
+  isLeafInspectorPrompt,
+  PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+} from "../mcp/delegatedTaskModes.ts";
+import { isLessonRole } from "../mcp/toolkits/lesson/tools.ts";
 import { resolveTeamThreadIdFromLookup, teamScratchpadScope } from "../teamScratchpadStore.ts";
 import { settleProjectedTeamDelegatedTask } from "../teamTaskLifecycle.ts";
 import {
@@ -181,6 +190,25 @@ const nativeSessionMissesKeptTurns = (
         handoff.delivery.status !== "pending",
     )
   );
+};
+
+/**
+ * A failover whose covered runs produced only user prompts and terminal
+ * provider/rate-limit errors has no output worth summarizing. Replay the last
+ * user prompt verbatim instead of wrapping it in a full_thread_summary.
+ */
+const zeroOutputReplayPrompt = (
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+): string | undefined => {
+  let prompt: string | undefined;
+  for (const item of items) {
+    if (item.type === "user_message") {
+      prompt = item.text;
+      continue;
+    }
+    if (item.type !== "error") return undefined;
+  }
+  return prompt;
 };
 
 /** Missing execution records cannot be repaired by retrying a start. */
@@ -948,6 +976,11 @@ export const layer: Layer.Layer<
       });
       let effectiveHandoffs = handoffs;
       let resumeFellBack = false;
+      let replayOriginalPrompt:
+        | { readonly handoffId: OrchestrationV2ContextHandoff["id"]; readonly text: string }
+        | undefined;
+      const firstUserMessage = projection.messages.find((candidate) => candidate.role === "user");
+      const canReadThreads = !isLeafInspectorPrompt(firstUserMessage?.text ?? providerMessage.text);
       const userText = projectComposerContextForProvider({
         text: providerMessage.text,
         records: providerMessage.context?.records ?? [],
@@ -992,7 +1025,6 @@ export const layer: Layer.Layer<
       });
       let teamContext: string | undefined;
       const targetRun = resumeSource ?? run;
-      const firstUserMessage = projection.messages.find((candidate) => candidate.role === "user");
       const firstRun = projection.runs.reduce<OrchestrationV2Run | undefined>(
         (earliest, candidate) =>
           earliest === undefined || candidate.ordinal < earliest.ordinal ? candidate : earliest,
@@ -1069,15 +1101,19 @@ export const layer: Layer.Layer<
         !goalCommand &&
         !isCompactionCommandMessage(providerMessage) &&
         projection.thread.worktreePath !== null &&
-        !providerMessage.text.includes("<preinjected_workspace_context") &&
+        !hasPreinjectedWorkspaceContextTag(providerMessage.text) &&
         isDelegatedAppThread(projection.thread)
       ) {
         // Worktree-isolated delegates dispatch before their checkout binds, so the
         // worktree root context lands here on the first provider turn instead of
         // baking the parent's root into the stored task prompt.
+        const normalizedDelegatedRole = normalizeDelegatedRole(
+          delegatedRoleFromPrompt(providerMessage.text),
+        )?.toLowerCase();
         const context = yield* loadPreinjectedRootContext(rootContextLoader, {
           root: projection.thread.worktreePath,
           task: providerMessage.text,
+          role: isLessonRole(normalizedDelegatedRole) ? normalizedDelegatedRole : undefined,
         }).pipe(Effect.catchCause(() => Effect.undefined));
         if (context !== undefined) {
           teamContext = `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`;
@@ -1313,6 +1349,25 @@ export const layer: Layer.Layer<
           const createdAt = yield* DateTime.now;
           const history = yield* projectionStore.getTurnStartHistory(input.threadId);
           const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
+          const items = [
+            ...(boundary === 0
+              ? yield* ContextHandoffService.readInheritedHandoffItems(
+                  projectionStore,
+                  projection.thread,
+                )
+              : []),
+            ...history.filter((item) =>
+              item.runId === null
+                ? boundary === 0
+                : projection.runs.some(
+                    (source) =>
+                      source.id === item.runId &&
+                      source.ordinal >= boundary &&
+                      source.ordinal < run.ordinal &&
+                      source.status !== "rolled_back",
+                  ),
+            ),
+          ];
           const handoff = yield* contextHandoffService.prepareProviderHandoff({
             threadId: projection.thread.id,
             targetRunId: run.id,
@@ -1324,28 +1379,10 @@ export const layer: Layer.Layer<
             coveredRunOrdinals: { from: 1, to: Math.max(1, run.ordinal - 1) },
             strategy: "full_thread_summary",
             runs: projection.runs,
-            items: [
-              ...(boundary === 0
-                ? yield* ContextHandoffService.readInheritedHandoffItems(
-                    projectionStore,
-                    projection.thread,
-                  )
-                : []),
-              ...history.filter((item) =>
-                item.runId === null
-                  ? boundary === 0
-                  : projection.runs.some(
-                      (source) =>
-                        source.id === item.runId &&
-                        source.ordinal >= boundary &&
-                        source.ordinal < run.ordinal &&
-                        source.status !== "rolled_back",
-                    ),
-              ),
-            ],
+            items,
             createdAt,
           });
-          return { handoff, transferId, createdAt };
+          return { handoff, transferId, createdAt, replayPrompt: zeroOutputReplayPrompt(items) };
         },
       );
       const recoveryHandoff = yield* Effect.cached(prepareRecoveryHandoff());
@@ -1630,6 +1667,7 @@ export const layer: Layer.Layer<
             budget: context.budget,
             deferInline: isCompactionCommandMessage(providerMessage) || goalCommand,
             alreadyDeliveredItemIds: context.deliveredItemIds,
+            canReadThreads,
             persist: () => Effect.void,
           }).pipe(
             Effect.as(true),
@@ -1638,12 +1676,17 @@ export const layer: Layer.Layer<
           if (fits) return resumed.success;
           const freshThread = { ...resumed.success, nativeThreadRef: null };
           const freshContext = handoffContextForThread(freshThread);
-          const { handoff } = yield* recoveryHandoff;
+          const { handoff, replayPrompt } = yield* recoveryHandoff;
           const fitsFresh = yield* deliverContextHandoffs({
             handoffs: withRecoveryHandoff(handoff),
             providerThread: freshThread,
             budget: freshContext.budget,
             alreadyDeliveredItemIds: freshContext.deliveredItemIds,
+            canReadThreads,
+            replayOriginalPrompt:
+              replayPrompt === undefined
+                ? undefined
+                : { handoffId: handoff.id, text: replayPrompt },
             persist: () => Effect.void,
           }).pipe(
             Effect.as(true),
@@ -1718,8 +1761,13 @@ export const layer: Layer.Layer<
             }),
           ));
         if (replacement === undefined) return undefined;
-        const { handoff, transferId, createdAt } = yield* recoveryHandoff;
+        const { handoff, transferId, createdAt, replayPrompt } = yield* recoveryHandoff;
         effectiveHandoffs = withRecoveryHandoff(handoff);
+        // A zero-output failover replays the original prompt verbatim: a retry
+        // of that same message collapses to the bare prompt in withInlineContext,
+        // and a new message gets the raw prompt as context, not a summary wrap.
+        replayOriginalPrompt =
+          replayPrompt === undefined ? undefined : { handoffId: handoff.id, text: replayPrompt };
         resumeFellBack = true;
         // Stable per run so a retried start reuses the reserved run-start position.
         const handoffTurnItemId = idAllocator.derive.runSignalTurnItem({
@@ -2005,6 +2053,8 @@ export const layer: Layer.Layer<
             providerThread: runningProviderThread,
             budget,
             alreadyDeliveredItemIds: deliveredItemIds,
+            canReadThreads,
+            replayOriginalPrompt,
             ...(session.injectHistory === undefined
               ? {}
               : {

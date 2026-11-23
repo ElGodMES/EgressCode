@@ -12,6 +12,7 @@ import {
   leafInspectorTaskPrompt,
   LEAF_INSPECTOR_PROMPT_MARKER,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+  PREINJECTED_STANDING_CHILD_PREAMBLE,
   PLANNER_PROMPT_MARKER,
   plannerDelegationModes,
   resolveRuntimeMode,
@@ -109,11 +110,17 @@ describe("delegatedTaskModes leaf Inspector", () => {
     expect(workerWithCtx.startsWith("Act as the implementation sub-agent for this task.")).toBe(
       true,
     );
+    expect(workerWithCtx).not.toContain(STANDING_CHILD_PREAMBLE);
+    expect(workerWithCtx).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
     expect(workerWithCtx).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
     expect(workerWithCtx).toContain("AGENTS.md");
     expect(workerWithCtx).toContain("ec_lesson_read");
     expect(workerWithCtx).toContain(sampleContext);
-    expect(workerWithCtx.endsWith("\n\nUpdate service")).toBe(true);
+    expect(workerWithCtx).toContain("\n\nUpdate service\n\n");
+    expect(workerWithCtx.endsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
+    expect(workerWithCtx.indexOf(sampleContext)).toBeLessThan(
+      workerWithCtx.indexOf("Update service"),
+    );
     expect(delegatedRoleFromPrompt(workerWithCtx)).toBe("implementation");
     expect(isLeafInspectorPrompt(workerWithCtx)).toBe(false);
 
@@ -121,10 +128,12 @@ describe("delegatedTaskModes leaf Inspector", () => {
       { task: "Survey workspace" },
       { preinjectedRootContext: sampleContext },
     );
-    expect(generalWithCtx.startsWith(STANDING_CHILD_PREAMBLE)).toBe(true);
-    expect(generalWithCtx).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+    expect(generalWithCtx.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)).toBe(true);
+    expect(generalWithCtx).not.toContain(STANDING_CHILD_PREAMBLE);
+    expect(generalWithCtx).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
     expect(generalWithCtx).toContain(sampleContext);
-    expect(generalWithCtx.endsWith("\n\nSurvey workspace")).toBe(true);
+    expect(generalWithCtx).toContain("\n\nSurvey workspace\n\n");
+    expect(generalWithCtx.endsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
 
     const inspectorWithCtx = taskPrompt(
       { task: "Locate symbol", role: "inspector" },
@@ -141,6 +150,54 @@ describe("delegatedTaskModes leaf Inspector", () => {
     expect(inspectorWithCtx).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
     expect(inspectorWithCtx).toContain(sampleContext);
     expect(inspectorWithCtx.endsWith("\n\nLocate symbol")).toBe(true);
+  });
+
+  it("uses the pre-injected preamble variant for task-embedded context and worktree Turn-1 injection", () => {
+    const embedded = taskPrompt({
+      task: 'Fix it.\n\n<preinjected_workspace_context root="/repo">\nctx\n</preinjected_workspace_context>',
+    });
+    expect(embedded).not.toContain(STANDING_CHILD_PREAMBLE);
+    expect(embedded.endsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
+
+    for (const role of ["implementation", "review", "design", "planner"] as const) {
+      const worktreePrompt = taskPrompt({ task: "Do the work", role, isolation: "worktree" });
+      expect(worktreePrompt).not.toContain(STANDING_CHILD_PREAMBLE);
+      expect(worktreePrompt).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(worktreePrompt.endsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
+      expect(worktreePrompt).not.toContain("Before editing, call ec_lesson_read");
+    }
+
+    const worktreeGeneral = taskPrompt({ task: "Do the work", isolation: "worktree" });
+    expect(worktreeGeneral).not.toContain(STANDING_CHILD_PREAMBLE);
+    expect(worktreeGeneral.endsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
+
+    const plannerWithCtx = taskPrompt(
+      { task: "Map the plan", role: "planner" },
+      {
+        preinjectedRootContext:
+          '<preinjected_workspace_context root="/repo">\nctx\n</preinjected_workspace_context>',
+      },
+    );
+    expect(plannerWithCtx.startsWith(PLANNER_PROMPT_MARKER)).toBe(true);
+    expect(plannerWithCtx).not.toContain(STANDING_CHILD_PREAMBLE);
+    expect(plannerWithCtx).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+    expect(plannerWithCtx).toContain("<preinjected_workspace_context");
+    expect(plannerWithCtx.endsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
+    expect(plannerWithCtx.indexOf("<preinjected_workspace_context")).toBeLessThan(
+      plannerWithCtx.indexOf("Map the plan"),
+    );
+    expect(isPlannerPrompt(plannerWithCtx)).toBe(true);
+
+    // Prose mentioning <preinjected_workspace_context> without an actual injected
+    // root-attributed opening tag must not switch to the pre-injected preamble.
+    const proseMention =
+      "Team Coder. Trust <preinjected_workspace_context> and <handoff_context>; fix the parser.";
+    const workerProse = taskPrompt({ task: proseMention, role: "implementation" });
+    expect(workerProse).toContain(STANDING_CHILD_PREAMBLE);
+    expect(workerProse).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+
+    const inspectorProse = leafInspectorTaskPrompt(proseMention);
+    expect(inspectorProse).toContain("Call ec_lesson_read");
   });
 
   it.effect("inherits so an unsupported parent mode can step down", () =>
@@ -377,8 +434,10 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
       { preinjectedRootContext: sampleContext },
     );
     expect(prompt).not.toContain("Native -> eccode tools");
+    expect(prompt).not.toContain(STANDING_CHILD_PREAMBLE);
+    expect(prompt).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
     if (role === undefined || role === "general") {
-      expect(prompt.startsWith(STANDING_CHILD_PREAMBLE)).toBe(true);
+      expect(prompt.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)).toBe(true);
     }
   }
 });

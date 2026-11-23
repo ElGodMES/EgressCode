@@ -9772,6 +9772,98 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect("reports cumulative billed usage on mid-turn provider updates", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-mid-turn-cumulative-usage"),
+          text: "Continue.",
+          attachments: [],
+        }),
+      );
+      const firstMessageUsage = {
+        input_tokens: 80,
+        output_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 20,
+      };
+      const frames = [
+        usageStreamFrame({
+          type: "message_start",
+          message: { id: "msg_a", usage: firstMessageUsage },
+        }),
+        usageStreamFrame({
+          type: "message_delta",
+          delta: { stop_reason: "tool_use", stop_sequence: null },
+          usage: { output_tokens: 50 },
+        }),
+        usageStreamFrame({
+          type: "message_start",
+          message: {
+            id: "msg_b",
+            usage: {
+              input_tokens: 200,
+              output_tokens: 0,
+              cache_creation_input_tokens: 10,
+              cache_read_input_tokens: 0,
+            },
+          },
+        }),
+        makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000690", result: "Done." }),
+      ];
+      for (const frame of frames) yield* Queue.offer(harness.sdkMessages, frame);
+      const terminal = yield* Queue.take(harness.terminalReceipts);
+      assert.equal(terminal.status, "completed");
+      const billed = harness.events.flatMap((event) =>
+        event.type === "provider_turn.updated" &&
+        event.providerTurn.status === "running" &&
+        event.providerTurn.turnTokenUsage !== undefined
+          ? [event.providerTurn.turnTokenUsage]
+          : [],
+      );
+      assert.deepEqual(billed, [
+        {
+          usageStatus: "partial",
+          usageScope: "main_agent",
+          inputTokens: 100,
+          cachedInputTokens: 20,
+          outputTokens: 0,
+          hasSubagents: false,
+        },
+        {
+          usageStatus: "partial",
+          usageScope: "main_agent",
+          inputTokens: 100,
+          cachedInputTokens: 20,
+          outputTokens: 50,
+          hasSubagents: false,
+        },
+        {
+          usageStatus: "partial",
+          usageScope: "main_agent",
+          inputTokens: 310,
+          cachedInputTokens: 20,
+          cacheCreationTokens: 10,
+          outputTokens: 50,
+          hasSubagents: false,
+        },
+      ]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect("measures a model outside the catalog against the window Claude reports", () =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;

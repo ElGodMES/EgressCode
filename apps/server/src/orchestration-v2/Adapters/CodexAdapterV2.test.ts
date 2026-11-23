@@ -2941,6 +2941,114 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.effect("reports cumulative billed usage on a mid-turn provider update", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "mid-turn-usage-thread";
+      const nativeTurnId = "mid-turn-usage-turn";
+      const firstUsage = {
+        totalTokens: 15,
+        inputTokens: 10,
+        cachedInputTokens: 2,
+        outputTokens: 5,
+        reasoningOutputTokens: 1,
+      };
+      const secondUsage = {
+        totalTokens: 40,
+        inputTokens: 30,
+        cachedInputTokens: 7,
+        outputTokens: 10,
+        reasoningOutputTokens: 3,
+      };
+      const transcript = makeCodexReplayTranscript({
+        scenario: "mid-turn-cumulative-usage",
+        entries: [
+          ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "count tokens" }),
+          {
+            type: "emit_inbound",
+            label: "usage-1",
+            frame: {
+              method: "thread/tokenUsage/updated",
+              params: {
+                threadId: nativeThreadId,
+                turnId: nativeTurnId,
+                tokenUsage: {
+                  total: firstUsage,
+                  last: firstUsage,
+                  modelContextWindow: 200_000,
+                },
+              },
+            },
+          },
+          {
+            type: "emit_inbound",
+            label: "usage-2",
+            frame: {
+              method: "thread/tokenUsage/updated",
+              params: {
+                threadId: nativeThreadId,
+                turnId: nativeTurnId,
+                tokenUsage: {
+                  total: secondUsage,
+                  last: secondUsage,
+                  modelContextWindow: 200_000,
+                },
+              },
+            },
+          },
+          {
+            type: "emit_inbound",
+            label: "complete",
+            frame: {
+              method: "turn/completed",
+              params: {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+              },
+            },
+          },
+        ],
+      });
+      const harness = yield* makeCodexReplayHarness(transcript);
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("mid-turn-usage-attempt"),
+          text: "count tokens",
+        }),
+      );
+      yield* harness.firstTerminal;
+      const billed = harness.events
+        .filter((event) => event.type === "provider_turn.updated")
+        .filter(
+          (event) =>
+            event.providerTurn.status === "running" &&
+            event.providerTurn.turnTokenUsage !== undefined,
+        );
+      assert.isNotEmpty(billed);
+      const last = billed.at(-1);
+      assert.deepEqual(last?.providerTurn.turnTokenUsage, {
+        usageStatus: "partial",
+        usageScope: "main_agent",
+        inputTokens: 30,
+        cachedInputTokens: 7,
+        outputTokens: 10,
+        reasoningTokens: 3,
+        hasSubagents: false,
+      });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect("returns a Codex question's answer under its native question id", () =>
     Effect.gen(function* () {
       const nativeThreadId = "question-id-thread";

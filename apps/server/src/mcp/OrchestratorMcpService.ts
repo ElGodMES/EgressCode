@@ -158,13 +158,14 @@ import {
 } from "./McpInvocationContext.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
-import { acpCallerWaitCapMs } from "./acpCallers.ts";
+import { acpCallerInlineCapBytes, acpCallerWaitCapMs } from "./acpCallers.ts";
 import {
   boundRunWorkspaceRoot,
   createDelegatedRootContextLoader,
   loadPreinjectedRootContext,
   resolveWorkspaceTargetRoot,
 } from "./delegatedRootContext.ts";
+import { isLessonRole } from "./toolkits/lesson/tools.ts";
 import {
   delegatedTaskRun,
   settleProjectedTeamDelegatedTask,
@@ -302,6 +303,9 @@ const RECOVERY_GIT_DIFF_MAX_BYTES = 3_072;
 const RECOVERY_PRIOR_SUMMARY_MAX_BYTES = 4_096;
 const RECOVERY_PRIOR_HANDOFFS_MAX_BYTES = 3_072;
 const RECOVERY_SCRATCHPAD_TAIL_MAX_BYTES = 4_096;
+// One shared byte budget for the Turn-1 context blocks (recovery, workspace,
+// handoff) so a resumed task cannot stack all three at their individual caps.
+const TURN1_CONTEXT_BLOCKS_MAX_BYTES = 32_768;
 
 function truncateRecoveryUtf8(text: string, maxBytes: number, label: string): string {
   const bytes = Buffer.from(text, "utf8");
@@ -331,6 +335,215 @@ function formatRecoveryContext(body: string): string {
     "recovery_context",
   );
   return `<recovery_context chars="${boundedBody.length}">\n${boundedBody}\n</recovery_context>`;
+}
+
+const PREINJECTED_WORKSPACE_CLOSE_TAG = "\n</preinjected_workspace_context>";
+
+function truncatePreinjectedWorkspaceContext(block: string, maxBytes: number): string | undefined {
+  if (maxBytes <= 0 || block.length === 0) return undefined;
+  if (Buffer.byteLength(block, "utf8") <= maxBytes) return block;
+  if (
+    !block.startsWith("<preinjected_workspace_context") ||
+    !block.endsWith(PREINJECTED_WORKSPACE_CLOSE_TAG)
+  ) {
+    return undefined;
+  }
+  const openTagEnd = block.indexOf(">");
+  if (openTagEnd === -1) return undefined;
+  const header = `${block.slice(0, openTagEnd + 1)}\n`;
+  const body = block
+    .slice(openTagEnd + 1, -PREINJECTED_WORKSPACE_CLOSE_TAG.length)
+    .replace(/^\r?\n/, "");
+  const overhead =
+    Buffer.byteLength(header, "utf8") + Buffer.byteLength(PREINJECTED_WORKSPACE_CLOSE_TAG, "utf8");
+  const bodyBudget = maxBytes - overhead;
+  if (bodyBudget <= 0) return undefined;
+  const boundedBody = truncateRecoveryUtf8(body, bodyBudget, "workspace context");
+  if (boundedBody.length === 0) return undefined;
+  return `${header}${boundedBody}${PREINJECTED_WORKSPACE_CLOSE_TAG}`;
+}
+
+export function boundTurn1ContextBlocks(input: {
+  readonly recoveryContext?: string | undefined;
+  readonly preinjectedRootContext?: string | undefined;
+  readonly handoffContext?: string | undefined;
+  readonly maxBytes?: number;
+}): {
+  readonly formattedRecoveryContext: string | undefined;
+  readonly preinjectedRootContext: string | undefined;
+  readonly handoffContext: string | undefined;
+} {
+  let remaining = Math.max(0, input.maxBytes ?? TURN1_CONTEXT_BLOCKS_MAX_BYTES);
+  let formattedRecoveryContext: string | undefined;
+  if (input.recoveryContext !== undefined && input.recoveryContext.length > 0 && remaining > 0) {
+    const formatted = formatRecoveryContext(input.recoveryContext);
+    if (Buffer.byteLength(formatted, "utf8") <= remaining) {
+      formattedRecoveryContext = formatted;
+      remaining = Math.max(0, remaining - Buffer.byteLength(formatted, "utf8"));
+    } else {
+      const wrapperOverhead = Buffer.byteLength(
+        `<recovery_context chars="${remaining}">\n\n</recovery_context>`,
+        "utf8",
+      );
+      const bodyBudget = Math.max(0, remaining - wrapperOverhead);
+      if (bodyBudget > 0) {
+        const boundedBody = truncateRecoveryUtf8(
+          input.recoveryContext,
+          bodyBudget,
+          "recovery_context",
+        );
+        if (boundedBody.length > 0) {
+          formattedRecoveryContext = `<recovery_context chars="${boundedBody.length}">\n${boundedBody}\n</recovery_context>`;
+          remaining = Math.max(0, remaining - Buffer.byteLength(formattedRecoveryContext, "utf8"));
+        }
+      }
+    }
+  }
+
+  let preinjectedRootContext: string | undefined;
+  if (
+    input.preinjectedRootContext !== undefined &&
+    input.preinjectedRootContext.length > 0 &&
+    remaining > 0
+  ) {
+    const bounded = truncatePreinjectedWorkspaceContext(input.preinjectedRootContext, remaining);
+    if (bounded !== undefined && bounded.length > 0) {
+      preinjectedRootContext = bounded;
+      remaining = Math.max(0, remaining - Buffer.byteLength(bounded, "utf8"));
+    }
+  }
+
+  let handoffContext: string | undefined;
+  if (input.handoffContext !== undefined && input.handoffContext.length > 0 && remaining > 0) {
+    const bounded = truncateRecoveryUtf8(input.handoffContext, remaining, "handoff context");
+    if (bounded.length > 0) {
+      handoffContext = bounded;
+      remaining = Math.max(0, remaining - Buffer.byteLength(bounded, "utf8"));
+    }
+  }
+
+  return {
+    formattedRecoveryContext,
+    preinjectedRootContext,
+    handoffContext,
+  };
+}
+
+function utf8Prefix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= maxBytes) return text;
+  // stream: true drops a trailing partial sequence, so no code point is split.
+  return new TextDecoder().decode(bytes.subarray(0, maxBytes), { stream: true });
+}
+
+function clipUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  return maxBytes <= 3 ? utf8Prefix(text, maxBytes) : `${utf8Prefix(text, maxBytes - 3)}...`;
+}
+
+const singleLine = (text: string) => text.replace(/\s+/g, " ").trim();
+
+const HANDOFF_POINTER_MAX_BYTES = 600;
+
+// A scratchpad-recorded handoff collapses to a pointer. Lines are allocated in
+// priority order (identity, lookup hint, files, entry, excerpt) and each is
+// clipped to the bytes left, so the joined pointer never exceeds maxBytes.
+export function formatHandoffPointer(input: {
+  readonly taskId: string;
+  readonly status: string;
+  readonly heading: string;
+  readonly author: string;
+  readonly files: ReadonlyArray<string>;
+  readonly summary: string;
+  readonly maxBytes?: number;
+}): string {
+  const author = clipUtf8(singleLine(input.author) || "teammate", 48);
+  let remaining = (input.maxBytes ?? HANDOFF_POINTER_MAX_BYTES) + 1;
+  const take = (line: string, cap: number) => {
+    const room = Math.min(cap, remaining - 1);
+    if (room < 8) return undefined;
+    const clipped = clipUtf8(line, room);
+    if (clipped.length === 0) return undefined;
+    remaining -= Buffer.byteLength(clipped, "utf8") + 1;
+    return clipped;
+  };
+  const formatFiles = (budget: number) => {
+    const prefix = "- files: ";
+    let line = prefix;
+    let shown = 0;
+    for (const file of input.files) {
+      const entry = `${shown === 0 ? "" : ", "}${clipUtf8(singleLine(file), 120)}`;
+      const suffix =
+        shown + 1 < input.files.length ? ` (+${input.files.length - shown - 1} more)` : "";
+      if (Buffer.byteLength(line + entry + suffix, "utf8") > budget) break;
+      line += entry;
+      shown += 1;
+    }
+    if (shown === 0) return `${prefix}${input.files.length} changed`;
+    return shown < input.files.length ? `${line} (+${input.files.length - shown} more)` : line;
+  };
+
+  const header = take(
+    `Task ${singleLine(input.taskId)} (${singleLine(input.status)}) recorded its full summary in the team scratchpad.`,
+    200,
+  );
+  const hint = take(
+    `- read: ec_scratchpad(action: "read", author: ${JSON.stringify(author)}, tail: 5)`,
+    160,
+  );
+  const files =
+    input.files.length === 0 ? undefined : take(formatFiles(Math.min(160, remaining - 1)), 160);
+  const entry = take(`- entry: ### [${author}] ${singleLine(input.heading)}`, 160);
+  const excerpt =
+    remaining - 1 >= 32
+      ? take(`- excerpt: ${singleLine(input.summary)}`, remaining - 1)
+      : undefined;
+  return [header, entry, files, hint, excerpt]
+    .filter((line): line is string => line !== undefined)
+    .join("\n");
+}
+
+// ACP harnesses have a 10 KiB inline response budget. Bound the serialized
+// task_status payload (JSON escapes included) and say where the rest lives.
+export function capTaskStatusForInline(
+  result: OrchestratorMcpDelegateTaskResult,
+  capBytes: number,
+): OrchestratorMcpDelegateTaskResult {
+  const serializedBytes = (value: OrchestratorMcpDelegateTaskResult) =>
+    Buffer.byteLength(JSON.stringify(value), "utf8");
+  if (serializedBytes(result) <= capBytes) return result;
+  const where =
+    result.childThreadId === null ? "the child thread" : `childThreadId ${result.childThreadId}`;
+  const transfer =
+    result.resultContextTransferId === null
+      ? ""
+      : ` or resultContextTransferId ${result.resultContextTransferId}`;
+  const hint = `[task_status truncated to the ${capBytes}-byte ACP inline budget. Read the full output with ec_thread_read on ${where}${transfer}.]`;
+  // summary usually duplicates latestTerminalSummary, so only one carries text.
+  const useSummary = result.summary !== null;
+  const text = (useSummary ? result.summary : result.latestTerminalSummary) ?? "";
+  const withBody = (body: string): OrchestratorMcpDelegateTaskResult => {
+    const value = body.length === 0 ? hint : `${body}\n${hint}`;
+    return useSummary
+      ? { ...result, latestTerminalSummary: null, summary: value }
+      : { ...result, latestTerminalSummary: value };
+  };
+  let best = withBody("");
+  if (serializedBytes(best) > capBytes) return best;
+  let low = 0;
+  let high = Buffer.byteLength(text, "utf8");
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidate = withBody(utf8Prefix(text, mid));
+    if (serializedBytes(candidate) <= capBytes) {
+      low = mid;
+      best = candidate;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
 }
 
 function normalizeReceiptFileEntry(workspaceRoot: string, rawPath: string): string | null {
@@ -1842,8 +2055,10 @@ const make = Effect.gen(function* () {
       "id" | "projectId" | "worktreePath" | "lineage" | "delegatedFrom" | "deletedAt"
     >,
     taskText: string,
-    builtTaskText: string,
-    options?: { readonly pinnedRoot?: string | null | undefined },
+    options?: {
+      readonly pinnedRoot?: string | null | undefined;
+      readonly role?: string | undefined;
+    },
   ) {
     const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
     const callPath = yield* Effect.serviceOption(Path.Path);
@@ -1862,9 +2077,11 @@ const make = Effect.gen(function* () {
     if (targetRoot === undefined) {
       return undefined;
     }
+    const normalizedRole = normalizeDelegatedOwnerRole(options?.role)?.toLowerCase();
     return yield* loadPreinjectedRootContext(rootContextLoader, {
       root: targetRoot,
-      task: builtTaskText,
+      task: taskText,
+      role: isLessonRole(normalizedRole) ? normalizedRole : undefined,
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fsService.value),
       Effect.provideService(Path.Path, pathService.value),
@@ -3086,6 +3303,14 @@ const make = Effect.gen(function* () {
     if (handoffTaskIds === undefined || handoffTaskIds.length === 0) return undefined;
     const ids = [...new Set(handoffTaskIds)];
     const tasks = yield* loadTasks(scope.thread.threadId, ids);
+    const store = yield* resolveTeamScopeOption(scope.thread.threadId).pipe(
+      Effect.catchCause(() => Effect.succeedNone),
+    );
+    const receipts = Option.isSome(store)
+      ? yield* store.value
+          .provide(listTeamCompletionReceipts(store.value.scope))
+          .pipe(Effect.catchCause(() => Effect.succeed([])))
+      : [];
     const summaries = [];
     for (const id of ids) {
       const task = tasks.find(
@@ -3110,6 +3335,31 @@ const make = Effect.gen(function* () {
           "invalid_request",
           `Handoff task ${id} must be a completed sibling with a final summary.`,
         );
+      }
+      // If the sibling already recorded its verbatim summary to the shared
+      // scratchpad, ship a compact pointer instead of duplicating the body.
+      const taskContext = Option.isSome(store)
+        ? yield* store.value
+            .provide(readTeamDelegatedTaskContext(store.value.scope, id))
+            .pipe(Effect.catchCause(() => Effect.undefined))
+        : undefined;
+      if (
+        taskContext?.recordToScratchpad !== undefined &&
+        taskContext.scratchpadRecordedKey !== undefined
+      ) {
+        const receipt = receipts.find((candidate) => candidate.taskId === id);
+        const pointer = formatHandoffPointer({
+          taskId: id,
+          status: task?.status ?? "completed",
+          heading: taskContext.recordToScratchpad.heading,
+          // Mirrors the settlement author so the read hint's filter matches the entry.
+          author: taskContext.recordToScratchpad.author ?? taskContext.ownerRole ?? "teammate",
+          files: receipt?.files ?? [],
+          summary,
+          maxBytes: HANDOFF_POINTER_MAX_BYTES - Buffer.byteLength(`### Handoff (${id})\n`, "utf8"),
+        });
+        summaries.push({ id, summary: pointer });
+        continue;
       }
       summaries.push({ id, summary });
     }
@@ -4863,6 +5113,15 @@ const make = Effect.gen(function* () {
         const handoffContext = isRetryOfAcceptedRemote
           ? undefined
           : yield* loadHandoffContext(scope, input.handoffTaskIds);
+        const remoteTokenBudget =
+          input.tokenBudget !== undefined
+            ? validatedTokenBudgetOverride
+            : yield* serverSettings.getSettings.pipe(
+                Effect.map((settings) => resolveRoleTokenBudget(settings, requestedOwnerRole)),
+                Effect.mapError(() =>
+                  failure("orchestration_error", "Unable to read server settings."),
+                ),
+              );
         const dispatch = Effect.gen(function* () {
           const acceptedRemote =
             isRetryOfAcceptedRemote ||
@@ -4889,6 +5148,7 @@ const make = Effect.gen(function* () {
           const { taskId } = yield* remoteDelegation
             .delegate(scope, {
               ...input,
+              ...(remoteTokenBudget === undefined ? {} : { tokenBudget: remoteTokenBudget }),
               ...(remoteNeedsTeamLifecycle && input.clientRequestId === undefined
                 ? { clientRequestId: remoteKey }
                 : {}),
@@ -5385,23 +5645,30 @@ const make = Effect.gen(function* () {
         const preinjectedRootContext =
           accepted || workspaceStrategy?.type === "worktree"
             ? undefined
-            : yield* loadChildRootContext(
-                parent.thread,
-                delegateInput.task,
-                taskPrompt(delegateInput),
-                {
-                  pinnedRoot:
-                    workspaceStrategy?.type === "existing_worktree"
-                      ? workspaceStrategy.worktreePath
-                      : undefined,
-                },
-              );
+            : yield* loadChildRootContext(parent.thread, delegateInput.task, {
+                pinnedRoot:
+                  workspaceStrategy?.type === "existing_worktree"
+                    ? workspaceStrategy.worktreePath
+                    : undefined,
+                role: delegateInput.role ?? effectiveOwnerRole,
+              });
+        // Share one Turn-1 context budget across the recovery, workspace, and
+        // handoff blocks so a resumed task cannot stack all three at full size.
+        const {
+          formattedRecoveryContext,
+          preinjectedRootContext: boundedPreinjectedRootContext,
+          handoffContext: boundedHandoffContext,
+        } = boundTurn1ContextBlocks({
+          recoveryContext,
+          preinjectedRootContext,
+          handoffContext,
+        });
         const promptDelegateInput =
-          recoveryContext === undefined
+          formattedRecoveryContext === undefined
             ? delegateInput
             : {
                 ...delegateInput,
-                task: `${formatRecoveryContext(recoveryContext)}\n\n${delegateInput.task}`,
+                task: `${formattedRecoveryContext}\n\n${delegateInput.task}`,
               };
         let resolvedTokenBudget: SubagentTokenBudget | undefined;
         if (explicitTokenBudgetOverride) {
@@ -5470,8 +5737,8 @@ const make = Effect.gen(function* () {
                 parentRunId: parentRun.id,
                 parentNodeId,
                 task: taskPrompt(promptDelegateInput, {
-                  preinjectedRootContext,
-                  handoffContext,
+                  preinjectedRootContext: boundedPreinjectedRootContext,
+                  handoffContext: boundedHandoffContext,
                   roles: effectiveRoles,
                 }),
                 ...(delegateInput.title === undefined ? {} : { title: delegateInput.title }),
@@ -5595,7 +5862,7 @@ const make = Effect.gen(function* () {
     }),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
-      return yield* readTask(
+      const result = yield* readTask(
         scope,
         taskId,
         false,
@@ -5604,6 +5871,12 @@ const make = Effect.gen(function* () {
         true,
         "task_status",
       );
+      const inlineCapBytes = acpCallerInlineCapBytes({
+        providerInstanceId: scope.thread.providerInstanceId,
+        providers: yield* loadProviders,
+      });
+      if (inlineCapBytes === undefined) return result;
+      return capTaskStatusForInline(result, inlineCapBytes);
     }),
     cancelTask: Effect.fn("OrchestratorMcpService.cancelTask")(function* (callerScope, input) {
       const scope = yield* requireThreadScope(callerScope, "task_cancel");

@@ -12,9 +12,23 @@ import {
   selectHistory,
 } from "@egresscode/provider-core/server/handoffBudget";
 
+const STRIP_THREAD_READ_PATTERNS = [
+  /Recover an omitted item only when the request needs it, with ec_thread_read\([^\n]*?\);\s*continue long text with textOffset=nextTextOffset until null\.\s*/g,
+  /Recover history with ec_thread_read[^\n]*?for long items\.\s*/g,
+] as const;
+
+function sanitizeCoverageForRole(coverage: string, canReadThreads: boolean): string {
+  if (canReadThreads) return coverage;
+  let sanitized = coverage;
+  for (const pattern of STRIP_THREAD_READ_PATTERNS) {
+    sanitized = sanitized.replace(pattern, "");
+  }
+  return sanitized.replace(/[ \t]+\n/g, "\n").trim();
+}
+
 /** The provider prompt for a turn that carries inline context ahead of the user's text. */
 export const withInlineContext = (context: string, userText: string): string =>
-  context === "" ? userText : `${context}\n\nUser message:\n${userText}`;
+  context === "" || context === userText ? userText : `${context}\n\nUser message:\n${userText}`;
 
 /** Persist around injection; ambiguous delivery requires a fresh native thread. Call unsent if refused before prompt consumption. */
 export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextHandoffs")(
@@ -28,6 +42,21 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       history: ProviderAdapter.ProviderAdapterV2HistoricalContext,
     ) => Effect.Effect<boolean, InjectError>;
     readonly persist: (handoff: OrchestrationV2ContextHandoff) => Effect.Effect<void, PersistError>;
+    /**
+     * False when the receiving role's tool surface lacks ec_thread_read
+     * (leaf Inspectors), so recovery hints stay tool-free.
+     */
+    readonly canReadThreads?: boolean;
+    /**
+     * A failover whose covered run produced no assistant or tool output
+     * replays its original user prompt verbatim instead of a summary wrap.
+     */
+    readonly replayOriginalPrompt?:
+      | {
+          readonly handoffId: OrchestrationV2ContextHandoff["id"];
+          readonly text: string;
+        }
+      | undefined;
   }) {
     const nativeThreadId = input.providerThread.nativeThreadRef?.nativeId ?? undefined;
     const pending = input.handoffs.filter(
@@ -39,42 +68,84 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     if (pending.length === 0 || (input.deferInline && input.inject === undefined))
       return { context: "", delivered: Effect.void, unsent: Effect.void };
     const budget = typeof input.budget === "number" ? input.budget : yield* input.budget;
-    let coverage = pending
-      .map(
-        (handoff) =>
-          `Context handoff (${handoff.strategy === "fork_delta_summary" ? "merge_back / fork_delta_summary" : handoff.strategy}):\n${
-            handoff.history?.coverage ??
-            `From thread ${handoff.threadId}, runs ${handoff.coveredRunOrdinals.from}-${handoff.coveredRunOrdinals.to}. Recover history with ec_thread_read, view=activity, afterPosition=-1; paginate with afterPosition=nextPosition, and use itemId/textOffset for long items.`
-          }`,
-      )
-      .join("\n");
-    if (historyCost([], coverage) > Math.min(4_000, budget / 2)) {
-      const strategies = Array.from(new Set(pending.map((handoff) => handoff.strategy)));
-      coverage = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. Recover an omitted item only when the request needs it, with ec_thread_read({threadId:"${input.providerThread.appThreadId ?? pending[0]!.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Follow fork/handoff source references in activity. Items included below need no read.`;
-    }
-    const seen = new Set(input.alreadyDeliveredItemIds);
-    const messages = pending
-      .flatMap((handoff) => handoff.history?.messages ?? [])
-      .filter((message) => {
-        if (seen.has(message.itemId)) return false;
-        seen.add(message.itemId);
-        return true;
+    const canReadThreads = input.canReadThreads !== false;
+    const replayHandoffId = input.replayOriginalPrompt?.handoffId;
+    const replayOnly =
+      input.replayOriginalPrompt !== undefined &&
+      pending.every((handoff) => handoff.id === input.replayOriginalPrompt!.handoffId);
+
+    const selected = (() => {
+      if (replayOnly) {
+        return {
+          messages: [] as ReadonlyArray<
+            NonNullable<OrchestrationV2ContextHandoff["history"]>["messages"][number]
+          >,
+          omittedItemIds: [] as ReadonlyArray<string>,
+          context: input.replayOriginalPrompt!.text,
+          omittedItems: 0,
+        };
+      }
+      const nonReplayPending = pending.filter((handoff) => handoff.id !== replayHandoffId);
+      const hasReplay =
+        replayHandoffId !== undefined && pending.some((handoff) => handoff.id === replayHandoffId);
+      let otherCoverage = nonReplayPending
+        .map((handoff) => {
+          const recover = canReadThreads
+            ? " Recover history with ec_thread_read, view=activity, afterPosition=-1; paginate with afterPosition=nextPosition, and use itemId/textOffset for long items."
+            : "";
+          const body =
+            handoff.history?.coverage !== undefined
+              ? sanitizeCoverageForRole(handoff.history.coverage, canReadThreads)
+              : `From thread ${handoff.threadId}, runs ${handoff.coveredRunOrdinals.from}-${handoff.coveredRunOrdinals.to}.${recover}`;
+          return `Context handoff (${handoff.strategy === "fork_delta_summary" ? "merge_back / fork_delta_summary" : handoff.strategy}):\n${body}`;
+        })
+        .join("\n");
+      if (
+        otherCoverage.length > 0 &&
+        historyCost([], otherCoverage) > Math.min(4_000, budget / 2)
+      ) {
+        const strategies = Array.from(new Set(nonReplayPending.map((handoff) => handoff.strategy)));
+        otherCoverage = `Context handoff (${strategies.join(", ")}). ${nonReplayPending.length} handoff records; detailed coverage references omitted.${
+          canReadThreads
+            ? ` Recover an omitted item only when the request needs it, with ec_thread_read({threadId:"${input.providerThread.appThreadId ?? nonReplayPending[0]!.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Follow fork/handoff source references in activity.`
+            : ""
+        } Items included below need no read.`;
+      }
+      const coverage = hasReplay
+        ? otherCoverage.length > 0
+          ? `${input.replayOriginalPrompt!.text}\n${otherCoverage}`
+          : input.replayOriginalPrompt!.text
+        : otherCoverage;
+      const seen = new Set(input.alreadyDeliveredItemIds);
+      const messages = nonReplayPending
+        .flatMap((handoff) => handoff.history?.messages ?? [])
+        .filter((message) => {
+          if (seen.has(message.itemId)) return false;
+          seen.add(message.itemId);
+          return true;
+        });
+      const oldContext = nonReplayPending
+        .filter((handoff) => handoff.history === undefined)
+        .map((handoff) => handoff.summaryText)
+        .join("\n\n");
+      const fullCoverage =
+        oldContext && historyCost([], `${coverage}\n${oldContext}`) + 512 <= budget
+          ? `${coverage}\n${oldContext}`
+          : coverage;
+      return selectHistory({
+        messages,
+        coverage: fullCoverage,
+        omittedItems: nonReplayPending.reduce(
+          (sum, handoff) => sum + (handoff.history?.omittedItems ?? 0),
+          0,
+        ),
+        omittedItemIds: nonReplayPending.flatMap(
+          (handoff) => handoff.history?.omittedItemIds ?? [],
+        ),
+        budget,
       });
-    const oldContext = pending
-      .filter((handoff) => handoff.history === undefined)
-      .map((handoff) => handoff.summaryText)
-      .join("\n\n");
-    const fullCoverage =
-      oldContext && historyCost([], `${coverage}\n${oldContext}`) + 512 <= budget
-        ? `${coverage}\n${oldContext}`
-        : coverage;
-    const selected = selectHistory({
-      messages,
-      coverage: fullCoverage,
-      omittedItems: pending.reduce((sum, handoff) => sum + (handoff.history?.omittedItems ?? 0), 0),
-      omittedItemIds: pending.flatMap((handoff) => handoff.history?.omittedItemIds ?? []),
-      budget,
-    });
+    })();
+
     if (historyCost(selected.messages, selected.context) > budget) {
       if (input.deferInline) return { context: "", delivered: Effect.void, unsent: Effect.void };
       return yield* new ContextHandoffBudgetError();
@@ -98,13 +169,16 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
                         .filter((message) => omittedItemIds.has(message.itemId))
                         .map((message) => message.itemId),
                     ],
-                    itemIds: selected.messages
-                      .filter((message) =>
-                        handoff.history?.messages.some(
-                          (candidate) => candidate.itemId === message.itemId,
-                        ),
-                      )
-                      .map((message) => message.itemId),
+                    itemIds:
+                      handoff.id === replayHandoffId
+                        ? (handoff.history?.messages ?? []).map((message) => message.itemId)
+                        : selected.messages
+                            .filter((message) =>
+                              handoff.history?.messages.some(
+                                (candidate) => candidate.itemId === message.itemId,
+                              ),
+                            )
+                            .map((message) => message.itemId),
                   },
                 }),
           }),
@@ -138,7 +212,9 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       return { context: "", delivered: Effect.void, unsent: Effect.void };
     }
     return {
-      context: renderHistory(selected.messages, selected.context),
+      context: replayOnly
+        ? input.replayOriginalPrompt!.text
+        : renderHistory(selected.messages, selected.context),
       delivered: persist("inline"),
       unsent: Effect.forEach(pending, input.persist, { discard: true }),
     };

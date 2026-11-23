@@ -52,8 +52,11 @@ import * as ProviderTurnStartServiceTestkit from "./ProviderTurnStartService.tes
 import * as RuntimeLayer from "./runtimeLayer.ts";
 import {
   aggregateSubagentTokens,
+  carriedSubagentTokens,
   evaluateSubagentTokenBudget,
   extractProviderTurnTokens,
+  INITIAL_SUBAGENT_TOKEN_BUDGET_STATE,
+  initialSubagentTokenBudgetState,
   makeSubagentTokenBudgetGuard,
   subagentTokenBudgetHardCommandId,
   type SubagentTokenBudgetChildRecords,
@@ -399,7 +402,7 @@ describe("Subagent token budget guard", () => {
     assert.isFalse(step2Replay.shouldEmitSoftWarning);
     assert.isFalse(step2Replay.shouldTriggerHardLimit);
 
-    // Jumping straight past both soft and hard fires both once on an active task.
+    // Jumping straight past both soft and hard triggers only hard interrupt (no soft steer race).
     const jumpBoth = evaluateSubagentTokenBudget({
       budget: { soft: 1_000, hard: 2_000 },
       previousState: undefined,
@@ -411,8 +414,24 @@ describe("Subagent token budget guard", () => {
       softWarningIssued: true,
       hardLimitTriggered: true,
     });
-    assert.isTrue(jumpBoth.shouldEmitSoftWarning);
+    assert.isFalse(jumpBoth.shouldEmitSoftWarning);
     assert.isTrue(jumpBoth.shouldTriggerHardLimit);
+
+    // Terminal task never emits a soft wrap-up steer or triggers a hard interrupt,
+    // while still recording softWarningIssued for analytics.
+    const terminalSoft = evaluateSubagentTokenBudget({
+      budget: { soft: 1_000, hard: 2_000 },
+      previousState: undefined,
+      usedTokens: 1_500,
+      isActive: false,
+    });
+    assert.deepEqual(terminalSoft.nextState, {
+      usedTokens: 1_500,
+      softWarningIssued: true,
+      hardLimitTriggered: false,
+    });
+    assert.isFalse(terminalSoft.shouldEmitSoftWarning);
+    assert.isFalse(terminalSoft.shouldTriggerHardLimit);
 
     // Terminal task never triggers a hard interrupt.
     const terminal = evaluateSubagentTokenBudget({
@@ -426,6 +445,7 @@ describe("Subagent token budget guard", () => {
       softWarningIssued: true,
       hardLimitTriggered: false,
     });
+    assert.isFalse(terminal.shouldEmitSoftWarning);
     assert.isFalse(terminal.shouldTriggerHardLimit);
   });
 
@@ -521,8 +541,8 @@ describe("Subagent token budget guard", () => {
         const hardInterrupts = yield* Ref.get(hardInterruptsRef);
         const finalTask = yield* Ref.get(taskRef);
 
-        assert.equal(softWarnings.length, 1);
-        assert.equal(softWarnings[0]?.usedTokens, 2_500);
+        // Jumping straight across both soft and hard fires only hard interrupt (no soft steer race).
+        assert.equal(softWarnings.length, 0);
         assert.equal(hardInterrupts.length, 1);
         assert.equal(
           hardInterrupts[0]?.commandId,
@@ -532,6 +552,407 @@ describe("Subagent token budget guard", () => {
           usedTokens: 2_600,
           softWarningIssued: true,
           hardLimitTriggered: true,
+        });
+      }),
+  );
+
+  it.effect(
+    "makeSubagentTokenBudgetGuard suppresses soft wrap-up steers on terminal turns and inactive tasks",
+    () =>
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:parent-terminal-soft");
+        const childThreadId = ThreadId.make("thread:child-terminal-soft");
+        const taskId = NodeId.make("node:task-terminal-soft");
+        const taskRef = yield* Ref.make<OrchestrationV2Subagent>(
+          makeSubagent({
+            id: taskId,
+            threadId: parentThreadId,
+            childThreadId,
+            tokenBudget: { soft: 1_000, hard: 4_000 },
+          }),
+        );
+        const softWarningsRef = yield* Ref.make<Array<SubagentTokenBudgetSoftWarning>>([]);
+        const childRecords: SubagentTokenBudgetChildRecords = {
+          thread: { forkedFrom: { type: "node", nodeId: taskId } },
+          runs: [
+            makeRun({
+              id: RunId.make("run:terminal-soft"),
+              threadId: childThreadId,
+              rootNodeId: NodeId.make("node:run-terminal-soft"),
+              activeAttemptId: RunAttemptId.make("attempt:terminal-soft"),
+            }),
+          ],
+          messages: [],
+          attempts: [
+            {
+              id: RunAttemptId.make("attempt:terminal-soft"),
+              runId: RunId.make("run:terminal-soft"),
+              providerTurnId: ProviderTurnId.make("turn:terminal-soft"),
+            },
+          ],
+          providerTurns: [],
+        };
+        const guard = makeSubagentTokenBudgetGuard({
+          appOwnedSubagentParentThreadId: () => Effect.succeed(parentThreadId),
+          withParentLock: (_parentId, effect) => effect,
+          loadParentSubagents: () => Ref.get(taskRef).pipe(Effect.map((task) => [task])),
+          loadChildTokenRecords: () => Effect.succeed(childRecords),
+          writeSubagentUpdated: (_parentId, updated) => Ref.set(taskRef, updated),
+          onSoftWarning: (warning) => Ref.update(softWarningsRef, (items) => [...items, warning]),
+          interruptChild: () => Effect.void,
+        });
+
+        // Case 1: task is still marked running, but the provider-turn.updated is terminal ("completed").
+        yield* guard.handleProviderTurnUpdated({
+          sequence: 1,
+          commandId: CommandId.make("command:terminal-soft:1"),
+          event: {
+            id: EventId.make("event:terminal-soft:1"),
+            type: "provider-turn.updated",
+            threadId: childThreadId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: makeProviderTurn({
+              id: ProviderTurnId.make("turn:terminal-soft"),
+              status: "completed",
+              completedAt: now,
+              tokenUsage: { usedTokens: 1_500, updatedAt: "2026-11-22T17:00:01.000Z" },
+            }),
+          },
+        });
+        assert.equal((yield* Ref.get(softWarningsRef)).length, 0);
+        assert.deepEqual((yield* Ref.get(taskRef)).tokenBudgetState, {
+          usedTokens: 1_500,
+          softWarningIssued: true,
+          hardLimitTriggered: false,
+        });
+
+        // Case 2: task is already completed ("!isActive") and receives a late running-turn tick crossing soft.
+        yield* Ref.update(taskRef, (task) => ({
+          ...task,
+          status: "completed" as const,
+          tokenBudgetState: undefined,
+        }));
+        yield* guard.handleProviderTurnUpdated({
+          sequence: 2,
+          commandId: CommandId.make("command:terminal-soft:2"),
+          event: {
+            id: EventId.make("event:terminal-soft:2"),
+            type: "provider-turn.updated",
+            threadId: childThreadId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: makeProviderTurn({
+              id: ProviderTurnId.make("turn:terminal-soft"),
+              status: "running",
+              tokenUsage: { usedTokens: 1_600, updatedAt: "2026-11-22T17:00:02.000Z" },
+            }),
+          },
+        });
+        assert.equal((yield* Ref.get(softWarningsRef)).length, 0);
+        assert.deepEqual((yield* Ref.get(taskRef)).tokenBudgetState, {
+          usedTokens: 1_600,
+          softWarningIssued: true,
+          hardLimitTriggered: false,
+        });
+      }),
+  );
+
+  it.effect(
+    "makeSubagentTokenBudgetGuard enforces cumulative turnTokenUsage and dispatches soft warnings outside the parent lock",
+    () =>
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:parent");
+        const childThreadId = ThreadId.make("thread:child");
+        const taskId = NodeId.make("node:task-1");
+        const taskRef = yield* Ref.make<OrchestrationV2Subagent>(
+          makeSubagent({
+            id: taskId,
+            threadId: parentThreadId,
+            childThreadId,
+            tokenBudget: { soft: 1_000, hard: 4_000 },
+          }),
+        );
+        const softWarningsRef = yield* Ref.make<Array<SubagentTokenBudgetSoftWarning>>([]);
+        const lockHeldRef = yield* Ref.make(false);
+        const softWarningSawLockRef = yield* Ref.make<Array<boolean>>([]);
+
+        const childRecords: SubagentTokenBudgetChildRecords = {
+          thread: {
+            forkedFrom: { type: "node", nodeId: taskId },
+          },
+          runs: [
+            makeRun({
+              id: RunId.make("run:1"),
+              threadId: childThreadId,
+              rootNodeId: NodeId.make("node:run-1"),
+              activeAttemptId: RunAttemptId.make("attempt:1"),
+            }),
+          ],
+          messages: [],
+          attempts: [
+            {
+              id: RunAttemptId.make("attempt:1"),
+              runId: RunId.make("run:1"),
+              providerTurnId: ProviderTurnId.make("turn:1"),
+            },
+          ],
+          providerTurns: [],
+        };
+
+        const guard = makeSubagentTokenBudgetGuard({
+          appOwnedSubagentParentThreadId: () => Effect.succeed(parentThreadId),
+          withParentLock: (_parentId, effect) =>
+            Effect.uninterruptible(
+              Effect.gen(function* () {
+                yield* Ref.set(lockHeldRef, true);
+                const result = yield* effect;
+                yield* Ref.set(lockHeldRef, false);
+                return result;
+              }),
+            ),
+          loadParentSubagents: () => Ref.get(taskRef).pipe(Effect.map((task) => [task])),
+          loadChildTokenRecords: () => Effect.succeed(childRecords),
+          writeSubagentUpdated: (_parentId, updated) => Ref.set(taskRef, updated),
+          onSoftWarning: (warning) =>
+            Ref.get(lockHeldRef).pipe(
+              Effect.tap((held) => Ref.update(softWarningSawLockRef, (items) => [...items, held])),
+              Effect.andThen(Ref.update(softWarningsRef, (items) => [...items, warning])),
+            ),
+          interruptChild: () => Effect.void,
+        });
+
+        const turnEvent = (sequence: number): OrchestrationV2StoredEvent => ({
+          sequence,
+          commandId: CommandId.make(`command:turn:${sequence}`),
+          event: {
+            id: EventId.make(`event:turn:${sequence}`),
+            type: "provider-turn.updated",
+            threadId: childThreadId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: makeProviderTurn({
+              id: ProviderTurnId.make("turn:1"),
+              // Context fill alone stays under the soft limit; cumulative spend exceeds it.
+              tokenUsage: { usedTokens: 400, updatedAt: "2026-11-22T17:00:01.000Z" },
+              turnTokenUsage: {
+                usageScope: "main_agent",
+                usageStatus: "partial",
+                inputTokens: 1_100,
+                outputTokens: 500,
+                hasSubagents: false,
+              },
+            }),
+          },
+        });
+
+        yield* guard.handleProviderTurnUpdated(turnEvent(1));
+        // Re-delivering the same turn at the same spend must not re-fire the warning.
+        yield* guard.handleProviderTurnUpdated(turnEvent(2));
+
+        const softWarnings = yield* Ref.get(softWarningsRef);
+        const sawLock = yield* Ref.get(softWarningSawLockRef);
+        const finalTask = yield* Ref.get(taskRef);
+
+        assert.equal(softWarnings.length, 1);
+        assert.equal(softWarnings[0]?.usedTokens, 1_600);
+        // The steer runs after the parent lock is released so it can re-enter it.
+        assert.deepEqual(sawLock, [false]);
+        assert.deepEqual(finalTask.tokenBudgetState, {
+          usedTokens: 1_600,
+          softWarningIssued: true,
+          hardLimitTriggered: false,
+        });
+      }),
+  );
+
+  it("initialSubagentTokenBudgetState carries a resumed source's spend only under the same ceiling", () => {
+    const source = makeSubagent({
+      tokenBudget: { soft: 2_000, hard: 6_000 },
+      tokenBudgetState: { usedTokens: 2_400, softWarningIssued: true, hardLimitTriggered: true },
+    });
+    assert.deepEqual(initialSubagentTokenBudgetState({ soft: 2_000, hard: 6_000 }, source), {
+      usedTokens: 2_400,
+      softWarningIssued: true,
+      hardLimitTriggered: false,
+    });
+    assert.equal(carriedSubagentTokens({ soft: 2_000, hard: 6_000 }, source), 2_400);
+    // A different explicit ceiling starts the lineage fresh.
+    assert.deepEqual(
+      initialSubagentTokenBudgetState({ soft: 500, hard: 900 }, source),
+      INITIAL_SUBAGENT_TOKEN_BUDGET_STATE,
+    );
+    assert.equal(carriedSubagentTokens({ soft: 500, hard: 900 }, source), 0);
+    assert.deepEqual(
+      initialSubagentTokenBudgetState({ soft: 2_000, hard: 6_000 }, undefined),
+      INITIAL_SUBAGENT_TOKEN_BUDGET_STATE,
+    );
+    assert.deepEqual(
+      initialSubagentTokenBudgetState(
+        { soft: 2_000, hard: 6_000 },
+        makeSubagent({ tokenBudget: { soft: 2_000, hard: 6_000 } }),
+      ),
+      INITIAL_SUBAGENT_TOKEN_BUDGET_STATE,
+    );
+  });
+
+  it.effect(
+    "makeSubagentTokenBudgetGuard accumulates resumed lineage spend across hops unless the budget is overridden",
+    () =>
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:parent");
+        const lineageBudget = { soft: 2_000, hard: 6_000 };
+        const tasksRef = yield* Ref.make(new Map<NodeId, OrchestrationV2Subagent>());
+        const softWarningsRef = yield* Ref.make<Array<SubagentTokenBudgetSoftWarning>>([]);
+        const hardInterruptsRef = yield* Ref.make<Array<SubagentTokenBudgetHardInterrupt>>([]);
+        const putTask = (task: OrchestrationV2Subagent) =>
+          Ref.update(tasksRef, (map) => new Map(map).set(task.id, task));
+        const taskOnChild = (childThreadId: ThreadId) =>
+          Ref.get(tasksRef).pipe(
+            Effect.map((map) => [...map.values()].filter((t) => t.childThreadId === childThreadId)),
+          );
+
+        const guard = makeSubagentTokenBudgetGuard({
+          appOwnedSubagentParentThreadId: () => Effect.succeed(parentThreadId),
+          withParentLock: (_parentId, effect) => effect,
+          loadParentSubagents: (_parentId, childThreadId) => taskOnChild(childThreadId),
+          loadChildTokenRecords: (childThreadId) =>
+            taskOnChild(childThreadId).pipe(
+              Effect.map((tasks): SubagentTokenBudgetChildRecords => ({
+                thread: { forkedFrom: { type: "node", nodeId: tasks[0]!.id } },
+                runs: [
+                  makeRun({
+                    id: RunId.make(`run:${childThreadId}`),
+                    threadId: childThreadId,
+                    rootNodeId: NodeId.make(`node:run:${childThreadId}`),
+                    activeAttemptId: RunAttemptId.make(`attempt:${childThreadId}`),
+                  }),
+                ],
+                messages: [],
+                attempts: [],
+                providerTurns: [],
+              })),
+            ),
+          loadResumeSourceTask: (_parentId, taskId) =>
+            Ref.get(tasksRef).pipe(Effect.map((map) => map.get(taskId))),
+          writeSubagentUpdated: (_parentId, updated) => putTask(updated),
+          onSoftWarning: (warning) => Ref.update(softWarningsRef, (items) => [...items, warning]),
+          interruptChild: (interrupt) =>
+            Ref.update(hardInterruptsRef, (items) => [...items, interrupt]),
+        });
+
+        let sequence = 0;
+        const tick = (childThreadId: ThreadId, usedTokens: number) => {
+          sequence += 1;
+          return guard.handleProviderTurnUpdated({
+            sequence,
+            commandId: CommandId.make(`command:turn:${sequence}`),
+            event: {
+              id: EventId.make(`event:turn:${sequence}`),
+              type: "provider-turn.updated",
+              threadId: childThreadId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: makeProviderTurn({
+                id: ProviderTurnId.make(`turn:${childThreadId}`),
+                nodeId: NodeId.make(`node:run:${childThreadId}`),
+                tokenUsage: { usedTokens, updatedAt: "2026-11-22T17:00:01.000Z" },
+              }),
+            },
+          });
+        };
+        // Mirrors the decider: a resume under the same ceiling seeds the source's spend.
+        const startHop = (
+          n: number,
+          tokenBudget: { readonly soft: number; readonly hard: number },
+          resumedFromTaskId?: NodeId,
+        ) =>
+          Effect.gen(function* () {
+            const taskId = NodeId.make(`node:hop-${n}`);
+            const childThreadId = ThreadId.make(`thread:hop-${n}`);
+            const source =
+              resumedFromTaskId === undefined
+                ? undefined
+                : (yield* Ref.get(tasksRef)).get(resumedFromTaskId);
+            const inherits =
+              source?.tokenBudgetState !== undefined &&
+              source.tokenBudget?.soft === tokenBudget.soft &&
+              source.tokenBudget?.hard === tokenBudget.hard;
+            yield* putTask(
+              makeSubagent({
+                id: taskId,
+                threadId: parentThreadId,
+                childThreadId,
+                tokenBudget,
+                tokenBudgetState: inherits
+                  ? {
+                      usedTokens: source!.tokenBudgetState!.usedTokens,
+                      softWarningIssued: source!.tokenBudgetState!.softWarningIssued,
+                      hardLimitTriggered: false,
+                    }
+                  : { usedTokens: 0, softWarningIssued: false, hardLimitTriggered: false },
+                ...(resumedFromTaskId === undefined ? {} : { resumedFromTaskId }),
+              }),
+            );
+            return { taskId, childThreadId };
+          });
+        const failHop = (taskId: NodeId) =>
+          Ref.update(tasksRef, (map) =>
+            new Map(map).set(taskId, { ...map.get(taskId)!, status: "failed" }),
+          );
+
+        const hop1 = yield* startHop(1, lineageBudget);
+        yield* tick(hop1.childThreadId, 1_500);
+        yield* failHop(hop1.taskId);
+
+        // Hop 2 spends only 600 itself, but the lineage total (2_100) crosses soft.
+        const hop2 = yield* startHop(2, lineageBudget, hop1.taskId);
+        yield* tick(hop2.childThreadId, 600);
+        yield* tick(hop2.childThreadId, 900);
+        yield* failHop(hop2.taskId);
+
+        // Hop 3 trips hard at total spend (2_400 carried + 3_600 = 6_000).
+        const hop3 = yield* startHop(3, lineageBudget, hop2.taskId);
+        yield* tick(hop3.childThreadId, 3_600);
+
+        // An explicit, different ceiling on a resume starts fresh.
+        const hop4 = yield* startHop(4, { soft: 500, hard: 900 }, hop1.taskId);
+        yield* tick(hop4.childThreadId, 600);
+
+        const tasks = yield* Ref.get(tasksRef);
+        const softWarnings = yield* Ref.get(softWarningsRef);
+        const hardInterrupts = yield* Ref.get(hardInterruptsRef);
+        assert.deepEqual(
+          softWarnings.map((warning) => [warning.taskId, warning.usedTokens, warning.softLimit]),
+          [
+            [hop2.taskId, 2_100, 2_000],
+            [hop4.taskId, 600, 500],
+          ],
+        );
+        assert.deepEqual(
+          hardInterrupts.map((interrupt) => [interrupt.taskId, interrupt.usedTokens]),
+          [[hop3.taskId, 6_000]],
+        );
+        assert.deepEqual(tasks.get(hop1.taskId)?.tokenBudgetState?.usedTokens, 1_500);
+        assert.deepEqual(tasks.get(hop2.taskId)?.tokenBudgetState, {
+          usedTokens: 2_400,
+          softWarningIssued: true,
+          hardLimitTriggered: false,
+        });
+        assert.deepEqual(tasks.get(hop3.taskId)?.tokenBudgetState, {
+          usedTokens: 6_000,
+          softWarningIssued: true,
+          hardLimitTriggered: true,
+        });
+        assert.deepEqual(tasks.get(hop3.taskId)?.tokenBudget, lineageBudget);
+        assert.deepEqual(tasks.get(hop4.taskId)?.tokenBudgetState, {
+          usedTokens: 600,
+          softWarningIssued: true,
+          hardLimitTriggered: false,
         });
       }),
   );

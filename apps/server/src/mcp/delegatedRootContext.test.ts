@@ -708,6 +708,52 @@ describe("delegatedRootContext", () => {
   );
 
   it.effect(
+    "keeps underscore-joined tool identifiers as single tokens when scoring skill excerpts",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-toolstems-" });
+
+          const mobileSkillDir = path.join(root, ".agents", "skills", "test-t3-mobile");
+          yield* fs.makeDirectory(mobileSkillDir, { recursive: true });
+          yield* fs.writeFileString(
+            path.join(mobileSkillDir, "SKILL.md"),
+            [
+              "---",
+              "name: test-t3-mobile",
+              "description: Verify native iOS and Android client builds through the Device panel and Metro launch with AgentDevice.",
+              "---",
+              "",
+              "# Mobile Verification Workflow",
+              "Call device_open and launch Metro.",
+            ].join("\n"),
+          );
+
+          const loader = createDelegatedRootContextLoader();
+
+          const backendTask = yield* loader.load({
+            root,
+            task: "Replay `device_open` and `ec_thread_launch` on Android",
+          });
+          expect(backendTask).toBeDefined();
+          expect(backendTask).toContain(
+            "- test-t3-mobile (.agents/skills/test-t3-mobile/SKILL.md)",
+          );
+          expect(backendTask).not.toContain("#### Skill Excerpt:");
+          expect(backendTask).not.toContain("Mobile Verification Workflow");
+
+          const mobileTask = yield* loader.load({
+            root,
+            task: "Verify Android client with Metro and AgentDevice",
+          });
+          expect(mobileTask).toContain("#### Skill Excerpt: test-t3-mobile");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
     "reuses cached root docs when (mtime, size) match and invalidates immediately when files change",
     () =>
       Effect.scoped(

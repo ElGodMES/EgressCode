@@ -120,6 +120,8 @@ export function resolveInteractionMode(
 
 export const STANDING_CHILD_PREAMBLE = `Before editing, call ec_lesson_read for the root named in the task, or the thread workspace when none is named. Read that root's AGENTS.md. Read the \`.agents/skills/<name>/SKILL.md\` whose description matches the task. Follow them. After a user correction, a failed approach, or a review finding that would recur, call ec_lesson_add on that root. A clean success writes no lesson. Before a cargo build, release.js, mini-release, or stage-deploy, call ec_build_hint on that folder with the files the build reads or writes. When clear is false, report the hint links to the user and wait. Do not build.`;
 
+export const PREINJECTED_STANDING_CHILD_PREAMBLE = `Workspace context is pre-injected for this task; do not spend cold-start turns re-reading that root's AGENTS.md, .agents/skills/<name>/SKILL.md, or calling ec_lesson_read unless you need lines past a truncated slice, a matching SKILL.md body that was not inlined, or a different workspace root. After a user correction, a failed approach, or a review finding that would recur, call ec_lesson_add on that root. A clean success writes no lesson. Before a cargo build, release.js, mini-release, or stage-deploy, call ec_build_hint on that folder with the files the build reads or writes. When clear is false, report the hint links to the user and wait. Do not build.`;
+
 export const DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD = 3;
 
 const INSPECTOR_STANDING_PREAMBLE = `Call ec_lesson_read for the root named in the task, or the thread workspace when none is named, and read that root's AGENTS.md for context only; you may also call ec_scratchpad or ec_checklist with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_scratchpad (append/write/clear), or ec_checklist (add_item/update_item/remove_item/set/add/update/clear). Do not edit files or start builds.`;
@@ -253,9 +255,55 @@ export function formatHandoffContext(handoffContext: string): string {
 
 function formatDelegatedPromptContext(options: DelegatedTaskPromptOptions | undefined): string {
   const workspace = formatPreinjectedContextBlock(options);
-  return options?.handoffContext === undefined
+  return options?.handoffContext === undefined || options.handoffContext.length === 0
     ? workspace
     : `${workspace}\n\n${formatHandoffContext(options.handoffContext)}`;
+}
+
+const PREINJECTED_CONTEXT_TAG_RE = /^<preinjected_workspace_context\s+root=/m;
+
+/**
+ * True only when the text contains an actual injected workspace-context opening
+ * tag at line start, so prose mentioning `<preinjected_workspace_context>` in a
+ * role brief or task body never triggers false positives.
+ */
+export function hasPreinjectedWorkspaceContextTag(text: string): boolean {
+  return PREINJECTED_CONTEXT_TAG_RE.test(text);
+}
+
+/**
+ * Whether this task's workspace context arrives pre-injected — baked inline,
+ * embedded in the task text itself, or (worktree delegates) injected by the
+ * first provider turn once the checkout binds.
+ */
+function expectsPreinjectedWorkspaceContext(
+  task: string,
+  options: DelegatedTaskPromptOptions | undefined,
+  isolation: OrchestratorMcpDelegateTaskInput["isolation"],
+): boolean {
+  return (
+    (options?.preinjectedRootContext?.trim() ?? "").length > 0 ||
+    hasPreinjectedWorkspaceContextTag(task) ||
+    isolation === "worktree"
+  );
+}
+
+/**
+ * Guidance + context blocks that lead a prompt whose workspace context is
+ * pre-injected. Keeping the guidance directly ahead of the context block lets
+ * the usage-limit fallback strip both and recover the raw task text.
+ */
+function preinjectedPromptHead(options: DelegatedTaskPromptOptions | undefined): string {
+  const context = options?.preinjectedRootContext?.trim();
+  const sections = [
+    ...(context !== undefined && context.length > 0
+      ? [`${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`]
+      : []),
+    ...(options?.handoffContext !== undefined && options.handoffContext.length > 0
+      ? [formatHandoffContext(options.handoffContext)]
+      : []),
+  ];
+  return sections.length === 0 ? "" : `${sections.join("\n\n")}\n\n`;
 }
 
 function resolveDelegatedRoleBrief(
@@ -296,9 +344,11 @@ export function leafInspectorTaskPrompt(
   options?: DelegatedTaskPromptOptions,
 ): string {
   const contextBlock = formatDelegatedPromptContext(options);
-  const preamble = options?.preinjectedRootContext?.trim()
-    ? INSPECTOR_PREINJECTED_STANDING_PREAMBLE
-    : INSPECTOR_STANDING_PREAMBLE;
+  const preamble =
+    (options?.preinjectedRootContext?.trim() ?? "").length > 0 ||
+    hasPreinjectedWorkspaceContextTag(task)
+      ? INSPECTOR_PREINJECTED_STANDING_PREAMBLE
+      : INSPECTOR_STANDING_PREAMBLE;
   const customBrief = resolveDelegatedRoleBrief("inspector", task, options);
   const briefSection = customBrief === undefined ? "" : `\n\n${customBrief}`;
   return `${LEAF_INSPECTOR_PROMPT_MARKER}
@@ -316,10 +366,18 @@ ${LEAF_INSPECTOR_HANDOFF}${contextBlock}
 ${task}`;
 }
 
-function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): string {
+function plannerTaskPrompt(
+  task: string,
+  options?: DelegatedTaskPromptOptions,
+  isolation?: OrchestratorMcpDelegateTaskInput["isolation"],
+): string {
   const brief =
     resolveDelegatedRoleBrief("planner", task, options) ??
     'Plan in the read-only workspace. Use delegate_task with role: "inspector" for bounded local workspace surveys. Record the plan in ec_checklist and append findings to ec_scratchpad.';
+  const preinjected = expectsPreinjectedWorkspaceContext(task, options, isolation);
+  const body = preinjected
+    ? `${PLANNER_TOOL_MAP}\n\n${preinjectedPromptHead(options)}${task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`
+    : `${STANDING_CHILD_PREAMBLE}\n\n${PLANNER_TOOL_MAP}${formatDelegatedPromptContext(options)}\n\n${task}`;
   return `${PLANNER_PROMPT_MARKER}
 
 Act as the planner sub-agent for this task.
@@ -328,11 +386,7 @@ ${brief}
 
 ${PLANNER_TOOL_SURFACE_GUARDRAIL}
 
-${STANDING_CHILD_PREAMBLE}
-
-${PLANNER_TOOL_MAP}${formatDelegatedPromptContext(options)}
-
-${task}`;
+${body}`;
 }
 
 /** The task as its child receives it, with the role the caller asked for. */
@@ -341,14 +395,20 @@ export function taskPrompt(
   options?: DelegatedTaskPromptOptions,
 ): string {
   if (input.role === "inspector") return leafInspectorTaskPrompt(input.task, options);
-  if (input.role === "planner") return plannerTaskPrompt(input.task, options);
-  const preinjectedBlock = formatDelegatedPromptContext(options);
+  if (input.role === "planner") return plannerTaskPrompt(input.task, options, input.isolation);
+  const preinjected = expectsPreinjectedWorkspaceContext(input.task, options, input.isolation);
   if (input.role === undefined || input.role === "general") {
-    return `${STANDING_CHILD_PREAMBLE}${preinjectedBlock}\n\n${input.task}`;
+    return preinjected
+      ? `${preinjectedPromptHead(options)}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`
+      : `${STANDING_CHILD_PREAMBLE}${formatDelegatedPromptContext(options)}\n\n${input.task}`;
   }
   const roleBrief = resolveDelegatedRoleBrief(input.role, input.task, options);
   const roleBriefSection = roleBrief === undefined ? "" : `${roleBrief}\n\n`;
   const toolMap = roleToolMap(input.role);
   const toolMapSection = toolMap === undefined ? "" : `\n\n${toolMap}`;
-  return `Act as the ${input.role} sub-agent for this task.\n\n${roleBriefSection}${STANDING_CHILD_PREAMBLE}${toolMapSection}${preinjectedBlock}\n\n${input.task}`;
+  if (!preinjected) {
+    return `Act as the ${input.role} sub-agent for this task.\n\n${roleBriefSection}${STANDING_CHILD_PREAMBLE}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`;
+  }
+  const head = preinjectedPromptHead(options);
+  return `Act as the ${input.role} sub-agent for this task.\n\n${roleBriefSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`;
 }

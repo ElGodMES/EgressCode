@@ -1,5 +1,14 @@
 {
+  "acpCoderPromptInstructionsBytes": 4636,
+  "acpInspectorPromptInstructionsBytes": 4505,
+  "acpPlannerPromptInstructionsBytes": 4733,
+  "acpPromptInstructionsBytes": 8604,
+  "acpReviewerPromptInstructionsBytes": 4636,
   "claudeSystemAppendBytes": 7799,
   "codexAdditionalContextBytes": 9201,
+  "delegatedCoderTurn1WrapperBytes": 1496,
+  "delegatedInspectorTurn1WrapperBytes": 2296,
+  "delegatedPlannerTurn1WrapperBytes": 1966,
+  "delegatedReviewerTurn1WrapperBytes": 1410,
   "mcpToolListJsonBytes": 67515
 }

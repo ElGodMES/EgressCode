@@ -171,6 +171,58 @@ describe("T3 orchestration instructions", () => {
     );
   });
 
+  it("trims top-level, browser, desktop and linked-environment prose for delegated subagents", () => {
+    const state = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: true,
+      rosterResolved: false,
+    } as const;
+    for (const role of ["inspector", "planner", "coder", "implementation", "reviewer", "review"]) {
+      const subagent = t3AcpPromptWithInstructions({
+        prompt: "Check the diff.",
+        state: { ...state, delegatedRole: role },
+      });
+      assert.notInclude(subagent, "## Egress Code browser");
+      assert.notInclude(subagent, "preview_*");
+      assert.notInclude(subagent, "computer_screenshot");
+      assert.notInclude(subagent, "## Egress Code devices");
+      assert.notInclude(subagent, "device_open");
+      assert.notInclude(subagent, "ec_thread_launch");
+      assert.notInclude(subagent, "ec_environment_links");
+      assert.notInclude(subagent, "ec_environment_link");
+      assert.notInclude(subagent, "Orchestrator leading an agent team");
+      assert.include(subagent, "## Egress Code orchestration");
+      assert.include(subagent, "ec_checklist");
+      assert.include(subagent, "ACP fallback");
+    }
+
+    const coder = t3AcpPromptWithInstructions({
+      prompt: "Check the diff.",
+      state: { ...state, delegatedRole: "coder" },
+    });
+    assert.include(coder, "ec_thread_read");
+    assert.include(coder, "html_preview");
+
+    const inspector = t3AcpPromptWithInstructions({
+      prompt: "Survey the module.",
+      state: { ...state, delegatedRole: "inspector" },
+    });
+    assert.notInclude(inspector, "ec_thread_read");
+
+    const followup = t3AcpPromptWithInstructions({
+      prompt: "Again.",
+      state: { ...state, delegatedRole: "coder" },
+      previousState: { ...state, delegatedRole: "inspector" },
+    });
+    assert.include(followup, "ec_checklist");
+
+    const untrimmed = t3AcpPromptWithInstructions({ prompt: "Go.", state });
+    assert.include(untrimmed, "## Egress Code browser");
+    assert.include(untrimmed, "ec_thread_launch");
+    assert.include(untrimmed, "Orchestrator leading an agent team");
+  });
+
   it("reach ACP agents again when the roster becomes pre-resolved mid-thread", () => {
     const state = {
       interactionMode: "default",

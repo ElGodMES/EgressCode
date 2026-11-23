@@ -357,6 +357,70 @@ function mergeClaudeStreamUsage(
     output_tokens: delta.output_tokens,
   };
 }
+
+const claudeSdkUsageCount = (value: unknown): number =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+
+// Bills a superseded streamed message once; its last counters are the most
+// complete view a mid-turn `turnTokenUsage` can offer.
+function foldClaudeMessageUsage(
+  billed: ActiveClaudeTurnContext["billedMessageUsage"],
+  usage: ClaudeMessageUsage | null | undefined,
+): void {
+  if (usage === null || usage === undefined) return;
+  billed.cachedInputTokens += usage.cache_read_input_tokens ?? 0;
+  billed.cacheCreationTokens += usage.cache_creation_input_tokens ?? 0;
+  billed.inputTokens += claudeMessageInputTokens(usage);
+  billed.outputTokens += usage.output_tokens;
+}
+
+// Steered-segment results already total every message that segment ran, so the
+// per-message billed totals reset instead of folding (they would double-count).
+function resetClaudeBilledUsage(context: ActiveClaudeTurnContext): void {
+  context.billedMessageUsage = {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheCreationTokens: 0,
+    outputTokens: 0,
+  };
+  context.streamUsage = null;
+}
+
+// Billed totals = completed messages + the in-flight message + steered segments.
+function claudeLiveTurnTokenUsage(context: ActiveClaudeTurnContext) {
+  const billed = context.billedMessageUsage;
+  let inputTokens = billed.inputTokens;
+  let cachedInputTokens = billed.cachedInputTokens;
+  let cacheCreationTokens = billed.cacheCreationTokens;
+  let outputTokens = billed.outputTokens;
+  const live = context.streamUsage?.usage;
+  if (live !== null && live !== undefined) {
+    inputTokens += claudeMessageInputTokens(live);
+    cachedInputTokens += live.cache_read_input_tokens ?? 0;
+    cacheCreationTokens += live.cache_creation_input_tokens ?? 0;
+    outputTokens += live.output_tokens;
+  }
+  for (const segment of context.steeredSegmentUsage) {
+    const fields = (segment ?? {}) as Record<string, unknown>;
+    inputTokens +=
+      claudeSdkUsageCount(fields.input_tokens) +
+      claudeSdkUsageCount(fields.cache_read_input_tokens) +
+      claudeSdkUsageCount(fields.cache_creation_input_tokens);
+    cachedInputTokens += claudeSdkUsageCount(fields.cache_read_input_tokens);
+    cacheCreationTokens += claudeSdkUsageCount(fields.cache_creation_input_tokens);
+    outputTokens += claudeSdkUsageCount(fields.output_tokens);
+  }
+  if (inputTokens + outputTokens <= 0) return undefined;
+  return {
+    usageStatus: "partial" as const,
+    usageScope: "main_agent" as const,
+    inputTokens,
+    ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
+    ...(cacheCreationTokens > 0 ? { cacheCreationTokens } : {}),
+    outputTokens,
+    hasSubagents: context.subagentsByTaskId.size > 0 || context.subagentsByToolUseId.size > 0,
+  };
+}
 export const CLAUDE_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(CLAUDE_PROVIDER);
 // The Claude CLI takes the next token as this flag's value even when it starts with `--`.
 const claudeLaunchArgParseOptions = { valueFlags: ["append-system-prompt"] };
@@ -5029,6 +5093,14 @@ interface ActiveClaudeTurnContext {
     requestedAt?: DateTime.Utc;
     usage: ClaudeMessageUsage | null;
   } | null;
+  // Cumulative billed usage of every completed assistant message in the live
+  // segment; folded out of `streamUsage` whenever the message is superseded.
+  billedMessageUsage: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    cacheCreationTokens: number;
+    outputTokens: number;
+  };
   compactionTokens: number | undefined;
   readonly toolCalls: Map<string, ActiveClaudeToolCall>;
   // A successful status can precede the boundary that supplies its token counts.
@@ -6343,6 +6415,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (claudeMessageInputTokens(usage) <= 0) return;
             context.compactionTokens = undefined;
           }
+          const turnTokenUsage = claudeLiveTurnTokenUsage(context);
           yield* emitProviderEvent({
             type: "provider_turn.updated",
             driver: CLAUDE_PROVIDER,
@@ -6362,6 +6435,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               startedAt: context.startedAt,
               completedAt: null,
               tokenUsage,
+              ...(turnTokenUsage === undefined ? {} : { turnTokenUsage }),
               ...(context.executedModel === undefined ? {} : { model: context.executedModel }),
             },
           });
@@ -10673,6 +10747,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               reasoning.streamBlocks.clear();
               context.assistant.streamBlocks.clear();
               const usage: ClaudeMessageUsage | undefined = event.message.usage;
+              if (context.streamUsage?.messageId !== event.message.id) {
+                foldClaudeMessageUsage(context.billedMessageUsage, context.streamUsage?.usage);
+              }
               context.streamUsage =
                 usage === undefined ? null : { messageId: event.message.id, usage };
               if (usage !== undefined) yield* emitContextUsage(context, usage, true);
@@ -10938,7 +11015,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
           // Every trigger discards the conversation, so reset whatever the trigger is.
           if (message.type === "conversation_reset") {
-            if (context.streamUsage !== null) context.streamUsage.usage = null;
+            if (context.streamUsage !== null) {
+              foldClaudeMessageUsage(context.billedMessageUsage, context.streamUsage.usage);
+              context.streamUsage.usage = null;
+            }
             context.compactionTokens = 0;
             yield* emitContextUsage(context, 0);
             return;
@@ -11007,7 +11087,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               budget.compacting = null;
               yield* persistAttachmentBudget(context.nativeThreadId);
             }
-            if (context.streamUsage !== null) context.streamUsage.usage = null;
+            if (context.streamUsage !== null) {
+              foldClaudeMessageUsage(context.billedMessageUsage, context.streamUsage.usage);
+              context.streamUsage.usage = null;
+            }
             const postTokens = message.compact_metadata.post_tokens;
             const afterTokenCount =
               typeof postTokens === "number" && Number.isFinite(postTokens) && postTokens > 0
@@ -11148,6 +11231,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               const snapshotUsage = message.message.usage;
               const stream = context.streamUsage;
               if (stream === null || stream.messageId !== message.message.id) {
+                foldClaudeMessageUsage(context.billedMessageUsage, stream?.usage);
                 context.streamUsage = { messageId: message.message.id, usage: snapshotUsage };
                 yield* emitContextUsage(context, snapshotUsage);
               } else if (
@@ -11824,6 +11908,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 });
               }
               context.steeredSegmentUsage.push(message.usage);
+              resetClaudeBilledUsage(context);
               context.steeredLedgerUsage = addClaudeLedgerUsage(
                 context.steeredLedgerUsage,
                 resultLedgerUsage.get(message),
@@ -13254,6 +13339,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 blocks: new Map(),
               },
               streamUsage: null,
+              billedMessageUsage: {
+                inputTokens: 0,
+                cachedInputTokens: 0,
+                cacheCreationTokens: 0,
+                outputTokens: 0,
+              },
               compactionTokens: undefined,
               toolCalls: new Map(),
               compaction: null,

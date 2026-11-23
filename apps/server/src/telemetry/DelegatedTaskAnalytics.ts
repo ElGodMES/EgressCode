@@ -68,6 +68,15 @@ const make = Effect.gen(function* () {
         ...(cross === undefined ? {} : { crossProvider: cross }),
         ...(task.completionWake === undefined ? {} : { completionWake: task.completionWake }),
         ...(durationSeconds === undefined ? {} : { durationSeconds }),
+        ...(task.tokenBudget?.soft === undefined ? {} : { tokenBudgetSoft: task.tokenBudget.soft }),
+        ...(task.tokenBudget?.hard === undefined ? {} : { tokenBudgetHard: task.tokenBudget.hard }),
+        ...(task.tokenBudgetState === undefined
+          ? {}
+          : {
+              usedTokens: task.tokenBudgetState.usedTokens,
+              softWarningIssued: task.tokenBudgetState.softWarningIssued,
+              hardLimitTriggered: task.tokenBudgetState.hardLimitTriggered,
+            }),
       });
       // Only after recording: a failed lookup leaves the next final update to report it.
       reported.add(task.id);

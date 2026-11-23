@@ -932,7 +932,7 @@ function extractSkillDomainTerms(name: string, description: string): ReadonlySet
     .replace(/(?:^|[.;,]\s*)not\b[^.;]*/gi, " ");
 
   const terms = new Set<string>();
-  for (const match of positiveText.matchAll(/[A-Za-z][A-Za-z0-9]{2,}/g)) {
+  for (const match of positiveText.matchAll(/[A-Za-z][A-Za-z0-9_]{2,}/g)) {
     const lower = match[0].toLowerCase();
     const stem = normalizeStem(lower);
     if (SKILL_GENERIC_WORDS.has(lower) || SKILL_GENERIC_WORDS.has(stem)) continue;
@@ -1170,7 +1170,7 @@ function scoreSkillAgainstTask(
 
 function extractTaskWordStems(task: string): ReadonlySet<string> {
   const stems = new Set<string>();
-  for (const match of task.matchAll(/[A-Za-z][A-Za-z0-9]{2,}/g)) {
+  for (const match of task.matchAll(/[A-Za-z][A-Za-z0-9_]{2,}/g)) {
     const lower = match[0].toLowerCase();
     stems.add(lower);
     stems.add(normalizeStem(lower));

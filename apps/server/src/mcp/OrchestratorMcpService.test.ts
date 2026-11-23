@@ -2576,6 +2576,189 @@ describe("OrchestratorMcpService provider resolution", () => {
     assert.isUndefined(acpCallerWaitCapMs(providers, undefined));
   });
 
+  const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+  it("bounds the scratchpad handoff pointer to 600 UTF-8 bytes with an actionable lookup hint", () => {
+    const pointer = OrchestratorMcpService.formatHandoffPointer({
+      taskId: "node:delegated-task:abc",
+      status: "completed",
+      heading: "Route report",
+      author: "Coder",
+      files: ["apps/server/src/a.ts", "apps/server/src/b.ts"],
+      summary: "Implemented the guard.\nAll tests pass.",
+    });
+    assert.include(pointer, "node:delegated-task:abc");
+    assert.include(pointer, "### [Coder] Route report");
+    assert.include(pointer, 'ec_scratchpad(action: "read", author: "Coder", tail: 5)');
+    // `heading` is not an ec_scratchpad read filter, so the hint must not offer it.
+    assert.notInclude(pointer, "heading:");
+    assert.include(pointer, "apps/server/src/a.ts, apps/server/src/b.ts");
+    assert.include(pointer, "Implemented the guard. All tests pass.");
+    assert.isAtMost(Buffer.byteLength(pointer, "utf8"), 600);
+
+    const emoji = "\u{1F600}";
+    const worstInput = {
+      taskId: `node:${"t".repeat(400)}`,
+      status: "completed",
+      heading: `${emoji.repeat(80)} heading`,
+      author: `C${"\u00e9".repeat(60)}`,
+      files: Array.from(
+        { length: 200 },
+        (_, index) => `apps/server/src/${"\u00fc".repeat(40)}/file-${index}.ts`,
+      ),
+      summary: emoji.repeat(2_000),
+    };
+    const worst = OrchestratorMcpService.formatHandoffPointer(worstInput);
+    assert.isAtMost(Buffer.byteLength(worst, "utf8"), 600);
+    assert.equal(Buffer.from(worst, "utf8").toString("utf8"), worst);
+    assert.notMatch(worst, loneSurrogate);
+    assert.include(worst, 'ec_scratchpad(action: "read", author: "C');
+    assert.match(worst, /- files: .*(\(\+\d+ more\)|\d+ changed)/);
+
+    const sectionHeading = `### Handoff (${worstInput.taskId})\n`;
+    const reserved = OrchestratorMcpService.formatHandoffPointer({
+      ...worstInput,
+      maxBytes: 600 - Buffer.byteLength(sectionHeading, "utf8"),
+    });
+    assert.isAtMost(Buffer.byteLength(sectionHeading + reserved, "utf8"), 600);
+    assert.notMatch(reserved, loneSurrogate);
+  });
+
+  it("caps recoveryContext before Turn-1 budget deduction, preserves </preinjected_workspace_context>, and omits empty handoffContext", () => {
+    const oversizedRecovery = [
+      "### Metadata",
+      ...Array.from({ length: 400 }, (_, i) => `- recovery line ${i}: ${"r".repeat(60)}`),
+    ].join("\n");
+    const workspaceBody = Array.from(
+      { length: 140 },
+      (_, i) => `rule-${i}: ${"w".repeat(60)}`,
+    ).join("\n");
+    const workspaceContext = `<preinjected_workspace_context root="/repo">\n### AGENTS.md\n${workspaceBody}\n</preinjected_workspace_context>`;
+    const handoffContext = `### Handoff (task-1)\n${"h".repeat(8_000)}`;
+
+    // 1. Even when raw recoveryContext is ~30 KiB, formatRecoveryContext caps it to <=16 KiB first,
+    // leaving >=16 KiB of the 32 KiB Turn-1 budget for workspace + handoff blocks.
+    const fullBudget = OrchestratorMcpService.boundTurn1ContextBlocks({
+      recoveryContext: oversizedRecovery,
+      preinjectedRootContext: workspaceContext,
+      handoffContext,
+    });
+    assert.isDefined(fullBudget.formattedRecoveryContext);
+    const recoveryBytes = Buffer.byteLength(fullBudget.formattedRecoveryContext!, "utf8");
+    assert.isAbove(recoveryBytes, 15_000);
+    assert.isAtMost(recoveryBytes, 16_384);
+    assert.equal(fullBudget.preinjectedRootContext, workspaceContext);
+    assert.isDefined(fullBudget.handoffContext);
+    assert.isAbove(fullBudget.handoffContext!.length, 0);
+
+    // 2. When workspace context must be truncated to fit remaining budget, it preserves a valid
+    // opening and closing </preinjected_workspace_context> tag.
+    const tightCap = recoveryBytes + 2_000;
+    const tightBudget = OrchestratorMcpService.boundTurn1ContextBlocks({
+      recoveryContext: oversizedRecovery,
+      preinjectedRootContext: workspaceContext,
+      handoffContext,
+      maxBytes: tightCap,
+    });
+    assert.isDefined(tightBudget.formattedRecoveryContext);
+    assert.isDefined(tightBudget.preinjectedRootContext);
+    assert.isBelow(
+      Buffer.byteLength(tightBudget.preinjectedRootContext!, "utf8"),
+      Buffer.byteLength(workspaceContext, "utf8"),
+    );
+    assert.isTrue(
+      tightBudget.preinjectedRootContext!.startsWith(
+        '<preinjected_workspace_context root="/repo">\n',
+      ),
+    );
+    assert.isTrue(
+      tightBudget.preinjectedRootContext!.endsWith("\n</preinjected_workspace_context>"),
+    );
+    assert.include(tightBudget.preinjectedRootContext!, "workspace context truncated");
+    assert.isAtMost(
+      Buffer.byteLength(tightBudget.formattedRecoveryContext!, "utf8") +
+        Buffer.byteLength(tightBudget.preinjectedRootContext!, "utf8"),
+      tightCap,
+    );
+
+    // 3. When remaining budget reaches 0 before handoffContext, handoffContext is undefined
+    // (never "") so taskPrompt never emits <handoff_context chars="0">.
+    const exhaustedBudget = OrchestratorMcpService.boundTurn1ContextBlocks({
+      recoveryContext: oversizedRecovery,
+      preinjectedRootContext: workspaceContext,
+      handoffContext,
+      maxBytes: recoveryBytes + Buffer.byteLength(workspaceContext, "utf8"),
+    });
+    assert.equal(exhaustedBudget.preinjectedRootContext, workspaceContext);
+    assert.isUndefined(exhaustedBudget.handoffContext);
+
+    const rendered = taskPrompt(
+      { role: "implementation", task: "Continue work." },
+      {
+        preinjectedRootContext: exhaustedBudget.preinjectedRootContext,
+        handoffContext: exhaustedBudget.handoffContext,
+      },
+    );
+    assert.notInclude(rendered, '<handoff_context chars="0">');
+    assert.notInclude(rendered, "<handoff_context");
+  });
+
+  it("caps task_status for ACP callers on UTF-8 boundaries with a continuation hint", () => {
+    const base: Parameters<typeof OrchestratorMcpService.capTaskStatusForInline>[0] = {
+      taskId: NodeId.make("node:cap-task"),
+      childThreadId: ThreadId.make("thread:cap-child"),
+      childRunId: null,
+      childNodeId: NodeId.make("node:cap-child"),
+      status: "completed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+      latestTerminalRunId: null,
+      latestTerminalStatus: "completed",
+      latestTerminalSummary: null,
+      latestTerminalResultContextTransferId: null,
+      providerInstanceId: codexInstanceId,
+      model: null,
+      summary: "short",
+      resultContextTransferId: null,
+      hasPendingQuestion: false,
+      pendingApproval: null,
+      waitTimedOut: false,
+    };
+    const serialized = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+    // Under the cap the payload is returned untouched.
+    assert.strictEqual(
+      OrchestratorMcpService.capTaskStatusForInline(base, ACP_INLINE_CAP_BYTES),
+      base,
+    );
+
+    // Multi-byte text plus JSON-escaped quotes and newlines must still fit once serialized.
+    const huge = `${'\u{1F600}"\n'.repeat(4_000)}`;
+    const transferId = ContextTransferId.make("transfer:cap-result");
+    const capped = OrchestratorMcpService.capTaskStatusForInline(
+      { ...base, summary: huge, latestTerminalSummary: huge, resultContextTransferId: transferId },
+      ACP_INLINE_CAP_BYTES,
+    );
+    assert.isAtMost(serialized(capped), ACP_INLINE_CAP_BYTES);
+    assert.isNull(capped.latestTerminalSummary);
+    assert.isString(capped.summary);
+    assert.notMatch(capped.summary!, loneSurrogate);
+    assert.isTrue(huge.startsWith(capped.summary!.split("\n[task_status truncated")[0]!));
+    assert.include(capped.summary!, "ec_thread_read on childThreadId thread:cap-child");
+    assert.include(capped.summary!, "resultContextTransferId transfer:cap-result");
+    // Most of the budget carries real output, not just the hint.
+    assert.isAbove(serialized(capped), ACP_INLINE_CAP_BYTES - 64);
+
+    // With no summary, latestTerminalSummary is the field that gets bounded.
+    const terminalOnly = OrchestratorMcpService.capTaskStatusForInline(
+      { ...base, summary: null, latestTerminalSummary: "\u00e9".repeat(20_000) },
+      ACP_INLINE_CAP_BYTES,
+    );
+    assert.isAtMost(serialized(terminalOnly), ACP_INLINE_CAP_BYTES);
+    assert.isNull(terminalOnly.summary);
+    assert.include(terminalOnly.latestTerminalSummary!, "[task_status truncated");
+  });
+
   it.effect(
     "pre-injects AGENTS.md, skills index, and path-filtered lessons into worker and leaf Inspector delegate_task prompts",
     () =>
@@ -2790,6 +2973,122 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.isTrue(isPlannerPrompt(requests[3]!.task));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("scopes pre-injected lessons to the requested delegate_task role", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-delegate-role-lessons-" });
+        yield* fs.writeFileString(path.join(root, "AGENTS.md"), "# Role Lessons Root\n");
+        yield* fs.makeDirectory(path.join(root, ".agents"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(root, ".agents", "lessons.md"),
+          [
+            "## 2026-11-22",
+            "- [coder-scoped] Keep durable queue order when editing.",
+            '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+            "- [reviewer-scoped] Check receipts against the diff.",
+            '  <!-- ec_lesson: {"roles":["reviewer"],"severity":"high"} -->',
+          ].join("\n"),
+        );
+
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        const recordedTasks = yield* Ref.make<ReadonlyArray<unknown>>([]);
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Ref.get(recordedTasks).pipe(
+                Effect.map((tasks) =>
+                  threadId === parentThreadId ? parentProjection(tasks) : childProjection,
+                ),
+              ),
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            dispatch: (command) =>
+              Effect.gen(function* () {
+                yield* Ref.update(dispatched, (prev) => [...prev, command]);
+                if (command.type === "delegated_task.request") {
+                  const current = yield* Ref.get(recordedTasks);
+                  const createdTask = {
+                    id: NodeId.make(`node:role-lessons-${current.length + 1}`),
+                    threadId: parentThreadId,
+                    origin: "app_owned" as const,
+                    childThreadId,
+                    providerInstanceId: codexInstanceId,
+                    driver: "codex",
+                    model: "gpt-5.4",
+                    prompt: command.task,
+                    status: "completed",
+                    result: "ok",
+                  };
+                  yield* Ref.set(recordedTasks, [...current, createdTask]);
+                  return {
+                    sequence: current.length + 1,
+                    storedEvents: [{ event: { type: "subagent.updated", payload: createdTask } }],
+                  } as never;
+                }
+                return { sequence: 99, storedEvents: [] } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            agentRoleAssignments: {
+              reviewer: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            },
+          }),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: "gpt-5.4",
+            }),
+          ]),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: (requestedId) =>
+              Effect.succeed(
+                requestedId === projectId
+                  ? Option.some({
+                      id: projectId,
+                      title: "Role Lessons",
+                      workspaceRoot: root,
+                    } as Project)
+                  : Option.none(),
+              ),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Check the queue receipts.",
+            clientRequestId: "role-lessons-omitted",
+          });
+          yield* service.delegateTask(scope, {
+            role: "review",
+            task: "Check the queue receipts.",
+            clientRequestId: "role-lessons-review",
+          });
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+
+        const prompts = (yield* Ref.get(dispatched)).flatMap((cmd) =>
+          cmd.type === "delegated_task.request" ? [cmd.task] : [],
+        );
+        assert.lengthOf(prompts, 2);
+        assert.include(prompts[0], "[coder-scoped]");
+        assert.include(prompts[0], "[reviewer-scoped]");
+        assert.include(prompts[1], "[reviewer-scoped]");
+        assert.notInclude(prompts[1], "[coder-scoped]");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
@@ -11290,7 +11589,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             hardLimitTriggered: false,
           });
 
-          // 6. Resumed task inherits prior tokenBudget when omitted.
+          // 6. Resumed task keeps the source's original ceiling; the orchestrator
+          // carries the source's cumulative usedTokens (4_200) into the new task.
           const resumedInherited = yield* service.delegateTask(budgetScope, {
             resumeFromTaskId: overrideTask.taskId,
             task: "Resume with inherited budget",
@@ -11299,12 +11599,39 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           });
           assert.deepEqual(resumedInherited.tokenBudget, { soft: 2_000, hard: 6_000 });
 
+          // 7. An explicit tokenBudget on a resume overrides the lineage
+          // ceiling; a different ceiling starts the spend fresh.
+          yield* Ref.update(subagentStateByIdRef, (map) => {
+            const next = new Map(map);
+            const existing = next.get(generalTask.taskId)!;
+            next.set(generalTask.taskId, {
+              ...existing,
+              status: "failed",
+              tokenBudgetState: {
+                usedTokens: 5_000,
+                softWarningIssued: false,
+                hardLimitTriggered: false,
+              },
+            });
+            return next;
+          });
+          const resumedOverride = yield* service.delegateTask(budgetScope, {
+            resumeFromTaskId: generalTask.taskId,
+            task: "Resume with explicit budget",
+            tokenBudget: { soft: 500, hard: 900 },
+            mode: "async",
+            clientRequestId: "budget-resume-6",
+          });
+          assert.deepEqual(resumedOverride.tokenBudget, { soft: 500, hard: 900 });
+
           const commands = yield* Ref.get(dispatchedRef);
           assert.deepEqual(commands[0]?.tokenBudget, { soft: 20_000, hard: 40_000 });
           assert.deepEqual(commands[1]?.tokenBudget, { soft: 15_000, hard: 30_000 });
           assert.deepEqual(commands[2]?.tokenBudget, { soft: 2_000, hard: 6_000 });
           assert.isUndefined(commands[3]?.tokenBudget);
           assert.deepEqual(commands[4]?.tokenBudget, { soft: 2_000, hard: 6_000 });
+          assert.equal(commands[4]?.resumedFromTaskId, overrideTask.taskId);
+          assert.deepEqual(commands[5]?.tokenBudget, { soft: 500, hard: 900 });
         }).pipe(
           Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
         );

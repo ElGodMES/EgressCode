@@ -2139,6 +2139,30 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }
           return state;
         };
+        // Mid-turn cumulative spend: the accumulator already tracks the turn's
+        // thread-wide deltas, so a running provider turn exposes turnTokenUsage
+        // long before the terminal event finalizes it.
+        const liveCodexTurnTokenUsage = (state: CodexTurnTokenUsageState, turnId: string) => {
+          const accumulator = state.byTurnId.get(turnId);
+          if (accumulator === undefined || !accumulator.observed) return undefined;
+          return {
+            usageStatus: "partial" as const,
+            usageScope: "main_agent" as const,
+            inputTokens: accumulator.inputTokens,
+            cachedInputTokens: Math.min(accumulator.inputTokens, accumulator.cachedInputTokens),
+            ...(accumulator.cacheCreationTokens === undefined
+              ? {}
+              : {
+                  cacheCreationTokens: Math.min(
+                    accumulator.inputTokens,
+                    accumulator.cacheCreationTokens,
+                  ),
+                }),
+            outputTokens: accumulator.outputTokens,
+            reasoningTokens: Math.min(accumulator.outputTokens, accumulator.reasoningTokens),
+            hasSubagents: accumulator.hasSubagents,
+          };
+        };
         const beginTurnTokenUsage = (context: ActiveCodexTurnContext) => {
           const nativeThreadId = context.providerThread.nativeThreadRef?.nativeId;
           if (!nativeThreadId) return;
@@ -5020,16 +5044,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         yield* client.handleServerNotification("thread/tokenUsage/updated", (payload) =>
           Effect.gen(function* () {
-            accumulateCodexTurnTokenUsage(
-              usageStateForThread(payload.threadId),
-              payload.turnId,
-              payload.tokenUsage,
-            );
+            const usageState = usageStateForThread(payload.threadId);
+            accumulateCodexTurnTokenUsage(usageState, payload.turnId, payload.tokenUsage);
             const context = yield* awaitActiveTurn(payload.turnId);
             if (context === undefined) {
               return;
             }
             const now = yield* DateTime.now;
+            const turnTokenUsage = liveCodexTurnTokenUsage(usageState, payload.turnId);
             yield* emitProviderEvent({
               type: "provider_turn.updated",
               driver: CODEX_PROVIDER,
@@ -5052,6 +5074,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   payload.tokenUsage,
                   DateTime.formatIso(now),
                 ),
+                ...(turnTokenUsage === undefined ? {} : { turnTokenUsage }),
               },
             });
           }).pipe(Effect.orDie),

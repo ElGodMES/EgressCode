@@ -2372,3 +2372,98 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "caps ec_scratchpad reads for ACP callers to the 10 KiB inline budget with a continuation hint",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-scratchpad-acp-cap-" }),
+          ),
+        );
+        const teamThreadId = ThreadId.make("thread-acp-cap-team");
+        const acpChildId = ThreadId.make("thread-acp-cap-child");
+        const codexChildId = ThreadId.make("thread-codex-cap-child");
+        const subagentShell = (
+          id: ThreadId,
+          providerInstanceId: ProviderInstanceId,
+        ): OrchestrationV2ThreadShell => ({
+          ...liveThreadShell(id),
+          providerInstanceId,
+          modelSelection: { instanceId: providerInstanceId, model: "model-test" },
+          lineage: {
+            rootThreadId: teamThreadId,
+            parentThreadId: teamThreadId,
+            relationshipToParent: "subagent",
+            sideChat: false,
+          },
+        });
+        const makeLayer = makeCallerLayer(
+          {
+            [teamThreadId]: liveThreadShell(teamThreadId),
+            [acpChildId]: subagentShell(acpChildId, ProviderInstanceId.make("antigravity")),
+            [codexChildId]: subagentShell(codexChildId, ProviderInstanceId.make("codex")),
+          },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const note = `${"\u{1F600}".repeat(300)} "quoted"\n${"\u00e9".repeat(300)}`;
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          for (let index = 0; index < 12; index += 1) {
+            yield* lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "append",
+                author: "Coder",
+                heading: `Note ${index}`,
+                note,
+              }),
+            );
+          }
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+
+        const read = (callerId: ThreadId, maxBytes?: number) =>
+          Effect.gen(function* () {
+            const toolkit = yield* ScratchpadToolkit;
+            return (yield* lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "read",
+                ...(maxBytes === undefined ? {} : { maxBytes }),
+              }),
+            ))!;
+          }).pipe(Effect.provide(makeLayer(callerId, true)));
+        const serialized = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+        const loneSurrogate =
+          /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+        // Non-ACP callers keep the uncapped default read.
+        const full = yield* read(codexChildId);
+        expect(full.truncated).toBe(false);
+        expect(full.notes).toContain("### [Coder] Note 0");
+        expect(serialized(full)).toBeGreaterThan(10_240);
+
+        // ACP callers get the newest tail, bounded once serialized, with a narrowing hint.
+        const capped = yield* read(acpChildId);
+        expect(serialized(capped)).toBeLessThanOrEqual(10_240);
+        expect(capped.truncated).toBe(true);
+        expect(capped.notes).toMatch(/^\[Older scratchpad text omitted to fit the 10240-byte/);
+        expect(capped.notes).toContain(
+          'ec_scratchpad(action: "read", author, since, tail, maxBytes)',
+        );
+        expect(capped.notes).not.toMatch(loneSurrogate);
+        const cappedBody = capped.notes!.slice(capped.notes!.indexOf("\n\n") + 2);
+        expect(full.notes!.endsWith(cappedBody)).toBe(true);
+        expect(cappedBody).toContain("### [Coder] Note 11");
+        expect(serialized(capped)).toBeGreaterThan(10_240 - 64);
+
+        // A smaller explicit maxBytes is honored as-is for ACP callers.
+        const small = yield* read(acpChildId, 2_000);
+        expect(Buffer.byteLength(small.notes!, "utf8")).toBeLessThanOrEqual(2_000 + 256);
+        expect(serialized(small)).toBeLessThanOrEqual(10_240);
+        expect(small.notes).not.toMatch(loneSurrogate);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
