@@ -115,6 +115,7 @@ import {
   ACP_EMPTY_OPTION_VALUE,
   ACP_SESSION_MODE_OPTION_ID,
   flattenSelectChoices,
+  isAcpThoughtLevelOption,
 } from "./sessionConfig.ts";
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
@@ -1082,6 +1083,15 @@ export const AcpProviderCapabilitiesV2 = {
   runtimePolicy: {
     enforcement: "client-boundary",
   },
+  adaptiveExecution: {
+    supportsCompaction: false,
+    defaultContextWindowTokens: null,
+    supportsNativeTaskManagement: false,
+    supportsStructuredOutput: false,
+    supportsReasoningEffort: false,
+    supportsCostTelemetry: false,
+    maxConcurrentSubagents: 0,
+  },
 } satisfies OrchestrationV2ProviderCapabilities;
 
 const STEER_DELIVERY_BOUND = "2 seconds";
@@ -1132,6 +1142,10 @@ function negotiatedCapabilities(
   started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
   modelOptionArrivesLate: boolean,
   forksFromTurn: boolean,
+  adaptiveOverrides?: {
+    readonly supportsCompaction?: boolean;
+    readonly defaultContextWindowTokens?: number;
+  },
 ): OrchestrationV2ProviderCapabilities {
   const agent = started.initializeResult.agentCapabilities ?? {};
   const session = agent.sessionCapabilities;
@@ -1142,6 +1156,9 @@ function negotiatedCapabilities(
     setup.models != null;
   const canLoad = agent.loadSession === true;
   const canFork = session?.fork != null;
+  const supportsReasoningEffort =
+    base.adaptiveExecution.supportsReasoningEffort ||
+    (setup.configOptions ?? []).some(isAcpThoughtLevelOption);
   return {
     ...base,
     sessions: {
@@ -1161,6 +1178,15 @@ function negotiatedCapabilities(
     checkpointing: {
       ...base.checkpointing,
       providerCanReadConversationSnapshot: canLoad,
+    },
+    adaptiveExecution: {
+      ...base.adaptiveExecution,
+      supportsCompaction:
+        adaptiveOverrides?.supportsCompaction ?? base.adaptiveExecution.supportsCompaction,
+      defaultContextWindowTokens:
+        adaptiveOverrides?.defaultContextWindowTokens ??
+        base.adaptiveExecution.defaultContextWindowTokens,
+      supportsReasoningEffort,
     },
   };
 }
@@ -2211,13 +2237,39 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
     flavor.enablePostSettleContinuation === true && continuationRequests !== undefined;
 
   const readCapabilities = Effect.gen(function* () {
-    if (flavor.supportsNativeGoals === undefined) return flavor.capabilities;
+    const supportsNativeGoals =
+      flavor.supportsNativeGoals === undefined ? undefined : yield* flavor.supportsNativeGoals;
+    const supportsCompaction =
+      flavor.supportsCompaction ?? flavor.capabilities.adaptiveExecution.supportsCompaction;
+    const supportsNativeTaskManagement =
+      flavor.capabilities.adaptiveExecution.supportsNativeTaskManagement ||
+      supportsNativeGoals === true;
+    const adaptiveUnchanged =
+      supportsCompaction === flavor.capabilities.adaptiveExecution.supportsCompaction &&
+      supportsNativeTaskManagement ===
+        flavor.capabilities.adaptiveExecution.supportsNativeTaskManagement;
+    if (supportsNativeGoals === undefined && adaptiveUnchanged) {
+      return flavor.capabilities;
+    }
     return {
       ...flavor.capabilities,
-      turns: {
-        ...flavor.capabilities.turns,
-        supportsNativeGoals: yield* flavor.supportsNativeGoals,
-      },
+      ...(supportsNativeGoals === undefined
+        ? {}
+        : {
+            turns: {
+              ...flavor.capabilities.turns,
+              supportsNativeGoals,
+            },
+          }),
+      ...(adaptiveUnchanged
+        ? {}
+        : {
+            adaptiveExecution: {
+              ...flavor.capabilities.adaptiveExecution,
+              supportsCompaction,
+              supportsNativeTaskManagement,
+            },
+          }),
     };
   });
 
@@ -8188,11 +8240,38 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         yield* recordMcpFingerprint(started, initialMcpContext);
         rememberTerminalEnvironment(started.sessionId, initialMcpContext);
         yield* runtime.drainEvents;
+        const advertisedForSession = (yield* Ref.get(advertisedCommandNames)).get(
+          started.sessionId,
+        );
+        const negotiatedSupportsCompaction =
+          flavor.compactSession !== undefined
+            ? flavor.compactSession.supported(started.initializeResult)
+            : flavor.compactViaAdvertisedCommand === true && advertisedForSession !== undefined
+              ? advertisedForSession.has("compact")
+              : flavor.supportsCompaction;
+        const rawNegotiatedContextWindow = flavor.getModelContextWindow?.(
+          input.modelSelection,
+          started,
+        );
+        const negotiatedContextWindow =
+          rawNegotiatedContextWindow !== undefined &&
+          Number.isSafeInteger(rawNegotiatedContextWindow) &&
+          rawNegotiatedContextWindow > 0
+            ? rawNegotiatedContextWindow
+            : undefined;
         const capabilities = negotiatedCapabilities(
           yield* readCapabilities,
           started,
           flavor.modelOptionArrivesLate === true,
           flavor.forkFromTurn?.supported(started.initializeResult) === true,
+          {
+            ...(negotiatedSupportsCompaction === undefined
+              ? {}
+              : { supportsCompaction: negotiatedSupportsCompaction }),
+            ...(negotiatedContextWindow === undefined
+              ? {}
+              : { defaultContextWindowTokens: negotiatedContextWindow }),
+          },
         );
         const canLoadSession = started.initializeResult.agentCapabilities?.loadSession === true;
         const canResumeSession =

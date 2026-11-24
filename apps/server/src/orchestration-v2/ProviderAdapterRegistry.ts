@@ -11,6 +11,13 @@ import * as Scope from "effect/Scope";
 
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { ProviderAdapterDriverCreateError } from "@egresscode/provider-core/server/adapterDriver";
+import {
+  resolveValidatedProviderCapabilities,
+  type ResolveValidatedProviderCapabilitiesInput,
+  type RuntimeCapabilityConstraints,
+  type RuntimeModelCapabilityMetadata,
+  type ValidatedProviderCapabilitiesResult,
+} from "@egresscode/provider-core/server/capabilityDiscovery";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 
 const isProviderSetupError = Schema.is(ProviderSetupError);
@@ -38,6 +45,15 @@ export const ProviderAdapterRegistryV2Error = Schema.Union([
 ]);
 export type ProviderAdapterRegistryV2Error = typeof ProviderAdapterRegistryV2Error.Type;
 
+export interface ProviderAdapterValidatedCapabilitiesOptions {
+  readonly modelSlug?: string | undefined;
+  readonly cwd?: string | undefined;
+  readonly model?: ResolveValidatedProviderCapabilitiesInput["model"];
+  readonly modelMetadata?: RuntimeModelCapabilityMetadata | undefined;
+  readonly constraints?: RuntimeCapabilityConstraints | undefined;
+  readonly staticCapabilities?: OrchestrationV2ProviderCapabilities | undefined;
+}
+
 export interface ProviderAdapterRegistryV2Shape {
   readonly get: (
     instanceId: ProviderInstanceId,
@@ -52,6 +68,10 @@ export interface ProviderAdapterRegistryV2Shape {
     },
     ProviderAdapterRegistryV2Error
   >;
+  readonly getValidatedCapabilities?: (
+    instanceId: ProviderInstanceId,
+    options?: ProviderAdapterValidatedCapabilitiesOptions,
+  ) => Effect.Effect<ValidatedProviderCapabilitiesResult, ProviderAdapterRegistryV2Error>;
 }
 
 export class ProviderAdapterRegistryV2 extends Context.Service<
@@ -150,6 +170,73 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
           capabilities,
         };
       }),
+      getValidatedCapabilities: Effect.fn("ProviderAdapterRegistry.getValidatedCapabilities")(
+        function* (instanceId, options) {
+          const instance = yield* instances.getInstance(instanceId);
+          if (instance === undefined) {
+            return yield* new ProviderAdapterRegistryLookupError({ instanceId });
+          }
+          const staticCapabilities =
+            options?.staticCapabilities ??
+            (yield* instance.orchestrationAdapter
+              .getCapabilities()
+              .pipe(
+                Effect.mapError(
+                  (cause) => new ProviderAdapterRegistryMetadataError({ instanceId, cause }),
+                ),
+              ));
+          const snapshot = yield* instance.snapshot.getSnapshot;
+          const awaitingFirstCheck =
+            instance.snapshot.isAwaitingFirstCheck === undefined
+              ? false
+              : yield* instance.snapshot.isAwaitingFirstCheck;
+          const workspaceSnapshot =
+            options?.cwd === undefined
+              ? undefined
+              : snapshot.workspaceSnapshots?.find((entry) => entry.cwd === options.cwd);
+          const models = workspaceSnapshot?.models ?? snapshot.models;
+          const modelSlug = options?.modelSlug;
+          const matchedModel =
+            options?.model !== undefined
+              ? options.model
+              : modelSlug === undefined
+                ? undefined
+                : models.find(
+                    (candidate) =>
+                      candidate.slug === modelSlug || candidate.aliases?.includes(modelSlug) === true,
+                  );
+          const optionDescriptors =
+            options?.modelMetadata?.optionDescriptors ??
+            matchedModel?.capabilities?.optionDescriptors ??
+            workspaceSnapshot?.optionDescriptors;
+          const modelMetadata: RuntimeModelCapabilityMetadata | undefined =
+            options?.modelMetadata === undefined && optionDescriptors === undefined
+              ? undefined
+              : {
+                  ...(modelSlug === undefined ? {} : { modelSlug }),
+                  ...options?.modelMetadata,
+                  ...(optionDescriptors === undefined ? {} : { optionDescriptors }),
+                };
+          const snapshotConstraints: RuntimeCapabilityConstraints | undefined = awaitingFirstCheck
+            ? undefined
+            : {
+                cliAvailable: snapshot.installed,
+                authStatus: snapshot.auth.status,
+              };
+          const constraints: RuntimeCapabilityConstraints | undefined =
+            snapshotConstraints === undefined
+              ? options?.constraints
+              : options?.constraints === undefined
+                ? snapshotConstraints
+                : { ...snapshotConstraints, ...options.constraints };
+          return resolveValidatedProviderCapabilities({
+            staticCapabilities,
+            ...(matchedModel === undefined ? {} : { model: matchedModel }),
+            ...(modelMetadata === undefined ? {} : { modelMetadata }),
+            ...(constraints === undefined ? {} : { constraints }),
+          });
+        },
+      ),
     });
   }),
 );
@@ -166,6 +253,31 @@ function makeRegistry(
       return adapter;
     }),
     list: () => Effect.succeed(adapters.map((adapter) => adapter.instanceId)),
+    getValidatedCapabilities: Effect.fn("ProviderAdapterRegistry.getValidatedCapabilities")(
+      function* (instanceId, options) {
+        const adapter = adapters.find((candidate) => candidate.instanceId === instanceId);
+        if (!adapter) {
+          return yield* new ProviderAdapterRegistryLookupError({ instanceId });
+        }
+        const staticCapabilities =
+          options?.staticCapabilities ??
+          (yield* adapter
+            .getCapabilities()
+            .pipe(
+              Effect.mapError(
+                (cause) => new ProviderAdapterRegistryMetadataError({ instanceId, cause }),
+              ),
+            ));
+        return resolveValidatedProviderCapabilities({
+          staticCapabilities,
+          ...(options?.model === undefined ? {} : { model: options.model }),
+          ...(options?.modelMetadata === undefined
+            ? {}
+            : { modelMetadata: options.modelMetadata }),
+          ...(options?.constraints === undefined ? {} : { constraints: options.constraints }),
+        });
+      },
+    ),
   };
 }
 

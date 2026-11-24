@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./adaptiveRouter": {
+      "types": "./src/adaptiveRouter.ts",
+      "import": "./src/adaptiveRouter.ts"
+    },
     "./client": {
       "types": "./src/client.ts",
       "import": "./src/client.ts"
@@ -22,6 +26,10 @@
     "./server/auth": {
       "types": "./src/server/auth.ts",
       "import": "./src/server/auth.ts"
+    },
+    "./server/capabilityDiscovery": {
+      "types": "./src/server/capabilityDiscovery.ts",
+      "import": "./src/server/capabilityDiscovery.ts"
     },
     "./server/collectStreamText": {
       "types": "./src/server/collectStreamText.ts",

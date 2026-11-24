@@ -197,6 +197,15 @@ const MuseProviderCapabilitiesV2 = {
     nativeItemIds: "strong",
     nativeRequestIds: "strong",
   },
+  adaptiveExecution: {
+    supportsCompaction: true,
+    defaultContextWindowTokens: null,
+    supportsNativeTaskManagement: true,
+    supportsStructuredOutput: false,
+    supportsReasoningEffort: true,
+    supportsCostTelemetry: true,
+    maxConcurrentSubagents: 4,
+  },
 } satisfies OrchestrationV2ProviderCapabilities;
 
 export interface MuseAdapterV2Options {

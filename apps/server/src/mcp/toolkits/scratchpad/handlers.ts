@@ -173,13 +173,37 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
   input: Tool.Parameters<typeof ScratchpadToolkit.tools.ec_scratchpad>,
 ) {
   const scope = yield* resolveCallerTeamScope();
+  const rootsContext =
+    input.root !== undefined ? yield* resolveOptionalWorkspaceRootsContext() : undefined;
+  const canonicalRoot =
+    input.root !== undefined
+      ? yield* canonicalizeChecklistRootInput(input.root, rootsContext)
+      : undefined;
+
   if (input.action === "read") {
+    const hasStructuredRead =
+      input.query !== undefined ||
+      (input.files !== undefined && input.files.length > 0) ||
+      input.root !== undefined ||
+      input.scope !== undefined ||
+      input.kind !== undefined ||
+      input.verifiedOnly !== undefined ||
+      input.includeStale !== undefined ||
+      input.excludeHypotheses !== undefined;
     const result = yield* readTeamScratchpadNotes(scope, {
       limit: input.limit,
       tail: input.tail,
       since: input.since,
       author: input.author,
       maxBytes: input.maxBytes,
+      query: input.query,
+      files: input.files,
+      root: canonicalRoot,
+      scope: input.scope,
+      kind: input.kind,
+      verifiedOnly: input.verifiedOnly,
+      includeStale: input.includeStale,
+      excludeHypotheses: input.excludeHypotheses,
     });
     const response = {
       byteLength: result.byteLength,
@@ -187,6 +211,7 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       exists: result.exists,
       notes: result.notes,
       truncated: result.truncated,
+      ...(hasStructuredRead && result.entries !== undefined ? { entries: result.entries } : {}),
     };
     const inlineCapBytes = yield* resolveCallerInlineCapBytes();
     return inlineCapBytes === undefined
@@ -195,16 +220,46 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
   }
 
   yield* requireMutatingScratchpadCaller();
+  const hasStructuredWrite =
+    input.id !== undefined ||
+    input.kind !== undefined ||
+    input.scope !== undefined ||
+    input.verified !== undefined ||
+    input.confidence !== undefined ||
+    input.root !== undefined ||
+    (input.files !== undefined && input.files.length > 0) ||
+    (input.tags !== undefined && input.tags.length > 0) ||
+    input.supersedesId !== undefined ||
+    input.ttlMinutes !== undefined ||
+    input.expiresAt !== undefined;
   const result = yield* mutateTeamScratchpad(scope, {
     action: input.action,
     note: input.note,
     author: input.author,
     heading: input.heading,
     expectedRevision: input.expectedRevision,
+    id: input.id,
+    kind: input.kind,
+    scope: input.scope,
+    verified: input.verified,
+    confidence: input.confidence,
+    root: canonicalRoot,
+    files: input.files,
+    tags: input.tags,
+    supersedesId: input.supersedesId,
+    ttlMinutes: input.ttlMinutes,
+    expiresAt: input.expiresAt,
   });
   return {
     byteLength: result.byteLength,
     revision: result.revision,
+    ...(hasStructuredWrite || result.deduplicated === true
+      ? {
+          ...(result.entryId !== undefined ? { entryId: result.entryId } : {}),
+          ...(result.deduplicated !== undefined ? { deduplicated: result.deduplicated } : {}),
+          ...(result.version !== undefined ? { version: result.version } : {}),
+        }
+      : {}),
   };
 });
 

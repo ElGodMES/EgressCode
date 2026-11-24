@@ -1,9 +1,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  AdaptiveExecutionDecision,
   CompletionReceiptSummary,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ExecutionModeTransition,
+  ExecutionTelemetrySnapshot,
   NodeId,
   type Project,
   ProjectId,
@@ -12,12 +15,15 @@ import {
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "./config.ts";
 import * as McpInvocationContext from "./mcp/McpInvocationContext.ts";
@@ -33,7 +39,13 @@ import {
   listTeamCompletionReceipts,
   listTeamReservations,
   mutateTeamChecklist,
+  mutateTeamScratchpad,
+  queryScratchpadRelevant,
   readTeamChecklist,
+  readTeamScratchpad,
+  readTeamScratchpadNotes,
+  reassignChecklistItem,
+  recordAdaptiveStateToScratchpadStore,
   recordTeamCompletionReceipt,
   releaseTeamReservation,
   reserveTeamFiles,
@@ -278,6 +290,546 @@ it.effect(
         }).pipe(Effect.provide(layer));
 
         expect(result.items[0]?.root).toBe(realCanonicalRoot);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const decodeAdaptiveDecision = Schema.decodeSync(AdaptiveExecutionDecision);
+const decodeModeTransition = Schema.decodeSync(ExecutionModeTransition);
+const decodeTelemetry = Schema.decodeSync(ExecutionTelemetrySnapshot);
+
+it.effect(
+  "enforces scratchpad CoT hygiene, dedup, supersession, TTL expiry, file staleness, multi-root isolation, and relevance ranking",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-store-intelligent-" });
+        const rootA = path.join(tempDir, "repo-a");
+        const rootB = path.join(tempDir, "repo-b");
+        yield* fs.makeDirectory(path.join(rootA, "src"), { recursive: true });
+        yield* fs.makeDirectory(path.join(rootB, "src"), { recursive: true });
+        const authFileA = path.join(rootA, "src", "auth.ts");
+        yield* fs.writeFileString(authFileA, "export const v = 1;\n");
+
+        const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+
+        // 1. CoT stripping removes <thinking> and <thought> blocks and rejects empty-after-strip notes.
+        const emptyCot = yield* Effect.exit(
+          mutateTeamScratchpad(scope, {
+            action: "append",
+            author: "Coder",
+            note: "<thinking>private chain of thought only</thinking>",
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(emptyCot)).toBe(true);
+
+        const fact1 = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Inspector",
+          heading: "Auth token check",
+          note: "<thinking>internal scratch</thinking>Auth token expiry is validated in src/auth.ts.<thought>more internal</thought>",
+          kind: "verified_fact",
+          scope: "project",
+          root: rootA,
+          files: ["src/auth.ts"],
+          tags: ["auth", "security"],
+        }).pipe(Effect.provide(configLayer));
+        expect(fact1.deduplicated).toBe(false);
+        expect(fact1.version).toBe(1);
+        expect(fact1.metadata?.verified).toBe(true);
+        expect(fact1.metadata?.fileHashes?.["src/auth.ts"]).toMatch(/^[0-9a-f]{64}$/);
+
+        const rawAfterFact1 = yield* fs.readFileString(scope.scratchpadPath);
+        expect(rawAfterFact1).not.toContain("internal scratch");
+        expect(rawAfterFact1).not.toContain("<thinking>");
+        expect(rawAfterFact1).not.toContain("<thought>");
+        expect(rawAfterFact1).toContain("Auth token expiry is validated in src/auth.ts.");
+
+        // 2. SHA-256 content dedup within same scope+root merges tags and increments version without growing file.
+        const deduped = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Coder",
+          heading: "Auth token check",
+          note: "  Auth   token expiry is validated in src/auth.ts. ",
+          kind: "verified_fact",
+          scope: "project",
+          root: rootA,
+          files: ["src/auth.ts"],
+          tags: ["jwt"],
+        }).pipe(Effect.provide(configLayer));
+        expect(deduped.deduplicated).toBe(true);
+        expect(deduped.entryId).toBe(fact1.entryId);
+        expect(deduped.version).toBe(2);
+        expect(deduped.metadata?.tags).toEqual(["auth", "security", "jwt"]);
+        expect(deduped.byteLength).toBe(fact1.byteLength);
+
+        // 3. Hypothesis defaults to verified: false, and multi-root isolates rootB from rootA while sharing workspace scope.
+        const hypothesisA = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Coder",
+          heading: "Auth cache hunch",
+          note: "Maybe auth token caching drops refresh claims.",
+          kind: "hypothesis",
+          scope: "project",
+          root: rootA,
+          files: ["src/auth.ts"],
+          confidence: 0.4,
+        }).pipe(Effect.provide(configLayer));
+        expect(hypothesisA.metadata?.verified).toBe(false);
+
+        const rootBFact = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Inspector",
+          heading: "Billing root fact",
+          note: "Auth token proxy in repo-b uses separate signing key.",
+          kind: "verified_fact",
+          scope: "project",
+          root: rootB,
+          files: ["src/billing.ts"],
+        }).pipe(Effect.provide(configLayer));
+        expect(rootBFact.deduplicated).toBe(false);
+
+        const workspaceConstraint = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Planner",
+          heading: "Global constraint",
+          note: "Never disable auth token signature verification across any root.",
+          kind: "constraint",
+          scope: "workspace",
+          verified: true,
+        }).pipe(Effect.provide(configLayer));
+        expect(workspaceConstraint.metadata?.verified).toBe(true);
+
+        // 4. Relevance-ranked retrieval isolates rootA + workspace (excludes rootB) and ranks verified_fact above hypothesis.
+        const relevantA = yield* queryScratchpadRelevant(scope, {
+          query: "auth token",
+          files: ["src/auth.ts"],
+          root: rootA,
+        }).pipe(Effect.provide(configLayer));
+        const returnedIds = relevantA.entries.map((entry) => entry.metadata?.id);
+        expect(returnedIds).toContain(fact1.entryId);
+        expect(returnedIds).toContain(workspaceConstraint.entryId);
+        expect(returnedIds).not.toContain(rootBFact.entryId);
+        expect(returnedIds.indexOf(fact1.entryId)).toBeLessThan(
+          returnedIds.indexOf(hypothesisA.entryId),
+        );
+
+        const verifiedOnlyA = yield* readTeamScratchpadNotes(scope, {
+          root: rootA,
+          verifiedOnly: true,
+          excludeHypotheses: true,
+        }).pipe(Effect.provide(configLayer));
+        expect(verifiedOnlyA.entries?.map((e) => e.metadata?.id)).not.toContain(
+          hypothesisA.entryId,
+        );
+        expect(verifiedOnlyA.entries?.map((e) => e.metadata?.id)).toContain(fact1.entryId);
+
+        // 5. Supersession marks prior entry stale and increments version.
+        const superseding = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Reviewer",
+          heading: "Auth cache confirmed",
+          note: "Confirmed auth token cache preserves refresh claims.",
+          kind: "verified_fact",
+          scope: "project",
+          root: rootA,
+          supersedesId: hypothesisA.entryId,
+        }).pipe(Effect.provide(configLayer));
+        expect(superseding.version).toBe(2);
+
+        const withoutStale = yield* readTeamScratchpadNotes(scope, { root: rootA }).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(withoutStale.entries?.map((e) => e.metadata?.id)).not.toContain(hypothesisA.entryId);
+        expect(withoutStale.entries?.map((e) => e.metadata?.id)).toContain(superseding.entryId);
+
+        const withStale = yield* readTeamScratchpadNotes(scope, {
+          root: rootA,
+          includeStale: true,
+        }).pipe(Effect.provide(configLayer));
+        const supersededEntry = withStale.entries?.find(
+          (e) => e.metadata?.id === hypothesisA.entryId,
+        );
+        expect(supersededEntry?.metadata?.stale).toBe(true);
+        expect(supersededEntry?.metadata?.staleReason).toContain(superseding.entryId!);
+
+        // 6. TTL expiry excludes entries once TestClock advances past expiresAt.
+        const ephemeral = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Coder",
+          heading: "Transient build lock",
+          note: "Temporary build lock in progress.",
+          kind: "note",
+          scope: "project",
+          root: rootA,
+          ttlMinutes: 5,
+        }).pipe(Effect.provide(configLayer));
+        const beforeExpiry = yield* readTeamScratchpadNotes(scope, { root: rootA }).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(beforeExpiry.entries?.map((e) => e.metadata?.id)).toContain(ephemeral.entryId);
+
+        yield* TestClock.adjust(Duration.minutes(6));
+        const afterExpiry = yield* readTeamScratchpadNotes(scope, {
+          root: rootA,
+          includeStale: true,
+        }).pipe(Effect.provide(configLayer));
+        expect(afterExpiry.entries?.map((e) => e.metadata?.id)).not.toContain(ephemeral.entryId);
+
+        // 7. Modifying a referenced file marks the entry stale automatically on read.
+        yield* fs.writeFileString(authFileA, "export const v = 2;\n");
+        const afterEdit = yield* readTeamScratchpadNotes(scope, { root: rootA }).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(afterEdit.entries?.map((e) => e.metadata?.id)).not.toContain(fact1.entryId);
+
+        const afterEditWithStale = yield* readTeamScratchpadNotes(scope, {
+          root: rootA,
+          includeStale: true,
+        }).pipe(Effect.provide(configLayer));
+        const staleFact = afterEditWithStale.entries?.find((e) => e.metadata?.id === fact1.entryId);
+        expect(staleFact?.metadata?.stale).toBe(true);
+        expect(staleFact?.metadata?.staleReason).toContain("src/auth.ts");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "persists adaptive execution state and projects it onto readTeamScratchpad",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-store-adaptive-" });
+        const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+        const parentShell = liveThreadShell(teamThreadId);
+        const envLayer = Layer.mergeAll(
+          configLayer,
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: ((id: ThreadId) =>
+              Effect.succeed(id === teamThreadId ? parentShell : null)) as never,
+          }),
+        ).pipe(Layer.provideMerge(NodeServices.layer));
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(envLayer));
+        const decision = decodeAdaptiveDecision({
+          requestedMode: "auto",
+          resolvedMode: "hybrid",
+          rationaleSummary: "Moderate multi-file task routed to hybrid mode.",
+          reasonCodes: ["multi_file_edit", "needs_verification"],
+          activatedCapabilities: ["scratchpad", "checklist", "reservations"],
+          maxParallelAgents: 2,
+          usageSaverMode: "balanced",
+          decidedAt: "2026-01-01T00:00:00.000Z",
+        });
+        const transition = decodeModeTransition({
+          fromMode: "augmented",
+          toMode: "hybrid",
+          direction: "escalate",
+          rationaleSummary: "Escalated after discovering cross-package edits.",
+          reasonCodes: ["cross_package_impact"],
+          activatedCapabilities: ["team", "reservations"],
+          releasedRoles: [],
+          transitionedAt: "2026-01-01T00:01:00.000Z",
+        });
+        const telemetry = decodeTelemetry({
+          inputTokens: 1200,
+          cachedInputTokens: 400,
+          outputTokens: 350,
+          reasoningTokens: 100,
+          contextInjectionBytes: 2048,
+          mcpToolCallCount: 4,
+          agentCommunicationBytes: 512,
+          repeatedFileReadCount: 0,
+          deduplicatedReadCount: 1,
+          durationMs: 4500,
+          verificationPassCount: 1,
+          verificationFailCount: 0,
+          recoveryCount: 0,
+          estimatedCostUsd: 0.02,
+          directTokens: 1400,
+          coordinationOverheadTokens: 150,
+        });
+
+        yield* recordAdaptiveStateToScratchpadStore(scope, {
+          adaptiveDecision: decision,
+          modeTransition: transition,
+          telemetry,
+          checkpoint: {
+            note: "Escalated to hybrid after verifying contract types.",
+          },
+        }).pipe(Effect.provide(envLayer));
+
+        const projected = yield* readTeamScratchpad(teamThreadId).pipe(Effect.provide(envLayer));
+        expect(projected.exists).toBe(true);
+        expect(projected.adaptiveDecision).toEqual(decision);
+        expect(projected.modeTransitions).toEqual([transition]);
+        expect(projected.telemetry).toEqual(telemetry);
+        expect(projected.entries?.some((entry) => entry.metadata?.kind === "checkpoint")).toBe(
+          true,
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "enforces checklist DAG cycles, dependency readiness, child gates, evidence gates with receipt auto-linking, and reassignment recovery",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-store-checklist-" });
+        const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+
+        // 1. Rejects dependsOn cycle and combined dependsOn + parentId cycle.
+        const dependsCycle = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "set",
+            items: [
+              { id: "a", text: "Task A", dependsOn: ["b"] },
+              { id: "b", text: "Task B", dependsOn: ["a"] },
+            ],
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(dependsCycle)).toBe(true);
+
+        const parentCycle = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "set",
+            items: [
+              { id: "p", text: "Parent" },
+              { id: "c", text: "Child", parentId: "p", dependsOn: ["p"] },
+            ],
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(parentCycle)).toBe(true);
+
+        // 2. Creates parent + child + dependent task with extended metadata.
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            { id: "parent-1", text: "Deliver auth feature", status: "in_progress", owner: "Coder" },
+            {
+              id: "child-1",
+              text: "Implement token check",
+              parentId: "parent-1",
+              discoveredFromId: "parent-1",
+              status: "pending",
+              owner: "Coder",
+            },
+            {
+              id: "dep-1",
+              text: "Integration review",
+              dependsOn: ["child-1"],
+              status: "pending",
+              owner: "Reviewer",
+            },
+          ],
+        }).pipe(Effect.provide(configLayer));
+
+        // 3. Dependency readiness gate blocks starting dep-1 before child-1 completes.
+        const prematureStart = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "update_item",
+            id: "dep-1",
+            status: "in_progress",
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(prematureStart)).toBe(true);
+
+        // 4. Parent child-subtask gate blocks completing parent-1 while child-1 is still pending.
+        const prematureParentComplete = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "update_item",
+            id: "parent-1",
+            status: "completed",
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(prematureParentComplete)).toBe(true);
+
+        // 5. Blocked & failed statuses persist reasons, and reassignChecklistItem resets to pending while preserving audit history.
+        yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "child-1",
+          status: "failed",
+          failureReason: "Unit test timed out on first worker",
+          verificationEvidence: [
+            {
+              kind: "test",
+              passed: false,
+              summary: "auth.test.ts failed with timeout",
+              recordedAt: "2026-01-01T00:00:00.000Z",
+            },
+          ],
+        }).pipe(Effect.provide(configLayer));
+
+        const failedRead = yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer));
+        const failedChild = failedRead.items.find((item) => item.id === "child-1");
+        expect(failedChild?.status).toBe("failed");
+        expect(failedChild?.failureReason).toBe("Unit test timed out on first worker");
+        expect(failedChild?.verificationEvidence).toHaveLength(1);
+
+        const reassigned = yield* reassignChecklistItem(scope, {
+          id: "child-1",
+          owner: "Coder-2",
+        }).pipe(Effect.provide(configLayer));
+        const reassignedChild = reassigned.items.find((item) => item.id === "child-1");
+        expect(reassignedChild?.status).toBe("pending");
+        expect(reassignedChild?.owner).toBe("Coder-2");
+        expect(reassignedChild?.failureReason).toBe("Unit test timed out on first worker");
+        expect(reassignedChild?.verificationEvidence).toHaveLength(1);
+
+        // 6. Evidence gate rejects completion without passing evidence, then accepts auto-linked CompletionReceipt!
+        const missingEvidence = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "update_item",
+            id: "child-1",
+            status: "completed",
+            enforceEvidenceGate: true,
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(missingEvidence)).toBe(true);
+
+        yield* recordTeamCompletionReceipt(
+          scope,
+          decodeCompletionReceiptSummary({
+            id: TrimmedNonEmptyString.make("rcpt-child-1"),
+            taskId: NodeId.make("node:task-child-1"),
+            childThreadId: ownerA,
+            checklistItemId: "child-1",
+            ownerRole: "coder",
+            baseSha: null,
+            headSha: null,
+            root: TrimmedNonEmptyString.make(tempDir),
+            files: [TrimmedNonEmptyString.make("src/auth.ts")],
+            additions: 12,
+            deletions: 2,
+            status: "passed",
+            checks: [
+              {
+                source: "test",
+                exitCode: 0,
+                errorCount: 0,
+                warningCount: 0,
+                summary: "1 passed",
+              },
+            ],
+            completedAt: "2026-01-01T00:05:00.000Z",
+          }),
+        ).pipe(Effect.provide(configLayer));
+
+        const completedChild = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "child-1",
+          status: "completed",
+          enforceEvidenceGate: true,
+        }).pipe(Effect.provide(configLayer));
+        const childDone = completedChild.items.find((item) => item.id === "child-1");
+        expect(childDone?.status).toBe("completed");
+        expect(
+          childDone?.verificationEvidence?.some(
+            (ev) => ev.kind === "completion_receipt" && ev.passed && ev.receiptId === "rcpt-child-1",
+          ),
+        ).toBe(true);
+
+        // 7. Now dep-1 can start and parent-1 can complete!
+        const depStarted = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "dep-1",
+          status: "in_progress",
+        }).pipe(Effect.provide(configLayer));
+        expect(depStarted.items.find((item) => item.id === "dep-1")?.status).toBe("in_progress");
+
+        const parentDone = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "parent-1",
+          status: "completed",
+          enforceEvidenceGate: true,
+          verificationEvidence: [
+            {
+              kind: "test",
+              passed: true,
+              summary: "All auth suite tests passed",
+              recordedAt: "2026-01-01T00:06:00.000Z",
+            },
+          ],
+        }).pipe(Effect.provide(configLayer));
+        expect(parentDone.items.find((item) => item.id === "parent-1")?.status).toBe("completed");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "enforces file reservation conflicts in enforce mode without mutating disk until released or expired",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-store-enforce-" });
+        const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+
+        // Owner A holds an enforced reservation.
+        const resA = yield* reserveTeamFiles(scope, {
+          ownerThreadId: ownerA,
+          ownerLabel: "Coder A",
+          root: "/workspace/repo",
+          files: ["apps/server/src/auth.ts"],
+          mode: "enforce",
+          ttlMinutes: 10,
+        }).pipe(Effect.provide(configLayer));
+        expect(resA.reservation.mode).toBe("block");
+
+        // Owner B attempting overlapping reservation (even in warn mode) is rejected with structured reservation_conflict.
+        const rejectedB = yield* Effect.exit(
+          reserveTeamFiles(scope, {
+            ownerThreadId: ownerB,
+            ownerLabel: "Coder B",
+            root: "/workspace/repo",
+            files: ["apps/server/src/auth.ts"],
+            mode: "warn",
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(rejectedB)).toBe(true);
+        if (Exit.isFailure(rejectedB)) {
+          const rendered = String(rejectedB.cause);
+          expect(rendered).toContain("reservation_conflict");
+          expect(rendered).toContain(resA.reservation.id);
+        }
+
+        // Disk still contains only Owner A's reservation.
+        const activeAfterReject = yield* listTeamReservations(scope).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(activeAfterReject).toHaveLength(1);
+        expect(activeAfterReject[0]?.ownerThreadId).toBe(ownerA);
+
+        // Ignoring Owner A in ignoreOwnerThreadIds permits Owner B (e.g. parent ignoring child or archived owner).
+        const allowedIgnored = yield* reserveTeamFiles(scope, {
+          ownerThreadId: ownerB,
+          ownerLabel: "Coder B",
+          root: "/workspace/repo",
+          files: ["apps/server/src/other.ts"],
+          conflictMode: "enforce",
+          ignoreOwnerThreadIds: new Set([ownerA]),
+        }).pipe(Effect.provide(configLayer));
+        expect(allowedIgnored.reservation.ownerThreadId).toBe(ownerB);
+
+        // Once Owner A's reservation expires via TestClock, Owner B can reserve auth.ts cleanly.
+        yield* TestClock.adjust(Duration.minutes(11));
+        const resBAfterExpiry = yield* reserveTeamFiles(scope, {
+          ownerThreadId: ownerB,
+          ownerLabel: "Coder B",
+          root: "/workspace/repo",
+          files: ["apps/server/src/auth.ts"],
+          conflictMode: "enforce",
+        }).pipe(Effect.provide(configLayer));
+        expect(resBAfterExpiry.reservation.ownerThreadId).toBe(ownerB);
+        expect(resBAfterExpiry.overlaps).toEqual([]);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

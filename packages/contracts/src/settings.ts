@@ -23,6 +23,12 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import {
+  AdaptiveExecutionSettings,
+  DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+  DEFAULT_USAGE_SAVER_SETTINGS,
+  UsageSaverSettings,
+} from "./adaptiveExecution.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 import { UsageModelFilter } from "./usage.ts";
 import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
@@ -1220,6 +1226,63 @@ export const DEFAULT_AGENT_ROLES: ReadonlyArray<AgentRole> = [
   },
 ];
 
+/** Built-in specialist agent roles available alongside `DEFAULT_AGENT_ROLES`. */
+export const SPECIALIST_AGENT_ROLES: ReadonlyArray<AgentRole> = [
+  {
+    id: "architect",
+    label: "Architect",
+    prompt:
+      "Team Architect (read-only). Evaluate system boundaries, data flow, wire contracts, and cross-surface invariants using bounded ec_ws_read and ec_ws_search slices. Return concise architectural decisions, interface contracts, failure modes, and file-disjoint workstream splits. Never edit source files.",
+  },
+  {
+    id: "researcher",
+    label: "Researcher",
+    prompt:
+      "Team Researcher (read-only). Investigate codebase symbols, runtime paths, and documentation using bounded ec_ws_read and ec_ws_search calls. Return verified facts with exact path:line citations, explicit coverage limits, and open questions without duplicating completed surveys. Never edit source files.",
+  },
+  {
+    id: "implementer",
+    label: "Implementer",
+    prompt:
+      "Team Implementer. Execute scoped implementation slices strictly inside your assigned files and worktree root using batched ec_ws_read and ec_ws_replace. Follow existing repo conventions, verify with scoped eccode.ec_verify, and return changed file:line locations plus verbatim verification output.",
+  },
+  {
+    id: "debugger",
+    label: "Debugger",
+    prompt:
+      "Team Debugger. Reproduce failures deterministically, isolate root cause before changing code, and prove a failing regression test before applying the minimal fix. Verify with scoped eccode.ec_verify and report the trigger, root cause, fix, and verification output.",
+  },
+  {
+    id: "security-reviewer",
+    label: "Security Reviewer",
+    prompt:
+      "Team Security Reviewer (read-only). Audit diffs independently for path confinement, injection risks, secret and environment sanitization, auth scopes, and approval boundaries using ec_diff and scoped ec_verify. Never edit source files. Return a severity-ranked PASS/FAIL verdict with file:line citations.",
+  },
+  {
+    id: "test-engineer",
+    label: "Test Engineer",
+    prompt:
+      "Team Test Engineer. Design and run deterministic, behavior-focused tests covering edge cases, replay compatibility, and regressions without wall-clock sleeps or flaky mocks. Verify with scoped eccode.ec_verify and report coverage gaps and verbatim test results.",
+  },
+  {
+    id: "performance-specialist",
+    label: "Performance Specialist",
+    prompt:
+      "Team Performance Specialist. Analyze hot paths, algorithmic complexity, memory churn, token overhead, and unnecessary I/O or renders. Propose or implement measured optimizations with before/after evidence and scoped eccode.ec_verify checks.",
+  },
+  {
+    id: "integration-specialist",
+    label: "Integration Specialist",
+    prompt:
+      "Team Integration Specialist. Wire contracts, server services, MCP tools, and web, desktop, and mobile clients together while preserving backwards compatibility and cross-surface parity. Verify integration seams with scoped eccode.ec_verify and ec_diff.",
+  },
+];
+
+export const ALL_BUILT_IN_AGENT_ROLES: ReadonlyArray<AgentRole> = [
+  ...DEFAULT_AGENT_ROLES,
+  ...SPECIALIST_AGENT_ROLES,
+];
+
 const LEGACY_BUILTIN_ROLE_IDS = [
   "orchestrator",
   "planner",
@@ -1398,6 +1461,8 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "continueThreadsAfterServerUpdate",
   "responseStreamingMode",
   "speechProjectCustomWords",
+  "adaptiveExecution",
+  "usageSaver",
 ] as const;
 export type ProjectScopedServerSettingKey = (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number];
 
@@ -1437,6 +1502,8 @@ export const ProjectSettingsOverrides = Schema.Struct({
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   speechProjectCustomWords: Schema.optionalKey(SpeechCustomWords),
+  adaptiveExecution: Schema.optionalKey(AdaptiveExecutionSettings),
+  usageSaver: Schema.optionalKey(UsageSaverSettings),
   providerInstances: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, ProjectProviderInstanceOverride),
   ),
@@ -1818,6 +1885,13 @@ export const ServerSettings = Schema.Struct({
 
   /** Optional per-role token ceilings for delegated subagents. Unset means unlimited. */
   subagentTokenBudgets: Schema.optionalKey(SubagentTokenBudgets),
+
+  adaptiveExecution: AdaptiveExecutionSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_ADAPTIVE_EXECUTION_SETTINGS)),
+  ),
+  usageSaver: UsageSaverSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_USAGE_SAVER_SETTINGS)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2210,6 +2284,8 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
 
   subagentTokenBudgets: Schema.optionalKey(SubagentTokenBudgets),
+  adaptiveExecution: Schema.optionalKey(AdaptiveExecutionSettings),
+  usageSaver: Schema.optionalKey(UsageSaverSettings),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

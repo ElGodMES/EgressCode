@@ -1,4 +1,12 @@
-import { OrchestrationV2ThreadScratchpadItem, OrchestratorMcpFailure } from "@egresscode/contracts";
+import {
+  ChecklistItemStatus,
+  OrchestrationV2ScratchpadEntry,
+  OrchestrationV2ThreadScratchpadItem,
+  OrchestratorMcpFailure,
+  ScratchpadEntryKind,
+  ScratchpadScope,
+  VerificationEvidence,
+} from "@egresscode/contracts";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -16,8 +24,6 @@ const dependencies = [
   Path.Path,
 ];
 
-const ChecklistStatus = Schema.Literals(["pending", "in_progress", "completed"]);
-
 const ChecklistMetadataText = Schema.String.check(Schema.isMaxLength(1_000));
 const ChecklistMetadataParams = {
   root: Schema.optional(ChecklistMetadataText),
@@ -25,16 +31,23 @@ const ChecklistMetadataParams = {
   dependsOn: Schema.optional(
     Schema.Array(Schema.String.check(Schema.isMaxLength(64))).check(Schema.isMaxLength(100)),
   ),
+  parentId: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+  discoveredFromId: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+  blockedReason: Schema.optional(ChecklistMetadataText),
+  failureReason: Schema.optional(ChecklistMetadataText),
   verifyCmd: Schema.optional(ChecklistMetadataText),
   acceptanceCriteria: Schema.optional(ChecklistMetadataText),
   baseSha: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
+  verificationEvidence: Schema.optional(
+    Schema.Array(VerificationEvidence).check(Schema.isMaxLength(50)),
+  ),
 };
 
 const ChecklistItemInputSchema = Schema.Struct({
   ...ChecklistMetadataParams,
   id: Schema.optional(Schema.String),
   text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
-  status: Schema.optional(ChecklistStatus),
+  status: Schema.optional(ChecklistItemStatus),
   owner: Schema.optional(Schema.String.check(Schema.isMaxLength(48))),
 });
 
@@ -59,6 +72,27 @@ export const ScratchpadToolkit = Toolkit.make(
       maxBytes: Schema.optional(
         Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(32_768)),
       ),
+      id: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
+      kind: Schema.optional(ScratchpadEntryKind),
+      scope: Schema.optional(ScratchpadScope),
+      verified: Schema.optional(Schema.Boolean),
+      confidence: Schema.optional(
+        Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(1)),
+      ),
+      root: Schema.optional(ChecklistMetadataText),
+      files: Schema.optional(Schema.Array(ChecklistMetadataText).check(Schema.isMaxLength(50))),
+      tags: Schema.optional(
+        Schema.Array(Schema.String.check(Schema.isMaxLength(64))).check(Schema.isMaxLength(32)),
+      ),
+      supersedesId: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
+      ttlMinutes: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(43_200)),
+      ),
+      expiresAt: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+      query: Schema.optional(Schema.String.check(Schema.isMaxLength(500))),
+      verifiedOnly: Schema.optional(Schema.Boolean),
+      includeStale: Schema.optional(Schema.Boolean),
+      excludeHypotheses: Schema.optional(Schema.Boolean),
     }),
     success: Schema.Struct({
       byteLength: Schema.Int,
@@ -66,6 +100,10 @@ export const ScratchpadToolkit = Toolkit.make(
       exists: Schema.optional(Schema.Boolean),
       notes: Schema.optional(Schema.String),
       truncated: Schema.optional(Schema.Boolean),
+      entryId: Schema.optional(Schema.String),
+      deduplicated: Schema.optional(Schema.Boolean),
+      version: Schema.optional(Schema.Int),
+      entries: Schema.optional(Schema.Array(OrchestrationV2ScratchpadEntry)),
     }),
     failure: OrchestratorMcpFailure,
     dependencies,
@@ -85,6 +123,7 @@ export const ScratchpadToolkit = Toolkit.make(
         "add_item",
         "update_item",
         "remove_item",
+        "reassign_item",
         "set",
         "add",
         "update",
@@ -93,9 +132,12 @@ export const ScratchpadToolkit = Toolkit.make(
       items: Schema.optional(Schema.Array(ChecklistItemInputSchema).check(Schema.isMaxLength(100))),
       id: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
       text: Schema.optional(Schema.String.check(Schema.isMaxLength(500))),
-      status: Schema.optional(ChecklistStatus),
+      status: Schema.optional(ChecklistItemStatus),
       owner: Schema.optional(Schema.String.check(Schema.isMaxLength(48))),
       onlyCompleted: Schema.optional(Schema.Boolean),
+      enforceEvidenceGate: Schema.optional(Schema.Boolean),
+      requireVerificationEvidence: Schema.optional(Schema.Boolean),
+      reason: Schema.optional(ChecklistMetadataText),
       expectedRevision: ExpectedRevisionParam,
     }),
     success: Schema.Struct({

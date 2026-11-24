@@ -834,8 +834,42 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/threads",
     scope: "environment-defaults",
     searchTerms: [
-      "agent team roles orchestrator lead coder designer reviewer assignments fan-out multiple models",
+      "agent team roles orchestrator lead coder designer reviewer inspector specialist roles architect researcher implementer debugger security reviewer test engineer performance specialist integration specialist assignments fan-out multiple models",
     ],
+  },
+  {
+    id: "adaptive-execution-mode",
+    title: "Execution mode",
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    searchTerms: [
+      "adaptive execution strategy mode a native mode b augmented mode c team mode d hybrid manual autonomy orchestration",
+    ],
+  },
+  {
+    id: "adaptive-capability-policies",
+    title: "Capability policies",
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    searchTerms: [
+      "scratchpad policy checklist policy team policy selective capabilities auto enabled disabled adaptive execution",
+    ],
+  },
+  {
+    id: "adaptive-orchestration-policy",
+    title: "Orchestration limits",
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    searchTerms: [
+      "max parallel agents max review rounds dynamic escalation bounds orchestration policy autonomy",
+    ],
+  },
+  {
+    id: "reservation-conflict-mode",
+    title: "Reservation conflict mode",
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    searchTerms: ["file reservation conflict warn enforce lease lock overlap agent team"],
   },
   {
     id: "worktree-submodules",
@@ -1028,6 +1062,33 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/providers",
     searchTerms: [
       "usage sources CLIProxyAPI CLI proxy hub quota subscription limits management key add remove",
+    ],
+    providerSettingsOnly: true,
+  },
+  {
+    id: "usage-saver",
+    title: "Usage saver & execution budgets",
+    to: "/settings/providers",
+    searchTerms: [
+      "usage saver execution budget tokens cost duration mcp calls parallel subagents efficiency balanced quality maximum verification",
+    ],
+    providerSettingsOnly: true,
+  },
+  {
+    id: "usage-saver-mode",
+    title: "Usage saver mode",
+    to: "/settings/providers",
+    searchTerms: [
+      "efficiency-first balanced quality-first maximum-verification custom budget preserve verification quality token saver",
+    ],
+    providerSettingsOnly: true,
+  },
+  {
+    id: "usage-saver-budgets",
+    title: "Custom execution budgets",
+    to: "/settings/providers",
+    searchTerms: [
+      "max total tokens max duration ms max mcp calls max cost usd max parallel subagents custom budget cap",
     ],
     providerSettingsOnly: true,
   },

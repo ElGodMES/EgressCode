@@ -11,5 +11,8 @@ export function providerColors(scheme: "light" | "dark"): Record<UsageProviderKi
     pi: "#4d9f8a",
     muse: "#0866ff",
     devin: "#317CFF",
+    kiro: "#7c5cff",
+    fx: "#e09f3e",
+    acpRegistry: scheme === "dark" ? "#94a3b8" : "#475569",
   };
 }

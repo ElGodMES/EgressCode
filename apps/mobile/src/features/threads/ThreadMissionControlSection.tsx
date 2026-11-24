@@ -1,22 +1,40 @@
 import { formatDiffCount } from "@egresscode/client-runtime/diff-count";
 import { scopeProjectRef, scopeThreadRef } from "@egresscode/client-runtime/environment";
 import {
+  buildChecklistHierarchyTree,
+  deriveAdaptiveDecisionViewModel,
   deriveChecklistDagState,
+  deriveExecutionModeTransitionViewModels,
+  deriveExecutionTelemetryViewModel,
+  deriveScratchpadEpistemicBadge,
   filterScratchpadEntries,
+  flattenVisibleChecklistTree,
+  formatReservationConflictMode,
   normalizeScratchpadEntries,
   summarizeReservationConflicts,
-  type ChecklistDagReadiness,
-  type DerivedChecklistDagItem,
+  summarizeScratchpadEpistemics,
+  summarizeVerificationEvidence,
+  type AdaptiveDecisionViewModel,
+  type ChecklistDagExecutionStatus,
+  type DerivedChecklistTreeNode,
+  type EpistemicBadgeTone,
+  type ExecutionModeTransitionViewModel,
+  type ExecutionTelemetryViewModel,
   type ExtractedVisualSnapshot,
   type ParsedScratchpadDisplayEntry,
+  type ReservationConflictModeDisplay,
   type ReservationConflictSummary,
+  type ScratchpadEntryFilter,
+  type VerificationEvidenceSummary,
 } from "@egresscode/client-runtime/mission-control";
 import type {
   AssetResource,
   CompletionReceiptSummary,
   EnvironmentId,
+  ResolvedExecutionMode,
   ThreadId,
 } from "@egresscode/contracts";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { Image } from "expo-image";
 import { T, useGT } from "gt-react-native";
 import { useMemo, useState } from "react";
@@ -37,6 +55,8 @@ import { useWorkspaceFileAssetUrlState } from "../files/workspaceFileAssetUrl";
 import { isSafeSingleOriginSnapshotUri, type ReviewTaskPinInput } from "../review/reviewState";
 
 const DEFAULT_VISIBLE_NOTES = 4;
+
+type ScratchpadEpistemicFilterKey = "all" | "verified" | "hypotheses" | "decisions" | "issues";
 
 export interface ThreadMissionControlSectionProps {
   readonly environmentId: EnvironmentId;
@@ -65,17 +85,67 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
   const workspaceCwd = worktreePath ?? threadShell?.worktreePath ?? project?.workspaceRoot ?? null;
 
   const [selectedAuthor, setSelectedAuthor] = useState<string | null>(null);
+  const [epistemicFilter, setEpistemicFilter] = useState<ScratchpadEpistemicFilterKey>("all");
   const [showAllNotes, setShowAllNotes] = useState(false);
+  const [collapsedParentIds, setCollapsedParentIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
 
   const scratchpad = scratchpadQuery.data;
   const checklist = scratchpad?.checklist ?? [];
   const receipts = scratchpad?.receipts ?? [];
   const reservations = scratchpad?.reservations ?? [];
 
+  const reservationConflictMode = useMemo(() => {
+    const serverSettings = environment.presentation?.serverConfig?.settings;
+    if (!serverSettings) return "warn" as const;
+    return resolveProjectSettings(serverSettings, threadShell?.projectId ?? null).settings
+      .adaptiveExecution.orchestrationPolicy.reservationConflictMode;
+  }, [environment.presentation?.serverConfig?.settings, threadShell?.projectId]);
+
+  const adaptiveDecisionVm = useMemo(
+    () =>
+      deriveAdaptiveDecisionViewModel(scratchpad?.adaptiveDecision, {
+        reservationConflictMode,
+      }),
+    [reservationConflictMode, scratchpad?.adaptiveDecision],
+  );
+  const transitionVms = useMemo(
+    () =>
+      deriveExecutionModeTransitionViewModels(scratchpad?.modeTransitions, {
+        reservationConflictMode,
+      }),
+    [reservationConflictMode, scratchpad?.modeTransitions],
+  );
+  const telemetryVm = useMemo(
+    () => deriveExecutionTelemetryViewModel(scratchpad?.telemetry),
+    [scratchpad?.telemetry],
+  );
+
   const dagItems = useMemo(
     () => deriveChecklistDagState(checklist, receipts),
     [checklist, receipts],
   );
+  const checklistTree = useMemo(
+    () => buildChecklistHierarchyTree(dagItems, { collapsedParentIds }),
+    [collapsedParentIds, dagItems],
+  );
+  const visibleChecklistNodes = useMemo(
+    () => flattenVisibleChecklistTree(checklistTree),
+    [checklistTree],
+  );
+  const toggleChecklistParent = (itemId: string) => {
+    setCollapsedParentIds((previous) => {
+      const next = new Set(previous);
+      if (next.has(itemId)) {
+        next.delete(itemId);
+      } else {
+        next.add(itemId);
+      }
+      return next;
+    });
+  };
+
   const linkedReceiptIds = useMemo(() => {
     const ids = new Set<string>();
     for (const dagItem of dagItems) {
@@ -100,6 +170,16 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
           }).filter((entry) => entry.text.length > 0),
     [scratchpad],
   );
+  const epistemicSummary = useMemo(() => summarizeScratchpadEpistemics(entries), [entries]);
+  const issueEntryCount = useMemo(
+    () =>
+      entries.filter(
+        (entry) =>
+          entry.metadata?.kind === "unresolved_problem" ||
+          entry.metadata?.kind === "failed_approach",
+      ).length,
+    [entries],
+  );
   const authors = useMemo(() => {
     const unique: Array<string> = [];
     for (const entry of entries) {
@@ -111,9 +191,24 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
   }, [entries]);
   const effectiveAuthor =
     selectedAuthor !== null && authors.includes(selectedAuthor) ? selectedAuthor : null;
+  const activeEntryFilter = useMemo<ScratchpadEntryFilter>(() => {
+    const base: ScratchpadEntryFilter = { author: effectiveAuthor };
+    switch (epistemicFilter) {
+      case "verified":
+        return { ...base, epistemicStatus: "verified" };
+      case "hypotheses":
+        return { ...base, kinds: ["hypothesis"] };
+      case "decisions":
+        return { ...base, kinds: ["decision", "constraint"] };
+      case "issues":
+        return { ...base, kinds: ["unresolved_problem", "failed_approach"] };
+      case "all":
+        return base;
+    }
+  }, [effectiveAuthor, epistemicFilter]);
   const filteredEntries = useMemo(
-    () => filterScratchpadEntries(entries, { author: effectiveAuthor }),
-    [effectiveAuthor, entries],
+    () => filterScratchpadEntries(entries, activeEntryFilter),
+    [activeEntryFilter, entries],
   );
   const visibleEntries = showAllNotes
     ? filteredEntries
@@ -121,6 +216,9 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
   const hiddenEntryCount = Math.max(0, filteredEntries.length - visibleEntries.length);
 
   const hasMissionControlContent =
+    adaptiveDecisionVm !== null ||
+    transitionVms.length > 0 ||
+    (telemetryVm !== null && telemetryVm.hasActivity) ||
     dagItems.length > 0 ||
     unlinkedReceipts.length > 0 ||
     conflicts.length > 0 ||
@@ -130,11 +228,27 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
     return null;
   }
 
-  const completedCount = dagItems.filter((item) => item.readiness === "completed").length;
+  const completedCount = dagItems.filter((item) => item.executionStatus === "completed").length;
+  const decisionCount = epistemicSummary.decisionCount + epistemicSummary.constraintCount;
+  const epistemicFilterChips: ReadonlyArray<{
+    readonly key: ScratchpadEpistemicFilterKey;
+    readonly label: string;
+    readonly count: number;
+  }> = [
+    { key: "all", label: gt("All"), count: epistemicSummary.total },
+    {
+      key: "verified",
+      label: gt("Verified", { $context: "mission control epistemic badge" }),
+      count: epistemicSummary.verifiedCount,
+    },
+    { key: "hypotheses", label: gt("Hypotheses"), count: epistemicSummary.hypothesisCount },
+    { key: "decisions", label: gt("Decisions"), count: decisionCount },
+    { key: "issues", label: gt("Issues"), count: issueEntryCount },
+  ];
 
   return (
     <View testID="thread-mission-control-section" className="gap-3 pb-4 pt-3">
-      <View className="flex-row items-center justify-between">
+      <View className="min-w-0 flex-row items-center justify-between gap-2">
         <Text className="text-xs font-ec-bold uppercase text-foreground-muted">
           <T>Mission Control</T>
         </Text>
@@ -148,21 +262,30 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
         ) : null}
       </View>
 
+      {adaptiveDecisionVm !== null || transitionVms.length > 0 ? (
+        <AdaptiveStrategyCard decision={adaptiveDecisionVm} transitions={transitionVms} />
+      ) : null}
+
+      {telemetryVm !== null && telemetryVm.hasActivity ? (
+        <ExecutionTelemetryCard telemetry={telemetryVm} />
+      ) : null}
+
       {conflicts.length > 0 ? <ReservationConflictNotice conflicts={conflicts} /> : null}
 
-      {dagItems.length > 0 ? (
+      {visibleChecklistNodes.length > 0 ? (
         <View className="overflow-hidden rounded-2xl border border-border bg-card">
           <View className="border-b border-border px-3.5 py-2">
             <Text className="text-2xs font-ec-bold uppercase text-foreground-muted">
               <T>Plan checklist</T>
             </Text>
           </View>
-          {dagItems.map((dagItem, index) => (
+          {visibleChecklistNodes.map((node, index) => (
             <ChecklistDagRow
-              key={dagItem.item.id}
-              dagItem={dagItem}
+              key={node.dagItem.item.id}
+              node={node}
               workspaceCwd={workspaceCwd}
-              isLast={index === dagItems.length - 1}
+              isLast={index === visibleChecklistNodes.length - 1}
+              onToggleCollapse={toggleChecklistParent}
               onOpenPinnedTaskDiff={onOpenPinnedTaskDiff}
             />
           ))}
@@ -190,19 +313,49 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
 
       {entries.length > 0 ? (
         <View className="gap-2">
-          <View className="flex-row items-center justify-between">
+          <View className="min-w-0 flex-row items-center justify-between gap-2">
             <Text className="text-2xs font-ec-bold uppercase text-foreground-muted">
               <T>Scratchpad notes</T>
             </Text>
-            {scratchpad?.truncated ? (
-              <StatusPill
-                size="compact"
-                label={gt("Truncated")}
-                pillClassName="bg-warning"
-                textClassName="text-warning-foreground"
-              />
-            ) : null}
+            <View className="flex-row flex-wrap items-center gap-1.5">
+              {epistemicSummary.staleCount > 0 ? (
+                <StatusPill
+                  size="compact"
+                  label={gt("{count} stale", { count: String(epistemicSummary.staleCount) })}
+                  pillClassName="bg-warning"
+                  textClassName="text-warning-foreground"
+                />
+              ) : null}
+              {scratchpad?.truncated ? (
+                <StatusPill
+                  size="compact"
+                  label={gt("Truncated")}
+                  pillClassName="bg-warning"
+                  textClassName="text-warning-foreground"
+                />
+              ) : null}
+            </View>
           </View>
+
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerClassName="gap-1.5"
+          >
+            {epistemicFilterChips.map((chip) => (
+              <Chip
+                key={chip.key}
+                size="small"
+                selected={epistemicFilter === chip.key}
+                label={
+                  chip.count > 0
+                    ? gt("{label} ({count})", { label: chip.label, count: String(chip.count) })
+                    : chip.label
+                }
+                onPress={() => setEpistemicFilter(chip.key)}
+              />
+            ))}
+          </ScrollView>
 
           {authors.length > 1 ? (
             <ScrollView
@@ -243,17 +396,285 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
             </Pressable>
           ) : null}
 
-          {visibleEntries.map((entry) => (
-            <ScratchpadEntryCard
-              key={`scratchpad-entry:${entry.index}`}
-              entry={entry}
-              environmentId={environmentId}
-              threadId={threadId}
-              workspaceCwd={workspaceCwd}
-            />
-          ))}
+          {visibleEntries.length === 0 ? (
+            <View className="rounded-2xl border border-border bg-card px-3.5 py-3">
+              <Text className="text-xs text-foreground-muted">
+                <T>No scratchpad notes match this filter.</T>
+              </Text>
+            </View>
+          ) : (
+            visibleEntries.map((entry) => (
+              <ScratchpadEntryCard
+                key={`scratchpad-entry:${entry.index}`}
+                entry={entry}
+                environmentId={environmentId}
+                threadId={threadId}
+                workspaceCwd={workspaceCwd}
+              />
+            ))
+          )}
         </View>
       ) : null}
+    </View>
+  );
+}
+
+function executionModePillTone(mode: ResolvedExecutionMode): {
+  readonly pillClassName: string;
+  readonly textClassName: string;
+} {
+  switch (mode) {
+    case "native":
+      return {
+        pillClassName: "bg-subtle",
+        textClassName: "text-foreground-secondary",
+      };
+    case "augmented":
+      return {
+        pillClassName: "bg-subtle",
+        textClassName: "text-adaptive-sky-600-400",
+      };
+    case "team":
+      return {
+        pillClassName: "bg-subtle",
+        textClassName: "text-primary-text",
+      };
+    case "hybrid":
+      return {
+        pillClassName: "bg-subtle",
+        textClassName: "text-adaptive-emerald-600-400",
+      };
+  }
+}
+
+function reservationModeTone(
+  modeDisplay: ReservationConflictModeDisplay,
+  gt: ReturnType<typeof useGT>,
+): StatusTone {
+  if (modeDisplay.blocksWrites) {
+    return {
+      label: gt("Enforce"),
+      pillClassName: "bg-warning",
+      textClassName: "text-warning-foreground",
+    };
+  }
+  return {
+    label: gt("Advisory"),
+    pillClassName: "bg-subtle",
+    textClassName: "text-foreground-secondary",
+  };
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(1)}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${(tokens / 1_000).toFixed(1)}k`;
+  }
+  return String(tokens);
+}
+
+function AdaptiveStrategyCard(props: {
+  readonly decision: AdaptiveDecisionViewModel | null;
+  readonly transitions: ReadonlyArray<ExecutionModeTransitionViewModel>;
+}) {
+  const { decision, transitions } = props;
+  const gt = useGT();
+  const [showTransitions, setShowTransitions] = useState(false);
+
+  const modeTone = decision ? executionModePillTone(decision.resolvedMode) : null;
+  const reservationTone = decision ? reservationModeTone(decision.reservationMode, gt) : null;
+
+  return (
+    <View
+      testID="mission-control-adaptive-strategy"
+      className="gap-2 rounded-2xl border border-border bg-card px-3.5 py-3"
+    >
+      {decision !== null && modeTone !== null && reservationTone !== null ? (
+        <>
+          <View className="min-w-0 flex-row flex-wrap items-center gap-1.5">
+            <StatusPill
+              size="compact"
+              label={decision.badgeLabel}
+              pillClassName={modeTone.pillClassName}
+              textClassName={modeTone.textClassName}
+            />
+            <StatusPill
+              size="compact"
+              label={decision.usageSaverLabel}
+              pillClassName="bg-subtle"
+              textClassName="text-foreground-secondary"
+            />
+            <StatusPill
+              size="compact"
+              label={reservationTone.label}
+              pillClassName={reservationTone.pillClassName}
+              textClassName={reservationTone.textClassName}
+            />
+          </View>
+
+          <Text className="text-xs leading-normal text-foreground-secondary">
+            {decision.rationaleSummary}
+          </Text>
+
+          {decision.activatedCapabilities.length > 0 || decision.recommendedRoles.length > 0 ? (
+            <View className="min-w-0 flex-row flex-wrap items-center gap-1">
+              {decision.activatedCapabilities.map((cap) => (
+                <View key={`cap:${cap.id}`} className="rounded-full bg-subtle px-2 py-0.5">
+                  <Text className="text-2xs font-ec-medium text-foreground-secondary">
+                    {cap.label}
+                  </Text>
+                </View>
+              ))}
+              {decision.recommendedRoles.map((role) => (
+                <View key={`role:${role.id}`} className="rounded-full bg-subtle px-2 py-0.5">
+                  <Text className="text-2xs font-ec-medium text-primary-text">{role.label}</Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+        </>
+      ) : null}
+
+      {transitions.length > 0 ? (
+        <View className={decision !== null ? "border-t border-border pt-2" : ""}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: showTransitions }}
+            onPress={() => setShowTransitions((prev) => !prev)}
+            className="min-h-[44px] flex-row items-center justify-between gap-2 active:opacity-70"
+          >
+            <Text className="text-2xs font-ec-bold tabular-nums text-foreground-secondary">
+              {gt(
+                "{count, plural, one {{count} mode transition} other {{count} mode transitions}}",
+                { count: transitions.length },
+              )}
+            </Text>
+            <SymbolView
+              name={showTransitions ? "chevron.up" : "chevron.down"}
+              size={12}
+              tintColorClassName="accent-icon-subtle"
+            />
+          </Pressable>
+
+          {showTransitions ? (
+            <View className="gap-2 pt-1">
+              {transitions.map((transition) => (
+                <View
+                  key={`transition:${transition.transitionedAt}:${transition.headline}:${transition.rationaleSummary}`}
+                  className="gap-1 rounded-xl bg-subtle px-2.5 py-2"
+                >
+                  <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-1.5">
+                    <Text className="text-2xs font-ec-bold text-foreground">
+                      {transition.headline}
+                    </Text>
+                    <Text className="text-2xs tabular-nums text-foreground-muted">
+                      {transition.transitionedAt}
+                    </Text>
+                  </View>
+                  <Text className="text-2xs leading-normal text-foreground-secondary">
+                    {transition.rationaleSummary}
+                  </Text>
+                  {transition.activatedCapabilities.length > 0 ||
+                  transition.releasedRoles.length > 0 ? (
+                    <View className="min-w-0 flex-row flex-wrap items-center gap-1 pt-0.5">
+                      {transition.activatedCapabilities.map((cap) => (
+                        <View
+                          key={`tr-cap:${cap.id}`}
+                          className="rounded-full bg-card px-2 py-0.5"
+                        >
+                          <Text className="text-2xs text-foreground-secondary">{cap.label}</Text>
+                        </View>
+                      ))}
+                      {transition.releasedRoles.map((role) => (
+                        <View
+                          key={`tr-rel:${role.id}`}
+                          className="rounded-full bg-card px-2 py-0.5"
+                        >
+                          <Text className="text-2xs text-foreground-muted">
+                            {gt("Released: {role}", { role: role.label })}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                  ) : null}
+                </View>
+              ))}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function ExecutionTelemetryCard(props: { readonly telemetry: ExecutionTelemetryViewModel }) {
+  const { telemetry } = props;
+  const gt = useGT();
+  const directFlex = Math.max(0, telemetry.directPercent);
+  const overheadFlex = Math.max(0, telemetry.overheadPercent);
+
+  return (
+    <View
+      testID="mission-control-telemetry"
+      className="gap-2 rounded-2xl border border-border bg-card px-3.5 py-2.5"
+    >
+      <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-2">
+        <Text className="text-2xs font-ec-bold uppercase text-foreground-muted">
+          <T>Execution telemetry</T>
+        </Text>
+        <Text className="text-2xs tabular-nums text-foreground-muted">
+          {gt("{duration} · {cost}", {
+            duration: telemetry.formattedDuration,
+            cost: telemetry.formattedCostUsd,
+          })}
+        </Text>
+      </View>
+
+      {directFlex + overheadFlex > 0 ? (
+        <View className="h-1.5 flex-row overflow-hidden rounded-full bg-subtle">
+          {directFlex > 0 ? (
+            <View className="bg-adaptive-emerald-600-400" style={{ flexGrow: directFlex }} />
+          ) : null}
+          {overheadFlex > 0 ? (
+            <View className="bg-warning-foreground" style={{ flexGrow: overheadFlex }} />
+          ) : null}
+        </View>
+      ) : null}
+
+      <View className="min-w-0 flex-row flex-wrap items-center gap-x-3 gap-y-1">
+        <Text className="text-2xs tabular-nums text-foreground-secondary">
+          {gt("Direct: {percent}% ({tokens})", {
+            percent: String(telemetry.directPercent),
+            tokens: formatCompactTokens(telemetry.directTokens),
+          })}
+        </Text>
+        <Text className="text-2xs tabular-nums text-foreground-muted">
+          {gt("Overhead: {percent}% ({tokens})", {
+            percent: String(telemetry.overheadPercent),
+            tokens: formatCompactTokens(telemetry.coordinationOverheadTokens),
+          })}
+        </Text>
+        {telemetry.deduplicatedReadsSaved > 0 ? (
+          <Text className="text-2xs tabular-nums text-foreground-muted">
+            {gt("Saved reads: {count}", { count: String(telemetry.deduplicatedReadsSaved) })}
+          </Text>
+        ) : null}
+        {telemetry.mcpToolCallCount > 0 ? (
+          <Text className="text-2xs tabular-nums text-foreground-muted">
+            {gt("MCP calls: {count}", { count: String(telemetry.mcpToolCallCount) })}
+          </Text>
+        ) : null}
+        {telemetry.verificationTotalCount > 0 ? (
+          <Text className="text-2xs tabular-nums text-foreground-muted">
+            {gt("Checks: {passed}/{total}", {
+              passed: String(telemetry.verificationPassCount),
+              total: String(telemetry.verificationTotalCount),
+            })}
+          </Text>
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -286,6 +707,14 @@ function ReservationConflictNotice(props: {
     return unique;
   }, [props.conflicts]);
 
+  const conflictModeDisplay = useMemo(() => {
+    const hasEnforce = props.conflicts.some(
+      (conflict) => formatReservationConflictMode(conflict.reservation.mode).blocksWrites,
+    );
+    return formatReservationConflictMode(hasEnforce ? "enforce" : "warn");
+  }, [props.conflicts]);
+  const conflictModeTone = reservationModeTone(conflictModeDisplay, gt);
+
   const previewPaths = overlappingPaths.slice(0, 3).join(", ");
   const remainingPaths = Math.max(0, overlappingPaths.length - 3);
 
@@ -294,18 +723,28 @@ function ReservationConflictNotice(props: {
       testID="mission-control-reservation-conflict"
       className="gap-1.5 rounded-2xl border border-warning-border bg-warning px-3.5 py-3"
     >
-      <View className="flex-row items-center gap-2">
-        <SymbolView
-          name="exclamationmark.triangle"
-          size={14}
-          tintColorClassName="accent-warning-foreground"
+      <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-2">
+        <View className="min-w-0 flex-1 flex-row items-center gap-2">
+          <SymbolView
+            name="exclamationmark.triangle"
+            size={14}
+            tintColorClassName="accent-warning-foreground"
+          />
+          <Text className="flex-1 text-xs font-ec-bold text-warning-foreground">
+            {gt(
+              "{count, plural, one {{count} file reservation conflict} other {{count} file reservation conflicts}}",
+              { count: overlappingPaths.length },
+            )}
+          </Text>
+        </View>
+        <StatusPill
+          size="compact"
+          label={conflictModeTone.label}
+          pillClassName={
+            conflictModeDisplay.blocksWrites ? "bg-card" : conflictModeTone.pillClassName
+          }
+          textClassName={conflictModeTone.textClassName}
         />
-        <Text className="text-xs font-ec-bold text-warning-foreground">
-          {gt(
-            "{count, plural, one {{count} file reservation conflict} other {{count} file reservation conflicts}}",
-            { count: overlappingPaths.length },
-          )}
-        </Text>
       </View>
       {ownerLabels.length > 0 ? (
         <Text className="text-xs leading-normal text-warning-foreground">
@@ -326,33 +765,70 @@ function ReservationConflictNotice(props: {
   );
 }
 
-function readinessTone(readiness: ChecklistDagReadiness, gt: ReturnType<typeof useGT>): StatusTone {
-  switch (readiness) {
+function executionStatusTone(
+  status: ChecklistDagExecutionStatus,
+  gt: ReturnType<typeof useGT>,
+): StatusTone {
+  switch (status) {
     case "completed":
       return {
-        label: gt("Done", { $context: "checklist DAG readiness" }),
+        label: gt("Done", { $context: "mission control checklist status" }),
         pillClassName: "bg-subtle",
         textClassName: "text-adaptive-emerald-600-400",
       };
     case "in_progress":
       return {
-        label: gt("In progress", { $context: "checklist DAG readiness" }),
+        label: gt("In progress", { $context: "mission control checklist status" }),
         pillClassName: "bg-subtle",
         textClassName: "text-adaptive-sky-600-400",
       };
     case "ready":
       return {
-        label: gt("Ready", { $context: "checklist DAG readiness" }),
+        label: gt("Ready", { $context: "mission control checklist status" }),
         pillClassName: "bg-subtle",
         textClassName: "text-primary-text",
       };
     case "blocked":
       return {
-        label: gt("Blocked", { $context: "checklist DAG readiness" }),
+        label: gt("Blocked", { $context: "mission control checklist status" }),
         pillClassName: "bg-warning",
         textClassName: "text-warning-foreground",
       };
+    case "failed":
+      return {
+        label: gt("Failed", { $context: "mission control checklist status" }),
+        pillClassName: "bg-subtle",
+        textClassName: "text-adaptive-rose-600-400",
+      };
   }
+}
+
+function verificationEvidenceTone(
+  summary: VerificationEvidenceSummary,
+  gt: ReturnType<typeof useGT>,
+): StatusTone | null {
+  if (summary.totalCount === 0) return null;
+  if (summary.status === "verified") {
+    return {
+      label: gt("Verified ({passed}/{total})", {
+        passed: String(summary.passedCount),
+        total: String(summary.totalCount),
+      }),
+      pillClassName: "bg-subtle",
+      textClassName: "text-adaptive-emerald-600-400",
+    };
+  }
+  if (summary.status === "failed") {
+    return {
+      label: gt("Checks failed ({failed}/{total})", {
+        failed: String(summary.failedCount),
+        total: String(summary.totalCount),
+      }),
+      pillClassName: "bg-subtle",
+      textClassName: "text-adaptive-rose-600-400",
+    };
+  }
+  return null;
 }
 
 function receiptStatusTone(
@@ -382,36 +858,49 @@ function receiptStatusTone(
 }
 
 function ChecklistDagRow(props: {
-  readonly dagItem: DerivedChecklistDagItem;
+  readonly node: DerivedChecklistTreeNode;
   readonly workspaceCwd: string | null;
   readonly isLast: boolean;
+  readonly onToggleCollapse: (itemId: string) => void;
   readonly onOpenPinnedTaskDiff: (input: ReviewTaskPinInput) => void;
 }) {
-  const { dagItem, workspaceCwd, isLast, onOpenPinnedTaskDiff } = props;
+  const { node, workspaceCwd, isLast, onToggleCollapse, onOpenPinnedTaskDiff } = props;
+  const { dagItem, depth, hasChildren, isCollapsed, rollup } = node;
   const gt = useGT();
-  const { item, readiness, blockingIds, receipt } = dagItem;
+  const { item, executionStatus, blockingIds, receipt, blockedReason, failureReason } = dagItem;
   const baseSha = receipt?.baseSha ?? item.baseSha ?? null;
   const scopedFiles = receipt && receipt.files.length > 0 ? receipt.files : (item.files ?? []);
   const canOpenPinnedDiff = baseSha !== null;
-  const tone = readinessTone(readiness, gt);
+  const tone = executionStatusTone(executionStatus, gt);
   const receiptTone = receipt ? receiptStatusTone(receipt.status, gt) : null;
+  const evidenceSummary = useMemo(
+    () => summarizeVerificationEvidence(item.verificationEvidence),
+    [item.verificationEvidence],
+  );
+  const evidenceTone = verificationEvidenceTone(evidenceSummary, gt);
 
   const statusSymbol =
-    readiness === "completed"
+    executionStatus === "completed"
       ? "checkmark.circle.fill"
-      : readiness === "in_progress"
-        ? "circle.inset.filled"
-        : readiness === "blocked"
-          ? "clock"
-          : "circle";
+      : executionStatus === "failed"
+        ? "xmark.circle.fill"
+        : executionStatus === "in_progress"
+          ? "circle.inset.filled"
+          : executionStatus === "blocked"
+            ? "clock"
+            : "circle";
   const statusTint =
-    readiness === "completed"
+    executionStatus === "completed"
       ? "accent-adaptive-emerald-600-400"
-      : readiness === "in_progress"
-        ? "accent-adaptive-sky-600-400"
-        : readiness === "blocked"
-          ? "accent-warning-foreground"
-          : "accent-icon-muted";
+      : executionStatus === "failed"
+        ? "accent-adaptive-rose-600-400"
+        : executionStatus === "in_progress"
+          ? "accent-adaptive-sky-600-400"
+          : executionStatus === "blocked"
+            ? "accent-warning-foreground"
+            : "accent-icon-muted";
+
+  const indentPx = Math.min(depth, 3) * 14;
 
   const handleOpenDiff = () => {
     if (baseSha === null) return;
@@ -430,11 +919,32 @@ function ChecklistDagRow(props: {
     <View
       className={
         isLast
-          ? "flex-row items-start gap-2.5 px-3.5 py-3"
-          : "flex-row items-start gap-2.5 border-b border-border px-3.5 py-3"
+          ? "min-w-0 flex-row items-start gap-2.5 px-3.5 py-3"
+          : "min-w-0 flex-row items-start gap-2.5 border-b border-border px-3.5 py-3"
       }
+      style={indentPx > 0 ? { paddingLeft: 14 + indentPx } : undefined}
     >
-      <View className="pt-0.5">
+      <View className="flex-row items-center gap-1 pt-0.5">
+        {hasChildren ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              isCollapsed
+                ? gt("Expand subtasks for {task}", { task: item.text })
+                : gt("Collapse subtasks for {task}", { task: item.text })
+            }
+            accessibilityState={{ expanded: !isCollapsed }}
+            hitSlop={8}
+            onPress={() => onToggleCollapse(item.id)}
+            className="items-center justify-center active:opacity-70"
+          >
+            <SymbolView
+              name={isCollapsed ? "chevron.right" : "chevron.down"}
+              size={12}
+              tintColorClassName="accent-icon-muted"
+            />
+          </Pressable>
+        ) : null}
         <SymbolView name={statusSymbol} size={15} tintColorClassName={statusTint} />
       </View>
       <View className="min-w-0 flex-1 gap-1.5">
@@ -442,13 +952,31 @@ function ChecklistDagRow(props: {
           {item.text}
         </Text>
 
-        <View className="flex-row flex-wrap items-center gap-1.5">
+        <View className="min-w-0 flex-row flex-wrap items-center gap-1.5">
           <StatusPill
             size="compact"
             label={tone.label}
             pillClassName={tone.pillClassName}
             textClassName={tone.textClassName}
           />
+          {hasChildren ? (
+            <View className="rounded-full bg-subtle px-2 py-0.5">
+              <Text className="text-2xs tabular-nums text-foreground-muted">
+                {gt("{done}/{total} subtasks", {
+                  done: String(rollup.completed),
+                  total: String(rollup.total),
+                })}
+              </Text>
+            </View>
+          ) : null}
+          {evidenceTone !== null ? (
+            <StatusPill
+              size="compact"
+              label={evidenceTone.label}
+              pillClassName={evidenceTone.pillClassName}
+              textClassName={evidenceTone.textClassName}
+            />
+          ) : null}
           {item.owner ? (
             <View className="rounded-full bg-subtle px-2 py-0.5">
               <Text className="text-2xs font-ec-medium text-foreground-secondary">
@@ -466,15 +994,27 @@ function ChecklistDagRow(props: {
           ) : null}
           {receipt !== null ? (
             <View className="flex-row items-center gap-1">
-              <Text className="text-2xs font-ec-bold text-adaptive-emerald-700-300">
+              <Text className="text-2xs font-ec-bold tabular-nums text-adaptive-emerald-700-300">
                 +{formatDiffCount(receipt.additions)}
               </Text>
-              <Text className="text-2xs font-ec-bold text-adaptive-rose-700-300">
+              <Text className="text-2xs font-ec-bold tabular-nums text-adaptive-rose-700-300">
                 -{formatDiffCount(receipt.deletions)}
               </Text>
             </View>
           ) : null}
         </View>
+
+        {failureReason !== null ? (
+          <Text numberOfLines={2} className="text-2xs leading-normal text-adaptive-rose-600-400">
+            {gt("Failed: {reason}", { reason: failureReason })}
+          </Text>
+        ) : null}
+
+        {blockedReason !== null ? (
+          <Text numberOfLines={2} className="text-2xs leading-normal text-warning-foreground">
+            {gt("Blocked: {reason}", { reason: blockedReason })}
+          </Text>
+        ) : null}
 
         {blockingIds.length > 0 ? (
           <Text numberOfLines={1} className="text-2xs text-foreground-muted">
@@ -593,6 +1133,49 @@ function UnlinkedReceiptRow(props: {
   );
 }
 
+function epistemicBadgeClassNames(tone: EpistemicBadgeTone): {
+  readonly pillClassName: string;
+  readonly textClassName: string;
+} {
+  switch (tone) {
+    case "verified":
+      return {
+        pillClassName: "bg-subtle",
+        textClassName: "text-adaptive-emerald-600-400",
+      };
+    case "hypothesis":
+      return {
+        pillClassName: "bg-warning",
+        textClassName: "text-warning-foreground",
+      };
+    case "decision":
+      return {
+        pillClassName: "bg-subtle",
+        textClassName: "text-primary-text",
+      };
+    case "constraint":
+      return {
+        pillClassName: "bg-subtle",
+        textClassName: "text-adaptive-sky-600-400",
+      };
+    case "danger":
+      return {
+        pillClassName: "bg-subtle",
+        textClassName: "text-adaptive-rose-600-400",
+      };
+    case "info":
+      return {
+        pillClassName: "bg-subtle",
+        textClassName: "text-adaptive-sky-600-400",
+      };
+    case "neutral":
+      return {
+        pillClassName: "bg-subtle",
+        textClassName: "text-foreground-secondary",
+      };
+  }
+}
+
 function ScratchpadEntryCard(props: {
   readonly entry: ParsedScratchpadDisplayEntry;
   readonly environmentId: EnvironmentId;
@@ -600,21 +1183,47 @@ function ScratchpadEntryCard(props: {
   readonly workspaceCwd: string | null;
 }) {
   const { entry, environmentId, threadId, workspaceCwd } = props;
+  const gt = useGT();
   const noteBody = entry.body.length > 0 ? entry.body : entry.heading === null ? entry.text : "";
+  const epistemicBadge = useMemo(
+    () => deriveScratchpadEpistemicBadge(entry.metadata) ?? entry.epistemicBadge,
+    [entry.epistemicBadge, entry.metadata],
+  );
+  const badgeClasses = epistemicBadge ? epistemicBadgeClassNames(epistemicBadge.tone) : null;
+  const isStale = epistemicBadge?.stale === true || entry.isStale;
+  const staleReason = epistemicBadge?.staleReason ?? entry.staleReason;
+  const hasHeader =
+    entry.author !== null || entry.timestamp !== null || epistemicBadge !== null || isStale;
 
   return (
     <View className="gap-2 rounded-2xl border border-border bg-card px-3.5 py-3">
-      {entry.author !== null || entry.timestamp !== null ? (
-        <View className="flex-row flex-wrap items-center justify-between gap-2">
-          {entry.author !== null ? (
-            <View className="rounded-full bg-subtle px-2 py-0.5">
-              <Text className="text-2xs font-ec-bold text-foreground-secondary">
-                {entry.author}
-              </Text>
-            </View>
-          ) : (
-            <View />
-          )}
+      {hasHeader ? (
+        <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-1.5">
+          <View className="min-w-0 flex-row flex-wrap items-center gap-1.5">
+            {entry.author !== null ? (
+              <View className="rounded-full bg-subtle px-2 py-0.5">
+                <Text className="text-2xs font-ec-bold text-foreground-secondary">
+                  {entry.author}
+                </Text>
+              </View>
+            ) : null}
+            {epistemicBadge !== null && badgeClasses !== null ? (
+              <StatusPill
+                size="compact"
+                label={epistemicBadge.label}
+                pillClassName={badgeClasses.pillClassName}
+                textClassName={badgeClasses.textClassName}
+              />
+            ) : null}
+            {isStale ? (
+              <StatusPill
+                size="compact"
+                label={gt("Stale", { $context: "mission control epistemic badge" })}
+                pillClassName="bg-warning"
+                textClassName="text-warning-foreground"
+              />
+            ) : null}
+          </View>
           {entry.timestamp !== null ? (
             <Text className="text-2xs tabular-nums text-foreground-muted">{entry.timestamp}</Text>
           ) : null}
@@ -630,6 +1239,12 @@ function ScratchpadEntryCard(props: {
       {noteBody.length > 0 ? (
         <Text numberOfLines={6} className="text-xs leading-normal text-foreground-secondary">
           {noteBody}
+        </Text>
+      ) : null}
+
+      {isStale && staleReason ? (
+        <Text numberOfLines={2} className="text-2xs leading-normal text-warning-foreground">
+          {gt("Stale: {reason}", { reason: staleReason })}
         </Text>
       ) : null}
 

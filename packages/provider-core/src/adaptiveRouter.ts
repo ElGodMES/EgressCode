@@ -1,0 +1,1355 @@
+import {
+  DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+  DEFAULT_USAGE_SAVER_SETTINGS,
+  SPECIALIST_AGENT_ROLE_IDS,
+  isRuntimeModeAbove,
+  type AdaptiveCapability,
+  type AdaptiveExecutionDecision,
+  type AdaptiveExecutionSettings,
+  type ExecutionMode,
+  type ExecutionModeTransition,
+  type ExecutionModeTransitionDirection,
+  type ExecutionTelemetrySnapshot,
+  type OrchestrationV2ProviderCapabilities,
+  type ProviderInteractionMode,
+  type ResolvedExecutionMode,
+  type RuntimeMode,
+  type SpecialistAgentRoleId,
+  type TaskComplexityTier,
+  type TaskRiskLevel,
+  type TaskSignalProfile,
+  type UsageSaverMode,
+  type UsageSaverSettings,
+} from "@egresscode/contracts";
+import * as DateTime from "effect/DateTime";
+
+const MAX_RATIONALE_LENGTH = 500;
+const DEFAULT_RATIONALE_FALLBACK = "Adaptive execution route selected.";
+const DEFAULT_CONTEXT_BUDGET_BYTES = 12_000;
+const MIN_ADAPTIVE_CONTEXT_BUDGET_BYTES = 1_024;
+const MAX_ADAPTIVE_CONTEXT_BUDGET_BYTES = 32_768;
+const HYSTERESIS_MIN_TURNS_FOR_DEESCALATION = 2;
+const HYSTERESIS_RISK_MARGIN = 0.15;
+const EM_DASH_CHAR = String.fromCharCode(0x2014);
+const EN_DASH_CHAR = String.fromCharCode(0x2013);
+
+const COT_TAG_PATTERN =
+  /<(thinking|thought|reasoning|analysis|reflection|scratchpad_cot|internal_monologue)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const UNCLOSED_COT_TAG_PATTERN =
+  /<(thinking|thought|reasoning|analysis|reflection|scratchpad_cot|internal_monologue)\b[^>]*>[\s\S]*$/gi;
+const COT_PREFIX_PATTERN = /(?:^|\n)\s*(?:chain[- ]of[- ]thought|cot|internal reasoning|thinking)\s*:\s*/gi;
+const FILE_PATH_PATTERN =
+  /\b(?:[\w.-]+\/)+[\w.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|sql|py|rs|go|java|kt|swift|css|scss|html|yaml|yml|toml|sh)\b|\b[\w.-]+\.(?:ts|tsx|js|jsx|json|sql|py|rs|go|swift|kt)\b/gi;
+const NUMBERED_STEP_PATTERN = /(?:^|\n)\s*(?:\d+[.)]|[-*]\s+\[\s?\])\s+\S/g;
+
+const SIMPLE_READONLY_PATTERN =
+  /^\s*(?:what\s+is|what\s+does|explain|summarize|describe|how\s+does|where\s+is|show\s+me|list|fix\s+(?:a\s+)?typo|rename\s+(?:the\s+)?(?:variable|symbol))\b/i;
+const BROAD_SCOPE_PATTERN =
+  /\b(?:across\s+the\s+(?:repo|codebase|monorepo)|all\s+(?:adapters|providers|surfaces|packages)|every\s+surface|full[- ]stack|end[- ]to[- ]end|multiple\s+(?:packages|repos|worktrees)|multi[- ]root|web\s+and\s+mobile|cross[- ]surface)\b/i;
+const PARALLEL_WORK_PATTERN =
+  /\b(?:in\s+parallel|parallel(?:ize|izable)?|concurrently|workstream(?:s)?|wave(?:s)?|independent\s+(?:slices|modules|tasks)|simultaneously)\b/i;
+const MULTI_ROOT_PATTERN = /\b(?:multi[- ]root|multiple\s+repos|separate\s+worktrees?|two\s+repos)\b/i;
+const CROSS_SURFACE_PATTERN =
+  /\b(?:cross[- ]surface|parity|web\s+and\s+mobile|desktop\s+and\s+mobile|contracts.*server.*web|all\s+providers|all\s+adapters)\b/i;
+const VERIFICATION_CUE_PATTERN =
+  /\b(?:independent\s+review|adversarial\s+review|security\s+audit|cross[- ]check|verify\s+thoroughly|must\s+not\s+break|cannot\s+break|replay[- ]safe|backwards?\s+compat|production\s+incident|regression\s+risk)\b/i;
+const UNCERTAINTY_CUE_PATTERN =
+  /\b(?:investigate|not\s+sure|root\s+cause|why\s+does|intermittent|flaky|explore|tradeoffs?|compare\s+approaches|unclear|ambiguous|unknown|diagnose|audit)\b/i;
+const STEP_CONJUNCTION_PATTERN =
+  /\b(?:first|second|third|then|after\s+that|next|finally|additionally|also\s+update)\b/gi;
+
+const DOMAIN_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  [
+    "security",
+    /\b(?:security|auth(?:entication|orization)?|oauth|token|secret|permission|rbac|sandbox|encrypt(?:ion)?|crypto|credential|xss|csrf|sql\s+injection|vulnerability|policy\s+ceiling)\b/i,
+  ],
+  [
+    "migration",
+    /\b(?:migration|schema|sqlite|database|backfill|event\s+replay|replay[- ]safe|contract\s+change|wire\s+format)\b/i,
+  ],
+  [
+    "frontend",
+    /\b(?:apps\/web|react|vite|ui\s+component|composer|settings\s+page|browser|desktop|electron|css|mission\s+control)\b/i,
+  ],
+  ["mobile", /\b(?:apps\/mobile|react\s+native|ios|android|simulator|emulator|mobile)\b/i],
+  [
+    "backend",
+    /\b(?:apps\/server|websocket|rpc|adapter|orchestrat(?:or|ion)|worker|mcp\s+tool|endpoint|server)\b/i,
+  ],
+  ["testing", /\b(?:unit\s+test|regression\s+test|vitest|tdd|eval(?:s)?|benchmark|coverage|spec)\b/i],
+  [
+    "performance",
+    /\b(?:performance|latency|memory\s+leak|profil(?:e|ing)|optimi[sz]e|bottleneck|throughput|cache\s+hit)\b/i,
+  ],
+  [
+    "debugging",
+    /\b(?:bug|crash|failure|broken|race\s+condition|deadlock|flaky|regression|stack\s+trace|debug)\b/i,
+  ],
+  [
+    "architecture",
+    /\b(?:architecture|refactor|redesign|pipeline|multi[- ]agent|protocol|subsystem|contract)\b/i,
+  ],
+  ["integration", /\b(?:integration|end[- ]to[- ]end|e2e|wire\s+up|parity|cross[- ]surface|sync)\b/i],
+];
+
+const INDEPENDENT_VERIFIER_ROLES: ReadonlyArray<SpecialistAgentRoleId> = [
+  "security-reviewer",
+  "reviewer",
+  "test-engineer",
+];
+
+export interface UsageSaverPolicyProfile {
+  readonly mode: UsageSaverMode;
+  readonly scratchpadThresholdOffset: number;
+  readonly checklistThresholdOffset: number;
+  readonly teamThresholdOffset: number;
+  readonly contextBudgetMultiplier: number;
+  readonly maxParallelAgentsCap: number;
+  readonly preferIndependentVerification: boolean;
+  readonly preserveVerificationQuality: boolean;
+}
+
+export interface AdaptiveContextByteBudgetInput {
+  readonly usageSaver?: UsageSaverSettings;
+  readonly resolvedMode: ResolvedExecutionMode;
+  readonly activatedCapabilities: ReadonlyArray<AdaptiveCapability>;
+  readonly contextWindowTokens?: number | null;
+  readonly baseBudgetBytes?: number;
+}
+
+export interface TaskSignalExtractionInput {
+  readonly prompt: string;
+  readonly workspaceRootCount?: number;
+  readonly referencedFileCount?: number;
+  readonly estimatedStepCount?: number;
+  readonly parallelizableWorkstreams?: number;
+  readonly hasExistingScratchpadState?: boolean;
+  readonly hasExistingChecklistState?: boolean;
+  readonly activeChecklistItemCount?: number;
+  readonly scratchpadEntryCount?: number;
+  readonly explicitSignals?: Partial<TaskSignalProfile>;
+}
+
+export interface EvaluateAdaptiveExecutionInput {
+  readonly prompt: string;
+  readonly settings?: AdaptiveExecutionSettings | undefined;
+  readonly usageSaver?: UsageSaverSettings | undefined;
+  readonly providerCapabilities?: OrchestrationV2ProviderCapabilities | undefined;
+  readonly runtimeMode?: RuntimeMode | undefined;
+  readonly maxRuntimeMode?: RuntimeMode | undefined;
+  readonly interactionMode?: ProviderInteractionMode | undefined;
+  readonly signals?: TaskSignalProfile | undefined;
+  readonly signalHints?: Omit<TaskSignalExtractionInput, "prompt"> | undefined;
+  readonly availableSpecialistRoles?: ReadonlyArray<SpecialistAgentRoleId> | undefined;
+  readonly telemetry?: Partial<ExecutionTelemetrySnapshot> | undefined;
+  readonly decidedAt?: string | undefined;
+}
+
+export interface EvaluateInFlightTransitionInput {
+  readonly currentDecision: AdaptiveExecutionDecision;
+  readonly settings?: AdaptiveExecutionSettings | undefined;
+  readonly usageSaver?: UsageSaverSettings | undefined;
+  readonly providerCapabilities?: OrchestrationV2ProviderCapabilities | undefined;
+  readonly runtimeMode?: RuntimeMode | undefined;
+  readonly maxRuntimeMode?: RuntimeMode | undefined;
+  readonly interactionMode?: ProviderInteractionMode | undefined;
+  readonly signals?: TaskSignalProfile | undefined;
+  readonly telemetry?: Partial<ExecutionTelemetrySnapshot> | undefined;
+  readonly contextOccupancyRatio?: number | undefined;
+  readonly discoveredDependencyCount?: number | undefined;
+  readonly activeChecklistItemCount?: number | undefined;
+  readonly remainingChecklistItemCount?: number | undefined;
+  readonly blockedChecklistItemCount?: number | undefined;
+  readonly activeRoles?: ReadonlyArray<SpecialistAgentRoleId> | undefined;
+  readonly completedRoles?: ReadonlyArray<SpecialistAgentRoleId> | undefined;
+  readonly reviewRoundsCompleted?: number | undefined;
+  readonly verificationFailureCount?: number | undefined;
+  readonly turnsSinceLastTransition?: number | undefined;
+  readonly turnId?: string | undefined;
+  readonly transitionedAt?: string | undefined;
+}
+
+export interface InFlightTransitionResult {
+  readonly shouldTransition: boolean;
+  readonly transition: ExecutionModeTransition | null;
+  readonly nextDecision: AdaptiveExecutionDecision;
+}
+
+function clampUnit(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(Math.max(0, Math.min(1, value)) * 1000) / 1000;
+}
+
+function clampNonNegativeInt(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.trunc(value);
+}
+
+function dedupeCapabilities(
+  capabilities: ReadonlyArray<AdaptiveCapability>,
+): ReadonlyArray<AdaptiveCapability> {
+  const order: ReadonlyArray<AdaptiveCapability> = [
+    "scratchpad",
+    "checklist",
+    "team",
+    "reservations",
+    "review",
+    "compaction",
+  ];
+  const present = new Set(capabilities);
+  return order.filter((cap) => present.has(cap));
+}
+
+function dedupeRoles(
+  roles: ReadonlyArray<SpecialistAgentRoleId>,
+): ReadonlyArray<SpecialistAgentRoleId> {
+  const seen = new Set<SpecialistAgentRoleId>();
+  const out: Array<SpecialistAgentRoleId> = [];
+  for (const role of roles) {
+    if (!seen.has(role)) {
+      seen.add(role);
+      out.push(role);
+    }
+  }
+  return out;
+}
+
+function effectiveRuntimeMode(
+  runtimeMode: RuntimeMode | undefined,
+  maxRuntimeMode: RuntimeMode | undefined,
+): RuntimeMode | undefined {
+  if (runtimeMode === undefined) return maxRuntimeMode;
+  if (maxRuntimeMode === undefined) return runtimeMode;
+  return isRuntimeModeAbove(runtimeMode, maxRuntimeMode) ? maxRuntimeMode : runtimeMode;
+}
+
+function classifyComplexityTier(
+  complexityScore: number,
+  parallelizableWorkstreams: number,
+  workspaceRootCount: number,
+): TaskComplexityTier {
+  if (
+    (parallelizableWorkstreams >= 2 && complexityScore >= 0.62) ||
+    (workspaceRootCount >= 2 && complexityScore >= 0.58)
+  ) {
+    return "multi_workstream";
+  }
+  if (complexityScore >= 0.72) return "complex";
+  if (complexityScore >= 0.42) return "moderate";
+  if (complexityScore >= 0.2) return "simple";
+  return "trivial";
+}
+
+function classifyRiskLevel(riskScore: number): TaskRiskLevel {
+  if (riskScore >= 0.85) return "critical";
+  if (riskScore >= 0.65) return "high";
+  if (riskScore >= 0.35) return "medium";
+  return "low";
+}
+
+/** Strips chain-of-thought markers, normalizes dashes, and bounds rationale text to 500 chars. */
+export function sanitizeRationaleSummary(raw: string): string {
+  const cleaned = raw
+    .replace(COT_TAG_PATTERN, " ")
+    .replace(UNCLOSED_COT_TAG_PATTERN, " ")
+    .trim()
+    .replace(COT_PREFIX_PATTERN, "")
+    .replaceAll(EM_DASH_CHAR, " - ")
+    .replaceAll(EN_DASH_CHAR, "-")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (cleaned.length === 0) return DEFAULT_RATIONALE_FALLBACK;
+  if (cleaned.length <= MAX_RATIONALE_LENGTH) return cleaned;
+  return `${cleaned.slice(0, MAX_RATIONALE_LENGTH - 3).trimEnd()}...`;
+}
+
+export function resolveUsageSaverProfile(
+  usageSaver: UsageSaverSettings = DEFAULT_USAGE_SAVER_SETTINGS,
+): UsageSaverPolicyProfile {
+  const preserve = usageSaver.preserveVerificationQuality;
+  switch (usageSaver.mode) {
+    case "efficiency-first":
+      return {
+        mode: "efficiency-first",
+        scratchpadThresholdOffset: 0.12,
+        checklistThresholdOffset: 0.12,
+        teamThresholdOffset: 0.15,
+        contextBudgetMultiplier: 0.55,
+        maxParallelAgentsCap: 2,
+        preferIndependentVerification: false,
+        preserveVerificationQuality: preserve,
+      };
+    case "balanced":
+      return {
+        mode: "balanced",
+        scratchpadThresholdOffset: 0,
+        checklistThresholdOffset: 0,
+        teamThresholdOffset: 0,
+        contextBudgetMultiplier: 1.0,
+        maxParallelAgentsCap: 16,
+        preferIndependentVerification: false,
+        preserveVerificationQuality: preserve,
+      };
+    case "quality-first":
+      return {
+        mode: "quality-first",
+        scratchpadThresholdOffset: -0.08,
+        checklistThresholdOffset: -0.08,
+        teamThresholdOffset: -0.08,
+        contextBudgetMultiplier: 1.4,
+        maxParallelAgentsCap: 16,
+        preferIndependentVerification: true,
+        preserveVerificationQuality: preserve,
+      };
+    case "maximum-verification":
+      return {
+        mode: "maximum-verification",
+        scratchpadThresholdOffset: -0.14,
+        checklistThresholdOffset: -0.14,
+        teamThresholdOffset: -0.14,
+        contextBudgetMultiplier: 1.75,
+        maxParallelAgentsCap: 16,
+        preferIndependentVerification: true,
+        preserveVerificationQuality: true,
+      };
+    case "custom": {
+      const budget = usageSaver.customBudget;
+      const tightTokenBudget =
+        (budget?.maxInputTokens !== undefined && budget.maxInputTokens <= 24_000) ||
+        (budget?.maxTotalTokens !== undefined && budget.maxTotalTokens <= 40_000);
+      const generousTokenBudget =
+        (budget?.maxInputTokens !== undefined && budget.maxInputTokens >= 150_000) ||
+        (budget?.maxTotalTokens !== undefined && budget.maxTotalTokens >= 250_000);
+      return {
+        mode: "custom",
+        scratchpadThresholdOffset: tightTokenBudget ? 0.08 : generousTokenBudget ? -0.06 : 0,
+        checklistThresholdOffset: tightTokenBudget ? 0.08 : generousTokenBudget ? -0.06 : 0,
+        teamThresholdOffset: tightTokenBudget ? 0.1 : generousTokenBudget ? -0.06 : 0,
+        contextBudgetMultiplier: tightTokenBudget ? 0.65 : generousTokenBudget ? 1.35 : 1.0,
+        maxParallelAgentsCap: budget?.maxParallelSubagents ?? 16,
+        preferIndependentVerification: generousTokenBudget,
+        preserveVerificationQuality: preserve,
+      };
+    }
+  }
+}
+
+export function resolveAdaptiveContextByteBudget(input: AdaptiveContextByteBudgetInput): number {
+  const hasInjectionCapabilities = input.activatedCapabilities.some(
+    (cap) =>
+      cap === "scratchpad" ||
+      cap === "checklist" ||
+      cap === "team" ||
+      cap === "reservations" ||
+      cap === "review",
+  );
+  if (input.resolvedMode === "native" && !hasInjectionCapabilities) {
+    return 0;
+  }
+
+  const usageSaver = input.usageSaver ?? DEFAULT_USAGE_SAVER_SETTINGS;
+  const profile = resolveUsageSaverProfile(usageSaver);
+  const baseBytes = input.baseBudgetBytes ?? DEFAULT_CONTEXT_BUDGET_BYTES;
+  const modeMultiplier = input.resolvedMode === "team" ? 1.25 : 1.0;
+
+  let budgetBytes = Math.round(baseBytes * modeMultiplier * profile.contextBudgetMultiplier);
+
+  if (usageSaver.mode === "custom" && usageSaver.customBudget) {
+    const tokenCeiling =
+      usageSaver.customBudget.maxInputTokens ?? usageSaver.customBudget.maxTotalTokens;
+    if (tokenCeiling !== undefined) {
+      // Reserve at most 15% of the custom token budget for injected coordination context (~4 bytes/token).
+      const customByteCeiling = Math.floor(tokenCeiling * 0.15 * 4);
+      budgetBytes = Math.min(budgetBytes, customByteCeiling);
+    }
+  }
+
+  if (
+    input.contextWindowTokens !== undefined &&
+    input.contextWindowTokens !== null &&
+    Number.isFinite(input.contextWindowTokens) &&
+    input.contextWindowTokens > 0
+  ) {
+    // Keep injected orchestration state under 10% of the model context window (~4 bytes/token).
+    const windowCapBytes = Math.floor(input.contextWindowTokens * 0.1 * 4);
+    budgetBytes = Math.min(budgetBytes, windowCapBytes);
+  }
+
+  return Math.max(
+    MIN_ADAPTIVE_CONTEXT_BUDGET_BYTES,
+    Math.min(MAX_ADAPTIVE_CONTEXT_BUDGET_BYTES, budgetBytes),
+  );
+}
+
+export function extractTaskSignalProfile(input: TaskSignalExtractionInput): TaskSignalProfile {
+  const prompt = input.prompt.trim();
+  const promptCharCount = prompt.length;
+  const detectedDomains: Array<string> = [];
+  for (const [domain, pattern] of DOMAIN_PATTERNS) {
+    if (pattern.test(prompt)) {
+      detectedDomains.push(domain);
+    }
+  }
+
+  const fileMatches = new Set(
+    Array.from(prompt.matchAll(FILE_PATH_PATTERN), (match) => match[0].toLowerCase()),
+  );
+  const broadScope = BROAD_SCOPE_PATTERN.test(prompt);
+  const simpleReadonly = SIMPLE_READONLY_PATTERN.test(prompt) && !broadScope;
+
+  let estimatedFileCount = Math.max(
+    clampNonNegativeInt(input.referencedFileCount ?? 0),
+    fileMatches.size,
+  );
+  if (broadScope && estimatedFileCount < 6) {
+    estimatedFileCount = 6;
+  } else if (estimatedFileCount === 0 && promptCharCount > 0 && !simpleReadonly) {
+    estimatedFileCount = detectedDomains.length >= 2 ? 2 : 1;
+  }
+
+  const numberedStepCount = Array.from(prompt.matchAll(NUMBERED_STEP_PATTERN)).length;
+  const conjunctionCount = Array.from(prompt.matchAll(STEP_CONJUNCTION_PATTERN)).length;
+  let estimatedStepCount = Math.max(
+    clampNonNegativeInt(input.estimatedStepCount ?? 0),
+    clampNonNegativeInt(input.activeChecklistItemCount ?? 0),
+    numberedStepCount,
+    conjunctionCount >= 2 ? Math.min(6, conjunctionCount + 1) : 0,
+  );
+  if (estimatedStepCount === 0 && promptCharCount > 0) {
+    estimatedStepCount = broadScope ? 4 : simpleReadonly ? 1 : detectedDomains.length >= 2 ? 2 : 1;
+  }
+
+  let workspaceRootCount = clampNonNegativeInt(input.workspaceRootCount ?? 1);
+  if (MULTI_ROOT_PATTERN.test(prompt) && workspaceRootCount < 2) {
+    workspaceRootCount = 2;
+  }
+
+  const hasFrontend = detectedDomains.includes("frontend");
+  const hasMobile = detectedDomains.includes("mobile");
+  const hasBackend = detectedDomains.includes("backend");
+  const surfaceCount = Number(hasFrontend) + Number(hasMobile) + Number(hasBackend);
+  const requiresCrossSurfaceParity = CROSS_SURFACE_PATTERN.test(prompt) || surfaceCount >= 2;
+
+  let parallelizableWorkstreams = clampNonNegativeInt(input.parallelizableWorkstreams ?? 0);
+  if (parallelizableWorkstreams === 0) {
+    if (PARALLEL_WORK_PATTERN.test(prompt) || workspaceRootCount >= 2) {
+      parallelizableWorkstreams = Math.max(2, workspaceRootCount, surfaceCount);
+    } else if (requiresCrossSurfaceParity && estimatedFileCount >= 4) {
+      parallelizableWorkstreams = Math.max(2, surfaceCount);
+    } else if (promptCharCount > 0) {
+      parallelizableWorkstreams = 1;
+    }
+  }
+
+  const hasSecuritySensitiveScope = detectedDomains.includes("security");
+  const hasMigrationDomain = detectedDomains.includes("migration");
+  const hasDebuggingDomain = detectedDomains.includes("debugging");
+  const hasArchitectureDomain = detectedDomains.includes("architecture");
+
+  const requiresIndependentVerification =
+    hasSecuritySensitiveScope ||
+    VERIFICATION_CUE_PATTERN.test(prompt) ||
+    (hasMigrationDomain && estimatedFileCount >= 2) ||
+    (requiresCrossSurfaceParity && estimatedFileCount >= 4) ||
+    estimatedFileCount >= 7;
+
+  const hasExistingScratchpadState =
+    input.hasExistingScratchpadState === true || (input.scratchpadEntryCount ?? 0) > 0;
+  const hasExistingChecklistState =
+    input.hasExistingChecklistState === true || (input.activeChecklistItemCount ?? 0) > 0;
+
+  let complexityRaw = 0;
+  if (promptCharCount >= 1_500) complexityRaw += 0.22;
+  else if (promptCharCount >= 600) complexityRaw += 0.14;
+  else if (promptCharCount >= 220) complexityRaw += 0.06;
+
+  if (estimatedFileCount >= 8) complexityRaw += 0.35;
+  else if (estimatedFileCount >= 4) complexityRaw += 0.24;
+  else if (estimatedFileCount >= 2) complexityRaw += 0.12;
+
+  if (estimatedStepCount >= 6) complexityRaw += 0.28;
+  else if (estimatedStepCount >= 3) complexityRaw += 0.18;
+  else if (estimatedStepCount >= 2) complexityRaw += 0.08;
+
+  if (workspaceRootCount >= 2) complexityRaw += 0.18;
+  if (parallelizableWorkstreams >= 2) complexityRaw += 0.2;
+  if (requiresCrossSurfaceParity) complexityRaw += 0.16;
+  if (detectedDomains.length >= 3) complexityRaw += 0.12;
+  if (hasArchitectureDomain) complexityRaw += 0.1;
+
+  if (
+    simpleReadonly &&
+    estimatedFileCount <= 1 &&
+    estimatedStepCount <= 1 &&
+    workspaceRootCount <= 1 &&
+    !hasExistingScratchpadState &&
+    !hasExistingChecklistState
+  ) {
+    complexityRaw = Math.min(complexityRaw, 0.16);
+  }
+  const complexityScore = clampUnit(complexityRaw);
+
+  let riskRaw = 0.05;
+  if (hasSecuritySensitiveScope) riskRaw += 0.5;
+  if (hasMigrationDomain) riskRaw += 0.3;
+  if (requiresCrossSurfaceParity) riskRaw += 0.15;
+  if (estimatedFileCount >= 10) riskRaw += 0.22;
+  else if (estimatedFileCount >= 5) riskRaw += 0.12;
+  if (hasDebuggingDomain && /\b(?:race|deadlock|production|corrupt|data\s+loss)\b/i.test(prompt)) {
+    riskRaw += 0.25;
+  }
+  if (VERIFICATION_CUE_PATTERN.test(prompt)) riskRaw += 0.18;
+  if (simpleReadonly && !hasSecuritySensitiveScope && !hasMigrationDomain) {
+    riskRaw = Math.min(riskRaw, 0.12);
+  }
+  const riskScore = clampUnit(riskRaw);
+
+  let uncertaintyRaw = 0.08;
+  if (UNCERTAINTY_CUE_PATTERN.test(prompt)) uncertaintyRaw += 0.48;
+  if (hasDebuggingDomain && fileMatches.size === 0) uncertaintyRaw += 0.2;
+  if (hasArchitectureDomain && fileMatches.size === 0) uncertaintyRaw += 0.18;
+  if (workspaceRootCount >= 2 && fileMatches.size === 0) uncertaintyRaw += 0.15;
+  if (simpleReadonly && !UNCERTAINTY_CUE_PATTERN.test(prompt)) {
+    uncertaintyRaw = Math.min(uncertaintyRaw, 0.15);
+  }
+  const uncertaintyScore = clampUnit(uncertaintyRaw);
+
+  const overrides = input.explicitSignals;
+  const finalComplexity =
+    overrides?.complexityScore !== undefined
+      ? clampUnit(overrides.complexityScore)
+      : complexityScore;
+  const finalRisk = overrides?.riskScore !== undefined ? clampUnit(overrides.riskScore) : riskScore;
+  const finalUncertainty =
+    overrides?.uncertaintyScore !== undefined
+      ? clampUnit(overrides.uncertaintyScore)
+      : uncertaintyScore;
+  const finalFileCount =
+    overrides?.estimatedFileCount !== undefined
+      ? clampNonNegativeInt(overrides.estimatedFileCount)
+      : estimatedFileCount;
+  const finalStepCount =
+    overrides?.estimatedStepCount !== undefined
+      ? clampNonNegativeInt(overrides.estimatedStepCount)
+      : estimatedStepCount;
+  const finalWorkspaceRoots =
+    overrides?.workspaceRootCount !== undefined
+      ? clampNonNegativeInt(overrides.workspaceRootCount)
+      : workspaceRootCount;
+  const finalParallelWorkstreams =
+    overrides?.parallelizableWorkstreams !== undefined
+      ? clampNonNegativeInt(overrides.parallelizableWorkstreams)
+      : parallelizableWorkstreams;
+
+  const finalDomains = overrides?.detectedDomains ?? detectedDomains;
+
+  return {
+    complexityScore: finalComplexity,
+    riskScore: finalRisk,
+    uncertaintyScore: finalUncertainty,
+    estimatedFileCount: finalFileCount,
+    estimatedStepCount: finalStepCount,
+    workspaceRootCount: finalWorkspaceRoots,
+    parallelizableWorkstreams: finalParallelWorkstreams,
+    requiresCrossSurfaceParity: overrides?.requiresCrossSurfaceParity ?? requiresCrossSurfaceParity,
+    requiresIndependentVerification:
+      overrides?.requiresIndependentVerification ?? requiresIndependentVerification,
+    hasSecuritySensitiveScope: overrides?.hasSecuritySensitiveScope ?? hasSecuritySensitiveScope,
+    hasExistingScratchpadState: overrides?.hasExistingScratchpadState ?? hasExistingScratchpadState,
+    hasExistingChecklistState: overrides?.hasExistingChecklistState ?? hasExistingChecklistState,
+    promptCharCount:
+      overrides?.promptCharCount !== undefined
+        ? clampNonNegativeInt(overrides.promptCharCount)
+        : promptCharCount,
+    ...(finalDomains.length > 0 ? { detectedDomains: finalDomains } : {}),
+    complexityTier:
+      overrides?.complexityTier ??
+      classifyComplexityTier(finalComplexity, finalParallelWorkstreams, finalWorkspaceRoots),
+    riskLevel: overrides?.riskLevel ?? classifyRiskLevel(finalRisk),
+  };
+}
+
+function selectSpecialistRoles(input: {
+  readonly signals: TaskSignalProfile;
+  readonly maxParallelAgents: number;
+  readonly usageSaver: UsageSaverSettings;
+  readonly escalationRiskThreshold: number;
+  readonly interactionMode: ProviderInteractionMode | undefined;
+  readonly availableSpecialistRoles: ReadonlyArray<SpecialistAgentRoleId> | undefined;
+  readonly verificationRequired: boolean;
+}): ReadonlyArray<SpecialistAgentRoleId> {
+  const { signals, maxParallelAgents, usageSaver, interactionMode, verificationRequired } = input;
+  const allowed = new Set<SpecialistAgentRoleId>(
+    input.availableSpecialistRoles ?? SPECIALIST_AGENT_ROLE_IDS,
+  );
+  const domains = new Set(signals.detectedDomains ?? []);
+
+  const verificationCandidates: Array<SpecialistAgentRoleId> = [];
+  if (signals.hasSecuritySensitiveScope || domains.has("security")) {
+    verificationCandidates.push("security-reviewer");
+  }
+  if (
+    verificationRequired ||
+    signals.riskScore >= input.escalationRiskThreshold ||
+    usageSaver.mode === "maximum-verification" ||
+    usageSaver.mode === "quality-first"
+  ) {
+    verificationCandidates.push("reviewer");
+  }
+  if (
+    domains.has("testing") ||
+    usageSaver.mode === "maximum-verification" ||
+    (verificationRequired && signals.estimatedFileCount >= 4)
+  ) {
+    verificationCandidates.push("test-engineer");
+  }
+
+  const executionCandidates: Array<SpecialistAgentRoleId> = [];
+  if (
+    domains.has("architecture") ||
+    signals.workspaceRootCount >= 2 ||
+    signals.complexityTier === "multi_workstream"
+  ) {
+    executionCandidates.push("architect");
+  }
+  if (signals.uncertaintyScore >= 0.5) {
+    executionCandidates.push("researcher");
+  }
+  if (domains.has("debugging")) {
+    executionCandidates.push("debugger");
+  }
+  if (interactionMode !== "plan") {
+    executionCandidates.push("implementer");
+  }
+  if (domains.has("performance")) {
+    executionCandidates.push("performance-specialist");
+  }
+  if (
+    signals.requiresCrossSurfaceParity ||
+    domains.has("integration") ||
+    signals.workspaceRootCount >= 2
+  ) {
+    executionCandidates.push("integration-specialist");
+  }
+
+  const filteredVerifiers = dedupeRoles(verificationCandidates).filter((role) => allowed.has(role));
+  const filteredExecution = dedupeRoles(executionCandidates).filter((role) => allowed.has(role));
+
+  const selected: Array<SpecialistAgentRoleId> = [];
+  const cap = Math.max(1, maxParallelAgents);
+
+  // Preserve at least one independent verifier slot before filling execution specialists.
+  const reserveVerifierSlot =
+    usageSaver.preserveVerificationQuality && verificationRequired && filteredVerifiers.length > 0;
+  const reservedVerifier = reserveVerifierSlot ? filteredVerifiers[0] : undefined;
+  const executionLimit = reservedVerifier !== undefined ? Math.max(0, cap - 1) : cap;
+
+  for (const role of filteredExecution) {
+    if (selected.length >= executionLimit) break;
+    selected.push(role);
+  }
+  if (reservedVerifier !== undefined && !selected.includes(reservedVerifier)) {
+    selected.push(reservedVerifier);
+  }
+  for (const role of filteredVerifiers) {
+    if (selected.length >= cap) break;
+    if (!selected.includes(role)) {
+      selected.push(role);
+    }
+  }
+
+  if (selected.length === 0) {
+    const fallback: SpecialistAgentRoleId =
+      interactionMode === "plan" ? "architect" : "implementer";
+    if (allowed.has(fallback)) {
+      selected.push(fallback);
+    } else if (allowed.size > 0) {
+      const first = SPECIALIST_AGENT_ROLE_IDS.find((role) => allowed.has(role));
+      if (first) selected.push(first);
+    }
+  }
+
+  return selected;
+}
+
+function providerSupportsTeamCoordination(
+  capabilities: OrchestrationV2ProviderCapabilities | undefined,
+): boolean {
+  if (capabilities === undefined) return true;
+  return capabilities.subagents.supportsSubagents || capabilities.tools.supportsMcpTools;
+}
+
+function computeMaxParallelAgents(input: {
+  readonly policyMax: number;
+  readonly usageSaverProfile: UsageSaverPolicyProfile;
+  readonly effectiveRuntime: RuntimeMode | undefined;
+  readonly providerCapabilities: OrchestrationV2ProviderCapabilities | undefined;
+  readonly interactionMode: ProviderInteractionMode | undefined;
+  readonly reasonCodes: Array<string>;
+}): number {
+  let maxAgents = Math.max(1, Math.min(16, Math.trunc(input.policyMax)));
+  if (input.usageSaverProfile.maxParallelAgentsCap < maxAgents) {
+    maxAgents = Math.max(1, input.usageSaverProfile.maxParallelAgentsCap);
+    input.reasonCodes.push(`usage_saver_parallel_cap_${input.usageSaverProfile.mode}`);
+  }
+  if (input.effectiveRuntime === "approval-required") {
+    const subagentApprovalsSupported =
+      input.providerCapabilities?.approvals.approvalsCanOriginateFromSubagents ?? true;
+    const supervisedCap = subagentApprovalsSupported ? 2 : 1;
+    if (supervisedCap < maxAgents) {
+      maxAgents = supervisedCap;
+      input.reasonCodes.push("runtime_mode_supervised_cap");
+    }
+  }
+  const providerSubagentCap = input.providerCapabilities?.adaptiveExecution.maxConcurrentSubagents;
+  if (
+    providerSubagentCap !== undefined &&
+    providerSubagentCap > 0 &&
+    providerSubagentCap < maxAgents
+  ) {
+    maxAgents = providerSubagentCap;
+    input.reasonCodes.push("provider_subagent_cap");
+  }
+  if (input.interactionMode === "plan" && maxAgents > 3) {
+    maxAgents = 3;
+    input.reasonCodes.push("plan_mode_parallel_cap");
+  }
+  return Math.max(1, maxAgents);
+}
+
+function buildDecisionRationale(input: {
+  readonly requestedMode: ExecutionMode;
+  readonly resolvedMode: ResolvedExecutionMode;
+  readonly activatedCapabilities: ReadonlyArray<AdaptiveCapability>;
+  readonly recommendedRoles: ReadonlyArray<SpecialistAgentRoleId>;
+  readonly signals: TaskSignalProfile;
+  readonly usageSaverMode: UsageSaverMode;
+  readonly reasonCodes: ReadonlyArray<string>;
+}): string {
+  const capList =
+    input.activatedCapabilities.length > 0 ? input.activatedCapabilities.join(", ") : "none";
+  const roleSuffix =
+    input.recommendedRoles.length > 0
+      ? ` Recommended roles: ${input.recommendedRoles.join(", ")}.`
+      : "";
+  const tier = input.signals.complexityTier ?? "simple";
+  const risk = input.signals.riskLevel ?? "low";
+  const overrideNote =
+    input.requestedMode !== "auto" ? `Requested ${input.requestedMode} mode; ` : "";
+
+  const text = `${overrideNote}Resolved ${input.resolvedMode} execution (${tier} complexity, ${risk} risk, usage saver: ${input.usageSaverMode}) with capabilities [${capList}].${roleSuffix}`;
+  return sanitizeRationaleSummary(text);
+}
+
+export function evaluateAdaptiveExecution(
+  input: EvaluateAdaptiveExecutionInput,
+): AdaptiveExecutionDecision {
+  const settings = input.settings ?? DEFAULT_ADAPTIVE_EXECUTION_SETTINGS;
+  const usageSaver = input.usageSaver ?? settings.usageSaver ?? DEFAULT_USAGE_SAVER_SETTINGS;
+  const usageProfile = resolveUsageSaverProfile(usageSaver);
+  const signals =
+    input.signals ??
+    extractTaskSignalProfile({
+      prompt: input.prompt,
+      ...input.signalHints,
+    });
+  const decidedAt = input.decidedAt ?? DateTime.formatIso(DateTime.nowUnsafe());
+  const requestedMode = settings.executionMode;
+  const reasonCodes: Array<string> = [];
+  const runtime = effectiveRuntimeMode(input.runtimeMode, input.maxRuntimeMode);
+  const providerCanTeam = providerSupportsTeamCoordination(input.providerCapabilities);
+  const supervisedBlocksTeam =
+    runtime === "approval-required" &&
+    input.providerCapabilities?.approvals.approvalsCanOriginateFromSubagents === false;
+  const providerSupportsCompaction =
+    input.providerCapabilities?.adaptiveExecution.supportsCompaction === true;
+
+  const maxParallelAgents = computeMaxParallelAgents({
+    policyMax: settings.orchestrationPolicy.maxParallelAgents,
+    usageSaverProfile: usageProfile,
+    effectiveRuntime: runtime,
+    providerCapabilities: input.providerCapabilities,
+    interactionMode: input.interactionMode,
+    reasonCodes,
+  });
+
+  const verificationRequired =
+    signals.requiresIndependentVerification ||
+    signals.hasSecuritySensitiveScope ||
+    signals.riskScore >= settings.orchestrationPolicy.escalationRiskThreshold ||
+    signals.riskLevel === "critical" ||
+    (usageProfile.mode === "maximum-verification" && signals.complexityScore >= 0.25);
+
+  const canUseScratchpad = settings.capabilities.scratchpadPolicy !== "disabled";
+  const canUseChecklist = settings.capabilities.checklistPolicy !== "disabled";
+  const canUseTeam =
+    settings.capabilities.teamPolicy !== "disabled" && providerCanTeam && !supervisedBlocksTeam;
+
+  const scratchpadThreshold = clampUnit(0.42 + usageProfile.scratchpadThresholdOffset);
+  const checklistThreshold = clampUnit(0.48 + usageProfile.checklistThresholdOffset);
+  const teamComplexityThreshold = clampUnit(0.58 + usageProfile.teamThresholdOffset);
+  const fileCountForScratchpad = usageProfile.mode === "efficiency-first" ? 5 : 3;
+  const stepCountForChecklist = usageProfile.mode === "efficiency-first" ? 5 : 3;
+
+  const autoNeedsScratchpad =
+    canUseScratchpad &&
+    (settings.capabilities.scratchpadPolicy === "enabled" ||
+      signals.hasExistingScratchpadState ||
+      signals.uncertaintyScore >= scratchpadThreshold ||
+      signals.estimatedFileCount >= fileCountForScratchpad ||
+      signals.promptCharCount >= 900 ||
+      signals.complexityScore >= scratchpadThreshold);
+
+  const autoNeedsChecklist =
+    canUseChecklist &&
+    (settings.capabilities.checklistPolicy === "enabled" ||
+      signals.hasExistingChecklistState ||
+      signals.estimatedStepCount >= stepCountForChecklist ||
+      signals.requiresCrossSurfaceParity ||
+      signals.complexityScore >= checklistThreshold);
+
+  const autoNeedsReview =
+    verificationRequired ||
+    (usageProfile.preferIndependentVerification &&
+      (signals.riskScore >= 0.35 || signals.complexityScore >= 0.45));
+
+  const needsCompaction =
+    providerSupportsCompaction &&
+    (signals.promptCharCount >= 4_000 || (input.telemetry?.contextInjectionBytes ?? 0) >= 16_000);
+
+  let resolvedMode: ResolvedExecutionMode;
+  const capabilities: Array<AdaptiveCapability> = [];
+  let recommendedRoles: ReadonlyArray<SpecialistAgentRoleId> = [];
+
+  if (requestedMode === "native") {
+    resolvedMode = "native";
+    reasonCodes.push("user_override_native");
+  } else if (requestedMode === "manual") {
+    reasonCodes.push("user_override_manual");
+    if (settings.capabilities.scratchpadPolicy === "enabled") capabilities.push("scratchpad");
+    if (settings.capabilities.checklistPolicy === "enabled") capabilities.push("checklist");
+    if (settings.capabilities.teamPolicy === "enabled" && providerCanTeam) {
+      resolvedMode = "team";
+      capabilities.push("team");
+      if (autoNeedsReview && usageSaver.preserveVerificationQuality) capabilities.push("review");
+      if (input.interactionMode !== "plan" && signals.estimatedFileCount >= 3) {
+        capabilities.push("reservations");
+      }
+      recommendedRoles = selectSpecialistRoles({
+        signals,
+        maxParallelAgents,
+        usageSaver,
+        escalationRiskThreshold: settings.orchestrationPolicy.escalationRiskThreshold,
+        interactionMode: input.interactionMode,
+        availableSpecialistRoles: input.availableSpecialistRoles,
+        verificationRequired,
+      });
+    } else if (capabilities.length > 0) {
+      resolvedMode = "augmented";
+    } else {
+      resolvedMode = "native";
+    }
+  } else if (requestedMode === "augmented") {
+    resolvedMode = "augmented";
+    reasonCodes.push("user_override_augmented");
+    if (autoNeedsScratchpad) capabilities.push("scratchpad");
+    if (autoNeedsChecklist) capabilities.push("checklist");
+    if (capabilities.length === 0) {
+      if (canUseScratchpad) capabilities.push("scratchpad");
+      else if (canUseChecklist) capabilities.push("checklist");
+    }
+    if (autoNeedsReview) capabilities.push("review");
+    if (needsCompaction) capabilities.push("compaction");
+  } else if (requestedMode === "team") {
+    reasonCodes.push("user_override_team");
+    if (!providerCanTeam) {
+      resolvedMode = "augmented";
+      reasonCodes.push("provider_lacks_delegation_fallback");
+      if (canUseScratchpad) capabilities.push("scratchpad");
+      if (canUseChecklist) capabilities.push("checklist");
+      if (autoNeedsReview) capabilities.push("review");
+    } else {
+      resolvedMode = "team";
+      capabilities.push("team");
+      if (canUseScratchpad && (autoNeedsScratchpad || signals.estimatedFileCount >= 2)) {
+        capabilities.push("scratchpad");
+      }
+      if (canUseChecklist && (autoNeedsChecklist || signals.estimatedStepCount >= 2)) {
+        capabilities.push("checklist");
+      }
+      if (
+        input.interactionMode !== "plan" &&
+        (signals.parallelizableWorkstreams >= 2 || signals.estimatedFileCount >= 3)
+      ) {
+        capabilities.push("reservations");
+      }
+      if (autoNeedsReview) capabilities.push("review");
+      if (needsCompaction) capabilities.push("compaction");
+      recommendedRoles = selectSpecialistRoles({
+        signals,
+        maxParallelAgents,
+        usageSaver,
+        escalationRiskThreshold: settings.orchestrationPolicy.escalationRiskThreshold,
+        interactionMode: input.interactionMode,
+        availableSpecialistRoles: input.availableSpecialistRoles,
+        verificationRequired,
+      });
+    }
+  } else if (requestedMode === "hybrid") {
+    resolvedMode = "hybrid";
+    reasonCodes.push("user_override_hybrid");
+    if (autoNeedsScratchpad) capabilities.push("scratchpad");
+    if (autoNeedsChecklist) capabilities.push("checklist");
+    if (autoNeedsReview) capabilities.push("review");
+    if (needsCompaction) capabilities.push("compaction");
+  } else {
+    // Auto adaptive routing across Modes A, B, C, and D.
+    const teamForced = settings.capabilities.teamPolicy === "enabled" && canUseTeam;
+    const teamJustified =
+      canUseTeam &&
+      (teamForced ||
+        signals.complexityTier === "multi_workstream" ||
+        (signals.parallelizableWorkstreams >= 2 &&
+          signals.complexityScore >= teamComplexityThreshold) ||
+        (signals.workspaceRootCount >= 2 &&
+          signals.complexityScore >= clampUnit(0.45 + usageProfile.teamThresholdOffset)) ||
+        (signals.requiresCrossSurfaceParity &&
+          signals.estimatedFileCount >= 4 &&
+          signals.complexityScore >= clampUnit(0.5 + usageProfile.teamThresholdOffset)) ||
+        ((signals.riskScore >= settings.orchestrationPolicy.escalationRiskThreshold ||
+          signals.riskLevel === "critical") &&
+          (signals.requiresIndependentVerification || signals.hasSecuritySensitiveScope)) ||
+        (usageProfile.mode === "maximum-verification" &&
+          signals.complexityScore >= 0.45 &&
+          (signals.requiresIndependentVerification || signals.estimatedFileCount >= 3)));
+
+    const hybridJustified =
+      !teamJustified &&
+      settings.orchestrationPolicy.allowDynamicEscalation &&
+      ((signals.uncertaintyScore >= 0.55 &&
+        signals.complexityScore >= 0.25 &&
+        signals.complexityScore < teamComplexityThreshold) ||
+        (signals.riskScore >= Math.max(0.42, settings.orchestrationPolicy.escalationRiskThreshold - 0.18) &&
+          signals.complexityScore >= 0.28 &&
+          canUseTeam));
+
+    if (teamJustified) {
+      resolvedMode = "team";
+      if (teamForced) reasonCodes.push("capability_team_enabled");
+      if (signals.parallelizableWorkstreams >= 2) reasonCodes.push("parallel_workstreams");
+      if (signals.workspaceRootCount >= 2) reasonCodes.push("multi_root_scope");
+      if (signals.requiresCrossSurfaceParity) reasonCodes.push("cross_surface_parity");
+      if (signals.riskScore >= settings.orchestrationPolicy.escalationRiskThreshold) {
+        reasonCodes.push("high_risk_independent_verification");
+      }
+      if (usageProfile.mode === "maximum-verification") {
+        reasonCodes.push("usage_saver_maximum_verification");
+      }
+      capabilities.push("team");
+      if (canUseScratchpad && (autoNeedsScratchpad || signals.workspaceRootCount >= 2)) {
+        capabilities.push("scratchpad");
+      }
+      if (canUseChecklist && (autoNeedsChecklist || signals.parallelizableWorkstreams >= 2)) {
+        capabilities.push("checklist");
+      }
+      if (
+        input.interactionMode !== "plan" &&
+        (signals.parallelizableWorkstreams >= 2 || signals.estimatedFileCount >= 3)
+      ) {
+        capabilities.push("reservations");
+      }
+      if (autoNeedsReview) capabilities.push("review");
+      if (needsCompaction) capabilities.push("compaction");
+      recommendedRoles = selectSpecialistRoles({
+        signals,
+        maxParallelAgents,
+        usageSaver,
+        escalationRiskThreshold: settings.orchestrationPolicy.escalationRiskThreshold,
+        interactionMode: input.interactionMode,
+        availableSpecialistRoles: input.availableSpecialistRoles,
+        verificationRequired,
+      });
+    } else if (hybridJustified) {
+      resolvedMode = "hybrid";
+      reasonCodes.push("hybrid_uncertain_or_borderline_scope");
+      if (autoNeedsScratchpad) {
+        capabilities.push("scratchpad");
+        reasonCodes.push("scratchpad_state_retention");
+      }
+      if (autoNeedsChecklist) {
+        capabilities.push("checklist");
+        reasonCodes.push("checklist_milestone_tracking");
+      }
+      if (autoNeedsReview) {
+        capabilities.push("review");
+        reasonCodes.push("verification_preserved");
+      }
+      if (needsCompaction) capabilities.push("compaction");
+    } else if (autoNeedsScratchpad || autoNeedsChecklist || autoNeedsReview) {
+      resolvedMode = "augmented";
+      if (autoNeedsScratchpad) {
+        capabilities.push("scratchpad");
+        reasonCodes.push(
+          settings.capabilities.scratchpadPolicy === "enabled"
+            ? "capability_scratchpad_enabled"
+            : "scratchpad_state_retention",
+        );
+      }
+      if (autoNeedsChecklist) {
+        capabilities.push("checklist");
+        reasonCodes.push(
+          settings.capabilities.checklistPolicy === "enabled"
+            ? "capability_checklist_enabled"
+            : "checklist_milestone_tracking",
+        );
+      }
+      if (autoNeedsReview) {
+        capabilities.push("review");
+        reasonCodes.push("verification_preserved");
+      }
+      if (needsCompaction) capabilities.push("compaction");
+    } else {
+      resolvedMode = "native";
+      reasonCodes.push("localized_low_overhead_task");
+    }
+  }
+
+  const activatedCapabilities = dedupeCapabilities(capabilities);
+  const finalMaxParallel = resolvedMode === "team" ? maxParallelAgents : 1;
+  const finalReasonCodes = reasonCodes.length > 0 ? [...new Set(reasonCodes)] : ["adaptive_default"];
+
+  return {
+    requestedMode,
+    resolvedMode,
+    rationaleSummary: buildDecisionRationale({
+      requestedMode,
+      resolvedMode,
+      activatedCapabilities,
+      recommendedRoles,
+      signals,
+      usageSaverMode: usageSaver.mode,
+      reasonCodes: finalReasonCodes,
+    }),
+    reasonCodes: finalReasonCodes,
+    activatedCapabilities,
+    ...(recommendedRoles.length > 0 ? { recommendedRoles } : {}),
+    maxParallelAgents: finalMaxParallel,
+    usageSaverMode: usageSaver.mode,
+    signals,
+    decidedAt,
+  };
+}
+
+export function evaluateInFlightTransition(
+  input: EvaluateInFlightTransitionInput,
+): InFlightTransitionResult {
+  const { currentDecision } = input;
+  const settings = input.settings ?? DEFAULT_ADAPTIVE_EXECUTION_SETTINGS;
+  const usageSaver = input.usageSaver ?? settings.usageSaver ?? DEFAULT_USAGE_SAVER_SETTINGS;
+  const usageProfile = resolveUsageSaverProfile(usageSaver);
+  const transitionedAt = input.transitionedAt ?? DateTime.formatIso(DateTime.nowUnsafe());
+
+  const noTransition = (): InFlightTransitionResult => ({
+    shouldTransition: false,
+    transition: null,
+    nextDecision: currentDecision,
+  });
+
+  if (
+    !settings.orchestrationPolicy.allowDynamicEscalation ||
+    currentDecision.requestedMode === "native" ||
+    currentDecision.requestedMode === "manual"
+  ) {
+    return noTransition();
+  }
+
+  const signals = input.signals ?? currentDecision.signals;
+  const runtime = effectiveRuntimeMode(input.runtimeMode, input.maxRuntimeMode);
+  const providerCanTeam = providerSupportsTeamCoordination(input.providerCapabilities);
+  const supervisedBlocksTeam =
+    runtime === "approval-required" &&
+    input.providerCapabilities?.approvals.approvalsCanOriginateFromSubagents === false;
+  const canUseTeam =
+    settings.capabilities.teamPolicy !== "disabled" && providerCanTeam && !supervisedBlocksTeam;
+  const canUseScratchpad = settings.capabilities.scratchpadPolicy !== "disabled";
+  const canUseChecklist = settings.capabilities.checklistPolicy !== "disabled";
+  const providerSupportsCompaction =
+    input.providerCapabilities?.adaptiveExecution.supportsCompaction === true;
+
+  const currentCaps = new Set<AdaptiveCapability>(currentDecision.activatedCapabilities);
+  const nextCaps = new Set<AdaptiveCapability>(currentDecision.activatedCapabilities);
+  const deactivatedCaps: Array<AdaptiveCapability> = [];
+  const reasonCodes: Array<string> = [];
+
+  const contextPressure = (input.contextOccupancyRatio ?? 0) >= 0.75;
+  const highRiskThreshold = settings.orchestrationPolicy.escalationRiskThreshold;
+  const riskScore = signals?.riskScore ?? 0;
+  const riskCrossedThreshold = riskScore >= highRiskThreshold || signals?.riskLevel === "critical";
+  const discoveredDependencies = clampNonNegativeInt(input.discoveredDependencyCount ?? 0);
+  const activeChecklistItems = clampNonNegativeInt(input.activeChecklistItemCount ?? 0);
+  const remainingChecklistItems = clampNonNegativeInt(
+    input.remainingChecklistItemCount ?? activeChecklistItems,
+  );
+  const blockedChecklistItems = clampNonNegativeInt(input.blockedChecklistItemCount ?? 0);
+  const verificationFailures = clampNonNegativeInt(
+    input.verificationFailureCount ?? input.telemetry?.verificationFailCount ?? 0,
+  );
+  const repeatedFileReads = clampNonNegativeInt(input.telemetry?.repeatedFileReadCount ?? 0);
+  const turnsSinceLast = input.turnsSinceLastTransition;
+
+  // 1. Check escalation triggers (immediate on safety/context pressure/failures).
+  if (contextPressure) {
+    if (canUseScratchpad && !nextCaps.has("scratchpad")) {
+      nextCaps.add("scratchpad");
+      reasonCodes.push("pre_compaction_context_pressure");
+    }
+    if (providerSupportsCompaction && !nextCaps.has("compaction")) {
+      nextCaps.add("compaction");
+      reasonCodes.push("compaction_checkpoint_activated");
+    }
+  }
+
+  if (repeatedFileReads >= 3 && canUseScratchpad && !nextCaps.has("scratchpad")) {
+    nextCaps.add("scratchpad");
+    reasonCodes.push("repeated_file_reads_cache_needed");
+  }
+
+  if (
+    (discoveredDependencies >= 2 || activeChecklistItems >= 3) &&
+    canUseChecklist &&
+    !nextCaps.has("checklist")
+  ) {
+    nextCaps.add("checklist");
+    reasonCodes.push("growing_task_dependencies");
+  }
+
+  if (verificationFailures >= 1) {
+    if (canUseScratchpad && !nextCaps.has("scratchpad")) {
+      nextCaps.add("scratchpad");
+      reasonCodes.push("verification_failure_tracking");
+    }
+    if (canUseChecklist && !nextCaps.has("checklist")) {
+      nextCaps.add("checklist");
+      reasonCodes.push("verification_failure_tracking");
+    }
+    if (verificationFailures >= 2 && !nextCaps.has("review")) {
+      nextCaps.add("review");
+      reasonCodes.push("repeated_verification_failures");
+    }
+  }
+
+  const maxReviewRounds = settings.orchestrationPolicy.maxReviewRounds;
+  const reviewRoundsCompleted = clampNonNegativeInt(input.reviewRoundsCompleted ?? 0);
+  const reviewBudgetRemaining = reviewRoundsCompleted < maxReviewRounds;
+
+  const shouldEscalateToTeam =
+    currentDecision.resolvedMode !== "team" &&
+    canUseTeam &&
+    ((riskCrossedThreshold && reviewBudgetRemaining) ||
+      (verificationFailures >= 2 && reviewBudgetRemaining) ||
+      (discoveredDependencies >= 4 &&
+        ((signals?.parallelizableWorkstreams ?? 1) >= 2 || blockedChecklistItems >= 1)));
+
+  let toMode: ResolvedExecutionMode = currentDecision.resolvedMode;
+  let direction: ExecutionModeTransitionDirection | null = null;
+  let nextRoles: ReadonlyArray<SpecialistAgentRoleId> = currentDecision.recommendedRoles ?? [];
+  const releasedRoles: Array<SpecialistAgentRoleId> = [];
+
+  if (shouldEscalateToTeam) {
+    toMode = "team";
+    direction = "escalate";
+    nextCaps.add("team");
+    if (riskCrossedThreshold) reasonCodes.push("risk_crossed_escalation_threshold");
+    if (discoveredDependencies >= 4) reasonCodes.push("parallel_dependencies_discovered");
+    if (canUseScratchpad) nextCaps.add("scratchpad");
+    if (canUseChecklist) nextCaps.add("checklist");
+    if (riskCrossedThreshold || verificationFailures >= 2) nextCaps.add("review");
+    if (input.interactionMode !== "plan" && discoveredDependencies >= 3) {
+      nextCaps.add("reservations");
+    }
+
+    const escalationMaxAgents = computeMaxParallelAgents({
+      policyMax: settings.orchestrationPolicy.maxParallelAgents,
+      usageSaverProfile: usageProfile,
+      effectiveRuntime: runtime,
+      providerCapabilities: input.providerCapabilities,
+      interactionMode: input.interactionMode,
+      reasonCodes,
+    });
+
+    const escalationRoles: Array<SpecialistAgentRoleId> = [];
+    if (signals?.hasSecuritySensitiveScope) {
+      escalationRoles.push("security-reviewer");
+    } else if (riskCrossedThreshold || verificationFailures >= 2) {
+      escalationRoles.push("reviewer");
+    }
+    if (verificationFailures >= 2) {
+      escalationRoles.push("debugger");
+    }
+    if (discoveredDependencies >= 4 && input.interactionMode !== "plan") {
+      escalationRoles.push("implementer");
+    }
+    if (escalationRoles.length === 0) {
+      escalationRoles.push("reviewer");
+    }
+    nextRoles = dedupeRoles([...(input.activeRoles ?? []), ...escalationRoles]).slice(
+      0,
+      escalationMaxAgents,
+    );
+  } else if (
+    (currentDecision.resolvedMode === "native" || currentDecision.resolvedMode === "hybrid") &&
+    nextCaps.size > currentCaps.size
+  ) {
+    toMode = "augmented";
+    direction = "escalate";
+  } else if (nextCaps.size > currentCaps.size) {
+    toMode = currentDecision.resolvedMode;
+    direction = "reconfigure";
+  }
+
+  // 2. Check role release and hysteresis-guarded de-escalation when not escalating.
+  if (direction === null) {
+    const activeRoles = input.activeRoles ?? currentDecision.recommendedRoles ?? [];
+    const completedSet = new Set<SpecialistAgentRoleId>(input.completedRoles ?? []);
+
+    for (const role of activeRoles) {
+      if (completedSet.has(role)) {
+        releasedRoles.push(role);
+      }
+    }
+    const remainingRoles = activeRoles.filter((role) => !completedSet.has(role));
+
+    if (!reviewBudgetRemaining) {
+      for (const verifier of INDEPENDENT_VERIFIER_ROLES) {
+        if (completedSet.has(verifier) && !releasedRoles.includes(verifier)) {
+          releasedRoles.push(verifier);
+        }
+      }
+      if (releasedRoles.length > 0) {
+        reasonCodes.push("max_review_rounds_reached");
+      }
+    }
+
+    const hysteresisSatisfied =
+      turnsSinceLast === undefined || turnsSinceLast >= HYSTERESIS_MIN_TURNS_FOR_DEESCALATION;
+    const riskBelowHysteresis =
+      riskScore <= Math.max(0, highRiskThreshold - HYSTERESIS_RISK_MARGIN);
+    const workConcluding =
+      remainingRoles.length === 0 &&
+      remainingChecklistItems <= 1 &&
+      blockedChecklistItems === 0 &&
+      verificationFailures === 0 &&
+      !contextPressure;
+
+    if (
+      currentDecision.resolvedMode === "team" &&
+      hysteresisSatisfied &&
+      riskBelowHysteresis &&
+      workConcluding &&
+      (releasedRoles.length > 0 || activeRoles.length === 0)
+    ) {
+      const keepAugmented =
+        remainingChecklistItems > 0 ||
+        signals?.hasExistingScratchpadState === true ||
+        currentCaps.has("scratchpad");
+      toMode = keepAugmented ? "augmented" : "native";
+      direction = "deescalate";
+      reasonCodes.push("team_collaboration_no_longer_needed");
+      if (nextCaps.delete("team")) deactivatedCaps.push("team");
+      if (nextCaps.delete("reservations")) deactivatedCaps.push("reservations");
+      if (toMode === "native") {
+        deactivatedCaps.push(...nextCaps);
+        nextCaps.clear();
+      }
+      nextRoles = [];
+    } else if (releasedRoles.length > 0) {
+      toMode = currentDecision.resolvedMode;
+      direction = "reconfigure";
+      reasonCodes.push("released_completed_specialist_roles");
+      nextRoles = remainingRoles;
+    } else if (
+      currentDecision.resolvedMode === "augmented" &&
+      hysteresisSatisfied &&
+      riskBelowHysteresis &&
+      remainingChecklistItems === 0 &&
+      blockedChecklistItems === 0 &&
+      verificationFailures === 0 &&
+      !contextPressure &&
+      signals?.hasExistingScratchpadState !== true &&
+      signals?.hasExistingChecklistState !== true &&
+      settings.capabilities.scratchpadPolicy === "auto" &&
+      settings.capabilities.checklistPolicy === "auto" &&
+      currentCaps.size > 0 &&
+      input.remainingChecklistItemCount === 0
+    ) {
+      toMode = "native";
+      direction = "deescalate";
+      reasonCodes.push("overhead_no_longer_justified");
+      deactivatedCaps.push(...nextCaps);
+      nextCaps.clear();
+      nextRoles = [];
+    }
+  }
+
+  if (direction === null) {
+    return noTransition();
+  }
+
+  const activatedCapabilities = dedupeCapabilities([...nextCaps]);
+  const dedupedDeactivated = dedupeCapabilities(deactivatedCaps);
+  const dedupedReleased = dedupeRoles(releasedRoles);
+  const dedupedReasons = reasonCodes.length > 0 ? [...new Set(reasonCodes)] : ["in_flight_update"];
+
+  const transitionRationale = sanitizeRationaleSummary(
+    `In-flight ${direction} from ${currentDecision.resolvedMode} to ${toMode}: ${dedupedReasons.join(", ")}.`,
+  );
+
+  const transition: ExecutionModeTransition = {
+    fromMode: currentDecision.resolvedMode,
+    toMode,
+    direction,
+    rationaleSummary: transitionRationale,
+    reasonCodes: dedupedReasons,
+    activatedCapabilities,
+    ...(dedupedDeactivated.length > 0 ? { deactivatedCapabilities: dedupedDeactivated } : {}),
+    releasedRoles: dedupedReleased,
+    transitionedAt,
+    ...(input.turnId ? { turnId: input.turnId } : {}),
+  };
+
+  const nextMaxParallel =
+    toMode === "team"
+      ? Math.max(
+          currentDecision.maxParallelAgents,
+          computeMaxParallelAgents({
+            policyMax: settings.orchestrationPolicy.maxParallelAgents,
+            usageSaverProfile: usageProfile,
+            effectiveRuntime: runtime,
+            providerCapabilities: input.providerCapabilities,
+            interactionMode: input.interactionMode,
+            reasonCodes: [],
+          }),
+        )
+      : 1;
+
+  const nextDecision: AdaptiveExecutionDecision = {
+    requestedMode: currentDecision.requestedMode,
+    resolvedMode: toMode,
+    rationaleSummary: transitionRationale,
+    reasonCodes: dedupedReasons,
+    activatedCapabilities,
+    ...(nextRoles.length > 0 ? { recommendedRoles: nextRoles } : {}),
+    ...(dedupedReleased.length > 0 ? { releasedRoles: dedupedReleased } : {}),
+    maxParallelAgents: nextMaxParallel,
+    usageSaverMode: usageSaver.mode,
+    ...(signals ? { signals } : {}),
+    decidedAt: transitionedAt,
+  };
+
+  return {
+    shouldTransition: true,
+    transition,
+    nextDecision,
+  };
+}

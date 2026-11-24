@@ -671,6 +671,15 @@ export const ClaudeProviderCapabilitiesV2 = {
   runtimePolicy: {
     enforcement: "native",
   },
+  adaptiveExecution: {
+    supportsCompaction: true,
+    defaultContextWindowTokens: 200_000,
+    supportsNativeTaskManagement: true,
+    supportsStructuredOutput: false,
+    supportsReasoningEffort: true,
+    supportsCostTelemetry: true,
+    maxConcurrentSubagents: 4,
+  },
 } satisfies OrchestrationV2ProviderCapabilities;
 
 const CLAUDE_CODE_PRESET_TOOLS = {

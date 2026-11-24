@@ -423,4 +423,50 @@ describe("scan cache round trip", () => {
     const restored = decodeScanCache(JSON.parse(JSON.stringify(poisoned)), TEST_FORMAT_MAP);
     expect(restored.has("/a.jsonl")).toBe(false);
   });
+
+  it("round-trips kiro, fx, and acpRegistry cached entries through TEST_FORMAT_MAP", () => {
+    const original: ScanCache = new Map([
+      [
+        "/kiro.jsonl",
+        {
+          size: 32,
+          mtimeMs: 100,
+          provider: "kiro",
+          records: [record({ provider: "kiro", model: "kiro-default", dedupeKey: "kiro_1" })],
+          tailRecords: [],
+          malformedRecords: 0,
+          position: position(),
+        },
+      ],
+      [
+        "/fx.jsonl",
+        {
+          size: 48,
+          mtimeMs: 200,
+          provider: "fx",
+          records: [record({ provider: "fx", model: "fx-default", dedupeKey: "fx_1" })],
+          tailRecords: [],
+          malformedRecords: 0,
+          position: position(),
+        },
+      ],
+      [
+        "/acp-registry.jsonl",
+        {
+          size: 64,
+          mtimeMs: 300,
+          provider: "acpRegistry",
+          records: [
+            record({ provider: "acpRegistry", model: "acp-agent-1", dedupeKey: "acp_1" }),
+          ],
+          tailRecords: [],
+          malformedRecords: 0,
+          position: position(),
+        },
+      ],
+    ]);
+
+    const restored = decodeScanCache(parse(makeScanCacheWriter()(original, {})), TEST_FORMAT_MAP);
+    expect(restored).toEqual(original);
+  });
 });

@@ -204,6 +204,15 @@ const OpenCodeProviderCapabilitiesV2 = {
   runtimePolicy: {
     enforcement: "native",
   },
+  adaptiveExecution: {
+    supportsCompaction: true,
+    defaultContextWindowTokens: null,
+    supportsNativeTaskManagement: true,
+    supportsStructuredOutput: false,
+    supportsReasoningEffort: true,
+    supportsCostTelemetry: true,
+    maxConcurrentSubagents: 4,
+  },
 } satisfies OrchestrationV2ProviderCapabilities;
 
 type TerminalTurnStatus = Extract<

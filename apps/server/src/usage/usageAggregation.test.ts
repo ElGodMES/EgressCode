@@ -289,6 +289,37 @@ describe("UsageAggregator", () => {
     expect(result.buckets[0]?.costUsd).toBeCloseTo(0.00925, 9);
     expect(result.buckets[0]?.unpricedRecords).toBe(0);
   });
+
+  it("aggregates and filters kiro, fx, and acpRegistry records cleanly", () => {
+    const aggregator = new UsageAggregator({
+      timeZone: "UTC",
+      sinceDay: "2026-08-01",
+      untilDay: "2026-08-31",
+      rates,
+      modelFilter: {
+        include: [
+          { provider: "kiro", model: "claude-fable-5" },
+          { provider: "fx", model: "claude-fable-5" },
+          { provider: "acpRegistry", model: "claude-fable-5" },
+        ],
+      },
+    });
+    aggregator.add(record({ provider: "claude", sessionId: "session-claude" }));
+    aggregator.add(record({ provider: "kiro", sessionId: "session-kiro" }));
+    aggregator.add(record({ provider: "fx", sessionId: "session-fx" }));
+    aggregator.add(record({ provider: "acpRegistry", sessionId: "session-acp" }));
+    const result = aggregator.finish();
+
+    expect(result.buckets.map((bucket) => bucket.provider).sort()).toEqual([
+      "acpRegistry",
+      "fx",
+      "kiro",
+    ]);
+    for (const bucket of result.buckets) {
+      expect(bucket.records).toBe(1);
+      expect(bucket.totals.outputTokens).toBe(50);
+    }
+  });
 });
 
 describe("resolveModelAliases", () => {

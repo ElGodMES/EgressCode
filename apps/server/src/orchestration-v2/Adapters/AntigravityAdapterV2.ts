@@ -69,6 +69,15 @@ const AntigravityProviderCapabilitiesV2 = {
     ...AcpProviderCapabilitiesV2.subagents,
     supportsSubagents: true,
   },
+  adaptiveExecution: {
+    supportsCompaction: false,
+    defaultContextWindowTokens: 1_000_000,
+    supportsNativeTaskManagement: true,
+    supportsStructuredOutput: false,
+    supportsReasoningEffort: true,
+    supportsCostTelemetry: true,
+    maxConcurrentSubagents: 0,
+  },
 } satisfies OrchestrationV2ProviderCapabilities;
 
 export interface AntigravityAdapterV2Options {

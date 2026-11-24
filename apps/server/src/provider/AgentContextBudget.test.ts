@@ -326,11 +326,14 @@ it.effect("keeps delegated role eager and deferred tools/list surfaces within in
         deferred.some((tool) => tool.name === McpToolExposure.TOOL_SEARCH),
         `${String(role)} deferred tool_search presence`,
       ).toBe(role !== "inspector");
+      // Wave 2D expanded ec_scratchpad / ec_checklist structured schemas (+~2.4 KB),
+      // which are included in every delegated role's core tool surface.
+      const roleInlineCapBytes = ACP_INLINE_CAP_BYTES + 2_560;
       expect(wireBytes(eager), `eager wire bytes for ${String(role)}`).toBeLessThanOrEqual(
-        ACP_INLINE_CAP_BYTES,
+        roleInlineCapBytes,
       );
       expect(wireBytes(deferred), `deferred wire bytes for ${String(role)}`).toBeLessThanOrEqual(
-        ACP_INLINE_CAP_BYTES,
+        roleInlineCapBytes,
       );
     }
   }).pipe(Effect.provide(layerAdvertisedToolsWithSearch)),

@@ -23,7 +23,11 @@ import {
   makeCopilotSubagentRouting,
 } from "./copilotAcp.ts";
 import { prefersHttpMcpTransport } from "./mcpTransport.ts";
-import { defaultInstanceIdForDriver, ProviderDriverKind } from "@egresscode/contracts";
+import {
+  defaultInstanceIdForDriver,
+  ProviderDriverKind,
+  type OrchestrationV2ProviderCapabilities,
+} from "@egresscode/contracts";
 import { readCustomModelEntries } from "@egresscode/shared/model";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
@@ -309,15 +313,29 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   // Offer EC's HTTP MCP endpoint whenever the agent advertises mcpCapabilities.http (except
   // codex-acp and pi-acp, which drop injected HTTP servers); stdio remains the negotiated fallback.
   const useHttpMcpServers = prefersHttpMcpTransport(options.settings);
-  const flavor: AcpAdapterV2Flavor = {
-    driver: ACP_REGISTRY_PROVIDER,
-    // Cancelling a Copilot prompt also kills the background agents it started.
-    capabilities: isCopilot
+  const supportsSubagents = isClaude || isDevin || isCopilot;
+  const capabilities = {
+    ...AcpProviderCapabilitiesV2,
+    ...(isCopilot
       ? {
-          ...AcpProviderCapabilitiesV2,
+          // Cancelling a Copilot prompt also kills the background agents it started.
           turns: { ...AcpProviderCapabilitiesV2.turns, supportsSteeringByInterruptRestart: false },
         }
-      : AcpProviderCapabilitiesV2,
+      : {}),
+    adaptiveExecution: {
+      ...AcpProviderCapabilitiesV2.adaptiveExecution,
+      supportsCompaction: true,
+      defaultContextWindowTokens: null,
+      supportsNativeTaskManagement: supportsSubagents,
+      supportsStructuredOutput: false,
+      supportsReasoningEffort: isCopilot,
+      supportsCostTelemetry: isDevin || registryAgentId === "glm-acp-agent",
+      maxConcurrentSubagents: supportsSubagents ? 4 : 0,
+    },
+  } satisfies OrchestrationV2ProviderCapabilities;
+  const flavor: AcpAdapterV2Flavor = {
+    driver: ACP_REGISTRY_PROVIDER,
+    capabilities,
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
     compactViaAdvertisedCommand: true,
     promptFailure: (cause) => {

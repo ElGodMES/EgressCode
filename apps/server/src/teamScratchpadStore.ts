@@ -1,5 +1,12 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto digest is effectful; sync SHA-256 hashing keeps content/file hash helpers simple and deterministic.
+import * as NodeCrypto from "node:crypto";
+
 import {
+  AdaptiveExecutionDecision,
+  type ChecklistItemStatus,
   CompletionReceiptSummary,
+  ExecutionModeTransition,
+  ExecutionTelemetrySnapshot,
   type NodeId,
   OrchestrationV2FileReservation,
   type OrchestrationV2FileReservationMode,
@@ -9,10 +16,15 @@ import {
   type OrchestrationV2ScratchpadEntry,
   type OrchestrationV2ThreadScratchpad,
   type OrchestrationV2ThreadShell,
+  type ReservationConflictMode,
   type RunId,
+  type ScratchpadEntryKind,
+  ScratchpadEntryMetadata,
+  type ScratchpadScope,
   OrchestratorMcpFailure,
   type ThreadId,
   TrimmedNonEmptyString,
+  VerificationEvidence,
 } from "@egresscode/contracts";
 import { isWindowsRenameLock } from "@egresscode/shared/atomicWrite";
 import * as HostProcess from "@egresscode/shared/HostProcess";
@@ -53,7 +65,7 @@ import {
   type ChecklistItem,
   type ChecklistItemInput,
   type ChecklistItemMetadata,
-  type ChecklistItemStatus,
+  type ChecklistItemStatus as SharedChecklistItemStatus,
   type ScratchpadNoteEntry,
 } from "@egresscode/shared/scratchpad";
 import * as Context from "effect/Context";
@@ -80,8 +92,16 @@ export const TEAM_CHECKLIST_FILE_NAME = "checklist.md";
 export const TEAM_RESERVATIONS_FILE_NAME = "reservations.json";
 export const TEAM_RECEIPTS_FILE_NAME = "receipts.json";
 const TEAM_DELEGATED_TASKS_FILE_NAME = "delegated-tasks.json";
+const TEAM_SCRATCHPAD_INDEX_FILE_NAME = "scratchpad-index.json";
+const TEAM_CHECKLIST_META_FILE_NAME = "checklist-meta.json";
 const MAX_TEAM_RECEIPTS = 100;
 const MAX_TEAM_DELEGATED_TASKS = 200;
+const MAX_INDEXED_SCRATCHPAD_ENTRIES = 500;
+const MAX_INDEXED_MODE_TRANSITIONS = 50;
+const MAX_SCRATCHPAD_INDEX_BYTES = 512 * 1024;
+const MAX_HASHABLE_FILE_BYTES = 1_048_576;
+const MAX_HASHED_FILES_PER_ENTRY = 50;
+const MAX_VERIFICATION_EVIDENCE_PER_ITEM = 50;
 
 const MAX_LINEAGE_DEPTH = 8;
 const TEAM_DIR_SLUG_MAX = 48;
@@ -515,8 +535,14 @@ class ScratchpadValidationError extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("ScratchpadValidationError", { message: Schema.String }) {}
 
-export interface TeamScratchpadChecklistItem extends Omit<ChecklistItem, "owner"> {
+export interface TeamScratchpadChecklistItem extends Omit<ChecklistItem, "owner" | "status"> {
+  readonly status: ChecklistItemStatus;
   readonly owner?: string;
+  readonly parentId?: string;
+  readonly discoveredFromId?: string;
+  readonly blockedReason?: string;
+  readonly failureReason?: string;
+  readonly verificationEvidence?: ReadonlyArray<VerificationEvidence>;
 }
 
 export interface TeamChecklistResult {
@@ -528,8 +554,179 @@ export interface TeamChecklistResult {
   readonly totalCount: number;
 }
 
-const formatChecklistItems = (
+interface ChecklistReassignmentRecord {
+  readonly previousOwner?: string | undefined;
+  readonly newOwner?: string | undefined;
+  readonly previousStatus: ChecklistItemStatus;
+  readonly reason?: string | undefined;
+  readonly reassignedAt: string;
+}
+
+interface ChecklistItemSidecarMeta {
+  readonly status?: "blocked" | "failed" | undefined;
+  readonly parentId?: string | undefined;
+  readonly discoveredFromId?: string | undefined;
+  readonly blockedReason?: string | undefined;
+  readonly failureReason?: string | undefined;
+  readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
+  readonly reassignmentHistory?: ReadonlyArray<ChecklistReassignmentRecord> | undefined;
+}
+
+const decodeVerificationEvidenceOption = Schema.decodeUnknownOption(VerificationEvidence);
+
+const checklistMetaPath = (scope: TeamScratchpadScope, path: Path.Path): string =>
+  path.join(scope.dir, TEAM_CHECKLIST_META_FILE_NAME);
+
+const toMarkdownChecklistStatus = (status: ChecklistItemStatus): SharedChecklistItemStatus =>
+  status === "blocked" || status === "failed" ? "pending" : status;
+
+const checklistRevision = (content: string, metaRaw: string): string =>
+  metaRaw.trim().length === 0
+    ? scratchpadRevision(content)
+    : scratchpadContentHash(`${content}\0${metaRaw}`);
+
+function decodeChecklistMetaJson(raw: string): ReadonlyMap<string, ChecklistItemSidecarMeta> {
+  if (raw.trim().length === 0) return new Map();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return new Map();
+  }
+  if (typeof parsed !== "object" || parsed === null) return new Map();
+  const rawItems = (parsed as { readonly items?: unknown }).items;
+  if (typeof rawItems !== "object" || rawItems === null || Array.isArray(rawItems)) {
+    return new Map();
+  }
+  const map = new Map<string, ChecklistItemSidecarMeta>();
+  for (const [id, value] of Object.entries(rawItems as Record<string, unknown>)) {
+    if (!isValidChecklistItemId(id) || typeof value !== "object" || value === null) continue;
+    const record = value as Record<string, unknown>;
+    const status =
+      record.status === "blocked" || record.status === "failed" ? record.status : undefined;
+    const parentId =
+      typeof record.parentId === "string" && isValidChecklistItemId(record.parentId.trim())
+        ? record.parentId.trim()
+        : undefined;
+    const discoveredFromId =
+      typeof record.discoveredFromId === "string" &&
+      isValidChecklistItemId(record.discoveredFromId.trim())
+        ? record.discoveredFromId.trim()
+        : undefined;
+    const blockedReason =
+      typeof record.blockedReason === "string" && record.blockedReason.trim().length > 0
+        ? record.blockedReason.trim().slice(0, 1_000)
+        : undefined;
+    const failureReason =
+      typeof record.failureReason === "string" && record.failureReason.trim().length > 0
+        ? record.failureReason.trim().slice(0, 1_000)
+        : undefined;
+    let verificationEvidence: Array<VerificationEvidence> | undefined;
+    if (Array.isArray(record.verificationEvidence)) {
+      const decoded: Array<VerificationEvidence> = [];
+      for (const candidate of record.verificationEvidence) {
+        const option = decodeVerificationEvidenceOption(candidate);
+        if (Option.isSome(option)) decoded.push(option.value);
+      }
+      if (decoded.length > 0) {
+        verificationEvidence = decoded.slice(-MAX_VERIFICATION_EVIDENCE_PER_ITEM);
+      }
+    }
+    let reassignmentHistory: Array<ChecklistReassignmentRecord> | undefined;
+    if (Array.isArray(record.reassignmentHistory)) {
+      const history: Array<ChecklistReassignmentRecord> = [];
+      for (const candidate of record.reassignmentHistory) {
+        if (typeof candidate !== "object" || candidate === null) continue;
+        const entry = candidate as Record<string, unknown>;
+        if (
+          typeof entry.previousStatus === "string" &&
+          typeof entry.reassignedAt === "string" &&
+          entry.reassignedAt.trim().length > 0
+        ) {
+          history.push({
+            ...(typeof entry.previousOwner === "string"
+              ? { previousOwner: entry.previousOwner }
+              : {}),
+            ...(typeof entry.newOwner === "string" ? { newOwner: entry.newOwner } : {}),
+            previousStatus: entry.previousStatus as ChecklistItemStatus,
+            ...(typeof entry.reason === "string" ? { reason: entry.reason } : {}),
+            reassignedAt: entry.reassignedAt,
+          });
+        }
+      }
+      if (history.length > 0) reassignmentHistory = history.slice(-20);
+    }
+    const entry: ChecklistItemSidecarMeta = {
+      ...(status !== undefined ? { status } : {}),
+      ...(parentId !== undefined ? { parentId } : {}),
+      ...(discoveredFromId !== undefined ? { discoveredFromId } : {}),
+      ...(blockedReason !== undefined ? { blockedReason } : {}),
+      ...(failureReason !== undefined ? { failureReason } : {}),
+      ...(verificationEvidence !== undefined ? { verificationEvidence } : {}),
+      ...(reassignmentHistory !== undefined ? { reassignmentHistory } : {}),
+    };
+    if (Object.keys(entry).length > 0) {
+      map.set(id, entry);
+    }
+  }
+  return map;
+}
+
+function encodeChecklistMetaJson(meta: ReadonlyMap<string, ChecklistItemSidecarMeta>): string {
+  const items: Record<string, ChecklistItemSidecarMeta> = {};
+  let count = 0;
+  for (const [id, entry] of meta) {
+    const cleaned: ChecklistItemSidecarMeta = {
+      ...(entry.status !== undefined ? { status: entry.status } : {}),
+      ...(entry.parentId !== undefined ? { parentId: entry.parentId } : {}),
+      ...(entry.discoveredFromId !== undefined ? { discoveredFromId: entry.discoveredFromId } : {}),
+      ...(entry.blockedReason !== undefined ? { blockedReason: entry.blockedReason } : {}),
+      ...(entry.failureReason !== undefined ? { failureReason: entry.failureReason } : {}),
+      ...(entry.verificationEvidence !== undefined && entry.verificationEvidence.length > 0
+        ? {
+            verificationEvidence: entry.verificationEvidence.slice(
+              -MAX_VERIFICATION_EVIDENCE_PER_ITEM,
+            ),
+          }
+        : {}),
+      ...(entry.reassignmentHistory !== undefined && entry.reassignmentHistory.length > 0
+        ? { reassignmentHistory: entry.reassignmentHistory.slice(-20) }
+        : {}),
+    };
+    if (Object.keys(cleaned).length > 0) {
+      items[id] = cleaned;
+      count += 1;
+    }
+  }
+  return count === 0 ? "" : `${JSON.stringify({ version: 1, items }, null, 2)}\n`;
+}
+
+const mergeChecklistWithSidecar = (
   items: ReadonlyArray<ChecklistItem>,
+  sidecar: ReadonlyMap<string, ChecklistItemSidecarMeta>,
+): ReadonlyArray<TeamScratchpadChecklistItem> =>
+  items.map(({ owner, status, ...item }) => {
+    const meta = sidecar.get(item.id);
+    const effectiveStatus: ChecklistItemStatus =
+      status === "pending" && (meta?.status === "blocked" || meta?.status === "failed")
+        ? meta.status
+        : status;
+    return {
+      ...item,
+      status: effectiveStatus,
+      ...(owner !== undefined ? { owner } : {}),
+      ...(meta?.parentId !== undefined ? { parentId: meta.parentId } : {}),
+      ...(meta?.discoveredFromId !== undefined ? { discoveredFromId: meta.discoveredFromId } : {}),
+      ...(meta?.blockedReason !== undefined ? { blockedReason: meta.blockedReason } : {}),
+      ...(meta?.failureReason !== undefined ? { failureReason: meta.failureReason } : {}),
+      ...(meta?.verificationEvidence !== undefined && meta.verificationEvidence.length > 0
+        ? { verificationEvidence: meta.verificationEvidence }
+        : {}),
+    };
+  });
+
+const formatChecklistItems = (
+  items: ReadonlyArray<ChecklistItem | TeamScratchpadChecklistItem>,
 ): ReadonlyArray<TeamScratchpadChecklistItem> =>
   items.map(({ owner, ...item }) => ({
     ...item,
@@ -539,17 +736,19 @@ const formatChecklistItems = (
 const buildChecklistResult = (
   filePath: string,
   content: string,
-  items: ReadonlyArray<ChecklistItem>,
+  items: ReadonlyArray<ChecklistItem | TeamScratchpadChecklistItem>,
+  metaRaw = "",
 ): TeamChecklistResult => {
-  const inProgress = items.find((item) => item.status === "in_progress");
-  const completedCount = items.filter((item) => item.status === "completed").length;
+  const formatted = formatChecklistItems(items);
+  const inProgress = formatted.find((item) => item.status === "in_progress");
+  const completedCount = formatted.filter((item) => item.status === "completed").length;
   return {
     path: filePath,
-    revision: scratchpadRevision(content),
-    items: formatChecklistItems(items),
+    revision: checklistRevision(content, metaRaw),
+    items: formatted,
     inProgressId: inProgress?.id ?? null,
     completedCount,
-    totalCount: items.length,
+    totalCount: formatted.length,
   };
 };
 
@@ -558,10 +757,11 @@ const checkChecklistRevision = (input: {
   readonly requireWhenPopulated: boolean;
   readonly expectedRevision?: string | undefined;
   readonly current: AuthoritativeScratchpadFile;
-  readonly currentItems: ReadonlyArray<ChecklistItem>;
+  readonly currentRevision?: string | undefined;
+  readonly currentItems: ReadonlyArray<ChecklistItem | TeamScratchpadChecklistItem>;
 }): OrchestratorMcpFailure | null => {
   const populated = input.current.exists && input.current.raw.trim().length > 0;
-  const currentRevision = input.current.revision;
+  const currentRevision = input.currentRevision ?? input.current.revision;
   if (input.expectedRevision !== undefined) {
     const expected = input.expectedRevision.trim();
     if (expected !== currentRevision) {
@@ -630,6 +830,30 @@ const checkScratchpadRevision = (input: {
   return null;
 };
 
+const readChecklistSidecar = Effect.fn("TeamScratchpadStore.readChecklistSidecar")(function* (
+  scope: TeamScratchpadScope,
+) {
+  const path = yield* Path.Path;
+  const metaPath = checklistMetaPath(scope, path);
+  yield* assertConfinedTeamFile(scope.dir, metaPath);
+  const metaFile = yield* readScratchpadFile(metaPath).pipe(
+    Effect.orElseSucceed(
+      () =>
+        ({
+          exists: false,
+          raw: "",
+          byteLength: 0,
+          revision: "0",
+        }) satisfies AuthoritativeScratchpadFile,
+    ),
+  );
+  return {
+    metaPath,
+    raw: metaFile.raw,
+    meta: decodeChecklistMetaJson(metaFile.raw),
+  };
+});
+
 export const readTeamChecklist = Effect.fn("TeamScratchpadStore.readTeamChecklist")(function* (
   scope: TeamScratchpadScope,
 ) {
@@ -637,29 +861,61 @@ export const readTeamChecklist = Effect.fn("TeamScratchpadStore.readTeamChecklis
   const current = yield* readScratchpadFile(scope.checklistPath).pipe(
     Effect.mapError((cause) => toStoreFailure("read", scope.checklistPath, cause)),
   );
+  const sidecar = yield* readChecklistSidecar(scope);
   const parsed = parseScratchpad(current.raw);
-  return buildChecklistResult(scope.checklistPath, current.raw, parsed.checklist);
+  const merged = mergeChecklistWithSidecar(parsed.checklist, sidecar.meta);
+  return buildChecklistResult(scope.checklistPath, current.raw, merged, sidecar.raw);
 });
 
-export interface TeamChecklistMutationInput extends ChecklistItemMetadata {
-  readonly action: "add_item" | "update_item" | "remove_item" | "set" | "add" | "update" | "clear";
-  readonly items?: ReadonlyArray<ChecklistItemInput> | undefined;
+interface TeamChecklistItemInput extends Omit<ChecklistItemInput, "status"> {
+  readonly status?: ChecklistItemStatus | undefined;
+  readonly parentId?: string | undefined;
+  readonly discoveredFromId?: string | undefined;
+  readonly blockedReason?: string | undefined;
+  readonly failureReason?: string | undefined;
+  readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
+}
+
+interface TeamChecklistMutationInput extends ChecklistItemMetadata {
+  readonly action:
+    | "add_item"
+    | "update_item"
+    | "remove_item"
+    | "reassign_item"
+    | "set"
+    | "add"
+    | "update"
+    | "clear";
+  readonly items?: ReadonlyArray<TeamChecklistItemInput> | undefined;
   readonly id?: string | undefined;
   readonly text?: string | undefined;
   readonly status?: ChecklistItemStatus | undefined;
   readonly owner?: string | undefined;
   readonly claim?: string | null | undefined;
+  readonly parentId?: string | undefined;
+  readonly discoveredFromId?: string | undefined;
+  readonly blockedReason?: string | undefined;
+  readonly failureReason?: string | undefined;
+  readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
+  readonly requireVerificationEvidence?: boolean | undefined;
+  readonly enforceEvidenceGate?: boolean | undefined;
+  readonly reason?: string | undefined;
   readonly onlyCompleted?: boolean | undefined;
   readonly expectedRevision?: string | undefined;
 }
 
 const buildItemsWithStableIds = (
-  inputs: ReadonlyArray<ChecklistItemInput>,
+  inputs: ReadonlyArray<TeamChecklistItemInput>,
 ):
-  | { readonly ok: true; readonly items: ReadonlyArray<ChecklistItem> }
+  | {
+      readonly ok: true;
+      readonly items: ReadonlyArray<ChecklistItem>;
+      readonly sidecar: Map<string, ChecklistItemSidecarMeta>;
+    }
   | { readonly ok: false; readonly error: string } => {
   const usedIds = new Set<string>();
   const built: Array<ChecklistItem> = [];
+  const sidecar = new Map<string, ChecklistItemSidecarMeta>();
   for (const rawItem of inputs) {
     const textError = validateChecklistItemText(rawItem.text);
     if (textError !== null) return { ok: false, error: textError };
@@ -682,16 +938,292 @@ const buildItemsWithStableIds = (
     }
     usedIds.add(id);
     const trimmedOwner = rawItem.owner?.trim();
+    const rawStatus = rawItem.status ?? "pending";
     built.push({
       id,
       text: rawItem.text.trim(),
-      status: rawItem.status ?? "pending",
+      status: toMarkdownChecklistStatus(rawStatus),
       ...(trimmedOwner ? { owner: trimmedOwner } : {}),
       ...normalizeChecklistMetadata(rawItem),
     });
+    const meta = buildSidecarMetaFromPatch(undefined, {
+      status: rawStatus,
+      parentId: rawItem.parentId,
+      discoveredFromId: rawItem.discoveredFromId,
+      blockedReason: rawItem.blockedReason,
+      failureReason: rawItem.failureReason,
+      verificationEvidence: rawItem.verificationEvidence,
+    });
+    if (!meta.ok) return meta;
+    if (meta.meta !== undefined) {
+      sidecar.set(id, meta.meta);
+    }
   }
-  return { ok: true, items: built };
+  return { ok: true, items: built, sidecar };
 };
+
+interface SidecarPatchInput {
+  readonly status?: ChecklistItemStatus | undefined;
+  readonly parentId?: string | undefined;
+  readonly discoveredFromId?: string | undefined;
+  readonly blockedReason?: string | undefined;
+  readonly failureReason?: string | undefined;
+  readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
+}
+
+function mergeVerificationEvidence(
+  existing: ReadonlyArray<VerificationEvidence> | undefined,
+  incoming: ReadonlyArray<VerificationEvidence> | undefined,
+): ReadonlyArray<VerificationEvidence> | undefined {
+  if (incoming === undefined || incoming.length === 0) return existing;
+  const combined: Array<VerificationEvidence> = [...(existing ?? [])];
+  for (const item of incoming) {
+    const duplicate = combined.some(
+      (candidate) =>
+        (item.receiptId !== undefined && candidate.receiptId === item.receiptId) ||
+        (candidate.kind === item.kind &&
+          candidate.passed === item.passed &&
+          candidate.summary === item.summary &&
+          candidate.command === item.command &&
+          candidate.recordedAt === item.recordedAt),
+    );
+    if (!duplicate) {
+      combined.push(item);
+    }
+  }
+  return combined.slice(-MAX_VERIFICATION_EVIDENCE_PER_ITEM);
+}
+
+function buildSidecarMetaFromPatch(
+  previous: ChecklistItemSidecarMeta | undefined,
+  patch: SidecarPatchInput,
+):
+  | { readonly ok: true; readonly meta: ChecklistItemSidecarMeta | undefined }
+  | { readonly ok: false; readonly error: string } {
+  let status = previous?.status;
+  if (patch.status !== undefined) {
+    status = patch.status === "blocked" || patch.status === "failed" ? patch.status : undefined;
+  }
+
+  let parentId = previous?.parentId;
+  if (patch.parentId !== undefined) {
+    const trimmed = patch.parentId.trim();
+    if (trimmed.length === 0) {
+      parentId = undefined;
+    } else if (!isValidChecklistItemId(trimmed)) {
+      return { ok: false, error: `Invalid checklist item parentId '${patch.parentId}'.` };
+    } else {
+      parentId = trimmed;
+    }
+  }
+
+  let discoveredFromId = previous?.discoveredFromId;
+  if (patch.discoveredFromId !== undefined) {
+    const trimmed = patch.discoveredFromId.trim();
+    if (trimmed.length === 0) {
+      discoveredFromId = undefined;
+    } else if (!isValidChecklistItemId(trimmed)) {
+      return {
+        ok: false,
+        error: `Invalid checklist item discoveredFromId '${patch.discoveredFromId}'.`,
+      };
+    } else {
+      discoveredFromId = trimmed;
+    }
+  }
+
+  let blockedReason = previous?.blockedReason;
+  if (patch.blockedReason !== undefined) {
+    const trimmed = patch.blockedReason.trim();
+    if (trimmed.length === 0) {
+      blockedReason = undefined;
+    } else if (trimmed.length > 1_000) {
+      return { ok: false, error: "Checklist item 'blockedReason' must be at most 1000 characters." };
+    } else {
+      blockedReason = trimmed;
+    }
+  }
+
+  let failureReason = previous?.failureReason;
+  if (patch.failureReason !== undefined) {
+    const trimmed = patch.failureReason.trim();
+    if (trimmed.length === 0) {
+      failureReason = undefined;
+    } else if (trimmed.length > 1_000) {
+      return { ok: false, error: "Checklist item 'failureReason' must be at most 1000 characters." };
+    } else {
+      failureReason = trimmed;
+    }
+  }
+
+  let verificationEvidence = previous?.verificationEvidence;
+  if (patch.verificationEvidence !== undefined) {
+    if (patch.verificationEvidence.length > MAX_VERIFICATION_EVIDENCE_PER_ITEM) {
+      return {
+        ok: false,
+        error: `Checklist item 'verificationEvidence' must contain at most ${MAX_VERIFICATION_EVIDENCE_PER_ITEM} entries.`,
+      };
+    }
+    const decoded: Array<VerificationEvidence> = [];
+    for (const candidate of patch.verificationEvidence) {
+      const option = decodeVerificationEvidenceOption(candidate);
+      if (Option.isNone(option)) {
+        return { ok: false, error: "Invalid verificationEvidence entry on checklist item." };
+      }
+      decoded.push(option.value);
+    }
+    verificationEvidence = mergeVerificationEvidence(previous?.verificationEvidence, decoded);
+  }
+
+  const next: ChecklistItemSidecarMeta = {
+    ...(status !== undefined ? { status } : {}),
+    ...(parentId !== undefined ? { parentId } : {}),
+    ...(discoveredFromId !== undefined ? { discoveredFromId } : {}),
+    ...(blockedReason !== undefined ? { blockedReason } : {}),
+    ...(failureReason !== undefined ? { failureReason } : {}),
+    ...(verificationEvidence !== undefined && verificationEvidence.length > 0
+      ? { verificationEvidence }
+      : {}),
+    ...(previous?.reassignmentHistory !== undefined && previous.reassignmentHistory.length > 0
+      ? { reassignmentHistory: previous.reassignmentHistory }
+      : {}),
+  };
+  return { ok: true, meta: Object.keys(next).length > 0 ? next : undefined };
+}
+
+function receiptToVerificationEvidence(
+  receipt: CompletionReceiptSummary,
+  fallbackIso: string,
+): VerificationEvidence {
+  const checkSummary =
+    receipt.checks.length > 0
+      ? receipt.checks.map((c) => `${c.source}:exit=${c.exitCode}`).join(", ")
+      : `${receipt.files.length} files`;
+  const summary = `Completion receipt ${receipt.id} (${receipt.status}): ${checkSummary}`.slice(
+    0,
+    1_000,
+  );
+  const verifierRole = receipt.ownerRole?.trim();
+  const recordedAt =
+    parseUtcIsoTimestamp(receipt.completedAt) !== null ? receipt.completedAt : fallbackIso;
+  return {
+    kind: "completion_receipt",
+    passed: receipt.status === "passed",
+    summary,
+    receiptId: receipt.id,
+    ...(verifierRole && verifierRole.length > 0
+      ? { verifierRole: verifierRole.slice(0, 64) }
+      : {}),
+    recordedAt,
+  };
+}
+
+function validateExtendedChecklistDagAndGates(input: {
+  readonly nextItems: ReadonlyArray<TeamScratchpadChecklistItem>;
+  readonly previousItems: ReadonlyArray<TeamScratchpadChecklistItem>;
+  readonly action: TeamChecklistMutationInput["action"];
+  readonly requireEvidence: boolean;
+  readonly explicitEvidenceItemIds: ReadonlySet<string>;
+}): string | null {
+  const { nextItems, previousItems, action, requireEvidence, explicitEvidenceItemIds } = input;
+  const byId = new Map(nextItems.map((item) => [item.id, item]));
+  const prevById = new Map(previousItems.map((item) => [item.id, item]));
+
+  // 1. Validate self-references & combined DAG across dependsOn + parentId.
+  const inDegree = new Map<string, number>();
+  const outgoing = new Map<string, Array<string>>();
+  for (const item of nextItems) {
+    inDegree.set(item.id, 0);
+    if (item.parentId === item.id) {
+      return `Checklist item '${item.id}' cannot be its own parent.`;
+    }
+    if (item.discoveredFromId === item.id) {
+      return `Checklist item '${item.id}' cannot be discovered from itself.`;
+    }
+  }
+  const addEdge = (from: string, to: string) => {
+    const list = outgoing.get(from);
+    if (list === undefined) {
+      outgoing.set(from, [to]);
+    } else if (!list.includes(to)) {
+      list.push(to);
+    } else {
+      return;
+    }
+    inDegree.set(to, (inDegree.get(to) ?? 0) + 1);
+  };
+  for (const item of nextItems) {
+    for (const dep of item.dependsOn ?? []) {
+      if (dep === item.id) return `Checklist item '${item.id}' cannot depend on itself.`;
+      if (byId.has(dep)) addEdge(dep, item.id);
+    }
+    if (item.parentId !== undefined && byId.has(item.parentId)) {
+      addEdge(item.id, item.parentId);
+    }
+  }
+  const queue: Array<string> = [];
+  for (const [id, degree] of inDegree) {
+    if (degree === 0) queue.push(id);
+  }
+  for (let i = 0; i < queue.length; i += 1) {
+    for (const next of outgoing.get(queue[i]!) ?? []) {
+      const nextDegree = (inDegree.get(next) ?? 0) - 1;
+      inDegree.set(next, nextDegree);
+      if (nextDegree === 0) queue.push(next);
+    }
+  }
+  if (queue.length !== nextItems.length) {
+    return "Checklist dependencies and hierarchy contain a cycle.";
+  }
+
+  // 2. Enforce dependency readiness, child completion gate, and evidence gate.
+  const isBulkOrNew = action === "set" || action === "add" || action === "add_item";
+  for (const item of nextItems) {
+    const prev = prevById.get(item.id);
+    const statusChanged = prev === undefined || prev.status !== item.status;
+    const depsChanged =
+      prev === undefined ||
+      JSON.stringify(prev.dependsOn ?? []) !== JSON.stringify(item.dependsOn ?? []);
+
+    if (
+      (item.status === "in_progress" || item.status === "completed") &&
+      (statusChanged || depsChanged || isBulkOrNew)
+    ) {
+      const unsatisfied = (item.dependsOn ?? [])
+        .map((depId) => byId.get(depId))
+        .filter((dep): dep is TeamScratchpadChecklistItem => dep !== undefined && dep.status !== "completed");
+      if (unsatisfied.length > 0) {
+        return `Cannot mark checklist item '${item.id}' as '${item.status}' while dependencies are not completed: ${unsatisfied
+          .map((dep) => `${dep.id} (${dep.status})`)
+          .join(", ")}.`;
+      }
+    }
+
+    if (item.status === "completed") {
+      const incompleteChildren = nextItems.filter(
+        (child) => child.parentId === item.id && child.status !== "completed",
+      );
+      if (incompleteChildren.length > 0) {
+        return `Cannot complete parent checklist item '${item.id}' while child subtasks are not completed: ${incompleteChildren
+          .map((child) => `${child.id} (${child.status})`)
+          .join(", ")}.`;
+      }
+
+      if (statusChanged) {
+        const evidence = item.verificationEvidence ?? [];
+        const hasPassingEvidence = evidence.some((entry) => entry.passed);
+        if (requireEvidence && !hasPassingEvidence) {
+          return `Cannot complete checklist item '${item.id}' without passing verificationEvidence (or a passing CompletionReceipt).`;
+        }
+        if (explicitEvidenceItemIds.has(item.id) && evidence.length > 0 && !hasPassingEvidence) {
+          return `Cannot complete checklist item '${item.id}' because all provided verificationEvidence failed.`;
+        }
+      }
+    }
+  }
+
+  return null;
+}
 
 const stripOuterRootQuotes = (raw: string): string => {
   const trimmed = raw.trim();
@@ -736,10 +1268,49 @@ const canonicalizeOptionalTeamRoot = (raw: string | undefined): string | undefin
   return canonical.length > 0 ? canonical : raw;
 };
 
+const linkMatchingCompletionReceipts = Effect.fn("TeamScratchpadStore.linkMatchingCompletionReceipts")(
+  function* (
+    scope: TeamScratchpadScope,
+    newlyCompletedIds: ReadonlyArray<string>,
+    nextSidecar: Map<string, ChecklistItemSidecarMeta>,
+  ) {
+    if (newlyCompletedIds.length === 0) return false;
+    const receiptsFile = yield* readScratchpadFile(scope.receiptsPath).pipe(
+      Effect.orElseSucceed(
+        () =>
+          ({
+            exists: false,
+            raw: "",
+            byteLength: 0,
+            revision: "0",
+          }) satisfies AuthoritativeScratchpadFile,
+      ),
+    );
+    const receipts = decodeReceiptsJson(receiptsFile.raw);
+    if (receipts.length === 0) return false;
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    let linkedAny = false;
+    for (const completedId of newlyCompletedIds) {
+      const matching = receipts.filter((receipt) => receipt.checklistItemId === completedId);
+      if (matching.length === 0) continue;
+      const prevMeta = nextSidecar.get(completedId);
+      const mergedEvidence = mergeVerificationEvidence(
+        prevMeta?.verificationEvidence,
+        matching.map((receipt) => receiptToVerificationEvidence(receipt, nowIso)),
+      );
+      if (mergedEvidence !== undefined && mergedEvidence.length > 0) {
+        nextSidecar.set(completedId, { ...prevMeta, verificationEvidence: mergedEvidence });
+        linkedAny = true;
+      }
+    }
+    return linkedAny;
+  },
+);
+
 export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChecklist")(function* (
   scope: TeamScratchpadScope,
   rawInput: TeamChecklistMutationInput,
-  shouldUpdate?: (item: ChecklistItem) => boolean,
+  shouldUpdate?: (item: TeamScratchpadChecklistItem) => boolean,
 ) {
   const input: TeamChecklistMutationInput = {
     ...rawInput,
@@ -757,11 +1328,20 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
   return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
     Effect.gen(function* () {
       const existing = parseScratchpad(current.raw);
+      const sidecar = yield* readChecklistSidecar(scope);
+      const previousMerged = mergeChecklistWithSidecar(existing.checklist, sidecar.meta);
+      const currentRevision = checklistRevision(current.raw, sidecar.raw);
+
       if (shouldUpdate !== undefined) {
-        const item = existing.checklist.find((candidate) => candidate.id === input.id);
+        const item = previousMerged.find((candidate) => candidate.id === input.id);
         if (item === undefined || !shouldUpdate(item)) {
           return {
-            result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+            result: buildChecklistResult(
+              scope.checklistPath,
+              current.raw,
+              previousMerged,
+              sidecar.raw,
+            ),
           };
         }
       }
@@ -770,13 +1350,29 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         requireWhenPopulated: input.action === "set" || input.action === "clear",
         expectedRevision: input.expectedRevision,
         current,
-        currentItems: existing.checklist,
+        currentRevision,
+        currentItems: previousMerged,
       });
       if (revisionError !== null) {
         return yield* revisionError;
       }
 
       let nextChecklist: ReadonlyArray<ChecklistItem> = existing.checklist;
+      const nextSidecar = new Map<string, ChecklistItemSidecarMeta>(sidecar.meta);
+      const explicitEvidenceItemIds = new Set<string>();
+      const mdStatus =
+        input.status !== undefined ? toMarkdownChecklistStatus(input.status) : undefined;
+
+      const applyPatchToSidecar = (targetId: string, patch: SidecarPatchInput) => {
+        if (patch.verificationEvidence !== undefined && patch.verificationEvidence.length > 0) {
+          explicitEvidenceItemIds.add(targetId);
+        }
+        const metaResult = buildSidecarMetaFromPatch(nextSidecar.get(targetId), patch);
+        if (!metaResult.ok) return metaResult.error;
+        if (metaResult.meta !== undefined) nextSidecar.set(targetId, metaResult.meta);
+        else nextSidecar.delete(targetId);
+        return null;
+      };
 
       if (input.action === "add_item") {
         if (input.text === undefined) {
@@ -789,12 +1385,16 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           ...input,
           id: undefined,
           text: input.text,
+          status: mdStatus,
           claim: input.claim ?? undefined,
         });
-        if (!added.ok) {
-          return yield* new ScratchpadValidationError({ message: added.error });
-        }
+        if (!added.ok) return yield* new ScratchpadValidationError({ message: added.error });
         nextChecklist = added.items;
+        const created = added.items[added.items.length - 1];
+        if (created !== undefined) {
+          const metaError = applyPatchToSidecar(created.id, input);
+          if (metaError !== null) return yield* new ScratchpadValidationError({ message: metaError });
+        }
       } else if (input.action === "update_item") {
         if (input.id === undefined) {
           return yield* new OrchestratorMcpFailure({
@@ -805,11 +1405,65 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         const patched = patchChecklistItem(existing.checklist, {
           ...input,
           id: input.id,
+          status: mdStatus,
         });
-        if (!patched.ok) {
-          return yield* new ScratchpadValidationError({ message: patched.error });
-        }
+        if (!patched.ok) return yield* new ScratchpadValidationError({ message: patched.error });
         nextChecklist = patched.items;
+        const metaError = applyPatchToSidecar(input.id.trim(), input);
+        if (metaError !== null) return yield* new ScratchpadValidationError({ message: metaError });
+      } else if (input.action === "reassign_item") {
+        if (input.id === undefined || input.id.trim().length === 0) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Pass exact 'id' when calling ec_checklist with action 'reassign_item'.",
+          });
+        }
+        const targetId = input.id.trim();
+        const existingRich = previousMerged.find((candidate) => candidate.id === targetId);
+        if (existingRich === undefined) {
+          return yield* new ScratchpadValidationError({
+            message: `No checklist item matched '${targetId}'. Call ec_checklist with action 'read' to inspect item ids.`,
+          });
+        }
+        if (existingRich.status === "completed") {
+          return yield* new ScratchpadValidationError({
+            message: `Cannot reassign completed checklist item '${targetId}'.`,
+          });
+        }
+        const patched = patchChecklistItem(existing.checklist, {
+          id: targetId,
+          status: "pending",
+          claim: null,
+          ...(input.owner !== undefined ? { owner: input.owner } : {}),
+        });
+        if (!patched.ok) return yield* new ScratchpadValidationError({ message: patched.error });
+        nextChecklist = patched.items;
+        const prevMeta = nextSidecar.get(targetId);
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const nextOwner =
+          input.owner !== undefined ? input.owner.trim() || undefined : existingRich.owner;
+        const trimmedReason = input.reason?.trim();
+        const record: ChecklistReassignmentRecord = {
+          ...(existingRich.owner !== undefined ? { previousOwner: existingRich.owner } : {}),
+          ...(nextOwner !== undefined ? { newOwner: nextOwner } : {}),
+          previousStatus: existingRich.status,
+          ...(trimmedReason && trimmedReason.length > 0 ? { reason: trimmedReason } : {}),
+          reassignedAt: nowIso,
+        };
+        nextSidecar.set(targetId, {
+          ...(prevMeta?.parentId !== undefined ? { parentId: prevMeta.parentId } : {}),
+          ...(prevMeta?.discoveredFromId !== undefined
+            ? { discoveredFromId: prevMeta.discoveredFromId }
+            : {}),
+          ...(prevMeta?.failureReason !== undefined
+            ? { failureReason: prevMeta.failureReason }
+            : {}),
+          ...(prevMeta?.verificationEvidence !== undefined &&
+          prevMeta.verificationEvidence.length > 0
+            ? { verificationEvidence: prevMeta.verificationEvidence }
+            : {}),
+          reassignmentHistory: [...(prevMeta?.reassignmentHistory ?? []), record].slice(-20),
+        });
       } else if (input.action === "remove_item") {
         if (input.id === undefined) {
           return yield* new OrchestratorMcpFailure({
@@ -825,27 +1479,25 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           });
         }
         nextChecklist = removed.items;
+        nextSidecar.delete(input.id.trim());
       } else if (input.action === "set") {
         const built = buildItemsWithStableIds(input.items ?? []);
-        if (!built.ok) {
-          return yield* new ScratchpadValidationError({ message: built.error });
-        }
+        if (!built.ok) return yield* new ScratchpadValidationError({ message: built.error });
         nextChecklist = built.items;
+        nextSidecar.clear();
+        for (const [id, meta] of built.sidecar) {
+          nextSidecar.set(id, meta);
+          if (meta.verificationEvidence !== undefined && meta.verificationEvidence.length > 0) {
+            explicitEvidenceItemIds.add(id);
+          }
+        }
       } else if (input.action === "add") {
-        // Non-empty items win; text is the single-item shorthand, not an extra row.
         const itemInputs = input.items ?? [];
-        const addedInputs: Array<ChecklistItemInput> =
+        const addedInputs: Array<TeamChecklistItemInput> =
           itemInputs.length > 0
             ? [...itemInputs]
             : input.text !== undefined && input.text.trim().length > 0
-              ? [
-                  {
-                    ...input,
-                    id: undefined,
-                    text: input.text,
-                    claim: input.claim ?? undefined,
-                  },
-                ]
+              ? [{ ...input, id: undefined, text: input.text, claim: input.claim ?? undefined }]
               : [];
         if (addedInputs.length === 0) {
           return yield* new OrchestratorMcpFailure({
@@ -855,15 +1507,26 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         }
         let working = existing.checklist;
         for (const itemInput of addedInputs) {
-          const added = addChecklistItem(working, itemInput);
-          if (!added.ok) {
-            return yield* new ScratchpadValidationError({ message: added.error });
-          }
+          const added = addChecklistItem(working, {
+            ...itemInput,
+            status:
+              itemInput.status !== undefined
+                ? toMarkdownChecklistStatus(itemInput.status)
+                : undefined,
+          });
+          if (!added.ok) return yield* new ScratchpadValidationError({ message: added.error });
           working = added.items;
+          const created = working[working.length - 1];
+          if (created !== undefined) {
+            const metaError = applyPatchToSidecar(created.id, itemInput);
+            if (metaError !== null) {
+              return yield* new ScratchpadValidationError({ message: metaError });
+            }
+          }
         }
         nextChecklist = working;
       } else if (input.action === "update") {
-        const updated = updateChecklistItem(existing.checklist, input);
+        const updated = updateChecklistItem(existing.checklist, { ...input, status: mdStatus });
         if (!updated.matched) {
           return yield* new ScratchpadValidationError({
             message:
@@ -872,6 +1535,21 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           });
         }
         nextChecklist = updated.items;
+        const matchedItem =
+          input.id !== undefined && input.id.trim().length > 0
+            ? updated.items.find((candidate) => candidate.id === input.id!.trim())
+            : updated.items.find(
+                (candidate, index) =>
+                  candidate !== existing.checklist[index] ||
+                  (input.text !== undefined &&
+                    candidate.text.toLowerCase() === input.text.trim().toLowerCase()),
+              );
+        if (matchedItem !== undefined) {
+          const metaError = applyPatchToSidecar(matchedItem.id, input);
+          if (metaError !== null) {
+            return yield* new ScratchpadValidationError({ message: metaError });
+          }
+        }
       } else if (input.action === "clear") {
         nextChecklist =
           input.onlyCompleted === true
@@ -879,15 +1557,41 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
             : [];
       }
 
+      const survivingIds = new Set(nextChecklist.map((item) => item.id));
+      for (const id of nextSidecar.keys()) {
+        if (!survivingIds.has(id)) nextSidecar.delete(id);
+      }
+
+      let mergedNext = mergeChecklistWithSidecar(nextChecklist, nextSidecar);
+      const prevById = new Map(previousMerged.map((item) => [item.id, item]));
+      const newlyCompletedIds = mergedNext
+        .filter((item) => {
+          if (item.status !== "completed") return false;
+          const prev = prevById.get(item.id);
+          return prev === undefined || prev.status !== "completed";
+        })
+        .map((item) => item.id);
+      if (yield* linkMatchingCompletionReceipts(scope, newlyCompletedIds, nextSidecar)) {
+        mergedNext = mergeChecklistWithSidecar(nextChecklist, nextSidecar);
+      }
+
       const validationError = validateChecklistItems(nextChecklist);
       if (validationError !== null) {
         return yield* new ScratchpadValidationError({ message: validationError });
       }
-
-      const content = serializeScratchpad({
-        checklist: nextChecklist,
-        notes: existing.rawNotes,
+      const extendedValidationError = validateExtendedChecklistDagAndGates({
+        nextItems: mergedNext,
+        previousItems: previousMerged,
+        action: input.action,
+        requireEvidence:
+          input.requireVerificationEvidence === true || input.enforceEvidenceGate === true,
+        explicitEvidenceItemIds,
       });
+      if (extendedValidationError !== null) {
+        return yield* new ScratchpadValidationError({ message: extendedValidationError });
+      }
+
+      const content = serializeScratchpad({ checklist: nextChecklist, notes: existing.rawNotes });
       if (!verifyChecklistRoundTrip(content, nextChecklist)) {
         return yield* new OrchestratorMcpFailure({
           code: "orchestration_error",
@@ -895,13 +1599,37 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         });
       }
 
+      const nextMetaRaw = encodeChecklistMetaJson(nextSidecar);
+      if (nextMetaRaw !== sidecar.raw) {
+        yield* publishTeamFile(scope.dir, sidecar.metaPath, nextMetaRaw);
+      }
+
       return {
-        nextContent: content,
-        result: buildChecklistResult(scope.checklistPath, content, nextChecklist),
+        nextContent: !current.exists || content !== current.raw ? content : undefined,
+        result: buildChecklistResult(scope.checklistPath, content, mergedNext, nextMetaRaw),
       };
     }),
   );
 });
+
+interface ReassignChecklistItemInput {
+  readonly id: string;
+  readonly owner?: string | undefined;
+  readonly reason?: string | undefined;
+  readonly expectedRevision?: string | undefined;
+}
+
+export const reassignChecklistItem = Effect.fn("TeamScratchpadStore.reassignChecklistItem")(
+  function* (scope: TeamScratchpadScope, input: ReassignChecklistItemInput) {
+    return yield* mutateTeamChecklist(scope, {
+      action: "reassign_item",
+      id: input.id,
+      owner: input.owner,
+      reason: input.reason,
+      expectedRevision: input.expectedRevision,
+    });
+  },
+);
 
 export const claimChecklistItemForDelegation = Effect.fn(
   "TeamScratchpadStore.claimChecklistItemForDelegation",
@@ -917,11 +1645,18 @@ export const claimChecklistItemForDelegation = Effect.fn(
   return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
     Effect.gen(function* () {
       const existing = parseScratchpad(current.raw);
-      const item = existing.checklist.find((candidate) => candidate.id === input.id);
+      const sidecar = yield* readChecklistSidecar(scope);
+      const mergedExisting = mergeChecklistWithSidecar(existing.checklist, sidecar.meta);
+      const item = mergedExisting.find((candidate) => candidate.id === input.id);
       if (item === undefined) {
         if (input.repairOnly) {
           return {
-            result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+            result: buildChecklistResult(
+              scope.checklistPath,
+              current.raw,
+              mergedExisting,
+              sidecar.raw,
+            ),
           };
         }
         return yield* new OrchestratorMcpFailure({
@@ -931,7 +1666,12 @@ export const claimChecklistItemForDelegation = Effect.fn(
       }
       if (item.status === "in_progress" && item.claim === input.claimToken) {
         return {
-          result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+          result: buildChecklistResult(
+            scope.checklistPath,
+            current.raw,
+            mergedExisting,
+            sidecar.raw,
+          ),
         };
       }
       const canTransferClaim =
@@ -942,7 +1682,12 @@ export const claimChecklistItemForDelegation = Effect.fn(
       if (input.repairOnly) {
         if (item.status !== "pending" || item.claim !== undefined) {
           return {
-            result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+            result: buildChecklistResult(
+              scope.checklistPath,
+              current.raw,
+              mergedExisting,
+              sidecar.raw,
+            ),
           };
         }
       } else if (item.status !== "pending" && !canTransferClaim) {
@@ -951,7 +1696,9 @@ export const claimChecklistItemForDelegation = Effect.fn(
           message:
             item.status === "completed"
               ? `Checklist item ${input.id} is already completed.`
-              : `Checklist item ${input.id} is already in progress.`,
+              : item.status === "blocked" || item.status === "failed"
+                ? `Checklist item ${input.id} is ${item.status} and must be reassigned or reset to pending first.`
+                : `Checklist item ${input.id} is already in progress.`,
         });
       }
       const patched = patchChecklistItem(existing.checklist, {
@@ -975,9 +1722,10 @@ export const claimChecklistItemForDelegation = Effect.fn(
           message: "Checklist serialization round-trip verification failed; aborted write.",
         });
       }
+      const mergedNext = mergeChecklistWithSidecar(patched.items, sidecar.meta);
       return {
         nextContent: content,
-        result: buildChecklistResult(scope.checklistPath, content, patched.items),
+        result: buildChecklistResult(scope.checklistPath, content, mergedNext, sidecar.raw),
       };
     }),
   );
@@ -994,6 +1742,8 @@ export const releaseChecklistItemClaim = Effect.fn("TeamScratchpadStore.releaseC
     return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
       Effect.gen(function* () {
         const existing = parseScratchpad(current.raw);
+        const sidecar = yield* readChecklistSidecar(scope);
+        const mergedExisting = mergeChecklistWithSidecar(existing.checklist, sidecar.meta);
         const item = existing.checklist.find((candidate) => candidate.id === input.id);
         if (
           item === undefined ||
@@ -1001,7 +1751,12 @@ export const releaseChecklistItemClaim = Effect.fn("TeamScratchpadStore.releaseC
           item.claim !== input.claimToken
         ) {
           return {
-            result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+            result: buildChecklistResult(
+              scope.checklistPath,
+              current.raw,
+              mergedExisting,
+              sidecar.raw,
+            ),
           };
         }
         const patched = patchChecklistItem(existing.checklist, {
@@ -1011,7 +1766,12 @@ export const releaseChecklistItemClaim = Effect.fn("TeamScratchpadStore.releaseC
         });
         if (!patched.ok) {
           return {
-            result: buildChecklistResult(scope.checklistPath, current.raw, existing.checklist),
+            result: buildChecklistResult(
+              scope.checklistPath,
+              current.raw,
+              mergedExisting,
+              sidecar.raw,
+            ),
           };
         }
         const content = serializeScratchpad({
@@ -1024,24 +1784,546 @@ export const releaseChecklistItemClaim = Effect.fn("TeamScratchpadStore.releaseC
             message: "Checklist serialization round-trip verification failed; aborted write.",
           });
         }
+        const mergedNext = mergeChecklistWithSidecar(patched.items, sidecar.meta);
         return {
           nextContent: content,
-          result: buildChecklistResult(scope.checklistPath, content, patched.items),
+          result: buildChecklistResult(scope.checklistPath, content, mergedNext, sidecar.raw),
         };
       }),
     );
   },
 );
 
-export interface TeamScratchpadReadInput {
+interface IndexedScratchpadEntry {
+  readonly id: string;
+  readonly timestamp?: string | undefined;
+  readonly timestampMs?: number | undefined;
+  readonly author?: string | undefined;
+  readonly heading?: string | undefined;
+  readonly text: string;
+  readonly body: string;
+  readonly idempotencyKey?: string | undefined;
+  readonly metadata: ScratchpadEntryMetadata;
+  readonly supersededById?: string | undefined;
+  readonly updatedAt?: string | undefined;
+}
+
+interface TeamScratchpadIndexFile {
+  readonly version: 1;
+  readonly entries: ReadonlyArray<IndexedScratchpadEntry>;
+  readonly adaptiveDecision?: AdaptiveExecutionDecision | undefined;
+  readonly modeTransitions?: ReadonlyArray<ExecutionModeTransition> | undefined;
+  readonly telemetry?: ExecutionTelemetrySnapshot | undefined;
+}
+
+const EMPTY_SCRATCHPAD_INDEX: TeamScratchpadIndexFile = {
+  version: 1,
+  entries: [],
+};
+
+const decodeScratchpadEntryMetadataOption = Schema.decodeUnknownOption(ScratchpadEntryMetadata);
+const decodeAdaptiveExecutionDecisionOption = Schema.decodeUnknownOption(AdaptiveExecutionDecision);
+const decodeExecutionModeTransitionOption = Schema.decodeUnknownOption(ExecutionModeTransition);
+const decodeExecutionTelemetrySnapshotOption = Schema.decodeUnknownOption(
+  ExecutionTelemetrySnapshot,
+);
+
+const THINKING_BLOCK_REGEX = /<(thinking|thought)\b[^>]*>[\s\S]*?<\/\1>/giu;
+const EXCESS_BLANK_LINES_REGEX = /\n{3,}/gu;
+
+function stripPrivateThinkingBlocks(raw: string): string {
+  if (!/<(?:thinking|thought)\b/iu.test(raw)) return raw;
+  return raw.replace(THINKING_BLOCK_REGEX, "").replace(EXCESS_BLANK_LINES_REGEX, "\n\n").trim();
+}
+
+function sha256Hex(value: string | Uint8Array): string {
+  return NodeCrypto.createHash("sha256").update(value).digest("hex");
+}
+
+function normalizeNoteForDedup(body: string, heading?: string | undefined): string {
+  const normalizedBody = body.replace(/\r\n/gu, "\n").replace(/\s+/gu, " ").trim().toLowerCase();
+  const normalizedHeading = heading?.replace(/\s+/gu, " ").trim().toLowerCase();
+  return normalizedHeading !== undefined && normalizedHeading.length > 0
+    ? `${normalizedHeading}\n${normalizedBody}`
+    : normalizedBody;
+}
+
+function scratchpadIndexPath(scope: TeamScratchpadScope, path: Path.Path): string {
+  return path.join(scope.dir, TEAM_SCRATCHPAD_INDEX_FILE_NAME);
+}
+
+function generateScratchpadEntryId(
+  existing: ReadonlyArray<IndexedScratchpadEntry>,
+  seed: string,
+): string {
+  const usedIds = new Set(existing.map((entry) => entry.id));
+  for (let salt = 0; salt < 64; salt += 1) {
+    const candidate = `note_${sha256Hex(`${seed}:${salt}`).slice(0, 12)}`;
+    if (!usedIds.has(candidate)) return candidate;
+  }
+  return `note_${existing.length + 1}`;
+}
+
+function normalizeStringList(
+  values: ReadonlyArray<string> | undefined,
+  maxItems: number,
+  maxLength: number,
+): ReadonlyArray<string> | undefined {
+  if (values === undefined) return undefined;
+  const out: Array<string> = [];
+  const seen = new Set<string>();
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > maxLength) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= maxItems) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function decodeScratchpadIndexJson(raw: string): TeamScratchpadIndexFile {
+  if (raw.trim().length === 0) return EMPTY_SCRATCHPAD_INDEX;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return EMPTY_SCRATCHPAD_INDEX;
+  }
+  if (typeof parsed !== "object" || parsed === null) return EMPTY_SCRATCHPAD_INDEX;
+  const obj = parsed as Record<string, unknown>;
+  const entries: Array<IndexedScratchpadEntry> = [];
+  if (Array.isArray(obj.entries)) {
+    for (const candidate of obj.entries) {
+      if (typeof candidate !== "object" || candidate === null) continue;
+      const rec = candidate as Record<string, unknown>;
+      if (typeof rec.id !== "string" || typeof rec.text !== "string") continue;
+      const metaOption = decodeScratchpadEntryMetadataOption(rec.metadata);
+      if (Option.isNone(metaOption)) continue;
+      entries.push({
+        id: rec.id,
+        ...(typeof rec.timestamp === "string" ? { timestamp: rec.timestamp } : {}),
+        ...(typeof rec.timestampMs === "number" && Number.isFinite(rec.timestampMs)
+          ? { timestampMs: rec.timestampMs }
+          : {}),
+        ...(typeof rec.author === "string" ? { author: rec.author } : {}),
+        ...(typeof rec.heading === "string" ? { heading: rec.heading } : {}),
+        text: rec.text,
+        body: typeof rec.body === "string" ? rec.body : rec.text,
+        ...(typeof rec.idempotencyKey === "string" ? { idempotencyKey: rec.idempotencyKey } : {}),
+        metadata: metaOption.value,
+        ...(typeof rec.supersededById === "string" ? { supersededById: rec.supersededById } : {}),
+        ...(typeof rec.updatedAt === "string" ? { updatedAt: rec.updatedAt } : {}),
+      });
+    }
+  }
+  const adaptiveDecisionOption =
+    obj.adaptiveDecision !== undefined
+      ? decodeAdaptiveExecutionDecisionOption(obj.adaptiveDecision)
+      : Option.none();
+  const telemetryOption =
+    obj.telemetry !== undefined
+      ? decodeExecutionTelemetrySnapshotOption(obj.telemetry)
+      : Option.none();
+  let modeTransitions: Array<ExecutionModeTransition> | undefined;
+  if (Array.isArray(obj.modeTransitions)) {
+    const decoded: Array<ExecutionModeTransition> = [];
+    for (const candidate of obj.modeTransitions) {
+      const option = decodeExecutionModeTransitionOption(candidate);
+      if (Option.isSome(option)) decoded.push(option.value);
+    }
+    if (decoded.length > 0) {
+      modeTransitions = decoded.slice(-MAX_INDEXED_MODE_TRANSITIONS);
+    }
+  }
+  return {
+    version: 1,
+    entries: entries.slice(-MAX_INDEXED_SCRATCHPAD_ENTRIES),
+    ...(Option.isSome(adaptiveDecisionOption)
+      ? { adaptiveDecision: adaptiveDecisionOption.value }
+      : {}),
+    ...(modeTransitions !== undefined ? { modeTransitions } : {}),
+    ...(Option.isSome(telemetryOption) ? { telemetry: telemetryOption.value } : {}),
+  };
+}
+
+function encodeScratchpadIndexJson(index: TeamScratchpadIndexFile): string {
+  const hasAdaptiveState =
+    index.adaptiveDecision !== undefined ||
+    (index.modeTransitions !== undefined && index.modeTransitions.length > 0) ||
+    index.telemetry !== undefined;
+  if (index.entries.length === 0 && !hasAdaptiveState) return "";
+
+  let entries = index.entries.slice(-MAX_INDEXED_SCRATCHPAD_ENTRIES);
+  const modeTransitions =
+    index.modeTransitions !== undefined && index.modeTransitions.length > 0
+      ? index.modeTransitions.slice(-MAX_INDEXED_MODE_TRANSITIONS)
+      : undefined;
+
+  const buildPayload = (candidateEntries: ReadonlyArray<IndexedScratchpadEntry>) =>
+    `${JSON.stringify(
+      {
+        version: 1,
+        entries: candidateEntries,
+        ...(index.adaptiveDecision !== undefined
+          ? { adaptiveDecision: index.adaptiveDecision }
+          : {}),
+        ...(modeTransitions !== undefined ? { modeTransitions } : {}),
+        ...(index.telemetry !== undefined ? { telemetry: index.telemetry } : {}),
+      },
+      null,
+      2,
+    )}\n`;
+
+  let serialized = buildPayload(entries);
+  while (utf8ByteLength(serialized) > MAX_SCRATCHPAD_INDEX_BYTES && entries.length > 1) {
+    const dropIdx = entries.findIndex((entry) => entry.metadata.kind !== "checkpoint");
+    entries =
+      dropIdx >= 0
+        ? [...entries.slice(0, dropIdx), ...entries.slice(dropIdx + 1)]
+        : entries.slice(1);
+    serialized = buildPayload(entries);
+  }
+  return serialized;
+}
+
+const readScratchpadIndex = Effect.fn("TeamScratchpadStore.readScratchpadIndex")(function* (
+  scope: TeamScratchpadScope,
+) {
+  const path = yield* Path.Path;
+  const indexPath = scratchpadIndexPath(scope, path);
+  yield* assertConfinedTeamFile(scope.dir, indexPath);
+  const file = yield* readScratchpadFile(indexPath).pipe(
+    Effect.orElseSucceed(
+      () =>
+        ({
+          exists: false,
+          raw: "",
+          byteLength: 0,
+          revision: "0",
+        }) satisfies AuthoritativeScratchpadFile,
+    ),
+  );
+  return {
+    indexPath,
+    raw: file.raw,
+    index: decodeScratchpadIndexJson(file.raw),
+  };
+});
+
+const hashWorkspaceFileIfExists = Effect.fn("TeamScratchpadStore.hashWorkspaceFileIfExists")(
+  function* (resolvedPath: string) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const stat = yield* fileSystem.stat(resolvedPath).pipe(
+      Effect.asSome,
+      Effect.catch(() => Effect.succeedNone),
+    );
+    if (Option.isNone(stat)) return { status: "missing" as const };
+    if (stat.value.type !== "File") return { status: "skip" as const };
+    if (Number(stat.value.size) > MAX_HASHABLE_FILE_BYTES) {
+      return { status: "too_large" as const };
+    }
+    const bytes = yield* fileSystem.readFile(resolvedPath).pipe(
+      Effect.asSome,
+      Effect.catch(() => Effect.succeedNone),
+    );
+    if (Option.isNone(bytes)) return { status: "skip" as const };
+    return { status: "ok" as const, hash: sha256Hex(bytes.value) };
+  },
+);
+
+function resolveEntryFileOnDisk(fileKey: string, root: string | undefined): string | null {
+  const trimmed = fileKey.trim();
+  if (trimmed.length === 0 || trimmed.includes("\0")) return null;
+  if (isAbsolutePath(trimmed)) return canonicalizeTeamRootPath(trimmed);
+  if (root === undefined || root.trim().length === 0) return null;
+  return resolveWorkspaceFilePath(trimmed, root);
+}
+
+const computeEntryFileHashes = Effect.fn("TeamScratchpadStore.computeEntryFileHashes")(function* (
+  root: string | undefined,
+  files: ReadonlyArray<string> | undefined,
+) {
+  if (files === undefined || files.length === 0) return undefined;
+  const hashes: Record<string, string> = {};
+  let hashedCount = 0;
+  for (const fileKey of files) {
+    if (hashedCount >= MAX_HASHED_FILES_PER_ENTRY) break;
+    const resolved = resolveEntryFileOnDisk(fileKey, root);
+    if (resolved === null) continue;
+    const outcome = yield* hashWorkspaceFileIfExists(resolved);
+    if (outcome.status === "ok") {
+      hashes[fileKey] = outcome.hash;
+      hashedCount += 1;
+    }
+  }
+  return hashedCount > 0 ? hashes : undefined;
+});
+
+const evaluateMetadataStaleness = Effect.fn("TeamScratchpadStore.evaluateMetadataStaleness")(
+  function* (
+    metadata: ScratchpadEntryMetadata,
+    supersededById: string | undefined,
+    nowMs: number,
+  ) {
+    const expiresMs =
+      metadata.expiresAt !== undefined ? parseUtcIsoTimestamp(metadata.expiresAt) : null;
+    if (expiresMs !== null && expiresMs <= nowMs) {
+      return {
+        expired: true,
+        metadata: {
+          ...metadata,
+          stale: true,
+          staleReason: `Expired at ${metadata.expiresAt}`,
+        } satisfies ScratchpadEntryMetadata,
+      };
+    }
+    if (supersededById !== undefined) {
+      return {
+        expired: false,
+        metadata: {
+          ...metadata,
+          stale: true,
+          staleReason: metadata.staleReason ?? `Superseded by ${supersededById}`,
+        } satisfies ScratchpadEntryMetadata,
+      };
+    }
+    if (metadata.fileHashes !== undefined) {
+      const modifiedFiles: Array<string> = [];
+      const removedFiles: Array<string> = [];
+      for (const [fileKey, expectedHash] of Object.entries(metadata.fileHashes)) {
+        const resolved = resolveEntryFileOnDisk(fileKey, metadata.root);
+        if (resolved === null) continue;
+        const current = yield* hashWorkspaceFileIfExists(resolved);
+        if (current.status === "missing") {
+          removedFiles.push(fileKey);
+        } else if (
+          current.status === "too_large" ||
+          (current.status === "ok" && current.hash !== expectedHash)
+        ) {
+          modifiedFiles.push(fileKey);
+        }
+      }
+      if (modifiedFiles.length > 0 || removedFiles.length > 0) {
+        const reasons: Array<string> = [];
+        if (modifiedFiles.length > 0) {
+          reasons.push(`Referenced file modified: ${modifiedFiles.join(", ")}`);
+        }
+        if (removedFiles.length > 0) {
+          reasons.push(`Referenced file removed: ${removedFiles.join(", ")}`);
+        }
+        return {
+          expired: false,
+          metadata: {
+            ...metadata,
+            stale: true,
+            staleReason: reasons.join("; ").slice(0, 500),
+          } satisfies ScratchpadEntryMetadata,
+        };
+      }
+    }
+    return { expired: false, metadata };
+  },
+);
+
+function matchesScratchpadRootIsolation(
+  metadata: ScratchpadEntryMetadata | undefined,
+  queryRootKey: string | undefined,
+): boolean {
+  if (queryRootKey === undefined) return true;
+  if (metadata === undefined) return true;
+  if (metadata.scope === "workspace") return true;
+  if (metadata.root !== undefined) {
+    return (
+      normalizeProjectPathForComparison(canonicalizeTeamRootPath(metadata.root)) === queryRootKey
+    );
+  }
+  return metadata.scope !== "project";
+}
+
+function findMatchingIndexedEntry(
+  source: ScratchpadNoteEntry,
+  indexed: ReadonlyArray<IndexedScratchpadEntry>,
+  usedIndices: Set<number>,
+): IndexedScratchpadEntry | undefined {
+  if (source.idempotencyKey !== undefined) {
+    const idx = indexed.findIndex(
+      (candidate, i) => !usedIndices.has(i) && candidate.idempotencyKey === source.idempotencyKey,
+    );
+    if (idx >= 0) {
+      usedIndices.add(idx);
+      return indexed[idx];
+    }
+  }
+  const exactIdx = indexed.findIndex(
+    (candidate, i) =>
+      !usedIndices.has(i) &&
+      candidate.text === source.text &&
+      (source.timestamp === undefined ||
+        candidate.timestamp === undefined ||
+        candidate.timestamp === source.timestamp),
+  );
+  if (exactIdx >= 0) {
+    usedIndices.add(exactIdx);
+    return indexed[exactIdx];
+  }
+  const textIdx = indexed.findIndex(
+    (candidate, i) => !usedIndices.has(i) && candidate.text === source.text,
+  );
+  if (textIdx >= 0) {
+    usedIndices.add(textIdx);
+    return indexed[textIdx];
+  }
+  return undefined;
+}
+
+function tokenizeQuery(text: string): ReadonlyArray<string> {
+  const tokens = text
+    .toLowerCase()
+    .split(/[^a-z0-9_./-]+/u)
+    .map((token) => token.trim())
+    .filter((token) => token.length >= 2);
+  return [...new Set(tokens)];
+}
+
+function normalizePathForScoring(filePath: string, root: string | undefined): string {
+  const trimmed = filePath.trim().replace(/\\/gu, "/");
+  if (root !== undefined && isAbsolutePath(filePath)) {
+    const rel = toWorkspaceRelativePosixPath(filePath, root);
+    if (rel !== null && rel !== undefined) return rel.toLowerCase();
+  }
+  return trimmed.replace(/^\.\//u, "").replace(/\/+$/u, "").toLowerCase();
+}
+
+function scoreScratchpadEntry(input: {
+  readonly text: string;
+  readonly heading?: string | undefined;
+  readonly metadata: ScratchpadEntryMetadata;
+  readonly recencyRank: number;
+  readonly totalCandidates: number;
+  readonly queryTokens: ReadonlyArray<string>;
+  readonly targetFiles: ReadonlyArray<string>;
+  readonly queryRoot?: string | undefined;
+}): number {
+  const { metadata, queryTokens, targetFiles, queryRoot } = input;
+  let score = 0;
+
+  switch (metadata.kind) {
+    case "verified_fact":
+      score += 30;
+      break;
+    case "decision":
+    case "constraint":
+      score += 25;
+      break;
+    case "checkpoint":
+    case "unresolved_problem":
+    case "failed_approach":
+    case "dependency":
+      score += 18;
+      break;
+    case "file_ref":
+    case "handoff":
+      score += 12;
+      break;
+    case "note":
+      score += 8;
+      break;
+    case "hypothesis":
+      score += 2;
+      break;
+  }
+  if (metadata.verified) score += 20;
+  if (metadata.confidence !== undefined) score += metadata.confidence * 10;
+  if (metadata.stale === true) score -= 40;
+
+  if (targetFiles.length > 0) {
+    const normalizedTargets = targetFiles.map((file) => normalizePathForScoring(file, queryRoot));
+    const entryFiles = (metadata.files ?? []).map((file) =>
+      normalizePathForScoring(file, metadata.root ?? queryRoot),
+    );
+    const haystack = input.text.toLowerCase();
+    let exactBonus = 0;
+    let prefixBonus = 0;
+    let mentionBonus = 0;
+    for (const target of normalizedTargets) {
+      if (target.length === 0) continue;
+      let matchedExact = false;
+      let matchedPrefix = false;
+      for (const entryFile of entryFiles) {
+        if (entryFile === target) {
+          matchedExact = true;
+          break;
+        }
+        const targetDir = target.includes("/") ? target.slice(0, target.lastIndexOf("/")) : "";
+        const entryDir = entryFile.includes("/")
+          ? entryFile.slice(0, entryFile.lastIndexOf("/"))
+          : "";
+        if (
+          entryFile.startsWith(`${target}/`) ||
+          target.startsWith(`${entryFile}/`) ||
+          (targetDir.length > 0 && targetDir === entryDir)
+        ) {
+          matchedPrefix = true;
+        }
+      }
+      if (matchedExact) exactBonus = Math.min(120, exactBonus + 50);
+      else if (matchedPrefix) prefixBonus = Math.min(60, prefixBonus + 20);
+      else {
+        const basename = target.includes("/") ? target.slice(target.lastIndexOf("/") + 1) : target;
+        if (basename.length >= 3 && haystack.includes(basename)) {
+          mentionBonus = Math.min(30, mentionBonus + 10);
+        }
+      }
+    }
+    score += exactBonus + prefixBonus + mentionBonus;
+  }
+
+  if (queryTokens.length > 0) {
+    const corpus = [
+      input.text,
+      input.heading ?? "",
+      ...(metadata.tags ?? []),
+      ...(metadata.files ?? []),
+    ]
+      .join(" ")
+      .toLowerCase();
+    let matchedCount = 0;
+    for (const token of queryTokens) {
+      if (corpus.includes(token)) matchedCount += 1;
+    }
+    if (matchedCount > 0) {
+      score += matchedCount * 15 + (matchedCount / queryTokens.length) * 25;
+    }
+  }
+
+  if (input.totalCandidates > 1) {
+    score += (input.recencyRank / (input.totalCandidates - 1)) * 15;
+  } else {
+    score += 15;
+  }
+
+  return Math.round(score * 100) / 100;
+}
+
+interface TeamScratchpadReadInput {
   readonly limit?: number | undefined;
   readonly tail?: number | undefined;
   readonly since?: string | undefined;
   readonly author?: string | undefined;
   readonly maxBytes?: number | undefined;
+  readonly query?: string | undefined;
+  readonly files?: ReadonlyArray<string> | undefined;
+  readonly root?: string | undefined;
+  readonly scope?: ScratchpadScope | undefined;
+  readonly kind?: ScratchpadEntryKind | undefined;
+  readonly verifiedOnly?: boolean | undefined;
+  readonly includeStale?: boolean | undefined;
+  readonly excludeHypotheses?: boolean | undefined;
 }
 
-export interface TeamScratchpadReadResult {
+interface TeamScratchpadReadResult {
   readonly path: string;
   readonly byteLength: number;
   readonly revision: string;
@@ -1049,7 +2331,259 @@ export interface TeamScratchpadReadResult {
   readonly notes: string;
   readonly truncated: boolean;
   readonly checklist: ReadonlyArray<TeamScratchpadChecklistItem>;
+  readonly entries?: ReadonlyArray<OrchestrationV2ScratchpadEntry> | undefined;
 }
+
+interface ScoredScratchpadEntry extends OrchestrationV2ScratchpadEntry {
+  readonly score: number;
+}
+
+interface QueryScratchpadRelevantInput {
+  readonly query?: string | undefined;
+  readonly files?: ReadonlyArray<string> | undefined;
+  readonly root?: string | undefined;
+  readonly scope?: ScratchpadScope | undefined;
+  readonly kind?: ScratchpadEntryKind | undefined;
+  readonly verifiedOnly?: boolean | undefined;
+  readonly includeStale?: boolean | undefined;
+  readonly excludeHypotheses?: boolean | undefined;
+  readonly author?: string | undefined;
+  readonly since?: string | undefined;
+  readonly limit?: number | undefined;
+  readonly maxBytes?: number | undefined;
+}
+
+interface QueryScratchpadRelevantResult {
+  readonly path: string;
+  readonly byteLength: number;
+  readonly revision: string;
+  readonly exists: boolean;
+  readonly notes: string;
+  readonly truncated: boolean;
+  readonly entries: ReadonlyArray<ScoredScratchpadEntry>;
+  readonly totalMatched: number;
+}
+
+interface EvaluatedScratchpadCandidate {
+  readonly source: ScratchpadNoteEntry;
+  readonly heading?: string | undefined;
+  readonly metadata: ScratchpadEntryMetadata;
+  readonly originalIndex: number;
+}
+
+const loadEvaluatedScratchpadCandidates = Effect.fn(
+  "TeamScratchpadStore.loadEvaluatedScratchpadCandidates",
+)(function* (
+  parsedEntries: ReadonlyArray<ScratchpadNoteEntry>,
+  index: TeamScratchpadIndexFile,
+  filters: {
+    readonly root?: string | undefined;
+    readonly scope?: ScratchpadScope | undefined;
+    readonly kind?: ScratchpadEntryKind | undefined;
+    readonly verifiedOnly?: boolean | undefined;
+    readonly includeStale?: boolean | undefined;
+    readonly excludeHypotheses?: boolean | undefined;
+    readonly author?: string | undefined;
+    readonly sinceMs?: number | null | undefined;
+  },
+) {
+  const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+  const queryRoot = canonicalizeOptionalTeamRoot(filters.root);
+  const queryRootKey =
+    queryRoot !== undefined && queryRoot.trim().length > 0
+      ? normalizeProjectPathForComparison(queryRoot)
+      : undefined;
+  const normalizedAuthor = filters.author?.trim().toLowerCase();
+  const usedIndices = new Set<number>();
+  const candidates: Array<EvaluatedScratchpadCandidate> = [];
+
+  for (let i = 0; i < parsedEntries.length; i += 1) {
+    const source = parsedEntries[i]!;
+    const indexed = findMatchingIndexedEntry(source, index.entries, usedIndices);
+    const baseMetadata: ScratchpadEntryMetadata = indexed?.metadata ?? {
+      id: `legacy_${i}`,
+      kind: "note",
+      scope: "team",
+      verified: false,
+      version: 1,
+    };
+    const staleness = yield* evaluateMetadataStaleness(
+      baseMetadata,
+      indexed?.supersededById,
+      nowMs,
+    );
+    if (staleness.expired) continue;
+    const metadata = staleness.metadata;
+    if (filters.includeStale !== true && metadata.stale === true) continue;
+    if (!matchesScratchpadRootIsolation(metadata, queryRootKey)) continue;
+    if (filters.scope !== undefined && metadata.scope !== filters.scope) continue;
+    if (filters.kind !== undefined && metadata.kind !== filters.kind) continue;
+    if (filters.verifiedOnly === true && !metadata.verified) continue;
+    if (filters.excludeHypotheses === true && metadata.kind === "hypothesis") continue;
+    if (normalizedAuthor !== undefined) {
+      const entryAuthor = (source.author ?? indexed?.author)?.trim().toLowerCase();
+      if (entryAuthor !== normalizedAuthor) continue;
+    }
+    if (filters.sinceMs !== undefined && filters.sinceMs !== null) {
+      const ts = source.timestampMs ?? indexed?.timestampMs;
+      if (ts === undefined || ts < filters.sinceMs) continue;
+    }
+    candidates.push({
+      source,
+      heading: indexed?.heading ?? extractScratchpadEntryHeading(source.text),
+      metadata,
+      originalIndex: i,
+    });
+  }
+
+  return { candidates, queryRoot };
+});
+
+function packScratchpadEntriesToBudget<T extends { readonly text: string }>(
+  orderedEntries: ReadonlyArray<T>,
+  limit: number,
+  maxBytes: number,
+  mode: "tail" | "head",
+): { readonly selected: ReadonlyArray<T>; readonly notes: string; readonly truncated: boolean } {
+  const effectiveLimit = Math.max(1, limit);
+  const effectiveMaxBytes = Math.max(1, maxBytes);
+
+  if (mode === "tail") {
+    const picked: Array<T> = [];
+    let available = effectiveMaxBytes;
+    let truncated = false;
+    for (let i = orderedEntries.length - 1; i >= 0; i -= 1) {
+      if (picked.length >= effectiveLimit) {
+        truncated = true;
+        break;
+      }
+      const entry = orderedEntries[i]!;
+      const bytes = utf8ByteLength(entry.text);
+      const separatorCost = picked.length > 0 ? 2 : 0;
+      if (bytes + separatorCost > available) {
+        if (picked.length === 0) {
+          const tail = utf8TailSlice(entry.text, available);
+          picked.push({ ...entry, text: tail });
+        }
+        truncated = true;
+        break;
+      }
+      picked.push(entry);
+      available -= bytes + separatorCost;
+    }
+    picked.reverse();
+    return {
+      selected: picked,
+      notes: picked.map((entry) => entry.text).join("\n\n"),
+      truncated,
+    };
+  }
+
+  const picked: Array<T> = [];
+  let available = effectiveMaxBytes;
+  let truncated = false;
+  for (let i = 0; i < orderedEntries.length; i += 1) {
+    if (picked.length >= effectiveLimit) {
+      truncated = true;
+      break;
+    }
+    const entry = orderedEntries[i]!;
+    const bytes = utf8ByteLength(entry.text);
+    const separatorCost = picked.length > 0 ? 2 : 0;
+    if (bytes + separatorCost > available) {
+      if (picked.length === 0) {
+        const sliced = boundedTaskNote(entry.text, available);
+        picked.push({ ...entry, text: sliced });
+      }
+      truncated = true;
+      break;
+    }
+    picked.push(entry);
+    available -= bytes + separatorCost;
+  }
+  return {
+    selected: picked,
+    notes: picked.map((entry) => entry.text).join("\n\n"),
+    truncated,
+  };
+}
+
+export const queryScratchpadRelevant = Effect.fn("TeamScratchpadStore.queryScratchpadRelevant")(
+  function* (scope: TeamScratchpadScope, input: QueryScratchpadRelevantInput = {}) {
+    const sinceMs = input.since !== undefined ? parseUtcIsoTimestamp(input.since) : undefined;
+    if (input.since !== undefined && sinceMs === null) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: `Invalid 'since' timestamp '${input.since}'. Pass a valid UTC ISO-8601 instant (e.g. 2026-01-01T00:00:00.000Z).`,
+      });
+    }
+    yield* assertConfinedTeamFile(scope.dir, scope.scratchpadPath);
+    const current = yield* readScratchpadFile(scope.scratchpadPath).pipe(
+      Effect.mapError((cause) => toStoreFailure("read", scope.scratchpadPath, cause)),
+    );
+    const { index } = yield* readScratchpadIndex(scope);
+    const parsed = parseScratchpad(current.raw);
+    const { candidates, queryRoot } = yield* loadEvaluatedScratchpadCandidates(
+      parsed.entries,
+      index,
+      {
+        root: input.root,
+        scope: input.scope,
+        kind: input.kind,
+        verifiedOnly: input.verifiedOnly,
+        includeStale: input.includeStale,
+        excludeHypotheses: input.excludeHypotheses,
+        author: input.author,
+        sinceMs,
+      },
+    );
+
+    const queryTokens = input.query !== undefined ? tokenizeQuery(input.query) : [];
+    const targetFiles = input.files ?? [];
+    const scored = candidates
+      .map((candidate, idx) => {
+        const wire = toWireScratchpadEntry(candidate.source, candidate.source.text, candidate.metadata);
+        const score = scoreScratchpadEntry({
+          text: candidate.source.text,
+          heading: candidate.heading,
+          metadata: candidate.metadata,
+          recencyRank: idx,
+          totalCandidates: candidates.length,
+          queryTokens,
+          targetFiles,
+          queryRoot,
+        });
+        return {
+          entry: { ...wire, score } satisfies ScoredScratchpadEntry,
+          originalIndex: candidate.originalIndex,
+        };
+      })
+      .toSorted((left, right) => {
+        if (right.entry.score !== left.entry.score) return right.entry.score - left.entry.score;
+        const rightTs = right.entry.timestampMs ?? 0;
+        const leftTs = left.entry.timestampMs ?? 0;
+        if (rightTs !== leftTs) return rightTs - leftTs;
+        return right.originalIndex - left.originalIndex;
+      })
+      .map((item) => item.entry);
+
+    const packed = packScratchpadEntriesToBudget(
+      scored,
+      input.limit ?? DEFAULT_SCRATCHPAD_READ_LIMIT,
+      input.maxBytes ?? DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+      "head",
+    );
+
+    return {
+      ...scratchpadMetadata(scope.scratchpadPath, current.raw),
+      exists: current.exists && current.raw.trim().length > 0,
+      notes: packed.notes,
+      truncated: packed.truncated,
+      entries: packed.selected,
+      totalMatched: scored.length,
+    } satisfies QueryScratchpadRelevantResult;
+  },
+);
 
 export const readTeamScratchpadNotes = Effect.fn("TeamScratchpadStore.readTeamScratchpadNotes")(
   function* (scope: TeamScratchpadScope, input: TeamScratchpadReadInput = {}) {
@@ -1059,7 +2593,8 @@ export const readTeamScratchpadNotes = Effect.fn("TeamScratchpadStore.readTeamSc
         message: "Pass either 'limit' or 'tail', or pass identical values for both.",
       });
     }
-    if (input.since !== undefined && parseUtcIsoTimestamp(input.since) === null) {
+    const sinceMs = input.since !== undefined ? parseUtcIsoTimestamp(input.since) : undefined;
+    if (input.since !== undefined && sinceMs === null) {
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",
         message: `Invalid 'since' timestamp '${input.since}'. Pass a valid UTC ISO-8601 instant (e.g. 2026-01-01T00:00:00.000Z).`,
@@ -1072,29 +2607,104 @@ export const readTeamScratchpadNotes = Effect.fn("TeamScratchpadStore.readTeamSc
       });
     }
 
+    const hasRelevanceQuery =
+      (input.query !== undefined && input.query.trim().length > 0) ||
+      (input.files !== undefined && input.files.length > 0);
+    const hasStructuredFilters =
+      hasRelevanceQuery ||
+      input.root !== undefined ||
+      input.scope !== undefined ||
+      input.kind !== undefined ||
+      input.verifiedOnly !== undefined ||
+      input.includeStale !== undefined ||
+      input.excludeHypotheses !== undefined;
+
+    if (hasRelevanceQuery) {
+      const relevant = yield* queryScratchpadRelevant(scope, {
+        query: input.query,
+        files: input.files,
+        root: input.root,
+        scope: input.scope,
+        kind: input.kind,
+        verifiedOnly: input.verifiedOnly,
+        includeStale: input.includeStale,
+        excludeHypotheses: input.excludeHypotheses,
+        author: input.author,
+        since: input.since,
+        limit: input.limit ?? input.tail,
+        maxBytes: input.maxBytes,
+      });
+      const readResult: TeamScratchpadReadResult = {
+        path: relevant.path,
+        byteLength: relevant.byteLength,
+        revision: relevant.revision,
+        exists: relevant.exists,
+        notes: relevant.notes,
+        truncated: relevant.truncated,
+        checklist: [],
+        entries: relevant.entries.map(({ score: _score, ...entry }) => entry),
+      };
+      return readResult;
+    }
+
     yield* assertConfinedTeamFile(scope.dir, scope.scratchpadPath);
     const current = yield* readScratchpadFile(scope.scratchpadPath).pipe(
       Effect.mapError((cause) => toStoreFailure("read", scope.scratchpadPath, cause)),
     );
     const parsed = parseScratchpad(current.raw);
-    const bounded = readScratchpadNotes(current.raw, {
-      limit: input.limit ?? input.tail ?? DEFAULT_SCRATCHPAD_READ_LIMIT,
-      since: input.since,
-      author: input.author,
-      maxBytes: input.maxBytes ?? DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
-    });
+    const { index } = yield* readScratchpadIndex(scope);
 
-    return {
+    if (!hasStructuredFilters && index.entries.length === 0) {
+      const bounded = readScratchpadNotes(current.raw, {
+        limit: input.limit ?? input.tail ?? DEFAULT_SCRATCHPAD_READ_LIMIT,
+        since: input.since,
+        author: input.author,
+        maxBytes: input.maxBytes ?? DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+      });
+
+      const readResult: TeamScratchpadReadResult = {
+        ...scratchpadMetadata(scope.scratchpadPath, current.raw),
+        exists: current.exists && current.raw.trim().length > 0,
+        notes: bounded.notes,
+        truncated: bounded.truncated,
+        checklist: formatChecklistItems(parsed.checklist),
+      };
+      return readResult;
+    }
+
+    const { candidates } = yield* loadEvaluatedScratchpadCandidates(parsed.entries, index, {
+      root: input.root,
+      scope: input.scope,
+      kind: input.kind,
+      verifiedOnly: input.verifiedOnly,
+      includeStale: input.includeStale,
+      excludeHypotheses: input.excludeHypotheses,
+      author: input.author,
+      sinceMs,
+    });
+    const wireEntries = candidates.map((candidate) =>
+      toWireScratchpadEntry(candidate.source, candidate.source.text, candidate.metadata),
+    );
+    const packed = packScratchpadEntriesToBudget(
+      wireEntries,
+      input.limit ?? input.tail ?? DEFAULT_SCRATCHPAD_READ_LIMIT,
+      input.maxBytes ?? DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+      "tail",
+    );
+
+    const readResult: TeamScratchpadReadResult = {
       ...scratchpadMetadata(scope.scratchpadPath, current.raw),
       exists: current.exists && current.raw.trim().length > 0,
-      notes: bounded.notes,
-      truncated: bounded.truncated,
+      notes: packed.notes,
+      truncated: packed.truncated,
       checklist: formatChecklistItems(parsed.checklist),
-    } satisfies TeamScratchpadReadResult;
+      entries: packed.selected,
+    };
+    return readResult;
   },
 );
 
-export interface TeamScratchpadMutationInput {
+interface TeamScratchpadMutationInput {
   readonly action: "append" | "write" | "clear";
   readonly note?: string | undefined;
   readonly author?: string | undefined;
@@ -1102,6 +2712,202 @@ export interface TeamScratchpadMutationInput {
   readonly expectedRevision?: string | undefined;
   readonly idempotencyKey?: string | undefined;
   readonly preserveVerbatim?: boolean | undefined;
+  readonly id?: string | undefined;
+  readonly kind?: ScratchpadEntryKind | undefined;
+  readonly scope?: ScratchpadScope | undefined;
+  readonly verified?: boolean | undefined;
+  readonly confidence?: number | undefined;
+  readonly root?: string | undefined;
+  readonly files?: ReadonlyArray<string> | undefined;
+  readonly tags?: ReadonlyArray<string> | undefined;
+  readonly supersedesId?: string | undefined;
+  readonly ttlMinutes?: number | undefined;
+  readonly expiresAt?: string | undefined;
+}
+
+interface TeamScratchpadMutationResult {
+  readonly path: string;
+  readonly byteLength: number;
+  readonly revision: string;
+  readonly entryId?: string | undefined;
+  readonly deduplicated?: boolean | undefined;
+  readonly version?: number | undefined;
+  readonly metadata?: ScratchpadEntryMetadata | undefined;
+}
+
+const hasStructuredScratchpadMetadataInput = (input: TeamScratchpadMutationInput): boolean =>
+  input.id !== undefined ||
+  input.kind !== undefined ||
+  input.scope !== undefined ||
+  input.verified !== undefined ||
+  input.confidence !== undefined ||
+  input.root !== undefined ||
+  (input.files !== undefined && input.files.length > 0) ||
+  (input.tags !== undefined && input.tags.length > 0) ||
+  input.supersedesId !== undefined ||
+  input.ttlMinutes !== undefined ||
+  input.expiresAt !== undefined;
+
+const defaultVerifiedForKind = (kind: ScratchpadEntryKind): boolean =>
+  kind === "verified_fact" || kind === "checkpoint";
+
+function sameOptionalCanonicalRoot(a: string | undefined, b: string | undefined): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  return (
+    normalizeProjectPathForComparison(canonicalizeTeamRootPath(a)) ===
+    normalizeProjectPathForComparison(canonicalizeTeamRootPath(b))
+  );
+}
+
+function extractBodyFromRenderedEntry(text: string): string {
+  const trimmed = text.trim();
+  const nl = trimmed.indexOf("\n");
+  if (nl >= 0 && LEADING_HEADING_REGEX.test(trimmed.slice(0, nl).trim())) {
+    return trimmed.slice(nl + 1).trim();
+  }
+  return trimmed;
+}
+
+function tryMergeDuplicateScratchpadEntry(input: {
+  readonly index: TeamScratchpadIndexFile;
+  readonly parsedCurrentEntries: ReadonlyArray<ScratchpadNoteEntry>;
+  readonly note: string;
+  readonly contentHash: string;
+  readonly kind: ScratchpadEntryKind;
+  readonly entryScope: ScratchpadScope;
+  readonly verified: boolean;
+  readonly explicitVerified: boolean | undefined;
+  readonly confidence: number | undefined;
+  readonly canonicalRoot: string | undefined;
+  readonly normalizedFiles: ReadonlyArray<string> | undefined;
+  readonly fileHashes: Record<string, string> | undefined;
+  readonly normalizedTags: ReadonlyArray<string> | undefined;
+  readonly supersedesId: string | undefined;
+  readonly expiresAt: string | undefined;
+  readonly requestedId: string | undefined;
+  readonly timestamp: string;
+  readonly nowMs: number;
+}): { readonly entry: IndexedScratchpadEntry; readonly nextIndex: TeamScratchpadIndexFile } | null {
+  const duplicateIdx = input.index.entries.findIndex((candidate) => {
+    if (candidate.id === input.supersedesId) return false;
+    if (candidate.supersededById !== undefined) return false;
+    if (candidate.metadata.contentHash !== input.contentHash) return false;
+    if (candidate.metadata.scope !== input.entryScope) return false;
+    if (!sameOptionalCanonicalRoot(candidate.metadata.root, input.canonicalRoot)) return false;
+    const expMs =
+      candidate.metadata.expiresAt !== undefined
+        ? parseUtcIsoTimestamp(candidate.metadata.expiresAt)
+        : null;
+    return expMs === null || expMs > input.nowMs;
+  });
+
+  if (duplicateIdx >= 0) {
+    const existingEntry = input.index.entries[duplicateIdx]!;
+    const mergedFiles = normalizeStringList(
+      [...(existingEntry.metadata.files ?? []), ...(input.normalizedFiles ?? [])],
+      200,
+      1_000,
+    );
+    const mergedTags = normalizeStringList(
+      [...(existingEntry.metadata.tags ?? []), ...(input.normalizedTags ?? [])],
+      50,
+      64,
+    );
+    const mergedFileHashes =
+      existingEntry.metadata.fileHashes !== undefined || input.fileHashes !== undefined
+        ? { ...existingEntry.metadata.fileHashes, ...input.fileHashes }
+        : undefined;
+    const nextKind = input.kind !== "note" ? input.kind : existingEntry.metadata.kind;
+    const nextVerified =
+      input.explicitVerified !== undefined
+        ? existingEntry.metadata.verified || input.explicitVerified
+        : existingEntry.metadata.verified || defaultVerifiedForKind(nextKind);
+    const nextConfidence =
+      input.confidence !== undefined
+        ? Math.max(existingEntry.metadata.confidence ?? 0, input.confidence)
+        : existingEntry.metadata.confidence;
+    const { staleReason: _dropReason, ...baseMeta } = existingEntry.metadata;
+    const updatedEntry: IndexedScratchpadEntry = {
+      ...existingEntry,
+      metadata: {
+        ...baseMeta,
+        kind: nextKind,
+        verified: nextVerified,
+        ...(nextConfidence !== undefined ? { confidence: nextConfidence } : {}),
+        ...(mergedFiles !== undefined ? { files: mergedFiles } : {}),
+        ...(mergedFileHashes !== undefined ? { fileHashes: mergedFileHashes } : {}),
+        ...(mergedTags !== undefined ? { tags: mergedTags } : {}),
+        version: existingEntry.metadata.version + 1,
+        ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+        stale: false,
+      },
+      updatedAt: input.timestamp,
+    };
+    return {
+      entry: updatedEntry,
+      nextIndex: {
+        ...input.index,
+        entries: input.index.entries.map((entry, idx) =>
+          idx === duplicateIdx ? updatedEntry : entry,
+        ),
+      },
+    };
+  }
+
+  if (
+    input.entryScope === "team" &&
+    input.canonicalRoot === undefined &&
+    input.supersedesId === undefined
+  ) {
+    const legacyMatch = input.parsedCurrentEntries.find(
+      (entry) =>
+        sha256Hex(
+          normalizeNoteForDedup(
+            extractBodyFromRenderedEntry(entry.text),
+            extractScratchpadEntryHeading(entry.text),
+          ),
+        ) === input.contentHash,
+    );
+    if (legacyMatch !== undefined) {
+      const entryId =
+        input.requestedId ||
+        generateScratchpadEntryId(input.index.entries, `${input.contentHash}:${input.timestamp}`);
+      const metadata: ScratchpadEntryMetadata = {
+        id: entryId,
+        kind: input.kind,
+        scope: input.entryScope,
+        verified: input.verified,
+        ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
+        ...(input.normalizedFiles !== undefined ? { files: input.normalizedFiles } : {}),
+        ...(input.fileHashes !== undefined ? { fileHashes: input.fileHashes } : {}),
+        ...(input.normalizedTags !== undefined ? { tags: input.normalizedTags } : {}),
+        version: 2,
+        ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+        contentHash: input.contentHash,
+      };
+      const indexedEntry: IndexedScratchpadEntry = {
+        id: entryId,
+        ...(legacyMatch.timestamp !== undefined ? { timestamp: legacyMatch.timestamp } : {}),
+        ...(legacyMatch.timestampMs !== undefined
+          ? { timestampMs: legacyMatch.timestampMs }
+          : {}),
+        ...(legacyMatch.author !== undefined ? { author: legacyMatch.author } : {}),
+        text: legacyMatch.text,
+        body: input.note,
+        metadata,
+        updatedAt: input.timestamp,
+      };
+      return {
+        entry: indexedEntry,
+        nextIndex: {
+          ...input.index,
+          entries: [...input.index.entries, indexedEntry],
+        },
+      };
+    }
+  }
+  return null;
 }
 
 const scratchpadTooLarge = () =>
@@ -1138,6 +2944,35 @@ function pruneOldScratchpadNotes(updated: ReturnType<typeof appendScratchpadNote
 
 export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScratchpad")(
   function* (scope: TeamScratchpadScope, input: TeamScratchpadMutationInput) {
+    if (
+      input.ttlMinutes !== undefined &&
+      (!Number.isFinite(input.ttlMinutes) || input.ttlMinutes < 1 || input.ttlMinutes > 43_200)
+    ) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "Scratchpad ttlMinutes must be between 1 and 43200.",
+      });
+    }
+    if (input.expiresAt !== undefined && parseUtcIsoTimestamp(input.expiresAt) === null) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: `Invalid 'expiresAt' timestamp '${input.expiresAt}'. Pass a valid UTC ISO-8601 instant.`,
+      });
+    }
+    if (
+      input.confidence !== undefined &&
+      (!Number.isFinite(input.confidence) || input.confidence < 0 || input.confidence > 1)
+    ) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "Scratchpad 'confidence' must be between 0 and 1.",
+      });
+    }
+
+    const toMutationResult = (
+      result: TeamScratchpadMutationResult,
+    ): TeamScratchpadMutationResult => result;
+
     return yield* withTeamFileMutation(scope.dir, scope.scratchpadPath, (current) =>
       Effect.gen(function* () {
         const revisionError = checkScratchpadRevision({
@@ -1150,10 +2985,19 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
           return yield* revisionError;
         }
 
+        const sidecar = yield* readScratchpadIndex(scope);
+
         if (input.action === "clear") {
+          const nextIndexRaw = encodeScratchpadIndexJson({
+            ...sidecar.index,
+            entries: [],
+          });
+          if (nextIndexRaw !== sidecar.raw) {
+            yield* publishTeamFile(scope.dir, sidecar.indexPath, nextIndexRaw);
+          }
           return {
             nextContent: "",
-            result: scratchpadMetadata(scope.scratchpadPath, ""),
+            result: toMutationResult(scratchpadMetadata(scope.scratchpadPath, "")),
           };
         }
 
@@ -1162,25 +3006,101 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
         }
         if (input.action === "append") {
           const trimmedIdempotencyKey = input.idempotencyKey?.trim();
+          const parsedCurrent = parseScratchpad(current.raw);
           if (
             trimmedIdempotencyKey &&
-            parseScratchpad(current.raw).entries.some(
-              (entry) => entry.idempotencyKey === trimmedIdempotencyKey,
-            )
+            parsedCurrent.entries.some((entry) => entry.idempotencyKey === trimmedIdempotencyKey)
           ) {
+            const matchedIndexed = sidecar.index.entries.find(
+              (entry) => entry.idempotencyKey === trimmedIdempotencyKey,
+            );
             return {
-              result: scratchpadMetadata(scope.scratchpadPath, current.raw),
+              result: toMutationResult({
+                ...scratchpadMetadata(scope.scratchpadPath, current.raw),
+                ...(matchedIndexed !== undefined
+                  ? {
+                      entryId: matchedIndexed.id,
+                      deduplicated: true,
+                      version: matchedIndexed.metadata.version,
+                      metadata: matchedIndexed.metadata,
+                    }
+                  : {}),
+              }),
             };
           }
+
           const rawNote = input.note ?? "";
-          const note = input.preserveVerbatim ? rawNote : rawNote.trim();
           if (rawNote.trim().length === 0) {
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",
               message: "Pass a non-empty 'note' when calling ec_scratchpad with action 'append'.",
             });
           }
-          const timestamp = DateTime.formatIso(yield* DateTime.now);
+          const stripped = stripPrivateThinkingBlocks(rawNote);
+          const note = input.preserveVerbatim ? stripped : stripped.trim();
+          if (note.trim().length === 0) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "Pass a non-empty 'note' (note was empty after stripping private thinking blocks).",
+            });
+          }
+
+          const now = yield* DateTime.now;
+          const nowMs = DateTime.toEpochMillis(now);
+          const timestamp = DateTime.formatIso(now);
+          const kind: ScratchpadEntryKind = input.kind ?? "note";
+          const entryScope: ScratchpadScope = input.scope ?? "team";
+          const verified = input.verified ?? defaultVerifiedForKind(kind);
+          const canonicalRoot = canonicalizeOptionalTeamRoot(input.root);
+          const normalizedFiles = normalizeStringList(input.files, 200, 1_000);
+          const normalizedTags = normalizeStringList(input.tags, 50, 64);
+          const supersedesId = input.supersedesId?.trim() || undefined;
+          const expiresAt =
+            input.expiresAt ??
+            (input.ttlMinutes !== undefined
+              ? DateTime.formatIso(DateTime.add(now, { minutes: Math.trunc(input.ttlMinutes) }))
+              : undefined);
+          const contentHash = sha256Hex(normalizeNoteForDedup(note, input.heading));
+          const fileHashes = yield* computeEntryFileHashes(canonicalRoot, normalizedFiles);
+
+          if (input.preserveVerbatim !== true) {
+            const merged = tryMergeDuplicateScratchpadEntry({
+              index: sidecar.index,
+              parsedCurrentEntries: parsedCurrent.entries,
+              note,
+              contentHash,
+              kind,
+              entryScope,
+              verified,
+              explicitVerified: input.verified,
+              confidence: input.confidence,
+              canonicalRoot,
+              normalizedFiles,
+              fileHashes,
+              normalizedTags,
+              supersedesId,
+              expiresAt,
+              requestedId: input.id?.trim() || undefined,
+              timestamp,
+              nowMs,
+            });
+            if (merged !== null) {
+              const nextIndexRaw = encodeScratchpadIndexJson(merged.nextIndex);
+              if (nextIndexRaw !== sidecar.raw) {
+                yield* publishTeamFile(scope.dir, sidecar.indexPath, nextIndexRaw);
+              }
+              return {
+                result: toMutationResult({
+                  ...scratchpadMetadata(scope.scratchpadPath, current.raw),
+                  entryId: merged.entry.id,
+                  deduplicated: true,
+                  version: merged.entry.metadata.version,
+                  metadata: merged.entry.metadata,
+                }),
+              };
+            }
+          }
+
           const updated = appendScratchpadNote(current.raw, {
             note,
             author: input.author,
@@ -1193,14 +3113,88 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
           if (content === null || utf8ByteLength(content) > MAX_TEAM_SCRATCHPAD_FILE_BYTES) {
             return yield* scratchpadTooLarge();
           }
+
+          const shouldWriteSidecar =
+            hasStructuredScratchpadMetadataInput(input) || sidecar.raw.trim().length > 0;
+          if (!shouldWriteSidecar) {
+            return {
+              nextContent: content,
+              result: toMutationResult(scratchpadMetadata(scope.scratchpadPath, content)),
+            };
+          }
+
+          const supersededEntry =
+            supersedesId !== undefined
+              ? sidecar.index.entries.find((entry) => entry.id === supersedesId)
+              : undefined;
+          const entryId =
+            input.id?.trim() ||
+            generateScratchpadEntryId(sidecar.index.entries, `${contentHash}:${timestamp}`);
+          const version = supersededEntry !== undefined ? supersededEntry.metadata.version + 1 : 1;
+          const appendedRendered = updated.entries[updated.entries.length - 1];
+          const metadata: ScratchpadEntryMetadata = {
+            id: entryId,
+            kind,
+            scope: entryScope,
+            verified,
+            ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
+            ...(canonicalRoot !== undefined ? { root: canonicalRoot } : {}),
+            ...(normalizedFiles !== undefined ? { files: normalizedFiles } : {}),
+            ...(fileHashes !== undefined ? { fileHashes } : {}),
+            ...(normalizedTags !== undefined ? { tags: normalizedTags } : {}),
+            version,
+            ...(supersedesId !== undefined ? { supersedesId } : {}),
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+            contentHash,
+          };
+          const newIndexedEntry: IndexedScratchpadEntry = {
+            id: entryId,
+            timestamp,
+            timestampMs: nowMs,
+            ...(input.author?.trim() ? { author: input.author.trim() } : {}),
+            ...(input.heading?.trim() ? { heading: input.heading.trim() } : {}),
+            text: appendedRendered?.text ?? note,
+            body: note,
+            ...(trimmedIdempotencyKey !== undefined
+              ? { idempotencyKey: trimmedIdempotencyKey }
+              : {}),
+            metadata,
+          };
+          const updatedEntries = sidecar.index.entries.map((entry) =>
+            supersedesId !== undefined && entry.id === supersedesId
+              ? {
+                  ...entry,
+                  supersededById: entryId,
+                  metadata: {
+                    ...entry.metadata,
+                    stale: true,
+                    staleReason: `Superseded by ${entryId}`,
+                  },
+                }
+              : entry,
+          );
+          const nextIndexRaw = encodeScratchpadIndexJson({
+            ...sidecar.index,
+            entries: [...updatedEntries, newIndexedEntry],
+          });
+          if (nextIndexRaw !== sidecar.raw) {
+            yield* publishTeamFile(scope.dir, sidecar.indexPath, nextIndexRaw);
+          }
+
           return {
             nextContent: content,
-            result: scratchpadMetadata(scope.scratchpadPath, content),
+            result: toMutationResult({
+              ...scratchpadMetadata(scope.scratchpadPath, content),
+              entryId,
+              deduplicated: false,
+              version,
+              metadata,
+            }),
           };
         }
 
         const existing = parseScratchpad(current.raw);
-        const nextNotes = input.note ?? "";
+        const nextNotes = stripPrivateThinkingBlocks(input.note ?? "");
         const content = serializeScratchpad({
           checklist: existing.checklist,
           notes: nextNotes,
@@ -1208,14 +3202,159 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
         if (utf8ByteLength(content) > MAX_TEAM_SCRATCHPAD_FILE_BYTES) {
           return yield* scratchpadTooLarge();
         }
+        const nextIndexRaw = encodeScratchpadIndexJson({
+          ...sidecar.index,
+          entries: [],
+        });
+        if (nextIndexRaw !== sidecar.raw) {
+          yield* publishTeamFile(scope.dir, sidecar.indexPath, nextIndexRaw);
+        }
         return {
           nextContent: content,
-          result: scratchpadMetadata(scope.scratchpadPath, content),
+          result: toMutationResult(scratchpadMetadata(scope.scratchpadPath, content)),
         };
       }),
     );
   },
 );
+
+interface RecordAdaptiveStateInput {
+  readonly adaptiveDecision?: AdaptiveExecutionDecision | undefined;
+  readonly modeTransition?: ExecutionModeTransition | undefined;
+  readonly modeTransitions?: ReadonlyArray<ExecutionModeTransition> | undefined;
+  readonly telemetry?: ExecutionTelemetrySnapshot | undefined;
+  readonly checkpoint?:
+    | {
+        readonly note: string;
+        readonly heading?: string | undefined;
+        readonly author?: string | undefined;
+        readonly scope?: ScratchpadScope | undefined;
+        readonly root?: string | undefined;
+        readonly files?: ReadonlyArray<string> | undefined;
+        readonly tags?: ReadonlyArray<string> | undefined;
+        readonly idempotencyKey?: string | undefined;
+      }
+    | undefined;
+}
+
+export const recordAdaptiveStateToScratchpadStore = Effect.fn(
+  "TeamScratchpadStore.recordAdaptiveStateToScratchpadStore",
+)(function* (scope: TeamScratchpadScope, input: RecordAdaptiveStateInput) {
+  return yield* withTeamFileMutation(scope.dir, scope.scratchpadPath, (current) =>
+    Effect.gen(function* () {
+      const sidecar = yield* readScratchpadIndex(scope);
+      let nextContent: string | undefined;
+      const nextEntries = [...sidecar.index.entries];
+      let checkpointEntryId: string | undefined;
+
+      if (input.checkpoint !== undefined) {
+        const cleanedNote = stripPrivateThinkingBlocks(input.checkpoint.note).trim();
+        if (cleanedNote.length > 0) {
+          const trimmedKey = input.checkpoint.idempotencyKey?.trim();
+          const alreadyRecorded =
+            trimmedKey !== undefined &&
+            parseScratchpad(current.raw).entries.some(
+              (entry) => entry.idempotencyKey === trimmedKey,
+            );
+          if (!alreadyRecorded) {
+            const now = yield* DateTime.now;
+            const nowMs = DateTime.toEpochMillis(now);
+            const timestamp = DateTime.formatIso(now);
+            const updated = appendScratchpadNote(current.raw, {
+              note: cleanedNote,
+              author: input.checkpoint.author ?? "system",
+              heading: input.checkpoint.heading ?? "Checkpoint",
+              timestamp,
+              idempotencyKey: trimmedKey,
+            });
+            const pruned = pruneOldScratchpadNotes(updated);
+            if (pruned !== null && utf8ByteLength(pruned) <= MAX_TEAM_SCRATCHPAD_FILE_BYTES) {
+              nextContent = pruned;
+              const canonicalRoot = canonicalizeOptionalTeamRoot(input.checkpoint.root);
+              const normalizedFiles = normalizeStringList(input.checkpoint.files, 200, 1_000);
+              const normalizedTags = normalizeStringList(input.checkpoint.tags, 50, 64);
+              const fileHashes = yield* computeEntryFileHashes(canonicalRoot, normalizedFiles);
+              const contentHash = sha256Hex(normalizeNoteForDedup(cleanedNote));
+              const entryId = generateScratchpadEntryId(
+                nextEntries,
+                `ckpt:${contentHash}:${timestamp}`,
+              );
+              checkpointEntryId = entryId;
+              const rendered = updated.entries[updated.entries.length - 1];
+              nextEntries.push({
+                id: entryId,
+                timestamp,
+                timestampMs: nowMs,
+                author: input.checkpoint.author ?? "system",
+                heading: input.checkpoint.heading ?? "Checkpoint",
+                text: rendered?.text ?? cleanedNote,
+                body: cleanedNote,
+                ...(trimmedKey !== undefined ? { idempotencyKey: trimmedKey } : {}),
+                metadata: {
+                  id: entryId,
+                  kind: "checkpoint",
+                  scope: input.checkpoint.scope ?? "task",
+                  verified: true,
+                  ...(canonicalRoot !== undefined ? { root: canonicalRoot } : {}),
+                  ...(normalizedFiles !== undefined ? { files: normalizedFiles } : {}),
+                  ...(fileHashes !== undefined ? { fileHashes } : {}),
+                  ...(normalizedTags !== undefined ? { tags: normalizedTags } : {}),
+                  version: 1,
+                  contentHash,
+                },
+              });
+            }
+          }
+        }
+      }
+
+      const incomingTransitions: Array<ExecutionModeTransition> = [
+        ...(input.modeTransitions ?? []),
+        ...(input.modeTransition !== undefined ? [input.modeTransition] : []),
+      ];
+      const nextTransitions =
+        incomingTransitions.length > 0
+          ? [...(sidecar.index.modeTransitions ?? []), ...incomingTransitions].slice(
+              -MAX_INDEXED_MODE_TRANSITIONS,
+            )
+          : sidecar.index.modeTransitions;
+
+      const nextIndex: TeamScratchpadIndexFile = {
+        version: 1,
+        entries: nextEntries.slice(-MAX_INDEXED_SCRATCHPAD_ENTRIES),
+        ...(input.adaptiveDecision !== undefined
+          ? { adaptiveDecision: input.adaptiveDecision }
+          : sidecar.index.adaptiveDecision !== undefined
+            ? { adaptiveDecision: sidecar.index.adaptiveDecision }
+            : {}),
+        ...(nextTransitions !== undefined && nextTransitions.length > 0
+          ? { modeTransitions: nextTransitions }
+          : {}),
+        ...(input.telemetry !== undefined
+          ? { telemetry: input.telemetry }
+          : sidecar.index.telemetry !== undefined
+            ? { telemetry: sidecar.index.telemetry }
+            : {}),
+      };
+
+      const nextIndexRaw = encodeScratchpadIndexJson(nextIndex);
+      if (nextIndexRaw !== sidecar.raw) {
+        yield* publishTeamFile(scope.dir, sidecar.indexPath, nextIndexRaw);
+      }
+
+      return {
+        nextContent,
+        result: {
+          ...scratchpadMetadata(scope.scratchpadPath, nextContent ?? current.raw),
+          ...(checkpointEntryId !== undefined ? { checkpointEntryId } : {}),
+          adaptiveDecision: nextIndex.adaptiveDecision,
+          modeTransitions: nextIndex.modeTransitions,
+          telemetry: nextIndex.telemetry,
+        },
+      };
+    }),
+  );
+});
 
 const LEADING_HEADING_REGEX = /^#{1,4}\s+(?<heading>.+?)\s*$/u;
 const LEADING_AUTHOR_BRACKET_REGEX = /^\[[^\]\r\n]{1,64}\]\s*(?<rest>[\s\S]*)$/u;
@@ -1236,6 +3375,7 @@ function extractScratchpadEntryHeading(text: string): string | undefined {
 function toWireScratchpadEntry(
   source: ScratchpadNoteEntry,
   text: string,
+  metadata?: ScratchpadEntryMetadata | undefined,
 ): OrchestrationV2ScratchpadEntry {
   const heading = extractScratchpadEntryHeading(text);
   return {
@@ -1245,12 +3385,14 @@ function toWireScratchpadEntry(
     ...(source.author !== undefined ? { author: source.author } : {}),
     ...(heading !== undefined ? { heading } : {}),
     structured: source.structured,
+    ...(metadata !== undefined ? { metadata } : {}),
   };
 }
 
 function scratchpadPage(
   raw: string,
   input: Omit<OrchestrationV2GetThreadScratchpadInput, "threadId">,
+  metadataByEntryIndex?: ReadonlyMap<number, ScratchpadEntryMetadata>,
 ) {
   const { entries, notes } = parseScratchpad(raw);
   const revision = scratchpadRevision(raw);
@@ -1300,7 +3442,9 @@ function scratchpadPage(
   const pageEntries: Array<OrchestrationV2ScratchpadEntry> = [];
   let available = maxBytes;
   while (end > 0 && page.length < limit) {
-    const sourceEntry = entries[end - 1]!;
+    const entryIndex = end - 1;
+    const sourceEntry = entries[entryIndex]!;
+    const entryMetadata = metadataByEntryIndex?.get(entryIndex);
     const entry = sourceEntry.text;
     const text =
       remaining === 0 ? entry : Buffer.from(entry).subarray(0, remaining).toString("utf8");
@@ -1312,13 +3456,13 @@ function scratchpadPage(
           return { error: "Increase maxBytes to fit the next UTF-8 character." };
         }
         page.push(tail);
-        pageEntries.push(toWireScratchpadEntry(sourceEntry, tail));
+        pageEntries.push(toWireScratchpadEntry(sourceEntry, tail, entryMetadata));
         remaining = bytes - utf8ByteLength(tail);
       }
       break;
     }
     page.push(text);
-    pageEntries.push(toWireScratchpadEntry(sourceEntry, text));
+    pageEntries.push(toWireScratchpadEntry(sourceEntry, text, entryMetadata));
     end -= 1;
     remaining = 0;
     available -= bytes + 2;
@@ -1335,13 +3479,18 @@ function scratchpadPage(
 const decodeReservationOption = Schema.decodeUnknownOption(OrchestrationV2FileReservation);
 const decodeReceiptOption = Schema.decodeUnknownOption(CompletionReceiptSummary);
 
-function decodeReservationsJson(raw: string): ReadonlyArray<OrchestrationV2FileReservation> {
-  if (raw.trim().length === 0) return [];
+interface DecodedReservationsFile {
+  readonly reservations: ReadonlyArray<OrchestrationV2FileReservation>;
+  readonly enforcedIds: ReadonlySet<string>;
+}
+
+function decodeReservationsFile(raw: string): DecodedReservationsFile {
+  if (raw.trim().length === 0) return { reservations: [], enforcedIds: new Set() };
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return [];
+    return { reservations: [], enforcedIds: new Set() };
   }
   const candidates = Array.isArray(parsed)
     ? parsed
@@ -1355,15 +3504,40 @@ function decodeReservationsJson(raw: string): ReadonlyArray<OrchestrationV2FileR
     const option = decodeReservationOption(item);
     if (Option.isSome(option)) decoded.push(option.value);
   }
-  return decoded;
+  const enforcedIds = new Set<string>();
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    !Array.isArray(parsed) &&
+    Array.isArray((parsed as { readonly enforcedIds?: unknown }).enforcedIds)
+  ) {
+    const validIds = new Set(decoded.map((r) => r.id));
+    for (const id of (parsed as { readonly enforcedIds: ReadonlyArray<unknown> }).enforcedIds) {
+      if (typeof id === "string" && validIds.has(id)) {
+        enforcedIds.add(id);
+      }
+    }
+  }
+  return { reservations: decoded, enforcedIds };
 }
 
 function encodeReservationsJson(
   reservations: ReadonlyArray<OrchestrationV2FileReservation>,
+  enforcedIds?: ReadonlySet<string> | undefined,
 ): string {
-  return reservations.length === 0
-    ? ""
-    : `${JSON.stringify({ version: 1, reservations }, null, 2)}\n`;
+  if (reservations.length === 0) return "";
+  const activeIdSet = new Set(reservations.map((r) => r.id));
+  const keptEnforcedIds =
+    enforcedIds === undefined ? [] : [...enforcedIds].filter((id) => activeIdSet.has(id));
+  return `${JSON.stringify(
+    {
+      version: 1,
+      reservations,
+      ...(keptEnforcedIds.length > 0 ? { enforcedIds: keptEnforcedIds } : {}),
+    },
+    null,
+    2,
+  )}\n`;
 }
 
 function decodeReceiptsJson(raw: string): ReadonlyArray<CompletionReceiptSummary> {
@@ -1562,21 +3736,24 @@ export const listTeamReservations = Effect.fn("TeamScratchpadStore.listTeamReser
     );
     if (!current.exists || current.raw.trim().length === 0) return [];
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const decoded = decodeReservationsJson(current.raw);
-    const active = activeReservationsAt(decoded, nowMs);
-    if (active.length === decoded.length) return active;
+    const decoded = decodeReservationsFile(current.raw);
+    const active = activeReservationsAt(decoded.reservations, nowMs);
+    if (active.length === decoded.reservations.length) return active;
 
     return yield* withTeamFileMutation(scope.dir, scope.reservationsPath, (authoritative) =>
       Effect.gen(function* () {
         const checkMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const authoritativeDecoded = decodeReservationsJson(authoritative.raw);
-        const authoritativeActive = activeReservationsAt(authoritativeDecoded, checkMs);
+        const authoritativeDecoded = decodeReservationsFile(authoritative.raw);
+        const authoritativeActive = activeReservationsAt(
+          authoritativeDecoded.reservations,
+          checkMs,
+        );
         return {
           nextContent:
-            authoritativeActive.length === authoritativeDecoded.length &&
-            authoritativeDecoded.length > 0
+            authoritativeActive.length === authoritativeDecoded.reservations.length &&
+            authoritativeDecoded.reservations.length > 0
               ? undefined
-              : encodeReservationsJson(authoritativeActive),
+              : encodeReservationsJson(authoritativeActive, authoritativeDecoded.enforcedIds),
           result: authoritativeActive,
         };
       }),
@@ -1623,8 +3800,39 @@ interface ReserveTeamFilesInput {
   readonly reservationId?: string | undefined;
   readonly root: string;
   readonly files: ReadonlyArray<string>;
-  readonly mode?: OrchestrationV2FileReservationMode | undefined;
+  readonly mode?: OrchestrationV2FileReservationMode | ReservationConflictMode | undefined;
+  readonly conflictMode?: ReservationConflictMode | undefined;
+  readonly ignoreOwnerThreadIds?: ReadonlySet<ThreadId> | undefined;
   readonly ttlMinutes?: number | undefined;
+}
+
+function formatReservationConflictMessage(
+  blockingConflicts: ReadonlyArray<TeamReservationOverlap>,
+): string {
+  const conflictSummary = blockingConflicts
+    .map(
+      (conflict) =>
+        `${conflict.reservation.ownerLabel ?? conflict.reservation.ownerThreadId} (${conflict.reservation.id}: ${conflict.overlappingPaths.join(", ")})`,
+    )
+    .join("; ");
+  const payload = JSON.stringify({
+    error: "reservation_conflict",
+    mode: "enforce",
+    conflicts: blockingConflicts.map((conflict) => ({
+      reservationId: conflict.reservation.id,
+      ownerThreadId: conflict.reservation.ownerThreadId,
+      ...(conflict.reservation.ownerLabel !== undefined
+        ? { ownerLabel: conflict.reservation.ownerLabel }
+        : {}),
+      ...(conflict.reservation.checklistItemId !== undefined
+        ? { checklistItemId: conflict.reservation.checklistItemId }
+        : {}),
+      root: conflict.reservation.root,
+      overlappingPaths: conflict.overlappingPaths,
+      mode: conflict.reservation.mode,
+    })),
+  });
+  return `File reservation conflict (mode='enforce'): overlapping active reservation held by ${conflictSummary}. Release or narrow the conflicting reservation before reserving these files. ${payload}`;
 }
 
 export const reserveTeamFiles = Effect.fn("TeamScratchpadStore.reserveTeamFiles")(function* (
@@ -1664,7 +3872,8 @@ export const reserveTeamFiles = Effect.fn("TeamScratchpadStore.reserveTeamFiles"
         input.ttlMinutes === undefined
           ? null
           : DateTime.formatIso(DateTime.add(now, { minutes: Math.trunc(input.ttlMinutes) }));
-      const active = activeReservationsAt(decodeReservationsJson(current.raw), nowMs);
+      const decodedFile = decodeReservationsFile(current.raw);
+      const active = activeReservationsAt(decodedFile.reservations, nowMs);
       const requestedId = input.reservationId?.trim();
 
       let existing: OrchestrationV2FileReservation | undefined;
@@ -1698,6 +3907,33 @@ export const reserveTeamFiles = Effect.fn("TeamScratchpadStore.reserveTeamFiles"
               filesCheck.files,
               nowMs,
             ));
+
+      const requestedEnforce = input.mode === "enforce" || input.conflictMode === "enforce";
+      const wireMode: OrchestrationV2FileReservationMode =
+        input.mode === "enforce" ? "block" : (input.mode ?? "warn");
+
+      const allOverlaps = computeReservationOverlaps(active, {
+        root: rootCheck.root,
+        files: filesCheck.files,
+        excludeOwnerThreadId: input.ownerThreadId,
+      });
+      const candidateOverlaps =
+        input.ignoreOwnerThreadIds === undefined
+          ? allOverlaps
+          : allOverlaps.filter(
+              (overlap) => !input.ignoreOwnerThreadIds!.has(overlap.reservation.ownerThreadId),
+            );
+      const blockingConflicts = requestedEnforce
+        ? candidateOverlaps
+        : candidateOverlaps.filter((overlap) => decodedFile.enforcedIds.has(overlap.reservation.id));
+
+      if (blockingConflicts.length > 0) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: formatReservationConflictMessage(blockingConflicts),
+        });
+      }
+
       const trimmedOwnerLabel = input.ownerLabel?.trim();
       const trimmedChecklistItemId = input.checklistItemId?.trim();
       const reservation: OrchestrationV2FileReservation = {
@@ -1716,20 +3952,24 @@ export const reserveTeamFiles = Effect.fn("TeamScratchpadStore.reserveTeamFiles"
             : {}),
         root: rootCheck.root,
         files: [...filesCheck.files],
-        mode: input.mode ?? "warn",
+        mode: wireMode,
         createdAt: existing?.createdAt ?? nowIso,
         expiresAt,
         releasedAt: null,
       };
 
       const nextActive = [...active.filter((candidate) => candidate.id !== id), reservation];
+      const nextEnforcedIds = new Set(decodedFile.enforcedIds);
+      if (requestedEnforce) nextEnforcedIds.add(id);
+      else nextEnforcedIds.delete(id);
+
       const overlaps = computeReservationOverlaps(nextActive, {
         root: rootCheck.root,
         files: filesCheck.files,
         excludeOwnerThreadId: input.ownerThreadId,
       });
       return {
-        nextContent: encodeReservationsJson(nextActive),
+        nextContent: encodeReservationsJson(nextActive, nextEnforcedIds),
         result: {
           reservation,
           overlaps,
@@ -1789,7 +4029,9 @@ export const releaseTeamReservation = Effect.fn("TeamScratchpadStore.releaseTeam
         const now = yield* DateTime.now;
         const nowMs = DateTime.toEpochMillis(now);
         const nowIso = DateTime.formatIso(now);
-        const decoded = decodeReservationsJson(current.raw);
+        const decodedFile = decodeReservationsFile(current.raw);
+        const decoded = decodedFile.reservations;
+        const enforcedIds = decodedFile.enforcedIds;
         const active = activeReservationsAt(decoded, nowMs);
         const canReleaseAny =
           input.allowAnyOwner === true || input.callerThreadId === scope.teamThreadId;
@@ -1799,7 +4041,9 @@ export const releaseTeamReservation = Effect.fn("TeamScratchpadStore.releaseTeam
           if (target === undefined) {
             return {
               nextContent:
-                active.length === decoded.length ? undefined : encodeReservationsJson(active),
+                active.length === decoded.length
+                  ? undefined
+                  : encodeReservationsJson(active, enforcedIds),
               result: {
                 released: false,
                 reservation: null as OrchestrationV2FileReservation | null,
@@ -1814,7 +4058,7 @@ export const releaseTeamReservation = Effect.fn("TeamScratchpadStore.releaseTeam
           }
           const nextActive = active.filter((candidate) => candidate.id !== target.id);
           return {
-            nextContent: encodeReservationsJson(nextActive),
+            nextContent: encodeReservationsJson(nextActive, enforcedIds),
             result: {
               released: true,
               reservation: { ...target, releasedAt: nowIso },
@@ -1859,7 +4103,7 @@ export const releaseTeamReservation = Effect.fn("TeamScratchpadStore.releaseTeam
           nextContent:
             !released && active.length === decoded.length
               ? undefined
-              : encodeReservationsJson(nextActive),
+              : encodeReservationsJson(nextActive, enforcedIds),
           result: {
             released,
             reservation: firstReleased,
@@ -1908,7 +4152,8 @@ export const releaseTeamReservationsByOwner = Effect.fn(
         return { result: { releasedCount: 0 } };
       }
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-      const decoded = decodeReservationsJson(current.raw);
+      const decodedFile = decodeReservationsFile(current.raw);
+      const decoded = decodedFile.reservations;
       const active = activeReservationsAt(decoded, nowMs);
       const kept = active.filter((candidate) => candidate.ownerThreadId !== ownerThreadId);
       const releasedCount = active.length - kept.length;
@@ -1916,7 +4161,7 @@ export const releaseTeamReservationsByOwner = Effect.fn(
         return { result: { releasedCount: 0 } };
       }
       return {
-        nextContent: encodeReservationsJson(kept),
+        nextContent: encodeReservationsJson(kept, decodedFile.enforcedIds),
         result: { releasedCount },
       };
     }),
@@ -1961,7 +4206,8 @@ export const transferTeamReservationsByOwner = Effect.fn(
         };
       }
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-      const decoded = decodeReservationsJson(current.raw);
+      const decodedFile = decodeReservationsFile(current.raw);
+      const decoded = decodedFile.reservations;
       const active = activeReservationsAt(decoded, nowMs);
       const transferred: Array<OrchestrationV2FileReservation> = [];
       const nextActive = active.map((candidate) => {
@@ -1987,7 +4233,7 @@ export const transferTeamReservationsByOwner = Effect.fn(
         };
       }
       return {
-        nextContent: encodeReservationsJson(nextActive),
+        nextContent: encodeReservationsJson(nextActive, decodedFile.enforcedIds),
         result: {
           transferredCount: transferred.length,
           reservations: transferred as ReadonlyArray<OrchestrationV2FileReservation>,
@@ -2381,20 +4627,54 @@ export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratch
   const scope = yield* teamScratchpadScope(teamThreadId);
   const scratchpad = yield* readScratchpadFile(scope.scratchpadPath);
   const checklistFile = yield* readScratchpadFile(scope.checklistPath);
-  const page = scratchpadPage(scratchpad.raw, input);
+  const checklistSidecar = yield* readChecklistSidecar(scope);
+  const { index: scratchpadIndex } = yield* readScratchpadIndex(scope);
+  let metadataByEntryIndex: Map<number, ScratchpadEntryMetadata> | undefined;
+  if (scratchpadIndex.entries.length > 0 && scratchpad.raw.trim().length > 0) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const parsedEntries = parseScratchpad(scratchpad.raw).entries;
+    const usedIndices = new Set<number>();
+    metadataByEntryIndex = new Map();
+    for (let i = 0; i < parsedEntries.length; i += 1) {
+      const indexed = findMatchingIndexedEntry(
+        parsedEntries[i]!,
+        scratchpadIndex.entries,
+        usedIndices,
+      );
+      if (indexed === undefined) continue;
+      const staleness = yield* evaluateMetadataStaleness(
+        indexed.metadata,
+        indexed.supersededById,
+        nowMs,
+      );
+      metadataByEntryIndex.set(i, staleness.metadata);
+    }
+  }
+  const page = scratchpadPage(scratchpad.raw, input, metadataByEntryIndex);
   if ("error" in page && page.error !== undefined) {
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
       message: page.error,
     });
   }
-  const checklist = parseScratchpad(checklistFile.raw).checklist;
+  const checklist = mergeChecklistWithSidecar(
+    parseScratchpad(checklistFile.raw).checklist,
+    checklistSidecar.meta,
+  );
   const reservations = yield* listTeamReservations(scope);
   const receipts = yield* listTeamCompletionReceipts(scope);
+  const hasAdaptiveState =
+    scratchpadIndex.adaptiveDecision !== undefined ||
+    (scratchpadIndex.modeTransitions !== undefined && scratchpadIndex.modeTransitions.length > 0) ||
+    scratchpadIndex.telemetry !== undefined;
   return {
     teamThreadId,
     exists:
-      page.totalBytes > 0 || checklist.length > 0 || reservations.length > 0 || receipts.length > 0,
+      page.totalBytes > 0 ||
+      checklist.length > 0 ||
+      reservations.length > 0 ||
+      receipts.length > 0 ||
+      hasAdaptiveState,
     notes: page.notes,
     entries: [...page.entries],
     reservations: [...reservations],
@@ -2403,6 +4683,13 @@ export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratch
     totalBytes: page.totalBytes,
     nextCursor: page.nextCursor,
     checklist: formatChecklistItems(checklist),
+    ...(scratchpadIndex.adaptiveDecision !== undefined
+      ? { adaptiveDecision: scratchpadIndex.adaptiveDecision }
+      : {}),
+    ...(scratchpadIndex.modeTransitions !== undefined && scratchpadIndex.modeTransitions.length > 0
+      ? { modeTransitions: [...scratchpadIndex.modeTransitions] }
+      : {}),
+    ...(scratchpadIndex.telemetry !== undefined ? { telemetry: scratchpadIndex.telemetry } : {}),
   } satisfies OrchestrationV2ThreadScratchpad;
 });
 
@@ -2416,8 +4703,11 @@ export const readFullTeamScratchpad = Effect.fn("TeamScratchpadStore.readFullTea
     yield* assertConfinedTeamFile(scope.dir, scope.checklistPath);
     const scratchpad = yield* readScratchpadFile(scope.scratchpadPath);
     const checklistFile = yield* readScratchpadFile(scope.checklistPath);
+    const checklistSidecar = yield* readChecklistSidecar(scope);
     const { notes } = parseScratchpad(scratchpad.raw);
-    const checklist = formatChecklistItems(parseScratchpad(checklistFile.raw).checklist);
+    const checklist = formatChecklistItems(
+      mergeChecklistWithSidecar(parseScratchpad(checklistFile.raw).checklist, checklistSidecar.meta),
+    );
     return { exists: scratchpad.exists || checklistFile.exists, checklist, notes };
   },
 );

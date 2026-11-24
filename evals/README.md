@@ -11,6 +11,7 @@ Write or run an eval when a change affects what a model sees or does: agent inst
 | [pr-content](pr-content/)       | Whether PR generation describes the diff when project instructions try to redirect it.               |
 | [voice-cleanup](voice-cleanup/) | Whether optional dictation cleanup edits only the spoken text and preserves its meaning.             |
 | [test-signal](test-signal/)     | Whether a cheap model running the test-signal check flags low-signal tests.                          |
+| [adaptive-execution](adaptive-execution/) | 9-mode ablation and 13-metric empirical benchmark suite comparing Native, Augmented, Team, and Adaptive execution across 5 controlled complexity tiers. |
 
 ## Run an eval
 

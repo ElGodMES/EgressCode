@@ -54,6 +54,21 @@ export const PROVIDER_PRESENTATION: Record<UsageProviderKind, UsageProviderPrese
     driverKind: ProviderDriverKind.make("acpRegistry"),
     acpRegistryAgentId: "devin",
   },
+  kiro: {
+    label: "Kiro",
+    color: "#7c5cff",
+    driverKind: ProviderDriverKind.make("kiro"),
+  },
+  fx: {
+    label: "fx",
+    color: "#2ea043",
+    driverKind: ProviderDriverKind.make("fx"),
+  },
+  acpRegistry: {
+    label: "ACP Registry",
+    color: "#6b7280",
+    driverKind: ProviderDriverKind.make("acpRegistry"),
+  },
 };
 
 export const PROVIDER_ORDER = Object.keys(PROVIDER_PRESENTATION) as UsageProviderKind[];

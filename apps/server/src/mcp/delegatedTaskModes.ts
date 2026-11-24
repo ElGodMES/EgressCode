@@ -7,6 +7,9 @@ import {
   type OrchestratorMcpRuntimeMode,
   type ProviderInteractionMode,
   type RuntimeMode,
+  SPECIALIST_AGENT_ROLE_IDS,
+  SPECIALIST_AGENT_ROLES,
+  type SpecialistAgentRoleId,
 } from "@egresscode/contracts";
 import {
   delegatedRoleFromPrompt,
@@ -14,6 +17,8 @@ import {
   isPlannerPrompt,
   LEAF_INSPECTOR_PROMPT_MARKER,
   PLANNER_PROMPT_MARKER,
+  promptStart,
+  stripDelegatedPromptMarker,
 } from "@egresscode/shared/delegatedPrompt";
 import * as Effect from "effect/Effect";
 
@@ -25,18 +30,179 @@ export {
   PLANNER_PROMPT_MARKER,
 };
 
+const SPECIALIST_ROLE_ID_SET = new Set<string>(SPECIALIST_AGENT_ROLE_IDS);
+const READ_ONLY_SPECIALIST_ROLE_IDS = new Set<SpecialistAgentRoleId>([
+  "architect",
+  "researcher",
+  "reviewer",
+  "security-reviewer",
+]);
+const INDEPENDENT_REVIEWER_ROLE_IDS = new Set<string>([
+  "review",
+  "reviewer",
+  "security-reviewer",
+  "test-engineer",
+  "test",
+]);
+const VERIFICATION_ROLE_IDS = new Set<string>([
+  "review",
+  "reviewer",
+  "security-reviewer",
+  "test-engineer",
+  "test",
+]);
+const REVIEW_ROUND_ROLE_IDS = new Set<string>(["review", "reviewer", "security-reviewer"]);
+
+const SPECIALIST_TOKEN_GROUP =
+  "security[-_ ]reviewer|test[-_ ]engineer|performance[-_ ]specialist|integration[-_ ]specialist|architect|researcher|implementer|debugger|reviewer";
+const SPECIALIST_HEADER_RE = new RegExp(
+  `^(?:#+\\s*)?(?:team\\s+)?(${SPECIALIST_TOKEN_GROUP})\\b(?:\\s*\\([^)]*\\))?(?:\\s*[:.\\-\\u2014]|\\s*$)`,
+  "i",
+);
+const SPECIALIST_BRACKET_HEADER_RE = new RegExp(
+  `^\\[(?:team\\s+)?(${SPECIALIST_TOKEN_GROUP})\\](?:\\s*[:.\\-\\u2014]|\\s|$)`,
+  "i",
+);
+const SPECIALIST_TITLE_RE = new RegExp(
+  `^(?:\\[)?(?:team\\s+)?(${SPECIALIST_TOKEN_GROUP})(?:\\])?(?:\\s*[:.\\-\\u2014]|\\s*$)`,
+  "i",
+);
+
+function normalizeSpecialistRoleToken(
+  raw: string | null | undefined,
+): SpecialistAgentRoleId | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const normalized = raw.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  return SPECIALIST_ROLE_ID_SET.has(normalized)
+    ? (normalized as SpecialistAgentRoleId)
+    : undefined;
+}
+
+function inferSpecialistRoleFromHeader(
+  prompt: string | null | undefined,
+  title?: string | null | undefined,
+): SpecialistAgentRoleId | undefined {
+  if (title !== undefined && title !== null) {
+    const trimmedTitle = title.trim();
+    const titleMatch = SPECIALIST_TITLE_RE.exec(trimmedTitle);
+    const fromTitle = normalizeSpecialistRoleToken(titleMatch?.[1]);
+    if (fromTitle !== undefined) return fromTitle;
+  }
+  if (prompt === undefined || prompt === null || prompt.length === 0) return undefined;
+  const fromPromptRole = normalizeSpecialistRoleToken(delegatedRoleFromPrompt(prompt));
+  if (fromPromptRole !== undefined) return fromPromptRole;
+  const cleaned = stripDelegatedPromptMarker(promptStart(prompt)).trimStart();
+  const firstLine = cleaned.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  if (firstLine.length === 0) return undefined;
+  const headerMatch =
+    SPECIALIST_HEADER_RE.exec(firstLine) ?? SPECIALIST_BRACKET_HEADER_RE.exec(firstLine);
+  return normalizeSpecialistRoleToken(headerMatch?.[1]);
+}
+
+export function resolveSpecialistRoleId(
+  role: string | null | undefined,
+  prompt?: string | null | undefined,
+  title?: string | null | undefined,
+): SpecialistAgentRoleId | undefined {
+  const direct = normalizeSpecialistRoleToken(role);
+  if (direct !== undefined) return direct;
+  const inferred = inferSpecialistRoleFromHeader(prompt, title);
+  if (inferred !== undefined) return inferred;
+  switch (role?.trim().toLowerCase()) {
+    case "review":
+      return "reviewer";
+    case "research":
+      return "researcher";
+    case "test":
+      return "test-engineer";
+    case "implementation":
+    case "coder":
+      return "implementer";
+    default:
+      return undefined;
+  }
+}
+
+export function isIndependentReviewerRole(
+  role: string | null | undefined,
+  prompt?: string | null | undefined,
+  title?: string | null | undefined,
+): boolean {
+  const normalized = role?.trim().toLowerCase();
+  if (normalized !== undefined && INDEPENDENT_REVIEWER_ROLE_IDS.has(normalized)) {
+    return true;
+  }
+  const specialist = resolveSpecialistRoleId(role, prompt, title);
+  return (
+    specialist === "reviewer" ||
+    specialist === "security-reviewer" ||
+    specialist === "test-engineer"
+  );
+}
+
+export function isVerificationRole(
+  role: string | null | undefined,
+  prompt?: string | null | undefined,
+  title?: string | null | undefined,
+): boolean {
+  const normalized = role?.trim().toLowerCase();
+  if (normalized !== undefined && VERIFICATION_ROLE_IDS.has(normalized)) {
+    return true;
+  }
+  const specialist = resolveSpecialistRoleId(role, prompt, title);
+  return (
+    specialist === "reviewer" ||
+    specialist === "security-reviewer" ||
+    specialist === "test-engineer"
+  );
+}
+
+export function isReviewRoundRole(
+  role: string | null | undefined,
+  prompt?: string | null | undefined,
+  title?: string | null | undefined,
+): boolean {
+  const normalized = role?.trim().toLowerCase();
+  if (normalized !== undefined && REVIEW_ROUND_ROLE_IDS.has(normalized)) {
+    return true;
+  }
+  const specialist = resolveSpecialistRoleId(role, prompt, title);
+  return specialist === "reviewer" || specialist === "security-reviewer";
+}
+
 export function findDelegatedRole(roles: ReadonlyArray<AgentRole>, explicit: string | undefined) {
   if (explicit === undefined) return undefined;
-  return (
-    roles.find((role) => role.id.toLowerCase() === explicit) ??
-    roles.find((role) => role.label.toLowerCase() === explicit) ??
+  const normalized = explicit.trim().toLowerCase();
+  if (normalized.length === 0) return undefined;
+  const hyphenated = normalized.replace(/[\s_]+/g, "-");
+  const fromConfigured =
+    roles.find((role) => role.id.toLowerCase() === normalized || role.id.toLowerCase() === hyphenated) ??
     roles.find(
       (role) =>
-        (role.id === "coder" && explicit === "implementation") ||
-        (role.id === "designer" && explicit === "design") ||
-        (role.id === "reviewer" && explicit === "review"),
-    )
-  );
+        role.label.toLowerCase() === normalized ||
+        role.label.toLowerCase().replace(/[\s_]+/g, "-") === hyphenated,
+    ) ??
+    roles.find(
+      (role) =>
+        (role.id === "coder" &&
+          (normalized === "implementation" || normalized === "implementer")) ||
+        (role.id === "designer" && normalized === "design") ||
+        (role.id === "reviewer" && normalized === "review") ||
+        (role.id === "researcher" && normalized === "research") ||
+        (role.id === "test-engineer" && normalized === "test") ||
+        (role.id === "implementer" &&
+          (normalized === "implementation" || normalized === "coder")),
+    );
+  if (fromConfigured !== undefined) return fromConfigured;
+  const specialistId =
+    normalizeSpecialistRoleToken(normalized) ??
+    (normalized === "research"
+      ? "researcher"
+      : normalized === "test"
+        ? "test-engineer"
+        : undefined);
+  if (specialistId === undefined) return undefined;
+  return SPECIALIST_AGENT_ROLES.find((role) => role.id === specialistId);
 }
 
 /** How much a runtime mode allows, narrowest first. */
@@ -178,8 +344,11 @@ const REVIEWER_TOOL_MAP = [
   "- `ec_diff` (paths, cursor: string), `ec_verify`/`ec_verify_diff`.",
   "- `ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend].",
   "- `ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true.",
-  '- `ec_scratchpad` ("read"/"append").',
+  '- `ec_scratchpad` ("read" only).',
 ].join("\n");
+
+const READ_ONLY_SPECIALIST_TOOL_GUARDRAIL =
+  "Read-only specialist role: inspect the workspace with bounded ec_ws_* reads/searches only. Do not edit files, call ec_ws_replace, or mutate repository state.";
 
 const LEAF_INSPECTOR_HANDOFF = `Finish with a synthesized evidence brief for the parent (not raw search dumps): up to 5 findings, each with absolute path:line, a one-line evidence quote, and what was checked; then unresolved questions and coverage limits (roots/paths searched, truncation, index fallback). Keep verbose tool output in this child context only.`;
 
@@ -236,6 +405,22 @@ export function plannerDelegationModes(
   input: Pick<OrchestratorMcpDelegateTaskInput, "role" | "runtimeMode" | "interactionMode">,
 ) {
   return { runtimeMode: input.runtimeMode ?? "inherit", interactionMode: "plan" as const };
+}
+
+/**
+ * Enforces read-only planning/inspection modes for non-review read-only
+ * specialist roles (`architect`, `researcher`).
+ */
+export function readOnlySpecialistDelegationModes(
+  input: Pick<OrchestratorMcpDelegateTaskInput, "runtimeMode" | "interactionMode">,
+): {
+  readonly runtimeMode: OrchestratorMcpRuntimeMode;
+  readonly interactionMode: "plan";
+} {
+  return {
+    runtimeMode: input.runtimeMode ?? "inherit",
+    interactionMode: "plan",
+  };
 }
 
 /**
@@ -355,20 +540,38 @@ export function reconcilePreinjectedStandingPreamble(
     .replaceAll(INSPECTOR_PREINJECTED_STANDING_PREAMBLE, INSPECTOR_STANDING_PREAMBLE);
 }
 
-const READ_ONLY_DELEGATED_ROLES = new Set(["inspector", "planner", "review", "reviewer"]);
+const READ_ONLY_DELEGATED_ROLES = new Set([
+  "inspector",
+  "planner",
+  "review",
+  "reviewer",
+  "research",
+  "researcher",
+  "architect",
+  "security-reviewer",
+]);
 
 export function isReadOnlyDelegatedRole(
   role: string | null | undefined,
   prompt: string | null | undefined,
+  title?: string | null | undefined,
 ): boolean {
-  const normalizedRole = role?.trim().toLowerCase();
+  const normalizedRole = role?.trim().toLowerCase().replace(/[\s_]+/g, "-");
   if (normalizedRole !== undefined && normalizedRole.length > 0) {
-    return READ_ONLY_DELEGATED_ROLES.has(normalizedRole);
+    if (READ_ONLY_DELEGATED_ROLES.has(normalizedRole)) {
+      return true;
+    }
+    const headerSpecialist = inferSpecialistRoleFromHeader(prompt, title);
+    return headerSpecialist !== undefined && READ_ONLY_SPECIALIST_ROLE_IDS.has(headerSpecialist);
+  }
+  const headerSpecialist = inferSpecialistRoleFromHeader(prompt, title);
+  if (headerSpecialist !== undefined) {
+    return READ_ONLY_SPECIALIST_ROLE_IDS.has(headerSpecialist);
   }
   if (prompt === undefined || prompt === null || prompt.length === 0) {
     return false;
   }
-  const inferred = delegatedRoleFromPrompt(prompt)?.trim().toLowerCase();
+  const inferred = delegatedRoleFromPrompt(prompt)?.trim().toLowerCase().replace(/[\s_]+/g, "-");
   return inferred !== undefined && READ_ONLY_DELEGATED_ROLES.has(inferred);
 }
 
@@ -443,8 +646,14 @@ export function filterReadOnlyDelegatedReceiptFiles(input: {
  */
 function preinjectedPromptHead(options: DelegatedTaskPromptOptions | undefined): string {
   const context = validPreinjectedRootContext(options);
+  const formattedWorkspace =
+    context === undefined
+      ? undefined
+      : context.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)
+        ? context
+        : `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`;
   const sections = [
-    ...(context !== undefined ? [`${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`] : []),
+    ...(formattedWorkspace !== undefined ? [formattedWorkspace] : []),
     ...(options?.handoffContext !== undefined && options.handoffContext.length > 0
       ? [formatHandoffContext(options.handoffContext)]
       : []),
@@ -457,10 +666,15 @@ function resolveDelegatedRoleBrief(
   task: string,
   options: DelegatedTaskPromptOptions | undefined,
 ): string | undefined {
-  if (options?.roles === undefined || role === undefined || role === "general") {
+  if (role === undefined || role === "general") {
     return undefined;
   }
-  const matched = findDelegatedRole(options.roles, role.toLowerCase());
+  const configuredRoles = options?.roles;
+  const specialistToken = normalizeSpecialistRoleToken(role);
+  if (configuredRoles === undefined && specialistToken === undefined) {
+    return undefined;
+  }
+  const matched = findDelegatedRole(configuredRoles ?? [], role.toLowerCase());
   const prompt = matched?.prompt?.trim();
   if (!prompt) return undefined;
   return task.includes(prompt) ? undefined : prompt;
@@ -470,10 +684,19 @@ function roleToolMap(role: string | undefined): string | undefined {
   switch (role?.toLowerCase()) {
     case "coder":
     case "implementation":
+    case "implementer":
+    case "debugger":
+    case "test-engineer":
+    case "performance-specialist":
+    case "integration-specialist":
       return CODER_TOOL_MAP;
     case "reviewer":
     case "review":
+    case "security-reviewer":
       return REVIEWER_TOOL_MAP;
+    case "architect":
+    case "researcher":
+      return INSPECTOR_TOOL_MAP;
     default:
       return undefined;
   }
@@ -531,18 +754,44 @@ export function taskPrompt(
   if (input.role === "inspector") return leafInspectorTaskPrompt(input.task, options);
   if (input.role === "planner") return plannerTaskPrompt(input.task, options);
   const preinjected = hasActualPreinjectedWorkspaceContext(input.task, options);
-  if (input.role === undefined || input.role === "general") {
+  const explicitRole = input.role as string | undefined;
+  const headerSpecialist = inferSpecialistRoleFromHeader(input.task, input.title);
+  const effectiveSpecialist =
+    normalizeSpecialistRoleToken(explicitRole) ??
+    headerSpecialist ??
+    (explicitRole === "research"
+      ? "researcher"
+      : explicitRole === "test"
+        ? "test-engineer"
+        : undefined);
+  if (
+    (explicitRole === undefined || explicitRole === "general") &&
+    effectiveSpecialist === undefined
+  ) {
     return preinjected
       ? `${preinjectedPromptHead(options)}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`
       : `${STANDING_CHILD_PREAMBLE}${formatDelegatedPromptContext(options)}\n\n${input.task}`;
   }
-  const roleBrief = resolveDelegatedRoleBrief(input.role, input.task, options);
+  const roleLabel =
+    explicitRole !== undefined && explicitRole !== "general" ? explicitRole : effectiveSpecialist!;
+  const briefLookupRole =
+    headerSpecialist !== undefined || normalizeSpecialistRoleToken(explicitRole) !== undefined
+      ? (effectiveSpecialist ?? roleLabel)
+      : roleLabel;
+  const roleBrief = resolveDelegatedRoleBrief(briefLookupRole, input.task, options);
   const roleBriefSection = roleBrief === undefined ? "" : `${roleBrief}\n\n`;
-  const toolMap = roleToolMap(input.role);
+  const isReadOnlyNonDefaultSpecialist =
+    effectiveSpecialist !== undefined &&
+    READ_ONLY_SPECIALIST_ROLE_IDS.has(effectiveSpecialist) &&
+    !(explicitRole === "review" && headerSpecialist === undefined);
+  const readOnlyGuardrailSection = isReadOnlyNonDefaultSpecialist
+    ? `${READ_ONLY_SPECIALIST_TOOL_GUARDRAIL}\n\n`
+    : "";
+  const toolMap = roleToolMap(effectiveSpecialist ?? roleLabel);
   const toolMapSection = toolMap === undefined ? "" : `\n\n${toolMap}`;
   if (!preinjected) {
-    return `Act as the ${input.role} sub-agent for this task.\n\n${roleBriefSection}${STANDING_CHILD_PREAMBLE}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`;
+    return `Act as the ${roleLabel} sub-agent for this task.\n\n${roleBriefSection}${readOnlyGuardrailSection}${STANDING_CHILD_PREAMBLE}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`;
   }
   const head = preinjectedPromptHead(options);
-  return `Act as the ${input.role} sub-agent for this task.\n\n${roleBriefSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`;
+  return `Act as the ${roleLabel} sub-agent for this task.\n\n${roleBriefSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`;
 }

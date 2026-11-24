@@ -88,6 +88,16 @@ const KiroProviderCapabilitiesV2 = {
     supportsSubagents: true,
     emitsSubagentLifecycle: true,
   },
+  adaptiveExecution: {
+    ...AcpProviderCapabilitiesV2.adaptiveExecution,
+    supportsCompaction: true,
+    defaultContextWindowTokens: null,
+    supportsNativeTaskManagement: true,
+    supportsStructuredOutput: false,
+    supportsReasoningEffort: true,
+    supportsCostTelemetry: false,
+    maxConcurrentSubagents: 4,
+  },
 } satisfies OrchestrationV2ProviderCapabilities;
 
 const KiroCompactResult = Schema.Struct({ success: Schema.Boolean });

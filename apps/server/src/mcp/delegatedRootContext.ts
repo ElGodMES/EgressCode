@@ -1,4 +1,14 @@
-import { OrchestratorMcpDelegateTaskInput, type OrchestrationV2Run } from "@egresscode/contracts";
+import {
+  AdaptiveExecutionDecision,
+  type CompletionReceiptSummary,
+  OrchestratorMcpDelegateTaskInput,
+  type OrchestrationV2Run,
+  type OrchestrationV2ScratchpadEntry,
+  type OrchestrationV2ThreadScratchpadItem,
+  type ScratchpadEntryKind,
+  type UsageSaverSettings,
+} from "@egresscode/contracts";
+import { resolveAdaptiveContextByteBudget } from "@egresscode/provider-core/adaptiveRouter";
 import {
   isAbsolutePath,
   isWindowsAbsolutePath,
@@ -10,16 +20,23 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
+import * as ServerConfig from "../config.ts";
+import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import {
+  listTeamCompletionReceipts,
+  queryScratchpadRelevant,
   readTeamChecklist,
-  readTeamScratchpadNotes,
+  readTeamScratchpad,
   type TeamScratchpadScope,
 } from "../teamScratchpadStore.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import {
   delegatedRoleFromPrompt,
+  isIndependentReviewerRole,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
 } from "./delegatedTaskModes.ts";
 import {
@@ -1592,6 +1609,157 @@ export interface DelegatedRootContextLoader {
   ) => Effect.Effect<string | undefined, never, FileSystem.FileSystem | Path.Path>;
 }
 
+const REVIEWER_ALLOWED_SCRATCHPAD_KINDS: ReadonlySet<ScratchpadEntryKind> = new Set([
+  "verified_fact",
+  "constraint",
+  "decision",
+  "file_ref",
+]);
+
+const TASK_FILE_PATH_RE =
+  /(?:^|[\s`"'([])((?:[a-zA-Z0-9._-]+\/)+[a-zA-Z0-9._-]+\.[a-zA-Z0-9]{1,12})\b/g;
+
+function extractTaskFilePaths(
+  task: string,
+  explicitFiles?: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  const seen = new Set<string>();
+  const collected: Array<string> = [];
+  const push = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (trimmed.length === 0) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    collected.push(trimmed);
+  };
+  for (const file of explicitFiles ?? []) push(file);
+  for (const match of task.matchAll(TASK_FILE_PATH_RE)) {
+    const captured = match[1];
+    if (captured !== undefined) push(captured);
+    if (collected.length >= 24) break;
+  }
+  return collected;
+}
+
+const ScratchpadIndexAdaptiveDecisionJson = Schema.fromJsonString(
+  Schema.Struct({
+    adaptiveDecision: Schema.optionalKey(AdaptiveExecutionDecision),
+  }),
+);
+const decodeScratchpadIndexAdaptiveDecision = Schema.decodeUnknownOption(
+  ScratchpadIndexAdaptiveDecisionJson,
+);
+
+const readTeamAdaptiveDecision = Effect.fn("DelegatedRootContext.readTeamAdaptiveDecision")(
+  function* (teamScope: TeamScratchpadScope) {
+    const configOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const threadsOption = yield* Effect.serviceOption(
+      ThreadManagementService.ThreadManagementService,
+    );
+    if (Option.isSome(configOption) && Option.isSome(threadsOption)) {
+      const fromStore = yield* readTeamScratchpad(teamScope.teamThreadId, { limit: 1 }).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, configOption.value),
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threadsOption.value),
+        Effect.map((page) => page.adaptiveDecision),
+        Effect.catchCause(() => Effect.undefined),
+      );
+      if (fromStore !== undefined) return fromStore;
+    }
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const raw = yield* readOptionalFileString(
+      fileSystem,
+      path.join(teamScope.dir, "scratchpad-index.json"),
+    );
+    if (raw === null || raw.trim().length === 0) return undefined;
+    return Option.getOrUndefined(decodeScratchpadIndexAdaptiveDecision(raw))?.adaptiveDecision;
+  },
+);
+
+function filterReviewerScratchpadEntries(
+  entries: ReadonlyArray<OrchestrationV2ScratchpadEntry>,
+  maxBytes: number,
+): string {
+  const allowed = entries.filter(
+    (entry) =>
+      entry.metadata !== undefined && REVIEWER_ALLOWED_SCRATCHPAD_KINDS.has(entry.metadata.kind),
+  );
+  if (allowed.length === 0 || maxBytes <= 0) return "";
+  const lines: Array<string> = [];
+  let remaining = maxBytes;
+  for (const entry of allowed) {
+    const text = entry.text.trim();
+    if (text.length === 0) continue;
+    const sep = lines.length > 0 ? 2 : 0;
+    const bytes = utf8ByteLength(text);
+    if (bytes + sep > remaining) {
+      if (lines.length === 0) {
+        lines.push(truncateUtf8OnLineBoundary(text, remaining, "[...truncated]").text);
+      }
+      break;
+    }
+    lines.push(text);
+    remaining -= bytes + sep;
+  }
+  return lines.join("\n\n");
+}
+
+function formatChecklistItemLine(
+  item: OrchestrationV2ThreadScratchpadItem,
+  independentReviewer: boolean,
+): string {
+  const ownerPart = !independentReviewer && item.owner ? ` (${item.owner})` : "";
+  const details: Array<string> = [];
+  if (item.files !== undefined && item.files.length > 0) {
+    details.push(`files=[${item.files.slice(0, 8).join(", ")}]`);
+  }
+  if (item.verifyCmd !== undefined && item.verifyCmd.trim().length > 0) {
+    details.push(`verifyCmd=${item.verifyCmd.trim()}`);
+  }
+  if (item.acceptanceCriteria !== undefined && item.acceptanceCriteria.trim().length > 0) {
+    details.push(`acceptanceCriteria=${item.acceptanceCriteria.trim()}`);
+  }
+  if (independentReviewer && item.baseSha !== undefined && item.baseSha.trim().length > 0) {
+    details.push(`baseSha=${item.baseSha.trim().slice(0, 12)}`);
+  }
+  if (
+    independentReviewer &&
+    item.verificationEvidence !== undefined &&
+    item.verificationEvidence.length > 0
+  ) {
+    const evidenceSummary = item.verificationEvidence
+      .slice(-3)
+      .map((ev) => `${ev.kind}:${ev.passed ? "pass" : "fail"}`)
+      .join(",");
+    details.push(`evidence=[${evidenceSummary}]`);
+  }
+  const suffix = details.length === 0 ? "" : ` | ${details.join("; ")}`;
+  return `- [${item.status}] ${item.id}${ownerPart} ${item.text}${suffix}`;
+}
+
+function formatVerificationReceiptsSection(
+  receipts: ReadonlyArray<CompletionReceiptSummary>,
+  maxBytes: number,
+): string {
+  if (receipts.length === 0 || maxBytes <= 0) return "";
+  const lines = receipts.slice(-8).map((receipt) => {
+    const checks =
+      receipt.checks.length === 0
+        ? ""
+        : ` checks=[${receipt.checks.map((c) => `${c.source}:exit=${c.exitCode},err=${c.errorCount}`).join("; ")}]`;
+    const shaRange =
+      receipt.baseSha || receipt.headSha
+        ? ` sha=${(receipt.baseSha ?? "?").slice(0, 8)}..${(receipt.headSha ?? "?").slice(0, 8)}`
+        : "";
+    const files =
+      receipt.files.length === 0 ? "" : ` files=[${receipt.files.slice(0, 10).join(", ")}]`;
+    const itemTag = receipt.checklistItemId ? ` (${receipt.checklistItemId})` : "";
+    return `- ${receipt.taskId}${itemTag} status=${receipt.status}${shaRange}${files} (+${receipt.additions}/-${receipt.deletions})${checks}`;
+  });
+  return `Verification Receipts:\n${truncateUtf8OnLineBoundary(lines.join("\n"), maxBytes, "[...more verification receipts]").text}`;
+}
+
 export const loadPreinjectedRootContext = Effect.fn(
   "DelegatedRootContext.loadPreinjectedRootContext",
 )(function* (
@@ -1599,11 +1767,79 @@ export const loadPreinjectedRootContext = Effect.fn(
   input: Omit<DelegatedRootContextLoadInput, "root"> & {
     readonly root: string | undefined;
     readonly teamScope?: TeamScratchpadScope;
+    readonly delegatedRole?: string | undefined;
+    readonly adaptiveDecision?: AdaptiveExecutionDecision | undefined;
+    readonly usageSaver?: UsageSaverSettings | undefined;
+    readonly contextWindowTokens?: number | null | undefined;
+    readonly taskFiles?: ReadonlyArray<string> | undefined;
+    readonly omitEmptyTeamState?: boolean | undefined;
   },
 ) {
   const workspaceContext =
     input.root === undefined ? undefined : yield* loader.load({ ...input, root: input.root });
   if (input.teamScope === undefined) return workspaceContext;
+
+  const teamScope = input.teamScope;
+  const adaptiveDecision = input.adaptiveDecision ?? (yield* readTeamAdaptiveDecision(teamScope));
+  const independentReviewer = isIndependentReviewerRole(
+    input.delegatedRole ?? input.role,
+    input.task,
+  );
+  const effectiveUsageSaver: UsageSaverSettings | undefined =
+    input.usageSaver ??
+    (adaptiveDecision !== undefined
+      ? { mode: adaptiveDecision.usageSaverMode, preserveVerificationQuality: true }
+      : undefined);
+  const adaptiveBudgetBytes =
+    adaptiveDecision !== undefined
+      ? resolveAdaptiveContextByteBudget({
+          resolvedMode: adaptiveDecision.resolvedMode,
+          activatedCapabilities: adaptiveDecision.activatedCapabilities,
+          ...(effectiveUsageSaver === undefined ? {} : { usageSaver: effectiveUsageSaver }),
+          ...(input.contextWindowTokens === undefined
+            ? {}
+            : { contextWindowTokens: input.contextWindowTokens }),
+          baseBudgetBytes: 4_096,
+        })
+      : 4_096;
+
+  const canonicalRoot =
+    input.root !== undefined ? normalizeProjectPathForDispatch(input.root) : undefined;
+  const taskFiles = extractTaskFilePaths(input.task, input.taskFiles);
+  const scratchpadQueryBudget = Math.max(
+    1_024,
+    independentReviewer ? Math.max(adaptiveBudgetBytes * 2, 4_096) : adaptiveBudgetBytes,
+  );
+  const [checklist, scratchpad, receipts] = yield* Effect.all(
+    [
+      readTeamChecklist(teamScope),
+      queryScratchpadRelevant(teamScope, {
+        root: canonicalRoot,
+        files: taskFiles.length > 0 ? taskFiles : undefined,
+        query: input.task.trim().slice(0, 500) || undefined,
+        limit: independentReviewer ? 30 : 10,
+        maxBytes: scratchpadQueryBudget,
+        includeStale: false,
+        excludeHypotheses: independentReviewer,
+      }),
+      independentReviewer
+        ? listTeamCompletionReceipts(teamScope).pipe(Effect.catchCause(() => Effect.succeed([])))
+        : Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
+    ],
+    { concurrency: 3 },
+  );
+
+  // Mode A (native with no activated coordination capabilities and empty state):
+  // omit <preinjected_team_state> bloat completely.
+  if (
+    adaptiveDecision !== undefined &&
+    adaptiveDecision.resolvedMode === "native" &&
+    adaptiveDecision.activatedCapabilities.length === 0 &&
+    checklist.items.length === 0 &&
+    !scratchpad.exists
+  ) {
+    return workspaceContext;
+  }
 
   const workspace =
     workspaceContext ??
@@ -1611,34 +1847,53 @@ export const loadPreinjectedRootContext = Effect.fn(
       ? undefined
       : `<preinjected_workspace_context root="${escapeXmlAttribute(input.root)}" />`);
 
-  const [checklist, scratchpad] = yield* Effect.all(
-    [
-      readTeamChecklist(input.teamScope),
-      readTeamScratchpadNotes(input.teamScope, { limit: 10, maxBytes: 4_096 }),
-    ],
-    { concurrency: 2 },
-  );
-  const items = checklist.items.map(
-    (item) => `- [${item.status}] ${item.id}${item.owner ? ` (${item.owner})` : ""} ${item.text}`,
-  );
+  const sectionBudget = Math.max(1_024, adaptiveBudgetBytes);
+  const items = checklist.items.map((item) => formatChecklistItemLine(item, independentReviewer));
+  const scratchpadNotes = independentReviewer
+    ? filterReviewerScratchpadEntries(scratchpad.entries, sectionBudget)
+    : scratchpad.notes;
+  const receiptsSection = independentReviewer
+    ? formatVerificationReceiptsSection(receipts, Math.min(2_048, sectionBudget))
+    : "";
+
   const sections = [
     items.length === 0
       ? ""
-      : `Checklist:\n${truncateUtf8OnLineBoundary(items.join("\n"), 4_096, "[...more checklist items via ec_checklist]").text}`,
-    scratchpad.notes.trim().length === 0 ? "" : `Scratchpad:\n${scratchpad.notes}`,
+      : `Checklist:\n${truncateUtf8OnLineBoundary(items.join("\n"), sectionBudget, "[...more checklist items via ec_checklist]").text}`,
+    scratchpadNotes.trim().length === 0 ? "" : `Scratchpad:\n${scratchpadNotes}`,
+    receiptsSection,
   ].filter(Boolean);
+  if (sections.length === 0 && input.omitEmptyTeamState === true) {
+    return workspaceContext;
+  }
   const state =
     sections.length === 0
       ? '<preinjected_team_state checklist="empty" scratchpad="empty" />'
       : `<preinjected_team_state>\n${sections.join("\n\n")}\n</preinjected_team_state>`;
-  return [
+  const rendered = [
     workspace === undefined ? "" : PREINJECTED_ROOT_CONTEXT_GUIDANCE,
     workspace,
-    "Team state is included below. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries.",
+    independentReviewer
+      ? "Objective team evidence is included below (peer hypotheses and unverified conclusions omitted for independent review). Verify diffs and commands directly via ec_diff and ec_verify."
+      : "Team state is included below. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries.",
     state,
   ]
     .filter(Boolean)
     .join("\n\n");
+
+  const monitorOption = yield* Effect.serviceOption(
+    ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
+  );
+  if (Option.isSome(monitorOption)) {
+    yield* monitorOption.value
+      .recordContextInjection({
+        scopeKey: teamScope.teamThreadId,
+        bytes: utf8ByteLength(rendered),
+      })
+      .pipe(Effect.ignoreCause);
+  }
+
+  return rendered;
 });
 
 export function createDelegatedRootContextLoader(options?: {

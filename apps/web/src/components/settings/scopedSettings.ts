@@ -1,5 +1,10 @@
 import {
   ClientSettingsSchema,
+  DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+  DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+  DEFAULT_CAPABILITY_ACTIVATION_POLICY,
+  DEFAULT_USAGE_SAVER_SETTINGS,
+  type AdaptiveExecutionSettings,
   type ClientSettingsPatch,
   type EnvironmentId,
   globalIdleCompaction,
@@ -13,6 +18,8 @@ import {
   ServerSettings,
   type EcProjectFile,
   type ServerSettingsPatch,
+  type UsageSaverCustomBudget,
+  type UsageSaverSettings,
 } from "@egresscode/contracts";
 import type { EnvironmentConnectionPhase } from "@egresscode/client-runtime/connection";
 import {
@@ -49,6 +56,66 @@ export function isProjectScopedSettingKey(key: string): key is ProjectScopedServ
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sanitizeCustomBudget(
+  budget: UsageSaverCustomBudget | undefined,
+): UsageSaverCustomBudget | undefined {
+  if (budget === undefined) return undefined;
+  const cleaned: Record<string, number> = {};
+  for (const [key, value] of Object.entries(budget)) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      cleaned[key] = value;
+    }
+  }
+  return Object.keys(cleaned).length > 0 ? (cleaned as UsageSaverCustomBudget) : undefined;
+}
+
+/** Projects a Usage Saver patch onto base defaults without leaking stale custom budgets. */
+function projectUsageSaverSettings(
+  base: UsageSaverSettings | undefined,
+  patch: Partial<UsageSaverSettings>,
+): UsageSaverSettings {
+  const mode = patch.mode ?? base?.mode ?? DEFAULT_USAGE_SAVER_SETTINGS.mode;
+  const preserveVerificationQuality =
+    patch.preserveVerificationQuality ??
+    base?.preserveVerificationQuality ??
+    DEFAULT_USAGE_SAVER_SETTINGS.preserveVerificationQuality;
+  const customBudget =
+    mode !== "custom"
+      ? undefined
+      : Object.hasOwn(patch, "customBudget")
+        ? sanitizeCustomBudget(patch.customBudget)
+        : sanitizeCustomBudget(base?.customBudget);
+  return {
+    mode,
+    preserveVerificationQuality,
+    ...(customBudget !== undefined ? { customBudget } : {}),
+  };
+}
+
+/** Projects an Adaptive Execution patch onto base defaults while preserving nested policy fields. */
+function projectAdaptiveExecutionSettings(
+  base: AdaptiveExecutionSettings | undefined,
+  patch: Partial<AdaptiveExecutionSettings>,
+): AdaptiveExecutionSettings {
+  return {
+    executionMode:
+      patch.executionMode ??
+      base?.executionMode ??
+      DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.executionMode,
+    capabilities: {
+      ...DEFAULT_CAPABILITY_ACTIVATION_POLICY,
+      ...base?.capabilities,
+      ...patch.capabilities,
+    },
+    orchestrationPolicy: {
+      ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+      ...base?.orchestrationPolicy,
+      ...patch.orchestrationPolicy,
+    },
+    usageSaver: projectUsageSaverSettings(base?.usageSaver, patch.usageSaver ?? {}),
+  };
 }
 
 export function isConnectedWithConfig(
@@ -101,14 +168,34 @@ export function applyPendingScopedWrites<T extends ScopedSettingsEnvironment>(
   return environments.map((environment) => {
     const config = environment.serverConfig;
     if (config === null) return environment;
-    const settings = writes.reduce(
-      (current, write) =>
-        write.environmentId === environment.environmentId &&
-        pendingWriteApplies(write, config.settings)
-          ? applyServerSettingsPatch(current, write.patch)
-          : current,
-      config.settings,
-    );
+    const settings = writes.reduce((current, write) => {
+      if (
+        write.environmentId !== environment.environmentId ||
+        !pendingWriteApplies(write, config.settings)
+      ) {
+        return current;
+      }
+      const patched = applyServerSettingsPatch(current, write.patch);
+      if (write.patch.adaptiveExecution === undefined && write.patch.usageSaver === undefined) {
+        return patched;
+      }
+      return {
+        ...patched,
+        ...(write.patch.adaptiveExecution !== undefined
+          ? {
+              adaptiveExecution: projectAdaptiveExecutionSettings(
+                current.adaptiveExecution,
+                write.patch.adaptiveExecution,
+              ),
+            }
+          : {}),
+        ...(write.patch.usageSaver !== undefined
+          ? {
+              usageSaver: projectUsageSaverSettings(current.usageSaver, write.patch.usageSaver),
+            }
+          : {}),
+      };
+    }, config.settings);
     if (settings === config.settings) return environment;
     // Legacy servers read `compactIdleThreads`, so project the mode back onto it.
     const { idleCompaction: _mode, ...legacy } = settings;
@@ -275,11 +362,29 @@ function projectOverrideWrites(
   return [...writes.values()];
 }
 
-/** Puts an idle compaction mode in the form each destination server reads. */
+/** Puts an idle compaction mode and adaptive/usage-saver objects in the form each destination server reads. */
 function forDestination(previous: ServerSettings, patch: ServerSettingsPatch): ServerSettingsPatch {
-  if (patch.idleCompaction === undefined) return patch;
-  const { idleCompaction, compactIdleThreads: _legacy, ...rest } = patch;
-  return { ...rest, ...idleCompactionPatch(previous, idleCompaction) };
+  let next: ServerSettingsPatch = patch;
+  if (next.idleCompaction !== undefined) {
+    const { idleCompaction, compactIdleThreads: _legacy, ...rest } = next;
+    next = { ...rest, ...idleCompactionPatch(previous, idleCompaction) };
+  }
+  if (next.adaptiveExecution !== undefined) {
+    next = {
+      ...next,
+      adaptiveExecution: projectAdaptiveExecutionSettings(
+        previous.adaptiveExecution,
+        next.adaptiveExecution,
+      ),
+    };
+  }
+  if (next.usageSaver !== undefined) {
+    next = {
+      ...next,
+      usageSaver: projectUsageSaverSettings(previous.usageSaver, next.usageSaver),
+    };
+  }
+  return next;
 }
 
 export function planScopedSettingsPatch(
@@ -328,6 +433,20 @@ export function planScopedSettingsPatch(
                       ...serverPatch.worktreeCleanup.rules,
                     },
                   };
+                  continue;
+                }
+                if (key === "adaptiveExecution" && isPlainObject(value)) {
+                  next[key] = projectAdaptiveExecutionSettings(
+                    effective.adaptiveExecution,
+                    value as Partial<AdaptiveExecutionSettings>,
+                  );
+                  continue;
+                }
+                if (key === "usageSaver" && isPlainObject(value)) {
+                  next[key] = projectUsageSaverSettings(
+                    effective.usageSaver,
+                    value as Partial<UsageSaverSettings>,
+                  );
                   continue;
                 }
                 // Inherit sends null; remove overrides whose keys cannot store null.

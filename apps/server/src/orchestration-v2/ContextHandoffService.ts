@@ -1,6 +1,8 @@
 import {
+  type ExecutionTelemetrySnapshot,
   type OrchestrationV2AppThread,
   OrchestrationV2ContextHandoff,
+  type OrchestrationV2ThreadScratchpad,
   type OrchestrationV2TurnItem,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
@@ -12,7 +14,10 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import {
@@ -25,7 +30,17 @@ import {
 } from "@egresscode/provider-core/server/handoffBudget";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import { createOrchestrationV2TurnItemVisibility } from "@egresscode/shared/orchestrationV2Timeline";
+import * as ServerConfig from "../config.ts";
+import {
+  readTeamScratchpad,
+  recordAdaptiveStateToScratchpadStore,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
+import * as ExecutionTelemetryMonitor from "./ExecutionTelemetryMonitor.ts";
+import { buildPreCompactionCheckpointNote } from "./IdleCompactionService.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
 
 export class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandoffPrepareError>()(
   "ContextHandoffPrepareError",
@@ -353,6 +368,141 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
     const tokenCap = yield* handoffTokenCapConfig.pipe(
       Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
     );
+    const layerFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const layerPath = yield* Effect.serviceOption(Path.Path);
+    const layerServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const layerTelemetryMonitor = yield* Effect.serviceOption(
+      ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
+    );
+    const layerProjectionStore = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+    const layerThreadManagement = yield* Effect.serviceOption(
+      ThreadManagementService.ThreadManagementService,
+    );
+
+    const flushPreHandoffCheckpoint = Effect.fn(
+      "orchestrationV2.contextHandoff.flushPreHandoffCheckpoint",
+    )(function* (input: {
+      readonly threadId: ThreadId;
+      readonly sourceThreadId?: ThreadId;
+      readonly targetRunId: RunId;
+      readonly fromProviderInstanceId: ProviderInstanceId;
+      readonly toProviderInstanceId: ProviderInstanceId;
+      readonly strategy: string;
+      readonly idempotencyKey: string;
+    }) {
+      const fileSystem = Option.getOrUndefined(
+        Option.orElse(yield* Effect.serviceOption(FileSystem.FileSystem), () => layerFileSystem),
+      );
+      const path = Option.getOrUndefined(
+        Option.orElse(yield* Effect.serviceOption(Path.Path), () => layerPath),
+      );
+      const serverConfig = Option.getOrUndefined(
+        Option.orElse(
+          yield* Effect.serviceOption(ServerConfig.ServerConfig),
+          () => layerServerConfig,
+        ),
+      );
+      const telemetryMonitor = Option.getOrUndefined(
+        Option.orElse(
+          yield* Effect.serviceOption(ExecutionTelemetryMonitor.ExecutionTelemetryMonitor),
+          () => layerTelemetryMonitor,
+        ),
+      );
+      const projectionStore = Option.getOrUndefined(
+        Option.orElse(
+          yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+          () => layerProjectionStore,
+        ),
+      );
+      const lookupThreadId = input.sourceThreadId ?? input.threadId;
+      const threadManagement =
+        Option.getOrUndefined(
+          Option.orElse(
+            yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
+            () => layerThreadManagement,
+          ),
+        ) ??
+        ({
+          getThreadShell: (id: ThreadId) =>
+            projectionStore !== undefined
+              ? projectionStore.getThread(id).pipe(Effect.orElseSucceed(() => null))
+              : Effect.succeed({
+                  id,
+                  deletedAt: null,
+                  lineage: {
+                    parentThreadId: null,
+                    relationshipToParent: null,
+                  },
+                  delegatedFrom: null,
+                }),
+        } as unknown as ThreadManagementService.ThreadManagementService["Service"]);
+
+      let teamThreadId: ThreadId = lookupThreadId;
+      let scratchpad: OrchestrationV2ThreadScratchpad | undefined;
+      if (fileSystem !== undefined && path !== undefined && serverConfig !== undefined) {
+        scratchpad = yield* readTeamScratchpad(lookupThreadId).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+          Effect.provideService(ThreadManagementService.ThreadManagementService, threadManagement),
+        );
+        teamThreadId = scratchpad.teamThreadId;
+      }
+
+      let telemetrySnapshot: ExecutionTelemetrySnapshot | undefined;
+      if (telemetryMonitor !== undefined) {
+        telemetrySnapshot = yield* telemetryMonitor.recordRecovery({
+          scopeKey: String(teamThreadId),
+          reason: `context_handoff:${input.strategy}`,
+        });
+      }
+
+      if (
+        fileSystem === undefined ||
+        path === undefined ||
+        serverConfig === undefined ||
+        scratchpad === undefined
+      ) {
+        return;
+      }
+
+      const decision = scratchpad.adaptiveDecision;
+      const entries = scratchpad.entries ?? [];
+      const preservationActive =
+        decision?.resolvedMode === "hybrid" ||
+        decision?.activatedCapabilities.includes("scratchpad") === true ||
+        decision?.activatedCapabilities.includes("compaction") === true ||
+        entries.length > 0 ||
+        (scratchpad.totalBytes ?? 0) > 0 ||
+        scratchpad.checklist.length > 0;
+      if (!preservationActive) {
+        return;
+      }
+
+      const scope = yield* teamScratchpadScope(teamThreadId).pipe(
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+      );
+      const note = buildPreCompactionCheckpointNote({
+        triggerSummary: `Pre-handoff checkpoint before ${input.strategy} (${input.fromProviderInstanceId} -> ${input.toProviderInstanceId}, run ${input.targetRunId}).`,
+        checklist: scratchpad.checklist,
+        entries,
+      });
+      yield* recordAdaptiveStateToScratchpadStore(scope, {
+        checkpoint: {
+          note,
+          heading: "Pre-Handoff Checkpoint",
+          author: "system",
+          scope: "team",
+          tags: ["checkpoint", "pre-handoff", input.strategy],
+          idempotencyKey: input.idempotencyKey,
+        },
+        ...(telemetrySnapshot !== undefined ? { telemetry: telemetrySnapshot } : {}),
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+    });
 
     const prepareLegacyImport = Effect.fn("orchestrationV2.contextHandoff.prepareLegacyImport")(
       function* (input: {
@@ -460,6 +610,15 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           coverage,
           budget: tokenCap,
         });
+        yield* flushPreHandoffCheckpoint({
+          threadId: input.targetThreadId,
+          sourceThreadId: input.sourceThreadId,
+          targetRunId: input.targetRunId,
+          fromProviderInstanceId: input.fromProviderInstanceId,
+          toProviderInstanceId: input.toProviderInstanceId,
+          strategy: "fork_delta_summary",
+          idempotencyKey: `handoff:fork:${input.sourceThreadId}:${input.targetThreadId}:${input.targetRunId}`,
+        }).pipe(Effect.ignoreCause);
         return {
           id: handoffId,
           transferId: input.transferId,
@@ -543,6 +702,15 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         coverage,
         budget: tokenCap,
       });
+      yield* flushPreHandoffCheckpoint({
+        threadId: input.threadId,
+        ...(input.sourceThreadId !== undefined ? { sourceThreadId: input.sourceThreadId } : {}),
+        targetRunId: input.targetRunId,
+        fromProviderInstanceId: input.fromProviderInstanceId,
+        toProviderInstanceId: input.toProviderInstanceId,
+        strategy: input.strategy,
+        idempotencyKey: `handoff:${input.strategy}:${input.sourceThreadId ?? input.threadId}:${input.targetRunId}`,
+      }).pipe(Effect.ignoreCause);
       return {
         id: handoffId,
         transferId: input.transferId,

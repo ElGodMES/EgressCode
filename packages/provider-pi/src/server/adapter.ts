@@ -194,6 +194,15 @@ const PiProviderCapabilitiesV2 = {
     nativeItemIds: "strong",
     nativeRequestIds: "strong",
   },
+  adaptiveExecution: {
+    supportsCompaction: true,
+    defaultContextWindowTokens: null,
+    supportsNativeTaskManagement: false,
+    supportsStructuredOutput: false,
+    supportsReasoningEffort: true,
+    supportsCostTelemetry: true,
+    maxConcurrentSubagents: 4,
+  },
 } satisfies OrchestrationV2ProviderCapabilities;
 
 export interface PiAdapterV2Options {

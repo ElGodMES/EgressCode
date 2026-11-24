@@ -177,6 +177,15 @@ export const CursorProviderCapabilitiesV2 = {
   runtimePolicy: {
     enforcement: "native",
   },
+  adaptiveExecution: {
+    supportsCompaction: true,
+    defaultContextWindowTokens: 200_000,
+    supportsNativeTaskManagement: true,
+    supportsStructuredOutput: false,
+    supportsReasoningEffort: true,
+    supportsCostTelemetry: true,
+    maxConcurrentSubagents: 4,
+  },
 } satisfies OrchestrationV2ProviderCapabilities;
 
 export interface CursorRuntimeAgentPolicy {

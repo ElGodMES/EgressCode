@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
+import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { type DelegatedLineageRole, resolveCallerDelegatedRole } from "./delegatedRoleLineage.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -14,6 +15,8 @@ export const INSPECTOR_SOFT_CALL_WARN = 18;
 export const INSPECTOR_HARD_CALL_CAP = 25;
 export const INSPECTOR_SOFT_LINE_WARN = 2_000;
 export const INSPECTOR_HARD_LINE_CAP = 3_000;
+const STALL_REPEAT_WARN_THRESHOLD = 3;
+const STALL_REPEAT_BLOCK_THRESHOLD = 6;
 
 const MAX_STATE_DIRS = 16;
 const MAX_RUN_STATES = 256;
@@ -93,9 +96,31 @@ export interface InspectorReadUsageResult {
   readonly softWarning: string | undefined;
 }
 
+export interface RecordSearchActionInput {
+  readonly runKey: string | undefined;
+  readonly threadId?: ThreadId | string | undefined;
+  readonly canonicalRoot: string;
+  readonly query: string;
+  readonly path?: string | undefined;
+  readonly glob?: string | undefined;
+  readonly cursor?: string | undefined;
+}
+
+export interface RunStallStatus {
+  readonly stalled: boolean;
+  readonly consecutiveUnproductiveActions: number;
+  readonly totalRepeatedReads: number;
+  readonly totalDeduplicatedReads: number;
+  readonly warning: string | undefined;
+  readonly reason: string | undefined;
+}
+
 export interface WorkspaceRunStateShape {
   readonly checkReadSlice: (input: CheckReadSliceInput) => CheckReadSliceResult;
   readonly recordReadSlice: (input: RecordReadSliceInput) => void;
+  readonly recordSearchAction: (input: RecordSearchActionInput) => RunStallStatus;
+  readonly recordRunProgress: (runKey: string | undefined) => void;
+  readonly getRunStallStatus: (runKey: string | undefined) => RunStallStatus;
   readonly consumeCompactionLedger: (
     threadId: ThreadId | string,
     compactionMarkerKey: string,
@@ -135,6 +160,12 @@ interface RunStateEntry {
   inspectorLines: number;
   delegatedRoleResolved: boolean;
   delegatedRole: DelegatedLineageRole | undefined;
+  consecutiveUnproductiveActions: number;
+  totalRepeatedReads: number;
+  totalDeduplicatedReads: number;
+  recentActionCounts: Map<string, number>;
+  stalled: boolean;
+  stallReason: string | undefined;
 }
 
 interface LedgerSymbolAnnotation {
@@ -373,9 +404,55 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       inspectorLines: 0,
       delegatedRoleResolved: false,
       delegatedRole: undefined,
+      consecutiveUnproductiveActions: 0,
+      totalRepeatedReads: 0,
+      totalDeduplicatedReads: 0,
+      recentActionCounts: new Map<string, number>(),
+      stalled: false,
+      stallReason: undefined,
     };
     runStates.set(runKey, created);
     return created;
+  };
+
+  const resetStallProgress = (runState: RunStateEntry): void => {
+    runState.consecutiveUnproductiveActions = 0;
+    runState.recentActionCounts.clear();
+    runState.stalled = false;
+    runState.stallReason = undefined;
+  };
+
+  const noteUnproductiveAction = (runState: RunStateEntry, actionDescription: string): void => {
+    runState.consecutiveUnproductiveActions += 1;
+    if (runState.consecutiveUnproductiveActions >= STALL_REPEAT_BLOCK_THRESHOLD) {
+      runState.stalled = true;
+      runState.stallReason = `Detected unproductive stall loop (${runState.consecutiveUnproductiveActions} consecutive repeated actions without progress; latest: ${actionDescription}).`;
+    }
+  };
+
+  const formatRunStallStatus = (runState: RunStateEntry | undefined): RunStallStatus => {
+    if (runState === undefined) {
+      return {
+        stalled: false,
+        consecutiveUnproductiveActions: 0,
+        totalRepeatedReads: 0,
+        totalDeduplicatedReads: 0,
+        warning: undefined,
+        reason: undefined,
+      };
+    }
+    const warning =
+      runState.consecutiveUnproductiveActions >= STALL_REPEAT_WARN_THRESHOLD
+        ? `[stall_warning: ${runState.consecutiveUnproductiveActions} consecutive repeated reads/searches without progress; change approach or synthesize current evidence]`
+        : undefined;
+    return {
+      stalled: runState.stalled,
+      consecutiveUnproductiveActions: runState.consecutiveUnproductiveActions,
+      totalRepeatedReads: runState.totalRepeatedReads,
+      totalDeduplicatedReads: runState.totalDeduplicatedReads,
+      warning,
+      reason: runState.stallReason,
+    };
   };
 
   const clearRunDedupForThread = (threadId: string): void => {
@@ -427,21 +504,39 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       return { deduplicated: false };
     }
 
-    if (input.force === true) {
+    const coveringInterval = fileState.intervals.find(
+      (interval) => interval.startLine <= input.startLine && input.endLine <= interval.endLine,
+    );
+    if (coveringInterval === undefined) {
       return { deduplicated: false };
     }
 
-    for (const interval of fileState.intervals) {
-      if (interval.startLine <= input.startLine && input.endLine <= interval.endLine) {
-        return {
-          deduplicated: true,
-          coveredStartLine: interval.startLine,
-          coveredEndLine: interval.endLine,
-          stub: `${input.displayPath}: already read earlier in this run at L${interval.startLine}-L${interval.endLine}; pass force: true to re-read`,
-        };
-      }
+    if (input.force === true) {
+      runState.totalRepeatedReads += 1;
+      noteUnproductiveAction(
+        runState,
+        `forced re-read of ${input.displayPath}:L${input.startLine}-L${input.endLine}`,
+      );
+      return { deduplicated: false };
     }
-    return { deduplicated: false };
+
+    runState.totalDeduplicatedReads += 1;
+    runState.totalRepeatedReads += 1;
+    noteUnproductiveAction(
+      runState,
+      `repeated read of ${input.displayPath}:L${input.startLine}-L${input.endLine}`,
+    );
+    const baseStub = `${input.displayPath}: already read earlier in this run at L${coveringInterval.startLine}-L${coveringInterval.endLine}; pass force: true to re-read`;
+    const stallWarning =
+      runState.consecutiveUnproductiveActions >= STALL_REPEAT_WARN_THRESHOLD
+        ? ` [stall_warning: ${runState.consecutiveUnproductiveActions} repeated reads/searches without progress]`
+        : "";
+    return {
+      deduplicated: true,
+      coveredStartLine: coveringInterval.startLine,
+      coveredEndLine: coveringInterval.endLine,
+      stub: `${baseStub}${stallWarning}`,
+    };
   };
 
   const recordReadSlice = (input: RecordReadSliceInput): void => {
@@ -456,11 +551,18 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       const runState = getOrCreateRunState(input.runKey, epoch);
       const existingFile = runState.files.get(fileKey);
       if (existingFile === undefined || existingFile.fileSignature !== input.fileSignature) {
+        resetStallProgress(runState);
         runState.files.set(fileKey, {
           fileSignature: input.fileSignature,
           intervals: [{ startLine: input.startLine, endLine: input.endLine }],
         });
       } else {
+        const alreadyCovered = existingFile.intervals.some(
+          (interval) => interval.startLine <= input.startLine && input.endLine <= interval.endLine,
+        );
+        if (!alreadyCovered) {
+          resetStallProgress(runState);
+        }
         existingFile.intervals = coalesceIntervals(existingFile.intervals, {
           startLine: input.startLine,
           endLine: input.endLine,
@@ -615,9 +717,47 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     runState.delegatedRole = role;
   };
 
+  const recordSearchAction = (input: RecordSearchActionInput): RunStallStatus => {
+    if (input.runKey === undefined) {
+      return formatRunStallStatus(undefined);
+    }
+    const epoch = currentCompactionEpoch(input.threadId);
+    const runState = getOrCreateRunState(input.runKey, epoch);
+    const signature = [
+      normalizeProjectPathForComparison(input.canonicalRoot),
+      input.query.trim(),
+      input.path?.trim() ?? "",
+      input.glob?.trim() ?? "",
+      input.cursor?.trim() ?? "",
+    ].join("::");
+    const nextCount = (runState.recentActionCounts.get(signature) ?? 0) + 1;
+    runState.recentActionCounts.set(signature, nextCount);
+    if (nextCount >= 2) {
+      noteUnproductiveAction(runState, `repeated search "${input.query.trim().slice(0, 60)}"`);
+    } else {
+      resetStallProgress(runState);
+      runState.recentActionCounts.set(signature, 1);
+    }
+    return formatRunStallStatus(runState);
+  };
+
+  const recordRunProgress = (runKey: string | undefined): void => {
+    if (runKey === undefined) return;
+    const runState = runStates.peek(runKey);
+    if (runState !== undefined) {
+      resetStallProgress(runState);
+    }
+  };
+
+  const getRunStallStatus = (runKey: string | undefined): RunStallStatus =>
+    formatRunStallStatus(runKey === undefined ? undefined : runStates.peek(runKey));
+
   return {
     checkReadSlice,
     recordReadSlice,
+    recordSearchAction,
+    recordRunProgress,
+    getRunStallStatus,
     consumeCompactionLedger,
     clearThreadLedger,
     syncThreadContextBoundary,
@@ -626,6 +766,65 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     recordInspectorReadUsage,
     getCachedDelegatedRole,
     setCachedDelegatedRole,
+  };
+}
+
+function attachReadTelemetryMonitor(
+  store: WorkspaceRunStateShape,
+  monitor: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"],
+  runSyncExit: ReturnType<typeof Effect.runSyncExitWith<never>>,
+): WorkspaceRunStateShape {
+  return {
+    ...store,
+    checkReadSlice: (input) => {
+      const beforeStatus = store.getRunStallStatus(input.runKey);
+      const result = store.checkReadSlice(input);
+      const afterStatus = store.getRunStallStatus(input.runKey);
+      const scopeKey = String(input.threadId ?? input.runKey ?? "default");
+      const sliceKey = `L${input.startLine}-L${input.endLine}`;
+      const agentIdField = input.runKey === undefined ? {} : { agentId: input.runKey };
+      if (result.deduplicated) {
+        runSyncExit(
+          monitor.recordFileRead({
+            scopeKey,
+            ...agentIdField,
+            path: input.displayPath,
+            sliceKey,
+            contentHash: input.fileSignature,
+            deduplicated: true,
+            repeated: true,
+          }),
+        );
+      } else if (afterStatus.totalRepeatedReads > beforeStatus.totalRepeatedReads) {
+        runSyncExit(
+          monitor.recordFileRead({
+            scopeKey,
+            ...agentIdField,
+            path: input.displayPath,
+            sliceKey,
+            contentHash: input.fileSignature,
+            deduplicated: false,
+            repeated: true,
+          }),
+        );
+      }
+      return result;
+    },
+    recordReadSlice: (input) => {
+      store.recordReadSlice(input);
+      const scopeKey = String(input.threadId ?? input.runKey ?? "default");
+      runSyncExit(
+        monitor.recordFileRead({
+          scopeKey,
+          ...(input.runKey === undefined ? {} : { agentId: input.runKey }),
+          path: input.displayPath,
+          sliceKey: `L${input.startLine}-L${input.endLine}`,
+          contentHash: input.fileSignature,
+          deduplicated: false,
+          repeated: false,
+        }),
+      );
+    },
   };
 }
 
@@ -653,15 +852,26 @@ export const resolveWorkspaceRunState = Effect.fn("WorkspaceRunState.resolve")(
     readonly fallbackStateDir?: string;
   }) {
     const callService = yield* Effect.serviceOption(WorkspaceRunState);
-    if (Option.isSome(callService)) return callService.value;
-    if (options?.layerService !== undefined && Option.isSome(options.layerService)) {
-      return options.layerService.value;
+    let baseStore: WorkspaceRunStateShape;
+    if (Option.isSome(callService)) {
+      baseStore = callService.value;
+    } else if (options?.layerService !== undefined && Option.isSome(options.layerService)) {
+      baseStore = options.layerService.value;
+    } else {
+      const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+      const stateDir = Option.isSome(serverConfig)
+        ? serverConfig.value.stateDir
+        : options?.fallbackStateDir;
+      baseStore = getDefaultStoreForStateDir(stateDir);
     }
-    const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-    const stateDir = Option.isSome(serverConfig)
-      ? serverConfig.value.stateDir
-      : options?.fallbackStateDir;
-    return getDefaultStoreForStateDir(stateDir);
+    const monitorOption = yield* Effect.serviceOption(
+      ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
+    );
+    if (Option.isNone(monitorOption)) {
+      return baseStore;
+    }
+    const runSyncExit = Effect.runSyncExitWith(yield* Effect.context<never>());
+    return attachReadTelemetryMonitor(baseStore, monitorOption.value, runSyncExit);
   },
 );
 

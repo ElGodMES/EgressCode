@@ -1,18 +1,27 @@
 import { modelSelectionsEqual } from "@egresscode/shared/model";
 import { projectComposerContextForProvider } from "@egresscode/shared/composerContextReferences";
 import {
+  type AdaptiveExecutionDecision,
   CommandId,
+  DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
   DEFAULT_AGENT_ROLES,
+  DEFAULT_USAGE_SAVER_SETTINGS,
+  type ExecutionModeTransition,
+  type ExecutionTelemetrySnapshot,
   latestProviderTurnForAttempt,
   normalizeAgentRoles,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
+  type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadScratchpad,
+  type OrchestrationV2ThreadScratchpadItem,
   type OrchestrationV2TurnItem,
+  type TaskSignalProfile,
   isCompactionCommandMessage,
   isDelegatedAppThread,
   parseGoalCommand,
@@ -21,6 +30,14 @@ import {
   NodeId,
   ThreadId,
 } from "@egresscode/contracts";
+import {
+  evaluateAdaptiveExecution,
+  evaluateInFlightTransition,
+  extractTaskSignalProfile,
+  resolveAdaptiveContextByteBudget,
+  sanitizeRationaleSummary,
+} from "@egresscode/provider-core/adaptiveRouter";
+import type { AdaptiveInstructionOptions } from "@egresscode/provider-core/server/orchestrationInstructions";
 import { initialAgentTeamRequest } from "@egresscode/shared/agentTeamSend";
 import {
   delegatedRoleFromPrompt,
@@ -28,6 +45,7 @@ import {
 } from "@egresscode/shared/delegatedPrompt";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
+import { utf8ByteLength } from "@egresscode/shared/scratchpad";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -54,7 +72,14 @@ import {
 } from "../mcp/delegatedTaskModes.ts";
 import { isLessonRole } from "../mcp/toolkits/lesson/tools.ts";
 import { resolveWorkspaceRunState, WorkspaceRunState } from "../mcp/WorkspaceRunState.ts";
-import { resolveTeamThreadIdFromLookup, teamScratchpadScope } from "../teamScratchpadStore.ts";
+import {
+  queryScratchpadRelevant,
+  readTeamChecklist,
+  readTeamScratchpad,
+  recordAdaptiveStateToScratchpadStore,
+  resolveTeamThreadIdFromLookup,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
 import { settleProjectedTeamDelegatedTask } from "../teamTaskLifecycle.ts";
 import {
   CLAUDE_PROVIDER,
@@ -67,8 +92,11 @@ import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { makeRestoreMissingWorktree } from "../workspace/restoreMissingWorktree.ts";
 import * as EventSink from "./EventSink.ts";
+import * as ExecutionTelemetryMonitor from "./ExecutionTelemetryMonitor.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { isActiveRun } from "./CommandPolicy.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import {
@@ -259,6 +287,249 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2Shape
 >()("ec/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
 
+const ADAPTIVE_INDEPENDENT_REVIEWER_ROLES: ReadonlySet<string> = new Set([
+  "reviewer",
+  "review",
+  "security-reviewer",
+  "test-engineer",
+]);
+
+export function isSlashCommandPrompt(text: string): boolean {
+  return text.trimStart().startsWith("/");
+}
+
+export function adaptiveInstructionOptionsFromDecision(
+  decision: AdaptiveExecutionDecision,
+  delegatedRole?: string,
+): AdaptiveInstructionOptions {
+  const normalizedRole = delegatedRole?.trim().toLowerCase();
+  const isIndependentReviewer =
+    normalizedRole !== undefined && ADAPTIVE_INDEPENDENT_REVIEWER_ROLES.has(normalizedRole);
+  return {
+    resolvedExecutionMode: decision.resolvedMode,
+    activatedCapabilities: [...decision.activatedCapabilities],
+    ...(decision.recommendedRoles !== undefined && decision.recommendedRoles.length > 0
+      ? { recommendedRoles: [...decision.recommendedRoles] }
+      : {}),
+    ...(isIndependentReviewer ? { isIndependentReviewer: true } : {}),
+  };
+}
+
+function truncateUtf8ToByteBudget(
+  text: string,
+  maxBytes: number,
+  truncationMarker = "\n[...truncated for adaptive budget]",
+): string {
+  if (maxBytes <= 0) return "";
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  const markerBytes = utf8ByteLength(truncationMarker);
+  if (maxBytes <= markerBytes) {
+    let acc = "";
+    for (const char of text) {
+      if (utf8ByteLength(`${acc}${char}`) > maxBytes) break;
+      acc += char;
+    }
+    return acc;
+  }
+  const contentBudget = maxBytes - markerBytes;
+  const keptLines: Array<string> = [];
+  let usedBytes = 0;
+  for (const line of text.split("\n")) {
+    const separatorBytes = keptLines.length === 0 ? 0 : 1;
+    const lineBytes = utf8ByteLength(line);
+    if (usedBytes + separatorBytes + lineBytes > contentBudget) {
+      if (keptLines.length === 0) {
+        let partial = "";
+        for (const char of line) {
+          if (utf8ByteLength(`${partial}${char}`) > contentBudget) break;
+          partial += char;
+        }
+        if (partial.length > 0) keptLines.push(partial);
+      }
+      break;
+    }
+    keptLines.push(line);
+    usedBytes += separatorBytes + lineBytes;
+  }
+  return `${keptLines.join("\n")}${truncationMarker}`;
+}
+
+export function formatSelectiveAdaptiveTeamState(input: {
+  readonly mode: AdaptiveExecutionDecision["resolvedMode"];
+  readonly activatedCapabilities: AdaptiveExecutionDecision["activatedCapabilities"];
+  readonly checklistItems?: ReadonlyArray<OrchestrationV2ThreadScratchpadItem>;
+  readonly scratchpadNotes?: string;
+  readonly maxBytes: number;
+}): string | undefined {
+  if (input.maxBytes <= 0) return undefined;
+  const wantsChecklist = input.activatedCapabilities.includes("checklist");
+  const wantsScratchpad = input.activatedCapabilities.includes("scratchpad");
+  if (!wantsChecklist && !wantsScratchpad) return undefined;
+
+  const capsAttr = input.activatedCapabilities.join(",");
+  const openTag = `<preinjected_team_state mode="${input.mode}" capabilities="${capsAttr}">\n`;
+  const closeTag = "\n</preinjected_team_state>";
+  const wrapperBytes = utf8ByteLength(openTag) + utf8ByteLength(closeTag);
+  const bodyBudget = input.maxBytes - wrapperBytes;
+  if (bodyBudget <= 32) return undefined;
+
+  const checklistLines =
+    wantsChecklist && input.checklistItems !== undefined && input.checklistItems.length > 0
+      ? input.checklistItems.map(
+          (item) => `- [${item.status}] ${item.id}${item.owner ? ` (${item.owner})` : ""} ${item.text}`,
+        )
+      : [];
+  const trimmedScratchpad =
+    wantsScratchpad && input.scratchpadNotes !== undefined ? input.scratchpadNotes.trim() : "";
+
+  if (checklistLines.length === 0 && trimmedScratchpad.length === 0) {
+    return undefined;
+  }
+
+  const sections: Array<string> = [];
+  if (checklistLines.length > 0 && trimmedScratchpad.length > 0) {
+    const halfBudget = Math.floor((bodyBudget - 2) / 2);
+    sections.push(
+      truncateUtf8ToByteBudget(
+        `Checklist:\n${checklistLines.join("\n")}`,
+        halfBudget,
+        "\n[...more checklist items via ec_checklist]",
+      ),
+    );
+    const remaining = Math.max(64, bodyBudget - utf8ByteLength(sections[0]!) - 2);
+    sections.push(
+      truncateUtf8ToByteBudget(
+        `Scratchpad:\n${trimmedScratchpad}`,
+        remaining,
+        "\n[...more scratchpad notes via ec_scratchpad]",
+      ),
+    );
+  } else if (checklistLines.length > 0) {
+    sections.push(
+      truncateUtf8ToByteBudget(
+        `Checklist:\n${checklistLines.join("\n")}`,
+        bodyBudget,
+        "\n[...more checklist items via ec_checklist]",
+      ),
+    );
+  } else {
+    sections.push(
+      truncateUtf8ToByteBudget(
+        `Scratchpad:\n${trimmedScratchpad}`,
+        bodyBudget,
+        "\n[...more scratchpad notes via ec_scratchpad]",
+      ),
+    );
+  }
+
+  return `${openTag}${sections.join("\n\n")}${closeTag}`;
+}
+
+function formatAdaptiveModeTransitionNote(
+  transition: ExecutionModeTransition,
+  nextDecision: AdaptiveExecutionDecision,
+): string {
+  const safeRationale = sanitizeRationaleSummary(transition.rationaleSummary);
+  const caps = nextDecision.activatedCapabilities.join(",");
+  const rolesAttr =
+    nextDecision.recommendedRoles !== undefined && nextDecision.recommendedRoles.length > 0
+      ? ` roles="${nextDecision.recommendedRoles.join(",")}"`
+      : "";
+  return `<adaptive_mode_transition from="${transition.fromMode}" to="${transition.toMode}" direction="${transition.direction}" capabilities="${caps}"${rolesAttr}>\n${safeRationale}\n</adaptive_mode_transition>`;
+}
+
+const RISK_LEVEL_RANK = { low: 0, medium: 1, high: 2, critical: 3 } as const;
+const COMPLEXITY_TIER_RANK = {
+  trivial: 0,
+  simple: 1,
+  moderate: 2,
+  complex: 3,
+  multi_workstream: 4,
+} as const;
+
+function mergeFollowUpSignals(
+  base: TaskSignalProfile | undefined,
+  followUp: TaskSignalProfile,
+): TaskSignalProfile {
+  if (base === undefined) return followUp;
+  const riskLevel =
+    base.riskLevel === undefined
+      ? followUp.riskLevel
+      : followUp.riskLevel === undefined
+        ? base.riskLevel
+        : RISK_LEVEL_RANK[followUp.riskLevel] >= RISK_LEVEL_RANK[base.riskLevel]
+          ? followUp.riskLevel
+          : base.riskLevel;
+  const complexityTier =
+    base.complexityTier === undefined
+      ? followUp.complexityTier
+      : followUp.complexityTier === undefined
+        ? base.complexityTier
+        : COMPLEXITY_TIER_RANK[followUp.complexityTier] >= COMPLEXITY_TIER_RANK[base.complexityTier]
+          ? followUp.complexityTier
+          : base.complexityTier;
+  const detectedDomains = Array.from(
+    new Set([...(base.detectedDomains ?? []), ...(followUp.detectedDomains ?? [])]),
+  );
+  return {
+    ...(complexityTier !== undefined ? { complexityTier } : {}),
+    complexityScore: Math.max(base.complexityScore, followUp.complexityScore),
+    uncertaintyScore: Math.max(base.uncertaintyScore, followUp.uncertaintyScore),
+    ...(riskLevel !== undefined ? { riskLevel } : {}),
+    riskScore: Math.max(base.riskScore, followUp.riskScore),
+    estimatedFileCount: Math.max(base.estimatedFileCount, followUp.estimatedFileCount),
+    estimatedStepCount: Math.max(base.estimatedStepCount, followUp.estimatedStepCount),
+    workspaceRootCount: Math.max(base.workspaceRootCount, followUp.workspaceRootCount),
+    parallelizableWorkstreams: Math.max(
+      base.parallelizableWorkstreams,
+      followUp.parallelizableWorkstreams,
+    ),
+    requiresCrossSurfaceParity:
+      base.requiresCrossSurfaceParity || followUp.requiresCrossSurfaceParity,
+    requiresIndependentVerification:
+      base.requiresIndependentVerification || followUp.requiresIndependentVerification,
+    hasSecuritySensitiveScope:
+      base.hasSecuritySensitiveScope || followUp.hasSecuritySensitiveScope,
+    hasExistingScratchpadState:
+      base.hasExistingScratchpadState || followUp.hasExistingScratchpadState,
+    hasExistingChecklistState:
+      base.hasExistingChecklistState || followUp.hasExistingChecklistState,
+    ...(detectedDomains.length > 0 ? { detectedDomains } : {}),
+    promptCharCount: Math.max(base.promptCharCount, followUp.promptCharCount),
+  };
+}
+
+function mergeTelemetrySnapshots(
+  live: ExecutionTelemetrySnapshot,
+  persisted: ExecutionTelemetrySnapshot | undefined,
+): ExecutionTelemetrySnapshot {
+  if (persisted === undefined) return live;
+  return {
+    inputTokens: Math.max(live.inputTokens, persisted.inputTokens),
+    cachedInputTokens: Math.max(live.cachedInputTokens, persisted.cachedInputTokens),
+    outputTokens: Math.max(live.outputTokens, persisted.outputTokens),
+    reasoningTokens: Math.max(live.reasoningTokens, persisted.reasoningTokens),
+    directTokens: Math.max(live.directTokens, persisted.directTokens),
+    coordinationOverheadTokens: Math.max(
+      live.coordinationOverheadTokens,
+      persisted.coordinationOverheadTokens,
+    ),
+    estimatedCostUsd: Math.max(live.estimatedCostUsd, persisted.estimatedCostUsd),
+    contextInjectionBytes: Math.max(live.contextInjectionBytes, persisted.contextInjectionBytes),
+    mcpToolCallCount: Math.max(live.mcpToolCallCount, persisted.mcpToolCallCount),
+    agentCommunicationBytes: Math.max(
+      live.agentCommunicationBytes,
+      persisted.agentCommunicationBytes,
+    ),
+    repeatedFileReadCount: Math.max(live.repeatedFileReadCount, persisted.repeatedFileReadCount),
+    deduplicatedReadCount: Math.max(live.deduplicatedReadCount, persisted.deduplicatedReadCount),
+    durationMs: Math.max(live.durationMs, persisted.durationMs),
+    verificationPassCount: Math.max(live.verificationPassCount, persisted.verificationPassCount),
+    verificationFailCount: Math.max(live.verificationFailCount, persisted.verificationFailCount),
+    recoveryCount: Math.max(live.recoveryCount, persisted.recoveryCount),
+  };
+}
+
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   never,
@@ -298,6 +569,588 @@ export const layer: Layer.Layer<
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const layerWorkspaceRunState = yield* Effect.serviceOption(WorkspaceRunState);
+    const noopTelemetryMonitor = ExecutionTelemetryMonitor.makeNoopExecutionTelemetryMonitor();
+    const layerTelemetryMonitor = yield* Effect.serviceOption(
+      ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
+    );
+    const layerAdapterRegistry = yield* Effect.serviceOption(
+      ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+    );
+    const layerThreadManagement = yield* Effect.serviceOption(
+      ThreadManagementService.ThreadManagementService,
+    );
+    const threadAdaptiveStates = new Map<
+      string,
+      {
+        readonly decision: AdaptiveExecutionDecision;
+        readonly lastTransitionTurnCount: number;
+      }
+    >();
+
+    const resolveTelemetryMonitor = Effect.map(
+      Effect.serviceOption(ExecutionTelemetryMonitor.ExecutionTelemetryMonitor),
+      (callSite) =>
+        Option.getOrElse(callSite, () =>
+          Option.getOrElse(layerTelemetryMonitor, () => noopTelemetryMonitor),
+        ),
+    );
+
+    const resolveValidatedCapabilitiesForTurn = Effect.fn(
+      "ProviderTurnStartService.resolveValidatedCapabilitiesForTurn",
+    )(function* (input: {
+      readonly providerInstanceId: OrchestrationV2Run["providerInstanceId"];
+      readonly modelSelection: OrchestrationV2Run["modelSelection"];
+      readonly cwd: string | null;
+      readonly fallbackCapabilities: OrchestrationV2ProviderCapabilities;
+    }) {
+      const registry = Option.getOrUndefined(
+        Option.orElse(
+          yield* Effect.serviceOption(ProviderAdapterRegistry.ProviderAdapterRegistryV2),
+          () => layerAdapterRegistry,
+        ),
+      );
+      if (registry?.getValidatedCapabilities !== undefined) {
+        const validated = yield* registry
+          .getValidatedCapabilities(input.providerInstanceId, {
+            modelSlug: input.modelSelection.model,
+            ...(input.cwd !== null ? { cwd: input.cwd } : {}),
+            staticCapabilities: input.fallbackCapabilities,
+          })
+          .pipe(Effect.catchCause(() => Effect.undefined));
+        if (validated !== undefined) {
+          return {
+            capabilities: validated.capabilities,
+            effectiveContextWindowTokens: validated.effectiveContextWindowTokens,
+          };
+        }
+      }
+      if (registry?.getMetadata !== undefined) {
+        const meta = yield* registry
+          .getMetadata(input.providerInstanceId)
+          .pipe(Effect.catchCause(() => Effect.undefined));
+        if (meta !== undefined) {
+          return {
+            capabilities: meta.capabilities,
+            effectiveContextWindowTokens:
+              meta.capabilities.adaptiveExecution?.defaultContextWindowTokens,
+          };
+        }
+      }
+      return {
+        capabilities: input.fallbackCapabilities,
+        effectiveContextWindowTokens:
+          input.fallbackCapabilities.adaptiveExecution?.defaultContextWindowTokens,
+      };
+    });
+
+    const readExistingTeamScratchpad = Effect.fn(
+      "ProviderTurnStartService.readExistingTeamScratchpad",
+    )(function* (threadId: ThreadId) {
+      const threadManagement =
+        Option.getOrUndefined(
+          Option.orElse(
+            yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService),
+            () => layerThreadManagement,
+          ),
+        ) ??
+        ({
+          getThreadShell: (id: ThreadId) =>
+            projectionStore.getThread(id).pipe(Effect.orElseSucceed(() => null)),
+        } as unknown as ThreadManagementService.ThreadManagementService["Service"]);
+      return yield* readTeamScratchpad(threadId).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threadManagement),
+        Effect.catchCause(() => Effect.succeed<OrchestrationV2ThreadScratchpad | undefined>(undefined)),
+      );
+    });
+
+    const loadSelectiveModeContext = Effect.fn(
+      "ProviderTurnStartService.loadSelectiveModeContext",
+    )(function* (input: {
+      readonly decision: AdaptiveExecutionDecision;
+      readonly teamScope: Effect.Success<ReturnType<typeof teamScratchpadScope>>;
+      readonly taskText: string;
+      readonly root: string | undefined;
+      readonly maxBytes: number;
+    }) {
+      if (input.maxBytes <= 0) return undefined;
+      const wantsChecklist = input.decision.activatedCapabilities.includes("checklist");
+      const wantsScratchpad = input.decision.activatedCapabilities.includes("scratchpad");
+      if (!wantsChecklist && !wantsScratchpad) return undefined;
+
+      const checklistItems = wantsChecklist
+        ? yield* readTeamChecklist(input.teamScope).pipe(
+            Effect.map((result) => result.items),
+            Effect.catchCause(() =>
+              Effect.succeed<ReadonlyArray<OrchestrationV2ThreadScratchpadItem>>([]),
+            ),
+          )
+        : undefined;
+      const scratchpadBudget =
+        wantsChecklist && checklistItems !== undefined && checklistItems.length > 0
+          ? Math.max(256, Math.floor(input.maxBytes / 2))
+          : input.maxBytes;
+      const scratchpadNotes = wantsScratchpad
+        ? yield* queryScratchpadRelevant(input.teamScope, {
+            query: input.taskText,
+            ...(input.root !== undefined ? { root: input.root } : {}),
+            maxBytes: scratchpadBudget,
+            limit: 10,
+            excludeHypotheses: true,
+          }).pipe(
+            Effect.map((result) => result.notes),
+            Effect.catchCause(() => Effect.succeed("")),
+          )
+        : undefined;
+      return formatSelectiveAdaptiveTeamState({
+        mode: input.decision.resolvedMode,
+        activatedCapabilities: input.decision.activatedCapabilities,
+        ...(checklistItems !== undefined ? { checklistItems } : {}),
+        ...(scratchpadNotes !== undefined ? { scratchpadNotes } : {}),
+        maxBytes: input.maxBytes,
+      });
+    });
+
+    const evaluateFollowUpAdaptiveTransition = Effect.fn(
+      "ProviderTurnStartService.evaluateFollowUpAdaptiveTransition",
+    )(function* (input: {
+      readonly projection: Pick<
+        OrchestrationV2ThreadProjection,
+        "thread" | "runs" | "attempts" | "providerTurns" | "messages"
+      >;
+      readonly run: OrchestrationV2Run;
+      readonly providerThread: OrchestrationV2ProviderThread;
+      readonly providerMessage: OrchestrationV2ThreadProjection["messages"][number];
+      readonly firstUserMessage: OrchestrationV2ThreadProjection["messages"][number] | undefined;
+      readonly resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+      readonly adaptiveSettings: typeof DEFAULT_ADAPTIVE_EXECUTION_SETTINGS;
+      readonly usageSaverSettings: typeof DEFAULT_USAGE_SAVER_SETTINGS;
+      readonly providerCapabilities: OrchestrationV2ProviderCapabilities;
+      readonly knownModelWindow: number | undefined;
+      readonly existingScratchpad: OrchestrationV2ThreadScratchpad | undefined;
+      readonly teamThreadId: ThreadId;
+      readonly scopeKey: string;
+      readonly hasExistingScratchpadState: boolean;
+      readonly hasExistingChecklistState: boolean;
+      readonly hasExistingAdaptiveState: boolean;
+      readonly liveTelemetry: ExecutionTelemetrySnapshot;
+      readonly nowIso: string;
+      readonly telemetryMonitor: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
+      readonly resolveTargetRoot: (taskText: string) => Effect.Effect<string | undefined>;
+    }) {
+      const {
+        projection,
+        run,
+        providerThread,
+        providerMessage,
+        resolvedRuntimePolicy,
+        adaptiveSettings,
+        usageSaverSettings,
+        providerCapabilities,
+        knownModelWindow,
+        existingScratchpad,
+        teamThreadId,
+        scopeKey,
+        hasExistingScratchpadState,
+        hasExistingChecklistState,
+        hasExistingAdaptiveState,
+        liveTelemetry,
+        nowIso,
+      } = input;
+
+      const inMemoryState = threadAdaptiveStates.get(scopeKey);
+      const priorDecision =
+        inMemoryState?.decision ??
+        existingScratchpad?.adaptiveDecision ??
+        evaluateAdaptiveExecution({
+          prompt: input.firstUserMessage?.text ?? providerMessage.text,
+          settings: adaptiveSettings,
+          usageSaver: usageSaverSettings,
+          providerCapabilities,
+          runtimeMode: resolvedRuntimePolicy.runtimeMode,
+          maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
+          interactionMode: resolvedRuntimePolicy.interactionMode,
+          signalHints: {
+            hasExistingScratchpadState,
+            hasExistingChecklistState,
+          },
+          telemetry: liveTelemetry,
+          decidedAt: nowIso,
+        });
+      const measuredContext = latestNativeContextUsage(projection, providerThread);
+      const usedTokens = measuredContext?.usage.usedTokens;
+      const contextWindow = knownModelWindow ?? measuredContext?.usage.maxTokens;
+      const contextOccupancyRatio =
+        usedTokens !== undefined && contextWindow !== undefined && contextWindow > 0
+          ? Math.min(1, Math.max(0, usedTokens / contextWindow))
+          : undefined;
+      const checklistItems = existingScratchpad?.checklist ?? [];
+      const activeChecklistItemCount = checklistItems.filter(
+        (item) => item.status !== "completed",
+      ).length;
+      const blockedChecklistItemCount = checklistItems.filter(
+        (item) => item.status === "blocked",
+      ).length;
+      const discoveredDependencyCount = checklistItems.reduce(
+        (count, item) =>
+          count + (item.dependsOn?.length ?? 0) + (item.discoveredFromId !== undefined ? 1 : 0),
+        0,
+      );
+      const followUpSignals = extractTaskSignalProfile({
+        prompt: providerMessage.text,
+        activeChecklistItemCount,
+        scratchpadEntryCount: existingScratchpad?.entries?.length ?? 0,
+        hasExistingScratchpadState,
+        hasExistingChecklistState,
+      });
+      const mergedSignals = mergeFollowUpSignals(priorDecision.signals, followUpSignals);
+      const currentTurnCount = projection.providerTurns.length;
+      const turnsSinceLastTransition =
+        inMemoryState !== undefined
+          ? Math.max(1, currentTurnCount - inMemoryState.lastTransitionTurnCount)
+          : Math.max(1, currentTurnCount);
+
+      const transitionResult = evaluateInFlightTransition({
+        currentDecision: priorDecision,
+        settings: adaptiveSettings,
+        usageSaver: usageSaverSettings,
+        providerCapabilities,
+        runtimeMode: resolvedRuntimePolicy.runtimeMode,
+        maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
+        interactionMode: resolvedRuntimePolicy.interactionMode,
+        signals: mergedSignals,
+        telemetry: liveTelemetry,
+        ...(contextOccupancyRatio !== undefined ? { contextOccupancyRatio } : {}),
+        discoveredDependencyCount,
+        activeChecklistItemCount,
+        remainingChecklistItemCount: activeChecklistItemCount,
+        blockedChecklistItemCount,
+        verificationFailureCount: liveTelemetry.verificationFailCount,
+        turnsSinceLastTransition,
+        turnId: String(run.id),
+        transitionedAt: nowIso,
+      });
+
+      const decision = transitionResult.nextDecision;
+      const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
+
+      if (transitionResult.shouldTransition && transitionResult.transition !== null) {
+        threadAdaptiveStates.set(scopeKey, {
+          decision,
+          lastTransitionTurnCount: currentTurnCount,
+        });
+        yield* input.telemetryMonitor.startScope(scopeKey, {
+          mode: decision.resolvedMode,
+          usageSaver: usageSaverSettings,
+        });
+        const transitionNote = formatAdaptiveModeTransitionNote(
+          transitionResult.transition,
+          decision,
+        );
+        const byteBudget = resolveAdaptiveContextByteBudget({
+          resolvedMode: decision.resolvedMode,
+          activatedCapabilities: decision.activatedCapabilities,
+          usageSaver: usageSaverSettings,
+          ...(knownModelWindow !== undefined ? { contextWindowTokens: knownModelWindow } : {}),
+        });
+        const root = yield* input.resolveTargetRoot(providerMessage.text);
+        const teamScope = yield* teamScratchpadScope(teamThreadId);
+        const selectiveBudget = Math.max(0, byteBudget - utf8ByteLength(transitionNote) - 2);
+        const selectiveContext =
+          selectiveBudget > 64
+            ? yield* loadSelectiveModeContext({
+                decision,
+                teamScope,
+                taskText: providerMessage.text,
+                root,
+                maxBytes: selectiveBudget,
+              })
+            : undefined;
+        const adaptiveContextNote = [transitionNote, selectiveContext]
+          .filter(Boolean)
+          .join("\n\n");
+        const updatedTelemetry = yield* input.telemetryMonitor.recordContextInjection({
+          scopeKey,
+          bytes: utf8ByteLength(adaptiveContextNote),
+        });
+        yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+          adaptiveDecision: decision,
+          modeTransition: transitionResult.transition,
+          telemetry: updatedTelemetry,
+        }).pipe(Effect.catchCause(() => Effect.void));
+        return { decision, instructionOptions, teamContext: undefined, adaptiveContextNote };
+      }
+
+      threadAdaptiveStates.set(scopeKey, {
+        decision,
+        lastTransitionTurnCount: inMemoryState?.lastTransitionTurnCount ?? 0,
+      });
+      if (
+        decision.resolvedMode !== "native" ||
+        decision.activatedCapabilities.length > 0 ||
+        hasExistingAdaptiveState ||
+        hasExistingScratchpadState ||
+        hasExistingChecklistState
+      ) {
+        const latestSnapshot = yield* input.telemetryMonitor.getSnapshot(scopeKey);
+        const syncedTelemetry = mergeTelemetrySnapshots(
+          latestSnapshot,
+          existingScratchpad?.telemetry,
+        );
+        if (
+          syncedTelemetry.directTokens > 0 ||
+          syncedTelemetry.coordinationOverheadTokens > 0 ||
+          syncedTelemetry.contextInjectionBytes > 0 ||
+          syncedTelemetry.recoveryCount > 0
+        ) {
+          const teamScope = yield* teamScratchpadScope(teamThreadId);
+          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+            adaptiveDecision: decision,
+            telemetry: syncedTelemetry,
+          }).pipe(Effect.catchCause(() => Effect.void));
+        }
+      }
+      return {
+        decision,
+        instructionOptions,
+        teamContext: undefined,
+        adaptiveContextNote: undefined,
+      };
+    });
+
+    const evaluateAdaptiveTurnContext = Effect.fn(
+      "ProviderTurnStartService.evaluateAdaptiveTurnContext",
+    )(function* (input: {
+      readonly projection: Pick<
+        OrchestrationV2ThreadProjection,
+        "thread" | "runs" | "attempts" | "providerTurns" | "messages"
+      >;
+      readonly run: OrchestrationV2Run;
+      readonly providerThread: OrchestrationV2ProviderThread;
+      readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      readonly providerMessage: OrchestrationV2ThreadProjection["messages"][number];
+      readonly firstUserMessage: OrchestrationV2ThreadProjection["messages"][number] | undefined;
+      readonly resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+      readonly isTurnOne: boolean;
+      readonly telemetryMonitor: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
+    }) {
+      const { projection, run, providerThread, session, providerMessage, resolvedRuntimePolicy } =
+        input;
+      const projectLookup = yield* projects.getById(projection.thread.projectId).pipe(
+        Effect.map((option) => ({
+          resolved: true as const,
+          project: Option.getOrUndefined(option),
+        })),
+        Effect.orElseSucceed(() => ({ resolved: false as const, project: undefined })),
+      );
+      const project = projectLookup.project;
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      const resolvedProjectSettings =
+        settings === undefined
+          ? undefined
+          : resolveProjectSettings(settings, projection.thread.projectId, project).settings;
+      const adaptiveSettings =
+        resolvedProjectSettings?.adaptiveExecution ?? DEFAULT_ADAPTIVE_EXECUTION_SETTINGS;
+      const usageSaverSettings =
+        resolvedProjectSettings?.usageSaver ??
+        adaptiveSettings.usageSaver ??
+        DEFAULT_USAGE_SAVER_SETTINGS;
+      const capabilityInfo = yield* resolveValidatedCapabilitiesForTurn({
+        providerInstanceId: run.providerInstanceId,
+        modelSelection: run.modelSelection,
+        cwd: resolvedRuntimePolicy.cwd,
+        fallbackCapabilities: session.providerSession.capabilities,
+      });
+      const providerCapabilities = capabilityInfo.capabilities;
+      const knownModelWindow =
+        session.getModelContextWindow?.(run.modelSelection, resolvedRuntimePolicy.cwd) ??
+        capabilityInfo.effectiveContextWindowTokens;
+      const existingScratchpad = yield* readExistingTeamScratchpad(projection.thread.id);
+      const teamThreadId = existingScratchpad?.teamThreadId ?? projection.thread.id;
+      const scopeKey = String(teamThreadId);
+      const hasExistingScratchpadState =
+        (existingScratchpad?.entries?.length ?? 0) > 0 || (existingScratchpad?.totalBytes ?? 0) > 0;
+      const hasExistingChecklistState = (existingScratchpad?.checklist.length ?? 0) > 0;
+      const hasExistingAdaptiveState = existingScratchpad?.adaptiveDecision !== undefined;
+
+      for (const completedTurn of projection.providerTurns) {
+        if (completedTurn.status === "completed") {
+          yield* input.telemetryMonitor.recordProviderTurnUsage({
+            scopeKey,
+            isRoot: true,
+            turn: completedTurn,
+          });
+        }
+      }
+
+      const resolveTargetRoot = Effect.fn("ProviderTurnStartService.resolveTargetRoot")(function* (
+        taskText: string,
+      ) {
+        return resolveWorkspaceTargetRoot({
+          task: taskText,
+          worktreeRoot: projection.thread.worktreePath,
+          boundRoot: boundRunWorkspaceRoot(projection.runs) ?? undefined,
+          projectRoot: project?.workspaceRoot,
+          additionalRoots: resolvedProjectSettings?.additionalWorkspaceRoots,
+          homeRoot: yield* HostProcess.HomeDirectory,
+          allowHomeFallback: projectLookup.resolved,
+        });
+      });
+
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const liveTelemetry = mergeTelemetrySnapshots(
+        yield* input.telemetryMonitor.getSnapshot(scopeKey),
+        existingScratchpad?.telemetry,
+      );
+
+      if (input.isTurnOne) {
+        const effectiveRoles = normalizeAgentRoles(
+          projection.thread.agentRoles ??
+            resolvedProjectSettings?.agentRoles ??
+            DEFAULT_AGENT_ROLES,
+        );
+        const defaultOrchestratorPrompt = DEFAULT_AGENT_ROLES.find(
+          (role) => role.id === "orchestrator",
+        )?.prompt;
+        const configuredOrchestratorPrompt = effectiveRoles.find(
+          (role) => role.id === "orchestrator",
+        )?.prompt;
+        const teamRequest = initialAgentTeamRequest(providerMessage.text, {
+          hasLaunchAssignments: projection.thread.agentRoleAssignments?.orchestrator !== undefined,
+          customOrchestratorPrompt:
+            configuredOrchestratorPrompt !== defaultOrchestratorPrompt
+              ? configuredOrchestratorPrompt
+              : undefined,
+        });
+        const effectiveTurnOneSettings =
+          teamRequest !== undefined && adaptiveSettings.executionMode === "auto"
+            ? { ...adaptiveSettings, executionMode: "team" as const }
+            : adaptiveSettings;
+        const decision = evaluateAdaptiveExecution({
+          prompt: teamRequest ?? providerMessage.text,
+          settings: effectiveTurnOneSettings,
+          usageSaver: usageSaverSettings,
+          providerCapabilities,
+          runtimeMode: resolvedRuntimePolicy.runtimeMode,
+          maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
+          interactionMode: resolvedRuntimePolicy.interactionMode,
+          signalHints: {
+            hasExistingScratchpadState,
+            hasExistingChecklistState,
+            activeChecklistItemCount:
+              existingScratchpad?.checklist.filter((item) => item.status !== "completed").length ??
+              0,
+            scratchpadEntryCount: existingScratchpad?.entries?.length ?? 0,
+          },
+          telemetry: liveTelemetry,
+          decidedAt: nowIso,
+        });
+        const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
+        threadAdaptiveStates.set(scopeKey, { decision, lastTransitionTurnCount: 0 });
+        yield* input.telemetryMonitor.startScope(scopeKey, {
+          mode: decision.resolvedMode,
+          usageSaver: usageSaverSettings,
+        });
+        const byteBudget = resolveAdaptiveContextByteBudget({
+          resolvedMode: decision.resolvedMode,
+          activatedCapabilities: decision.activatedCapabilities,
+          usageSaver: usageSaverSettings,
+          ...(knownModelWindow != null ? { contextWindowTokens: knownModelWindow } : {}),
+        });
+        const isPureNative =
+          decision.resolvedMode === "native" && decision.activatedCapabilities.length === 0;
+
+        if (teamRequest !== undefined || decision.resolvedMode === "team") {
+          const root = yield* resolveTargetRoot(teamRequest ?? providerMessage.text);
+          const teamScope = yield* teamScratchpadScope(teamThreadId);
+          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+            adaptiveDecision: decision,
+            telemetry: yield* input.telemetryMonitor.getSnapshot(scopeKey),
+          }).pipe(Effect.catchCause(() => Effect.void));
+          const teamContext = yield* loadPreinjectedRootContext(rootContextLoader, {
+            root,
+            task: teamRequest ?? providerMessage.text,
+            role: "orchestrator",
+            teamScope,
+          });
+          if (teamContext !== undefined) {
+            const postLoadTelemetry = yield* input.telemetryMonitor.recordContextInjection({
+              scopeKey,
+              bytes: utf8ByteLength(teamContext),
+            });
+            yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+              telemetry: postLoadTelemetry,
+            }).pipe(Effect.catchCause(() => Effect.void));
+          }
+          return { decision, instructionOptions, teamContext, adaptiveContextNote: undefined };
+        }
+        if (!isPureNative) {
+          const root = yield* resolveTargetRoot(providerMessage.text);
+          const teamScope = yield* teamScratchpadScope(teamThreadId);
+          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+            adaptiveDecision: decision,
+            telemetry: yield* input.telemetryMonitor.getSnapshot(scopeKey),
+          }).pipe(Effect.catchCause(() => Effect.void));
+          const adaptiveContextNote = yield* loadSelectiveModeContext({
+            decision,
+            teamScope,
+            taskText: providerMessage.text,
+            root,
+            maxBytes: byteBudget,
+          });
+          if (adaptiveContextNote !== undefined) {
+            const updatedTelemetry = yield* input.telemetryMonitor.recordContextInjection({
+              scopeKey,
+              bytes: utf8ByteLength(adaptiveContextNote),
+            });
+            yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+              telemetry: updatedTelemetry,
+            }).pipe(Effect.catchCause(() => Effect.void));
+          }
+          return { decision, instructionOptions, teamContext: undefined, adaptiveContextNote };
+        }
+        if (hasExistingAdaptiveState || hasExistingScratchpadState || hasExistingChecklistState) {
+          const teamScope = yield* teamScratchpadScope(teamThreadId);
+          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+            adaptiveDecision: decision,
+            telemetry: yield* input.telemetryMonitor.getSnapshot(scopeKey),
+          }).pipe(Effect.catchCause(() => Effect.void));
+        }
+        return {
+          decision,
+          instructionOptions,
+          teamContext: undefined,
+          adaptiveContextNote: undefined,
+        };
+      }
+
+      return yield* evaluateFollowUpAdaptiveTransition({
+        projection,
+        run,
+        providerThread,
+        providerMessage,
+        firstUserMessage: input.firstUserMessage,
+        resolvedRuntimePolicy,
+        adaptiveSettings,
+        usageSaverSettings,
+        providerCapabilities,
+        knownModelWindow: knownModelWindow ?? undefined,
+        existingScratchpad,
+        teamThreadId,
+        scopeKey,
+        hasExistingScratchpadState,
+        hasExistingChecklistState,
+        hasExistingAdaptiveState,
+        liveTelemetry,
+        nowIso,
+        telemetryMonitor: input.telemetryMonitor,
+        resolveTargetRoot,
+      });
+    });
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -1027,78 +1880,48 @@ export const layer: Layer.Layer<
         attempts: projection.attempts,
       });
       let teamContext: string | undefined;
+      let adaptiveContextNote: string | undefined;
       const targetRun = resumeSource ?? run;
       const firstRun = projection.runs.reduce<OrchestrationV2Run | undefined>(
         (earliest, candidate) =>
           earliest === undefined || candidate.ordinal < earliest.ordinal ? candidate : earliest,
         undefined,
       );
+      const isSlashCommand = isSlashCommandPrompt(providerMessage.text);
+      const isPromptlessNativeResume = manualResume && unsentResumeMessage === undefined;
+      const isTurnOne =
+        firstUserMessage?.id === providerMessage.id &&
+        firstRun?.id === targetRun.id &&
+        projection.providerTurns.length === 0;
+      const telemetryMonitor = yield* resolveTelemetryMonitor;
       if (
         projection.thread.lineage.parentThreadId === null &&
         projection.thread.lineage.relationshipToParent !== "subagent" &&
         !goalCommand &&
         !isCompactionCommandMessage(providerMessage) &&
-        providerMessage.role === "user" &&
-        firstUserMessage?.id === providerMessage.id &&
-        firstRun?.id === targetRun.id &&
-        projection.providerTurns.length === 0
+        !isSlashCommand &&
+        !isPromptlessNativeResume &&
+        providerMessage.role === "user"
       ) {
-        const projectLookup = yield* projects.getById(projection.thread.projectId).pipe(
-          Effect.map((option) => ({
-            resolved: true as const,
-            project: Option.getOrUndefined(option),
-          })),
-          Effect.orElseSucceed(() => ({ resolved: false as const, project: undefined })),
-        );
-        const project = projectLookup.project;
-        const settings = yield* serverSettings.getSettings.pipe(
-          Effect.orElseSucceed(() => undefined),
-        );
-        const resolvedProjectSettings =
-          settings === undefined
-            ? undefined
-            : resolveProjectSettings(settings, projection.thread.projectId, project).settings;
-        const effectiveRoles = normalizeAgentRoles(
-          projection.thread.agentRoles ??
-            resolvedProjectSettings?.agentRoles ??
-            DEFAULT_AGENT_ROLES,
-        );
-        const defaultOrchestratorPrompt = DEFAULT_AGENT_ROLES.find(
-          (role) => role.id === "orchestrator",
-        )?.prompt;
-        const configuredOrchestratorPrompt = effectiveRoles.find(
-          (role) => role.id === "orchestrator",
-        )?.prompt;
-        const teamRequest = initialAgentTeamRequest(providerMessage.text, {
-          hasLaunchAssignments: projection.thread.agentRoleAssignments?.orchestrator !== undefined,
-          customOrchestratorPrompt:
-            configuredOrchestratorPrompt !== defaultOrchestratorPrompt
-              ? configuredOrchestratorPrompt
-              : undefined,
+        const adaptiveResult = yield* evaluateAdaptiveTurnContext({
+          projection,
+          run,
+          providerThread,
+          session,
+          providerMessage,
+          firstUserMessage,
+          resolvedRuntimePolicy,
+          isTurnOne,
+          telemetryMonitor,
         });
-        if (teamRequest !== undefined) {
-          const root = resolveWorkspaceTargetRoot({
-            task: teamRequest,
-            worktreeRoot: projection.thread.worktreePath,
-            boundRoot: boundRunWorkspaceRoot(projection.runs) ?? undefined,
-            projectRoot: project?.workspaceRoot,
-            additionalRoots: resolvedProjectSettings?.additionalWorkspaceRoots,
-            homeRoot: yield* HostProcess.HomeDirectory,
-            allowHomeFallback: projectLookup.resolved,
-          });
-          const teamScope = yield* teamScratchpadScope(projection.thread.id);
-          teamContext = yield* loadPreinjectedRootContext(rootContextLoader, {
-            root,
-            task: teamRequest,
-            role: "orchestrator",
-            teamScope,
-          });
-        }
+        teamContext = adaptiveResult.teamContext;
+        adaptiveContextNote = adaptiveResult.adaptiveContextNote;
       }
       const canInjectDelegatedWorktreeContext =
         providerMessage.role === "user" &&
         !goalCommand &&
         !isCompactionCommandMessage(providerMessage) &&
+        !isSlashCommand &&
         projection.thread.worktreePath !== null &&
         !hasPreinjectedWorkspaceContextTag(providerMessage.text) &&
         isDelegatedAppThread(projection.thread);
@@ -1120,9 +1943,19 @@ export const layer: Layer.Layer<
           task: contextTask,
           role: isLessonRole(normalizedDelegatedRole) ? normalizedDelegatedRole : undefined,
         }).pipe(Effect.catchCause(() => Effect.undefined));
-        return context !== undefined && hasPreinjectedWorkspaceContextTag(context)
-          ? `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`
-          : undefined;
+        if (context !== undefined && hasPreinjectedWorkspaceContextTag(context)) {
+          const rendered = `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`;
+          const parentScopeKey = String(
+            projection.thread.lineage.parentThreadId ?? projection.thread.id,
+          );
+          yield* telemetryMonitor.recordContextInjection({
+            scopeKey: parentScopeKey,
+            agentId: String(projection.thread.id),
+            bytes: utf8ByteLength(rendered),
+          });
+          return rendered;
+        }
+        return undefined;
       });
       if (
         teamContext === undefined &&
@@ -1133,7 +1966,7 @@ export const layer: Layer.Layer<
       }
       let compactionLedgerNote: string | undefined;
       const buildPromptNote = () =>
-        [restartNote, modelSwitchNote, teamContext, compactionLedgerNote]
+        [restartNote, modelSwitchNote, teamContext, adaptiveContextNote, compactionLedgerNote]
           .filter(Boolean)
           .join("\n\n");
       const tokenCap = yield* handoffTokenCapConfig.pipe(
@@ -2203,7 +3036,9 @@ export const layer: Layer.Layer<
           const basePromptNote = buildPromptNote();
           const effectivePromptNote =
             teamContext !== undefined && hasPreinjectedWorkspaceContextTag(inlineDeliveryContext)
-              ? [restartNote, modelSwitchNote, compactionLedgerNote].filter(Boolean).join("\n\n")
+              ? [restartNote, modelSwitchNote, adaptiveContextNote, compactionLedgerNote]
+                  .filter(Boolean)
+                  .join("\n\n")
               : basePromptNote;
           const hasPreinjectedInPrompt =
             hasPreinjectedWorkspaceContextTag(effectivePromptNote) ||

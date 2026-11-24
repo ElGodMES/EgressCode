@@ -16,14 +16,21 @@ import {
   makeThreadErrorSetter,
 } from "../ChatView.logic";
 import { isUsageLimitsCommand } from "@egresscode/shared/usageLimits";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import {
   AuthOrchestrationOperateScope,
+  DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
   DEFAULT_MODEL,
+  DEFAULT_USAGE_SAVER_SETTINGS,
+  globalIdleCompaction,
+  type AdaptiveExecutionSettings,
   type EnvironmentId,
+  type IdleCompactionMode,
   type ModelSelection,
   type PreviewAnnotationPayload,
   type ScopedThreadRef,
   type ThreadId,
+  type UsageSaverSettings,
   ProviderInteractionMode,
   RuntimeMode,
 } from "@egresscode/contracts";
@@ -129,12 +136,17 @@ import {
 import {
   AGENT_TEAM_SEND_BLOCK_MESSAGES,
   draftSendState,
+  type AdaptiveExecutionSettingsPatch,
   type MultipleModelTarget,
   readTeamSendOverride,
+  resolveAdaptiveExecutionSendPlan,
+  resolveAdaptiveTurnIdleCompaction,
+  resolveEffectiveAdaptiveExecutionSettings,
   resolveMultipleModelTargets,
   prepareTurnAttachments,
   resolveAgentTeamSend,
   restoreComposerDraft,
+  routeAdaptiveExecutionOverrideAtom,
   type TeamSendOverride,
   teamThreadSelectionsAtom,
   isAgentTeamThread,
@@ -189,6 +201,14 @@ interface ComposerSendInput {
   readonly activeProjectDefaultModelSelection: ModelSelection | null;
   readonly agentRoles: ReadonlyArray<AgentRole>;
   readonly agentRoleAssignments: AgentRoleAssignments;
+  readonly adaptiveExecutionSettings?: AdaptiveExecutionSettings | undefined;
+  readonly usageSaverSettings?: UsageSaverSettings | undefined;
+  readonly configuredIdleCompaction?: IdleCompactionMode | undefined;
+  readonly adaptiveExecutionOverridesByThreadKeyRef?: {
+    readonly current: Readonly<Record<string, AdaptiveExecutionSettingsPatch>>;
+  };
+  readonly hasExistingScratchpadState?: boolean | undefined;
+  readonly hasExistingChecklistState?: boolean | undefined;
   readonly teamSendOverridesByThreadKeyRef?: {
     readonly current: Readonly<Record<string, TeamSendOverride>>;
   };
@@ -297,6 +317,12 @@ export function useComposerSend(input: ComposerSendInput) {
     activeProjectDefaultModelSelection,
     agentRoles,
     agentRoleAssignments,
+    adaptiveExecutionSettings,
+    usageSaverSettings,
+    configuredIdleCompaction: configuredIdleCompactionInput,
+    adaptiveExecutionOverridesByThreadKeyRef,
+    hasExistingScratchpadState,
+    hasExistingChecklistState,
     teamSendOverridesByThreadKeyRef,
     updateTeamSendOverride,
     threadMessages,
@@ -589,17 +615,78 @@ export function useComposerSend(input: ComposerSendInput) {
       teamSendOverridesByThreadKeyRef?.current,
       routeThreadKey,
     );
-    const teamSendResolution = resolveAgentTeamSend({
-      overridesByRouteKey: teamSendOverridesByThreadKeyRef?.current,
-      routeKey: routeThreadKey,
+    const environmentServerSettings =
+      readEnvironmentPresentation(environmentId)?.serverConfig?.settings;
+    const resolvedProjectSettings = environmentServerSettings
+      ? resolveProjectSettings(
+          environmentServerSettings,
+          activeProject?.id ?? null,
+          activeProject ?? undefined,
+        )
+      : null;
+    const effectiveServerSettings = resolvedProjectSettings?.settings ?? environmentServerSettings;
+    const baseAdaptiveExecution =
+      adaptiveExecutionSettings ??
+      effectiveServerSettings?.adaptiveExecution ??
+      DEFAULT_ADAPTIVE_EXECUTION_SETTINGS;
+    const effectiveUsageSaver =
+      usageSaverSettings ??
+      (resolvedProjectSettings?.sources.usageSaver === "project"
+        ? effectiveServerSettings?.usageSaver
+        : resolvedProjectSettings?.sources.adaptiveExecution === "project"
+          ? baseAdaptiveExecution.usageSaver
+          : (effectiveServerSettings?.usageSaver ?? baseAdaptiveExecution.usageSaver)) ??
+      DEFAULT_USAGE_SAVER_SETTINGS;
+    // Read route-scoped execution override strictly by routeThreadKey to prevent cross-thread leakage.
+    const routeAdaptiveOverride =
+      adaptiveExecutionOverridesByThreadKeyRef?.current[routeThreadKey] ??
+      appAtomRegistry.get(routeAdaptiveExecutionOverrideAtom(routeThreadKey)) ??
+      null;
+    const effectiveAdaptiveSettings = resolveEffectiveAdaptiveExecutionSettings(
+      { ...baseAdaptiveExecution, usageSaver: effectiveUsageSaver },
+      routeAdaptiveOverride,
+    );
+    const effectiveConfiguredIdleCompaction =
+      configuredIdleCompactionInput ??
+      (effectiveServerSettings ? globalIdleCompaction(effectiveServerSettings) : undefined);
+    const adaptiveSendPlan = resolveAdaptiveExecutionSendPlan({
+      adaptiveSettings: {
+        ...baseAdaptiveExecution,
+        usageSaver: effectiveUsageSaver,
+      },
+      routeOverride: routeAdaptiveOverride,
+      configuredIdleCompaction: effectiveConfiguredIdleCompaction,
+      messageText: sendCtx.prompt,
       isExistingTeam,
+      hasExistingScratchpadState,
+      hasExistingChecklistState,
+      workspaceRootCount: 1 + (effectiveServerSettings?.additionalWorkspaceRoots.length ?? 0),
+      sendToTeam: routeTeamSendOverride.sendToTeam,
+      sendWithoutTeam: routeTeamSendOverride.sendWithoutTeam,
       multipleModelSelections: sendCtx.multipleModelSelections,
       roleAssignments: teamThread?.agentRoleAssignments ?? agentRoleAssignments,
       roles: teamThread?.agentRoles ?? agentRoles,
       providerInstanceEntries,
-      messageText: sendCtx.prompt,
       composerSelection: sendCtx.selectedModelSelection,
     });
+    const teamDisabledByPolicy =
+      effectiveAdaptiveSettings.capabilities.teamPolicy === "disabled" ||
+      (!routeTeamSendOverride.sendToTeam &&
+        (effectiveAdaptiveSettings.executionMode === "native" ||
+          effectiveAdaptiveSettings.executionMode === "augmented"));
+    const teamSendResolution = teamDisabledByPolicy
+      ? { kind: "none" as const }
+      : resolveAgentTeamSend({
+          overridesByRouteKey: teamSendOverridesByThreadKeyRef?.current,
+          routeKey: routeThreadKey,
+          isExistingTeam,
+          multipleModelSelections: sendCtx.multipleModelSelections,
+          roleAssignments: teamThread?.agentRoleAssignments ?? agentRoleAssignments,
+          roles: teamThread?.agentRoles ?? agentRoles,
+          providerInstanceEntries,
+          messageText: sendCtx.prompt,
+          composerSelection: sendCtx.selectedModelSelection,
+        });
     if (teamSendResolution.kind === "blocked") {
       toastManager.add(
         stackedThreadToast({
@@ -610,7 +697,11 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return;
     }
-    const agentTeamPlan = teamSendResolution.kind === "team" ? teamSendResolution.plan : null;
+    const agentTeamPlan = teamDisabledByPolicy
+      ? null
+      : teamSendResolution.kind === "team"
+        ? teamSendResolution.plan
+        : adaptiveSendPlan.teamPlan;
     const multipleModelSelections = agentTeamPlan ? null : sendCtx.multipleModelSelections;
     const approvalFeedbackTarget = pendingApprovalsRef.current.find(
       (approval) =>
@@ -1356,6 +1447,9 @@ export function useComposerSend(input: ComposerSendInput) {
     }
 
     if (failure === null && compactBeforeSend) {
+      const compactIdleCompaction = resolveAdaptiveTurnIdleCompaction(
+        adaptiveSendPlan.idleCompactionMode,
+      );
       const compactResult = await startThreadTurn({
         environmentId,
         input: {
@@ -1365,7 +1459,9 @@ export function useComposerSend(input: ComposerSendInput) {
             role: "user",
             text: "/compact",
             attachments: [],
-            idleCompaction: "onReturn",
+            ...(compactIdleCompaction !== undefined
+              ? { idleCompaction: compactIdleCompaction }
+              : {}),
           },
           modelSelection: selectedModelSelectionForSend,
           runtimeMode,

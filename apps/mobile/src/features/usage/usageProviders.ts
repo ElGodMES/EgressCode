@@ -12,11 +12,13 @@ export const PROVIDER_ORDER: readonly UsageProviderKind[] = [
   "pi",
   "muse",
   "devin",
+  "kiro",
+  "fx",
+  "acpRegistry",
 ];
 
 export function usageProviderKind(driver: string): UsageProviderKind | null {
   if (driver === "claudeAgent") return "claude";
-  if (driver === "acpRegistry") return "devin";
   return PROVIDER_ORDER.find((kind) => kind === driver) ?? null;
 }
 
@@ -30,6 +32,9 @@ export const PROVIDER_LABEL: Record<UsageProviderKind, string> = {
   pi: "Pi",
   muse: "Muse Code",
   devin: "Devin",
+  kiro: "Kiro",
+  fx: "fx",
+  acpRegistry: "ACP Registry",
 };
 
 export function useProviderColors(): Record<UsageProviderKind, string> {

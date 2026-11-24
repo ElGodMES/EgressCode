@@ -15,21 +15,37 @@ import { threadFamilyRead, type ThreadFamilyRead } from "@egresscode/client-runt
 import { deriveThreadTitleSeed } from "@egresscode/client-runtime/operations";
 import { managedRuntimeModeDenial } from "@egresscode/client-runtime/contract-labels";
 import {
+  AGENT_TEAM_SEND_BLOCK_MESSAGES,
+  isAgentTeamThread,
+  resolveAdaptiveExecutionSendPlan,
+  resolveAdaptiveTurnIdleCompaction,
+  resolveAgentTeamSend,
+  toTeamSendProviderEntry,
+} from "@egresscode/client-runtime/team-send-plan";
+import {
   AuthOrchestrationOperateScope,
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
   MessageId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  resolveIdleCompaction,
   type EnvironmentId,
+  type ModelSelection,
+  type OrchestrationV2IdleCompaction,
+  type OrchestrationV2ThreadProjection,
+  type ProjectId,
+  type ServerConfig,
 } from "@egresscode/contracts";
 import { buildTemporaryWorktreeBranchName } from "@egresscode/shared/git";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Latch from "effect/Latch";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg } from "gt-react-native";
@@ -82,7 +98,12 @@ import {
   type ThreadOutboxCommandStage,
   type ThreadOutboxFailureAction,
 } from "./thread-outbox-model";
-import { environmentThreadShells, threadEnvironment, threadFamilies } from "./threads";
+import {
+  environmentThreadDetails,
+  environmentThreadShells,
+  threadEnvironment,
+  threadFamilies,
+} from "./threads";
 import {
   appendComposerDraftAttachments,
   composerDraftsAtom,
@@ -106,6 +127,128 @@ import { clearThreadComposerError, setThreadComposerError } from "./thread-compo
 import { workspaceConnections } from "./workspace";
 
 const threadOutboxDebug = createDebugLogger("thread-outbox");
+
+const SLASH_CONTROL_COMMAND_REGEX = /^\/(?:compact|clear)(?:\s|$)/iu;
+
+type OutboxTurnDispatchResolution =
+  | {
+      readonly kind: "ready";
+      readonly modelSelection: ModelSelection;
+      readonly messageText: string;
+      readonly turnIdleCompaction: OrchestrationV2IdleCompaction | undefined;
+    }
+  | {
+      readonly kind: "blocked";
+      readonly reasonMessage: string;
+    };
+
+function readLoadedThreadProjection(
+  environmentId: EnvironmentId,
+  threadId: QueuedThreadMessage["threadId"],
+): OrchestrationV2ThreadProjection | null {
+  const stateAtom = environmentThreadDetails?.stateAtom;
+  if (typeof stateAtom !== "function") return null;
+  const detailState = appAtomRegistry.get(stateAtom({ environmentId, threadId }));
+  if (!detailState || !Option.isOption(detailState.data)) {
+    return null;
+  }
+  return Option.getOrNull(detailState.data);
+}
+
+/**
+ * Resolves adaptive execution, Orchestrator Team delegation, and Usage Saver idle compaction
+ * for Mobile outbox turns with Web parity while respecting explicit server/project overrides.
+ */
+export function resolveOutboxTurnDispatchPlan(input: {
+  readonly serverConfig: ServerConfig;
+  readonly projectId: ProjectId | null;
+  readonly threadProjection: OrchestrationV2ThreadProjection | null;
+  readonly composerSelection: ModelSelection;
+  readonly messageText: string;
+}): OutboxTurnDispatchResolution {
+  const { serverConfig, projectId, threadProjection, composerSelection, messageText } = input;
+  const resolvedProjectSettings = serverConfig.settings
+    ? resolveProjectSettings(serverConfig.settings, projectId).settings
+    : null;
+  const providerInstanceEntries = serverConfig.providers.map((provider) =>
+    toTeamSendProviderEntry(provider),
+  );
+  const configuredIdleCompaction = resolvedProjectSettings
+    ? resolveIdleCompaction(resolvedProjectSettings, composerSelection.instanceId)
+    : undefined;
+  const roleAssignments =
+    threadProjection?.thread.agentRoleAssignments ?? resolvedProjectSettings?.agentRoleAssignments;
+  const roles = threadProjection?.thread.agentRoles ?? resolvedProjectSettings?.agentRoles;
+  const isExistingTeam =
+    threadProjection !== null &&
+    (threadProjection.thread.agentRoles != null ||
+      threadProjection.thread.agentRoleAssignments != null ||
+      isAgentTeamThread(threadProjection.messages));
+  const adaptiveSettings = resolvedProjectSettings
+    ? {
+        ...resolvedProjectSettings.adaptiveExecution,
+        usageSaver: resolvedProjectSettings.usageSaver,
+      }
+    : undefined;
+
+  const adaptivePlan = resolveAdaptiveExecutionSendPlan({
+    adaptiveSettings,
+    configuredIdleCompaction,
+    messageText,
+    isExistingTeam,
+    multipleModelSelections: null,
+    roleAssignments,
+    roles,
+    providerInstanceEntries,
+    composerSelection,
+  });
+  const turnIdleCompaction = resolveAdaptiveTurnIdleCompaction(adaptivePlan.idleCompactionMode);
+
+  if (SLASH_CONTROL_COMMAND_REGEX.test(messageText.trim())) {
+    return {
+      kind: "ready",
+      modelSelection: composerSelection,
+      messageText,
+      turnIdleCompaction,
+    };
+  }
+
+  const explicitTeamRequested =
+    adaptivePlan.requestedMode === "team" && adaptivePlan.resolvedMode === "team";
+  const teamResolution = resolveAgentTeamSend({
+    sendToTeam: explicitTeamRequested,
+    sendWithoutTeam: adaptivePlan.requestedMode === "native",
+    isExistingTeam,
+    multipleModelSelections: null,
+    roleAssignments,
+    roles,
+    providerInstanceEntries,
+    messageText,
+    composerSelection,
+  });
+  if (teamResolution.kind === "blocked") {
+    return {
+      kind: "blocked",
+      reasonMessage: AGENT_TEAM_SEND_BLOCK_MESSAGES[teamResolution.reason],
+    };
+  }
+
+  const activeTeamPlan =
+    adaptivePlan.teamPlan ?? (teamResolution.kind === "team" ? teamResolution.plan : null);
+  const effectiveModelSelection = activeTeamPlan?.selection ?? composerSelection;
+  const effectiveMessageText = activeTeamPlan
+    ? messageText.length > 0
+      ? `${activeTeamPlan.leadPrompt}\n\n${messageText}`
+      : activeTeamPlan.leadPrompt
+    : messageText;
+
+  return {
+    kind: "ready",
+    modelSelection: effectiveModelSelection,
+    messageText: effectiveMessageText,
+    turnIdleCompaction,
+  };
+}
 
 function isRpcClientDecodeDefect(error: unknown): boolean {
   if (
@@ -953,7 +1096,42 @@ export function createThreadOutboxDelivery(): {
       settings,
       currentConfig.providers,
     );
-    if (queuedMessage.compactBeforeSend === true) {
+    const serializedMessage = serializeComposerMessageForServer(
+      queuedMessage.text,
+      uploadedComposerContext(
+        queuedMessage.context,
+        queuedMessage.attachments,
+        prepared.attachments,
+      ),
+    );
+    const dispatchPlan = resolveOutboxTurnDispatchPlan({
+      serverConfig: currentConfig,
+      projectId: thread.projectId,
+      threadProjection: readLoadedThreadProjection(
+        queuedMessage.environmentId,
+        queuedMessage.threadId,
+      ),
+      composerSelection: sendSettings.modelSelection,
+      messageText: serializedMessage.text,
+    });
+    if (dispatchPlan.kind === "blocked") {
+      return yield* restoreQueuedMessage(persistedMessage, dispatchPlan.reasonMessage);
+    }
+    if (
+      dispatchPlan.modelSelection !== sendSettings.modelSelection &&
+      isModelSelectionUnavailable(currentConfig, dispatchPlan.modelSelection, thread.projectId)
+    ) {
+      const { title, detail } = describeUnavailableModelSelection(
+        currentConfig,
+        dispatchPlan.modelSelection,
+        thread.projectId,
+      );
+      return yield* restoreQueuedMessage(persistedMessage, `${title}. ${detail}`);
+    }
+    if (
+      queuedMessage.compactBeforeSend === true &&
+      dispatchPlan.turnIdleCompaction !== undefined
+    ) {
       if (!hasAccess()) return;
       // Queued, since steering a running turn with a compaction is rejected.
       const compactionResult = yield* deliveryCommand(threadEnvironment.startTurn, {
@@ -967,9 +1145,9 @@ export function createThreadOutboxDelivery(): {
             role: "user",
             text: "/compact",
             attachments: [],
-            idleCompaction: "onReturn",
+            idleCompaction: dispatchPlan.turnIdleCompaction,
           },
-          modelSelection: sendSettings.modelSelection,
+          modelSelection: dispatchPlan.modelSelection,
           runtimeMode: sendSettings.runtimeMode,
           interactionMode: sendSettings.interactionMode,
           createdAt: queuedMessage.createdAt,
@@ -995,17 +1173,11 @@ export function createThreadOutboxDelivery(): {
         message: {
           messageId: queuedMessage.messageId,
           role: "user",
-          ...serializeComposerMessageForServer(
-            queuedMessage.text,
-            uploadedComposerContext(
-              queuedMessage.context,
-              queuedMessage.attachments,
-              prepared.attachments,
-            ),
-          ),
+          ...serializedMessage,
+          text: dispatchPlan.messageText,
           attachments: prepared.attachments,
         },
-        modelSelection: sendSettings.modelSelection,
+        modelSelection: dispatchPlan.modelSelection,
         titleSeed: deriveThreadTitleSeed(
           { text: queuedMessage.text, attachments: queuedMessage.attachments },
           m,
@@ -1120,6 +1292,35 @@ export function createThreadOutboxDelivery(): {
       settings,
       currentConfig.providers,
     );
+    const serializedCreationMessage = serializeComposerMessageForServer(
+      queuedMessage.text.trim(),
+      uploadedComposerContext(
+        queuedMessage.context,
+        queuedMessage.attachments,
+        prepared.attachments,
+      ),
+    );
+    const dispatchPlan = resolveOutboxTurnDispatchPlan({
+      serverConfig: currentConfig,
+      projectId: creation.projectId,
+      threadProjection: null,
+      composerSelection: sendSettings.modelSelection,
+      messageText: serializedCreationMessage.text,
+    });
+    if (dispatchPlan.kind === "blocked") {
+      return yield* restoreQueuedMessage(persistedMessage, dispatchPlan.reasonMessage);
+    }
+    if (
+      dispatchPlan.modelSelection !== sendSettings.modelSelection &&
+      isModelSelectionUnavailable(currentConfig, dispatchPlan.modelSelection, creation.projectId)
+    ) {
+      const { title, detail } = describeUnavailableModelSelection(
+        currentConfig,
+        dispatchPlan.modelSelection,
+        creation.projectId,
+      );
+      return yield* restoreQueuedMessage(persistedMessage, `${title}. ${detail}`);
+    }
     if (!hasAccess()) return;
     let workspace = creation;
     const launched = launchedCreations.get(persistedMessage.messageId);
@@ -1173,16 +1374,10 @@ export function createThreadOutboxDelivery(): {
         messageId: queuedMessage.messageId,
         createdAt: queuedMessage.createdAt,
         titleText: queuedMessage.text,
-        ...serializeComposerMessageForServer(
-          queuedMessage.text.trim(),
-          uploadedComposerContext(
-            queuedMessage.context,
-            queuedMessage.attachments,
-            prepared.attachments,
-          ),
-        ),
+        ...serializedCreationMessage,
+        text: dispatchPlan.messageText,
         uploadedAttachments: prepared.attachments,
-        modelSelection: sendSettings.modelSelection,
+        modelSelection: dispatchPlan.modelSelection,
         runtimeMode: sendSettings.runtimeMode,
         interactionMode: sendSettings.interactionMode,
         workspaceMode: workspace.workspaceMode,

@@ -15,11 +15,137 @@ import {
   type RunId,
   type SubagentTokenBudget,
   type ThreadId,
+  type UsageSaverSettings,
 } from "@egresscode/contracts";
+import { resolveUsageSaverProfile } from "@egresscode/provider-core/adaptiveRouter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import { delegatedTaskRuns } from "./RestartBackgroundNote.ts";
+
+export interface EffectiveSubagentBudget {
+  readonly tokenBudget: SubagentTokenBudget | undefined;
+  readonly durationLimitMs: number | undefined;
+  readonly source: "explicit" | "usage_saver" | "none";
+  readonly preserveVerificationQuality: boolean;
+}
+
+export interface ResolveEffectiveSubagentBudgetInput {
+  readonly explicitBudget?: SubagentTokenBudget;
+  readonly usageSaver?: UsageSaverSettings;
+  readonly isVerificationRole?: boolean;
+}
+
+export interface SubagentDurationBudgetExceeded {
+  readonly parentThreadId: ThreadId;
+  readonly childThreadId: ThreadId;
+  readonly taskId: NodeId;
+  readonly elapsedDurationMs: number;
+  readonly durationLimitMs: number;
+}
+
+function deriveUsageSaverTokenAndDurationBudget(usageSaver: UsageSaverSettings): {
+  readonly tokenBudget: SubagentTokenBudget | undefined;
+  readonly durationLimitMs: number | undefined;
+} {
+  switch (usageSaver.mode) {
+    case "efficiency-first":
+      return {
+        tokenBudget: { soft: 24_000, hard: 40_000 },
+        durationLimitMs: 120_000,
+      };
+    case "balanced":
+      return {
+        tokenBudget: { soft: 64_000, hard: 100_000 },
+        durationLimitMs: 300_000,
+      };
+    case "quality-first":
+      return {
+        tokenBudget: { soft: 120_000, hard: 180_000 },
+        durationLimitMs: 600_000,
+      };
+    case "maximum-verification":
+      return {
+        tokenBudget: { soft: 200_000, hard: 300_000 },
+        durationLimitMs: 900_000,
+      };
+    case "custom": {
+      const custom = usageSaver.customBudget;
+      const derivedHard =
+        custom?.maxTotalTokens ??
+        (custom?.maxInputTokens !== undefined || custom?.maxOutputTokens !== undefined
+          ? (custom.maxInputTokens ?? 0) + (custom.maxOutputTokens ?? 0)
+          : undefined);
+      let tokenBudget: SubagentTokenBudget | undefined;
+      if (derivedHard !== undefined && Number.isFinite(derivedHard) && derivedHard >= 1) {
+        const hard = Math.floor(derivedHard);
+        tokenBudget =
+          hard >= 2 ? { soft: Math.max(1, Math.floor(hard * 0.8)), hard } : { hard };
+      }
+      return {
+        tokenBudget,
+        durationLimitMs: custom?.maxDurationMs,
+      };
+    }
+  }
+}
+
+/**
+ * Resolves the effective subagent token and duration budget. Explicit `tokenBudget` always wins;
+ * when omitted, Usage Saver presets derive sensible soft/hard ceilings while never hard-blocking
+ * verification roles when `preserveVerificationQuality` is enabled.
+ */
+export function resolveEffectiveSubagentBudget(
+  input: ResolveEffectiveSubagentBudgetInput,
+): EffectiveSubagentBudget {
+  const profile =
+    input.usageSaver !== undefined ? resolveUsageSaverProfile(input.usageSaver) : undefined;
+  const preserveVerificationQuality = profile?.preserveVerificationQuality ?? true;
+  const derived =
+    input.usageSaver !== undefined
+      ? deriveUsageSaverTokenAndDurationBudget(input.usageSaver)
+      : undefined;
+  const exemptHardForVerification =
+    input.isVerificationRole === true && preserveVerificationQuality;
+
+  if (input.explicitBudget !== undefined) {
+    return {
+      tokenBudget: input.explicitBudget,
+      durationLimitMs: exemptHardForVerification ? undefined : derived?.durationLimitMs,
+      source: "explicit",
+      preserveVerificationQuality,
+    };
+  }
+
+  if (derived === undefined) {
+    return {
+      tokenBudget: undefined,
+      durationLimitMs: undefined,
+      source: "none",
+      preserveVerificationQuality,
+    };
+  }
+
+  const effectiveTokenBudget =
+    derived.tokenBudget === undefined
+      ? undefined
+      : exemptHardForVerification
+        ? derived.tokenBudget.soft !== undefined
+          ? { soft: derived.tokenBudget.soft }
+          : undefined
+        : derived.tokenBudget;
+  const effectiveDurationLimitMs = exemptHardForVerification ? undefined : derived.durationLimitMs;
+
+  return {
+    tokenBudget: effectiveTokenBudget,
+    durationLimitMs: effectiveDurationLimitMs,
+    source:
+      effectiveTokenBudget !== undefined || effectiveDurationLimitMs !== undefined
+        ? "usage_saver"
+        : "none",
+    preserveVerificationQuality,
+  };
+}
 
 export const INITIAL_SUBAGENT_TOKEN_BUDGET_STATE: OrchestrationV2SubagentTokenBudgetState = {
   usedTokens: 0,
@@ -33,25 +159,63 @@ type ResumeSourceBudget = Pick<OrchestrationV2Subagent, "tokenBudget" | "tokenBu
   readonly resumedFromTaskId?: NodeId | undefined;
 };
 
+export interface CarriedSubagentTokensOptions {
+  readonly usageSaver?: UsageSaverSettings;
+  readonly sourceUsageSaver?: UsageSaverSettings;
+  readonly isVerificationRole?: boolean;
+}
+
 /**
  * Resuming with an identical `{ soft, hard }` ceiling carries prior `usedTokens` (including
- * explicit overrides with the same ceiling); starting from zero requires a different ceiling.
+ * explicit overrides or Usage Saver presets with the same ceiling); starting from zero requires
+ * a different ceiling.
  */
 export function carriedSubagentTokens(
   budget: SubagentTokenBudget | undefined,
   source: ResumeSourceBudget | undefined,
+  options?: CarriedSubagentTokensOptions,
 ): number {
-  if (budget === undefined || source?.tokenBudget === undefined) return 0;
-  if (source.tokenBudgetState === undefined) return 0;
-  if (budget.soft !== source.tokenBudget.soft || budget.hard !== source.tokenBudget.hard) return 0;
+  const effectiveBudget =
+    options?.usageSaver !== undefined
+      ? resolveEffectiveSubagentBudget({
+          ...(budget !== undefined ? { explicitBudget: budget } : {}),
+          usageSaver: options.usageSaver,
+          ...(options.isVerificationRole !== undefined
+            ? { isVerificationRole: options.isVerificationRole }
+            : {}),
+        }).tokenBudget
+      : budget;
+  const sourceUsageSaver = options?.sourceUsageSaver ?? options?.usageSaver;
+  const effectiveSourceBudget =
+    source === undefined
+      ? undefined
+      : source.tokenBudget !== undefined
+        ? source.tokenBudget
+        : sourceUsageSaver !== undefined
+          ? resolveEffectiveSubagentBudget({
+              usageSaver: sourceUsageSaver,
+              ...(options?.isVerificationRole !== undefined
+                ? { isVerificationRole: options.isVerificationRole }
+                : {}),
+            }).tokenBudget
+          : undefined;
+  if (effectiveBudget === undefined || effectiveSourceBudget === undefined) return 0;
+  if (source?.tokenBudgetState === undefined) return 0;
+  if (
+    effectiveBudget.soft !== effectiveSourceBudget.soft ||
+    effectiveBudget.hard !== effectiveSourceBudget.hard
+  ) {
+    return 0;
+  }
   return source.tokenBudgetState.usedTokens;
 }
 
 export function initialSubagentTokenBudgetState(
-  budget: SubagentTokenBudget,
+  budget: SubagentTokenBudget | undefined,
   source: ResumeSourceBudget | undefined,
+  options?: CarriedSubagentTokensOptions,
 ): OrchestrationV2SubagentTokenBudgetState {
-  const carried = carriedSubagentTokens(budget, source);
+  const carried = carriedSubagentTokens(budget, source, options);
   if (carried === 0) return INITIAL_SUBAGENT_TOKEN_BUDGET_STATE;
   return {
     usedTokens: carried,
@@ -82,6 +246,7 @@ export interface SubagentTokenBudgetEvaluation {
   readonly stateChanged: boolean;
   readonly shouldEmitSoftWarning: boolean;
   readonly shouldTriggerHardLimit: boolean;
+  readonly durationExceeded: boolean;
 }
 
 export interface SubagentTokenBudgetSoftWarning {
@@ -290,11 +455,18 @@ export function evaluateSubagentTokenBudget(input: {
   readonly previousState: OrchestrationV2SubagentTokenBudgetState | undefined;
   readonly usedTokens: number;
   readonly isActive: boolean;
+  readonly elapsedDurationMs?: number;
+  readonly durationLimitMs?: number;
 }): SubagentTokenBudgetEvaluation {
   const prev = input.previousState ?? INITIAL_SUBAGENT_TOKEN_BUDGET_STATE;
   const nextUsedTokens = Math.max(prev.usedTokens, Math.max(0, Math.floor(input.usedTokens)));
   const softExceeded = input.budget.soft !== undefined && nextUsedTokens >= input.budget.soft;
-  const hardExceeded = input.budget.hard !== undefined && nextUsedTokens >= input.budget.hard;
+  const tokenHardExceeded = input.budget.hard !== undefined && nextUsedTokens >= input.budget.hard;
+  const durationExceeded =
+    input.durationLimitMs !== undefined &&
+    input.elapsedDurationMs !== undefined &&
+    input.elapsedDurationMs >= input.durationLimitMs;
+  const hardExceeded = tokenHardExceeded || durationExceeded;
   const shouldEmitSoftWarning =
     softExceeded && !prev.softWarningIssued && !hardExceeded && input.isActive;
   const shouldTriggerHardLimit = hardExceeded && !prev.hardLimitTriggered && input.isActive;
@@ -313,6 +485,7 @@ export function evaluateSubagentTokenBudget(input: {
     stateChanged,
     shouldEmitSoftWarning,
     shouldTriggerHardLimit,
+    durationExceeded,
   };
 }
 
@@ -340,6 +513,9 @@ export interface SubagentTokenBudgetGuardDeps<
     parentThreadId: ThreadId,
     taskId: NodeId,
   ) => Effect.Effect<ResumeSourceBudget | undefined, E2>;
+  readonly resolveUsageSaverSettings?: (
+    parentThreadId: ThreadId,
+  ) => Effect.Effect<UsageSaverSettings | undefined, E2>;
   readonly writeSubagentUpdated: (
     parentThreadId: ThreadId,
     updatedTask: OrchestrationV2Subagent,
@@ -348,6 +524,7 @@ export interface SubagentTokenBudgetGuardDeps<
   readonly interruptChild: (input: SubagentTokenBudgetHardInterrupt) => Effect.Effect<void, E4>;
   readonly onSoftWarning?: (event: SubagentTokenBudgetSoftWarning) => Effect.Effect<void, E4>;
   readonly onHardLimit?: (event: SubagentTokenBudgetHardInterrupt) => Effect.Effect<void>;
+  readonly onDurationLimit?: (event: SubagentDurationBudgetExceeded) => Effect.Effect<void, E4>;
 }
 
 export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
@@ -372,22 +549,36 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
           parentThreadId,
           Effect.gen(function* () {
             const parentSubagents = yield* deps.loadParentSubagents(parentThreadId, childThreadId);
-            const budgetedTasks = parentSubagents.filter(
-              (task) =>
-                task.origin === "app_owned" &&
-                task.childThreadId === childThreadId &&
-                task.tokenBudget !== undefined,
-            );
+            const usageSaver =
+              deps.resolveUsageSaverSettings === undefined
+                ? undefined
+                : yield* deps.resolveUsageSaverSettings(parentThreadId);
+            const effectiveBudgetByTaskId = new Map<NodeId, EffectiveSubagentBudget>();
+            const budgetedTasks: Array<OrchestrationV2Subagent> = [];
+            for (const task of parentSubagents) {
+              if (task.origin !== "app_owned" || task.childThreadId !== childThreadId) continue;
+              const effective = resolveEffectiveSubagentBudget({
+                ...(task.tokenBudget !== undefined ? { explicitBudget: task.tokenBudget } : {}),
+                ...(usageSaver !== undefined ? { usageSaver } : {}),
+              });
+              if (effective.tokenBudget === undefined && effective.durationLimitMs === undefined) {
+                continue;
+              }
+              effectiveBudgetByTaskId.set(task.id, effective);
+              budgetedTasks.push(task);
+            }
             if (budgetedTasks.length === 0)
               return {
                 softWarnings: [] as ReadonlyArray<SubagentTokenBudgetSoftWarning>,
                 interrupts: [] as ReadonlyArray<SubagentTokenBudgetHardInterrupt>,
+                durationEvents: [] as ReadonlyArray<SubagentDurationBudgetExceeded>,
               };
 
             const childRecords = yield* deps.loadChildTokenRecords(childThreadId);
             const now = yield* DateTime.now;
             const softWarnings: Array<SubagentTokenBudgetSoftWarning> = [];
             const interrupts: Array<SubagentTokenBudgetHardInterrupt> = [];
+            const durationEvents: Array<SubagentDurationBudgetExceeded> = [];
             const turnIsActive = turn.status === "running" || turn.status === "pending";
 
             const canonicalTask = selectCanonicalBudgetedTaskForChild(
@@ -398,14 +589,19 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
             const tasksToEvaluate = canonicalTask === undefined ? [] : [canonicalTask];
 
             for (const task of tasksToEvaluate) {
-              const budget = task.tokenBudget;
-              if (budget === undefined) continue;
+              const effective = effectiveBudgetByTaskId.get(task.id);
+              if (effective === undefined) continue;
+              const budget: SubagentTokenBudget = effective.tokenBudget ?? {};
               const key = `${parentThreadId}:${task.id}`;
               const source =
                 task.resumedFromTaskId === undefined || deps.loadResumeSourceTask === undefined
                   ? undefined
                   : yield* deps.loadResumeSourceTask(parentThreadId, task.resumedFromTaskId);
-              const carried = carriedSubagentTokens(budget, source);
+              const carried = carriedSubagentTokens(
+                task.tokenBudget,
+                source,
+                usageSaver !== undefined ? { usageSaver } : undefined,
+              );
               const collectedTask = collectSubagentTaskTurnTokens(childRecords, task.id, turn);
               const taskTokens = sumTurnTokenMap(collectedTask.tokensByTurnId);
               const sourceSharesChildThread =
@@ -447,11 +643,19 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
               }
               const isActive =
                 isOrchestrationV2WorkActive(task.status) && !hardInterruptInFlight.has(key);
+              const elapsedDurationMs =
+                task.startedAt === null
+                  ? undefined
+                  : Math.max(0, DateTime.toEpochMillis(now) - DateTime.toEpochMillis(task.startedAt));
               const evaluation = evaluateSubagentTokenBudget({
                 budget,
                 previousState: task.tokenBudgetState,
                 usedTokens,
                 isActive,
+                ...(elapsedDurationMs !== undefined ? { elapsedDurationMs } : {}),
+                ...(effective.durationLimitMs !== undefined
+                  ? { durationLimitMs: effective.durationLimitMs }
+                  : {}),
               });
 
               if (evaluation.stateChanged) {
@@ -484,22 +688,44 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
                 });
               }
 
-              if (evaluation.shouldTriggerHardLimit && budget.hard !== undefined) {
+              if (
+                evaluation.shouldTriggerHardLimit &&
+                (budget.hard !== undefined || effective.durationLimitMs !== undefined)
+              ) {
+                const tokenHardExceeded =
+                  budget.hard !== undefined && evaluation.nextState.usedTokens >= budget.hard;
                 hardInterruptInFlight.add(key);
                 acquiredKeys.push(key);
+                if (
+                  evaluation.durationExceeded &&
+                  effective.durationLimitMs !== undefined &&
+                  elapsedDurationMs !== undefined
+                ) {
+                  durationEvents.push({
+                    parentThreadId,
+                    childThreadId,
+                    taskId: task.id,
+                    elapsedDurationMs,
+                    durationLimitMs: effective.durationLimitMs,
+                  });
+                }
                 interrupts.push({
                   commandId: subagentTokenBudgetHardCommandId(parentThreadId, task.id),
                   parentThreadId,
                   childThreadId,
                   taskId: task.id,
                   usedTokens: evaluation.nextState.usedTokens,
-                  hardLimit: budget.hard,
-                  reason: `Subagent token budget hard limit exceeded (${evaluation.nextState.usedTokens} >= ${budget.hard} tokens).`,
+                  hardLimit: tokenHardExceeded
+                    ? budget.hard!
+                    : (budget.hard ?? effective.durationLimitMs!),
+                  reason: tokenHardExceeded
+                    ? `Subagent token budget hard limit exceeded (${evaluation.nextState.usedTokens} >= ${budget.hard} tokens).`
+                    : `Subagent duration budget hard limit exceeded (${elapsedDurationMs}ms >= ${effective.durationLimitMs}ms).`,
                 });
               }
             }
 
-            return { softWarnings, interrupts };
+            return { softWarnings, interrupts, durationEvents };
           }),
         );
 
@@ -517,6 +743,25 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
                   parentThreadId: warningEvent.parentThreadId,
                   childThreadId: warningEvent.childThreadId,
                   taskId: warningEvent.taskId,
+                  cause,
+                }),
+              ),
+            );
+          }
+        }
+
+        for (const durationEvent of pending.durationEvents) {
+          yield* Effect.logWarning(
+            "orchestration-v2.subagent.duration-budget.exceeded",
+            durationEvent,
+          );
+          if (deps.onDurationLimit !== undefined) {
+            yield* deps.onDurationLimit(durationEvent).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("orchestration-v2.subagent.duration-budget.hook-failed", {
+                  parentThreadId: durationEvent.parentThreadId,
+                  childThreadId: durationEvent.childThreadId,
+                  taskId: durationEvent.taskId,
                   cause,
                 }),
               ),

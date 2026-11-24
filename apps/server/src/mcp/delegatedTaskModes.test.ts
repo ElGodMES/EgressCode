@@ -1,13 +1,40 @@
-import { DEFAULT_AGENT_ROLES, NodeId, ProviderInstanceId } from "@egresscode/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  DEFAULT_AGENT_ROLES,
+  NodeId,
+  ProviderInstanceId,
+  SPECIALIST_AGENT_ROLE_IDS,
+  ThreadId,
+} from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import { describe, expect, it } from "@effect/vitest";
 
+import * as ServerConfig from "../config.ts";
+import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
 import { recoveryRole } from "../orchestration-v2/subagentUsageLimitFallback.ts";
+import {
+  mutateTeamChecklist,
+  mutateTeamScratchpad,
+  recordTeamCompletionReceipt,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
+import {
+  createDelegatedRootContextLoader,
+  loadPreinjectedRootContext,
+} from "./delegatedRootContext.ts";
 import {
   delegatedRoleFromPrompt,
   filterReadOnlyDelegatedReceiptFiles,
+  findDelegatedRole,
+  isIndependentReviewerRole,
   isLeafInspectorPrompt,
   isPlannerPrompt,
+  isReadOnlyDelegatedRole,
+  isReviewRoundRole,
+  isVerificationRole,
   leafInspectorDelegationModes,
   leafInspectorDelegationRefused,
   leafInspectorTaskPrompt,
@@ -16,13 +43,16 @@ import {
   PREINJECTED_STANDING_CHILD_PREAMBLE,
   PLANNER_PROMPT_MARKER,
   plannerDelegationModes,
+  readOnlySpecialistDelegationModes,
   reconcilePreinjectedStandingPreamble,
   resolveInteractionMode,
   resolveRuntimeMode,
+  resolveSpecialistRoleId,
   reviewerDelegationModes,
   STANDING_CHILD_PREAMBLE,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
+import * as WorkspaceRunState from "./WorkspaceRunState.ts";
 
 it("puts sibling handoffs between workspace context and the task for each role", () => {
   const workspace =
@@ -539,10 +569,11 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
       "`ec_diff` (paths, cursor: string), `ec_verify`/`ec_verify_diff`",
       "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]",
       "`ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true",
-      '`ec_scratchpad` ("read"/"append")',
+      '- `ec_scratchpad` ("read" only).',
     ]) {
       expect(prompt).toContain(snippet);
     }
+    expect(prompt).not.toContain('`ec_scratchpad` ("read"/"append")');
     expect(prompt).not.toContain("`ec_ws_replace`");
     expect(prompt).not.toContain("`eccode.ec_ws_replace`");
   }
@@ -703,3 +734,376 @@ describe("filterReadOnlyDelegatedReceiptFiles", () => {
     }
   });
 });
+
+describe("specialist agent roles and read-only guardrails", () => {
+  it("resolves all 9 SPECIALIST_AGENT_ROLE_IDS explicitly and via header-anchored prompts without prose false positives", () => {
+    for (const roleId of SPECIALIST_AGENT_ROLE_IDS) {
+      expect(resolveSpecialistRoleId(roleId)).toBe(roleId);
+      expect(findDelegatedRole(DEFAULT_AGENT_ROLES, roleId)).toBeDefined();
+      expect(resolveSpecialistRoleId(undefined, `[${roleId}] Execute assigned work.`)).toBe(roleId);
+      expect(resolveSpecialistRoleId(undefined, "Inspect files.", `${roleId}: Audit module`)).toBe(
+        roleId,
+      );
+    }
+
+    // Configured coder role takes priority over specialist fallback for implementer.
+    const configuredRoles = DEFAULT_AGENT_ROLES.map((role) =>
+      role.id === "coder"
+        ? {
+            ...role,
+            routineModelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5.4-mini",
+            },
+          }
+        : role,
+    );
+    expect(findDelegatedRole(configuredRoles, "implementer")?.id).toBe("coder");
+    expect(findDelegatedRole(configuredRoles, "implementer")?.routineModelSelection?.model).toBe(
+      "gpt-5.4-mini",
+    );
+
+    // Body prose mentioning a specialist role must never hijack an unspecified or general role.
+    expect(
+      resolveSpecialistRoleId(
+        undefined,
+        "Update docs.\n\nMention that a security reviewer will audit this later.",
+      ),
+    ).toBeUndefined();
+    expect(
+      resolveSpecialistRoleId(
+        "general",
+        "Coordinate the release.\n\nTeam Architect: optional note in body.",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("enforces read-only guardrails and independent reviewer / verification role classification", () => {
+    for (const readOnlyRole of ["architect", "researcher", "reviewer", "security-reviewer"]) {
+      expect(isReadOnlyDelegatedRole(readOnlyRole, undefined)).toBe(true);
+    }
+    for (const writableRole of [
+      "implementer",
+      "debugger",
+      "test-engineer",
+      "performance-specialist",
+      "integration-specialist",
+    ]) {
+      expect(isReadOnlyDelegatedRole(writableRole, undefined)).toBe(false);
+    }
+
+    expect(isIndependentReviewerRole("reviewer")).toBe(true);
+    expect(isIndependentReviewerRole("security-reviewer")).toBe(true);
+    expect(isIndependentReviewerRole("test-engineer")).toBe(true);
+    expect(isIndependentReviewerRole("implementer")).toBe(false);
+
+    expect(isVerificationRole("reviewer")).toBe(true);
+    expect(isVerificationRole("security-reviewer")).toBe(true);
+    expect(isVerificationRole("test-engineer")).toBe(true);
+    expect(isVerificationRole("debugger")).toBe(false);
+
+    expect(isReviewRoundRole("review")).toBe(true);
+    expect(isReviewRoundRole("reviewer")).toBe(true);
+    expect(isReviewRoundRole("security-reviewer")).toBe(true);
+    expect(isReviewRoundRole("test-engineer")).toBe(false);
+
+    expect(readOnlySpecialistDelegationModes({})).toEqual({
+      runtimeMode: "inherit",
+      interactionMode: "plan",
+    });
+
+    const architectPrompt = taskPrompt({
+      task: "[architect] Design the bounded module boundary.",
+    });
+    expect(architectPrompt).toContain("Read-only specialist");
+
+    const securityReviewerPrompt = taskPrompt({
+      role: "review",
+      task: "[security-reviewer] Audit auth token handling.",
+    });
+    expect(securityReviewerPrompt).toContain("Read-only specialist");
+  });
+});
+
+describe("delegatedRootContext adaptive filtering and reviewer independence", () => {
+  it.effect(
+    "omits <preinjected_team_state> in Mode A, scopes scratchpad to root/files, and strips hypotheses for independent reviewers",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const rootA = yield* fs.makeTempDirectoryScoped({ prefix: "ec-w3d-root-a-" });
+          const rootB = yield* fs.makeTempDirectoryScoped({ prefix: "ec-w3d-root-b-" });
+          yield* fs.writeFileString(path.join(rootA, "AGENTS.md"), "# Root A Instructions\n");
+
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-w3d-ctx-state-" }),
+            ),
+          );
+          const telemetryLayer = Layer.succeedContext(
+            yield* Layer.build(ExecutionTelemetryMonitor.ExecutionTelemetryMonitorLive),
+          );
+          const envLayer = Layer.mergeAll(NodeServices.layer, configLayer, telemetryLayer);
+
+          yield* Effect.gen(function* () {
+            const loader = createDelegatedRootContextLoader();
+            const threadId = ThreadId.make("thread:w3d-ctx-filter");
+            const scope = yield* teamScratchpadScope(threadId);
+            const monitor = yield* ExecutionTelemetryMonitor.ExecutionTelemetryMonitor;
+
+            // 1. Mode A (native, no capabilities, empty state) omits <preinjected_team_state>.
+            const modeA = yield* loadPreinjectedRootContext(loader, {
+              root: rootA,
+              task: "Fix typo in src/auth.ts",
+              teamScope: scope,
+              adaptiveDecision: {
+                requestedMode: "auto",
+                resolvedMode: "native",
+                rationaleSummary: "Simple single-file edit",
+                reasonCodes: ["simple_edit"],
+                activatedCapabilities: [],
+                maxParallelAgents: 1,
+                usageSaverMode: "balanced",
+                decidedAt: "2026-11-24T00:00:00.000Z",
+              },
+            });
+            expect(modeA).toBeDefined();
+            expect(modeA).toContain("# Root A Instructions");
+            expect(modeA).not.toContain("<preinjected_team_state");
+
+            // Seed checklist with objective criteria, structured scratchpad entries, and a receipt.
+            yield* mutateTeamChecklist(scope, {
+              action: "set",
+              items: [
+                {
+                  id: "item-auth",
+                  text: "Harden token validation",
+                  status: "in_progress",
+                  files: ["src/auth.ts"],
+                  verifyCmd: "vp test run src/auth.test.ts",
+                  acceptanceCriteria: "Reject expired signatures with 401",
+                  baseSha: "1111111111111111111111111111111111111111",
+                },
+              ],
+            });
+            yield* mutateTeamScratchpad(scope, {
+              action: "append",
+              kind: "verified_fact",
+              heading: "Auth middleware verifies Ed25519 signature",
+              note: "Confirmed in src/auth.ts L42 via unit test run.",
+              author: "coder",
+              root: rootA,
+              files: ["src/auth.ts"],
+            });
+            yield* mutateTeamScratchpad(scope, {
+              action: "append",
+              kind: "hypothesis",
+              heading: "Peer coder guess",
+              note: "UNVERIFIED_HYPOTHESIS_LEAK: I think token expiry is already handled.",
+              author: "coder",
+              root: rootA,
+              files: ["src/auth.ts"],
+            });
+            yield* mutateTeamScratchpad(scope, {
+              action: "append",
+              kind: "handoff",
+              heading: "Peer coder conclusion",
+              note: "UNVERIFIED_HANDOFF_LEAK: Everything looks safe to ship.",
+              author: "coder",
+              root: rootA,
+              files: ["src/auth.ts"],
+            });
+            yield* mutateTeamScratchpad(scope, {
+              action: "append",
+              kind: "verified_fact",
+              heading: "Unrelated repo fact",
+              note: "OTHER_ROOT_FACT_SHOULD_NOT_LEAK",
+              author: "coder",
+              root: rootB,
+              files: ["src/other.ts"],
+            });
+            yield* recordTeamCompletionReceipt(scope, {
+              id: "rcpt-auth-1",
+              taskId: NodeId.make("node:w3d-coder-1"),
+              childThreadId: ThreadId.make("thread:w3d-coder-1"),
+              ownerRole: "coder",
+              checklistItemId: "item-auth",
+              baseSha: "1111111111111111111111111111111111111111",
+              headSha: "2222222222222222222222222222222222222222",
+              root: rootA,
+              files: ["src/auth.ts"],
+              additions: 12,
+              deletions: 3,
+              status: "passed",
+              checks: [
+                {
+                  source: "test",
+                  exitCode: 0,
+                  errorCount: 0,
+                  warningCount: 0,
+                  summary: "4/4 passed",
+                },
+              ],
+              completedAt: "2026-11-24T00:00:00.000Z",
+            });
+
+            // 2. Independent reviewer receives verified facts, objective criteria, and receipts,
+            //    never peer hypotheses, unverified handoffs, or unrelated-root entries.
+            const reviewerCtx = yield* loadPreinjectedRootContext(loader, {
+              root: rootA,
+              task: "Audit src/auth.ts token verification",
+              delegatedRole: "security-reviewer",
+              teamScope: scope,
+              adaptiveDecision: {
+                requestedMode: "auto",
+                resolvedMode: "team",
+                rationaleSummary: "Security audit requires independent team review",
+                reasonCodes: ["security_audit"],
+                activatedCapabilities: ["scratchpad", "checklist", "team"],
+                maxParallelAgents: 3,
+                usageSaverMode: "balanced",
+                decidedAt: "2026-11-24T00:00:00.000Z",
+              },
+            });
+            expect(reviewerCtx).toBeDefined();
+            expect(reviewerCtx).toContain("<preinjected_team_state>");
+            expect(reviewerCtx).toContain("Auth middleware verifies Ed25519 signature");
+            expect(reviewerCtx).toContain("verifyCmd=vp test run src/auth.test.ts");
+            expect(reviewerCtx).toContain("acceptanceCriteria=Reject expired signatures with 401");
+            expect(reviewerCtx).toContain("Verification Receipts:");
+            expect(reviewerCtx).toContain("test:exit=0,err=0");
+            expect(reviewerCtx).not.toContain("UNVERIFIED_HYPOTHESIS_LEAK");
+            expect(reviewerCtx).not.toContain("UNVERIFIED_HANDOFF_LEAK");
+            expect(reviewerCtx).not.toContain("OTHER_ROOT_FACT_SHOULD_NOT_LEAK");
+
+            const snapshot = yield* monitor.getSnapshot(threadId);
+            expect(snapshot.contextInjectionBytes).toBeGreaterThan(0);
+          }).pipe(Effect.provide(envLayer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("WorkspaceRunState stall detection and telemetry forwarding", () => {
+  it.effect(
+    "detects repeated unproductive read/search loops, resets on progress, and forwards read telemetry",
+    () =>
+      Effect.gen(function* () {
+        const testLayer = Layer.mergeAll(
+          ExecutionTelemetryMonitor.ExecutionTelemetryMonitorLive,
+          WorkspaceRunState.WorkspaceRunState.layerTest(),
+        );
+        yield* Effect.gen(function* () {
+          const monitor = yield* ExecutionTelemetryMonitor.ExecutionTelemetryMonitor;
+          const store = yield* WorkspaceRunState.resolveWorkspaceRunState();
+          const runKey = "thread:w3d-stall::run:1";
+          const threadId = ThreadId.make("thread:w3d-stall");
+          const canonicalRoot = "/repo/w3d";
+
+          // First read is fresh; repeats increment stall counter & forward telemetry.
+          const firstCheck = store.checkReadSlice({
+            runKey,
+            threadId,
+            canonicalRoot,
+            relPath: "src/app.ts",
+            displayPath: "src/app.ts",
+            startLine: 1,
+            endLine: 50,
+            fileSignature: "sig-1",
+          });
+          expect(firstCheck.deduplicated).toBe(false);
+          store.recordReadSlice({
+            runKey,
+            threadId,
+            canonicalRoot,
+            relPath: "src/app.ts",
+            displayPath: "src/app.ts",
+            startLine: 1,
+            endLine: 50,
+            fileSignature: "sig-1",
+          });
+          expect(store.getRunStallStatus(runKey).stalled).toBe(false);
+
+          // 3 consecutive deduplicated repeats reach the stall warning threshold.
+          const dup1 = store.checkReadSlice({
+            runKey,
+            threadId,
+            canonicalRoot,
+            relPath: "src/app.ts",
+            displayPath: "src/app.ts",
+            startLine: 1,
+            endLine: 50,
+            fileSignature: "sig-1",
+          });
+          expect(dup1.deduplicated).toBe(true);
+          const dup2 = store.checkReadSlice({
+            runKey,
+            threadId,
+            canonicalRoot,
+            relPath: "src/app.ts",
+            displayPath: "src/app.ts",
+            startLine: 1,
+            endLine: 50,
+            fileSignature: "sig-1",
+          });
+          expect(dup2.deduplicated).toBe(true);
+          const dup3 = store.checkReadSlice({
+            runKey,
+            threadId,
+            canonicalRoot,
+            relPath: "src/app.ts",
+            displayPath: "src/app.ts",
+            startLine: 1,
+            endLine: 50,
+            fileSignature: "sig-1",
+          });
+          expect(dup3.deduplicated).toBe(true);
+          if (dup3.deduplicated) {
+            expect(dup3.stub).toContain("stall_warning");
+          }
+          const warnStatus = store.getRunStallStatus(runKey);
+          expect(warnStatus.stalled).toBe(false);
+          expect(warnStatus.consecutiveUnproductiveActions).toBe(3);
+          expect(warnStatus.warning).toContain("stall_warning");
+
+          // Repeat identical searches until block threshold (6 consecutive unproductive actions).
+          store.recordSearchAction({ runKey, threadId, canonicalRoot, query: "findAuth", path: "src" });
+          for (let i = 0; i < 6; i += 1) {
+            store.recordSearchAction({
+              runKey,
+              threadId,
+              canonicalRoot,
+              query: "findAuth",
+              path: "src",
+            });
+          }
+          const blocked = store.getRunStallStatus(runKey);
+          expect(blocked.stalled).toBe(true);
+          expect(blocked.consecutiveUnproductiveActions).toBeGreaterThanOrEqual(6);
+          expect(blocked.warning).toContain("stall_warning");
+          expect(blocked.reason).toContain("Detected unproductive stall loop");
+
+          // Productive new read resets the stall counter.
+          store.recordReadSlice({
+            runKey,
+            threadId,
+            canonicalRoot,
+            relPath: "src/other.ts",
+            displayPath: "src/other.ts",
+            startLine: 1,
+            endLine: 20,
+            fileSignature: "sig-2",
+          });
+          const afterProgress = store.getRunStallStatus(runKey);
+          expect(afterProgress.stalled).toBe(false);
+          expect(afterProgress.consecutiveUnproductiveActions).toBe(0);
+
+          const snapshot = yield* monitor.getSnapshot(threadId);
+          expect(snapshot.deduplicatedReadCount).toBeGreaterThanOrEqual(3);
+        }).pipe(Effect.provide(testLayer));
+      }),
+  );
+});
+

@@ -4,6 +4,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ShellThreadStatus,
   type OrchestrationV2ThreadShell,
+  type ReservationConflictMode,
   type ThreadId,
 } from "@egresscode/contracts";
 import {
@@ -385,6 +386,50 @@ const filterPeerReservations = Effect.fn("BuildHintHandlers.filterPeerReservatio
   return peerReservations;
 });
 
+const resolveReservationConflictMode = Effect.fn("BuildHintHandlers.resolveReservationConflictMode")(
+  function* (callerShell: OrchestrationV2ThreadShell | null) {
+    const settingsService = yield* ServerSettings.ServerSettingsService;
+    const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+    if (settings === undefined) return "warn" as ReservationConflictMode;
+    const projectOverride =
+      callerShell !== null
+        ? settings.projectSettingsOverrides?.[callerShell.projectId]?.adaptiveExecution
+            ?.orchestrationPolicy?.reservationConflictMode
+        : undefined;
+    return (
+      projectOverride ??
+      settings.adaptiveExecution?.orchestrationPolicy?.reservationConflictMode ??
+      ("warn" as ReservationConflictMode)
+    );
+  },
+);
+
+const resolveIgnoredReservationOwners = Effect.fn(
+  "BuildHintHandlers.resolveIgnoredReservationOwners",
+)(function* (overlaps: ReadonlyArray<TeamReservationOverlap>, callerId: ThreadId) {
+  const ignored = new Set<ThreadId>();
+  if (overlaps.length === 0) return ignored;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const checked = new Set<ThreadId>();
+  for (const overlap of overlaps) {
+    const ownerThreadId = overlap.reservation.ownerThreadId;
+    if (checked.has(ownerThreadId)) continue;
+    checked.add(ownerThreadId);
+    const ownerShell = yield* threads
+      .getThreadShell(ownerThreadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (
+      ownerShell !== null &&
+      (ownerShell.deletedAt !== null ||
+        ownerShell.archivedAt !== null ||
+        (yield* isCallerChild(ownerShell, callerId)))
+    ) {
+      ignored.add(ownerThreadId);
+    }
+  }
+  return ignored;
+});
+
 const withOptionalReservationStore = Effect.fn("BuildHintHandlers.withOptionalReservationStore")(
   function* <A>(
     callerId: ThreadId,
@@ -519,6 +564,18 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
     const callerShell = yield* threads
       .getThreadShell(callerId)
       .pipe(Effect.orElseSucceed(() => null));
+    const conflictMode = yield* resolveReservationConflictMode(callerShell);
+    const existingOverlaps = yield* withOptionalReservationStore(callerId, true, (teamScope) =>
+      findOverlappingTeamReservations(teamScope, {
+        root: trimmed,
+        files: input.files!,
+        excludeOwnerThreadId: callerId,
+      }),
+    );
+    const ignoreOwnerThreadIds = yield* resolveIgnoredReservationOwners(
+      existingOverlaps ?? [],
+      callerId,
+    );
     const reserved = yield* withOptionalReservationStore(callerId, true, (teamScope) =>
       reserveTeamFiles(teamScope, {
         ownerThreadId: callerId,
@@ -528,6 +585,8 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
         root: trimmed,
         files: input.files!,
         mode: input.mode,
+        conflictMode,
+        ignoreOwnerThreadIds,
         ttlMinutes: input.ttlMinutes,
       }),
     );

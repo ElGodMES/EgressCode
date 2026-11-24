@@ -1,0 +1,91 @@
+# Adaptive Execution and Usage Saver
+
+Egress Code can match orchestration depth to each task automatically. Small localized edits run directly with a single agent and zero coordination overhead, while multi-file refactors, high-risk security reviews, and parallel workstreams activate structured Scratchpad memory, Checklist DAG verification, and specialist subagents only when needed.
+
+## Execution modes
+
+Configure the default execution strategy at the environment or project level:
+
+- **Web and Desktop:** **Settings -> Threads -> Execution mode** (`/settings/threads`)
+- **Mobile:** **Settings -> Threads** (environment defaults) or **Settings -> Project overview** (project overrides)
+
+Available modes:
+
+| Mode | Name | When to use it |
+| --- | --- | --- |
+| `auto` | Automatic (default) | Recommended for everyday work. Egress Code inspects task complexity, risk, workspace scope, and existing thread state per turn to pick Native, Augmented, Team, or Hybrid automatically. |
+| `native` | Single agent | Direct provider execution with no extra Scratchpad, Checklist, or subagent scaffolding. Best when you want minimal prompt size on quick fixes. |
+| `augmented` | Augmented agent | Single agent with selective Scratchpad notes and Checklist verification tracking, without multi-agent delegation. Useful for long single-thread investigations that may compact context. |
+| `team` | Orchestrator team | Full multi-agent orchestration with shared Scratchpad, evidence-gated Checklist DAG, file reservations, and independent review. Best for large cross-package changes. |
+| `hybrid` | Hybrid adaptive | Starts lean like a single or augmented agent and escalates mid-flight to a team if context pressure, risk, or parallel workstreams grow, then de-escalates once work stabilizes. |
+| `manual` | Manual policy | Strictly follows the explicit Scratchpad, Checklist, and Agent team capability toggles you configure below without automatic escalation. |
+
+## Selective capability policies
+
+Under **Capability policies**, you can tune each coordination layer independently:
+
+- **Scratchpad** (`Auto`, `On`, `Off`): Persistent team notes tagged as verified facts, hypotheses, decisions, constraints, unresolved problems, failed approaches, and checkpoints. Notes automatically track referenced file hashes so stale findings are flagged when code changes.
+- **Checklist** (`Auto`, `On`, `Off`): Hierarchical subtask DAG (`parent` / `child` milestones and discovered work) with verification evidence tracking (`test`, `typecheck`, `lint`, `build`, `diff_verified`, `independent_review`). Parents cannot close while child subtasks remain open.
+- **Agent team** (`Auto`, `On`, `Off`): Allows the orchestrator to delegate scoped subtasks to specialist roles.
+
+Setting a capability to `Auto` lets the active execution mode turn it on only when the task warrants it. Setting it to `Off` disables that layer even during complex runs.
+
+## Specialist agent roles
+
+Egress Code includes built-in team roles plus specialist presets you can assign to specific providers and models in **Settings -> Threads -> Agent team** on Web and Desktop:
+
+- **Read-only investigation and review roles:**
+  - **Architect:** Evaluates system boundaries, wire contracts, and file-disjoint workstream splits without editing files.
+  - **Researcher:** Investigates codebase symbols, runtime paths, and documentation with exact `path:line` citations.
+  - **Reviewer:** Reviews diffs independently against verified facts and completion receipts rather than implementer speculation.
+  - **Security Reviewer:** Audits path confinement, injection risks, secret sanitization, auth scopes, and approval boundaries.
+- **Implementation and verification roles:**
+  - **Implementer:** Executes scoped file edits inside an assigned slice or isolated worktree and runs targeted verification.
+  - **Debugger:** Reproduces failures deterministically, proves a failing regression test first, and applies the minimal fix.
+  - **Test Engineer:** Builds targeted unit, integration, or browser tests covering edge cases and regressions.
+  - **Performance Specialist:** Profiles hotspots, reduces allocations or query overhead, and verifies measurable improvements.
+  - **Integration Specialist:** Coordinates cross-package contracts, client/server parity, and end-to-end verification.
+
+## Orchestration limits and reservation conflict mode
+
+Guardrails under **Orchestration limits** and **Reservation conflict mode** prevent runaway subagent loops and conflicting concurrent edits:
+
+- **Max parallel agents** (`1` to `16`, default `4`): Upper bound on active delegated subagents per thread (also bounded by your Usage Saver cap and provider limits).
+- **Max review rounds** (`0` to `10`, default `2`): Caps repeated review cycles on the same checklist item before escalating remaining issues to the orchestrator or user.
+- **Allow dynamic escalation** (default `On`): Permits Mode D (`hybrid`) and `auto` threads to activate additional capabilities mid-flight when scope, context occupancy, or risk rises.
+- **Reservation conflict mode:**
+  - **Advisory (`warn`, default):** Surfaces overlapping file reservations held by other active threads in Mission Control without blocking writes.
+  - **Enforce (`enforce`):** Blocks overlapping write leases on files already reserved by another active thread until the owner releases or transfers the reservation. Recommended when running multiple parallel implementers in the same repository.
+
+## Usage Saver and execution budgets
+
+Configure Usage Saver presets and custom budgets in:
+
+- **Web and Desktop:** **Settings -> Providers -> Usage saver & execution budgets** (`/settings/providers`)
+- **Mobile:** **Settings -> Threads** or **Settings -> Project overview**
+
+### Presets
+
+| Preset | Focus | Default ceilings |
+| --- | --- | --- |
+| `efficiency-first` | Minimize tokens, context injection, and parallel fan-out | `60,000` total tokens, `3m`, `40` MCP calls, max `2` parallel subagents |
+| `balanced` (default) | Everyday balance of speed, cost, and verification | `150,000` total tokens, `10m`, `100` MCP calls |
+| `quality-first` | Broader context budget and earlier independent verification | `300,000` total tokens, `20m`, `200` MCP calls |
+| `maximum-verification` | Highest rigor with mandatory verification preservation | `500,000` total tokens, `30m`, `300` MCP calls |
+| `custom` | Explicit per-dimension ceilings | Configure any combination of `maxTotalTokens`, `maxDurationMs`, `maxMcpCalls`, `maxCostUsd`, and `maxParallelSubagents` |
+
+### Preserve verification quality
+
+When **Preserve verification quality** is enabled (default `On`, always `On` in `maximum-verification`), reaching a Usage Saver ceiling throttles extra exploration and fan-out while still allowing required verification steps (tests, typechecks, lint, and independent review) to complete. Turn it off only if you want strict hard stops regardless of unfinished checks.
+
+## Reading Mission Control across Web, Desktop, and Mobile
+
+When a thread activates Scratchpad, Checklist, or Team capabilities, Mission Control (the thread details panel on Web and Desktop, and the Mission Control section on Mobile) displays live adaptive state:
+
+- **Execution Mode and Usage Saver badges:** Show the resolved mode (`Native`, `Augmented`, `Team`, `Hybrid`), active Usage Saver preset, and CoT-safe routing rationale.
+- **Mode transition history:** Lists every mid-flight escalation or de-escalation (`escalate`, `deescalate`, `reconfigure`) along with the reason codes and newly activated or released capabilities.
+- **Checklist DAG:** Displays parent/child subtask rollups, `blocked` and `failed` reasons, owner assignments, and `VerificationEvidence` badges (passing, failed, or unverified counts by kind such as `test`, `typecheck`, `lint`, or `independent_review`).
+- **Visual Scratchpad:** Filters notes by epistemic category (`All`, `Verified`, `Hypotheses`, `Decisions`, `Issues`), highlights workspace root scopes, and flags stale notes whose referenced files have changed on disk.
+- **Child runs strip:** Labels active and completed delegated workers with their specialist role names and status.
+- **File reservations bar:** Displays active file leases with an `Advisory` or `Enforce` conflict-mode badge and highlights overlapping conflicts.
+- **Telemetry overhead summary:** Breaks down direct execution vs coordination overhead, token totals, MCP tool calls, context injection bytes, and deduplicated vs repeated file reads.

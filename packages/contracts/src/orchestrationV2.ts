@@ -56,6 +56,14 @@ import {
   OrchestrationGetTurnDiffInput,
   OrchestrationGetTurnDiffResult,
 } from "./checkpointDiff.ts";
+import {
+  AdaptiveExecutionDecision,
+  ChecklistItemStatus,
+  ExecutionModeTransition,
+  ExecutionTelemetrySnapshot,
+  ScratchpadEntryMetadata,
+  VerificationEvidence,
+} from "./adaptiveExecution.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { AgentRoleAssignments, AgentRolesSetting, SubagentTokenBudget } from "./settings.ts";
 import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
@@ -398,6 +406,27 @@ export const OrchestrationV2IdentityCapabilities = Schema.Struct({
 });
 export type OrchestrationV2IdentityCapabilities = typeof OrchestrationV2IdentityCapabilities.Type;
 
+export const OrchestrationV2AdaptiveCapabilities = Schema.Struct({
+  supportsCompaction: Schema.Boolean,
+  defaultContextWindowTokens: Schema.NullOr(Schema.Int),
+  supportsNativeTaskManagement: Schema.Boolean,
+  supportsStructuredOutput: Schema.Boolean,
+  supportsReasoningEffort: Schema.Boolean,
+  supportsCostTelemetry: Schema.Boolean,
+  maxConcurrentSubagents: Schema.Int,
+});
+export type OrchestrationV2AdaptiveCapabilities = typeof OrchestrationV2AdaptiveCapabilities.Type;
+
+export const DEFAULT_ADAPTIVE_PROVIDER_CAPABILITIES: OrchestrationV2AdaptiveCapabilities = {
+  supportsCompaction: false,
+  defaultContextWindowTokens: null,
+  supportsNativeTaskManagement: false,
+  supportsStructuredOutput: false,
+  supportsReasoningEffort: false,
+  supportsCostTelemetry: false,
+  maxConcurrentSubagents: 0,
+};
+
 export const OrchestrationV2ProviderCapabilities = Schema.Struct({
   sessions: OrchestrationV2SessionCapabilities,
   threads: OrchestrationV2ThreadCapabilities,
@@ -413,6 +442,10 @@ export const OrchestrationV2ProviderCapabilities = Schema.Struct({
   // Replay defaults old events to the weaker client-boundary guarantee.
   runtimePolicy: OrchestrationV2RuntimePolicyCapabilities.pipe(
     Schema.withDecodingDefault(Effect.succeed({ enforcement: "client-boundary" as const })),
+  ),
+  // Replay defaults old events to conservative adaptive capabilities.
+  adaptiveExecution: OrchestrationV2AdaptiveCapabilities.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_ADAPTIVE_PROVIDER_CAPABILITIES)),
   ),
 });
 export type OrchestrationV2ProviderCapabilities = typeof OrchestrationV2ProviderCapabilities.Type;
@@ -4065,26 +4098,34 @@ export type OrchestrationV2GetThreadScratchpadInput =
   typeof OrchestrationV2GetThreadScratchpadInput.Type;
 
 const ScratchpadMetadataText = TrimmedNonEmptyString.check(Schema.isMaxLength(1_000));
+const ChecklistItemIdRef = TrimmedNonEmptyString.check(
+  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u),
+);
 
 export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
   id: Schema.String,
   text: Schema.String,
-  status: Schema.Literals(["pending", "in_progress", "completed"]),
+  status: ChecklistItemStatus,
   owner: Schema.optionalKey(Schema.String),
   root: Schema.optional(ScratchpadMetadataText),
   files: Schema.optional(
     Schema.Array(ScratchpadMetadataText).check(Schema.isMaxLength(100), Schema.isUnique()),
   ),
   dependsOn: Schema.optional(
-    Schema.Array(
-      TrimmedNonEmptyString.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u)),
-    ).check(Schema.isMaxLength(100), Schema.isUnique()),
+    Schema.Array(ChecklistItemIdRef).check(Schema.isMaxLength(100), Schema.isUnique()),
   ),
+  parentId: Schema.optional(ChecklistItemIdRef),
+  discoveredFromId: Schema.optional(ChecklistItemIdRef),
+  blockedReason: Schema.optional(ScratchpadMetadataText),
+  failureReason: Schema.optional(ScratchpadMetadataText),
   verifyCmd: Schema.optional(
     ScratchpadMetadataText.check(Schema.isPattern(/^[^\r\n\u2028\u2029]+$/u)),
   ),
   acceptanceCriteria: Schema.optional(ScratchpadMetadataText),
   baseSha: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
+  verificationEvidence: Schema.optional(
+    Schema.Array(VerificationEvidence).check(Schema.isMaxLength(50)),
+  ),
 });
 export type OrchestrationV2ThreadScratchpadItem = typeof OrchestrationV2ThreadScratchpadItem.Type;
 
@@ -4099,6 +4140,7 @@ export const OrchestrationV2ScratchpadEntry = Schema.Struct({
   author: Schema.optionalKey(Schema.String),
   heading: Schema.optionalKey(Schema.String),
   structured: Schema.Boolean,
+  metadata: Schema.optionalKey(ScratchpadEntryMetadata),
 });
 export type OrchestrationV2ScratchpadEntry = typeof OrchestrationV2ScratchpadEntry.Type;
 
@@ -4178,6 +4220,9 @@ export const OrchestrationV2ThreadScratchpad = Schema.Struct({
   entries: Schema.optionalKey(Schema.Array(OrchestrationV2ScratchpadEntry)),
   reservations: Schema.optionalKey(Schema.Array(OrchestrationV2FileReservation)),
   receipts: Schema.optionalKey(Schema.Array(CompletionReceiptSummary)),
+  adaptiveDecision: Schema.optionalKey(AdaptiveExecutionDecision),
+  modeTransitions: Schema.optionalKey(Schema.Array(ExecutionModeTransition)),
+  telemetry: Schema.optionalKey(ExecutionTelemetrySnapshot),
   truncated: Schema.optionalKey(Schema.Boolean),
   totalBytes: Schema.optionalKey(Schema.Number),
   nextCursor: Schema.optionalKey(Schema.NullOr(Schema.String)),

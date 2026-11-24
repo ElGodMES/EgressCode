@@ -1,18 +1,31 @@
 import { describe, expect, it } from "vite-plus/test";
 import type {
+  AdaptiveExecutionDecision,
   CompletionReceiptSummary,
+  ExecutionTelemetrySnapshot,
   OrchestrationV2FileReservation,
   OrchestrationV2ThreadScratchpadItem,
+  ScratchpadEntryMetadata,
+  VerificationEvidence,
 } from "@egresscode/contracts";
 import { NodeId, ThreadId } from "@egresscode/contracts";
 
 import {
+  buildChecklistHierarchyTree,
+  deriveAdaptiveDecisionViewModel,
   deriveChecklistDagState,
+  deriveExecutionModeTransitionViewModels,
+  deriveExecutionTelemetryViewModel,
   extractVisualSnapshots,
   filterScratchpadEntries,
+  flattenVisibleChecklistTree,
   formatDiagnosticLocation,
+  formatReservationConflictMode,
   normalizeScratchpadEntries,
+  sanitizeCotText,
   summarizeReservationConflicts,
+  summarizeScratchpadEpistemics,
+  summarizeVerificationEvidence,
 } from "./missionControl.ts";
 
 const checklistItem = (
@@ -264,5 +277,452 @@ describe("formatDiagnosticLocation", () => {
     expect(formatDiagnosticLocation({ file: "src/a.ts", line: 12, column: 3 })).toBe(
       "src/a.ts:12:3",
     );
+  });
+});
+
+describe("hierarchical checklist DAG, blocked/failed statuses, and verification evidence", () => {
+  const makeEvidence = (
+    kind: VerificationEvidence["kind"],
+    passed: boolean,
+    recordedAt = "2026-11-24T01:00:00.000Z",
+  ): VerificationEvidence => ({
+    kind,
+    passed,
+    summary: passed ? `${kind} passed` : `${kind} failed`,
+    recordedAt,
+  });
+
+  it("derives parentId trees, depth, collapsed child rollups, and blocked/failed reasons", () => {
+    const items: ReadonlyArray<OrchestrationV2ThreadScratchpadItem> = [
+      { id: "epic-1", text: "Ship adaptive mode", status: "in_progress" },
+      {
+        id: "sub-1",
+        text: "Contracts",
+        status: "completed",
+        parentId: "epic-1",
+        verificationEvidence: [makeEvidence("typecheck", true), makeEvidence("test", true)],
+      },
+      {
+        id: "sub-2",
+        text: "Client runtime",
+        status: "blocked",
+        parentId: "epic-1",
+        blockedReason: "Waiting on schema review",
+      },
+      {
+        id: "sub-3",
+        text: "Lint verification",
+        status: "failed",
+        parentId: "sub-2",
+        discoveredFromId: "sub-2",
+        failureReason: "oxlint found 2 issues",
+        verificationEvidence: [makeEvidence("lint", false, "2026-11-24T02:00:00.000Z")],
+      },
+      {
+        id: "downstream",
+        text: "Deploy",
+        status: "pending",
+        dependsOn: ["sub-3"],
+      },
+    ];
+
+    const derived = deriveChecklistDagState(items);
+    const byId = new Map(derived.map((entry) => [entry.item.id, entry] as const));
+
+    expect(byId.get("epic-1")?.depth).toBe(0);
+    expect(byId.get("sub-1")?.depth).toBe(1);
+    expect(byId.get("sub-3")?.depth).toBe(2);
+    expect(byId.get("sub-3")?.discoveredFromId).toBe("sub-2");
+    expect(byId.get("sub-2")?.executionStatus).toBe("blocked");
+    expect(byId.get("sub-2")?.readiness).toBe("blocked");
+    expect(byId.get("sub-2")?.blockedReason).toBe("Waiting on schema review");
+    expect(byId.get("sub-3")?.executionStatus).toBe("failed");
+    expect(byId.get("sub-3")?.readiness).toBe("blocked");
+    expect(byId.get("sub-3")?.failureReason).toBe("oxlint found 2 issues");
+    expect(byId.get("downstream")?.blockingIds).toEqual(["sub-3"]);
+    expect(byId.get("downstream")?.readiness).toBe("blocked");
+
+    expect(byId.get("sub-1")?.verificationSummary).toMatchObject({
+      status: "verified",
+      passedCount: 2,
+      failedCount: 0,
+      label: "2 checks verified",
+    });
+    expect(byId.get("sub-3")?.verificationSummary).toMatchObject({
+      status: "failed",
+      passedCount: 0,
+      failedCount: 1,
+      label: "1 check failed",
+    });
+    expect(byId.get("sub-2")?.verificationSummary.status).toBe("unverified");
+
+    // Transitive child rollup on root epic-1 covers sub-1, sub-2, and sub-3.
+    expect(byId.get("epic-1")?.childRollup).toEqual({
+      total: 3,
+      completed: 1,
+      inProgress: 0,
+      ready: 0,
+      blocked: 1,
+      failed: 1,
+      verified: 1,
+      failedVerification: 1,
+      unverified: 1,
+    });
+
+    const expandedTree = buildChecklistHierarchyTree(derived);
+    expect(flattenVisibleChecklistTree(expandedTree).map((node) => node.dagItem.item.id)).toEqual([
+      "epic-1",
+      "sub-1",
+      "sub-2",
+      "sub-3",
+      "downstream",
+    ]);
+
+    const collapsedTree = buildChecklistHierarchyTree(derived, { collapsedParentIds: ["epic-1"] });
+    const visibleCollapsed = flattenVisibleChecklistTree(collapsedTree);
+    expect(visibleCollapsed.map((node) => node.dagItem.item.id)).toEqual(["epic-1", "downstream"]);
+    expect(visibleCollapsed[0]?.isCollapsed).toBe(true);
+    expect(visibleCollapsed[0]?.rollup.total).toBe(3);
+  });
+
+  it("handles cyclic parentId links without infinite recursion and falls back to receipt verification", () => {
+    const cyclic: ReadonlyArray<OrchestrationV2ThreadScratchpadItem> = [
+      { id: "a", text: "Node A", status: "pending", parentId: "b" },
+      { id: "b", text: "Node B", status: "pending", parentId: "a" },
+    ];
+    const derived = deriveChecklistDagState(cyclic);
+    const tree = buildChecklistHierarchyTree(derived);
+    expect(flattenVisibleChecklistTree(tree)).toHaveLength(2);
+
+    const receiptSummary = summarizeVerificationEvidence(undefined, receipt("p3-1"));
+    expect(receiptSummary).toMatchObject({
+      status: "verified",
+      label: "Receipt verified",
+      kinds: ["completion_receipt"],
+    });
+  });
+});
+
+describe("epistemic scratchpad badges and filtering", () => {
+  const makeMeta = (
+    overrides: Partial<ScratchpadEntryMetadata> & Pick<ScratchpadEntryMetadata, "id" | "kind">,
+  ): ScratchpadEntryMetadata => ({
+    scope: "team",
+    verified: overrides.kind === "verified_fact",
+    version: 1,
+    ...overrides,
+  });
+
+  const epistemicEntries = normalizeScratchpadEntries(
+    {
+      notes: "",
+      entries: [
+        {
+          text: "### [Inspector] Verified contract schema\nConfirmed replay default.",
+          author: "Inspector",
+          structured: true,
+          metadata: makeMeta({
+            id: "m1",
+            kind: "verified_fact",
+            scope: "team",
+            root: "C:\\Github\\EgressCode",
+            tags: ["contracts", "replay"],
+          }),
+        },
+        {
+          text: "### [Debugger] Possible race in outbox\nNeeds repro.",
+          author: "Debugger",
+          structured: true,
+          metadata: makeMeta({
+            id: "m2",
+            kind: "hypothesis",
+            scope: "task",
+            verified: false,
+            confidence: 0.4,
+            root: "C:/Github/EgressCode/",
+            tags: ["race"],
+          }),
+        },
+        {
+          text: "### [Architect] Keep Readiness union stable\nAvoid breaking switches.",
+          author: "Architect",
+          structured: true,
+          metadata: makeMeta({
+            id: "m3",
+            kind: "decision",
+            scope: "project",
+            verified: true,
+            root: "/other/repo",
+          }),
+        },
+        {
+          text: "### [Coder] Do not widen union directly\nBroke web build.",
+          author: "Coder",
+          structured: true,
+          metadata: makeMeta({
+            id: "m4",
+            kind: "failed_approach",
+            scope: "task",
+            verified: false,
+            stale: true,
+            staleReason: "Superseded by executionStatus field",
+          }),
+        },
+        {
+          text: "### [Orchestrator] Wave 2E checkpoint\nExpiring snapshot.",
+          author: "Orchestrator",
+          structured: true,
+          metadata: makeMeta({
+            id: "m5",
+            kind: "checkpoint",
+            scope: "workspace",
+            verified: true,
+            expiresAt: "2026-11-24T00:00:00.000Z",
+          }),
+        },
+        {
+          text: "### [Security] No em-dash in copy\nEnforced by oxlint.",
+          author: "Security",
+          structured: true,
+          metadata: makeMeta({
+            id: "m6",
+            kind: "constraint",
+            scope: "workspace",
+            verified: true,
+          }),
+        },
+      ],
+    },
+    { nowMs: Date.parse("2026-11-24T01:00:00.000Z") },
+  );
+
+  it("assigns epistemic badges, staleness, and root/scope/epistemic filters accurately", () => {
+    expect(epistemicEntries[0]?.epistemicBadge).toMatchObject({
+      kind: "verified_fact",
+      label: "Verified",
+      tone: "verified",
+      verified: true,
+      stale: false,
+    });
+    expect(epistemicEntries[1]?.epistemicBadge).toMatchObject({
+      kind: "hypothesis",
+      label: "Hypothesis",
+      tone: "hypothesis",
+      verified: false,
+      confidence: 0.4,
+    });
+    expect(epistemicEntries[3]?.isStale).toBe(true);
+    expect(epistemicEntries[3]?.staleReason).toBe("Superseded by executionStatus field");
+    expect(epistemicEntries[4]?.isStale).toBe(true);
+    expect(epistemicEntries[4]?.staleReason).toBe("Entry expired");
+
+    expect(filterScratchpadEntries(epistemicEntries, { epistemicStatus: "verified" })).toHaveLength(
+      4,
+    );
+    expect(
+      filterScratchpadEntries(epistemicEntries, { epistemicStatus: "hypothesis" }).map(
+        (entry) => entry.metadata?.id,
+      ),
+    ).toEqual(["m2"]);
+    expect(
+      filterScratchpadEntries(epistemicEntries, { kinds: ["decision", "constraint"] }).map(
+        (entry) => entry.metadata?.id,
+      ),
+    ).toEqual(["m3", "m6"]);
+    expect(
+      filterScratchpadEntries(epistemicEntries, { scopes: ["workspace"] }).map(
+        (entry) => entry.metadata?.id,
+      ),
+    ).toEqual(["m5", "m6"]);
+    expect(
+      filterScratchpadEntries(epistemicEntries, { root: "c:/github/egresscode" }).map(
+        (entry) => entry.metadata?.id,
+      ),
+    ).toEqual(["m1", "m2"]);
+    expect(filterScratchpadEntries(epistemicEntries, { includeStale: false })).toHaveLength(4);
+    expect(filterScratchpadEntries(epistemicEntries, { staleOnly: true })).toHaveLength(2);
+    expect(filterScratchpadEntries(epistemicEntries, { tag: "REPLAY" })).toHaveLength(1);
+
+    const summary = summarizeScratchpadEpistemics(epistemicEntries);
+    expect(summary).toMatchObject({
+      total: 6,
+      verifiedCount: 4,
+      hypothesisCount: 1,
+      decisionCount: 1,
+      constraintCount: 1,
+      failedApproachCount: 1,
+      checkpointCount: 1,
+      staleCount: 2,
+    });
+  });
+});
+
+describe("CoT-safe adaptive decision, transition, and reservation view-models", () => {
+  it("strips thinking/reasoning XML tags including unclosed tags without leaking CoT", () => {
+    const raw =
+      "<thinking>Secret internal chain of thought\nline 2</thinking>Escalated for multi-file edit. <reasoning>hidden</reasoning> <thought>unclosed secret tail";
+    expect(sanitizeCotText(raw)).toBe("Escalated for multi-file edit.");
+    expect(sanitizeCotText("<thinking>only hidden</thinking>")).toBe("");
+    expect(sanitizeCotText("Clean text</thinking>")).toBe("Clean text");
+  });
+
+  it("formats AdaptiveExecutionDecision, ExecutionModeTransition deltas, and enforce vs warn reservations", () => {
+    const decision: AdaptiveExecutionDecision = {
+      requestedMode: "auto",
+      resolvedMode: "hybrid",
+      rationaleSummary:
+        "<thinking>Internal check</thinking>Selected hybrid mode for cross-surface verification.",
+      reasonCodes: ["cross_surface_parity", "dynamic_escalation_enabled"],
+      activatedCapabilities: ["scratchpad", "checklist", "team", "reservations", "review"],
+      recommendedRoles: ["security-reviewer", "test-engineer"],
+      releasedRoles: ["researcher"],
+      maxParallelAgents: 4,
+      usageSaverMode: "balanced",
+      signals: {
+        complexityScore: 0.72,
+        riskScore: 0.65,
+        uncertaintyScore: 0.58,
+        estimatedFileCount: 5,
+        estimatedStepCount: 4,
+        workspaceRootCount: 1,
+        parallelizableWorkstreams: 2,
+        requiresCrossSurfaceParity: true,
+        requiresIndependentVerification: true,
+        hasSecuritySensitiveScope: false,
+        hasExistingScratchpadState: false,
+        hasExistingChecklistState: false,
+        promptCharCount: 420,
+        complexityTier: "complex",
+        riskLevel: "high",
+      },
+      decidedAt: "2026-11-24T02:00:00.000Z",
+    };
+
+    const decisionVm = deriveAdaptiveDecisionViewModel(decision, {
+      reservationConflictMode: "enforce",
+    });
+    expect(decisionVm).not.toBeNull();
+    expect(decisionVm?.modeCode).toBe("Mode D");
+    expect(decisionVm?.badgeLabel).toBe("Mode D: Hybrid adaptive");
+    expect(decisionVm?.rationaleSummary).toBe(
+      "Selected hybrid mode for cross-surface verification.",
+    );
+    expect(decisionVm?.rationaleSummary).not.toContain("<thinking>");
+    expect(decisionVm?.recommendedRoles.map((role) => role.label)).toEqual([
+      "Security Reviewer",
+      "Test Engineer",
+    ]);
+    expect(decisionVm?.releasedRoles.map((role) => role.label)).toEqual(["Researcher"]);
+    expect(decisionVm?.reservationMode).toMatchObject({
+      mode: "enforce",
+      label: "Enforce",
+      blocksWrites: true,
+    });
+
+    const transitions = deriveExecutionModeTransitionViewModels(
+      [
+        {
+          fromMode: "native",
+          toMode: "team",
+          direction: "escalate",
+          rationaleSummary: "<antThinking>secret</antThinking>Parallel changes detected.",
+          reasonCodes: ["parallel_workstreams", "role:security-reviewer"],
+          activatedCapabilities: ["scratchpad", "checklist", "team", "reservations"],
+          deactivatedCapabilities: ["compaction"],
+          introducedRoles: ["test-engineer"],
+          releasedRoles: ["researcher"],
+          transitionedAt: "2026-11-24T02:05:00.000Z",
+          turnId: "turn-2",
+        },
+        {
+          fromMode: "team",
+          toMode: "augmented",
+          direction: "deescalate",
+          rationaleSummary: "<thinking>entirely hidden</thinking>",
+          reasonCodes: ["workstreams_converged"],
+          activatedCapabilities: [],
+          deactivatedCapabilities: ["team", "reservations"],
+          releasedRoles: ["security-reviewer"],
+          transitionedAt: "2026-11-24T02:15:00.000Z",
+        },
+      ],
+      { reservationConflictMode: "warn" },
+    );
+
+    expect(transitions).toHaveLength(2);
+    expect(transitions[0]?.headline).toBe("Mode A -> Mode C (Escalated)");
+    expect(transitions[0]?.rationaleSummary).toBe("Parallel changes detected.");
+    expect(transitions[0]?.introducedRoles.map((role) => role.id)).toEqual([
+      "test-engineer",
+      "security-reviewer",
+    ]);
+    expect(transitions[0]?.releasedRoles.map((role) => role.id)).toEqual(["researcher"]);
+    expect(transitions[0]?.deactivatedCapabilities.map((cap) => cap.label)).toEqual([
+      "Context compaction",
+    ]);
+    expect(transitions[1]?.headline).toBe("Mode C -> Mode B (De-escalated)");
+    expect(transitions[1]?.rationaleSummary).toBe(
+      "De-escalated from Orchestrator team to Augmented agent.",
+    );
+
+    expect(formatReservationConflictMode("block")).toMatchObject({
+      mode: "enforce",
+      blocksWrites: true,
+    });
+    expect(formatReservationConflictMode("warn")).toMatchObject({
+      mode: "warn",
+      blocksWrites: false,
+    });
+  });
+});
+
+describe("deriveExecutionTelemetryViewModel", () => {
+  it("computes direct vs coordination overhead ratio, deduplicated reads, verification rate, cost, and duration", () => {
+    const snapshot: ExecutionTelemetrySnapshot = {
+      inputTokens: 100_000,
+      cachedInputTokens: 60_000,
+      outputTokens: 20_000,
+      reasoningTokens: 5_000,
+      contextInjectionBytes: 12_000,
+      mcpToolCallCount: 14,
+      agentCommunicationBytes: 4_500,
+      repeatedFileReadCount: 2,
+      deduplicatedReadCount: 8,
+      durationMs: 135_000,
+      verificationPassCount: 3,
+      verificationFailCount: 1,
+      recoveryCount: 1,
+      estimatedCostUsd: 0.425,
+      directTokens: 80_000,
+      coordinationOverheadTokens: 20_000,
+    };
+
+    const vm = deriveExecutionTelemetryViewModel(snapshot);
+    expect(vm.hasActivity).toBe(true);
+    expect(vm.attributedTokens).toBe(100_000);
+    expect(vm.totalTokens).toBe(125_000);
+    expect(vm.directRatio).toBeCloseTo(0.8);
+    expect(vm.overheadRatio).toBeCloseTo(0.2);
+    expect(vm.directPercent).toBe(80);
+    expect(vm.overheadPercent).toBe(20);
+    expect(vm.cacheHitPercent).toBe(60);
+    expect(vm.deduplicatedReadsSaved).toBe(8);
+    expect(vm.deduplicationPercent).toBe(80);
+    expect(vm.mcpToolCallCount).toBe(14);
+    expect(vm.verificationPassRate).toBeCloseTo(0.75);
+    expect(vm.verificationFailRate).toBeCloseTo(0.25);
+    expect(vm.verificationPassPercent).toBe(75);
+    expect(vm.formattedCostUsd).toBe("$0.42");
+    expect(vm.formattedDuration).toBe("2m 15s");
+  });
+
+  it("handles empty or null telemetry safely without NaN or division by zero", () => {
+    const empty = deriveExecutionTelemetryViewModel(null);
+    expect(empty.hasActivity).toBe(false);
+    expect(empty.overheadRatio).toBe(0);
+    expect(empty.overheadPercent).toBe(0);
+    expect(empty.verificationPassRate).toBeNull();
+    expect(empty.formattedCostUsd).toBe("$0.00");
+    expect(empty.formattedDuration).toBe("0s");
   });
 });

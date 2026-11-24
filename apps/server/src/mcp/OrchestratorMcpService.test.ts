@@ -4,6 +4,8 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   ContextTransferId,
+  DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+  DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
   DEFAULT_AGENT_ROLES,
   EnvironmentId,
   GitCommandError,
@@ -58,6 +60,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
+import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -7223,7 +7226,15 @@ describe("OrchestratorMcpService provider resolution", () => {
                 } as never;
               }),
           }),
-          ServerSettings.layerTest({}),
+          ServerSettings.layerTest({
+            adaptiveExecution: {
+              ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+              orchestrationPolicy: {
+                ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+                maxParallelAgents: 6,
+              },
+            },
+          }),
           providerRegistryLayer([
             {
               ...providerSnapshot({
@@ -9104,7 +9115,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           }
           if (terminalStatus === "cancelled") {
             yield* service.cancelTask(scope, { taskId: delegated.taskId });
-            assert.equal((yield* readTeamChecklist(scratchpadScope)).items[0]?.status, "pending");
+            const cancelledItem = (yield* readTeamChecklist(scratchpadScope)).items[0];
+            assert.equal(cancelledItem?.status, "failed");
+            assert.isDefined(cancelledItem?.failureReason);
             assert.include((yield* readTeamScratchpadNotes(scratchpadScope)).notes, summary);
           } else {
             yield* Ref.set(settledRef, true);
@@ -9117,14 +9130,20 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             { concurrency: 2 },
           );
           assert.equal(settled.status, terminalStatus);
+          const settledItem = (yield* readTeamChecklist(scratchpadScope)).items[0];
           assert.equal(
-            (yield* readTeamChecklist(scratchpadScope)).items[0]?.status,
+            settledItem?.status,
             outcome === "removed"
               ? undefined
               : outcome === "completed" || outcome === "manually completed"
                 ? "completed"
-                : "pending",
+                : outcome === "failed" || outcome === "cancelled"
+                  ? "failed"
+                  : "pending",
           );
+          if (outcome === "failed" || outcome === "cancelled") {
+            assert.isDefined(settledItem?.failureReason);
+          }
           yield* service.taskStatus(scope, delegated.taskId);
           const notes = (yield* readTeamScratchpadNotes(scratchpadScope)).notes;
           if (outcome === "opt-out") {
@@ -11227,7 +11246,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             yield* Ref.set(stageRef, "prior_terminal");
             const priorTerminal = yield* service.taskStatus(resumeScope, priorTaskId);
             assert.equal(priorTerminal.status, priorStatus);
-            assert.equal((yield* readTeamChecklist(scratchpadScope)).items[0]?.status, "pending");
+            const failedItem = (yield* readTeamChecklist(scratchpadScope)).items[0];
+            assert.equal(failedItem?.status, "failed");
+            assert.isDefined(failedItem?.failureReason);
 
             const resumed = yield* service.delegateTask(resumeScope, {
               role: "implementation",
@@ -13639,6 +13660,368 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.include(mixedCoderPrompt, "<handoff_context");
             assert.notInclude(mixedCoderPrompt, "dirty/phantom-legacy.ts");
             assert.include(mixedCoderPrompt, "- files: apps/server/src/real-edit.ts");
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "enforces duplicate checklist assignment, maxParallelAgents, maxReviewRounds, UsageSaver budgets, capability validation, and telemetry",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-w3d-orch-ws-" });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-w3d-orch-state-" }),
+            ),
+          );
+          const telemetryLayer = Layer.succeedContext(
+            yield* Layer.build(ExecutionTelemetryMonitor.ExecutionTelemetryMonitorLive),
+          );
+          const parentThreadId = ThreadId.make("thread:w3d-orch-parent");
+          const projectId = ProjectId.make("project:w3d-orch");
+          const scope = makeResumeScope(parentThreadId, "w3d-orch");
+
+          const tasksRef = yield* Ref.make<
+            Array<{
+              readonly id: NodeId;
+              readonly childThreadId: ThreadId;
+              readonly prompt: string;
+              readonly title: string | null;
+              status: "running" | "completed" | "failed" | "cancelled";
+              readonly tokenBudget?:
+                | {
+                    readonly soft?: number | undefined;
+                    readonly hard?: number | undefined;
+                  }
+                | undefined;
+            }>
+          >([]);
+          const sessionReadyRef = yield* Ref.make(true);
+          let nextOrdinal = 0;
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId,
+            worktreePath: workspaceRoot,
+            ...(threadId !== parentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: parentThreadId,
+                    parentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const threadManagementLayer = Layer.mock(
+            ThreadManagementService.ThreadManagementService,
+            {
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              listAppOwnedChildThreadIds: () => Effect.succeed([]),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              cancelDelegatedTask: ({ taskId }) =>
+                Ref.update(tasksRef, (list) =>
+                  list.map((entry) =>
+                    entry.id === taskId ? { ...entry, status: "cancelled" as const } : entry,
+                  ),
+                ).pipe(Effect.as({ sequence: 10, storedEvents: [] } as never)),
+              getThreadRecords: (threadId) =>
+                Effect.gen(function* () {
+                  const all = yield* Ref.get(tasksRef);
+                  if (threadId === parentThreadId) {
+                    return {
+                      ...idleThreadProjection(makeShell(parentThreadId)),
+                      runs: [
+                        {
+                          id: RunId.make("run:w3d-parent"),
+                          ordinal: 1,
+                          status: "running",
+                          rootNodeId: NodeId.make("node:w3d-parent-root"),
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        },
+                      ],
+                      subagents: all.map((entry) => ({
+                        id: entry.id,
+                        threadId: parentThreadId,
+                        origin: "app_owned",
+                        childThreadId: entry.childThreadId,
+                        providerInstanceId: codexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: entry.prompt,
+                        title: entry.title,
+                        status: entry.status,
+                        ...(entry.tokenBudget === undefined
+                          ? {}
+                          : { tokenBudget: entry.tokenBudget }),
+                        result: entry.status === "completed" ? "done" : null,
+                      })),
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }
+                  const match = all.find((entry) => entry.childThreadId === threadId);
+                  return {
+                    ...idleThreadProjection(makeShell(threadId)),
+                    runs: [
+                      {
+                        id: RunId.make(`run:${threadId}`),
+                        ordinal: 1,
+                        status: match?.status ?? "running",
+                        delegatedTaskId: match?.id,
+                        providerInstanceId: codexInstanceId,
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                      },
+                    ],
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    nextOrdinal += 1;
+                    const id = NodeId.make(`node:w3d-task-${nextOrdinal}`);
+                    const childThreadId = ThreadId.make(`thread:w3d-child-${nextOrdinal}`);
+                    yield* Ref.update(tasksRef, (list) => [
+                      ...list,
+                      {
+                        id,
+                        childThreadId,
+                        prompt: command.task,
+                        title: command.title ?? null,
+                        status: "running" as const,
+                        ...(command.tokenBudget === undefined
+                          ? {}
+                          : { tokenBudget: command.tokenBudget }),
+                      },
+                    ]);
+                    return {
+                      sequence: nextOrdinal,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id,
+                              threadId: parentThreadId,
+                              origin: "app_owned",
+                              childThreadId,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              title: command.title ?? null,
+                              status: "running",
+                              ...(command.tokenBudget === undefined
+                                ? {}
+                                : { tokenBudget: command.tokenBudget }),
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            },
+          );
+
+          const adapterLayer = Layer.succeed(
+            ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+            ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+              list: () => Effect.succeed([codexInstanceId]),
+              get: () =>
+                Effect.succeed({
+                  instanceId: codexInstanceId,
+                  driver: ProviderDriverKind.make("codex"),
+                  capabilities: CodexProviderCapabilitiesV2,
+                } as never),
+              getValidatedCapabilities: () =>
+                Effect.gen(function* () {
+                  const isReady = yield* Ref.get(sessionReadyRef);
+                  return {
+                    capabilities: CodexProviderCapabilitiesV2,
+                    effectiveContextWindowTokens: 128_000,
+                    isSessionReady: isReady,
+                    degradationReasons: isReady ? [] : ["provider auth session expired"],
+                    validatedAtRuntime: true,
+                  };
+                }),
+            }),
+          );
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            telemetryLayer,
+            threadManagementLayer,
+            ServerSettings.layerTest({
+              usageSaver: {
+                mode: "efficiency-first",
+                preserveVerificationQuality: true,
+              },
+              adaptiveExecution: {
+                ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+                orchestrationPolicy: {
+                  ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+                  maxParallelAgents: 4,
+                  maxReviewRounds: 2,
+                },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            adapterLayer,
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: projectId,
+                  title: "Wave 3D Orch Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () =>
+                Effect.succeed({ commitSha: "1111111111111111111111111111111111111111" }),
+              execute: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const monitor = yield* ExecutionTelemetryMonitor.ExecutionTelemetryMonitor;
+            const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [
+                { id: "item-w3d-1", text: "Implement wave 3d", status: "pending" },
+                { id: "item-w3d-2", text: "Review wave 3d", status: "pending" },
+              ],
+            });
+
+            // 1. Efficiency-first UsageSaver derives a tighter budget for implementer.
+            const implTask = yield* service.delegateTask(scope, {
+              role: "implementation",
+              checklistItemId: "item-w3d-1",
+              task: "Implement feature",
+              mode: "async",
+              clientRequestId: "w3d-impl-1",
+            });
+            assert.isDefined(implTask.tokenBudget?.hard);
+
+            // 2. Duplicate concurrent assignment on active checklistItemId is rejected.
+            const duplicate = yield* service
+              .delegateTask(scope, {
+                role: "implementation",
+                checklistItemId: "item-w3d-1",
+                task: "Duplicate assign",
+                mode: "async",
+                clientRequestId: "w3d-impl-dup",
+              })
+              .pipe(Effect.flip);
+            assert.equal(duplicate.code, "invalid_request");
+            assert.include(duplicate.message, "already assigned to active task");
+
+            // 3. Second concurrent agent (review round #1) succeeds and preserves verification budget.
+            const review1 = yield* service.delegateTask(scope, {
+              role: "review",
+              checklistItemId: "item-w3d-2",
+              task: "[security-reviewer] First security review pass",
+              mode: "async",
+              clientRequestId: "w3d-review-1",
+            });
+            assert.isDefined(review1.tokenBudget?.soft);
+            assert.isUndefined(review1.tokenBudget?.hard);
+
+            // 4. Third concurrent agent hits UsageSaver efficiency-first maxParallelAgentsCap (2).
+            const overParallelCap = yield* service
+              .delegateTask(scope, {
+                role: "general",
+                task: "Third parallel task exceeds efficiency-first cap",
+                mode: "async",
+                clientRequestId: "w3d-over-parallel",
+              })
+              .pipe(Effect.flip);
+            assert.equal(overParallelCap.code, "invalid_request");
+            assert.include(overParallelCap.message, "Maximum parallel delegated agents (2)");
+
+            // Mark review1 completed so slot opens; run review round #2, then 3rd hits maxReviewRounds (2).
+            yield* Ref.update(tasksRef, (list) =>
+              list.map((entry) =>
+                entry.id === review1.taskId ? { ...entry, status: "completed" as const } : entry,
+              ),
+            );
+            const review2 = yield* service.delegateTask(scope, {
+              role: "review",
+              task: "Second review pass",
+              mode: "async",
+              clientRequestId: "w3d-review-2",
+            });
+            yield* Ref.update(tasksRef, (list) =>
+              list.map((entry) =>
+                entry.id === review2.taskId ? { ...entry, status: "completed" as const } : entry,
+              ),
+            );
+            const review3 = yield* service
+              .delegateTask(scope, {
+                role: "review",
+                task: "Third review pass should escalate",
+                mode: "async",
+                clientRequestId: "w3d-review-3",
+              })
+              .pipe(Effect.flip);
+            assert.equal(review3.code, "invalid_request");
+            assert.include(review3.message, "Maximum review rounds (2)");
+
+            // 5. Capability validation rejects delegation when runtime session is not ready.
+            yield* Ref.set(sessionReadyRef, false);
+            const unready = yield* service
+              .delegateTask(scope, {
+                role: "general",
+                task: "Should fail runtime readiness check",
+                mode: "async",
+                clientRequestId: "w3d-unready",
+              })
+              .pipe(Effect.flip);
+            assert.equal(unready.code, "provider_unavailable");
+            assert.include(unready.message, "provider auth session expired");
+            yield* Ref.set(sessionReadyRef, true);
+
+            // 6. Cancel implTask -> marks checklist failed + releases reservations -> resumeFromTaskId records recovery telemetry.
+            yield* service.cancelTask(scope, { taskId: implTask.taskId });
+            const failedCheck = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (item) => item.id === "item-w3d-1",
+            );
+            assert.equal(failedCheck?.status, "failed");
+            assert.isDefined(failedCheck?.failureReason);
+
+            const resumed = yield* service.delegateTask(scope, {
+              role: "implementation",
+              resumeFromTaskId: implTask.taskId,
+              task: "Recover cancelled implementation",
+              mode: "async",
+              clientRequestId: "w3d-resume-1",
+            });
+            yield* service.taskStatus(scope, resumed.taskId);
+
+            const telemetry = yield* monitor.getSnapshot(parentThreadId);
+            assert.isTrue(telemetry.mcpToolCallCount >= 4);
+            assert.isTrue(telemetry.agentCommunicationBytes > 0);
+            assert.equal(telemetry.recoveryCount, 1);
           }).pipe(
             Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
           );

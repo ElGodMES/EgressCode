@@ -1,18 +1,40 @@
 import {
+  buildChecklistHierarchyTree,
+  deriveAdaptiveDecisionViewModel,
   deriveChecklistDagState,
-  type ChecklistDagReadiness,
+  deriveExecutionModeTransitionViewModels,
+  deriveExecutionTelemetryViewModel,
+  flattenVisibleChecklistTree,
+  summarizeVerificationEvidence,
+  type AdaptiveDecisionViewModel,
+  type ChecklistDagExecutionStatus,
   type DerivedChecklistDagItem,
+  type DerivedChecklistTreeNode,
+  type ExecutionModeTransitionInput,
+  type ExecutionModeTransitionViewModel,
+  type ExecutionTelemetryViewModel,
+  type VerificationEvidenceSummary,
 } from "@egresscode/client-runtime/mission-control";
 import { scopeThreadRef } from "@egresscode/client-runtime/environment";
 import type {
+  AdaptiveExecutionDecision,
   CompletionReceiptSummary,
   EnvironmentId,
+  ExecutionModeTransitionDirection,
+  ExecutionTelemetrySnapshot,
+  OrchestrationV2FileReservationMode,
+  OrchestrationV2ThreadScratchpad,
   OrchestrationV2ThreadScratchpadItem,
+  ReservationConflictMode,
+  ResolvedExecutionMode,
   ThreadId,
   TimestampFormat,
+  VerificationEvidenceKind,
 } from "@egresscode/contracts";
 import { useGT } from "gt-react";
 import {
+  ActivityIcon,
+  AlertTriangleIcon,
   ArrowLeftIcon,
   CheckCircle2Icon,
   CheckIcon,
@@ -23,7 +45,9 @@ import {
   FileCodeIcon,
   FolderIcon,
   ReceiptTextIcon,
+  ShieldAlertIcon,
   ShieldCheckIcon,
+  XCircleIcon,
 } from "lucide-react";
 import { useRef, useState } from "react";
 
@@ -34,6 +58,7 @@ import { useRightPanelStore } from "~/rightPanelStore";
 import { CompletionReceiptDrawer } from "../../diffs/CompletionReceiptDrawer";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../ui/collapsible";
 import { MiddleTruncate } from "../../ui/middle-truncate";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
 
@@ -42,9 +67,338 @@ export interface MissionControlChecklistDagProps {
   readonly threadId: ThreadId;
   readonly checklist: ReadonlyArray<OrchestrationV2ThreadScratchpadItem>;
   readonly receipts: ReadonlyArray<CompletionReceiptSummary>;
+  readonly adaptiveDecision?: AdaptiveExecutionDecision | null | undefined;
+  readonly modeTransitions?: ReadonlyArray<ExecutionModeTransitionInput> | null | undefined;
+  readonly telemetry?: ExecutionTelemetrySnapshot | null | undefined;
+  readonly reservationConflictMode?:
+    | ReservationConflictMode
+    | OrchestrationV2FileReservationMode
+    | undefined;
+  readonly scratchpad?:
+    | Pick<
+        OrchestrationV2ThreadScratchpad,
+        "adaptiveDecision" | "modeTransitions" | "telemetry"
+      >
+    | null
+    | undefined;
+  readonly defaultStrategyExpanded?: boolean;
   readonly timestampFormat?: TimestampFormat;
   readonly onOpenFile?: (filePath: string) => void;
   readonly onOpenThread?: (childThreadId: ThreadId) => void;
+}
+
+function formatCompactCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return "0";
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(Math.round(count));
+}
+
+function executionModeBadgeVariant(
+  mode: ResolvedExecutionMode,
+): "secondary" | "info" | "default" | "warning" {
+  switch (mode) {
+    case "native":
+      return "secondary";
+    case "augmented":
+      return "info";
+    case "team":
+      return "default";
+    case "hybrid":
+      return "warning";
+  }
+}
+
+function transitionDirectionVariant(
+  direction: ExecutionModeTransitionDirection,
+): "warning" | "success" | "info" {
+  switch (direction) {
+    case "escalate":
+      return "warning";
+    case "deescalate":
+      return "success";
+    case "reconfigure":
+      return "info";
+  }
+}
+
+function ExecutionModeStrategyCard({
+  decisionVm,
+  transitionVms,
+  defaultExpanded = false,
+}: {
+  readonly decisionVm: AdaptiveDecisionViewModel | null;
+  readonly transitionVms: ReadonlyArray<ExecutionModeTransitionViewModel>;
+  readonly defaultExpanded?: boolean;
+}) {
+  const gt = useGT();
+  const [expanded, setExpanded] = useState(defaultExpanded);
+
+  if (decisionVm === null && transitionVms.length === 0) return null;
+
+  const latestTransition = transitionVms[transitionVms.length - 1] ?? null;
+  const activeModeBadge = decisionVm
+    ? { mode: decisionVm.resolvedMode, label: decisionVm.badgeLabel }
+    : latestTransition
+      ? {
+          mode: latestTransition.toMode,
+          label: `${latestTransition.toModeCode}: ${latestTransition.toModeLabel}`,
+        }
+      : null;
+
+  return (
+    <div
+      data-slot="mission-control-execution-mode"
+      className="min-w-0 max-w-full space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-1.5"
+    >
+      <Collapsible open={expanded} onOpenChange={setExpanded}>
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
+            {activeModeBadge !== null ? (
+              <Badge
+                size="sm"
+                variant={executionModeBadgeVariant(activeModeBadge.mode)}
+                data-slot="execution-mode-badge"
+                data-execution-mode={activeModeBadge.mode}
+              >
+                {activeModeBadge.label}
+              </Badge>
+            ) : null}
+            {decisionVm !== null ? (
+              <Badge
+                size="sm"
+                variant="outline"
+                data-slot="usage-saver-badge"
+                data-usage-saver={decisionVm.usageSaverMode}
+              >
+                {decisionVm.usageSaverLabel}
+              </Badge>
+            ) : null}
+          </div>
+
+          <CollapsibleTrigger
+            aria-label={gt("Toggle strategy details")}
+            className="inline-flex shrink-0 items-center gap-1 rounded-sm px-1 py-0.5 text-2xs font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <span>
+              {transitionVms.length > 0
+                ? gt("Strategy ({count})", { count: String(transitionVms.length) })
+                : gt("Strategy")}
+            </span>
+            <ChevronDownIcon
+              aria-hidden="true"
+              className={cn(
+                "size-3 shrink-0 transition-transform motion-reduce:transition-none",
+                !expanded && "-rotate-90",
+              )}
+            />
+          </CollapsibleTrigger>
+        </div>
+
+        {!expanded && latestTransition !== null ? (
+          <div className="mt-1 flex min-w-0 max-w-full flex-wrap items-center gap-1">
+            <Badge
+              size="sm"
+              variant={transitionDirectionVariant(latestTransition.direction)}
+              data-slot="mode-transition-pill"
+            >
+              {latestTransition.headline}
+            </Badge>
+          </div>
+        ) : null}
+
+        <CollapsiblePanel>
+          <div
+            data-slot="mission-control-strategy-details"
+            className="mt-1.5 min-w-0 max-w-full space-y-1.5 border-t border-border/50 pt-1.5 text-2xs"
+          >
+            {decisionVm !== null ? (
+              <div className="min-w-0 space-y-1">
+                <p
+                  data-slot="strategy-rationale"
+                  className="min-w-0 break-words [overflow-wrap:anywhere] text-muted-foreground"
+                >
+                  {decisionVm.rationaleSummary}
+                </p>
+
+                {decisionVm.activatedCapabilities.length > 0 ? (
+                  <div className="flex min-w-0 flex-wrap items-center gap-1">
+                    <span className="font-medium text-muted-foreground">{gt("Capabilities:")}</span>
+                    {decisionVm.activatedCapabilities.map((cap) => (
+                      <Badge key={cap.id} size="sm" variant="info">
+                        {cap.label}
+                      </Badge>
+                    ))}
+                  </div>
+                ) : null}
+
+                {decisionVm.recommendedRoles.length > 0 || decisionVm.releasedRoles.length > 0 ? (
+                  <div className="flex min-w-0 flex-wrap items-center gap-1">
+                    <span className="font-medium text-muted-foreground">{gt("Roles:")}</span>
+                    {decisionVm.recommendedRoles.map((role) => (
+                      <Badge key={`rec-${role.id}`} size="sm" variant="secondary">
+                        +{role.label}
+                      </Badge>
+                    ))}
+                    {decisionVm.releasedRoles.map((role) => (
+                      <Badge key={`rel-${role.id}`} size="sm" variant="outline">
+                        -{role.label}
+                      </Badge>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {transitionVms.length > 0 ? (
+              <div
+                data-slot="mission-control-mode-transitions"
+                className="min-w-0 max-w-full space-y-1"
+              >
+                <div className="font-medium text-muted-foreground">{gt("Mode transitions")}</div>
+                <ul className="min-w-0 max-w-full space-y-1">
+                  {transitionVms.map((transition) => (
+                    <li
+                      key={`${transition.transitionedAt}:${transition.fromMode}:${transition.toMode}:${transition.direction}:${transition.turnId ?? ""}`}
+                      data-slot="mode-transition-entry"
+                      className="min-w-0 max-w-full space-y-1 rounded border border-border/50 bg-background/50 p-1.5"
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center gap-1">
+                        <Badge
+                          size="sm"
+                          variant={transitionDirectionVariant(transition.direction)}
+                          data-slot="mode-transition-pill"
+                        >
+                          {transition.headline}
+                        </Badge>
+                      </div>
+                      <p className="min-w-0 break-words [overflow-wrap:anywhere] text-muted-foreground">
+                        {transition.rationaleSummary}
+                      </p>
+                      {transition.activatedCapabilities.length > 0 ||
+                      transition.deactivatedCapabilities.length > 0 ||
+                      transition.introducedRoles.length > 0 ||
+                      transition.releasedRoles.length > 0 ? (
+                        <div className="flex min-w-0 flex-wrap items-center gap-1">
+                          {transition.activatedCapabilities.map((cap) => (
+                            <Badge key={`act-${cap.id}`} size="sm" variant="info">
+                              +{cap.label}
+                            </Badge>
+                          ))}
+                          {transition.deactivatedCapabilities.map((cap) => (
+                            <Badge key={`deact-${cap.id}`} size="sm" variant="outline">
+                              -{cap.label}
+                            </Badge>
+                          ))}
+                          {transition.introducedRoles.map((role) => (
+                            <Badge key={`intro-${role.id}`} size="sm" variant="secondary">
+                              +{role.label}
+                            </Badge>
+                          ))}
+                          {transition.releasedRoles.map((role) => (
+                            <Badge key={`rel-${role.id}`} size="sm" variant="outline">
+                              -{role.label}
+                            </Badge>
+                          ))}
+                        </div>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+        </CollapsiblePanel>
+      </Collapsible>
+    </div>
+  );
+}
+
+function ExecutionTelemetryStrip({
+  telemetryVm,
+}: {
+  readonly telemetryVm: ExecutionTelemetryViewModel;
+}) {
+  const gt = useGT();
+  if (!telemetryVm.hasActivity) return null;
+
+  return (
+    <div
+      data-slot="mission-control-telemetry"
+      className="min-w-0 max-w-full space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-1.5 text-2xs"
+    >
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-1 font-medium text-foreground/90">
+        <span className="flex min-w-0 items-center gap-1">
+          <ActivityIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span className="truncate">{gt("Execution telemetry")}</span>
+        </span>
+        <span className="shrink-0 tabular-nums text-muted-foreground">
+          {telemetryVm.formattedCostUsd} · {telemetryVm.formattedDuration}
+        </span>
+      </div>
+
+      {telemetryVm.attributedTokens > 0 ? (
+        <div className="min-w-0 space-y-1">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-1 tabular-nums text-muted-foreground">
+            <span>
+              {gt("Direct {tokens} ({percent}%)", {
+                tokens: formatCompactCount(telemetryVm.directTokens),
+                percent: String(telemetryVm.directPercent),
+              })}
+            </span>
+            <span>
+              {gt("Overhead {tokens} ({percent}%)", {
+                tokens: formatCompactCount(telemetryVm.coordinationOverheadTokens),
+                percent: String(telemetryVm.overheadPercent),
+              })}
+            </span>
+          </div>
+          <div
+            aria-hidden="true"
+            className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted"
+          >
+            <div className="h-full bg-primary" style={{ width: `${telemetryVm.directPercent}%` }} />
+            <div
+              className="h-full bg-warning"
+              style={{ width: `${telemetryVm.overheadPercent}%` }}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      <div className="flex min-w-0 flex-wrap items-center gap-1">
+        {telemetryVm.deduplicatedReadsSaved > 0 || telemetryVm.totalTrackedFileReads > 0 ? (
+          <Badge size="sm" variant="outline">
+            <span className="tabular-nums">
+              {gt("Reads saved: {count}", {
+                count: String(telemetryVm.deduplicatedReadsSaved),
+              })}
+            </span>
+          </Badge>
+        ) : null}
+        {telemetryVm.mcpToolCallCount > 0 ? (
+          <Badge size="sm" variant="outline">
+            <span className="tabular-nums">
+              {gt("MCP calls: {count}", { count: String(telemetryVm.mcpToolCallCount) })}
+            </span>
+          </Badge>
+        ) : null}
+        {telemetryVm.verificationTotalCount > 0 ? (
+          <Badge
+            size="sm"
+            variant={telemetryVm.verificationFailCount > 0 ? "error" : "success"}
+          >
+            <span className="tabular-nums">
+              {gt("Verify: {passed} pass · {failed} fail", {
+                passed: String(telemetryVm.verificationPassCount),
+                failed: String(telemetryVm.verificationFailCount),
+              })}
+            </span>
+          </Badge>
+        ) : null}
+      </div>
+    </div>
+  );
 }
 
 function CopyableBaseShaChip({ baseSha }: { readonly baseSha: string }) {
@@ -77,17 +431,19 @@ function CopyableBaseShaChip({ baseSha }: { readonly baseSha: string }) {
 }
 
 function ChecklistDagItemRow({
-  dagItem,
+  treeNode,
   isHighlighted,
   registerRow,
+  onToggleCollapse,
   onJumpToDependency,
   onOpenFile,
   onVerifyDiff,
   onOpenReceipt,
 }: {
-  readonly dagItem: DerivedChecklistDagItem;
+  readonly treeNode: DerivedChecklistTreeNode;
   readonly isHighlighted: boolean;
   readonly registerRow: (id: string, node: HTMLLIElement | null) => void;
+  readonly onToggleCollapse: (id: string) => void;
   readonly onJumpToDependency: (dependencyId: string) => void;
   readonly onOpenFile: (filePath: string) => void;
   readonly onVerifyDiff: (dagItem: DerivedChecklistDagItem) => void;
@@ -96,14 +452,24 @@ function ChecklistDagItemRow({
   const gt = useGT();
   const [filesExpanded, setFilesExpanded] = useState(false);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
-  const { item, readiness, blockingIds, receipt } = dagItem;
+  const { dagItem, depth, isCollapsed, hasChildren, rollup } = treeNode;
+  const { item, executionStatus, blockingIds, receipt, blockedReason, failureReason } = dagItem;
+  const verificationSummary: VerificationEvidenceSummary = summarizeVerificationEvidence(
+    item.verificationEvidence,
+    receipt,
+  );
   const blockingSet = new Set(blockingIds);
   const files = item.files ?? [];
   const dependsOn = item.dependsOn ?? [];
   const hasDetails = Boolean(item.verifyCmd || item.acceptanceCriteria);
   const pinnableBaseSha = receipt?.baseSha ?? item.baseSha ?? null;
+  const visualDepth = Math.min(depth, 3);
+  const showVerificationBadge =
+    verificationSummary.totalCount > 0 ||
+    executionStatus === "completed" ||
+    executionStatus === "failed";
 
-  const readinessLabel = (value: ChecklistDagReadiness): string => {
+  const statusLabel = (value: ChecklistDagExecutionStatus): string => {
     switch (value) {
       case "ready":
         return gt("Ready");
@@ -113,12 +479,14 @@ function ChecklistDagItemRow({
         return gt("In progress");
       case "completed":
         return gt("Completed");
+      case "failed":
+        return gt("Failed");
     }
   };
 
-  const readinessVariant = (
-    value: ChecklistDagReadiness,
-  ): "info" | "warning" | "secondary" | "success" => {
+  const statusVariant = (
+    value: ChecklistDagExecutionStatus,
+  ): "info" | "warning" | "secondary" | "success" | "error" => {
     switch (value) {
       case "ready":
         return "info";
@@ -128,6 +496,29 @@ function ChecklistDagItemRow({
         return "secondary";
       case "completed":
         return "success";
+      case "failed":
+        return "error";
+    }
+  };
+
+  const evidenceKindLabel = (kind: VerificationEvidenceKind): string => {
+    switch (kind) {
+      case "test":
+        return gt("Test");
+      case "typecheck":
+        return gt("Typecheck");
+      case "lint":
+        return gt("Lint");
+      case "build":
+        return gt("Build");
+      case "diff_verified":
+        return gt("Diff");
+      case "acceptance_criteria":
+        return gt("Criteria");
+      case "independent_review":
+        return gt("Review");
+      case "completion_receipt":
+        return gt("Receipt");
     }
   };
 
@@ -155,20 +546,32 @@ function ChecklistDagItemRow({
     }
   };
 
+  const currentStatusLabel = statusLabel(executionStatus);
+
   return (
     <li
       ref={(node) => registerRow(item.id, node)}
       data-checklist-item-id={item.id}
+      data-depth={String(depth)}
+      data-parent-id={dagItem.parentId ?? undefined}
+      data-execution-status={executionStatus}
       data-highlighted={isHighlighted ? "true" : undefined}
       className={cn(
         "min-w-0 max-w-full rounded-md border border-transparent px-1.5 py-1 transition-colors motion-reduce:transition-none",
+        visualDepth === 1 && "ml-3 border-l border-l-border/60 pl-2",
+        visualDepth === 2 && "ml-6 border-l border-l-border/60 pl-2",
+        visualDepth >= 3 && "ml-9 border-l border-l-border/60 pl-2",
         isHighlighted && "border-primary/50 bg-primary/8 ring-1 ring-inset ring-primary/40",
       )}
     >
       <div className="flex min-w-0 items-start gap-1.5 text-xs leading-snug">
-        {item.status === "completed" ? (
+        {executionStatus === "completed" ? (
           <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0 text-success" aria-hidden="true" />
-        ) : item.status === "in_progress" ? (
+        ) : executionStatus === "failed" ? (
+          <XCircleIcon className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />
+        ) : executionStatus === "blocked" ? (
+          <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+        ) : executionStatus === "in_progress" ? (
           <CircleDotIcon className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
         ) : (
           <CircleIcon
@@ -178,26 +581,137 @@ function ChecklistDagItemRow({
         )}
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex min-w-0 flex-wrap items-center gap-1">
-            <Badge size="sm" variant={readinessVariant(readiness)}>
-              {readinessLabel(readiness)}
+            {hasChildren ? (
+              <Button
+                variant="ghost-muted"
+                size="micro"
+                aria-expanded={!isCollapsed}
+                aria-label={
+                  isCollapsed
+                    ? gt("Expand subtasks for {task}", { task: item.text })
+                    : gt("Collapse subtasks for {task}", { task: item.text })
+                }
+                onClick={() => onToggleCollapse(item.id)}
+              >
+                <ChevronDownIcon
+                  aria-hidden="true"
+                  className={cn(
+                    "transition-transform motion-reduce:transition-none",
+                    isCollapsed && "-rotate-90",
+                  )}
+                />
+                <span className="tabular-nums">
+                  {rollup.completed}/{rollup.total}
+                </span>
+              </Button>
+            ) : null}
+            <Badge size="sm" variant={statusVariant(executionStatus)}>
+              {currentStatusLabel}
             </Badge>
             {item.owner ? (
               <Badge size="sm" variant="secondary">
                 {item.owner}
               </Badge>
             ) : null}
+            {hasChildren && (rollup.blocked > 0 || rollup.failed > 0) ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Badge
+                      size="sm"
+                      variant={rollup.failed > 0 ? "error" : "warning"}
+                      data-slot="checklist-child-rollup"
+                    />
+                  }
+                >
+                  <span className="tabular-nums">
+                    {rollup.failed > 0
+                      ? gt("{count} failed", { count: String(rollup.failed) })
+                      : gt("{count} blocked", { count: String(rollup.blocked) })}
+                  </span>
+                </TooltipTrigger>
+                <TooltipPopup side="top">
+                  {gt(
+                    "Subtasks: {completed} done · {inProgress} active · {blocked} blocked · {failed} failed",
+                    {
+                      completed: String(rollup.completed),
+                      inProgress: String(rollup.inProgress),
+                      blocked: String(rollup.blocked),
+                      failed: String(rollup.failed),
+                    },
+                  )}
+                </TooltipPopup>
+              </Tooltip>
+            ) : null}
           </div>
 
           <span
             className={cn(
               "block min-w-0 break-words [overflow-wrap:anywhere]",
-              item.status === "completed" && "text-foreground/80",
-              item.status === "in_progress" && "font-medium text-foreground",
+              executionStatus === "completed" && "text-foreground/80",
+              executionStatus === "in_progress" && "font-medium text-foreground",
+              executionStatus === "failed" && "text-destructive-foreground",
             )}
           >
-            <span className="sr-only">{readinessLabel(readiness)}: </span>
+            <span className="sr-only">{currentStatusLabel}: </span>
             {item.text}
           </span>
+
+          {blockedReason !== null ? (
+            <p
+              data-slot="checklist-blocked-reason"
+              className="min-w-0 break-words [overflow-wrap:anywhere] rounded bg-warning/8 px-1.5 py-0.5 text-2xs text-warning-foreground"
+            >
+              <span className="font-medium">{gt("Blocked:")} </span>
+              {blockedReason}
+            </p>
+          ) : null}
+
+          {failureReason !== null ? (
+            <p
+              data-slot="checklist-failure-reason"
+              className="min-w-0 break-words [overflow-wrap:anywhere] rounded bg-destructive/8 px-1.5 py-0.5 text-2xs text-destructive-foreground"
+            >
+              <span className="font-medium">{gt("Failed:")} </span>
+              {failureReason}
+            </p>
+          ) : null}
+
+          {showVerificationBadge ? (
+            <div
+              data-slot="checklist-verification-row"
+              className="flex min-w-0 max-w-full flex-wrap items-center gap-1"
+            >
+              <Badge
+                size="sm"
+                variant={
+                  verificationSummary.status === "verified"
+                    ? "success"
+                    : verificationSummary.status === "failed"
+                      ? "error"
+                      : "outline"
+                }
+                data-slot="checklist-verification-badge"
+                data-verification-status={verificationSummary.status}
+              >
+                {verificationSummary.status === "verified" ? (
+                  <ShieldCheckIcon aria-hidden="true" />
+                ) : verificationSummary.status === "failed" ? (
+                  <ShieldAlertIcon aria-hidden="true" />
+                ) : null}
+                <span>
+                  {verificationSummary.status === "unverified"
+                    ? gt("Unverified")
+                    : verificationSummary.label}
+                </span>
+              </Badge>
+              {verificationSummary.kinds.map((kind) => (
+                <Badge key={kind} size="sm" variant="outline" data-verification-kind={kind}>
+                  {evidenceKindLabel(kind)}
+                </Badge>
+              ))}
+            </div>
+          ) : null}
 
           {dependsOn.length > 0 ? (
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
@@ -367,6 +881,12 @@ export function MissionControlChecklistDag({
   threadId,
   checklist,
   receipts,
+  adaptiveDecision,
+  modeTransitions,
+  telemetry,
+  reservationConflictMode,
+  scratchpad,
+  defaultStrategyExpanded = false,
   timestampFormat = "locale",
   onOpenFile,
   onOpenThread,
@@ -377,11 +897,55 @@ export function MissionControlChecklistDag({
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [activeReceiptItem, setActiveReceiptItem] = useState<DerivedChecklistDagItem | null>(null);
+  const [collapsedParentIds, setCollapsedParentIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
 
-  if (checklist.length === 0) return null;
+  const effectiveDecision = adaptiveDecision ?? scratchpad?.adaptiveDecision ?? null;
+  const effectiveTransitions = modeTransitions ?? scratchpad?.modeTransitions ?? [];
+  const effectiveTelemetry = telemetry ?? scratchpad?.telemetry ?? null;
+
+  const decisionVm = deriveAdaptiveDecisionViewModel(effectiveDecision, {
+    reservationConflictMode,
+  });
+  const transitionVms = deriveExecutionModeTransitionViewModels(effectiveTransitions, {
+    reservationConflictMode,
+  });
+  const telemetryVm = deriveExecutionTelemetryViewModel(effectiveTelemetry);
+
+  const hasStrategy = decisionVm !== null || transitionVms.length > 0;
+  const hasTelemetry = effectiveTelemetry != null && telemetryVm.hasActivity;
+
+  if (checklist.length === 0 && !hasStrategy && !hasTelemetry) return null;
 
   const dagItems = deriveChecklistDagState(checklist, receipts);
+  const dagById = new Map(dagItems.map((entry) => [entry.item.id, entry] as const));
+  const hierarchyTree = buildChecklistHierarchyTree(dagItems, { collapsedParentIds });
+  const visibleNodes = flattenVisibleChecklistTree(hierarchyTree);
   const completedCount = checklist.filter((item) => item.status === "completed").length;
+
+  let verifiedCount = 0;
+  let failedVerificationCount = 0;
+  let unverifiedCount = 0;
+  for (const dagItem of dagItems) {
+    const summary = summarizeVerificationEvidence(dagItem.item.verificationEvidence, dagItem.receipt);
+    if (summary.status === "verified") verifiedCount += 1;
+    else if (summary.status === "failed") failedVerificationCount += 1;
+    else unverifiedCount += 1;
+  }
+  const hasVerificationSignals = verifiedCount > 0 || failedVerificationCount > 0;
+
+  const toggleParentCollapse = (parentId: string) => {
+    setCollapsedParentIds((current) => {
+      const next = new Set(current);
+      if (next.has(parentId)) {
+        next.delete(parentId);
+      } else {
+        next.add(parentId);
+      }
+      return next;
+    });
+  };
 
   const registerRow = (id: string, node: HTMLLIElement | null) => {
     if (node) {
@@ -392,6 +956,26 @@ export function MissionControlChecklistDag({
   };
 
   const handleJumpToDependency = (dependencyId: string) => {
+    const ancestorsToExpand: Array<string> = [];
+    const seen = new Set<string>([dependencyId]);
+    let cursor = dagById.get(dependencyId)?.parentId ?? null;
+    while (cursor !== null && !seen.has(cursor)) {
+      seen.add(cursor);
+      if (collapsedParentIds.has(cursor)) {
+        ancestorsToExpand.push(cursor);
+      }
+      cursor = dagById.get(cursor)?.parentId ?? null;
+    }
+    if (ancestorsToExpand.length > 0) {
+      setCollapsedParentIds((current) => {
+        const next = new Set(current);
+        for (const id of ancestorsToExpand) {
+          next.delete(id);
+        }
+        return next;
+      });
+    }
+
     const target = rowRefs.current.get(dependencyId);
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -435,28 +1019,73 @@ export function MissionControlChecklistDag({
   };
 
   return (
-    <div data-slot="mission-control-checklist-dag" className="min-w-0 max-w-full space-y-1">
-      <div className="flex min-w-0 items-center justify-between gap-1 text-xs font-medium text-foreground/90">
-        <span className="truncate">{gt("Checklist")}</span>
-        <span className="shrink-0 tabular-nums text-muted-foreground">
-          {completedCount}/{checklist.length}
-        </span>
-      </div>
+    <div data-slot="mission-control-checklist-dag" className="min-w-0 max-w-full space-y-2">
+      {hasStrategy ? (
+        <ExecutionModeStrategyCard
+          decisionVm={decisionVm}
+          transitionVms={transitionVms}
+          defaultExpanded={defaultStrategyExpanded}
+        />
+      ) : null}
 
-      <ul aria-label={gt("Thread checklist")} className="min-w-0 max-w-full space-y-1">
-        {dagItems.map((dagItem) => (
-          <ChecklistDagItemRow
-            key={dagItem.item.id}
-            dagItem={dagItem}
-            isHighlighted={highlightedId === dagItem.item.id}
-            registerRow={registerRow}
-            onJumpToDependency={handleJumpToDependency}
-            onOpenFile={handleOpenFile}
-            onVerifyDiff={handleVerifyDiff}
-            onOpenReceipt={setActiveReceiptItem}
-          />
-        ))}
-      </ul>
+      {hasTelemetry ? <ExecutionTelemetryStrip telemetryVm={telemetryVm} /> : null}
+
+      {checklist.length > 0 ? (
+        <div className="min-w-0 max-w-full space-y-1">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-1 text-xs font-medium text-foreground/90">
+            <span className="truncate">{gt("Checklist")}</span>
+            <div className="flex shrink-0 flex-wrap items-center gap-1">
+              {hasVerificationSignals ? (
+                <div
+                  data-slot="checklist-verification-summary"
+                  className="flex flex-wrap items-center gap-1"
+                >
+                  {verifiedCount > 0 ? (
+                    <Badge size="sm" variant="success">
+                      <span className="tabular-nums">
+                        {gt("{count} verified", { count: String(verifiedCount) })}
+                      </span>
+                    </Badge>
+                  ) : null}
+                  {failedVerificationCount > 0 ? (
+                    <Badge size="sm" variant="error">
+                      <span className="tabular-nums">
+                        {gt("{count} failed", { count: String(failedVerificationCount) })}
+                      </span>
+                    </Badge>
+                  ) : null}
+                  {unverifiedCount > 0 ? (
+                    <Badge size="sm" variant="outline">
+                      <span className="tabular-nums">
+                        {gt("{count} unverified", { count: String(unverifiedCount) })}
+                      </span>
+                    </Badge>
+                  ) : null}
+                </div>
+              ) : null}
+              <span className="shrink-0 tabular-nums text-muted-foreground">
+                {completedCount}/{checklist.length}
+              </span>
+            </div>
+          </div>
+
+          <ul aria-label={gt("Thread checklist")} className="min-w-0 max-w-full space-y-1">
+            {visibleNodes.map((treeNode) => (
+              <ChecklistDagItemRow
+                key={treeNode.dagItem.item.id}
+                treeNode={treeNode}
+                isHighlighted={highlightedId === treeNode.dagItem.item.id}
+                registerRow={registerRow}
+                onToggleCollapse={toggleParentCollapse}
+                onJumpToDependency={handleJumpToDependency}
+                onOpenFile={handleOpenFile}
+                onVerifyDiff={handleVerifyDiff}
+                onOpenReceipt={setActiveReceiptItem}
+              />
+            ))}
+          </ul>
+        </div>
+      ) : null}
 
       <CompletionReceiptDrawer
         open={activeReceiptItem !== null && activeReceiptItem.receipt !== null}

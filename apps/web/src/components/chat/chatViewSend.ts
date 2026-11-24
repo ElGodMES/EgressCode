@@ -1,12 +1,9 @@
 import {
   CommandId,
-  DEFAULT_AGENT_ROLES,
-  normalizeAgentRoles,
   type EnvironmentId,
   type ModelSelection,
   type ScopedThreadRef,
   type ThreadId,
-  type AgentRoleAssignments,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
 } from "@egresscode/contracts";
 import {
@@ -18,7 +15,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@egresscode/client-runtime/state/runtime";
-import { resolveEffectiveNextTurnModelSelection } from "@egresscode/client-runtime/handoff";
+import type { AdaptiveExecutionSettingsPatch } from "@egresscode/client-runtime/team-send-plan";
 import { readLocalApi } from "../../localApi";
 import {
   getUploadedAttachments,
@@ -37,11 +34,6 @@ import {
   DraftId,
 } from "../../composerDraftStore";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@egresscode/shared/composerContextReferences";
-import {
-  formatAgentTeamLeadPrompt,
-  resolveTeamSelectionsFromRoleAssignments,
-  sanitizeModelSelectionOptions,
-} from "@egresscode/shared/agentTeamSend";
 import { createModelSelection } from "@egresscode/shared/model";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { getComposerPromptInjectionState, getComposerProviderState } from "./composerProviderState";
@@ -362,344 +354,36 @@ export const teamThreadSelectionsAtom = Atom.family((_threadId: string) =>
   Atom.make<true | null>(null).pipe(Atom.keepAlive),
 );
 
+export const routeAdaptiveExecutionOverrideAtom = Atom.family((_routeKey: string) =>
+  Atom.make<AdaptiveExecutionSettingsPatch | null>(null).pipe(Atom.keepAlive),
+);
+
 export {
+  AGENT_TEAM_SEND_BLOCK_MESSAGES,
+  agentTeamSendBlockReason,
+  applyTeamSendOverridePatch,
+  buildAgentTeamSendPlan,
   isAgentTeamThread,
+  readTeamSendOverride,
+  resolveAdaptiveExecutionSendPlan,
+  resolveAdaptiveTurnIdleCompaction,
+  resolveAgentTeamSend,
+  resolveDefaultInspectorSelection,
+  resolveEffectiveAdaptiveExecutionSettings,
+  resolveRouteTeamPendingHandoffSelection,
   resolveTeamSelectionsFromRoleAssignments,
-} from "@egresscode/shared/agentTeamSend";
-
-export interface AgentTeamSendPlan {
-  /** Hydrated selection the orchestrator's normal send dispatches with. */
-  readonly selection: ModelSelection;
-  /** Orchestrator brief + delegation instructions + teammate roster. */
-  readonly leadPrompt: string;
-  /** Prompt-injected effort for the resolved lead model, when applicable. */
-  readonly promptEffort?: string | null;
-}
-
-const FLASH_INSPECTOR_CANDIDATES: ReadonlyArray<{
-  readonly slugPattern: RegExp;
-  readonly lowEffortOption?: { readonly id: string; readonly value: string };
-}> = [
-  { slugPattern: /gemini.*flash/i, lowEffortOption: { id: "thinking_level", value: "low" } },
-  {
-    slugPattern: /gpt-6-luna|codex-spark|mini|flash/i,
-    lowEffortOption: { id: "reasoningEffort", value: "low" },
-  },
-  { slugPattern: /haiku/i, lowEffortOption: { id: "effort", value: "low" } },
-  { slugPattern: /^composer-2$/i, lowEffortOption: { id: "reasoning_effort", value: "low" } },
-];
-
-export function resolveDefaultInspectorSelection(
-  providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>,
-): ModelSelection | null {
-  const readyEntries = providerInstanceEntries.filter(
-    (entry) => entry.enabled && entry.isAvailable && entry.status === "ready",
-  );
-  for (const candidate of FLASH_INSPECTOR_CANDIDATES) {
-    for (const entry of readyEntries) {
-      const matched = entry.models.find((model) => candidate.slugPattern.test(model.slug));
-      if (matched) {
-        return createModelSelection(
-          entry.instanceId,
-          matched.slug,
-          candidate.lowEffortOption ? [candidate.lowEffortOption] : undefined,
-        );
-      }
-    }
-  }
-  return null;
-}
-
-export interface TeamSendOverride {
-  readonly sendToTeam: boolean;
-  readonly sendWithoutTeam: boolean;
-}
-
-const DEFAULT_TEAM_SEND_OVERRIDE: TeamSendOverride = {
-  sendToTeam: false,
-  sendWithoutTeam: false,
-};
-
-export function readTeamSendOverride(
-  overridesByRouteKey: Readonly<Record<string, TeamSendOverride>> | undefined,
-  routeKey: string,
-): TeamSendOverride {
-  return overridesByRouteKey?.[routeKey] ?? DEFAULT_TEAM_SEND_OVERRIDE;
-}
-
-export function applyTeamSendOverridePatch(
-  overridesByRouteKey: Readonly<Record<string, TeamSendOverride>>,
-  routeKey: string,
-  patch: Partial<TeamSendOverride>,
-): Readonly<Record<string, TeamSendOverride>> {
-  const previous = readTeamSendOverride(overridesByRouteKey, routeKey);
-  const next: TeamSendOverride = {
-    sendToTeam: patch.sendToTeam ?? previous.sendToTeam,
-    sendWithoutTeam: patch.sendWithoutTeam ?? previous.sendWithoutTeam,
-  };
-  if (
-    next.sendToTeam === previous.sendToTeam &&
-    next.sendWithoutTeam === previous.sendWithoutTeam
-  ) {
-    return overridesByRouteKey;
-  }
-  if (!next.sendToTeam && !next.sendWithoutTeam) {
-    if (!(routeKey in overridesByRouteKey)) {
-      return overridesByRouteKey;
-    }
-    const { [routeKey]: _removed, ...rest } = overridesByRouteKey;
-    return rest;
-  }
-  return {
-    ...overridesByRouteKey,
-    [routeKey]: next,
-  };
-}
-
-function providerCanLead(provider: ProviderInstanceEntry | undefined, model: string): boolean {
-  return (
-    !!provider?.enabled &&
-    provider.isAvailable &&
-    provider.status === "ready" &&
-    getAntigravitySendBlockReason(provider.snapshot, model) === null
-  );
-}
-
-export function resolveRouteTeamPendingHandoffSelection(input: {
-  readonly overridesByRouteKey: Readonly<Record<string, TeamSendOverride>> | undefined;
-  readonly routeKey: string;
-  readonly selectedModelSelection: ModelSelection | null | undefined;
-  readonly isExistingTeam: boolean;
-  readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null | undefined;
-  readonly roleAssignments: AgentRoleAssignments | undefined;
-  readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
-}): ModelSelection | null {
-  const override = readTeamSendOverride(input.overridesByRouteKey, input.routeKey);
-  const canOptInTeamSend =
-    (override.sendToTeam &&
-      resolveTeamSelectionsFromRoleAssignments(input.roleAssignments).length >= 2) ||
-    ((input.multipleModelSelections?.length ?? 0) >= 2 &&
-      input.roleAssignments?.orchestrator !== undefined);
-  const orchestratorSelection = input.roleAssignments?.orchestrator;
-  const orchestratorProviderEntry = orchestratorSelection
-    ? input.providerInstanceEntries.find(
-        (entry) => entry.instanceId === orchestratorSelection.instanceId,
-      )
-    : undefined;
-  const orchestratorAvailable =
-    orchestratorSelection !== undefined &&
-    providerCanLead(orchestratorProviderEntry, orchestratorSelection.model);
-  return resolveEffectiveNextTurnModelSelection({
-    selectedModelSelection: input.selectedModelSelection,
-    isExistingTeam: input.isExistingTeam,
-    sendToTeam: canOptInTeamSend,
-    sendWithoutTeam: override.sendWithoutTeam,
-    roleAssignments: input.roleAssignments,
-    orchestratorAvailable,
-  });
-}
-
-export function buildAgentTeamSendPlan(input: {
-  readonly selections: ReadonlyArray<ModelSelection>;
-  readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
-  readonly messageText: string;
-  readonly roleAssignments?: ReadonlyMap<string, ModelSelection> | undefined;
-  readonly roles?:
-    | ReadonlyArray<{ readonly id: string; readonly label: string; readonly prompt?: string }>
-    | undefined;
-  readonly isFollowUp?: boolean;
-  /** The model in the composer, used when the assigned lead is unavailable. */
-  readonly composerSelection?: ModelSelection | null | undefined;
-}): AgentTeamSendPlan | null {
-  const orchestratorAssignment = input.roleAssignments?.get("orchestrator");
-  if (!orchestratorAssignment) return null;
-  const normalizedRoles = input.roles ? normalizeAgentRoles(input.roles) : DEFAULT_AGENT_ROLES;
-  const providerFor = (instanceId: ModelSelection["instanceId"]) =>
-    input.providerInstanceEntries.find((entry) => entry.instanceId === instanceId);
-  const sanitizeSelection = (selection: ModelSelection) => {
-    const provider = providerFor(selection.instanceId);
-    const model = provider?.models.find((candidate) => candidate.slug === selection.model);
-    const optionDescriptors = model?.capabilities?.optionDescriptors;
-    const isDynamicAcpProvider =
-      provider?.driverKind === "acp" || provider?.driverKind === "acpRegistry";
-    const supportedOptionIds =
-      optionDescriptors === undefined || (isDynamicAcpProvider && optionDescriptors.length === 0)
-        ? undefined
-        : optionDescriptors.map((option) => option.id);
-    return sanitizeModelSelectionOptions(selection, supportedOptionIds);
-  };
-  const effectiveRoleAssignments = new Map(input.roleAssignments);
-  if (
-    !effectiveRoleAssignments.has("inspector") &&
-    normalizedRoles.some((role) => role.id === "inspector")
-  ) {
-    const defaultInspector = resolveDefaultInspectorSelection(input.providerInstanceEntries);
-    if (defaultInspector) effectiveRoleAssignments.set("inspector", defaultInspector);
-  }
-  const assignedLead = sanitizeSelection(orchestratorAssignment);
-  const picked = input.composerSelection ?? null;
-  const leadBase = providerCanLead(providerFor(assignedLead.instanceId), assignedLead.model)
-    ? assignedLead
-    : picked !== null && providerCanLead(providerFor(picked.instanceId), picked.model)
-      ? sanitizeSelection(picked)
-      : null;
-  if (leadBase === null) return null;
-  const leadProvider = providerFor(leadBase.instanceId);
-  if (!leadProvider) return null;
-  const leadProviderState = getComposerProviderState({
-    provider: leadProvider.driverKind,
-    model: leadBase.model,
-    models: leadProvider.models,
-    modelOptions: leadBase.options,
-    promptInjectionState: getComposerPromptInjectionState(input.messageText),
-  });
-  const leadPrompt = formatAgentTeamLeadPrompt({
-    selections: input.selections,
-    roles: normalizedRoles,
-    roleAssignments: effectiveRoleAssignments,
-    leadSelection: leadBase,
-    providerFor,
-    sanitizeSelection,
-    isFollowUp: input.isFollowUp ?? false,
-  });
-  return {
-    selection: createModelSelection(
-      leadBase.instanceId,
-      leadBase.model,
-      leadProviderState.modelOptionsForDispatch,
-    ),
-    leadPrompt,
-    ...(leadProviderState.promptEffort ? { promptEffort: leadProviderState.promptEffort } : {}),
-  };
-}
-
-export type AgentTeamSendBlockReason =
-  | "no-orchestrator"
-  | "too-few-models"
-  | "orchestrator-unavailable";
-
-export const AGENT_TEAM_SEND_BLOCK_MESSAGES: Record<AgentTeamSendBlockReason, string> = {
-  "no-orchestrator": "Assign an Orchestrator role to send to the team.",
-  "too-few-models": "A team needs at least 2 models.",
-  "orchestrator-unavailable": "Orchestrator model unavailable.",
-};
-
-/**
- * Why a team send cannot start, mirroring the checks `buildAgentTeamSendPlan`
- * makes before it returns null. Null when nothing blocks it.
- */
-export function agentTeamSendBlockReason(input: {
-  readonly selections: ReadonlyArray<ModelSelection>;
-  readonly roleAssignments: AgentRoleAssignments | undefined;
-  readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
-}): AgentTeamSendBlockReason | null {
-  const orchestratorAssignment = input.roleAssignments?.orchestrator;
-  if (!orchestratorAssignment) return "no-orchestrator";
-  if (input.selections.length < 2) return "too-few-models";
-  const leadBase =
-    input.selections.find(
-      (selection) =>
-        selection.instanceId === orchestratorAssignment.instanceId &&
-        selection.model === orchestratorAssignment.model,
-    ) ?? orchestratorAssignment;
-  const leadProvider = input.providerInstanceEntries.find(
-    (entry) => entry.instanceId === leadBase.instanceId,
-  );
-  if (
-    !leadProvider?.enabled ||
-    !leadProvider.isAvailable ||
-    leadProvider.status !== "ready" ||
-    getAntigravitySendBlockReason(leadProvider.snapshot, leadBase.model)
-  ) {
-    return "orchestrator-unavailable";
-  }
-  return null;
-}
-
-export type AgentTeamSendResolution =
-  | {
-      readonly kind: "team";
-      readonly plan: AgentTeamSendPlan;
-      readonly selections: ReadonlyArray<ModelSelection>;
-    }
-  | { readonly kind: "blocked"; readonly reason: AgentTeamSendBlockReason }
-  | { readonly kind: "none" };
-
-/** Resolves agent-team send from `sendToTeam` / role roster; blocks when the plan cannot be built. */
-export function resolveAgentTeamSend(
-  input: (
-    | {
-        readonly sendToTeam: boolean;
-        readonly sendWithoutTeam: boolean;
-        readonly overridesByRouteKey?: never;
-        readonly routeKey?: never;
-      }
-    | {
-        readonly overridesByRouteKey: Readonly<Record<string, TeamSendOverride>> | undefined;
-        readonly routeKey: string;
-        readonly sendToTeam?: never;
-        readonly sendWithoutTeam?: never;
-      }
-  ) & {
-    readonly isExistingTeam: boolean;
-    readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null;
-    readonly roleAssignments: AgentRoleAssignments | undefined;
-    readonly roles?:
-      | ReadonlyArray<{ readonly id: string; readonly label: string; readonly prompt?: string }>
-      | undefined;
-    readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
-    readonly messageText: string;
-    readonly composerSelection?: ModelSelection | null | undefined;
-  },
-): AgentTeamSendResolution {
-  const routeOverride =
-    input.routeKey !== undefined
-      ? readTeamSendOverride(input.overridesByRouteKey, input.routeKey)
-      : undefined;
-  const sendToTeam = routeOverride ? routeOverride.sendToTeam : (input.sendToTeam ?? false);
-  const sendWithoutTeam = routeOverride
-    ? routeOverride.sendWithoutTeam
-    : (input.sendWithoutTeam ?? false);
-  const optedIn = sendToTeam && !input.isExistingTeam;
-  const teamSelections =
-    optedIn || input.isExistingTeam
-      ? resolveTeamSelectionsFromRoleAssignments(input.roleAssignments)
-      : input.multipleModelSelections;
-  const plan =
-    sendWithoutTeam ||
-    teamSelections === null ||
-    (!input.isExistingTeam && teamSelections.length < 2)
-      ? null
-      : buildAgentTeamSendPlan({
-          selections: teamSelections,
-          providerInstanceEntries: input.providerInstanceEntries,
-          messageText: input.messageText,
-          roleAssignments:
-            input.roleAssignments && Object.keys(input.roleAssignments).length > 0
-              ? new Map(Object.entries(input.roleAssignments))
-              : undefined,
-          roles: input.roles,
-          isFollowUp: input.isExistingTeam,
-          composerSelection: input.composerSelection,
-        });
-  if (plan !== null && teamSelections !== null) {
-    return { kind: "team", plan, selections: teamSelections };
-  }
-  if (optedIn && !sendWithoutTeam) {
-    const reason =
-      agentTeamSendBlockReason({
-        selections: teamSelections ?? [],
-        roleAssignments: input.roleAssignments,
-        providerInstanceEntries: input.providerInstanceEntries,
-      }) ?? "orchestrator-unavailable";
-    // A usage-limited or offline lead must not swallow the click. The selected model can still send.
-    if (reason === "orchestrator-unavailable") {
-      return { kind: "none" };
-    }
-    return { kind: "blocked", reason };
-  }
-  return { kind: "none" };
-}
+  type AdaptiveExecutionSettingsPatch,
+  type AdaptiveSendPlanInput,
+  type AdaptiveSendPlanPreview,
+  type AgentTeamSendBlockReason,
+  type AgentTeamSendPlan,
+  type AgentTeamSendResolution,
+  type ExecutionModeCode,
+  type ResolvedExecutionModeMeta,
+  type TeamSendOverride,
+  type TeamSendProviderEntry,
+  type UsageSaverExecutionProfile,
+} from "@egresscode/client-runtime/team-send-plan";
 
 /**
  * The attachments a turn sends: the server's upload records when it takes uploads, otherwise

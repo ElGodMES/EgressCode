@@ -1,9 +1,21 @@
 import { T, useGT } from "gt-react-native";
 import { Button } from "../../components/ui/Button";
+import { ListChoiceRow } from "../../components/ui/ListChoiceRow";
 import {
   AuthSettingsWriteScope,
+  DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
+  DEFAULT_USAGE_SAVER_SETTINGS,
+  EXECUTION_MODES,
+  USAGE_SAVER_MODES,
   isManagedSettingPath,
+  type AdaptiveExecutionSettings,
+  type CapabilityTogglePolicy,
+  type ExecutionMode,
+  type ReservationConflictMode,
   type ServerSettingsPatch,
+  type UsageSaverMode,
+  type UsageSaverSettings,
 } from "@egresscode/contracts";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { AutoSettleDaysField } from "./components/AutoSettleDaysField";
@@ -11,10 +23,9 @@ import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScroll
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
 import type { ComponentProps } from "react";
-import { View } from "react-native";
+import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { DEFAULT_SERVER_SETTINGS } from "@egresscode/contracts";
 import { supportsSharedSettingsSync } from "@egresscode/client-runtime/state/shared-settings";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useEnvironments } from "../../state/environments";
@@ -129,9 +140,24 @@ export function AutoSettleSettingsRows(props: {
   const disabledFor = (...keys: string[]) =>
     disabled || managedSettingReason(displayTargets, keys) !== undefined;
   const afterDays = referenceSettings.sidebarAutoSettleAfterDays;
+  const adaptiveExecution =
+    referenceSettings.adaptiveExecution ?? DEFAULT_ADAPTIVE_EXECUTION_SETTINGS;
+  const usageSaver = referenceSettings.usageSaver ?? DEFAULT_USAGE_SAVER_SETTINGS;
+  const adaptiveFooter = managedSettingReason(displayTargets, ["adaptiveExecution"]);
+  const usageSaverFooter = managedSettingReason(displayTargets, ["usageSaver"]);
 
   return (
     <View className="gap-6">
+      <AdaptiveExecutionSettingsSection
+        adaptiveExecution={adaptiveExecution}
+        usageSaver={usageSaver}
+        adaptiveFooter={adaptiveFooter}
+        usageSaverFooter={usageSaverFooter}
+        disabled={disabled}
+        adaptiveDisabled={disabledFor("adaptiveExecution")}
+        usageSaverDisabled={disabledFor("usageSaver")}
+        onWrite={(patch) => props.write(patch)}
+      />
       {!projectSelected ? (
         <SettingsSection title={gt("Usage limits")}>
           <SettingsSwitchRow
@@ -206,6 +232,435 @@ export function AutoSettleSettingsRows(props: {
         </SettingsSection>
       ) : null}
     </View>
+  );
+}
+
+const CAPABILITY_POLICY_VALUES: readonly CapabilityTogglePolicy[] = [
+  "auto",
+  "enabled",
+  "disabled",
+];
+
+const CUSTOM_TOKEN_BUDGET_PRESETS: readonly (number | undefined)[] = [
+  undefined,
+  50_000,
+  100_000,
+  250_000,
+  500_000,
+];
+
+export interface AdaptiveExecutionSettingsSectionProps {
+  readonly adaptiveExecution: AdaptiveExecutionSettings;
+  readonly usageSaver: UsageSaverSettings;
+  readonly adaptiveFooter?: string | undefined;
+  readonly usageSaverFooter?: string | undefined;
+  readonly disabled: boolean;
+  readonly adaptiveDisabled?: boolean | undefined;
+  readonly usageSaverDisabled?: boolean | undefined;
+  readonly onWrite: (patch: Pick<ServerSettingsPatch, "adaptiveExecution" | "usageSaver">) => void;
+}
+
+export function AdaptiveExecutionSettingsSection(props: AdaptiveExecutionSettingsSectionProps) {
+  const gt = useGT();
+  const adaptiveDisabled = props.disabled || props.adaptiveDisabled === true;
+  const usageSaverDisabled = props.disabled || props.usageSaverDisabled === true;
+  const { adaptiveExecution, usageSaver } = props;
+
+  const updateAdaptive = (next: AdaptiveExecutionSettings) =>
+    props.onWrite({ adaptiveExecution: next });
+
+  const executionModeCopy = (mode: ExecutionMode): { label: string; description: string } => {
+    switch (mode) {
+      case "auto":
+        return {
+          label: gt("Automatic", { $context: "execution strategy mode" }),
+          description: gt("Select single agent, augmented, team, or hybrid per turn."),
+        };
+      case "native":
+        return {
+          label: gt("Single agent", { $context: "execution strategy mode" }),
+          description: gt("Direct provider execution without extra orchestration."),
+        };
+      case "augmented":
+        return {
+          label: gt("Augmented agent", { $context: "execution strategy mode" }),
+          description: gt("Single agent with selective scratchpad and checklist tools."),
+        };
+      case "team":
+        return {
+          label: gt("Orchestrator team", { $context: "execution strategy mode" }),
+          description: gt("Multi-agent delegation with shared state and review."),
+        };
+      case "hybrid":
+        return {
+          label: gt("Hybrid adaptive", { $context: "execution strategy mode" }),
+          description: gt("Start lean and escalate to a team when scope or risk grows."),
+        };
+      case "manual":
+        return {
+          label: gt("Manual policy", { $context: "execution strategy mode" }),
+          description: gt("Follow the explicit capability policies configured below."),
+        };
+    }
+  };
+
+  const capabilityPolicyLabel = (policy: CapabilityTogglePolicy): string => {
+    switch (policy) {
+      case "auto":
+        return gt("Auto");
+      case "enabled":
+        return gt("On");
+      case "disabled":
+        return gt("Off");
+    }
+  };
+
+  const capabilityRows: readonly {
+    readonly key: keyof AdaptiveExecutionSettings["capabilities"];
+    readonly label: string;
+    readonly description: string;
+  }[] = [
+    {
+      key: "scratchpadPolicy",
+      label: gt("Scratchpad"),
+      description: gt("Shared findings, decisions, and handoff notes."),
+    },
+    {
+      key: "checklistPolicy",
+      label: gt("Checklist"),
+      description: gt("Structured subtask DAG with verification tracking."),
+    },
+    {
+      key: "teamPolicy",
+      label: gt("Agent team"),
+      description: gt("Orchestrator delegation to specialist subagents."),
+    },
+  ];
+
+  const reservationChoices: readonly {
+    readonly mode: ReservationConflictMode;
+    readonly label: string;
+    readonly description: string;
+  }[] = [
+    {
+      mode: "warn",
+      label: gt("Advisory (Warn)"),
+      description: gt("Warn on overlapping file reservations without blocking writes."),
+    },
+    {
+      mode: "enforce",
+      label: gt("Enforce (Block)"),
+      description: gt("Block overlapping writes to files reserved by another thread."),
+    },
+  ];
+
+  return (
+    <View className="gap-6">
+      <SettingsSection title={gt("Execution mode")} footer={props.adaptiveFooter}>
+        {EXECUTION_MODES.map((mode, index) => {
+          const copy = executionModeCopy(mode);
+          return (
+            <ListChoiceRow
+              key={mode}
+              label={copy.label}
+              description={copy.description}
+              selected={adaptiveExecution.executionMode === mode}
+              separated={index > 0}
+              disabled={adaptiveDisabled}
+              onPress={() => updateAdaptive({ ...adaptiveExecution, executionMode: mode })}
+            />
+          );
+        })}
+      </SettingsSection>
+
+      <SettingsSection title={gt("Capability policies")} footer={props.adaptiveFooter}>
+        {capabilityRows.map((row, index) => {
+          const selectedPolicy = adaptiveExecution.capabilities[row.key];
+          return (
+            <View
+              key={row.key}
+              className={
+                index === 0
+                  ? "min-w-0 gap-2.5 px-4 py-3"
+                  : "min-w-0 gap-2.5 border-t border-border-subtle px-4 py-3"
+              }
+            >
+              <View className="min-w-0 gap-0.5">
+                <Text className="text-base font-ec-medium text-foreground">{row.label}</Text>
+                <Text className="text-xs leading-normal text-foreground-muted">
+                  {row.description}
+                </Text>
+              </View>
+              <View className="min-w-0 flex-row flex-wrap items-center gap-1.5">
+                {CAPABILITY_POLICY_VALUES.map((policy) => {
+                  const selected = selectedPolicy === policy;
+                  return (
+                    <Pressable
+                      key={`${row.key}:${policy}`}
+                      accessibilityRole="radio"
+                      accessibilityLabel={gt("{capability}: {policy}", {
+                        capability: row.label,
+                        policy: capabilityPolicyLabel(policy),
+                      })}
+                      accessibilityState={{ checked: selected, disabled: adaptiveDisabled }}
+                      disabled={adaptiveDisabled}
+                      onPress={() =>
+                        updateAdaptive({
+                          ...adaptiveExecution,
+                          capabilities: {
+                            ...adaptiveExecution.capabilities,
+                            [row.key]: policy,
+                          },
+                        })
+                      }
+                      className={
+                        selected
+                          ? "min-h-[36px] items-center justify-center rounded-full border border-primary bg-primary px-3 py-1.5"
+                          : "min-h-[36px] items-center justify-center rounded-full border border-border bg-subtle px-3 py-1.5"
+                      }
+                    >
+                      <Text
+                        className={
+                          selected
+                            ? "text-xs font-ec-bold text-primary-foreground"
+                            : "text-xs font-ec-medium text-foreground-secondary"
+                        }
+                      >
+                        {capabilityPolicyLabel(policy)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          );
+        })}
+      </SettingsSection>
+
+      <SettingsSection title={gt("Reservation conflict mode")} footer={props.adaptiveFooter}>
+        {reservationChoices.map((choice, index) => (
+          <ListChoiceRow
+            key={choice.mode}
+            label={choice.label}
+            description={choice.description}
+            selected={adaptiveExecution.orchestrationPolicy.reservationConflictMode === choice.mode}
+            separated={index > 0}
+            disabled={adaptiveDisabled}
+            onPress={() =>
+              updateAdaptive({
+                ...adaptiveExecution,
+                orchestrationPolicy: {
+                  ...adaptiveExecution.orchestrationPolicy,
+                  reservationConflictMode: choice.mode,
+                },
+              })
+            }
+          />
+        ))}
+        <SettingsSwitchRow
+          icon="bolt.circle"
+          label={gt("Dynamic escalation")}
+          subtitle={gt("Allow hybrid runs to escalate or de-escalate mid-turn.")}
+          value={adaptiveExecution.orchestrationPolicy.allowDynamicEscalation}
+          disabled={adaptiveDisabled}
+          onValueChange={(value) =>
+            updateAdaptive({
+              ...adaptiveExecution,
+              orchestrationPolicy: {
+                ...adaptiveExecution.orchestrationPolicy,
+                allowDynamicEscalation: value,
+              },
+            })
+          }
+        />
+      </SettingsSection>
+
+      <UsageSaverSettingsSection
+        usageSaver={usageSaver}
+        defaultParallelAgents={adaptiveExecution.orchestrationPolicy.maxParallelAgents}
+        footer={props.usageSaverFooter}
+        disabled={usageSaverDisabled}
+        onChange={(next) => props.onWrite({ usageSaver: next })}
+      />
+    </View>
+  );
+}
+
+function UsageSaverSettingsSection(props: {
+  readonly usageSaver: UsageSaverSettings;
+  readonly defaultParallelAgents: number;
+  readonly footer?: string | undefined;
+  readonly disabled: boolean;
+  readonly onChange: (next: UsageSaverSettings) => void;
+}) {
+  const gt = useGT();
+  const { usageSaver, defaultParallelAgents, footer, disabled, onChange } = props;
+
+  const usageSaverCopy = (mode: UsageSaverMode): { label: string; description: string } => {
+    switch (mode) {
+      case "efficiency-first":
+        return {
+          label: gt("Efficiency first", { $context: "usage saver preference" }),
+          description: gt("Minimize overhead, favor native mode, and compact earlier."),
+        };
+      case "balanced":
+        return {
+          label: gt("Balanced", { $context: "usage saver preference" }),
+          description: gt("Default balance of speed, token cost, and verification."),
+        };
+      case "quality-first":
+        return {
+          label: gt("Quality first", { $context: "usage saver preference" }),
+          description: gt("Deeper verification and structured planning on complex work."),
+        };
+      case "maximum-verification":
+        return {
+          label: gt("Maximum verification", { $context: "usage saver preference" }),
+          description: gt("Require independent verification and extra review rounds."),
+        };
+      case "custom":
+        return {
+          label: gt("Custom budget", { $context: "usage saver preference" }),
+          description: gt("Apply explicit token and parallel subagent limits."),
+        };
+    }
+  };
+
+  const customParallelSubagents =
+    usageSaver.customBudget?.maxParallelSubagents ?? defaultParallelAgents;
+  const customMaxTotalTokens = usageSaver.customBudget?.maxTotalTokens;
+
+  return (
+    <SettingsSection title={gt("Usage saver")} footer={footer}>
+      {USAGE_SAVER_MODES.map((mode, index) => {
+        const copy = usageSaverCopy(mode);
+        return (
+          <ListChoiceRow
+            key={mode}
+            label={copy.label}
+            description={copy.description}
+            selected={usageSaver.mode === mode}
+            separated={index > 0}
+            disabled={disabled}
+            onPress={() => onChange({ ...usageSaver, mode })}
+          />
+        );
+      })}
+      <SettingsSwitchRow
+        icon="checkmark.circle"
+        label={gt("Preserve verification quality")}
+        subtitle={gt(
+          "Never skip required tests, typechecks, or review gates when reducing usage.",
+        )}
+        value={usageSaver.preserveVerificationQuality}
+        disabled={disabled}
+        onValueChange={(value) => onChange({ ...usageSaver, preserveVerificationQuality: value })}
+      />
+      {usageSaver.mode === "custom" ? (
+        <View className="min-w-0 gap-3 border-t border-border-subtle px-4 py-3">
+          <View className="min-w-0 flex-row flex-wrap items-center justify-between gap-2">
+            <View className="min-w-0 flex-1">
+              <Text className="text-sm font-ec-medium text-foreground">
+                <T>Max parallel subagents</T>
+              </Text>
+              <Text className="text-2xs text-foreground-muted">
+                <T>Range: 1 to 16 concurrent subagents.</T>
+              </Text>
+            </View>
+            <View className="flex-row items-center gap-2">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={gt("Decrease max parallel subagents")}
+                disabled={disabled || customParallelSubagents <= 1}
+                onPress={() =>
+                  onChange({
+                    ...usageSaver,
+                    customBudget: {
+                      ...usageSaver.customBudget,
+                      maxParallelSubagents: Math.max(1, customParallelSubagents - 1),
+                    },
+                  })
+                }
+                className="min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-border bg-subtle"
+              >
+                <Text className="text-base font-ec-bold text-foreground">-</Text>
+              </Pressable>
+              <Text className="min-w-[28px] text-center text-sm font-ec-bold tabular-nums text-foreground">
+                {String(customParallelSubagents)}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={gt("Increase max parallel subagents")}
+                disabled={disabled || customParallelSubagents >= 16}
+                onPress={() =>
+                  onChange({
+                    ...usageSaver,
+                    customBudget: {
+                      ...usageSaver.customBudget,
+                      maxParallelSubagents: Math.min(16, customParallelSubagents + 1),
+                    },
+                  })
+                }
+                className="min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-border bg-subtle"
+              >
+                <Text className="text-base font-ec-bold text-foreground">+</Text>
+              </Pressable>
+            </View>
+          </View>
+
+          <View className="min-w-0 gap-1.5">
+            <Text className="text-sm font-ec-medium text-foreground">
+              <T>Max total tokens</T>
+            </Text>
+            <View className="min-w-0 flex-row flex-wrap items-center gap-1.5">
+              {CUSTOM_TOKEN_BUDGET_PRESETS.map((preset) => {
+                const selected = customMaxTotalTokens === preset;
+                const label =
+                  preset === undefined
+                    ? gt("No limit")
+                    : gt("{count}k", { count: String(Math.round(preset / 1_000)) });
+                return (
+                  <Pressable
+                    key={preset === undefined ? "unlimited" : String(preset)}
+                    accessibilityRole="radio"
+                    accessibilityLabel={gt("Max total tokens: {label}", { label })}
+                    accessibilityState={{ checked: selected, disabled }}
+                    disabled={disabled}
+                    onPress={() => {
+                      const nextBudget = { ...usageSaver.customBudget };
+                      if (preset === undefined) {
+                        delete nextBudget.maxTotalTokens;
+                      } else {
+                        nextBudget.maxTotalTokens = preset;
+                      }
+                      onChange({
+                        ...usageSaver,
+                        customBudget: nextBudget,
+                      });
+                    }}
+                    className={
+                      selected
+                        ? "min-h-[36px] items-center justify-center rounded-full border border-primary bg-primary px-3 py-1.5"
+                        : "min-h-[36px] items-center justify-center rounded-full border border-border bg-subtle px-3 py-1.5"
+                    }
+                  >
+                    <Text
+                      className={
+                        selected
+                          ? "text-xs font-ec-bold tabular-nums text-primary-foreground"
+                          : "text-xs font-ec-medium tabular-nums text-foreground-secondary"
+                      }
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        </View>
+      ) : null}
+    </SettingsSection>
   );
 }
 

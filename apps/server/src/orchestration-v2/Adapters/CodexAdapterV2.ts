@@ -356,6 +356,15 @@ export const CodexProviderCapabilitiesV2 = {
   runtimePolicy: {
     enforcement: "native",
   },
+  adaptiveExecution: {
+    supportsCompaction: true,
+    defaultContextWindowTokens: 200_000,
+    supportsNativeTaskManagement: true,
+    supportsStructuredOutput: true,
+    supportsReasoningEffort: true,
+    supportsCostTelemetry: true,
+    maxConcurrentSubagents: 6,
+  },
 } satisfies OrchestrationV2ProviderCapabilities;
 
 function toProtocolError(

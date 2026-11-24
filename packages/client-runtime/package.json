@@ -131,6 +131,10 @@
       "types": "./src/missionControl.ts",
       "default": "./src/missionControl.ts"
     },
+    "./team-send-plan": {
+      "types": "./src/teamSendPlan.ts",
+      "default": "./src/teamSendPlan.ts"
+    },
     "./media-reference": {
       "types": "./src/mediaReference.ts",
       "default": "./src/mediaReference.ts"

@@ -71,6 +71,16 @@ const FxProviderCapabilitiesV2 = {
     supportsSubagents: true,
     emitsSubagentLifecycle: true,
   },
+  adaptiveExecution: {
+    ...AcpProviderCapabilitiesV2.adaptiveExecution,
+    supportsCompaction: false,
+    defaultContextWindowTokens: null,
+    supportsNativeTaskManagement: false,
+    supportsStructuredOutput: false,
+    supportsReasoningEffort: true,
+    supportsCostTelemetry: false,
+    maxConcurrentSubagents: 4,
+  },
 } satisfies OrchestrationV2ProviderCapabilities;
 
 const FxSubagentRequest = Schema.Union([

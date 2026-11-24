@@ -1,11 +1,14 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   NodeId,
   OrchestratorMcpFailure,
   type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadScratchpadItem,
   type OrchestrationV2ThreadShell,
+  type Project,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -13,7 +16,6 @@ import {
 import {
   MAX_TEAM_SCRATCHPAD_FILE_BYTES,
   serializeScratchpad,
-  type ChecklistItem,
 } from "@egresscode/shared/scratchpad";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -34,6 +36,8 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../../project/ProjectService.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import {
   findOverlappingTeamReservations,
   listTeamCompletionReceipts,
@@ -61,6 +65,8 @@ import { LEAF_INSPECTOR_PROMPT_MARKER, taskPrompt } from "../../delegatedTaskMod
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import * as BuildHintHandlers from "../buildHint/handlers.ts";
+import { BuildHintToolkit } from "../buildHint/tools.ts";
 import * as ScratchpadHandlers from "./handlers.ts";
 import { ScratchpadToolkit } from "./tools.ts";
 
@@ -268,7 +274,7 @@ it.effect(
           configLayer,
         );
 
-        let initialItems: ReadonlyArray<ChecklistItem> = [];
+        let initialItems: ReadonlyArray<OrchestrationV2ThreadScratchpadItem> = [];
         let scratchpadRev = "0";
 
         // 1. A subagent writes: both files land under the environment state dir,
@@ -2464,6 +2470,496 @@ it.effect(
         expect(Buffer.byteLength(small.notes!, "utf8")).toBeLessThanOrEqual(2_000 + 256);
         expect(serialized(small)).toBeLessThanOrEqual(10_240);
         expect(small.notes).not.toMatch(loneSurrogate);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "exposes intelligent ec_scratchpad metadata, dedup, supersession, and relevance-filtered reads through MCP",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "scratchpad-mcp-intel-" });
+        const rootA = path.join(baseDir, "root-a");
+        const rootB = path.join(baseDir, "root-b");
+        yield* fs.makeDirectory(rootA, { recursive: true });
+        yield* fs.makeDirectory(rootB, { recursive: true });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.ServerConfig.layerTest(baseDir, baseDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:mcp-intel-team");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+
+          const first = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Inspector",
+              heading: "Session timeout",
+              note: "<thinking>scratch</thinking>Session timeout is 30 minutes in auth.ts.",
+              kind: "verified_fact",
+              scope: "project",
+              root: rootA,
+              files: ["src/auth.ts"],
+              tags: ["auth"],
+            }),
+          );
+          expect(first?.deduplicated).toBe(false);
+          expect(first?.version).toBe(1);
+          expect(first?.entryId).toBeDefined();
+
+          const duplicate = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              heading: "Session timeout",
+              note: "Session   timeout is 30 minutes in auth.ts.",
+              kind: "verified_fact",
+              scope: "project",
+              root: rootA,
+              files: ["src/auth.ts"],
+              tags: ["session"],
+            }),
+          );
+          expect(duplicate?.deduplicated).toBe(true);
+          expect(duplicate?.entryId).toBe(first?.entryId);
+          expect(duplicate?.version).toBe(2);
+
+          const hyp = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              heading: "Timeout theory",
+              note: "Maybe session timeout resets on websocket ping.",
+              kind: "hypothesis",
+              scope: "project",
+              root: rootA,
+              confidence: 0.3,
+            }),
+          );
+          expect(hyp?.entryId).toBeDefined();
+
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Inspector",
+              heading: "Other root note",
+              note: "Session timeout in root B is 60 minutes.",
+              kind: "verified_fact",
+              scope: "project",
+              root: rootB,
+            }),
+          );
+
+          // Structured read returns entries, isolates rootA, excludes hypotheses when requested.
+          const queried = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              query: "session timeout",
+              files: ["src/auth.ts"],
+              root: rootA,
+              verifiedOnly: true,
+              excludeHypotheses: true,
+            }),
+          );
+          expect(queried?.entries).toHaveLength(1);
+          expect(queried?.entries?.[0]?.metadata?.id).toBe(first?.entryId);
+          expect(queried?.notes).not.toContain("<thinking>");
+          expect(queried?.notes).not.toContain("60 minutes");
+
+          // Plain legacy read still omits `entries` key for backward compatibility.
+          const legacyRead = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read" }),
+          );
+          expect(legacyRead).not.toHaveProperty("entries");
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "exposes evidence-based ec_checklist statuses, DAG gates, evidence enforcement, and reassign_item through MCP",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "checklist-mcp-intel-" });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.ServerConfig.layerTest(baseDir, baseDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:mcp-checklist-team");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+
+          yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: [
+                { id: "epic-1", text: "Ship Wave 2D", status: "in_progress", owner: "Orchestrator" },
+                {
+                  id: "sub-1",
+                  text: "Add store tests",
+                  parentId: "epic-1",
+                  discoveredFromId: "epic-1",
+                  status: "pending",
+                  owner: "Coder-1",
+                },
+              ],
+            }),
+          );
+
+          // Parent cannot complete while child is incomplete.
+          const parentEarlyExit = yield* Effect.exit(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "update_item",
+                id: "epic-1",
+                status: "completed",
+              }),
+            ),
+          );
+          expect(Exit.isFailure(parentEarlyExit)).toBe(true);
+
+          // Mark child failed with evidence, then recover via reassign_item preserving history.
+          yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update_item",
+              id: "sub-1",
+              status: "failed",
+              failureReason: "Flaky port bind on worker 1",
+              verificationEvidence: [
+                {
+                  kind: "test",
+                  passed: false,
+                  summary: "Port conflict",
+                  recordedAt: isoAtOffsetMs(1_000),
+                },
+              ],
+            }),
+          );
+
+          const reassigned = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "reassign_item",
+              id: "sub-1",
+              owner: "Coder-2",
+            }),
+          );
+          const subAfterReassign = reassigned?.items.find((item) => item.id === "sub-1");
+          expect(subAfterReassign?.status).toBe("pending");
+          expect(subAfterReassign?.owner).toBe("Coder-2");
+          expect(subAfterReassign?.failureReason).toBe("Flaky port bind on worker 1");
+          expect(subAfterReassign?.verificationEvidence).toHaveLength(1);
+
+          // Evidence gate blocks completion without passing evidence.
+          const gateReject = yield* Effect.exit(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "update_item",
+                id: "sub-1",
+                status: "completed",
+                enforceEvidenceGate: true,
+              }),
+            ),
+          );
+          expect(Exit.isFailure(gateReject)).toBe(true);
+
+          // Providing passing evidence completes child, then allows parent completion.
+          const subDone = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update_item",
+              id: "sub-1",
+              status: "completed",
+              enforceEvidenceGate: true,
+              verificationEvidence: [
+                {
+                  kind: "test",
+                  passed: true,
+                  summary: "All store tests passed",
+                  recordedAt: isoAtOffsetMs(2_000),
+                },
+              ],
+            }),
+          );
+          expect(subDone?.items.find((item) => item.id === "sub-1")?.status).toBe("completed");
+          expect(
+            subDone?.items.find((item) => item.id === "sub-1")?.verificationEvidence,
+          ).toHaveLength(2);
+
+          const epicDone = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update_item",
+              id: "epic-1",
+              status: "completed",
+            }),
+          );
+          expect(epicDone?.items.find((item) => item.id === "epic-1")?.status).toBe("completed");
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "enforces adaptive reservationConflictMode='enforce' on ec_build_hint while ignoring caller children",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "build-hint-enforce-" });
+        const workspaceRoot = path.join(baseDir, "repo");
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+        yield* fs.writeFileString(path.join(workspaceRoot, "src", "auth.ts"), "export const a = 1;\n");
+
+        const projectId = ProjectId.make("project:build-hint-enforce");
+        const teamThreadId = ThreadId.make("thread:enforce-team");
+        const coderAId = ThreadId.make("thread:enforce-coder-a");
+        const coderBId = ThreadId.make("thread:enforce-coder-b");
+
+        const makeSubagent = (id: ThreadId, title: string): OrchestrationV2ThreadShell => ({
+          ...liveThreadShell(id),
+          projectId,
+          title,
+          worktreePath: workspaceRoot,
+          lineage: {
+            rootThreadId: teamThreadId,
+            parentThreadId: teamThreadId,
+            relationshipToParent: "subagent",
+            sideChat: false,
+          },
+        });
+        const parentShell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(teamThreadId),
+          projectId,
+          title: "Orchestrator",
+          worktreePath: workspaceRoot,
+        };
+        const shells: Readonly<Record<string, OrchestrationV2ThreadShell>> = {
+          [teamThreadId]: parentShell,
+          [coderAId]: makeSubagent(coderAId, "Coder A"),
+          [coderBId]: makeSubagent(coderBId, "Coder B"),
+        };
+        const project: Project = {
+          id: projectId,
+          title: "Enforce Repo",
+          workspaceRoot,
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          deletedAt: null,
+        };
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.ServerConfig.layerTest(baseDir, baseDir)),
+        );
+
+        const makeBuildHintLayer = (callerId: ThreadId) =>
+          McpToolAccess.HandlersLayer.layer(BuildHintHandlers.layer).pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                NodeServices.layer,
+                configLayer,
+                Layer.succeed(McpInvocationContext.McpInvocationContext, {
+                  environmentId,
+                  requestNamespace: `provider:${callerId}`,
+                  thread: {
+                    threadId: callerId,
+                    providerSessionId: `provider:${callerId}`,
+                    providerInstanceId: ProviderInstanceId.make("codex"),
+                  },
+                  client: undefined,
+                  capabilities: new Set(["orchestration" as const]),
+                  issuedAt: 0,
+                }),
+                Layer.mock(ThreadManagement.ThreadManagementService)({
+                  getThreadShell: ((id: ThreadId) => Effect.succeed(shells[id] ?? null)) as never,
+                  listProjectThreads: (() =>
+                    Effect.succeed(
+                      Object.values(shells).map((shell) => ({
+                        id: shell.id,
+                        projectId: shell.projectId,
+                        title: shell.title,
+                        lineage: shell.lineage,
+                        delegatedFrom: shell.delegatedFrom,
+                        settledOverride: shell.settledOverride,
+                        settledAt: shell.settledAt,
+                        snoozedUntil: shell.snoozedUntil,
+                        updatedAt: shell.updatedAt,
+                      })),
+                    )) as never,
+                  getThreadRecords: ((id: ThreadId) => {
+                    const shell = shells[id];
+                    return shell === undefined
+                      ? Effect.fail(
+                          new ThreadManagement.ThreadManagementThreadNotFoundError({
+                            projectId,
+                            threadId: id,
+                          }),
+                        )
+                      : Effect.succeed({
+                          thread: idleThreadProjection(shell).thread,
+                          subagents:
+                            id === teamThreadId
+                              ? [coderAId, coderBId].map((childId, index) => ({
+                                  id: NodeId.make(`subagent:${id}:${index}`),
+                                  threadId: id,
+                                  runId: null,
+                                  parentNodeId: NodeId.make(`node:${id}`),
+                                  origin: "app_owned" as const,
+                                  createdBy: "agent" as const,
+                                  driver: "codex" as const,
+                                  providerInstanceId: shell.providerInstanceId,
+                                  providerThreadId: null,
+                                  childThreadId: childId,
+                                  nativeTaskRef: null,
+                                  prompt: taskPrompt({ task: "Work", role: "implementation" }),
+                                  title: null,
+                                  model: null,
+                                  status: "running" as const,
+                                  result: null,
+                                  startedAt: null,
+                                  completedAt: null,
+                                  updatedAt: shell.updatedAt,
+                                  promptOmitted: false,
+                                  resultOmitted: false,
+                                }))
+                              : [],
+                          messages: [],
+                        });
+                  }) as never,
+                  getProjectThreadRecords: ((recordInput: { readonly threadId: ThreadId }) =>
+                    Effect.succeed({
+                      thread: shells[recordInput.threadId] ?? null,
+                      runs: [],
+                      messages: [],
+                      turnItems: [],
+                      providerSessions: [],
+                      providerThreads: [],
+                      providerTurns: [],
+                      checkpoints: [],
+                      pendingRequests: [],
+                      subagents: [],
+                      transfers: [],
+                    })) as never,
+                }),
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: () => Effect.succeedSome(project),
+                }),
+                Layer.mock(ServerSettings.ServerSettingsService)({
+                  getSettings: Effect.succeed({
+                    ...DEFAULT_SERVER_SETTINGS,
+                    adaptiveExecution: {
+                      ...DEFAULT_SERVER_SETTINGS.adaptiveExecution,
+                      orchestrationPolicy: {
+                        ...DEFAULT_SERVER_SETTINGS.adaptiveExecution.orchestrationPolicy,
+                        reservationConflictMode: "enforce" as const,
+                      },
+                    },
+                  }),
+                }),
+              ),
+            ),
+          );
+
+        yield* pinClock;
+
+        // 1. Coder A reserves src/auth.ts under enforce policy.
+        const reservedA = yield* Effect.gen(function* () {
+          const toolkit = yield* BuildHintToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_build_hint", {
+              action: "reserve",
+              path: workspaceRoot,
+              files: ["src/auth.ts"],
+            }),
+          );
+        }).pipe(Effect.provide(makeBuildHintLayer(coderAId)));
+        expect(reservedA?.clear).toBe(true);
+        const reservationAId = reservedA?.reservation?.id;
+        expect(reservationAId).toBeDefined();
+
+        // 2. Coder B attempting overlapping reservation is rejected with reservation_conflict.
+        const exitB = yield* Effect.exit(
+          Effect.gen(function* () {
+            const toolkit = yield* BuildHintToolkit;
+            return yield* toolkit
+              .handle("ec_build_hint", {
+                action: "reserve",
+                path: workspaceRoot,
+                files: ["src/auth.ts"],
+              })
+              .pipe(Stream.unwrap, Stream.runCollect);
+          }).pipe(Effect.provide(makeBuildHintLayer(coderBId))),
+        );
+        const failureB: unknown = Exit.isFailure(exitB)
+          ? Cause.squash(exitB.cause)
+          : exitB.value.at(-1)?.isFailure
+            ? exitB.value.at(-1)?.result
+            : undefined;
+        expect(isOrchestratorMcpFailure(failureB)).toBe(true);
+        if (!isOrchestratorMcpFailure(failureB)) {
+          throw new Error(`Expected OrchestratorMcpFailure, got: ${String(failureB)}`);
+        }
+        expect(failureB.code).toBe("invalid_request");
+        expect(failureB.message).toContain("reservation_conflict");
+        expect(failureB.message).toContain(reservationAId!);
+
+        // 3. Parent Orchestrator is NOT blocked by its own child Coder A.
+        const reservedParent = yield* Effect.gen(function* () {
+          const toolkit = yield* BuildHintToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_build_hint", {
+              action: "reserve",
+              path: workspaceRoot,
+              files: ["src/auth.ts"],
+            }),
+          );
+        }).pipe(Effect.provide(makeBuildHintLayer(teamThreadId)));
+        expect(reservedParent?.reservation?.ownerThreadId).toBe(teamThreadId);
+
+        // 4. After releasing parent & Coder A reservations, Coder B succeeds.
+        yield* Effect.gen(function* () {
+          const toolkit = yield* BuildHintToolkit;
+          yield* lastResult(
+            toolkit.handle("ec_build_hint", {
+              action: "release",
+              reservationId: reservedParent!.reservation!.id,
+            }),
+          );
+          yield* lastResult(
+            toolkit.handle("ec_build_hint", {
+              action: "release",
+              reservationId: reservationAId!,
+            }),
+          );
+        }).pipe(Effect.provide(makeBuildHintLayer(teamThreadId)));
+
+        const reservedB = yield* Effect.gen(function* () {
+          const toolkit = yield* BuildHintToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_build_hint", {
+              action: "reserve",
+              path: workspaceRoot,
+              files: ["src/auth.ts"],
+            }),
+          );
+        }).pipe(Effect.provide(makeBuildHintLayer(coderBId)));
+        expect(reservedB?.clear).toBe(true);
+        expect(reservedB?.reservation?.ownerThreadId).toBe(coderBId);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

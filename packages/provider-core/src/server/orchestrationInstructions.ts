@@ -1,4 +1,16 @@
-import type { ProviderInteractionMode } from "@egresscode/contracts";
+import type {
+  AdaptiveCapability,
+  ProviderInteractionMode,
+  ResolvedExecutionMode,
+  SpecialistAgentRoleId,
+} from "@egresscode/contracts";
+
+export interface AdaptiveInstructionOptions {
+  readonly resolvedExecutionMode?: ResolvedExecutionMode;
+  readonly activatedCapabilities?: ReadonlyArray<AdaptiveCapability>;
+  readonly recommendedRoles?: ReadonlyArray<SpecialistAgentRoleId>;
+  readonly isIndependentReviewer?: boolean;
+}
 
 const EC_CODE_ORCHESTRATION_DISCOVERY_BULLET = `- Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.`;
 
@@ -12,14 +24,206 @@ const EC_CODE_ACP_SUBAGENT_ROLES: ReadonlySet<string> = new Set([
   "implementation",
   "reviewer",
   "review",
+  "architect",
+  "researcher",
+  "implementer",
+  "debugger",
+  "security-reviewer",
+  "test-engineer",
+  "performance-specialist",
+  "integration-specialist",
 ]);
 
+const INDEPENDENT_REVIEWER_ROLES: ReadonlySet<string> = new Set([
+  "reviewer",
+  "review",
+  "security-reviewer",
+  "test-engineer",
+]);
+
+const SPECIALIST_ROLE_SUMMARIES: Record<SpecialistAgentRoleId, string> = {
+  architect: "architecture and interface boundaries",
+  researcher: "read-only discovery and codebase evidence",
+  implementer: "scoped implementation and tests",
+  debugger: "root-cause reproduction and targeted fixes",
+  reviewer: "independent code and acceptance-criteria review",
+  "security-reviewer": "independent security, auth, and boundary audit",
+  "test-engineer": "independent test coverage and verification",
+  "performance-specialist": "profiling and latency/memory optimization",
+  "integration-specialist": "cross-surface parity and end-to-end wiring",
+};
+
+const EC_CODE_SCRATCHPAD_BULLET =
+  '- Shared state: record verified facts, decisions, constraints, failed approaches, and handoffs in `ec_scratchpad` (use `action:"append"` so existing notes are preserved).';
+
+const EC_CODE_CHECKLIST_BULLET =
+  "- Task tracking: track ordered milestones and dependencies in `ec_checklist` (keep at most one item `in_progress` at a time and record verification evidence before marking items completed).";
+
+const EC_CODE_REVIEW_VERIFICATION_BULLET =
+  "- Verification: validate every acceptance criterion with concrete command, test, or diff evidence before finishing.";
+
+const EC_CODE_INDEPENDENT_REVIEWER_BULLET =
+  "- Independent reviewer mandate: evaluate diffs, runtime outputs, and acceptance criteria directly from primary sources; do not accept peer hypotheses or unverified implementer conclusions without verifying them yourself.";
+
+const hasAdaptiveOverrides = (adaptive: AdaptiveInstructionOptions | undefined): boolean =>
+  adaptive !== undefined &&
+  (adaptive.resolvedExecutionMode !== undefined ||
+    adaptive.activatedCapabilities !== undefined ||
+    adaptive.recommendedRoles !== undefined ||
+    adaptive.isIndependentReviewer === true);
+
+const formatSpecialistRolesBullet = (
+  roles: ReadonlyArray<SpecialistAgentRoleId> | undefined,
+): string | undefined => {
+  if (!roles || roles.length === 0) return undefined;
+  const formatted = roles.map((role) => `\`${role}\` (${SPECIALIST_ROLE_SUMMARIES[role]})`);
+  return `- Recommended specialist roles for this task: ${formatted.join("; ")}. Delegate only the roles needed for active workstreams.`;
+};
+
+const commonUtilityBullets = (subagent: boolean, delegatedRole?: string): ReadonlyArray<string> => [
+  ...(subagent && delegatedRole === "inspector"
+    ? []
+    : [
+        "- Given a thread id, `ec_thread_read` it before you answer about it. Asked to settle a thread, this one too: `ec_thread_organize`.",
+      ]),
+  "- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.",
+  '- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p \'\' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.',
+  "- EC tools may load late. Try the name once before you call it absent.",
+];
+
+const visualsSection = (subagent: boolean): string =>
+  subagent
+    ? `### Visuals
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.`
+    : `### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.
+- Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
+- This Windows desktop: \`computer_screenshot\` first, then \`computer_click\`, \`computer_type\`, \`computer_key\`, and \`computer_scroll\`. Pass that image's width and height with x and y. Look again after the screen changes. These tools can click any window, including this app, and they exist only on Windows.`;
+
+const adaptiveOrchestrationSections = (
+  rosterResolved: boolean,
+  subagent: boolean,
+  delegatedRole: string | undefined,
+  adaptive: AdaptiveInstructionOptions,
+): ReadonlyArray<string> => {
+  const mode = adaptive.resolvedExecutionMode;
+  const caps = new Set<AdaptiveCapability>(adaptive.activatedCapabilities ?? []);
+  const independentReviewer =
+    adaptive.isIndependentReviewer === true ||
+    (delegatedRole !== undefined && INDEPENDENT_REVIEWER_ROLES.has(delegatedRole));
+
+  // Mode A: lean native execution with zero Scratchpad, Checklist, or Team orchestration bloat.
+  if (mode === "native" && caps.size === 0) {
+    const nativeBullets = [
+      "Execute this task directly in native single-agent mode with minimal tool overhead.",
+      "- For quick targeted workspace reads, prefer bounded `ec_ws_search`/`ec_ws_read` slices over dumping whole files.",
+      ...(independentReviewer ? [EC_CODE_INDEPENDENT_REVIEWER_BULLET] : []),
+      ...commonUtilityBullets(subagent, delegatedRole),
+    ];
+    return [`## Egress Code execution (native)\n\n${nativeBullets.join("\n")}`];
+  }
+
+  // Mode B: single-agent augmented execution activating only enabled Scratchpad/Checklist/Review guidance.
+  if (mode === "augmented") {
+    const augmentedBullets = [
+      "Execute this task in single-agent augmented mode using only the activated Egress Code capabilities below.",
+      ...(caps.has("scratchpad") ? [EC_CODE_SCRATCHPAD_BULLET] : []),
+      ...(caps.has("checklist") ? [EC_CODE_CHECKLIST_BULLET] : []),
+      ...(caps.has("review") ? [EC_CODE_REVIEW_VERIFICATION_BULLET] : []),
+      ...(independentReviewer ? [EC_CODE_INDEPENDENT_REVIEWER_BULLET] : []),
+      "- Workspace reads: use bounded `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` slices and `ec_build_hint` before builds.",
+      ...commonUtilityBullets(subagent, delegatedRole),
+    ];
+    return [
+      `## Egress Code execution (augmented)\n\n${augmentedBullets.join("\n")}`,
+      visualsSection(subagent),
+    ];
+  }
+
+  // Mode D lean start (hybrid without active team capability or roles).
+  const hybridLean =
+    mode === "hybrid" &&
+    !caps.has("team") &&
+    (adaptive.recommendedRoles === undefined || adaptive.recommendedRoles.length === 0);
+  if (hybridLean) {
+    const hybridBullets = [
+      "Execute in adaptive hybrid mode: stay lean while scope is localized, and rely on in-flight escalation if dependencies, risk, or context pressure grow.",
+      ...(caps.has("scratchpad") ? [EC_CODE_SCRATCHPAD_BULLET] : []),
+      ...(caps.has("checklist") ? [EC_CODE_CHECKLIST_BULLET] : []),
+      ...(caps.has("review") ? [EC_CODE_REVIEW_VERIFICATION_BULLET] : []),
+      ...(independentReviewer ? [EC_CODE_INDEPENDENT_REVIEWER_BULLET] : []),
+      "- Workspace reads: use bounded `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` slices and `ec_build_hint` before builds.",
+      ...commonUtilityBullets(subagent, delegatedRole),
+    ];
+    return [
+      `## Egress Code execution (hybrid)\n\n${hybridBullets.join("\n")}`,
+      visualsSection(subagent),
+    ];
+  }
+
+  // Mode C (team) or Mode D escalated with specialist roles / independent reviewer guidance.
+  const includeScratchpad =
+    adaptive.activatedCapabilities === undefined || caps.has("scratchpad");
+  const includeChecklist = adaptive.activatedCapabilities === undefined || caps.has("checklist");
+  const rolesBullet = subagent ? undefined : formatSpecialistRolesBullet(adaptive.recommendedRoles);
+
+  const teamLines = [
+    "## Egress Code orchestration",
+    "",
+    "Ordinary coding tasks need no EC tools.",
+    "",
+    '- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider\'s model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider\'s model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.',
+    rosterResolved
+      ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET
+      : EC_CODE_ORCHESTRATION_DISCOVERY_BULLET,
+    "- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `ec_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.",
+    "- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `ec_thread_interrupt` on a `childThreadId`.",
+    "- As a subagent or child, do the work yourself. Start no subagents unless your task says to.",
+    ...(includeScratchpad ? [EC_CODE_SCRATCHPAD_BULLET] : []),
+    ...(includeChecklist ? [EC_CODE_CHECKLIST_BULLET] : []),
+    ...(caps.has("review") ? [EC_CODE_REVIEW_VERIFICATION_BULLET] : []),
+    ...(rolesBullet ? [rolesBullet] : []),
+    ...(independentReviewer ? [EC_CODE_INDEPENDENT_REVIEWER_BULLET] : []),
+    ...(subagent
+      ? []
+      : [
+          '- Orchestrator leading an agent team: drive all checklist items; use `mode:"wait"` (`timeoutMs:300000`) for one sequential blocker and `mode:"async"` for parallel work. On wake, call `task_status`; after each task, append `ec_scratchpad`, update `ec_checklist`, and dispatch next ready tasks. Never stop after planning or one task; finish only when all items are verified.',
+        ]),
+    '- Workspace exploration: route read-only codebase surveys to a leaf Inspector via `delegate_task` with `role:"inspector"` (one active per thread; `mode:"wait"` when you need the brief). Workers and the orchestrator may delegate; the Inspector child is read-only and cannot delegate further. For a quick slice yourself, use `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent`. Do not pull whole files into context, open an LSP, or write through those tools. One `ec_ws_map` discovers `roots`; pass `root` for another folder; read `ec_lesson_read` for that root; call `ec_build_hint` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.',
+  ];
+
+  return [
+    teamLines.join("\n"),
+    [
+      ...(subagent
+        ? []
+        : [
+            '- `ec_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don\'t bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.',
+          ]),
+      ...(subagent
+        ? []
+        : [
+            "- Another machine: `ec_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to EC tools.",
+            '- Unlinked ("delegate this to my vps"): `ec_environment_link` with a `hint` from the user\'s words, never a pairing code in chat. No link tools: say to enable Settings -> Labs -> Linked environments.',
+          ]),
+      ...commonUtilityBullets(subagent, delegatedRole),
+    ].join("\n"),
+    visualsSection(subagent),
+  ];
+};
+
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
-const ecCodeOrchestrationSections = (
+export const ecCodeOrchestrationSections = (
   rosterResolved: boolean,
   delegatedRole?: string,
+  adaptive?: AdaptiveInstructionOptions,
 ): ReadonlyArray<string> => {
   const subagent = delegatedRole !== undefined && EC_CODE_ACP_SUBAGENT_ROLES.has(delegatedRole);
+  if (hasAdaptiveOverrides(adaptive) && adaptive !== undefined) {
+    return adaptiveOrchestrationSections(rosterResolved, subagent, delegatedRole, adaptive);
+  }
   return [
     `## Egress Code orchestration
 
@@ -135,6 +339,41 @@ export interface EcAcpInstructionState {
    * device tools, top-level thread launch, and linked-environment bullets.
    */
   readonly delegatedRole?: string;
+  readonly resolvedExecutionMode?: ResolvedExecutionMode;
+  readonly activatedCapabilities?: ReadonlyArray<AdaptiveCapability>;
+  readonly recommendedRoles?: ReadonlyArray<SpecialistAgentRoleId>;
+  readonly isIndependentReviewer?: boolean;
+}
+
+function sameReadonlyArray<T extends string>(
+  left: ReadonlyArray<T> | undefined,
+  right: ReadonlyArray<T> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function adaptiveOptionsFromState(
+  state: EcAcpInstructionState,
+): AdaptiveInstructionOptions | undefined {
+  const adaptive: AdaptiveInstructionOptions = {
+    ...(state.resolvedExecutionMode !== undefined
+      ? { resolvedExecutionMode: state.resolvedExecutionMode }
+      : {}),
+    ...(state.activatedCapabilities !== undefined
+      ? { activatedCapabilities: state.activatedCapabilities }
+      : {}),
+    ...(state.recommendedRoles !== undefined ? { recommendedRoles: state.recommendedRoles } : {}),
+    ...(state.isIndependentReviewer !== undefined
+      ? { isIndependentReviewer: state.isIndependentReviewer }
+      : {}),
+  };
+  return hasAdaptiveOverrides(adaptive) ? adaptive : undefined;
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
@@ -150,42 +389,67 @@ export function ecAcpPromptWithInstructions(input: {
     input.previousState.hasEcMcp === input.state.hasEcMcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.rosterResolved === input.state.rosterResolved &&
-    input.previousState.delegatedRole === input.state.delegatedRole
+    input.previousState.delegatedRole === input.state.delegatedRole &&
+    input.previousState.resolvedExecutionMode === input.state.resolvedExecutionMode &&
+    input.previousState.isIndependentReviewer === input.state.isIndependentReviewer &&
+    sameReadonlyArray(
+      input.previousState.activatedCapabilities,
+      input.state.activatedCapabilities,
+    ) &&
+    sameReadonlyArray(input.previousState.recommendedRoles, input.state.recommendedRoles)
   ) {
     return input.prompt;
   }
   const subagent =
     input.state.delegatedRole !== undefined &&
     EC_CODE_ACP_SUBAGENT_ROLES.has(input.state.delegatedRole);
+  const adaptive = adaptiveOptionsFromState(input.state);
+  const leanNative =
+    adaptive?.resolvedExecutionMode === "native" &&
+    (adaptive.activatedCapabilities === undefined || adaptive.activatedCapabilities.length === 0);
   const instructions = [
     input.state.interactionMode === "plan"
       ? EC_CODE_ACP_PLAN_MODE_INSTRUCTIONS
       : EC_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
     ...(input.state.hasEcMcp
       ? [
-          ...(subagent ? [] : [EC_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()]),
-          ...(input.state.hasDeviceTools && !subagent ? [EC_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          (subagent
+          ...(subagent || leanNative ? [] : [EC_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()]),
+          ...(input.state.hasDeviceTools && !subagent && !leanNative
+            ? [EC_CODE_DEVICE_TOOL_INSTRUCTIONS]
+            : []),
+          (subagent || adaptive !== undefined
             ? `\n${ecCodeOrchestrationSections(
                 input.state.rosterResolved,
                 input.state.delegatedRole,
+                adaptive,
               ).join("\n\n")}\n`
             : input.state.rosterResolved
               ? EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER
               : EC_CODE_ORCHESTRATION_INSTRUCTIONS
           ).trim(),
-          EC_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
+          ...(leanNative ? [] : [EC_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS]),
         ]
       : []),
   ];
   return `<ec_code_instructions>\n${instructions.join("\n\n")}\n</ec_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
-const orchestrationInstructions = (hasDeviceTools: boolean, rosterResolved = false) => {
-  const instructions = rosterResolved
-    ? EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER
-    : EC_CODE_ORCHESTRATION_INSTRUCTIONS;
-  return hasDeviceTools ? `${instructions}\n${EC_CODE_DEVICE_TOOL_INSTRUCTIONS}\n` : instructions;
+const orchestrationInstructions = (
+  hasDeviceTools: boolean,
+  rosterResolved = false,
+  adaptive?: AdaptiveInstructionOptions,
+) => {
+  const instructions = hasAdaptiveOverrides(adaptive)
+    ? `\n\n${ecCodeOrchestrationSections(rosterResolved, undefined, adaptive).join("\n\n")}\n`
+    : rosterResolved
+      ? EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER
+      : EC_CODE_ORCHESTRATION_INSTRUCTIONS;
+  const leanNative =
+    adaptive?.resolvedExecutionMode === "native" &&
+    (adaptive.activatedCapabilities === undefined || adaptive.activatedCapabilities.length === 0);
+  return hasDeviceTools && !leanNative
+    ? `${instructions}\n${EC_CODE_DEVICE_TOOL_INSTRUCTIONS}\n`
+    : instructions;
 };
 
 function prependEcOrchestrationInstructions(prompt: string, instructions: string): string {
@@ -200,12 +464,13 @@ export function ecOrchestrationPrompt(input: {
   readonly orchestrationDelivered: boolean;
   readonly deviceInstructionsDelivered: boolean;
   readonly rosterResolved?: boolean;
+  readonly adaptive?: AdaptiveInstructionOptions;
 }): string {
   if (!input.hasEcMcp) return input.prompt;
   if (!input.orchestrationDelivered) {
     return prependEcOrchestrationInstructions(
       input.prompt,
-      orchestrationInstructions(input.hasDeviceTools, input.rosterResolved === true),
+      orchestrationInstructions(input.hasDeviceTools, input.rosterResolved === true, input.adaptive),
     );
   }
   return input.hasDeviceTools && !input.deviceInstructionsDelivered
@@ -217,6 +482,7 @@ export function ecOrchestrationSystemPrompt(
   hasEcMcp: boolean,
   hasDeviceTools: boolean,
   rosterResolved = false,
+  adaptive?: AdaptiveInstructionOptions,
 ): string | undefined {
-  return hasEcMcp ? orchestrationInstructions(hasDeviceTools, rosterResolved) : undefined;
+  return hasEcMcp ? orchestrationInstructions(hasDeviceTools, rosterResolved, adaptive) : undefined;
 }

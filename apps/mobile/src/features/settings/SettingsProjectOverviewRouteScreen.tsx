@@ -5,7 +5,13 @@ import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import * as Dialog from "../../components/ui/Dialog";
-import { AuthOrchestrationOperateScope } from "@egresscode/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthSettingsWriteScope,
+  DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+  DEFAULT_USAGE_SAVER_SETTINGS,
+  type ServerSettingsPatch,
+} from "@egresscode/contracts";
 import { planProjectRemoval } from "@egresscode/client-runtime/state/projects";
 import {
   isAtomCommandInterrupted,
@@ -15,6 +21,7 @@ import {
   deriveProjectGroupLabel,
   type ProjectGroup,
 } from "@egresscode/client-runtime/state/project-grouping";
+import { supportsSharedSettingsSync } from "@egresscode/client-runtime/state/shared-settings";
 import type { EnvironmentProject } from "@egresscode/client-runtime/state/shell";
 import { useNavigation } from "@react-navigation/native";
 import { useRef, useState } from "react";
@@ -43,6 +50,14 @@ import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 import { leaveSettingsPage } from "./settings-navigation";
+import {
+  managedSettingReason,
+  planMobileScopedSettingsClear,
+  planMobileScopedSettingsPatch,
+  resolveMobileSettingsTargets,
+} from "./settings-scoped-server";
+import { AdaptiveExecutionSettingsSection } from "./ThreadSettingsSections";
+import { useSettingsWriter } from "./useSettingsWriter";
 import { workspaceHasColumns } from "../layout/workspace/workspace-selection-store";
 import { DEFAULT_SETTINGS_PAGE } from "../layout/workspace/workspace-tab-navigation";
 import { readUnloadedThreadCount } from "../../state/olderSettledShelf";
@@ -167,7 +182,80 @@ function ProjectOverviewContent(props: {
     label: "project update",
     reportFailure: true,
   });
+  const writeSettings = useSettingsWriter();
   const [isOrganizing, setIsOrganizing] = useState(false);
+  const [isSavingExecutionSettings, setIsSavingExecutionSettings] = useState(false);
+  const syncableEnvironments = props.environments.filter(supportsSharedSettingsSync);
+  const projectSettingsTargets = resolveMobileSettingsTargets(syncableEnvironments, props.members);
+  const writableSettingsEnvironments = useEnvironmentsWithScope(
+    syncableEnvironments,
+    AuthSettingsWriteScope,
+  );
+  const canWriteProjectExecutionSettings =
+    projectSettingsTargets.length > 0 &&
+    projectSettingsTargets.every((target) =>
+      writableSettingsEnvironments.has(target.environment.environmentId),
+    );
+  const adaptiveManagedReason = managedSettingReason(
+    projectSettingsTargets,
+    ["adaptiveExecution"],
+    m,
+  );
+  const usageSaverManagedReason = managedSettingReason(projectSettingsTargets, ["usageSaver"], m);
+  const hasAdaptiveOverride = projectSettingsTargets.some(
+    (target) => target.sources.adaptiveExecution === "project",
+  );
+  const hasUsageSaverOverride = projectSettingsTargets.some(
+    (target) => target.sources.usageSaver === "project",
+  );
+  const resettableExecutionKeys = [
+    ...(adaptiveManagedReason === undefined && hasAdaptiveOverride
+      ? (["adaptiveExecution"] as const)
+      : []),
+    ...(usageSaverManagedReason === undefined && hasUsageSaverOverride
+      ? (["usageSaver"] as const)
+      : []),
+  ];
+  const effectiveAdaptiveExecution =
+    projectSettingsTargets[0]?.settings.adaptiveExecution ?? DEFAULT_ADAPTIVE_EXECUTION_SETTINGS;
+  const effectiveUsageSaver =
+    projectSettingsTargets[0]?.settings.usageSaver ?? DEFAULT_USAGE_SAVER_SETTINGS;
+  const adaptiveFooter =
+    adaptiveManagedReason ??
+    (hasAdaptiveOverride
+      ? gt("Project override active for this project.")
+      : gt("Inheriting global defaults. Changes here apply only to this project."));
+  const usageSaverFooter =
+    usageSaverManagedReason ??
+    (hasUsageSaverOverride
+      ? gt("Project override active for this project.")
+      : gt("Inheriting global defaults. Changes here apply only to this project."));
+
+  const writeProjectExecutionSettings = async (
+    patch: Pick<ServerSettingsPatch, "adaptiveExecution" | "usageSaver">,
+  ) => {
+    if (isSavingExecutionSettings || !canWriteProjectExecutionSettings) return;
+    const writes = planMobileScopedSettingsPatch(projectSettingsTargets, true, patch);
+    if (writes.length === 0) return;
+    setIsSavingExecutionSettings(true);
+    await writeSettings(projectSettingsTargets, writes);
+    setIsSavingExecutionSettings(false);
+  };
+
+  const clearProjectExecutionOverrides = async () => {
+    if (
+      isSavingExecutionSettings ||
+      !canWriteProjectExecutionSettings ||
+      resettableExecutionKeys.length === 0
+    ) {
+      return;
+    }
+    const writes = planMobileScopedSettingsClear(projectSettingsTargets, resettableExecutionKeys);
+    if (writes.length === 0) return;
+    setIsSavingExecutionSettings(true);
+    await writeSettings(projectSettingsTargets, writes);
+    setIsSavingExecutionSettings(false);
+  };
   const memberTargets = allMembers.map((member) =>
     props.connectedTargets.find((entry) => entry.environmentId === member.environmentId),
   );
@@ -399,6 +487,31 @@ function ProjectOverviewContent(props: {
             onPress={() => void organize({ archived: !props.group.archived })}
           />
         </SettingsSection>
+      ) : null}
+
+      {projectSettingsTargets.length > 0 ? (
+        <View className="min-w-0 gap-6">
+          <AdaptiveExecutionSettingsSection
+            adaptiveExecution={effectiveAdaptiveExecution}
+            usageSaver={effectiveUsageSaver}
+            adaptiveFooter={adaptiveFooter}
+            usageSaverFooter={usageSaverFooter}
+            disabled={isSavingExecutionSettings || !canWriteProjectExecutionSettings}
+            adaptiveDisabled={adaptiveManagedReason !== undefined}
+            usageSaverDisabled={usageSaverManagedReason !== undefined}
+            onWrite={(patch) => void writeProjectExecutionSettings(patch)}
+          />
+          {canWriteProjectExecutionSettings && resettableExecutionKeys.length > 0 ? (
+            <View className="flex-row flex-wrap">
+              <Button
+                label={gt("Reset project execution overrides")}
+                tone="secondary"
+                disabled={isSavingExecutionSettings}
+                onPress={() => void clearProjectExecutionOverrides()}
+              />
+            </View>
+          ) : null}
+        </View>
       ) : null}
 
       <SettingsSection title={gt("Checkouts")}>

@@ -1,8 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
-import { summarizeReservationConflicts } from "@egresscode/client-runtime/mission-control";
+import {
+  formatReservationConflictMode,
+  summarizeReservationConflicts,
+} from "@egresscode/client-runtime/mission-control";
 import type {
   EnvironmentId,
   OrchestrationV2FileReservation,
+  OrchestrationV2FileReservationMode,
+  ReservationConflictMode,
   ThreadId,
 } from "@egresscode/contracts";
 import { Atom } from "effect/reactivity";
@@ -23,6 +28,11 @@ export interface MissionControlReservationsBarProps {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly reservations: ReadonlyArray<OrchestrationV2FileReservation>;
+  readonly conflictMode?:
+    | ReservationConflictMode
+    | OrchestrationV2FileReservationMode
+    | null
+    | undefined;
   readonly onOpenFile?: (filePath: string) => void;
 }
 
@@ -32,6 +42,7 @@ export function MissionControlReservationsBar({
   environmentId,
   threadId,
   reservations,
+  conflictMode,
   onOpenFile,
 }: MissionControlReservationsBarProps) {
   const gt = useGT();
@@ -61,6 +72,9 @@ export function MissionControlReservationsBar({
     }
   }
   const uniqueConflictPaths = [...conflictPaths];
+  const hasEnforcedConflict = conflicts.some((conflict) => conflict.isEnforced);
+  const headerConflictModeDisplay =
+    conflictMode != null ? formatReservationConflictMode(conflictMode) : null;
 
   const handleRelease = async (reservation: OrchestrationV2FileReservation) => {
     if (!canRelease || releasingId !== null) return;
@@ -83,18 +97,37 @@ export function MissionControlReservationsBar({
 
   return (
     <div data-slot="mission-control-reservations" className="min-w-0 max-w-full space-y-1.5">
-      <div className="flex min-w-0 items-center justify-between gap-1 text-xs font-medium text-foreground/90">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-1 text-xs font-medium text-foreground/90">
         <span className="flex min-w-0 items-center gap-1">
           <LockIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="truncate">{gt("File reservations")}</span>
         </span>
-        <span className="shrink-0 tabular-nums text-2xs text-muted-foreground">
-          {activeReservations.length}
-        </span>
+        <div className="flex shrink-0 items-center gap-1">
+          {headerConflictModeDisplay !== null ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Badge
+                    size="sm"
+                    variant={headerConflictModeDisplay.blocksWrites ? "error" : "warning"}
+                    data-slot="reservation-policy-mode"
+                    data-conflict-mode={headerConflictModeDisplay.mode}
+                  />
+                }
+              >
+                {headerConflictModeDisplay.blocksWrites ? gt("Enforce") : gt("Advisory")}
+              </TooltipTrigger>
+              <TooltipPopup side="top">{headerConflictModeDisplay.description}</TooltipPopup>
+            </Tooltip>
+          ) : null}
+          <span className="shrink-0 tabular-nums text-2xs text-muted-foreground">
+            {activeReservations.length}
+          </span>
+        </div>
       </div>
 
       {uniqueConflictPaths.length > 0 ? (
-        <Alert variant="warning">
+        <Alert variant={hasEnforcedConflict ? "error" : "warning"}>
           <AlertTriangleIcon aria-hidden="true" />
           <AlertTitle>
             {gt("Overlapping file scope ({count})", {
@@ -131,6 +164,7 @@ export function MissionControlReservationsBar({
           const isConflicting = conflictingIds.has(reservation.id);
           const ownerDisplay = reservation.ownerLabel ?? reservation.ownerThreadId;
           const isReleasing = releasingId === reservation.id;
+          const modeDisplay = formatReservationConflictMode(reservation.mode);
 
           return (
             <li
@@ -140,9 +174,21 @@ export function MissionControlReservationsBar({
             >
               <div className="flex min-w-0 flex-wrap items-center justify-between gap-1">
                 <div className="flex min-w-0 flex-wrap items-center gap-1">
-                  <Badge size="sm" variant={reservation.mode === "block" ? "error" : "warning"}>
-                    {reservation.mode === "block" ? gt("Block") : gt("Warn")}
-                  </Badge>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Badge
+                          size="sm"
+                          variant={modeDisplay.blocksWrites ? "error" : "warning"}
+                          data-slot="reservation-conflict-mode"
+                          data-conflict-mode={modeDisplay.mode}
+                        />
+                      }
+                    >
+                      {modeDisplay.blocksWrites ? gt("Enforce") : gt("Advisory")}
+                    </TooltipTrigger>
+                    <TooltipPopup side="top">{modeDisplay.description}</TooltipPopup>
+                  </Tooltip>
                   {isConflicting ? (
                     <Badge size="sm" variant="warning">
                       {gt("Overlap")}

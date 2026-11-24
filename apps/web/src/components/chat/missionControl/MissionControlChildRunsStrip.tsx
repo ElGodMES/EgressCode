@@ -1,9 +1,12 @@
 import { scopeThreadRef } from "@egresscode/client-runtime/environment";
+import { formatSpecialistRoleLabel } from "@egresscode/client-runtime/mission-control";
 import {
   AuthOrchestrationOperateScope,
+  SPECIALIST_AGENT_ROLE_IDS,
   type EnvironmentId,
   type NodeId,
   type OrchestrationV2Subagent,
+  type SpecialistAgentRoleId,
   type ThreadId,
 } from "@egresscode/contracts";
 import { useNavigate } from "@tanstack/react-router";
@@ -54,6 +57,7 @@ export interface MissionControlChildRun {
   readonly subagentId?: NodeId | null;
   readonly title: string;
   readonly role: string | null;
+  readonly specialistRole?: SpecialistAgentRoleId | null;
   readonly status: MissionControlChildRunStatus;
   readonly startedAt: string | null;
   readonly completedAt: string | null;
@@ -64,6 +68,37 @@ export interface MissionControlChildRunsStripProps {
   readonly parentThreadId: ThreadId;
   readonly runs: ReadonlyArray<MissionControlChildRun>;
   readonly onOpenThread?: (threadId: ThreadId) => void;
+}
+
+const SPECIALIST_ROLE_ID_SET: ReadonlySet<string> = new Set(SPECIALIST_AGENT_ROLE_IDS);
+
+function resolveChildRunRoleDisplay(
+  role: string | null,
+  specialistRole?: SpecialistAgentRoleId | null,
+): {
+  readonly label: string;
+  readonly specialistRoleId: SpecialistAgentRoleId | null;
+} | null {
+  if (specialistRole != null) {
+    return {
+      label: formatSpecialistRoleLabel(specialistRole),
+      specialistRoleId: specialistRole,
+    };
+  }
+  const trimmed = role?.trim();
+  if (!trimmed) return null;
+  const normalized = trimmed.toLowerCase();
+  if (SPECIALIST_ROLE_ID_SET.has(normalized)) {
+    const roleId = normalized as SpecialistAgentRoleId;
+    return {
+      label: formatSpecialistRoleLabel(roleId),
+      specialistRoleId: roleId,
+    };
+  }
+  return {
+    label: trimmed,
+    specialistRoleId: null,
+  };
 }
 
 const ACTIVE_RUN_STATUSES: ReadonlySet<MissionControlChildRunStatus> = new Set([
@@ -206,6 +241,7 @@ export function MissionControlChildRunsStrip({
   const renderRunRow = (run: MissionControlChildRun) => {
     const active = isActiveRunStatus(run.status);
     const label = statusLabel(run.status);
+    const roleDisplay = resolveChildRunRoleDisplay(run.role, run.specialistRole);
     const elapsedAgent = {
       status: toSubagentElapsedStatus(run.status),
       startedAt: run.startedAt,
@@ -252,9 +288,13 @@ export function MissionControlChildRunsStrip({
           ) : null}
         </div>
         <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1 text-2xs text-muted-foreground">
-          {run.role ? (
-            <Badge size="sm" variant="secondary">
-              {run.role}
+          {roleDisplay !== null ? (
+            <Badge
+              size="sm"
+              variant={roleDisplay.specialistRoleId !== null ? "info" : "secondary"}
+              data-specialist-role={roleDisplay.specialistRoleId ?? undefined}
+            >
+              {roleDisplay.label}
             </Badge>
           ) : null}
           <span>{label}</span>

@@ -1,13 +1,41 @@
-import type {
-  ProviderInstanceId,
-  ServerSettings,
+import {
   UsageProviderKind,
-  UsageReadError,
-  UsageSource,
-  UsageTokenTotals,
+  type ProviderInstanceId,
+  type ServerSettings,
+  type UsageReadError,
+  type UsageSource,
+  type UsageTokenTotals,
 } from "@egresscode/contracts";
 import type * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
+
+export const USAGE_PROVIDER_KINDS: ReadonlyArray<UsageProviderKind> = UsageProviderKind.literals;
+
+const USAGE_PROVIDER_KIND_SET: ReadonlySet<string> = new Set(USAGE_PROVIDER_KINDS);
+
+export const PROVIDER_DRIVER_TO_USAGE_PROVIDER: Readonly<Record<string, UsageProviderKind>> = {
+  claude: "claude",
+  claudeAgent: "claude",
+  codex: "codex",
+  grok: "grok",
+  cursor: "cursor",
+  opencode: "opencode",
+  antigravity: "antigravity",
+  pi: "pi",
+  muse: "muse",
+  devin: "devin",
+  kiro: "kiro",
+  fx: "fx",
+  acpRegistry: "acpRegistry",
+};
+
+export function isUsageProviderKind(value: string): value is UsageProviderKind {
+  return USAGE_PROVIDER_KIND_SET.has(value);
+}
+
+export function usageProviderKindForDriver(driver: string): UsageProviderKind | undefined {
+  return PROVIDER_DRIVER_TO_USAGE_PROVIDER[driver];
+}
 
 export type UsageSpeed = "standard" | "fast" | "ultrafast";
 
