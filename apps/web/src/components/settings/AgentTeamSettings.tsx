@@ -344,20 +344,20 @@ export function AgentTeamEditor({
               <PlusIcon className="size-3.5" />
               <T>Add role</T>
             </Button>
-            {DEFAULT_AGENT_ROLES.filter((preset) => roles.every((role) => role.id !== preset.id)).map(
-              (preset) => (
-                <Button
-                  key={preset.id}
-                  variant="outline"
-                  size="xs"
-                  disabled={readOnly}
-                  onClick={() => setRoles([...roles, { ...preset }])}
-                >
-                  <PlusIcon className="size-3.5" />
-                  {preset.label}
-                </Button>
-              ),
-            )}
+            {DEFAULT_AGENT_ROLES.filter((preset) =>
+              roles.every((role) => role.id !== preset.id),
+            ).map((preset) => (
+              <Button
+                key={preset.id}
+                variant="outline"
+                size="xs"
+                disabled={readOnly}
+                onClick={() => setRoles([...roles, { ...preset }])}
+              >
+                <PlusIcon className="size-3.5" />
+                {preset.label}
+              </Button>
+            ))}
             {roles.some((role) => {
               const preset = ALL_BUILT_IN_AGENT_ROLES.find((candidate) => candidate.id === role.id);
               return preset !== undefined && (role.prompt ?? "") !== (preset.prompt ?? "");
@@ -372,7 +372,9 @@ export function AgentTeamEditor({
                       const preset = ALL_BUILT_IN_AGENT_ROLES.find(
                         (candidate) => candidate.id === role.id,
                       );
-                      return preset?.prompt !== undefined ? { ...role, prompt: preset.prompt } : role;
+                      return preset?.prompt !== undefined
+                        ? { ...role, prompt: preset.prompt }
+                        : role;
                     }),
                   )
                 }
@@ -442,7 +444,9 @@ export function AgentTeamSettings({
   const scopeLacksWritePermission =
     scopeContext !== null &&
     scopeContext.connectedEnvironments.length > 0 &&
-    !scopeContext.connectedEnvironments.every((target) => writableScopeIds.has(target.environmentId));
+    !scopeContext.connectedEnvironments.every((target) =>
+      writableScopeIds.has(target.environmentId),
+    );
   const effectiveReadOnly =
     readOnly ||
     scopeLacksWritePermission ||
@@ -580,11 +584,7 @@ export function AgentTeamSettings({
               }
             }}
           >
-            <SelectTrigger
-              aria-label={gt("Execution mode")}
-              size="sm"
-              className="w-full sm:w-56"
-            >
+            <SelectTrigger aria-label={gt("Execution mode")} size="sm" className="w-full sm:w-56">
               <SelectValue>{executionModeLabel(adaptive.executionMode)}</SelectValue>
             </SelectTrigger>
             <SelectPopup>
@@ -660,7 +660,10 @@ export function AgentTeamSettings({
       >
         <div className="mt-2.5 flex max-w-2xl flex-wrap items-end gap-4 pb-3">
           <div className="flex w-36 flex-col gap-1 tabular-nums">
-            <label htmlFor={`${scopeKey}-max-parallel-agents`} className="text-xs text-muted-foreground">
+            <label
+              htmlFor={`${scopeKey}-max-parallel-agents`}
+              className="text-xs text-muted-foreground"
+            >
               <T>Max parallel agents</T>
             </label>
             <Input
@@ -690,7 +693,10 @@ export function AgentTeamSettings({
             />
           </div>
           <div className="flex w-36 flex-col gap-1 tabular-nums">
-            <label htmlFor={`${scopeKey}-max-review-rounds`} className="text-xs text-muted-foreground">
+            <label
+              htmlFor={`${scopeKey}-max-review-rounds`}
+              className="text-xs text-muted-foreground"
+            >
               <T>Max review rounds</T>
             </label>
             <Input

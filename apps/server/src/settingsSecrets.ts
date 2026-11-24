@@ -4,6 +4,7 @@ import {
   CloudSpeechCredentials,
   CodexSettings,
   EasDeviceHostConfig,
+  McpMarketplaceCredentials,
   type ProviderInstanceConfig,
   type ServerSettings,
   type SettingsSecretValue,
@@ -49,6 +50,7 @@ const providerSecretFields = new Map([
 const usageLimitSecretFields = secretSettingsFields(UsageLimitSourceConfig);
 const textGeneratorSecretFields = secretSettingsFields(TextGeneratorConfig);
 const voiceSecretFields = secretSettingsFields(CloudSpeechCredentials);
+const mcpMarketplaceSecretFields = secretSettingsFields(McpMarketplaceCredentials);
 const easDeviceHostSecretFields = secretSettingsFields(EasDeviceHostConfig);
 const simlockDeviceHostSecretFields = secretSettingsFields(SimlockDeviceHostConfig);
 const encode = (value: string) => Buffer.from(value, "utf8").toString("base64url");
@@ -254,6 +256,17 @@ function mapSecretFieldGroups(
       voiceSecretFields,
       (provider) => `voice-cloud-${provider}`,
     ) as ServerSettings["cloudSpeechCredentials"],
+    ...(settings.mcpMarketplaceCredentials !== undefined
+      ? {
+          mcpMarketplaceCredentials: mapFields(
+            settings.mcpMarketplaceCredentials,
+            mcpMarketplaceSecretFields,
+            (field, serverHost) =>
+              `mcp-marketplace-${encode(field)}` +
+              (serverHost === null ? "" : `-${encode(serverHost)}`),
+          ) as NonNullable<ServerSettings["mcpMarketplaceCredentials"]>,
+        }
+      : {}),
     providerInstances,
     sourceControlHosts,
     usageLimitSources,

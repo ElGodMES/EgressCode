@@ -208,6 +208,14 @@ const OrchestratorMcpExecutedModel = Schema.NullOr(Schema.String).annotate({
     "Model the provider reported running, or null when unavailable. Can differ from the requested `model`.",
 });
 
+// Optional: linked environments on older versions omit telemetry fields.
+const OrchestratorMcpUsage = Schema.Struct({
+  inputTokens: NonNegativeInt,
+  cachedInputTokens: NonNegativeInt,
+  outputTokens: NonNegativeInt,
+  reasoningTokens: NonNegativeInt,
+});
+
 export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   taskId: NodeId,
   /** Null for a task that runs in a linked environment; see `remoteChild`. */
@@ -254,6 +262,9 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   resumedFromTaskId: Schema.optionalKey(NodeId),
   tokenBudget: Schema.optionalKey(SubagentTokenBudget),
   tokenBudgetState: Schema.optionalKey(OrchestrationV2SubagentTokenBudgetState),
+  durationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  activeDurationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  usage: Schema.optional(Schema.NullOr(OrchestratorMcpUsage)),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;
 
@@ -514,6 +525,8 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   requestedAt: IsoDateTime,
   startedAt: Schema.NullOr(IsoDateTime),
   completedAt: Schema.NullOr(IsoDateTime),
+  durationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  usage: Schema.optional(Schema.NullOr(OrchestratorMcpUsage)),
 });
 export type OrchestratorMcpThreadRun = typeof OrchestratorMcpThreadRun.Type;
 
@@ -541,6 +554,9 @@ export type OrchestratorMcpThreadTimelineItem = typeof OrchestratorMcpThreadTime
 export const OrchestratorMcpThreadReadResult = Schema.Struct({
   thread: OrchestratorMcpThreadDetail,
   recentRuns: Schema.Array(OrchestratorMcpThreadRun),
+  durationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  activeDurationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  usage: Schema.optional(Schema.NullOr(OrchestratorMcpUsage)),
   items: Schema.Array(OrchestratorMcpThreadTimelineItem),
   nextPosition: Schema.NullOr(NonNegativeInt),
   hasMore: Schema.Boolean,

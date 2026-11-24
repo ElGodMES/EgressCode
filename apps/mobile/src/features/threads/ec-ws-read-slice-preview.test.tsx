@@ -818,4 +818,92 @@ describe("EcWsReadSlicePreview", () => {
       }),
     ).toBeUndefined();
   });
+
+  it("renders omitted 0-line deferred slices cleanly and navigates Open file to start_line", () => {
+    const deferredSlices = [
+      {
+        key: JSON.stringify([0, "/repo", "src/handlers.ts", 1181, null, null, null, null]),
+        rawPath: "src/handlers.ts",
+        displayPath: "src/handlers.ts",
+        chipSuffix: ":1181",
+        chipLabel: "src/handlers.ts:1181",
+        cwd: "/repo",
+        startLine: 1181,
+      },
+    ];
+
+    for (const endLine of [0, 1180]) {
+      harness.navigate.mockReset();
+      harness.readFileSlice.mockReset();
+      harness.readFileSlice.mockReturnValue(
+        Atom.make(
+          AsyncResult.success(
+            makeSliceResult({
+              status: "ok",
+              exists: true,
+              resolvedRelativePath: "src/handlers.ts",
+              startLine: 1181,
+              endLine,
+              totalLines: 3829,
+              contents: "",
+            }),
+          ),
+        ),
+      );
+
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      act(() => {
+        root.render(
+          <EcWsReadSlicePreview
+            environmentId={ENV_ID}
+            threadId={THREAD_ID}
+            slices={deferredSlices}
+            toolCallTimestampMs={1_700_000_000_000}
+          />,
+        );
+      });
+
+      expect(container.textContent).toContain("src/handlers.ts:1181");
+      expect(container.textContent).not.toContain("1181-1180");
+
+      const chip = container.querySelector("button")!;
+      act(() => chip.click());
+
+      expect(harness.readFileSlice).toHaveBeenCalledWith(
+        expect.objectContaining({
+          input: expect.objectContaining({
+            cwd: "/repo",
+            path: "src/handlers.ts",
+            startLine: 1181,
+          }),
+        }),
+      );
+      expect(container.textContent).toContain("src/handlers.ts:1181");
+      expect(container.textContent).not.toContain("1181-1180");
+      expect(container.textContent).not.toContain("File is empty.");
+
+      const copyBtn = [...container.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("Copy"),
+      );
+      expect(copyBtn?.disabled).toBe(true);
+
+      const openFileBtn = [...container.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("Open file"),
+      )!;
+      act(() => openFileBtn.click());
+      expect(harness.navigate).toHaveBeenCalledWith("ThreadFile", {
+        environmentId: String(ENV_ID),
+        threadId: String(THREAD_ID),
+        path: ["src", "handlers.ts"],
+        line: "1181",
+        cwd: "/repo",
+      });
+
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
 });

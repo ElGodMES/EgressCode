@@ -1,5 +1,7 @@
+import type { McpMarketplaceServerId } from "@egresscode/contracts";
+
 export interface McpMarketplaceServer {
-  readonly id: string;
+  readonly id: McpMarketplaceServerId;
   readonly name: string;
   readonly description: string;
   readonly command: string;
@@ -7,10 +9,29 @@ export interface McpMarketplaceServer {
 }
 
 export interface MarketplaceStdioServer {
-  readonly id: string;
+  readonly id: McpMarketplaceServerId;
   readonly command: string;
   readonly args: readonly string[];
   readonly env?: Readonly<Record<string, string>>;
+}
+
+export interface McpMarketplaceResolvedCredentials {
+  readonly postgresDatabaseUrl?: string | null | undefined;
+}
+
+export interface MarketplaceHelperOptions {
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly npxAvailable?: boolean | undefined;
+}
+
+export interface OpenCodeMarketplaceMcpServer {
+  readonly name: McpMarketplaceServerId;
+  readonly config: {
+    readonly type: "local";
+    readonly command: string[];
+    readonly environment?: Record<string, string>;
+    readonly enabled: true;
+  };
 }
 
 /** Curated stdio servers. Egress Code did not inherit a marketplace from upstream. */
@@ -30,124 +51,226 @@ export const MCP_MARKETPLACE_SERVERS: readonly McpMarketplaceServer[] = [
     args: ["-y", "@modelcontextprotocol/server-memory"],
   },
   {
-    id: "github",
-    name: "GitHub",
-    description:
-      "Issues, pull requests, and repository files. Uses GITHUB_PERSONAL_ACCESS_TOKEN, or GH_TOKEN or GITHUB_TOKEN.",
-    command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-github"],
-  },
-  {
     id: "postgres",
     name: "Postgres",
-    description: "Query a Postgres database. Uses DATABASE_URL as the connection string.",
+    description:
+      "Read-only Postgres query access via @bytebase/dbhub. Uses DATABASE_URL as the connection string.",
     command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-postgres"],
+    args: ["-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
   },
 ];
 
-const GITHUB_TOKEN_ENV = ["GITHUB_PERSONAL_ACCESS_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] as const;
+const MCP_MARKETPLACE_SERVER_BY_ID = new Map<string, McpMarketplaceServer>(
+  MCP_MARKETPLACE_SERVERS.map((server) => [server.id, server]),
+);
 
-// A replaced child environment still has to find npx and a home directory.
+// A replaced child environment still needs PATH, Windows/POSIX dirs, npm cache, proxies, TLS CAs, and Node managers.
 const SPAWN_ENV_KEYS = [
   "PATH",
   "Path",
   "PATHEXT",
+  "SystemDrive",
   "SystemRoot",
+  "ComSpec",
   "COMSPEC",
   "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TMPDIR",
+  "LANG",
+  "LC_ALL",
   "USERPROFILE",
   "HOMEDRIVE",
   "HOMEPATH",
   "APPDATA",
   "LOCALAPPDATA",
+  "PROGRAMFILES",
+  "ProgramFiles",
+  "PROGRAMFILES(X86)",
+  "ProgramFiles(x86)",
+  "CommonProgramFiles",
+  "COMMONPROGRAMFILES",
   "TEMP",
   "TMP",
+  "npm_config_cache",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_RUNTIME_DIR",
+  "HTTP_PROXY",
+  "http_proxy",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "NO_PROXY",
+  "no_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NVM_DIR",
+  "FNM_DIR",
+  "VOLTA_HOME",
+  "ASDF_DATA_DIR",
+  "MISE_DATA_DIR",
 ] as const;
+
+const SPAWN_ENV_KEYS_EXACT = new Set<string>(SPAWN_ENV_KEYS);
+const SPAWN_ENV_KEYS_LOWERCASE = new Set<string>(SPAWN_ENV_KEYS.map((key) => key.toLowerCase()));
+
+export function normalizeEnabledMcpMarketplaceIds(
+  ids: ReadonlyArray<string> | undefined,
+): ReadonlyArray<McpMarketplaceServerId> {
+  if (ids === undefined || ids.length === 0) return [];
+  const normalized: McpMarketplaceServerId[] = [];
+  const seen = new Set<McpMarketplaceServerId>();
+  for (const id of ids) {
+    const server = MCP_MARKETPLACE_SERVER_BY_ID.get(id);
+    if (server === undefined || seen.has(server.id)) continue;
+    seen.add(server.id);
+    normalized.push(server.id);
+  }
+  return normalized;
+}
 
 export function toggleMcpMarketplaceServer(
   enabled: readonly string[],
   id: string,
   on: boolean,
-): string[] {
-  const without = enabled.filter((existing) => existing !== id);
+): McpMarketplaceServerId[] {
+  const without = normalizeEnabledMcpMarketplaceIds(enabled).filter((existing) => existing !== id);
   if (!on) return without;
-  if (!MCP_MARKETPLACE_SERVERS.some((server) => server.id === id)) return without;
-  return [...without, id];
+  const server = MCP_MARKETPLACE_SERVER_BY_ID.get(id);
+  if (server === undefined) return without;
+  return [...without, server.id];
 }
 
-function githubToken(env: NodeJS.ProcessEnv): string | undefined {
-  for (const name of GITHUB_TOKEN_ENV) {
-    const value = env[name]?.trim();
-    if (value) return value;
+function resolveMarketplaceCommand(command: string, platform: NodeJS.Platform): string {
+  if (platform === "win32" && command === "npx") return "npx.cmd";
+  return command;
+}
+
+type MarketplaceEnv = Readonly<Record<string, string | undefined>>;
+
+function readTrimmedEnv(
+  env: MarketplaceEnv,
+  name: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  const direct = env[name]?.trim();
+  if (direct) return direct;
+  if (platform !== "win32") return undefined;
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() !== lower) continue;
+    const trimmed = value?.trim();
+    if (trimmed) return trimmed;
   }
   return undefined;
 }
 
-function githubSpawnEnv(env: NodeJS.ProcessEnv, token: string): Record<string, string> {
-  const spawn: Record<string, string> = { GITHUB_PERSONAL_ACCESS_TOKEN: token };
-  for (const key of SPAWN_ENV_KEYS) {
-    const value = env[key];
-    if (value !== undefined && value.length > 0) spawn[key] = value;
+function resolvePostgresUrl(
+  env: MarketplaceEnv,
+  platform: NodeJS.Platform,
+  credentials: McpMarketplaceResolvedCredentials | undefined,
+): string | undefined {
+  const explicit = credentials?.postgresDatabaseUrl?.trim();
+  if (explicit) return explicit;
+  return readTrimmedEnv(env, "DATABASE_URL", platform);
+}
+
+function buildSpawnEnv(
+  env: MarketplaceEnv,
+  platform: NodeJS.Platform,
+  extra: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const spawn: Record<string, string> = {};
+  const caseInsensitive = platform === "win32";
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || value.length === 0) continue;
+    const allowed = caseInsensitive
+      ? SPAWN_ENV_KEYS_LOWERCASE.has(key.toLowerCase())
+      : SPAWN_ENV_KEYS_EXACT.has(key);
+    if (allowed) {
+      spawn[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    spawn[key] = value;
   }
   return spawn;
 }
 
-/** Stdio servers a turn should start. Unknown ids are ignored. Filesystem needs the thread directory. */
+/**
+ * Stdio servers a turn should start. Unknown ids are ignored. Returns `[]` when `npxAvailable` is
+ * false, skips `filesystem` without a directory, and skips `postgres` when no credential is
+ * available from settings or environment.
+ */
 export function marketplaceStdioServers(input: {
   readonly enabledIds: readonly string[];
   readonly cwd: string | null;
-  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly env?: MarketplaceEnv | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly npxAvailable?: boolean | undefined;
+  readonly credentials?: McpMarketplaceResolvedCredentials | undefined;
 }): readonly MarketplaceStdioServer[] {
-  const env = input.env ?? {};
+  if (input.npxAvailable === false) return [];
+  // Pure/browser-safe default; Effect callers inject `yield* HostProcess.Platform`.
+  const platform: NodeJS.Platform = input.platform ?? "linux";
+  const env: MarketplaceEnv = input.env ?? {};
   const directory = input.cwd?.trim() ?? "";
   const servers: MarketplaceStdioServer[] = [];
-  const seen = new Set<string>();
-  for (const id of input.enabledIds) {
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const server = MCP_MARKETPLACE_SERVERS.find((entry) => entry.id === id);
+  for (const id of normalizeEnabledMcpMarketplaceIds(input.enabledIds)) {
+    const server = MCP_MARKETPLACE_SERVER_BY_ID.get(id);
     if (server === undefined) continue;
+    const command = resolveMarketplaceCommand(server.command, platform);
     if (id === "filesystem") {
       if (directory.length === 0) continue;
       servers.push({
         id,
-        command: server.command,
+        command,
         args: [...server.args, directory],
       });
       continue;
     }
-    if (id === "github") {
-      const token = githubToken(env);
-      servers.push({
-        id,
-        command: server.command,
-        args: [...server.args],
-        ...(token === undefined ? {} : { env: githubSpawnEnv(env, token) }),
-      });
-      continue;
-    }
     if (id === "postgres") {
-      const url = env.DATABASE_URL?.trim();
+      const url = resolvePostgresUrl(env, platform, input.credentials);
+      if (url === undefined) continue;
       servers.push({
         id,
-        command: server.command,
-        args: url ? [...server.args, url] : [...server.args],
+        command,
+        args: [...server.args],
+        env: buildSpawnEnv(env, platform, { DSN: url, DATABASE_URL: url }),
       });
       continue;
     }
-    servers.push({ id, command: server.command, args: [...server.args] });
+    servers.push({ id, command, args: [...server.args] });
   }
   return servers;
 }
 
-export function claudeMarketplaceMcpServers(servers: readonly MarketplaceStdioServer[]) {
+function serverCommandForHelper(
+  server: MarketplaceStdioServer,
+  options: MarketplaceHelperOptions | undefined,
+): string {
+  return options?.platform !== undefined
+    ? resolveMarketplaceCommand(server.command, options.platform)
+    : server.command;
+}
+
+export function claudeMarketplaceMcpServers(
+  servers: readonly MarketplaceStdioServer[],
+  options?: MarketplaceHelperOptions,
+) {
+  if (options?.npxAvailable === false) return {};
   return Object.fromEntries(
     servers.map((server) => [
       server.id,
       {
         type: "stdio" as const,
-        command: server.command,
+        command: serverCommandForHelper(server, options),
         args: [...server.args],
         ...(server.env === undefined ? {} : { env: { ...server.env } }),
       },
@@ -155,12 +278,16 @@ export function claudeMarketplaceMcpServers(servers: readonly MarketplaceStdioSe
   );
 }
 
-export function cursorMarketplaceMcpServers(servers: readonly MarketplaceStdioServer[]) {
+export function cursorMarketplaceMcpServers(
+  servers: readonly MarketplaceStdioServer[],
+  options?: MarketplaceHelperOptions,
+) {
+  if (options?.npxAvailable === false) return {};
   return Object.fromEntries(
     servers.map((server) => [
       server.id,
       {
-        command: server.command,
+        command: serverCommandForHelper(server, options),
         args: [...server.args],
         ...(server.env === undefined ? {} : { env: { ...server.env } }),
       },
@@ -168,12 +295,16 @@ export function cursorMarketplaceMcpServers(servers: readonly MarketplaceStdioSe
   );
 }
 
-export function codexMarketplaceConfig(servers: readonly MarketplaceStdioServer[]) {
+export function codexMarketplaceConfig(
+  servers: readonly MarketplaceStdioServer[],
+  options?: MarketplaceHelperOptions,
+) {
+  if (options?.npxAvailable === false) return {};
   return Object.fromEntries(
     servers.map((server) => [
       `mcp_servers.${server.id}`,
       {
-        command: server.command,
+        command: serverCommandForHelper(server, options),
         args: [...server.args],
         ...(server.env === undefined ? {} : { env: { ...server.env } }),
       },
@@ -181,17 +312,37 @@ export function codexMarketplaceConfig(servers: readonly MarketplaceStdioServer[
   );
 }
 
-export function acpMarketplaceMcpServers(servers: readonly MarketplaceStdioServer[]) {
+export function acpMarketplaceMcpServers(
+  servers: readonly MarketplaceStdioServer[],
+  options?: MarketplaceHelperOptions,
+) {
+  if (options?.npxAvailable === false) return [];
   return servers.map((server) => ({
     type: "stdio" as const,
     name: server.id,
-    command: server.command,
+    command: serverCommandForHelper(server, options),
     args: [...server.args],
     // v1 requires the env array even when the server inherits the process environment.
     env:
       server.env === undefined
         ? []
         : Object.entries(server.env).map(([name, value]) => ({ name, value })),
+  }));
+}
+
+export function openCodeMarketplaceMcpServers(
+  servers: readonly MarketplaceStdioServer[],
+  options?: MarketplaceHelperOptions,
+): readonly OpenCodeMarketplaceMcpServer[] {
+  if (options?.npxAvailable === false) return [];
+  return servers.map((server) => ({
+    name: server.id,
+    config: {
+      type: "local" as const,
+      command: [serverCommandForHelper(server, options), ...server.args],
+      ...(server.env === undefined ? {} : { environment: { ...server.env } }),
+      enabled: true as const,
+    },
   }));
 }
 

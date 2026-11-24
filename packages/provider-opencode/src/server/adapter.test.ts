@@ -44,6 +44,7 @@ import type * as ProviderEventLoggers from "@egresscode/provider-core/server/Pro
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@egresscode/provider-core/server/ProviderContinuationRequests";
+import * as MarketplaceMcp from "@egresscode/provider-core/server/MarketplaceMcp";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 
 import {
@@ -5275,4 +5276,214 @@ it.live.each([true, false])("opens an authenticated OpenCode session (external=%
       McpProviderSessions.layer,
     ]),
   ),
+);
+
+it.effect(
+  "registers openCodeMarketplaceMcpServers via client.mcp.add for managed servers and skips them for external servers",
+  () =>
+    Effect.gen(function* () {
+      const runCase = (external: boolean) =>
+        Effect.gen(function* () {
+          const added: Array<{ readonly name: string; readonly config: unknown }> = [];
+          const seenMarketplaceInputs: MarketplaceMcp.MarketplaceMcpReadInput[] = [];
+          const nativeEvents = asyncEventStream();
+          const instanceId = ProviderInstanceId.make(
+            external ? "opencode-mcp-external" : "opencode-mcp-managed",
+          );
+          const threadId = ThreadId.make(
+            external ? "thread-opencode-mcp-external" : "thread-opencode-mcp-managed",
+          );
+          const adapter = yield* makeOpenCodeAdapterV2({
+            instanceId,
+            settings: OPEN_CODE_TEST_SETTINGS,
+            environment: { GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_opencode_env" },
+          }).pipe(
+            Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
+              connectToOpenCodeServer: () =>
+                Effect.succeed({
+                  url: "http://test.invalid",
+                  external,
+                  exitCode: external ? null : Effect.never,
+                }),
+              createOpenCodeSdkClient: () => ({
+                event: {
+                  subscribe: async (_input: unknown, options: { signal?: AbortSignal }) => {
+                    options.signal?.addEventListener("abort", () => nativeEvents.close(), {
+                      once: true,
+                    });
+                    return { stream: nativeEvents.stream };
+                  },
+                },
+                mcp: {
+                  status: async () => ({ data: {} }),
+                  add: async (input: { readonly name: string; readonly config: unknown }) => {
+                    added.push(input);
+                    return { data: {} };
+                  },
+                },
+                session: {
+                  create: async () => ({
+                    data: { id: "native-mcp-session", time: { created: 1, updated: 1 } },
+                  }),
+                },
+              }),
+            } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"]),
+            Effect.provideService(ProviderHost.ProviderHost, {
+              paths: { cwd: "/workspace/opencode" },
+              resolveAttachmentPath: () => null,
+            } as unknown as ProviderHost.ProviderHost["Service"]),
+            Effect.provideService(MarketplaceMcp.MarketplaceMcp, {
+              servers: (input) => {
+                seenMarketplaceInputs.push(input);
+                return Effect.succeed([
+                  {
+                    id: "filesystem",
+                    command: "npx",
+                    args: ["-y", "@modelcontextprotocol/server-filesystem", input.cwd ?? "/"],
+                  },
+                  {
+                    id: "postgres",
+                    command: "npx",
+                    args: ["-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+                    env: { DATABASE_URL: "postgres://opencode@localhost/db" },
+                  },
+                ]);
+              },
+            }),
+          );
+
+          yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make(
+              external ? "session-opencode-mcp-external" : "session-opencode-mcp-managed",
+            ),
+            modelSelection: { instanceId, model: "anthropic/claude-sonnet", options: [] },
+            runtimePolicy: runtimePolicy("full-access", { cwd: "/workspace/opencode" }),
+          });
+
+          return { added, seenMarketplaceInputs };
+        }).pipe(Effect.scoped);
+
+      const managed = yield* runCase(false);
+      assert.deepEqual(managed.seenMarketplaceInputs, [
+        {
+          cwd: "/workspace/opencode",
+          env: { GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_opencode_env" },
+        },
+      ]);
+      assert.deepEqual(managed.added, [
+        {
+          name: "filesystem",
+          config: {
+            type: "local",
+            command: [
+              "npx",
+              "-y",
+              "@modelcontextprotocol/server-filesystem",
+              "/workspace/opencode",
+            ],
+            enabled: true,
+          },
+        },
+        {
+          name: "postgres",
+          config: {
+            type: "local",
+            command: ["npx", "-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+            environment: { DATABASE_URL: "postgres://opencode@localhost/db" },
+            enabled: true,
+          },
+        },
+      ]);
+
+      const externalResult = yield* runCase(true);
+      assert.deepEqual(externalResult.seenMarketplaceInputs, []);
+      assert.deepEqual(externalResult.added, []);
+    }).pipe(Effect.provide(Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer))),
+);
+
+it.effect(
+  "continues opening the OpenCode session and registering remaining marketplace servers when one client.mcp.add fails",
+  () =>
+    Effect.gen(function* () {
+      const attempted: string[] = [];
+      const succeeded: string[] = [];
+      const nativeEvents = asyncEventStream();
+      const instanceId = ProviderInstanceId.make("opencode-mcp-partial-fail");
+      const threadId = ThreadId.make("thread-opencode-mcp-partial-fail");
+      const adapter = yield* makeOpenCodeAdapterV2({
+        instanceId,
+        settings: OPEN_CODE_TEST_SETTINGS,
+        environment: { GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_opencode_env" },
+      }).pipe(
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
+          connectToOpenCodeServer: () =>
+            Effect.succeed({
+              url: "http://test.invalid",
+              external: false,
+              exitCode: Effect.never,
+            }),
+          createOpenCodeSdkClient: () => ({
+            event: {
+              subscribe: async (_input: unknown, options: { signal?: AbortSignal }) => {
+                options.signal?.addEventListener("abort", () => nativeEvents.close(), {
+                  once: true,
+                });
+                return { stream: nativeEvents.stream };
+              },
+            },
+            mcp: {
+              status: async () => ({ data: {} }),
+              add: async (input: { readonly name: string; readonly config: unknown }) => {
+                attempted.push(input.name);
+                if (input.name === "filesystem") {
+                  throw new Error("name collision with user MCP config");
+                }
+                succeeded.push(input.name);
+                return { data: {} };
+              },
+            },
+            session: {
+              create: async () => ({
+                data: { id: "native-mcp-partial-session", time: { created: 1, updated: 1 } },
+              }),
+            },
+          }),
+        } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"]),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          paths: { cwd: "/workspace/opencode" },
+          resolveAttachmentPath: () => null,
+        } as unknown as ProviderHost.ProviderHost["Service"]),
+        Effect.provideService(MarketplaceMcp.MarketplaceMcp, {
+          servers: (input) =>
+            Effect.succeed([
+              {
+                id: "filesystem",
+                command: "npx",
+                args: ["-y", "@modelcontextprotocol/server-filesystem", input.cwd ?? "/"],
+              },
+              {
+                id: "postgres",
+                command: "npx",
+                args: ["-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+                env: { DATABASE_URL: "postgres://opencode@localhost/db" },
+              },
+            ]),
+        }),
+      );
+
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("session-opencode-mcp-partial-fail"),
+        modelSelection: { instanceId, model: "anthropic/claude-sonnet", options: [] },
+        runtimePolicy: runtimePolicy("full-access", { cwd: "/workspace/opencode" }),
+      });
+
+      assert.equal(session.providerSession.status, "ready");
+      assert.deepEqual(attempted, ["filesystem", "postgres"]);
+      assert.deepEqual(succeeded, ["postgres"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer)),
+    ),
 );

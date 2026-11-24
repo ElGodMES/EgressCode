@@ -37,7 +37,8 @@ const COT_TAG_PATTERN =
   /<(thinking|thought|reasoning|analysis|reflection|scratchpad_cot|internal_monologue)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const UNCLOSED_COT_TAG_PATTERN =
   /<(thinking|thought|reasoning|analysis|reflection|scratchpad_cot|internal_monologue)\b[^>]*>[\s\S]*$/gi;
-const COT_PREFIX_PATTERN = /(?:^|\n)\s*(?:chain[- ]of[- ]thought|cot|internal reasoning|thinking)\s*:\s*/gi;
+const COT_PREFIX_PATTERN =
+  /(?:^|\n)\s*(?:chain[- ]of[- ]thought|cot|internal reasoning|thinking)\s*:\s*/gi;
 const FILE_PATH_PATTERN =
   /\b(?:[\w.-]+\/)+[\w.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|sql|py|rs|go|java|kt|swift|css|scss|html|yaml|yml|toml|sh)\b|\b[\w.-]+\.(?:ts|tsx|js|jsx|json|sql|py|rs|go|swift|kt)\b/gi;
 const NUMBERED_STEP_PATTERN = /(?:^|\n)\s*(?:\d+[.)]|[-*]\s+\[\s?\])\s+\S/g;
@@ -48,7 +49,8 @@ const BROAD_SCOPE_PATTERN =
   /\b(?:across\s+the\s+(?:repo|codebase|monorepo)|all\s+(?:adapters|providers|surfaces|packages)|every\s+surface|full[- ]stack|end[- ]to[- ]end|multiple\s+(?:packages|repos|worktrees)|multi[- ]root|web\s+and\s+mobile|cross[- ]surface)\b/i;
 const PARALLEL_WORK_PATTERN =
   /\b(?:in\s+parallel|parallel(?:ize|izable)?|concurrently|workstream(?:s)?|wave(?:s)?|independent\s+(?:slices|modules|tasks)|simultaneously)\b/i;
-const MULTI_ROOT_PATTERN = /\b(?:multi[- ]root|multiple\s+repos|separate\s+worktrees?|two\s+repos)\b/i;
+const MULTI_ROOT_PATTERN =
+  /\b(?:multi[- ]root|multiple\s+repos|separate\s+worktrees?|two\s+repos)\b/i;
 const CROSS_SURFACE_PATTERN =
   /\b(?:cross[- ]surface|parity|web\s+and\s+mobile|desktop\s+and\s+mobile|contracts.*server.*web|all\s+providers|all\s+adapters)\b/i;
 const VERIFICATION_CUE_PATTERN =
@@ -76,7 +78,10 @@ const DOMAIN_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
     "backend",
     /\b(?:apps\/server|websocket|rpc|adapter|orchestrat(?:or|ion)|worker|mcp\s+tool|endpoint|server)\b/i,
   ],
-  ["testing", /\b(?:unit\s+test|regression\s+test|vitest|tdd|eval(?:s)?|benchmark|coverage|spec)\b/i],
+  [
+    "testing",
+    /\b(?:unit\s+test|regression\s+test|vitest|tdd|eval(?:s)?|benchmark|coverage|spec)\b/i,
+  ],
   [
     "performance",
     /\b(?:performance|latency|memory\s+leak|profil(?:e|ing)|optimi[sz]e|bottleneck|throughput|cache\s+hit)\b/i,
@@ -89,7 +94,10 @@ const DOMAIN_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
     "architecture",
     /\b(?:architecture|refactor|redesign|pipeline|multi[- ]agent|protocol|subsystem|contract)\b/i,
   ],
-  ["integration", /\b(?:integration|end[- ]to[- ]end|e2e|wire\s+up|parity|cross[- ]surface|sync)\b/i],
+  [
+    "integration",
+    /\b(?:integration|end[- ]to[- ]end|e2e|wire\s+up|parity|cross[- ]surface|sync)\b/i,
+  ],
 ];
 
 const INDEPENDENT_VERIFIER_ROLES: ReadonlyArray<SpecialistAgentRoleId> = [
@@ -930,7 +938,8 @@ export function evaluateAdaptiveExecution(
       ((signals.uncertaintyScore >= 0.55 &&
         signals.complexityScore >= 0.25 &&
         signals.complexityScore < teamComplexityThreshold) ||
-        (signals.riskScore >= Math.max(0.42, settings.orchestrationPolicy.escalationRiskThreshold - 0.18) &&
+        (signals.riskScore >=
+          Math.max(0.42, settings.orchestrationPolicy.escalationRiskThreshold - 0.18) &&
           signals.complexityScore >= 0.28 &&
           canUseTeam));
 
@@ -1017,7 +1026,8 @@ export function evaluateAdaptiveExecution(
 
   const activatedCapabilities = dedupeCapabilities(capabilities);
   const finalMaxParallel = resolvedMode === "team" ? maxParallelAgents : 1;
-  const finalReasonCodes = reasonCodes.length > 0 ? [...new Set(reasonCodes)] : ["adaptive_default"];
+  const finalReasonCodes =
+    reasonCodes.length > 0 ? [...new Set(reasonCodes)] : ["adaptive_default"];
 
   return {
     requestedMode,

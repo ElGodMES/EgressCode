@@ -7,6 +7,7 @@ import {
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpTaskCancelResult,
+  type OrchestratorMcpThreadReadResult,
   type OrchestratorMcpThreadRun,
   type OrchestratorMcpThreadSendInput,
   type OrchestratorMcpThreadSendResult,
@@ -80,6 +81,53 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   failureMode: "return",
 });
 
+type RemoteTaskUsage = NonNullable<OrchestratorMcpThreadRun["usage"]>;
+
+interface RemoteTaskTelemetry {
+  readonly durationMs: number | null;
+  readonly activeDurationMs: number | null;
+  readonly usage: RemoteTaskUsage | null;
+}
+
+function isoDurationMs(
+  startedAt: string | null | undefined,
+  completedAt: string | null | undefined,
+): number | null {
+  if (startedAt == null || completedAt == null) return null;
+  const startMs = Date.parse(startedAt);
+  const endMs = Date.parse(completedAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+  return Math.max(0, Math.round(endMs - startMs));
+}
+
+function extractRemoteTaskTelemetry(
+  read: Pick<
+    OrchestratorMcpThreadReadResult,
+    "recentRuns" | "durationMs" | "activeDurationMs" | "usage"
+  >,
+  run: OrchestratorMcpThreadRun | undefined,
+): RemoteTaskTelemetry {
+  const hasModernTelemetry =
+    run?.durationMs !== undefined ||
+    run?.usage !== undefined ||
+    read.durationMs !== undefined ||
+    read.activeDurationMs !== undefined ||
+    read.usage !== undefined;
+  const durationMs =
+    run?.durationMs !== undefined
+      ? run.durationMs
+      : (read.durationMs ?? isoDurationMs(run?.startedAt, run?.completedAt));
+  const activeDurationMs = hasModernTelemetry
+    ? run?.durationMs !== undefined
+      ? read.recentRuns.length <= 1
+        ? (read.activeDurationMs ?? run.durationMs)
+        : run.durationMs
+      : (read.activeDurationMs ?? durationMs)
+    : null;
+  const usage = run?.usage !== undefined ? run.usage : (read.usage ?? null);
+  return { durationMs, activeDurationMs, usage };
+}
+
 /**
  * `delegate_task` to a linked environment. The task's child is an ordinary
  * thread there, launched through the link; the parent here records the task
@@ -131,6 +179,11 @@ export class RemoteDelegation extends Context.Service<
       task: OrchestrationV2Subagent,
     ) => Effect.Effect<OrchestratorMcpThreadRun["status"] | null>;
     /**
+     * Latest observed telemetry for a remote delegated task, cached from
+     * `runStatus` or completion reads without extra peer round-trips.
+     */
+    readonly taskTelemetry?: (taskId: NodeId) => Effect.Effect<RemoteTaskTelemetry | null>;
+    /**
      * Follows every open remote task until it ends, including after a
      * restart, and a finished one again when a Stop here owes it a stop there.
      */
@@ -158,6 +211,7 @@ const make = Effect.gen(function* () {
   const forwarding = yield* PeerForwarding.PeerForwarding;
   const links = yield* PeerLinks.PeerLinks;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const telemetryByTaskId = new Map<NodeId, RemoteTaskTelemetry>();
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
@@ -629,6 +683,7 @@ const make = Effect.gen(function* () {
     let error: OrchestratorMcpThreadTimelineItem | undefined;
     let afterPosition: number | undefined;
     let run: OrchestratorMcpThreadRun | undefined;
+    let lastRead: OrchestratorMcpThreadReadResult | undefined;
     while (true) {
       const read = yield* forwarding.readThread(scope, remote.environmentId, {
         threadId: remote.threadId,
@@ -638,6 +693,7 @@ const make = Effect.gen(function* () {
         maxCharsPerItem: 20_000,
         ...(afterPosition === undefined ? {} : { afterPosition }),
       });
+      lastRead = read;
       run ??= read.recentRuns.find((candidate) => candidate.runId === runId);
       reply =
         read.items.findLast(
@@ -654,7 +710,9 @@ const make = Effect.gen(function* () {
     }
     reply = error ?? reply;
     const executedModel = run?.executedModel ?? undefined;
-    if (reply === undefined) return { text: undefined, executedModel };
+    const telemetry =
+      lastRead === undefined ? undefined : extractRemoteTaskTelemetry(lastRead, run);
+    if (reply === undefined) return { text: undefined, executedModel, telemetry };
     let text = reply.text ?? "";
     let textOffset = reply.textTruncated ? (reply.nextTextOffset ?? null) : null;
     while (textOffset !== null) {
@@ -672,6 +730,7 @@ const make = Effect.gen(function* () {
     return {
       text: run === undefined ? text : withExecutedModelNote(text, run.model, run.executedModel),
       executedModel,
+      telemetry,
     };
   });
 
@@ -871,6 +930,9 @@ const make = Effect.gen(function* () {
         ? waited.resultRun
         : { runId: waited.runId, status: waited.status };
     const result = yield* lastReply(scope, remote, resultRun.runId, resultRun.status === "failed");
+    if (result.telemetry !== undefined) {
+      telemetryByTaskId.set(taskId, result.telemetry);
+    }
     yield* complete(
       parentThreadId,
       taskId,
@@ -1012,10 +1074,15 @@ const make = Effect.gen(function* () {
         remote.environmentId,
         { threadId: remote.threadId, limit: 1, runLimit: 50 },
       );
-      return read.recentRuns.find((run) => run.runId === remote.runId)?.status ?? null;
+      const run = read.recentRuns.find((candidate) => candidate.runId === remote.runId);
+      telemetryByTaskId.set(task.id, extractRemoteTaskTelemetry(read, run));
+      return run?.status ?? null;
     },
     Effect.orElseSucceed(() => null),
   );
+
+  const taskTelemetry = (taskId: NodeId) =>
+    Effect.sync(() => telemetryByTaskId.get(taskId) ?? null);
 
   const start: RemoteDelegation["Service"]["start"] = () =>
     forkParked(
@@ -1043,7 +1110,7 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
-  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, start });
+  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, taskTelemetry, start });
 });
 
 /** A defect, logged, as a failure, so a retry covers it. */

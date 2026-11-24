@@ -1767,6 +1767,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         const router = ProviderInstanceId.make("openrouter");
         const withUsage = yield* serverSettings.updateSettings({
           cloudSpeechCredentials: { openai: usageReference, xai: "literal-fixture" },
+          mcpMarketplaceCredentials: {
+            postgresDatabaseUrl: usageReference,
+          },
           textGenerators: {
             [router]: {
               kind: "openaiCompatible",
@@ -1825,6 +1828,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           xai: SECRET_REDACTED,
           openrouter: "",
         });
+        assert.deepEqual(legacy.mcpMarketplaceCredentials, {
+          postgresDatabaseUrl: SECRET_REDACTED,
+        });
         assert.equal(legacy.sourceControlHosts.bitbucket?.accessToken, SECRET_REDACTED);
         assert.equal(legacy.usageLimitSources[hub]?.managementKey, SECRET_REDACTED);
         assert.equal(legacy.textGenerators[router]?.apiKey, SECRET_REDACTED);
@@ -1836,6 +1842,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         assert.equal(configOf(legacy, openCode)?.serverPassword, SECRET_REDACTED);
         const echoed = yield* serverSettings.updateSettings({
           cloudSpeechCredentials: legacy.cloudSpeechCredentials,
+          ...(legacy.mcpMarketplaceCredentials !== undefined
+            ? { mcpMarketplaceCredentials: legacy.mcpMarketplaceCredentials }
+            : {}),
           sourceControlHosts: legacy.sourceControlHosts,
           usageLimitSources: legacy.usageLimitSources,
           textGenerators: legacy.textGenerators,
@@ -1854,6 +1863,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           openai: usageReference,
           xai: "literal-fixture",
           openrouter: "",
+        });
+        assert.deepEqual(echoed.mcpMarketplaceCredentials, {
+          postgresDatabaseUrl: usageReference,
         });
         assert.deepEqual(echoed.easDeviceHosts[0]?.accessToken, easReference);
         assert.deepEqual(echoed.simlockDeviceHosts[0]?.agentToken, simlockReference);
@@ -1913,6 +1925,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           github: { tokens: { "github.com": personal("GitHub/token"), "ghe.acme.test": work } },
         },
         cloudSpeechCredentials: { openai: personal("Voice/key"), xai: work },
+        mcpMarketplaceCredentials: {
+          postgresDatabaseUrl: personal("Mcp/postgres"),
+        },
         usageLimitSources: {
           [hub]: {
             kind: "cliproxy",
@@ -1958,6 +1973,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       });
       assert.equal(removed.usageLimitSources[hub]?.managementKey, "");
       assert.deepEqual(removed.cloudSpeechCredentials, { openai: "", xai: work, openrouter: "" });
+      assert.deepEqual(removed.mcpMarketplaceCredentials, {
+        postgresDatabaseUrl: "",
+      });
       assert.equal(removed.easDeviceHosts[0]?.accessToken, "");
       assert.deepEqual(Object.keys(removed.secretProviders), ["work"]);
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
@@ -1967,6 +1985,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     Effect.sync(() => {
       // Shipped clients decode these as strings. Each must be covered by the older-client case above.
       assert.deepEqual(strictSecretReferencePaths(ServerSettings.ast), [
+        "mcpMarketplaceCredentials.postgresDatabaseUrl",
         "cloudSpeechCredentials.openai",
         "cloudSpeechCredentials.xai",
         "cloudSpeechCredentials.openrouter",
@@ -3118,6 +3137,105 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           config: { ...storedClaude.config, autoCompactWindow: "400000" },
         });
       }).pipe(Effect.provide(layerServerSettings(policy))),
+    );
+  },
+);
+
+it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
+  "server settings mcp marketplace",
+  (it) => {
+    it.effect(
+      "deduplicates and filters invalid or retired enabledMcpMarketplaceIds on update and load",
+      () =>
+        Effect.gen(function* () {
+          const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+          const updated = yield* serverSettings.updateSettings({
+            enabledMcpMarketplaceIds: [
+              "github",
+              "unknown-id",
+              "github",
+              "filesystem",
+              "postgres",
+              "filesystem",
+              "bogus",
+            ],
+          });
+          assert.deepEqual(updated.enabledMcpMarketplaceIds, ["filesystem", "postgres"]);
+
+          const loaded = yield* serverSettings.getSettings;
+          assert.deepEqual(loaded.enabledMcpMarketplaceIds, ["filesystem", "postgres"]);
+        }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
+    );
+
+    it.effect(
+      "redacts mcpMarketplaceCredentials, preserves secret references, and deletes cleared credentials",
+      () =>
+        Effect.gen(function* () {
+          const serverConfig = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const secrets = yield* ServerSecretStore.ServerSecretStore;
+          const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+          const encode = (value: string) => Buffer.from(value, "utf8").toString("base64url");
+          const postgresSlot = `mcp-marketplace-${encode("postgresDatabaseUrl")}`;
+          const providerId = SecretProviderId.make("vault");
+          const postgresRef = {
+            provider: providerId,
+            reference: "op://Vault/Postgres/dsn",
+          };
+
+          yield* decodeServerSettingsPatch({
+            secretProviders: {
+              [providerId]: { kind: "one_password", label: "Vault", config: { account: "my" } },
+            },
+          }).pipe(Effect.flatMap(serverSettings.updateSettings));
+
+          const savedRef = yield* serverSettings.updateSettings({
+            mcpMarketplaceCredentials: {
+              postgresDatabaseUrl: postgresRef,
+            },
+          });
+          assert.deepEqual(savedRef.mcpMarketplaceCredentials?.postgresDatabaseUrl, postgresRef);
+          assert.isTrue(Option.isNone(yield* secrets.get(postgresSlot)));
+
+          // Redaction for modern clients preserves SecretReference.
+          const redactedRef = ServerSettingsModule.redactServerSettingsForClient(savedRef, {
+            secretReferences: true,
+          });
+          assert.deepEqual(redactedRef.mcpMarketplaceCredentials?.postgresDatabaseUrl, postgresRef);
+
+          // Literal credential is stored in the secret store and redacted for clients.
+          const patched = yield* serverSettings.updateSettings({
+            mcpMarketplaceCredentials: {
+              postgresDatabaseUrl: "postgres://ro:pw@db.example/prod",
+            },
+          });
+          assert.equal(
+            patched.mcpMarketplaceCredentials?.postgresDatabaseUrl,
+            "postgres://ro:pw@db.example/prod",
+          );
+
+          // Persisted settings file never contains the plaintext DSN.
+          const persisted = yield* fileSystem.readFileString(serverConfig.settingsPath);
+          assert.notInclude(persisted, "postgres://ro:pw@db.example/prod");
+          assert.isTrue(Option.isSome(yield* secrets.get(postgresSlot)));
+
+          const redactedLiteral = ServerSettingsModule.redactServerSettingsForClient(patched, {
+            secretReferences: true,
+          });
+          assert.equal(
+            redactedLiteral.mcpMarketplaceCredentials?.postgresDatabaseUrl,
+            SECRET_REDACTED,
+          );
+
+          // Empty string clears a credential and removes its secret store entry.
+          const cleared = yield* serverSettings.updateSettings({
+            mcpMarketplaceCredentials: {
+              postgresDatabaseUrl: "",
+            },
+          });
+          assert.equal(cleared.mcpMarketplaceCredentials?.postgresDatabaseUrl, "");
+          assert.isTrue(Option.isNone(yield* secrets.get(postgresSlot)));
+        }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
     );
   },
 );

@@ -1502,4 +1502,96 @@ describe("EcWsReadSlicePreview", () => {
     expect(mdWhileOpen).not.toContain("SENSITIVE_LIVE_DISK_CONTENT_NOT_IN_EXPORT");
     expect(JSON.stringify(workEntry)).toBe(entrySnapshotBefore);
   });
+
+  it("renders omitted 0-line deferred slices cleanly and opens files at start_line", () => {
+    mocks.availableEditors = [];
+    const workEntry = {
+      id: "work-entry-omitted",
+      createdAt: "2026-11-23T12:00:00.000Z",
+      label: "Read workspace files",
+      tone: "tool",
+      itemType: "dynamic_tool",
+      toolTitle: "eccode.ec_ws_read",
+      detail:
+        "src/handlers.ts [omitted: batch output cap reached; re-read with start_line=1181] (typescript, 130000B, 3829 lines)",
+    } as TimelineWorkEntry;
+    const deferredSlices = parseEcWsReadSlicesFromWorkEntry(workEntry, {
+      workspaceRoot: "/repo",
+    })!;
+    expect(deferredSlices).toHaveLength(1);
+    expect(deferredSlices[0]).toMatchObject({
+      displayPath: "src/handlers.ts",
+      startLine: 1181,
+      chipSuffix: ":1181",
+      chipLabel: "src/handlers.ts:1181",
+      cwd: "/repo",
+    });
+    expect(deferredSlices[0]?.endLine).toBeUndefined();
+
+    for (const endLine of [0, 1180]) {
+      hookRuntime.reset();
+      mocks.readFileSlice.mockReset();
+      mocks.queryResponseByInput.clear();
+      mocks.openFileInRightPanel.mockReset();
+      mocks.queryResponseByInput.set("src/handlers.ts", {
+        data: makeSliceResult({
+          status: "ok",
+          exists: true,
+          resolvedRelativePath: "src/handlers.ts",
+          startLine: 1181,
+          endLine,
+          totalLines: 3829,
+          contents: "",
+        }),
+        error: null,
+        failure: null,
+        isPending: false,
+        isSuccess: true,
+      });
+
+      const renderView = () =>
+        renderTree(
+          <EcWsReadSlicePreview
+            slices={deferredSlices}
+            environmentId={environmentId}
+            threadRef={threadRef}
+            workspaceRoot="/repo"
+            resolvedTheme="dark"
+            toolCallTimestampMs={1_700_000_100_000}
+          />,
+        );
+
+      let tree = renderView();
+      expect(textContent(tree)).toContain("src/handlers.ts:1181");
+      expect(textContent(tree)).not.toContain("1181-1180");
+
+      const chip = collectNodes(tree, (n) => n.type === "button")[0]!;
+      dispatchBubblingEvent(chip, "onClick");
+      tree = renderView();
+
+      expect(mocks.readFileSlice).toHaveBeenCalledWith(
+        expect.objectContaining({
+          input: expect.objectContaining({
+            cwd: "/repo",
+            path: "src/handlers.ts",
+            startLine: 1181,
+          }),
+        }),
+      );
+      expect(mocks.readFileSlice.mock.calls[0]?.[0]?.input.endLine).toBeUndefined();
+      expect(textContent(tree)).toContain("src/handlers.ts:1181");
+      expect(textContent(tree)).not.toContain("File is empty.");
+      expect(textContent(tree)).not.toContain("1181-1180");
+      expect(
+        collectNodes(tree, (n) => n.type === "button" && textContent(n).includes("Copy")),
+      ).toHaveLength(0);
+
+      const openFileButton = collectNodes(
+        tree,
+        (n) => n.type === "button" && textContent(n).includes("Open file"),
+      )[0]!;
+      dispatchBubblingEvent(openFileButton, "onClick");
+      expect(mocks.openFileInRightPanel).toHaveBeenCalledWith(threadRef, "src/handlers.ts", 1181);
+    }
+  });
 });

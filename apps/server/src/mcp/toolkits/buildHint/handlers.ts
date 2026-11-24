@@ -7,8 +7,8 @@ import {
   type ReservationConflictMode,
   type ThreadId,
 } from "@egresscode/contracts";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import {
-  isAbsolutePath,
   normalizeProjectPathForComparison,
   resolveWorkspaceFilePath,
 } from "@egresscode/shared/path";
@@ -32,9 +32,16 @@ import {
   teamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
 import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
+import {
+  isAbsoluteBuildHintInput,
+  matchPathAgainstAllowedRoots,
+  type McpSanitizerRootContext,
+  sanitizeWinPath,
+} from "../../McpArgumentSanitizer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { unavailable } from "../../threadAccess.ts";
+import { WorkspaceNativePathIdentity } from "../workspace/handlers.ts";
 import { BuildHintToolkit } from "./tools.ts";
 
 const MAX_LINEAGE_DEPTH = 8;
@@ -141,11 +148,254 @@ const declaredCoversPath = (declared: string, candidate: string): boolean => {
 const footprintsOverlap = (left: string, right: string): boolean =>
   declaredCoversPath(left, right) || declaredCoversPath(right, left);
 
-const resolveHintPath = (base: string, entry: string): string | null => {
-  const trimmed = entry.trim();
-  if (trimmed.length === 0 || trimmed.startsWith("~")) return null;
-  return isAbsolutePath(trimmed) ? trimmed : resolveWorkspaceFilePath(trimmed, base);
+const stripQuotesAndTrim = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      const inner = trimmed.slice(1, -1);
+      if (inner.trim().length > 0) return inner;
+    }
+  }
+  return trimmed;
 };
+
+const isExplicitWindowsAbsoluteShape = (value: string): boolean =>
+  /^[a-zA-Z]:[/\\]/.test(value) ||
+  /^\/[a-zA-Z]:[/\\]/.test(value) ||
+  /^\/\/\?\//.test(value) ||
+  /^\\\\\?\\/.test(value) ||
+  /^\\\\[^\\]+\\[^\\]+/.test(value) ||
+  /^\/\/[^/]+\/[^/]+/.test(value);
+
+const normalizeBuildHintAbsolutePath = (raw: string): string => {
+  const unquoted = stripQuotesAndTrim(raw);
+  return isExplicitWindowsAbsoluteShape(unquoted) ? sanitizeWinPath(unquoted) : unquoted;
+};
+
+const isInvalidBuildHintFileEntry = (entry: string): boolean => {
+  const trimmed = entry.trim();
+  return trimmed.length === 0 || trimmed.startsWith("~") || trimmed.includes("\0");
+};
+
+const extractAbsolutePathAnchor = (
+  normalizedAbs: string,
+): { readonly key: string; readonly label: string } => {
+  const driveMatch = /^([a-zA-Z]:)[/\\]/.exec(normalizedAbs);
+  if (driveMatch !== null) {
+    const label = `${driveMatch[1]!.toUpperCase()}\\`;
+    return { key: label.toLowerCase(), label };
+  }
+  const uncMatch = /^(\\\\[^\\]+\\[^\\]+)/.exec(normalizedAbs);
+  if (uncMatch !== null) {
+    const label = uncMatch[1]!;
+    return { key: label.toLowerCase(), label };
+  }
+  return { key: "/", label: "/" };
+};
+
+const formatQuotedList = (items: ReadonlyArray<string>): string =>
+  items.map((item) => `'${item}'`).join(", ");
+
+const dedupeRoots = (roots: ReadonlyArray<string>): ReadonlyArray<string> => {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const root of roots) {
+    const trimmed = root.trim();
+    if (trimmed.length === 0 || !isAbsoluteBuildHintInput(trimmed)) continue;
+    const normalized = normalizeBuildHintAbsolutePath(trimmed);
+    const key = normalizeProjectPathForComparison(normalized);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(normalized);
+  }
+  return result;
+};
+
+const buildRootMatcherContext = (
+  allowedRoots: ReadonlyArray<string>,
+  resolveNativeIdentity: (candidatePath: string) => string | undefined,
+  platform: NodeJS.Platform,
+): McpSanitizerRootContext => {
+  const nativeIdentityByAllowedRoot = new Map<string, string>();
+  for (const root of allowedRoots) {
+    const nativeId = resolveNativeIdentity(root);
+    if (nativeId !== undefined && nativeId.trim().length > 0) {
+      nativeIdentityByAllowedRoot.set(root, nativeId);
+    }
+  }
+  return {
+    allowedRoots,
+    nativeIdentityByAllowedRoot,
+    resolveNativeIdentity,
+    platform,
+  };
+};
+
+const resolveHintPath = (base: string, entry: string): string | null => {
+  if (isInvalidBuildHintFileEntry(entry)) return null;
+  const trimmed = entry.trim();
+  if (isAbsoluteBuildHintInput(trimmed)) {
+    return normalizeBuildHintAbsolutePath(trimmed);
+  }
+  return resolveWorkspaceFilePath(trimmed, base);
+};
+
+const canonicalizeBuildHintFilesForRoot = (
+  rootPath: string,
+  files: ReadonlyArray<string>,
+  callerRoots: ReadonlyArray<string>,
+  resolveNativeIdentity: (candidatePath: string) => string | undefined,
+  platform: NodeJS.Platform,
+): ReadonlyArray<string> | null => {
+  const fileContext = buildRootMatcherContext(
+    dedupeRoots([rootPath, ...callerRoots]),
+    resolveNativeIdentity,
+    platform,
+  );
+  const canonical: string[] = [];
+  for (const entry of files) {
+    if (isInvalidBuildHintFileEntry(entry)) return null;
+    const trimmed = entry.trim();
+    if (isAbsoluteBuildHintInput(trimmed)) {
+      const outcome = matchPathAgainstAllowedRoots(trimmed, fileContext);
+      canonical.push(
+        outcome.match !== undefined
+          ? outcome.match.canonicalPath
+          : normalizeBuildHintAbsolutePath(trimmed),
+      );
+    } else {
+      canonical.push(trimmed);
+    }
+  }
+  return canonical;
+};
+
+const resolveBuildHintTarget = Effect.fn("BuildHintHandlers.resolveBuildHintTarget")(function* (
+  rawPathInput: string | undefined,
+  rawFilesInput: ReadonlyArray<string> | undefined,
+  callerRoots: ReadonlyArray<string>,
+  resolveNativeIdentity: (candidatePath: string) => string | undefined,
+  platform: NodeJS.Platform,
+) {
+  const rawPath = rawPathInput?.trim() ?? "";
+  const rootContext = buildRootMatcherContext(callerRoots, resolveNativeIdentity, platform);
+
+  let resolvedPath: string;
+  let resolvedFiles: ReadonlyArray<string>;
+
+  if (rawPath.length > 0) {
+    if (!isAbsoluteBuildHintInput(rawPath)) {
+      return yield* invalidRequest(
+        `Build hint 'path' must be an absolute folder path (got '${rawPath}').`,
+      );
+    }
+    if (rawFilesInput === undefined || rawFilesInput.length === 0) {
+      return yield* invalidRequest("Pass at least one entry in 'files'.");
+    }
+    const pathOutcome = matchPathAgainstAllowedRoots(rawPath, rootContext);
+    resolvedPath =
+      pathOutcome.match !== undefined
+        ? pathOutcome.match.canonicalPath
+        : normalizeBuildHintAbsolutePath(rawPath);
+    const canonicalFiles = canonicalizeBuildHintFilesForRoot(
+      resolvedPath,
+      rawFilesInput,
+      callerRoots,
+      resolveNativeIdentity,
+      platform,
+    );
+    if (canonicalFiles === null) {
+      return yield* invalidRequest("Build hint files must be file or folder paths.");
+    }
+    resolvedFiles = canonicalFiles;
+  } else {
+    if (rawFilesInput === undefined || rawFilesInput.length === 0) {
+      return yield* invalidRequest(
+        "Missing required 'path' folder argument. Pass an absolute folder in 'path' and at least one entry in 'files'.",
+      );
+    }
+    for (const entry of rawFilesInput) {
+      if (isInvalidBuildHintFileEntry(entry)) {
+        return yield* invalidRequest("Build hint files must be file or folder paths.");
+      }
+    }
+    if (rawFilesInput.some((entry) => !isAbsoluteBuildHintInput(entry))) {
+      return yield* invalidRequest(
+        callerRoots.length > 0
+          ? `Missing required 'path' folder argument for relative 'files' entries. Pass one workspace root in 'path' per call (known roots: ${formatQuotedList(callerRoots)}).`
+          : "Missing required 'path' folder argument for relative 'files' entries. Pass an absolute workspace root folder in 'path'.",
+      );
+    }
+
+    const matchedRoots = new Set<string>();
+    const unmatchedAnchors = new Map<string, string>();
+    const encounteredLabels: string[] = [];
+    const encounteredKeys = new Set<string>();
+    const canonicalFiles: string[] = [];
+    let unmatchedCount = 0;
+
+    const recordEncountered = (key: string, label: string) => {
+      if (encounteredKeys.has(key)) return;
+      encounteredKeys.add(key);
+      encounteredLabels.push(label);
+    };
+
+    for (const entry of rawFilesInput) {
+      const trimmed = entry.trim();
+      const outcome = matchPathAgainstAllowedRoots(trimmed, rootContext);
+      if (outcome.match !== undefined) {
+        const canonicalRoot = outcome.match.canonicalRoot;
+        matchedRoots.add(canonicalRoot);
+        recordEncountered(normalizeProjectPathForComparison(canonicalRoot), canonicalRoot);
+        canonicalFiles.push(outcome.match.canonicalPath);
+      } else {
+        unmatchedCount += 1;
+        const normalized = normalizeBuildHintAbsolutePath(trimmed);
+        const anchor = extractAbsolutePathAnchor(normalized);
+        if (!unmatchedAnchors.has(anchor.key)) {
+          unmatchedAnchors.set(anchor.key, anchor.label);
+        }
+        recordEncountered(anchor.key, anchor.label);
+        canonicalFiles.push(normalized);
+      }
+    }
+
+    if (
+      (matchedRoots.size > 1 ||
+        (matchedRoots.size >= 1 && unmatchedCount > 0) ||
+        unmatchedAnchors.size >= 2) &&
+      encounteredLabels.length >= 2
+    ) {
+      return yield* invalidRequest(
+        `Build hint 'files' spans multiple roots (${formatQuotedList(encounteredLabels)}) while 'path' was omitted. Call ec_build_hint once per root folder with an explicit 'path' and that root's 'files'.`,
+      );
+    }
+
+    if (matchedRoots.size === 0 || unmatchedCount > 0) {
+      return yield* invalidRequest(
+        callerRoots.length > 0
+          ? `Missing required 'path' folder argument: 'files' is outside known workspace roots (${formatQuotedList(callerRoots)}). Pass an explicit absolute folder in 'path' per root.`
+          : "Missing required 'path' folder argument. Pass an explicit absolute folder in 'path'.",
+      );
+    }
+
+    resolvedPath = [...matchedRoots][0]!;
+    resolvedFiles = canonicalFiles;
+  }
+
+  const declared: string[] = [];
+  for (const entry of resolvedFiles) {
+    const resolved = resolveHintPath(resolvedPath, entry);
+    if (resolved === null) {
+      return yield* invalidRequest("Build hint files must be file or folder paths.");
+    }
+    declared.push(normalizeProjectPathForComparison(resolved));
+  }
+
+  return { path: resolvedPath, files: resolvedFiles, declared };
+});
 
 const isBuildHintToolName = (toolName: string | null): boolean => {
   if (toolName === null) return false;
@@ -175,18 +425,60 @@ const toolInputFilePaths = (input: unknown): ReadonlyArray<string> => {
   return paths;
 };
 
-const declaredBuildHintFiles = (input: unknown): ReadonlyArray<string> => {
+const declaredBuildHintFiles = (
+  input: unknown,
+  peerRoots: ReadonlyArray<string>,
+  resolveNativeIdentity: (candidatePath: string) => string | undefined,
+  platform: NodeJS.Platform,
+): ReadonlyArray<string> => {
   if (typeof input !== "object" || input === null) return [];
   const action = stringField(input, "action");
   if (action !== null && action !== "check") return [];
-  const base = stringField(input, "path");
   const files = Reflect.get(input, "files");
-  if (base === null || !isAbsolutePath(base) || !Array.isArray(files)) return [];
+  if (!Array.isArray(files) || files.length === 0) return [];
+  const rawBase = stringField(input, "path");
+  const peerRootContext = buildRootMatcherContext(peerRoots, resolveNativeIdentity, platform);
+
+  if (rawBase !== null) {
+    if (!isAbsoluteBuildHintInput(rawBase)) return [];
+    const baseMatch = matchPathAgainstAllowedRoots(rawBase, peerRootContext).match;
+    const base =
+      baseMatch !== undefined ? baseMatch.canonicalPath : normalizeBuildHintAbsolutePath(rawBase);
+    const fileContext = buildRootMatcherContext(
+      dedupeRoots([base, ...peerRoots]),
+      resolveNativeIdentity,
+      platform,
+    );
+    const resolved: string[] = [];
+    for (const entry of files) {
+      if (typeof entry !== "string" || isInvalidBuildHintFileEntry(entry)) continue;
+      const trimmed = entry.trim();
+      if (isAbsoluteBuildHintInput(trimmed)) {
+        const entryMatch = matchPathAgainstAllowedRoots(trimmed, fileContext).match;
+        resolved.push(
+          entryMatch !== undefined
+            ? entryMatch.canonicalPath
+            : normalizeBuildHintAbsolutePath(trimmed),
+        );
+      } else {
+        const path = resolveHintPath(base, trimmed);
+        if (path !== null) resolved.push(path);
+      }
+    }
+    return resolved;
+  }
+
+  const matchedRoots = new Set<string>();
   const resolved: string[] = [];
   for (const entry of files) {
-    if (typeof entry !== "string") continue;
-    const path = resolveHintPath(base, entry);
-    if (path !== null) resolved.push(path);
+    if (typeof entry !== "string" || isInvalidBuildHintFileEntry(entry)) return [];
+    const trimmed = entry.trim();
+    if (!isAbsoluteBuildHintInput(trimmed)) return [];
+    const outcome = matchPathAgainstAllowedRoots(trimmed, peerRootContext);
+    if (outcome.match === undefined) return [];
+    matchedRoots.add(outcome.match.canonicalRoot);
+    if (matchedRoots.size > 1) return [];
+    resolved.push(outcome.match.canonicalPath);
   }
   return resolved;
 };
@@ -211,8 +503,8 @@ const resolveLaunchBoundRoot = Effect.fn("BuildHintHandlers.resolveLaunchBoundRo
   const threads = yield* ThreadManagementService.ThreadManagementService;
   let shell = initialShell;
   for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
-    if (shell.worktreePath !== null && isAbsolutePath(shell.worktreePath)) {
-      return shell.worktreePath;
+    if (shell.worktreePath !== null && isAbsoluteBuildHintInput(shell.worktreePath)) {
+      return normalizeBuildHintAbsolutePath(shell.worktreePath);
     }
     const records = yield* threads
       .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
@@ -226,7 +518,10 @@ const resolveLaunchBoundRoot = Effect.fn("BuildHintHandlers.resolveLaunchBoundRo
           const root = prep.root?.trim();
           bound = {
             ordinal: run.ordinal,
-            root: root !== undefined && root.length > 0 && isAbsolutePath(root) ? root : null,
+            root:
+              root !== undefined && root.length > 0 && isAbsoluteBuildHintInput(root)
+                ? normalizeBuildHintAbsolutePath(root)
+                : null,
           };
         }
       }
@@ -270,11 +565,16 @@ const threadRootCandidates = Effect.fn("BuildHintHandlers.threadRootCandidates")
   const settings = yield* settingsService.getSettings.pipe(Effect.mapError(unavailable));
 
   const candidates: string[] = [];
+  const seen = new Set<string>();
   const add = (value: string | null | undefined) => {
     if (value === null || value === undefined) return;
     const trimmed = value.trim();
-    if (trimmed.length === 0 || !isAbsolutePath(trimmed)) return;
-    candidates.push(trimmed);
+    if (trimmed.length === 0 || !isAbsoluteBuildHintInput(trimmed)) return;
+    const normalized = normalizeBuildHintAbsolutePath(trimmed);
+    const key = normalizeProjectPathForComparison(normalized);
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(normalized);
   };
 
   add(shell.worktreePath);
@@ -300,6 +600,9 @@ const currentRunFileOverlap = Effect.fn("BuildHintHandlers.currentRunFileOverlap
   shell: OrchestrationV2ThreadShell,
   roots: ReadonlyArray<string>,
   declared: ReadonlyArray<string>,
+  callerRoots: ReadonlyArray<string>,
+  resolveNativeIdentity: (candidatePath: string) => string | undefined,
+  platform: NodeJS.Platform,
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const runRecords = yield* threads
@@ -332,7 +635,7 @@ const currentRunFileOverlap = Effect.fn("BuildHintHandlers.currentRunFileOverlap
       if (isBuildHintToolName(item.toolName)) {
         declarations.push({
           ordinal: item.ordinal,
-          files: declaredBuildHintFiles(item.input),
+          files: declaredBuildHintFiles(item.input, roots, resolveNativeIdentity, platform),
         });
       } else {
         if (item.viewedImagePath !== undefined) accessed.push(item.viewedImagePath);
@@ -351,12 +654,26 @@ const currentRunFileOverlap = Effect.fn("BuildHintHandlers.currentRunFileOverlap
     }
   }
 
+  const overlapRootContext = buildRootMatcherContext(
+    dedupeRoots([...callerRoots, ...roots]),
+    resolveNativeIdentity,
+    platform,
+  );
+  const canonicalizeForCompare = (candidate: string): string => {
+    const matched = matchPathAgainstAllowedRoots(candidate, overlapRootContext).match;
+    return matched !== undefined
+      ? matched.canonicalPath
+      : isAbsoluteBuildHintInput(candidate)
+        ? normalizeBuildHintAbsolutePath(candidate)
+        : candidate;
+  };
+
   for (const path of accessed) {
-    const resolved = isAbsolutePath(path)
-      ? [path]
+    const resolved = isAbsoluteBuildHintInput(path)
+      ? [canonicalizeForCompare(path)]
       : roots.flatMap((root) => {
           const resolvedPath = resolveHintPath(root, path);
-          return resolvedPath === null ? [] : [resolvedPath];
+          return resolvedPath === null ? [] : [canonicalizeForCompare(resolvedPath)];
         });
     for (const candidate of resolved) {
       const normalized = normalizeProjectPathForComparison(candidate);
@@ -364,8 +681,9 @@ const currentRunFileOverlap = Effect.fn("BuildHintHandlers.currentRunFileOverlap
     }
   }
   for (const path of activeFootprints) {
-    const normalized = normalizeProjectPathForComparison(path);
-    if (declared.some((entry) => footprintsOverlap(entry, normalized))) return path;
+    const canonical = canonicalizeForCompare(path);
+    const normalized = normalizeProjectPathForComparison(canonical);
+    if (declared.some((entry) => footprintsOverlap(entry, normalized))) return canonical;
   }
   return null;
 });
@@ -386,23 +704,23 @@ const filterPeerReservations = Effect.fn("BuildHintHandlers.filterPeerReservatio
   return peerReservations;
 });
 
-const resolveReservationConflictMode = Effect.fn("BuildHintHandlers.resolveReservationConflictMode")(
-  function* (callerShell: OrchestrationV2ThreadShell | null) {
-    const settingsService = yield* ServerSettings.ServerSettingsService;
-    const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined));
-    if (settings === undefined) return "warn" as ReservationConflictMode;
-    const projectOverride =
-      callerShell !== null
-        ? settings.projectSettingsOverrides?.[callerShell.projectId]?.adaptiveExecution
-            ?.orchestrationPolicy?.reservationConflictMode
-        : undefined;
-    return (
-      projectOverride ??
-      settings.adaptiveExecution?.orchestrationPolicy?.reservationConflictMode ??
-      ("warn" as ReservationConflictMode)
-    );
-  },
-);
+const resolveReservationConflictMode = Effect.fn(
+  "BuildHintHandlers.resolveReservationConflictMode",
+)(function* (callerShell: OrchestrationV2ThreadShell | null) {
+  const settingsService = yield* ServerSettings.ServerSettingsService;
+  const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+  if (settings === undefined) return "warn" as ReservationConflictMode;
+  const projectOverride =
+    callerShell !== null
+      ? settings.projectSettingsOverrides?.[callerShell.projectId]?.adaptiveExecution
+          ?.orchestrationPolicy?.reservationConflictMode
+      : undefined;
+  return (
+    projectOverride ??
+    settings.adaptiveExecution?.orchestrationPolicy?.reservationConflictMode ??
+    ("warn" as ReservationConflictMode)
+  );
+});
 
 const resolveIgnoredReservationOwners = Effect.fn(
   "BuildHintHandlers.resolveIgnoredReservationOwners",
@@ -474,6 +792,9 @@ const scanLiveBuildHints = Effect.fn("BuildHintHandlers.scanLiveBuildHints")(fun
   callerId: ThreadId,
   trimmedPath: string,
   declared: ReadonlyArray<string>,
+  callerRoots: ReadonlyArray<string>,
+  resolveNativeIdentity: (candidatePath: string) => string | undefined,
+  platform: NodeJS.Platform,
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const listed = yield* threads
@@ -490,14 +811,25 @@ const scanLiveBuildHints = Effect.fn("BuildHintHandlers.scanLiveBuildHints")(fun
     if (yield* isCallerChild(shell, callerId)) continue;
 
     const candidates = yield* threadRootCandidates(shell);
-    const overlap = yield* currentRunFileOverlap(shell, candidates, declared);
+    const overlap = yield* currentRunFileOverlap(
+      shell,
+      candidates,
+      declared,
+      callerRoots,
+      resolveNativeIdentity,
+      platform,
+    );
     if (overlap === null) continue;
 
+    const peerRootContext = buildRootMatcherContext(candidates, resolveNativeIdentity, platform);
     hints.push({
       link: McpInvocationContext.threadLinkFor(scope, shell.id, shell.title),
       title: shell.title,
       status: shell.status,
-      root: pickMatchedRoot(trimmedPath, candidates) ?? overlap,
+      root:
+        pickMatchedRoot(trimmedPath, candidates) ??
+        matchPathAgainstAllowedRoots(trimmedPath, peerRootContext).match?.canonicalRoot ??
+        overlap,
     });
   }
 
@@ -511,10 +843,25 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
   const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "Build hint");
   const callerId = threadScope.thread.threadId;
   const threads = yield* ThreadManagementService.ThreadManagementService;
+  const resolveNativeIdentity = yield* WorkspaceNativePathIdentity;
+  const pathService = yield* Effect.serviceOption(Path.Path);
+  const defaultPlatform = HostProcess.Platform.defaultValue();
+  const platform: NodeJS.Platform = Option.isSome(pathService)
+    ? pathService.value.sep === "\\"
+      ? "win32"
+      : defaultPlatform === "win32"
+        ? "linux"
+        : defaultPlatform
+    : defaultPlatform;
   const action = input.action ?? "check";
 
+  const callerShell =
+    action !== "check"
+      ? yield* threads.getThreadShell(callerId).pipe(Effect.mapError(unavailable))
+      : yield* threads.getThreadShell(callerId).pipe(Effect.orElseSucceed(() => null));
+  const callerRoots = callerShell === null ? [] : yield* threadRootCandidates(callerShell);
+
   if (action !== "check") {
-    const callerShell = yield* threads.getThreadShell(callerId).pipe(Effect.mapError(unavailable));
     const role = yield* resolveCallerDelegatedRole(scope, threads, callerShell ?? undefined);
     if (role === "inspector" || role === "planner") {
       return yield* new OrchestratorMcpFailure({
@@ -524,12 +871,49 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
     }
 
     if (action === "release") {
+      const hasReservationId =
+        input.reservationId !== undefined && input.reservationId.trim().length > 0;
+      const rawPath = input.path?.trim() ?? "";
+      let releaseRoot: string | undefined = rawPath.length > 0 ? rawPath : undefined;
+      let releaseFiles = input.files;
+
+      if (!hasReservationId && input.files !== undefined && input.files.length > 0) {
+        const target = yield* resolveBuildHintTarget(
+          input.path,
+          input.files,
+          callerRoots,
+          resolveNativeIdentity,
+          platform,
+        );
+        releaseRoot = target.path;
+        releaseFiles = target.files;
+      } else if (releaseRoot !== undefined && isAbsoluteBuildHintInput(releaseRoot)) {
+        const rootContext = buildRootMatcherContext(callerRoots, resolveNativeIdentity, platform);
+        const pathOutcome = matchPathAgainstAllowedRoots(releaseRoot, rootContext);
+        releaseRoot =
+          pathOutcome.match !== undefined
+            ? pathOutcome.match.canonicalPath
+            : normalizeBuildHintAbsolutePath(releaseRoot);
+        if (releaseFiles !== undefined && releaseFiles.length > 0) {
+          const canonicalFiles = canonicalizeBuildHintFilesForRoot(
+            releaseRoot,
+            releaseFiles,
+            callerRoots,
+            resolveNativeIdentity,
+            platform,
+          );
+          if (canonicalFiles !== null) {
+            releaseFiles = canonicalFiles;
+          }
+        }
+      }
+
       const outcome = yield* withOptionalReservationStore(callerId, true, (teamScope) =>
         releaseTeamReservation(teamScope, {
           callerThreadId: callerId,
           reservationId: input.reservationId,
-          root: input.path,
-          files: input.files,
+          root: releaseRoot,
+          files: releaseFiles,
         }),
       );
       return {
@@ -541,34 +925,30 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
     }
   }
 
-  const trimmed = input.path?.trim() ?? "";
-  if (trimmed.length === 0 || !isAbsolutePath(trimmed)) {
-    return yield* invalidRequest("Build hint path must be an absolute path.");
-  }
-  if (input.files === undefined || input.files.length === 0) {
-    return yield* invalidRequest("Pass at least one entry in 'files'.");
-  }
+  const target = yield* resolveBuildHintTarget(
+    input.path,
+    input.files,
+    callerRoots,
+    resolveNativeIdentity,
+    platform,
+  );
 
-  const declared: string[] = [];
-  for (const entry of input.files) {
-    const resolved = resolveHintPath(trimmed, entry);
-    if (resolved === null) {
-      return yield* invalidRequest("Build hint files must be file or folder paths.");
-    }
-    declared.push(normalizeProjectPathForComparison(resolved));
-  }
-
-  const hints = yield* scanLiveBuildHints(scope, callerId, trimmed, declared);
+  const hints = yield* scanLiveBuildHints(
+    scope,
+    callerId,
+    target.path,
+    target.declared,
+    callerRoots,
+    resolveNativeIdentity,
+    platform,
+  );
 
   if (action === "reserve") {
-    const callerShell = yield* threads
-      .getThreadShell(callerId)
-      .pipe(Effect.orElseSucceed(() => null));
     const conflictMode = yield* resolveReservationConflictMode(callerShell);
     const existingOverlaps = yield* withOptionalReservationStore(callerId, true, (teamScope) =>
       findOverlappingTeamReservations(teamScope, {
-        root: trimmed,
-        files: input.files!,
+        root: target.path,
+        files: target.files,
         excludeOwnerThreadId: callerId,
       }),
     );
@@ -582,8 +962,8 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
         ownerLabel: callerShell?.title,
         checklistItemId: input.checklistItemId,
         reservationId: input.reservationId,
-        root: trimmed,
-        files: input.files!,
+        root: target.path,
+        files: target.files,
         mode: input.mode,
         conflictMode,
         ignoreOwnerThreadIds,
@@ -601,8 +981,8 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
 
   const overlaps = yield* withOptionalReservationStore(callerId, false, (teamScope) =>
     findOverlappingTeamReservations(teamScope, {
-      root: trimmed,
-      files: input.files!,
+      root: target.path,
+      files: target.files,
       excludeOwnerThreadId: callerId,
     }),
   );

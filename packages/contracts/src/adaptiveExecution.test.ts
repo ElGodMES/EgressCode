@@ -275,14 +275,15 @@ describe("ScratchpadEntryMetadata, ChecklistItemStatus, VerificationEvidence, an
     expect(decodeMetadata(encodeMetadata(decoded))).toEqual(metadata);
 
     for (const kind of SCRATCHPAD_ENTRY_KINDS) {
-      expect(decodeMetadata({ id: `k-${kind}`, kind, scope: "team", verified: false, version: 1 }).kind).toBe(
-        kind,
-      );
+      expect(
+        decodeMetadata({ id: `k-${kind}`, kind, scope: "team", verified: false, version: 1 }).kind,
+      ).toBe(kind);
     }
     for (const scope of SCRATCHPAD_SCOPES) {
-      expect(decodeMetadata({ id: `s-${scope}`, kind: "note", scope, verified: false, version: 1 }).scope).toBe(
-        scope,
-      );
+      expect(
+        decodeMetadata({ id: `s-${scope}`, kind: "note", scope, verified: false, version: 1 })
+          .scope,
+      ).toBe(scope);
     }
   });
 

@@ -8,7 +8,6 @@ import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
-import { MCP_MARKETPLACE_SERVERS, toggleMcpMarketplaceServer } from "./mcpMarketplace";
 import { searchableSetting } from "./settingsSearch";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
@@ -27,48 +26,7 @@ export function LabsSettingsPanel() {
         <SimlockHostsRow />
         <FastWorktreeCheckoutRow />
       </SettingsSection>
-      <SettingsSection id="mcp-marketplace" title="MCP Marketplace">
-        <SettingsRow
-          title="Started with agent sessions"
-          description="Enabled servers start with agent sessions; Codex and ACP only at session start. First start runs npx. GitHub uses GITHUB_PERSONAL_ACCESS_TOKEN or GH_TOKEN; Postgres uses DATABASE_URL."
-        />
-        <McpMarketplaceRows />
-      </SettingsSection>
     </SettingsPageContainer>
-  );
-}
-
-function McpMarketplaceRows() {
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
-  const enabled = settings.enabledMcpMarketplaceIds;
-  return (
-    <>
-      {MCP_MARKETPLACE_SERVERS.map((server) => (
-        <SettingsRow
-          key={server.id}
-          title={server.name}
-          description={`${server.description} Command: ${server.command} ${server.args.join(" ")}.`}
-          control={
-            <Switch
-              checked={enabled.includes(server.id)}
-              onCheckedChange={(checked) =>
-                updateSettings({
-                  enabledMcpMarketplaceIds: toggleMcpMarketplaceServer(
-                    enabled,
-                    server.id,
-                    Boolean(checked),
-                  ),
-                })
-              }
-              aria-label={`${server.name} MCP server`}
-            />
-          }
-        >
-          {server.name}
-        </SettingsRow>
-      ))}
-    </>
   );
 }
 

@@ -11,14 +11,14 @@ Configure the default execution strategy at the environment or project level:
 
 Available modes:
 
-| Mode | Name | When to use it |
-| --- | --- | --- |
-| `auto` | Automatic (default) | Recommended for everyday work. Egress Code inspects task complexity, risk, workspace scope, and existing thread state per turn to pick Native, Augmented, Team, or Hybrid automatically. |
-| `native` | Single agent | Direct provider execution with no extra Scratchpad, Checklist, or subagent scaffolding. Best when you want minimal prompt size on quick fixes. |
-| `augmented` | Augmented agent | Single agent with selective Scratchpad notes and Checklist verification tracking, without multi-agent delegation. Useful for long single-thread investigations that may compact context. |
-| `team` | Orchestrator team | Full multi-agent orchestration with shared Scratchpad, evidence-gated Checklist DAG, file reservations, and independent review. Best for large cross-package changes. |
-| `hybrid` | Hybrid adaptive | Starts lean like a single or augmented agent and escalates mid-flight to a team if context pressure, risk, or parallel workstreams grow, then de-escalates once work stabilizes. |
-| `manual` | Manual policy | Strictly follows the explicit Scratchpad, Checklist, and Agent team capability toggles you configure below without automatic escalation. |
+| Mode        | Name                | When to use it                                                                                                                                                                           |
+| ----------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `auto`      | Automatic (default) | Recommended for everyday work. Egress Code inspects task complexity, risk, workspace scope, and existing thread state per turn to pick Native, Augmented, Team, or Hybrid automatically. |
+| `native`    | Single agent        | Direct provider execution with no extra Scratchpad, Checklist, or subagent scaffolding. Best when you want minimal prompt size on quick fixes.                                           |
+| `augmented` | Augmented agent     | Single agent with selective Scratchpad notes and Checklist verification tracking, without multi-agent delegation. Useful for long single-thread investigations that may compact context. |
+| `team`      | Orchestrator team   | Full multi-agent orchestration with shared Scratchpad, evidence-gated Checklist DAG, file reservations, and independent review. Best for large cross-package changes.                    |
+| `hybrid`    | Hybrid adaptive     | Starts lean like a single or augmented agent and escalates mid-flight to a team if context pressure, risk, or parallel workstreams grow, then de-escalates once work stabilizes.         |
+| `manual`    | Manual policy       | Strictly follows the explicit Scratchpad, Checklist, and Agent team capability toggles you configure below without automatic escalation.                                                 |
 
 ## Selective capability policies
 
@@ -66,13 +66,13 @@ Configure Usage Saver presets and custom budgets in:
 
 ### Presets
 
-| Preset | Focus | Default ceilings |
-| --- | --- | --- |
-| `efficiency-first` | Minimize tokens, context injection, and parallel fan-out | `60,000` total tokens, `3m`, `40` MCP calls, max `2` parallel subagents |
-| `balanced` (default) | Everyday balance of speed, cost, and verification | `150,000` total tokens, `10m`, `100` MCP calls |
-| `quality-first` | Broader context budget and earlier independent verification | `300,000` total tokens, `20m`, `200` MCP calls |
-| `maximum-verification` | Highest rigor with mandatory verification preservation | `500,000` total tokens, `30m`, `300` MCP calls |
-| `custom` | Explicit per-dimension ceilings | Configure any combination of `maxTotalTokens`, `maxDurationMs`, `maxMcpCalls`, `maxCostUsd`, and `maxParallelSubagents` |
+| Preset                 | Focus                                                       | Default ceilings                                                                                                        |
+| ---------------------- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `efficiency-first`     | Minimize tokens, context injection, and parallel fan-out    | `60,000` total tokens, `3m`, `40` MCP calls, max `2` parallel subagents                                                 |
+| `balanced` (default)   | Everyday balance of speed, cost, and verification           | `150,000` total tokens, `10m`, `100` MCP calls                                                                          |
+| `quality-first`        | Broader context budget and earlier independent verification | `300,000` total tokens, `20m`, `200` MCP calls                                                                          |
+| `maximum-verification` | Highest rigor with mandatory verification preservation      | `500,000` total tokens, `30m`, `300` MCP calls                                                                          |
+| `custom`               | Explicit per-dimension ceilings                             | Configure any combination of `maxTotalTokens`, `maxDurationMs`, `maxMcpCalls`, `maxCostUsd`, and `maxParallelSubagents` |
 
 ### Preserve verification quality
 

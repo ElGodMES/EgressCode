@@ -77,9 +77,13 @@ function resolveSliceHeaderLocation(
 ): string {
   if (result === null) return slice.chipLabel;
   const resolvedPath = resolveSliceHeaderPath(slice, result);
-  return result.endLine > 0
-    ? `${resolvedPath}:${result.startLine}-${result.endLine}`
-    : resolvedPath;
+  if (result.endLine >= result.startLine && result.endLine > 0) {
+    return `${resolvedPath}:${result.startLine}-${result.endLine}`;
+  }
+  if (result.status === "ok" && result.totalLines > 0) {
+    return `${resolvedPath}:${result.startLine}`;
+  }
+  return resolvedPath;
 }
 
 function resolveOpenTargetLine(result: ProjectReadFileSliceResult): number {
@@ -221,6 +225,8 @@ export function EcWsReadSlicePreview(props: EcWsReadSlicePreviewProps) {
     result !== null &&
     result.status === "ok" &&
     result.totalLines > 0 &&
+    result.endLine >= result.startLine &&
+    result.endLine > 0 &&
     !isLoading;
   const canOpenFile =
     activeSlice !== null && canReadFiles && result !== null && result.exists && !isLoading;
@@ -352,6 +358,9 @@ export function EcWsReadSlicePreview(props: EcWsReadSlicePreviewProps) {
               <Text className="text-xs text-foreground-muted">{gt("File is empty.")}</Text>
             </View>
           );
+        }
+        if (result.endLine < result.startLine || result.endLine === 0) {
+          return null;
         }
         return <SliceCodeBody result={result} />;
     }

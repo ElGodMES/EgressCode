@@ -8,19 +8,9 @@ const UnitInterval = Schema.Number.check(
   Schema.isBetween({ minimum: 0, maximum: 1 }),
 );
 
-const NonNegativeNumber = Schema.Number.check(
-  Schema.isFinite(),
-  Schema.isGreaterThanOrEqualTo(0),
-);
+const NonNegativeNumber = Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0));
 
-export const EXECUTION_MODES = [
-  "auto",
-  "native",
-  "augmented",
-  "team",
-  "hybrid",
-  "manual",
-] as const;
+export const EXECUTION_MODES = ["auto", "native", "augmented", "team", "hybrid", "manual"] as const;
 export const ExecutionMode = Schema.Literals(EXECUTION_MODES);
 export type ExecutionMode = typeof ExecutionMode.Type;
 

@@ -456,9 +456,7 @@ describe("scan cache round trip", () => {
           size: 64,
           mtimeMs: 300,
           provider: "acpRegistry",
-          records: [
-            record({ provider: "acpRegistry", model: "acp-agent-1", dedupeKey: "acp_1" }),
-          ],
+          records: [record({ provider: "acpRegistry", model: "acp-agent-1", dedupeKey: "acp_1" })],
           tailRecords: [],
           malformedRecords: 0,
           position: position(),

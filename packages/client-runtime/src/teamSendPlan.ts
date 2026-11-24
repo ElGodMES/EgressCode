@@ -734,9 +734,7 @@ export function resolveEffectiveAdaptiveExecutionSettings(
     },
     usageSaver: {
       mode:
-        override?.usageSaver?.mode ??
-        base?.usageSaver?.mode ??
-        DEFAULT_USAGE_SAVER_SETTINGS.mode,
+        override?.usageSaver?.mode ?? base?.usageSaver?.mode ?? DEFAULT_USAGE_SAVER_SETTINGS.mode,
       preserveVerificationQuality:
         override?.usageSaver?.preserveVerificationQuality ??
         base?.usageSaver?.preserveVerificationQuality ??
@@ -896,7 +894,8 @@ const CROSS_SURFACE_SIGNAL_REGEX =
   /\b(web and mobile|desktop and mobile|cross-surface|all surfaces|contracts.*server.*web|web.*mobile)\b/iu;
 const PARALLEL_WORKSTREAM_REGEX =
   /\b(parallel|workstream|wave|multi-file|refactor across|migrate all|end-to-end)\b/iu;
-const TESTING_SIGNAL_REGEX = /\b(test|vitest|regression|coverage|e2e|unit test|integration test)\b/iu;
+const TESTING_SIGNAL_REGEX =
+  /\b(test|vitest|regression|coverage|e2e|unit test|integration test)\b/iu;
 const PERF_SIGNAL_REGEX = /\b(performance|latency|memory leak|profil|benchmark|optimi[sz]e)\b/iu;
 const DEBUG_SIGNAL_REGEX = /\b(debug|crash|race condition|deadlock|flaky|bug|stack trace)\b/iu;
 
@@ -915,8 +914,9 @@ export function estimateClientTaskSignals(input: {
   const promptCharCount = trimmed.length;
   const lineCount = trimmed.length === 0 ? 0 : trimmed.split(/\r?\n/u).length;
   const bulletCount = (trimmed.match(/^\s*(?:[-*]|\d+\.)\s+/gmu) ?? []).length;
-  const fileMentionCount = (trimmed.match(/\b[\w./-]+\.(?:ts|tsx|js|jsx|json|md|rs|py|go)\b/gu) ?? [])
-    .length;
+  const fileMentionCount = (
+    trimmed.match(/\b[\w./-]+\.(?:ts|tsx|js|jsx|json|md|rs|py|go)\b/gu) ?? []
+  ).length;
   const workspaceRootCount = Math.max(1, input.workspaceRootCount ?? 1);
   const hasSecuritySensitiveScope =
     input.overrides?.hasSecuritySensitiveScope ?? SECURITY_SIGNAL_REGEX.test(trimmed);
@@ -998,9 +998,9 @@ export function estimateClientTaskSignals(input: {
     requiresIndependentVerification,
     hasSecuritySensitiveScope,
     hasExistingScratchpadState:
-      input.overrides?.hasExistingScratchpadState ?? (input.hasExistingScratchpadState ?? false),
+      input.overrides?.hasExistingScratchpadState ?? input.hasExistingScratchpadState ?? false,
     hasExistingChecklistState:
-      input.overrides?.hasExistingChecklistState ?? (input.hasExistingChecklistState ?? false),
+      input.overrides?.hasExistingChecklistState ?? input.hasExistingChecklistState ?? false,
     promptCharCount,
     ...(detectedDomains.size > 0 ? { detectedDomains: [...detectedDomains] } : {}),
     complexityTier,
@@ -1206,7 +1206,8 @@ export function resolveAdaptiveExecutionSendPlan(
         !teamDisabled &&
         orchestrationPolicy.allowDynamicEscalation &&
         (signals.uncertaintyScore >= 0.55 ||
-          (signals.complexityScore >= Math.max(0.45, threshold - 0.15) && !usageSaverProfile.preferNativeMode));
+          (signals.complexityScore >= Math.max(0.45, threshold - 0.15) &&
+            !usageSaverProfile.preferNativeMode));
       const warrantsAugmented =
         scratchpadEnabled ||
         checklistEnabled ||
@@ -1262,12 +1263,9 @@ export function resolveAdaptiveExecutionSendPlan(
   }
 
   const activatedCapabilities: AdaptiveCapability[] = [];
-  const enableScratchpad =
-    scratchpadEnabled || (!scratchpadDisabled && resolvedMode !== "native");
-  const enableChecklist =
-    checklistEnabled || (!checklistDisabled && resolvedMode !== "native");
-  const enableTeam =
-    !teamDisabled && (resolvedMode === "team" || resolvedMode === "hybrid");
+  const enableScratchpad = scratchpadEnabled || (!scratchpadDisabled && resolvedMode !== "native");
+  const enableChecklist = checklistEnabled || (!checklistDisabled && resolvedMode !== "native");
+  const enableTeam = !teamDisabled && (resolvedMode === "team" || resolvedMode === "hybrid");
 
   if (enableScratchpad) activatedCapabilities.push("scratchpad");
   if (enableChecklist) activatedCapabilities.push("checklist");

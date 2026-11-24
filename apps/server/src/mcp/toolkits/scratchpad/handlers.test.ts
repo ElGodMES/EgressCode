@@ -13,10 +13,7 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@egresscode/contracts";
-import {
-  MAX_TEAM_SCRATCHPAD_FILE_BYTES,
-  serializeScratchpad,
-} from "@egresscode/shared/scratchpad";
+import { MAX_TEAM_SCRATCHPAD_FILE_BYTES, serializeScratchpad } from "@egresscode/shared/scratchpad";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -2576,9 +2573,7 @@ it.effect(
           expect(queried?.notes).not.toContain("60 minutes");
 
           // Plain legacy read still omits `entries` key for backward compatibility.
-          const legacyRead = yield* lastResult(
-            toolkit.handle("ec_scratchpad", { action: "read" }),
-          );
+          const legacyRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(legacyRead).not.toHaveProperty("entries");
         }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
       }),
@@ -2609,7 +2604,12 @@ it.effect(
             toolkit.handle("ec_checklist", {
               action: "set",
               items: [
-                { id: "epic-1", text: "Ship Wave 2D", status: "in_progress", owner: "Orchestrator" },
+                {
+                  id: "epic-1",
+                  text: "Ship Wave 2D",
+                  status: "in_progress",
+                  owner: "Orchestrator",
+                },
                 {
                   id: "sub-1",
                   text: "Add store tests",
@@ -2723,7 +2723,10 @@ it.effect(
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "build-hint-enforce-" });
         const workspaceRoot = path.join(baseDir, "repo");
         yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
-        yield* fs.writeFileString(path.join(workspaceRoot, "src", "auth.ts"), "export const a = 1;\n");
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "auth.ts"),
+          "export const a = 1;\n",
+        );
 
         const projectId = ProjectId.make("project:build-hint-enforce");
         const teamThreadId = ThreadId.make("thread:enforce-team");

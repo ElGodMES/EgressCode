@@ -728,30 +728,20 @@ describe("CodexDeveloperInstructions adaptive instruction injection", () => {
   });
 
   it("selectively injects Mode B capabilities and enforces independent reviewer mandate", () => {
-    const scratchpadOnly = buildCodexAdditionalContext(
-      { model: "gpt-5.4" },
-      false,
-      false,
-      {
-        resolvedExecutionMode: "augmented",
-        activatedCapabilities: ["scratchpad"],
-      },
-    );
+    const scratchpadOnly = buildCodexAdditionalContext({ model: "gpt-5.4" }, false, false, {
+      resolvedExecutionMode: "augmented",
+      activatedCapabilities: ["scratchpad"],
+    });
     const scratchpadText = Object.values(scratchpadOnly)
       .map((entry) => entry.value)
       .join("\n");
     expect(scratchpadText).toContain("ec_scratchpad");
     expect(scratchpadText).not.toContain("ec_checklist");
 
-    const checklistOnly = buildCodexAdditionalContext(
-      { model: "gpt-5.4" },
-      false,
-      false,
-      {
-        resolvedExecutionMode: "augmented",
-        activatedCapabilities: ["checklist"],
-      },
-    );
+    const checklistOnly = buildCodexAdditionalContext({ model: "gpt-5.4" }, false, false, {
+      resolvedExecutionMode: "augmented",
+      activatedCapabilities: ["checklist"],
+    });
     const checklistText = Object.values(checklistOnly)
       .map((entry) => entry.value)
       .join("\n");
@@ -790,15 +780,10 @@ describe("CodexDeveloperInstructions adaptive instruction injection", () => {
     );
     expect(reviewerOptions.isIndependentReviewer).toBe(true);
 
-    const reviewerContext = buildCodexAdditionalContext(
-      { model: "gpt-5.4" },
-      false,
-      true,
-      {
-        ...reviewerOptions,
-        delegatedRole: "security-reviewer",
-      },
-    );
+    const reviewerContext = buildCodexAdditionalContext({ model: "gpt-5.4" }, false, true, {
+      ...reviewerOptions,
+      delegatedRole: "security-reviewer",
+    });
     const reviewerText = Object.values(reviewerContext)
       .map((entry) => entry.value)
       .join("\n");

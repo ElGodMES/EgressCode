@@ -23,13 +23,13 @@ Zero prompts, tool descriptions, or schemas are copied into this suite.
 
 ## 5 Benchmark Tiers
 
-| Case ID | Tier | What It Tests |
-| --- | --- | --- |
-| `trivial-localized-fix` | `trivial` (control) | Single-file rounding bug where Mode A (`native`) is optimal and `team-full` adds unnecessary prompt/token/cost overhead. |
-| `stateful-compaction-investigation` | `moderate` | Multi-file restart recovery investigation with mid-task context compaction (84% occupancy) and file-hash staleness detection. |
-| `milestone-dag-evidence-refactor` | `complex` | Parent/child milestone DAG refactor rejecting premature parent closure and enforcing `VerificationEvidence` + `CompletionReceipt` auto-linking. |
-| `multi-root-security-conflict` | `multi_workstream` | Multi-root (`core-api` + `auth-gateway`) OAuth/RBAC task with concurrent file-reservation conflict enforcement and independent `security-reviewer` verification. |
-| `hybrid-escalating-stall-recovery` | `simple` -> `team` | Uncertain cache bug starting lean in Mode D (`hybrid`), escalating mid-flight via `evaluateInFlightTransition`, and recovering a stalled worker via `reassignChecklistItem` without restarting. |
+| Case ID                             | Tier                | What It Tests                                                                                                                                                                                   |
+| ----------------------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `trivial-localized-fix`             | `trivial` (control) | Single-file rounding bug where Mode A (`native`) is optimal and `team-full` adds unnecessary prompt/token/cost overhead.                                                                        |
+| `stateful-compaction-investigation` | `moderate`          | Multi-file restart recovery investigation with mid-task context compaction (84% occupancy) and file-hash staleness detection.                                                                   |
+| `milestone-dag-evidence-refactor`   | `complex`           | Parent/child milestone DAG refactor rejecting premature parent closure and enforcing `VerificationEvidence` + `CompletionReceipt` auto-linking.                                                 |
+| `multi-root-security-conflict`      | `multi_workstream`  | Multi-root (`core-api` + `auth-gateway`) OAuth/RBAC task with concurrent file-reservation conflict enforcement and independent `security-reviewer` verification.                                |
+| `hybrid-escalating-stall-recovery`  | `simple` -> `team`  | Uncertain cache bug starting lean in Mode D (`hybrid`), escalating mid-flight via `evaluateInFlightTransition`, and recovering a stalled worker via `reassignChecklistItem` without restarting. |
 
 ## Methodology: `--mode deterministic` vs `--mode live`
 
@@ -75,14 +75,14 @@ pnpm adaptive-execution --out runs/live-check --mode live --model claude-haiku-4
 
 Pricing is computed from transparent reference rates in `MODEL_PRICING_PER_MILLION` (`cases.ts`):
 
-| Model | Input ($ / 1M) | Cached Input ($ / 1M) | Output ($ / 1M) |
-| --- | ---: | ---: | ---: |
-| `claude-sonnet-4-6` (default) | $3.00 | $0.30 | $15.00 |
-| `claude-haiku-4-5` | $0.80 | $0.08 | $4.00 |
-| `gpt-5.4` | $2.50 | $0.25 | $10.00 |
-| `gpt-5.4-mini` | $0.40 | $0.04 | $1.60 |
-| `gpt-6-luna` | $0.50 | $0.05 | $2.00 |
-| `gpt-6.1-terra` | $1.50 | $0.15 | $6.00 |
+| Model                         | Input ($ / 1M) | Cached Input ($ / 1M) | Output ($ / 1M) |
+| ----------------------------- | -------------: | --------------------: | --------------: |
+| `claude-sonnet-4-6` (default) |          $3.00 |                 $0.30 |          $15.00 |
+| `claude-haiku-4-5`            |          $0.80 |                 $0.08 |           $4.00 |
+| `gpt-5.4`                     |          $2.50 |                 $0.25 |          $10.00 |
+| `gpt-5.4-mini`                |          $0.40 |                 $0.04 |           $1.60 |
+| `gpt-6-luna`                  |          $0.50 |                 $0.05 |           $2.00 |
+| `gpt-6.1-terra`               |          $1.50 |                 $0.15 |           $6.00 |
 
 - **`--mode deterministic` cost:** `$0.00` real API spend (estimated cost column reflects modeled tokens priced at `--model`).
 - **`--mode live` cost:** Depends on `--model`, `--samples`, and selected `--case` / `--config` count (approx. `$0.05` to `$0.50` for a small subset on `claude-haiku-4-5` or `gpt-5.4-mini`).
@@ -91,17 +91,17 @@ Pricing is computed from transparent reference rates in `MODEL_PRICING_PER_MILLI
 
 Executed with `node --env-file-if-exists=../.env adaptive-execution/run.ts --out <tmp> --samples 3 --mode deterministic` (135 isolated real-store trials across all 9 configurations and 5 cases):
 
-| Configuration | Func Corr | Accept Crit | Test Pass | Regress | Complete | Code Qual | Context Ret | Recovery | Human Int | Tokens (mean / p95) | Duration ms | Coord Ratio | Est Cost |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `native-single` | 37.6% | 34.0% | 59.3% | 22.3% | 20.0% | 67.3% | 75.0% | 20.0% | 1.20 | 2865 / 4001 | 5299 | 14.5% | $0.0288 |
-| `single-scratchpad` | 63.6% | 62.0% | 77.7% | 15.7% | 40.0% | 80.6% | 100.0% | 40.0% | 1.00 | 3608 / 5070 | 5026 | 38.9% | $0.0304 |
-| `single-checklist` | 61.8% | 57.0% | 76.0% | 10.7% | 45.7% | 78.8% | 75.0% | 50.0% | 0.80 | 3609 / 5022 | 4979 | 39.1% | $0.0308 |
-| `single-scratchpad-checklist` | 82.8% | 80.0% | 89.3% | 4.0% | 66.7% | 90.2% | 100.0% | 70.0% | 0.60 | 3772 / 5512 | 4694 | 46.9% | $0.0311 |
-| `team-bare` | 45.0% | 42.0% | 66.0% | 22.3% | 26.8% | 68.8% | 75.0% | 40.0% | 0.80 | 7932 / 11013 | 6416 | 68.2% | $0.0536 |
-| `team-scratchpad` | 71.0% | 70.0% | 84.3% | 15.7% | 48.6% | 82.1% | 100.0% | 60.0% | 0.60 | 8226 / 11668 | 6161 | 71.9% | $0.0543 |
-| `team-checklist` | 69.2% | 65.0% | 82.7% | 10.7% | 58.6% | 80.3% | 75.0% | 70.0% | 0.40 | 8243 / 11619 | 6127 | 71.9% | $0.0547 |
-| `team-full` | 97.8% | 96.0% | 100.0% | 0.0% | 96.0% | 97.0% | 100.0% | 100.0% | 0.00 | 8389 / 11594 | 5579 | 76.5% | $0.0535 |
-| `adaptive-auto` | 100.0% | 100.0% | 100.0% | 0.0% | 100.0% | 97.6% | 100.0% | 100.0% | 0.00 | 5433 / 11640 | 4565 | 52.3% | $0.0380 |
+| Configuration                 | Func Corr | Accept Crit | Test Pass | Regress | Complete | Code Qual | Context Ret | Recovery | Human Int | Tokens (mean / p95) | Duration ms | Coord Ratio | Est Cost |
+| ----------------------------- | --------: | ----------: | --------: | ------: | -------: | --------: | ----------: | -------: | --------: | ------------------: | ----------: | ----------: | -------: |
+| `native-single`               |     37.6% |       34.0% |     59.3% |   22.3% |    20.0% |     67.3% |       75.0% |    20.0% |      1.20 |         2865 / 4001 |        5299 |       14.5% |  $0.0288 |
+| `single-scratchpad`           |     63.6% |       62.0% |     77.7% |   15.7% |    40.0% |     80.6% |      100.0% |    40.0% |      1.00 |         3608 / 5070 |        5026 |       38.9% |  $0.0304 |
+| `single-checklist`            |     61.8% |       57.0% |     76.0% |   10.7% |    45.7% |     78.8% |       75.0% |    50.0% |      0.80 |         3609 / 5022 |        4979 |       39.1% |  $0.0308 |
+| `single-scratchpad-checklist` |     82.8% |       80.0% |     89.3% |    4.0% |    66.7% |     90.2% |      100.0% |    70.0% |      0.60 |         3772 / 5512 |        4694 |       46.9% |  $0.0311 |
+| `team-bare`                   |     45.0% |       42.0% |     66.0% |   22.3% |    26.8% |     68.8% |       75.0% |    40.0% |      0.80 |        7932 / 11013 |        6416 |       68.2% |  $0.0536 |
+| `team-scratchpad`             |     71.0% |       70.0% |     84.3% |   15.7% |    48.6% |     82.1% |      100.0% |    60.0% |      0.60 |        8226 / 11668 |        6161 |       71.9% |  $0.0543 |
+| `team-checklist`              |     69.2% |       65.0% |     82.7% |   10.7% |    58.6% |     80.3% |       75.0% |    70.0% |      0.40 |        8243 / 11619 |        6127 |       71.9% |  $0.0547 |
+| `team-full`                   |     97.8% |       96.0% |    100.0% |    0.0% |    96.0% |     97.0% |      100.0% |   100.0% |      0.00 |        8389 / 11594 |        5579 |       76.5% |  $0.0535 |
+| `adaptive-auto`               |    100.0% |      100.0% |    100.0% |    0.0% |   100.0% |     97.6% |      100.0% |   100.0% |      0.00 |        5433 / 11640 |        4565 |       52.3% |  $0.0380 |
 
 Key takeaways from the measured deterministic baseline:
 

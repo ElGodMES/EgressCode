@@ -29,6 +29,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
+import { normalizeEnabledMcpMarketplaceIds } from "@egresscode/shared/mcpMarketplace";
 import * as NodeSqliteClient from "@egresscode/shared/nodeSqliteClient";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -129,7 +130,11 @@ const normalizeServerSettings = (
     Effect.flatMap(decodeServerSettings),
     Effect.map(foldProviderInstanceEnabledFlags),
     Effect.map((next) => withIdleCompaction(next, globalIdleCompaction(next))),
-    Effect.map((next) => ({ ...next, ...deriveLegacyProjectOverrides(next) })),
+    Effect.map((next) => ({
+      ...next,
+      enabledMcpMarketplaceIds: normalizeEnabledMcpMarketplaceIds(next.enabledMcpMarketplaceIds),
+      ...deriveLegacyProjectOverrides(next),
+    })),
     Effect.mapError(
       (cause) =>
         new ServerSettingsError({

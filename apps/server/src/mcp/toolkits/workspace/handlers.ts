@@ -3621,6 +3621,7 @@ const handlers = {
                 endLine: plan.startLine - 1,
                 totalLines: loaded.lines.length,
                 truncated: true,
+                omittedForCap: true,
                 ...(plan.symbolHeader === undefined
                   ? {}
                   : { symbolHeader: plan.symbolHeader, symbolTruncated: true }),

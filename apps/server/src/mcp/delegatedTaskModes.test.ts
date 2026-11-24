@@ -1069,7 +1069,13 @@ describe("WorkspaceRunState stall detection and telemetry forwarding", () => {
           expect(warnStatus.warning).toContain("stall_warning");
 
           // Repeat identical searches until block threshold (6 consecutive unproductive actions).
-          store.recordSearchAction({ runKey, threadId, canonicalRoot, query: "findAuth", path: "src" });
+          store.recordSearchAction({
+            runKey,
+            threadId,
+            canonicalRoot,
+            query: "findAuth",
+            path: "src",
+          });
           for (let i = 0; i < 6; i += 1) {
             store.recordSearchAction({
               runKey,
@@ -1106,4 +1112,3 @@ describe("WorkspaceRunState stall detection and telemetry forwarding", () => {
       }),
   );
 });
-

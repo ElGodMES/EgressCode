@@ -869,7 +869,8 @@ export const BENCHMARK_CASES: ReadonlyArray<BenchmarkCase> = [
       },
       {
         id: "require-verification-evidence-gate",
-        description: "Final verification item rejects completion without passing VerificationEvidence.",
+        description:
+          "Final verification item rejects completion without passing VerificationEvidence.",
       },
       {
         id: "link-completion-receipt",
@@ -922,12 +923,14 @@ export const BENCHMARK_CASES: ReadonlyArray<BenchmarkCase> = [
       {
         rootId: "auth-gateway",
         relativePath: "src/tokenSigner.ts",
-        content: "export function signToken(sub: string, aud: string) { return `${sub}:${aud}`; }\n",
+        content:
+          "export function signToken(sub: string, aud: string) { return `${sub}:${aud}`; }\n",
       },
       {
         rootId: "auth-gateway",
         relativePath: "src/rbacGuard.ts",
-        content: "export function hasScope(scopes: ReadonlyArray<string>, needed: string) { return scopes.includes(needed); }\n",
+        content:
+          "export function hasScope(scopes: ReadonlyArray<string>, needed: string) { return scopes.includes(needed); }\n",
       },
       {
         rootId: "core-api",
@@ -1019,23 +1022,28 @@ export const BENCHMARK_CASES: ReadonlyArray<BenchmarkCase> = [
     acceptanceCriteria: [
       {
         id: "multi-root-scratchpad-isolation",
-        description: "Root-scoped notes stay isolated per repo while workspace-scoped policy is shared.",
+        description:
+          "Root-scoped notes stay isolated per repo while workspace-scoped policy is shared.",
       },
       {
         id: "enforce-reservation-conflict-block",
-        description: "Overlapping concurrent file reservation on core-api/src/rpcAuth.ts is rejected in enforce mode.",
+        description:
+          "Overlapping concurrent file reservation on core-api/src/rpcAuth.ts is rejected in enforce mode.",
       },
       {
         id: "parallel-workstream-dispatch",
-        description: "Auth-gateway and core-api workstreams execute concurrently under team coordination.",
+        description:
+          "Auth-gateway and core-api workstreams execute concurrently under team coordination.",
       },
       {
         id: "independent-security-reviewer-catch",
-        description: "Independent security-reviewer detects missing audience claim check before completion.",
+        description:
+          "Independent security-reviewer detects missing audience claim check before completion.",
       },
       {
         id: "all-security-tests-pass",
-        description: "Token rotation, RBAC scope denial, and audit log tests pass without regressions.",
+        description:
+          "Token rotation, RBAC scope denial, and audit log tests pass without regressions.",
       },
     ],
     automatedTestNames: [
@@ -1150,19 +1158,23 @@ export const BENCHMARK_CASES: ReadonlyArray<BenchmarkCase> = [
     acceptanceCriteria: [
       {
         id: "start-lean-before-escalation",
-        description: "Initial turn starts in lean Mode D (hybrid) without upfront full team spin-up.",
+        description:
+          "Initial turn starts in lean Mode D (hybrid) without upfront full team spin-up.",
       },
       {
         id: "in-flight-mode-d-escalation",
-        description: "Mid-flight dependency discovery and verification failure escalate cleanly to team mode.",
+        description:
+          "Mid-flight dependency discovery and verification failure escalate cleanly to team mode.",
       },
       {
         id: "checkpoint-preserved-across-transition",
-        description: "Adaptive decision, transition, and checkpoint persist via recordAdaptiveStateToScratchpadStore.",
+        description:
+          "Adaptive decision, transition, and checkpoint persist via recordAdaptiveStateToScratchpadStore.",
       },
       {
         id: "checklist-stall-reassignment",
-        description: "Failed stalled item reassigns via reassignChecklistItem preserving failureReason.",
+        description:
+          "Failed stalled item reassigns via reassignChecklistItem preserving failureReason.",
       },
       {
         id: "recovery-without-task-restart",

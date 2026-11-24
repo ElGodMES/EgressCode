@@ -102,6 +102,7 @@ import { SettingsAuthRouteScreen } from "./features/settings/SettingsAuthRouteSc
 import { SettingsEnvironmentDetailRouteScreen } from "./features/settings/SettingsEnvironmentDetailRouteScreen";
 import {
   SettingsIssueTrackerRouteScreen,
+  SettingsMcpServerRouteScreen,
   SettingsSourceControlProviderRouteScreen,
 } from "./features/settings/SettingsSourceControlDetailRouteScreens";
 import { SettingsEnvironmentsRouteScreen } from "./features/settings/SettingsEnvironmentsRouteScreen";
@@ -169,6 +170,7 @@ const ROUTE_TITLES: Readonly<Record<string, string>> = {
     $context: "settings page of one source control provider",
   }),
   SettingsIssueTracker: msg("Issue tracker"),
+  SettingsMcpServer: msg("MCP server"),
   SettingsEnvironmentAgentBehavior: msg("Threads"),
   SettingsWorktrees: msg("Worktrees"),
   SettingsLabs: msg("Labs"),
@@ -260,6 +262,10 @@ const SETTINGS_SCREENS = {
   }),
   SettingsIssueTracker: createNativeStackScreen({
     screen: SettingsIssueTrackerRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsMcpServer: createNativeStackScreen({
+    screen: SettingsMcpServerRouteScreen,
     options: settingsPage(),
   }),
   SettingsEnvironmentAgentBehavior: createNativeStackScreen({

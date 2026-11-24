@@ -85,6 +85,7 @@ export interface FormatReadBlockInput {
   readonly symbolHeader?: string | undefined;
   readonly symbolTruncated?: boolean | undefined;
   readonly batchLineCap?: boolean | undefined;
+  readonly omittedForCap?: boolean | undefined;
   readonly dedupStub?: string | undefined;
 }
 
@@ -170,6 +171,25 @@ export const formatReadBlock = (input: FormatReadBlockInput): string => {
   if (input.dedupStub !== undefined) {
     return stripTrailingCr(input.dedupStub);
   }
+  const symbolPart =
+    input.symbolHeader !== undefined && input.symbolHeader.length > 0
+      ? ` ${input.symbolHeader}`
+      : "";
+  if (input.lines.length === 0 && input.totalLines > 0) {
+    if (input.startLine > input.totalLines) {
+      return `${formatPathLabel(input.path)}${symbolPart} [past_eof] (${input.language}, ${input.sizeBytes}B, ${input.totalLines} lines)`;
+    }
+    if (input.omittedForCap === true || input.endLine < input.startLine) {
+      const resumeLine = input.nextStartLine ?? input.startLine;
+      if (resumeLine >= 1 && resumeLine <= input.totalLines) {
+        const metaFlags: string[] = [];
+        if (input.symbolTruncated === true) metaFlags.push("symbol_truncated");
+        if (input.batchLineCap === true) metaFlags.push("batch_line_cap");
+        const metaSuffix = metaFlags.length > 0 ? `, ${metaFlags.join(", ")}` : "";
+        return `${formatPathLabel(input.path)}${symbolPart} [omitted: batch output cap reached; re-read with start_line=${resumeLine}] (${input.language}, ${input.sizeBytes}B, ${input.totalLines} lines${metaSuffix})`;
+      }
+    }
+  }
   const flags: string[] = [];
   if (input.truncated) flags.push("truncated");
   if (input.symbolTruncated === true) flags.push("symbol_truncated");
@@ -177,10 +197,6 @@ export const formatReadBlock = (input: FormatReadBlockInput): string => {
   if (input.lineClipped === true) flags.push("line_truncated");
   if (input.nextStartLine !== undefined) flags.push(`next_start_line=${input.nextStartLine}`);
   const flagSuffix = flags.length > 0 ? `, ${flags.join(", ")}` : "";
-  const symbolPart =
-    input.symbolHeader !== undefined && input.symbolHeader.length > 0
-      ? ` ${input.symbolHeader}`
-      : "";
   const header = `${formatPathLabel(input.path)}${symbolPart} L${input.startLine}-${input.endLine}/${input.totalLines} (${input.language}, ${input.sizeBytes}B${flagSuffix})`;
   if (input.lines.length === 0) return header;
   const rows = [header];
@@ -196,10 +212,12 @@ const formatOmittedReadStub = (input: FormatReadBlockInput): string => {
     ...input,
     endLine: input.startLine - 1,
     truncated: true,
+    omittedForCap: true,
     ...(input.symbolHeader !== undefined ? { symbolTruncated: true } : {}),
     nextStartLine:
-      input.nextStartLine ??
-      (input.totalLines > 0 && input.startLine <= input.totalLines ? input.startLine : undefined),
+      input.totalLines > 0 && input.startLine >= 1 && input.startLine <= input.totalLines
+        ? input.startLine
+        : undefined,
     lines: [],
   });
 };

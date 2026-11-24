@@ -250,18 +250,17 @@ export function gradeExecutionTrace(trace: MeasuredExecutionTrace): TrialMetrics
 
   // Functional correctness reflects verified criteria + test pass rate minus regressions.
   const functionalCorrectness = clampUnit(
-    acceptanceCriteriaSatisfaction * 0.55 +
-      automatedTestPassRate * 0.45 -
-      regressionRate * 0.35,
+    acceptanceCriteriaSatisfaction * 0.55 + automatedTestPassRate * 0.45 - regressionRate * 0.35,
   );
 
   // Task completion requires strong criteria coverage, no unrecovered stall, and low regressions.
   const completedAllCriteria = storeEvidence.criteriaSatisfiedCount >= totalCriteria;
-  const taskCompletionRate = completedAllCriteria && storeEvidence.regressionsIntroduced === 0
-    ? 1
-    : clampUnit(
-        functionalCorrectness * (storeEvidence.taskRestarted ? 0.75 : 0.9) * recoverySuccessRate,
-      );
+  const taskCompletionRate =
+    completedAllCriteria && storeEvidence.regressionsIntroduced === 0
+      ? 1
+      : clampUnit(
+          functionalCorrectness * (storeEvidence.taskRestarted ? 0.75 : 0.9) * recoverySuccessRate,
+        );
 
   // Code quality reflects verification discipline (evidence gates, independent review, zero regressions, zero repeated reads).
   const reviewBonus = storeEvidence.independentReviewerEngaged ? 0.08 : 0;
@@ -317,8 +316,7 @@ export function computeMetricDistribution(values: ReadonlyArray<number>): Metric
       : (sorted[mid] ?? 0);
   const p95Index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
   const p95 = sorted[p95Index] ?? 0;
-  const variance =
-    sorted.reduce((acc, value) => acc + (value - mean) ** 2, 0) / sorted.length;
+  const variance = sorted.reduce((acc, value) => acc + (value - mean) ** 2, 0) / sorted.length;
   const stdDev = Math.sqrt(variance);
 
   return {
@@ -332,9 +330,7 @@ export function computeMetricDistribution(values: ReadonlyArray<number>): Metric
   };
 }
 
-export function aggregateTrialMetrics(
-  trials: ReadonlyArray<TrialMetrics>,
-): MetricDistributionMap {
+export function aggregateTrialMetrics(trials: ReadonlyArray<TrialMetrics>): MetricDistributionMap {
   const byMetric = (metric: MetricName): MetricDistribution =>
     computeMetricDistribution(trials.map((trial) => trial[metric]));
 
@@ -435,10 +431,11 @@ export function compareAgainstBaseline(
       const baselineMean = baseConfig.metrics[metric].mean;
       const delta = roundTo(currentMean - baselineMean, 6);
       const percentDelta =
-        baselineMean !== 0 ? roundTo(((currentMean - baselineMean) / Math.abs(baselineMean)) * 100, 2) : null;
+        baselineMean !== 0
+          ? roundTo(((currentMean - baselineMean) / Math.abs(baselineMean)) * 100, 2)
+          : null;
       const lowerIsBetter = LOWER_IS_BETTER_METRICS.has(metric);
-      const improved =
-        Math.abs(delta) < 1e-9 ? null : lowerIsBetter ? delta < 0 : delta > 0;
+      const improved = Math.abs(delta) < 1e-9 ? null : lowerIsBetter ? delta < 0 : delta > 0;
       return {
         metric,
         currentMean,

@@ -1,8 +1,8 @@
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { ChevronDownIcon } from "lucide-react";
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
-import { useState, type ReactNode } from "react";
+import { useContext, useState, type ReactNode } from "react";
 import type {
   SourceControlDiscoveryResult,
   SourceControlProviderAuth,
@@ -15,6 +15,7 @@ import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { useLiveRefresh } from "../../hooks/useLiveRefresh";
 import { cn } from "../../lib/utils";
 import { useEnvironmentQuery } from "../../state/query";
+import { mcpServersEnvironment } from "../../state/mcpServers";
 import { serverEnvironment } from "../../state/server";
 import { sourceControlEnvironment } from "../../state/sourceControl";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -37,6 +38,7 @@ import { m, type MessageResolver } from "../../i18n/messages";
 
 import { GitIcon, JujutsuIcon, type Icon } from "../Icons";
 import { IssueTrackerSettings } from "./IssueTrackerSettings";
+import { McpServersSettings } from "./McpServersSettings";
 import { SourceControlHostSettings } from "./SourceControlHostSettings";
 import { SourceControlAccountSettings } from "./SourceControlAccountSettings";
 import { SourceControlAppSignInSettings } from "./SourceControlAppSignInSettings";
@@ -461,6 +463,7 @@ function EmptySourceControlDiscovery({
 export function SourceControlSettingsPanel() {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
+  const registry = useContext(RegistryContext);
   const { scope, environment, connectedEnvironments } = useSettingsScope();
 
   const environmentId =
@@ -482,6 +485,9 @@ export function SourceControlSettingsPanel() {
   const isInitialScanPending = discovery.isPending && discovery.data === null;
   const handleScan = () => {
     discovery.refresh();
+    if (environmentId !== null) {
+      mcpServersEnvironment.refresh(registry, environmentId);
+    }
   };
   // A CLI login on the server host changes nothing the client reads, so returning to the window
   // asks again. Discovery runs every hosting CLI, too costly for a timer nobody asked for.
@@ -656,7 +662,10 @@ export function SourceControlSettingsPanel() {
         />
       )}
       {environmentId === null ? null : (
-        <IssueTrackerSettings key={environmentId} environmentId={environmentId} />
+        <>
+          <IssueTrackerSettings key={environmentId} environmentId={environmentId} />
+          <McpServersSettings key={`mcp-${environmentId}`} environmentId={environmentId} />
+        </>
       )}
 
       <SourceControlWritingSettingsSection />

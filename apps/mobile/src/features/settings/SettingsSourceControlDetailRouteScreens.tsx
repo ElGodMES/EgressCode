@@ -16,14 +16,25 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { useEnvironments } from "../../state/environments";
 import { issueTrackerEnvironment } from "../../state/issueTrackers";
+import { mcpServersEnvironment } from "../../state/mcpServers";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { sourceControlEnvironment } from "../../state/sourceControl";
 import {
+  MCP_MARKETPLACE_SERVERS,
+  normalizeEnabledMcpMarketplaceIds,
+} from "@egresscode/shared/mcpMarketplace";
+import {
   IssueTrackerCredentialForm,
   IssueTrackerProjectRows,
 } from "./components/IssueTrackerSection";
+import {
+  isConfigurableMcpServerId,
+  McpServerCredentialForm,
+  mcpServerRowSummary,
+  type ConfigurableMcpServerId,
+} from "./components/McpServersSection";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import {
@@ -208,6 +219,50 @@ export function SettingsIssueTrackerRouteScreen({
               />
             </SettingsSection>
           ) : null}
+        </>
+      )}
+    </DetailPage>
+  );
+}
+
+export function SettingsMcpServerRouteScreen({
+  route,
+}: StaticScreenProps<{
+  readonly environmentId: EnvironmentId;
+  readonly serverId: ConfigurableMcpServerId;
+}>) {
+  const gt = useGT();
+  const messages = useMessages();
+  const { environmentId, serverId } = route.params;
+  const { environment, canWrite } = useDetailEnvironment(environmentId);
+  const discovery = useEnvironmentQuery(
+    mcpServersEnvironment.discovery({ environmentId, input: {} }),
+  );
+  const canUpdate = useAtomValue(serverEnvironment.updateSettings.permissionAtom(environmentId));
+  const server = MCP_MARKETPLACE_SERVERS.find((entry) => entry.id === serverId);
+  const discoveryItem = discovery.data?.servers.find((entry) => entry.id === serverId);
+  const enabledIds = normalizeEnabledMcpMarketplaceIds(
+    environment?.serverConfig.settings.enabledMcpMarketplaceIds,
+  );
+  const isEnabled = enabledIds.includes(serverId);
+  const disabled = !canWrite || !canUpdate;
+  return (
+    <DetailPage title={server?.name ?? gt("MCP server")}>
+      {!environment || !server || !isConfigurableMcpServerId(server.id) ? (
+        <Unavailable />
+      ) : (
+        <>
+          <Text selectable className="px-2 text-sm text-foreground-muted">
+            {mcpServerRowSummary(server, discoveryItem, discovery.data, isEnabled, messages)}
+          </Text>
+          <SettingsSection title={gt("Connection string")}>
+            <McpServerCredentialForm
+              environment={environment}
+              serverId={server.id}
+              discoveryItem={discoveryItem}
+              disabled={disabled}
+            />
+          </SettingsSection>
         </>
       )}
     </DetailPage>

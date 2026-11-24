@@ -235,11 +235,7 @@ export function AutoSettleSettingsRows(props: {
   );
 }
 
-const CAPABILITY_POLICY_VALUES: readonly CapabilityTogglePolicy[] = [
-  "auto",
-  "enabled",
-  "disabled",
-];
+const CAPABILITY_POLICY_VALUES: readonly CapabilityTogglePolicy[] = ["auto", "enabled", "disabled"];
 
 const CUSTOM_TOKEN_BUDGET_PRESETS: readonly (number | undefined)[] = [
   undefined,
@@ -549,9 +545,7 @@ function UsageSaverSettingsSection(props: {
       <SettingsSwitchRow
         icon="checkmark.circle"
         label={gt("Preserve verification quality")}
-        subtitle={gt(
-          "Never skip required tests, typechecks, or review gates when reducing usage.",
-        )}
+        subtitle={gt("Never skip required tests, typechecks, or review gates when reducing usage.")}
         value={usageSaver.preserveVerificationQuality}
         disabled={disabled}
         onValueChange={(value) => onChange({ ...usageSaver, preserveVerificationQuality: value })}

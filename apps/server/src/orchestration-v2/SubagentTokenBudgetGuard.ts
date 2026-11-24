@@ -79,8 +79,7 @@ function deriveUsageSaverTokenAndDurationBudget(usageSaver: UsageSaverSettings):
       let tokenBudget: SubagentTokenBudget | undefined;
       if (derivedHard !== undefined && Number.isFinite(derivedHard) && derivedHard >= 1) {
         const hard = Math.floor(derivedHard);
-        tokenBudget =
-          hard >= 2 ? { soft: Math.max(1, Math.floor(hard * 0.8)), hard } : { hard };
+        tokenBudget = hard >= 2 ? { soft: Math.max(1, Math.floor(hard * 0.8)), hard } : { hard };
       }
       return {
         tokenBudget,
@@ -646,7 +645,10 @@ export function makeSubagentTokenBudgetGuard<E1, E2, E3, E4>(
               const elapsedDurationMs =
                 task.startedAt === null
                   ? undefined
-                  : Math.max(0, DateTime.toEpochMillis(now) - DateTime.toEpochMillis(task.startedAt));
+                  : Math.max(
+                      0,
+                      DateTime.toEpochMillis(now) - DateTime.toEpochMillis(task.startedAt),
+                    );
               const evaluation = evaluateSubagentTokenBudget({
                 budget,
                 previousState: task.tokenBudgetState,

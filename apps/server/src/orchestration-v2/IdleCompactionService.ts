@@ -104,7 +104,9 @@ export function buildPreCompactionCheckpointNote(input: {
     );
     for (const item of activeItems.slice(0, 6)) {
       const owner = item.owner ? ` (${item.owner})` : "";
-      lines.push(`- [${item.status}] ${item.id}${owner}: ${sanitizeCheckpointLine(item.text, 140)}`);
+      lines.push(
+        `- [${item.status}] ${item.id}${owner}: ${sanitizeCheckpointLine(item.text, 140)}`,
+      );
     }
   }
 
@@ -181,7 +183,10 @@ export const make = Effect.gen(function* () {
       Option.orElse(yield* Effect.serviceOption(Path.Path), () => layerPath),
     );
     const serverConfig = Option.getOrUndefined(
-      Option.orElse(yield* Effect.serviceOption(ServerConfig.ServerConfig), () => layerServerConfig),
+      Option.orElse(
+        yield* Effect.serviceOption(ServerConfig.ServerConfig),
+        () => layerServerConfig,
+      ),
     );
     const telemetryMonitor = Option.getOrUndefined(
       Option.orElse(

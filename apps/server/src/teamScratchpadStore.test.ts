@@ -497,82 +497,78 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect(
-  "persists adaptive execution state and projects it onto readTeamScratchpad",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-store-adaptive-" });
-        const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
-        const parentShell = liveThreadShell(teamThreadId);
-        const envLayer = Layer.mergeAll(
-          configLayer,
-          Layer.mock(ThreadManagement.ThreadManagementService)({
-            getThreadShell: ((id: ThreadId) =>
-              Effect.succeed(id === teamThreadId ? parentShell : null)) as never,
-          }),
-        ).pipe(Layer.provideMerge(NodeServices.layer));
+it.effect("persists adaptive execution state and projects it onto readTeamScratchpad", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-store-adaptive-" });
+      const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+      const parentShell = liveThreadShell(teamThreadId);
+      const envLayer = Layer.mergeAll(
+        configLayer,
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: ((id: ThreadId) =>
+            Effect.succeed(id === teamThreadId ? parentShell : null)) as never,
+        }),
+      ).pipe(Layer.provideMerge(NodeServices.layer));
 
-        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(envLayer));
-        const decision = decodeAdaptiveDecision({
-          requestedMode: "auto",
-          resolvedMode: "hybrid",
-          rationaleSummary: "Moderate multi-file task routed to hybrid mode.",
-          reasonCodes: ["multi_file_edit", "needs_verification"],
-          activatedCapabilities: ["scratchpad", "checklist", "reservations"],
-          maxParallelAgents: 2,
-          usageSaverMode: "balanced",
-          decidedAt: "2026-01-01T00:00:00.000Z",
-        });
-        const transition = decodeModeTransition({
-          fromMode: "augmented",
-          toMode: "hybrid",
-          direction: "escalate",
-          rationaleSummary: "Escalated after discovering cross-package edits.",
-          reasonCodes: ["cross_package_impact"],
-          activatedCapabilities: ["team", "reservations"],
-          releasedRoles: [],
-          transitionedAt: "2026-01-01T00:01:00.000Z",
-        });
-        const telemetry = decodeTelemetry({
-          inputTokens: 1200,
-          cachedInputTokens: 400,
-          outputTokens: 350,
-          reasoningTokens: 100,
-          contextInjectionBytes: 2048,
-          mcpToolCallCount: 4,
-          agentCommunicationBytes: 512,
-          repeatedFileReadCount: 0,
-          deduplicatedReadCount: 1,
-          durationMs: 4500,
-          verificationPassCount: 1,
-          verificationFailCount: 0,
-          recoveryCount: 0,
-          estimatedCostUsd: 0.02,
-          directTokens: 1400,
-          coordinationOverheadTokens: 150,
-        });
+      const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(envLayer));
+      const decision = decodeAdaptiveDecision({
+        requestedMode: "auto",
+        resolvedMode: "hybrid",
+        rationaleSummary: "Moderate multi-file task routed to hybrid mode.",
+        reasonCodes: ["multi_file_edit", "needs_verification"],
+        activatedCapabilities: ["scratchpad", "checklist", "reservations"],
+        maxParallelAgents: 2,
+        usageSaverMode: "balanced",
+        decidedAt: "2026-01-01T00:00:00.000Z",
+      });
+      const transition = decodeModeTransition({
+        fromMode: "augmented",
+        toMode: "hybrid",
+        direction: "escalate",
+        rationaleSummary: "Escalated after discovering cross-package edits.",
+        reasonCodes: ["cross_package_impact"],
+        activatedCapabilities: ["team", "reservations"],
+        releasedRoles: [],
+        transitionedAt: "2026-01-01T00:01:00.000Z",
+      });
+      const telemetry = decodeTelemetry({
+        inputTokens: 1200,
+        cachedInputTokens: 400,
+        outputTokens: 350,
+        reasoningTokens: 100,
+        contextInjectionBytes: 2048,
+        mcpToolCallCount: 4,
+        agentCommunicationBytes: 512,
+        repeatedFileReadCount: 0,
+        deduplicatedReadCount: 1,
+        durationMs: 4500,
+        verificationPassCount: 1,
+        verificationFailCount: 0,
+        recoveryCount: 0,
+        estimatedCostUsd: 0.02,
+        directTokens: 1400,
+        coordinationOverheadTokens: 150,
+      });
 
-        yield* recordAdaptiveStateToScratchpadStore(scope, {
-          adaptiveDecision: decision,
-          modeTransition: transition,
-          telemetry,
-          checkpoint: {
-            note: "Escalated to hybrid after verifying contract types.",
-          },
-        }).pipe(Effect.provide(envLayer));
+      yield* recordAdaptiveStateToScratchpadStore(scope, {
+        adaptiveDecision: decision,
+        modeTransition: transition,
+        telemetry,
+        checkpoint: {
+          note: "Escalated to hybrid after verifying contract types.",
+        },
+      }).pipe(Effect.provide(envLayer));
 
-        const projected = yield* readTeamScratchpad(teamThreadId).pipe(Effect.provide(envLayer));
-        expect(projected.exists).toBe(true);
-        expect(projected.adaptiveDecision).toEqual(decision);
-        expect(projected.modeTransitions).toEqual([transition]);
-        expect(projected.telemetry).toEqual(telemetry);
-        expect(projected.entries?.some((entry) => entry.metadata?.kind === "checkpoint")).toBe(
-          true,
-        );
-      }),
-    ).pipe(Effect.provide(NodeServices.layer)),
+      const projected = yield* readTeamScratchpad(teamThreadId).pipe(Effect.provide(envLayer));
+      expect(projected.exists).toBe(true);
+      expect(projected.adaptiveDecision).toEqual(decision);
+      expect(projected.modeTransitions).toEqual([transition]);
+      expect(projected.telemetry).toEqual(telemetry);
+      expect(projected.entries?.some((entry) => entry.metadata?.kind === "checkpoint")).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -732,7 +728,8 @@ it.effect(
         expect(childDone?.status).toBe("completed");
         expect(
           childDone?.verificationEvidence?.some(
-            (ev) => ev.kind === "completion_receipt" && ev.passed && ev.receiptId === "rcpt-child-1",
+            (ev) =>
+              ev.kind === "completion_receipt" && ev.passed && ev.receiptId === "rcpt-child-1",
           ),
         ).toBe(true);
 

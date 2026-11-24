@@ -1038,7 +1038,10 @@ function buildSidecarMetaFromPatch(
     if (trimmed.length === 0) {
       blockedReason = undefined;
     } else if (trimmed.length > 1_000) {
-      return { ok: false, error: "Checklist item 'blockedReason' must be at most 1000 characters." };
+      return {
+        ok: false,
+        error: "Checklist item 'blockedReason' must be at most 1000 characters.",
+      };
     } else {
       blockedReason = trimmed;
     }
@@ -1050,7 +1053,10 @@ function buildSidecarMetaFromPatch(
     if (trimmed.length === 0) {
       failureReason = undefined;
     } else if (trimmed.length > 1_000) {
-      return { ok: false, error: "Checklist item 'failureReason' must be at most 1000 characters." };
+      return {
+        ok: false,
+        error: "Checklist item 'failureReason' must be at most 1000 characters.",
+      };
     } else {
       failureReason = trimmed;
     }
@@ -1111,9 +1117,7 @@ function receiptToVerificationEvidence(
     passed: receipt.status === "passed",
     summary,
     receiptId: receipt.id,
-    ...(verifierRole && verifierRole.length > 0
-      ? { verifierRole: verifierRole.slice(0, 64) }
-      : {}),
+    ...(verifierRole && verifierRole.length > 0 ? { verifierRole: verifierRole.slice(0, 64) } : {}),
     recordedAt,
   };
 }
@@ -1191,7 +1195,10 @@ function validateExtendedChecklistDagAndGates(input: {
     ) {
       const unsatisfied = (item.dependsOn ?? [])
         .map((depId) => byId.get(depId))
-        .filter((dep): dep is TeamScratchpadChecklistItem => dep !== undefined && dep.status !== "completed");
+        .filter(
+          (dep): dep is TeamScratchpadChecklistItem =>
+            dep !== undefined && dep.status !== "completed",
+        );
       if (unsatisfied.length > 0) {
         return `Cannot mark checklist item '${item.id}' as '${item.status}' while dependencies are not completed: ${unsatisfied
           .map((dep) => `${dep.id} (${dep.status})`)
@@ -1268,44 +1275,44 @@ const canonicalizeOptionalTeamRoot = (raw: string | undefined): string | undefin
   return canonical.length > 0 ? canonical : raw;
 };
 
-const linkMatchingCompletionReceipts = Effect.fn("TeamScratchpadStore.linkMatchingCompletionReceipts")(
-  function* (
-    scope: TeamScratchpadScope,
-    newlyCompletedIds: ReadonlyArray<string>,
-    nextSidecar: Map<string, ChecklistItemSidecarMeta>,
-  ) {
-    if (newlyCompletedIds.length === 0) return false;
-    const receiptsFile = yield* readScratchpadFile(scope.receiptsPath).pipe(
-      Effect.orElseSucceed(
-        () =>
-          ({
-            exists: false,
-            raw: "",
-            byteLength: 0,
-            revision: "0",
-          }) satisfies AuthoritativeScratchpadFile,
-      ),
+const linkMatchingCompletionReceipts = Effect.fn(
+  "TeamScratchpadStore.linkMatchingCompletionReceipts",
+)(function* (
+  scope: TeamScratchpadScope,
+  newlyCompletedIds: ReadonlyArray<string>,
+  nextSidecar: Map<string, ChecklistItemSidecarMeta>,
+) {
+  if (newlyCompletedIds.length === 0) return false;
+  const receiptsFile = yield* readScratchpadFile(scope.receiptsPath).pipe(
+    Effect.orElseSucceed(
+      () =>
+        ({
+          exists: false,
+          raw: "",
+          byteLength: 0,
+          revision: "0",
+        }) satisfies AuthoritativeScratchpadFile,
+    ),
+  );
+  const receipts = decodeReceiptsJson(receiptsFile.raw);
+  if (receipts.length === 0) return false;
+  const nowIso = DateTime.formatIso(yield* DateTime.now);
+  let linkedAny = false;
+  for (const completedId of newlyCompletedIds) {
+    const matching = receipts.filter((receipt) => receipt.checklistItemId === completedId);
+    if (matching.length === 0) continue;
+    const prevMeta = nextSidecar.get(completedId);
+    const mergedEvidence = mergeVerificationEvidence(
+      prevMeta?.verificationEvidence,
+      matching.map((receipt) => receiptToVerificationEvidence(receipt, nowIso)),
     );
-    const receipts = decodeReceiptsJson(receiptsFile.raw);
-    if (receipts.length === 0) return false;
-    const nowIso = DateTime.formatIso(yield* DateTime.now);
-    let linkedAny = false;
-    for (const completedId of newlyCompletedIds) {
-      const matching = receipts.filter((receipt) => receipt.checklistItemId === completedId);
-      if (matching.length === 0) continue;
-      const prevMeta = nextSidecar.get(completedId);
-      const mergedEvidence = mergeVerificationEvidence(
-        prevMeta?.verificationEvidence,
-        matching.map((receipt) => receiptToVerificationEvidence(receipt, nowIso)),
-      );
-      if (mergedEvidence !== undefined && mergedEvidence.length > 0) {
-        nextSidecar.set(completedId, { ...prevMeta, verificationEvidence: mergedEvidence });
-        linkedAny = true;
-      }
+    if (mergedEvidence !== undefined && mergedEvidence.length > 0) {
+      nextSidecar.set(completedId, { ...prevMeta, verificationEvidence: mergedEvidence });
+      linkedAny = true;
     }
-    return linkedAny;
-  },
-);
+  }
+  return linkedAny;
+});
 
 export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChecklist")(function* (
   scope: TeamScratchpadScope,
@@ -1393,7 +1400,8 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         const created = added.items[added.items.length - 1];
         if (created !== undefined) {
           const metaError = applyPatchToSidecar(created.id, input);
-          if (metaError !== null) return yield* new ScratchpadValidationError({ message: metaError });
+          if (metaError !== null)
+            return yield* new ScratchpadValidationError({ message: metaError });
         }
       } else if (input.action === "update_item") {
         if (input.id === undefined) {
@@ -2062,11 +2070,7 @@ const computeEntryFileHashes = Effect.fn("TeamScratchpadStore.computeEntryFileHa
 });
 
 const evaluateMetadataStaleness = Effect.fn("TeamScratchpadStore.evaluateMetadataStaleness")(
-  function* (
-    metadata: ScratchpadEntryMetadata,
-    supersededById: string | undefined,
-    nowMs: number,
-  ) {
+  function* (metadata: ScratchpadEntryMetadata, supersededById: string | undefined, nowMs: number) {
     const expiresMs =
       metadata.expiresAt !== undefined ? parseUtcIsoTimestamp(metadata.expiresAt) : null;
     if (expiresMs !== null && expiresMs <= nowMs) {
@@ -2542,7 +2546,11 @@ export const queryScratchpadRelevant = Effect.fn("TeamScratchpadStore.queryScrat
     const targetFiles = input.files ?? [];
     const scored = candidates
       .map((candidate, idx) => {
-        const wire = toWireScratchpadEntry(candidate.source, candidate.source.text, candidate.metadata);
+        const wire = toWireScratchpadEntry(
+          candidate.source,
+          candidate.source.text,
+          candidate.metadata,
+        );
         const score = scoreScratchpadEntry({
           text: candidate.source.text,
           heading: candidate.heading,
@@ -2889,9 +2897,7 @@ function tryMergeDuplicateScratchpadEntry(input: {
       const indexedEntry: IndexedScratchpadEntry = {
         id: entryId,
         ...(legacyMatch.timestamp !== undefined ? { timestamp: legacyMatch.timestamp } : {}),
-        ...(legacyMatch.timestampMs !== undefined
-          ? { timestampMs: legacyMatch.timestampMs }
-          : {}),
+        ...(legacyMatch.timestampMs !== undefined ? { timestampMs: legacyMatch.timestampMs } : {}),
         ...(legacyMatch.author !== undefined ? { author: legacyMatch.author } : {}),
         text: legacyMatch.text,
         body: input.note,
@@ -2969,9 +2975,8 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
       });
     }
 
-    const toMutationResult = (
-      result: TeamScratchpadMutationResult,
-    ): TeamScratchpadMutationResult => result;
+    const toMutationResult = (result: TeamScratchpadMutationResult): TeamScratchpadMutationResult =>
+      result;
 
     return yield* withTeamFileMutation(scope.dir, scope.scratchpadPath, (current) =>
       Effect.gen(function* () {
@@ -3041,7 +3046,8 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
           if (note.trim().length === 0) {
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",
-              message: "Pass a non-empty 'note' (note was empty after stripping private thinking blocks).",
+              message:
+                "Pass a non-empty 'note' (note was empty after stripping private thinking blocks).",
             });
           }
 
@@ -3925,7 +3931,9 @@ export const reserveTeamFiles = Effect.fn("TeamScratchpadStore.reserveTeamFiles"
             );
       const blockingConflicts = requestedEnforce
         ? candidateOverlaps
-        : candidateOverlaps.filter((overlap) => decodedFile.enforcedIds.has(overlap.reservation.id));
+        : candidateOverlaps.filter((overlap) =>
+            decodedFile.enforcedIds.has(overlap.reservation.id),
+          );
 
       if (blockingConflicts.length > 0) {
         return yield* new OrchestratorMcpFailure({
@@ -4706,7 +4714,10 @@ export const readFullTeamScratchpad = Effect.fn("TeamScratchpadStore.readFullTea
     const checklistSidecar = yield* readChecklistSidecar(scope);
     const { notes } = parseScratchpad(scratchpad.raw);
     const checklist = formatChecklistItems(
-      mergeChecklistWithSidecar(parseScratchpad(checklistFile.raw).checklist, checklistSidecar.meta),
+      mergeChecklistWithSidecar(
+        parseScratchpad(checklistFile.raw).checklist,
+        checklistSidecar.meta,
+      ),
     );
     return { exists: scratchpad.exists || checklistFile.exists, checklist, notes };
   },

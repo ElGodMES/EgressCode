@@ -1,3 +1,11 @@
+import {
+  McpMarketplaceCredentials,
+  SecretProviderId,
+  ServerSettings,
+  secretReferencesInSettings,
+  secretSettingsFields,
+} from "@egresscode/contracts";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -9,14 +17,20 @@ import {
   codexMarketplaceConfig,
   cursorMarketplaceMcpServers,
   marketplaceStdioServers,
+  normalizeEnabledMcpMarketplaceIds,
+  openCodeMarketplaceMcpServers,
   toggleMcpMarketplaceServer,
 } from "./mcpMarketplace.ts";
+import { applyServerSettingsPatch } from "./serverSettings.ts";
+
+const decodeServerSettings = Schema.decodeSync(ServerSettings);
 
 describe("marketplaceStdioServers", () => {
   it("starts filesystem in the thread directory and memory as cataloged", () => {
     const servers = marketplaceStdioServers({
       enabledIds: ["filesystem", "memory", "filesystem", "missing"],
       cwd: "C:/work",
+      platform: "linux",
     });
     expect(servers.map((server) => server.id)).toEqual(["filesystem", "memory"]);
     expect(servers[0]?.args).toEqual(["-y", "@modelcontextprotocol/server-filesystem", "C:/work"]);
@@ -36,31 +50,241 @@ describe("marketplaceStdioServers", () => {
       args: ["-y", "@modelcontextprotocol/server-memory"],
       env: [],
     });
+    expect(openCodeMarketplaceMcpServers(servers)).toEqual([
+      {
+        name: "filesystem",
+        config: {
+          type: "local",
+          command: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "C:/work"],
+          enabled: true,
+        },
+      },
+      {
+        name: "memory",
+        config: {
+          type: "local",
+          command: ["npx", "-y", "@modelcontextprotocol/server-memory"],
+          enabled: true,
+        },
+      },
+    ]);
   });
 
-  it("skips filesystem when the turn has no directory", () => {
+  it("emits npx.cmd on win32 and npx on POSIX across all provider helpers", () => {
+    const winServers = marketplaceStdioServers({
+      enabledIds: ["memory", "postgres"],
+      cwd: null,
+      platform: "win32",
+      credentials: { postgresDatabaseUrl: "postgres://win/db" },
+      env: { Path: "C:\\Program Files\\nodejs" },
+    });
+    expect(winServers.map((server) => server.command)).toEqual(["npx.cmd", "npx.cmd"]);
+    expect(claudeMarketplaceMcpServers(winServers).memory?.command).toBe("npx.cmd");
+    expect(cursorMarketplaceMcpServers(winServers).postgres?.command).toBe("npx.cmd");
+    expect(codexMarketplaceConfig(winServers)["mcp_servers.postgres"]?.command).toBe("npx.cmd");
+    expect(acpMarketplaceMcpServers(winServers)[0]?.command).toBe("npx.cmd");
+    expect(openCodeMarketplaceMcpServers(winServers)[1]).toEqual({
+      name: "postgres",
+      config: {
+        type: "local",
+        command: ["npx.cmd", "-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+        environment: {
+          Path: "C:\\Program Files\\nodejs",
+          DSN: "postgres://win/db",
+          DATABASE_URL: "postgres://win/db",
+        },
+        enabled: true,
+      },
+    });
+
+    const darwinServers = marketplaceStdioServers({
+      enabledIds: ["memory"],
+      cwd: null,
+      platform: "darwin",
+    });
+    expect(darwinServers[0]?.command).toBe("npx");
+  });
+
+  it("returns no servers and empty provider configs when npxAvailable is false", () => {
+    const servers = marketplaceStdioServers({
+      enabledIds: ["filesystem", "memory", "postgres"],
+      cwd: "/repo",
+      platform: "linux",
+      npxAvailable: false,
+      credentials: {
+        postgresDatabaseUrl: "postgres://user:pass@localhost:5432/app",
+      },
+    });
+    expect(servers).toEqual([]);
+    expect(claudeMarketplaceMcpServers(servers)).toEqual({});
+    expect(cursorMarketplaceMcpServers(servers)).toEqual({});
+    expect(codexMarketplaceConfig(servers)).toEqual({});
+    expect(acpMarketplaceMcpServers(servers)).toEqual([]);
+    expect(openCodeMarketplaceMcpServers(servers)).toEqual([]);
+  });
+
+  it("skips filesystem without cwd and strictly gates postgres without credentials", () => {
     expect(
-      marketplaceStdioServers({ enabledIds: ["filesystem"], cwd: null }).map((server) => server.id),
+      marketplaceStdioServers({
+        enabledIds: ["filesystem", "postgres", "memory"],
+        cwd: "   ",
+        platform: "linux",
+        env: {},
+        credentials: {
+          postgresDatabaseUrl: "",
+        },
+      }).map((server) => server.id),
+    ).toEqual(["memory"]);
+
+    expect(
+      marketplaceStdioServers({ enabledIds: ["filesystem"], cwd: null, platform: "linux" }),
     ).toEqual([]);
   });
 
-  it("maps a GitHub token without dropping PATH, and passes DATABASE_URL to Postgres", () => {
+  it("uses @bytebase/dbhub with --readonly and passes DSN/DATABASE_URL via env rather than args", () => {
+    const url = "postgres://reader:secret@db.internal:5432/prod";
     const servers = marketplaceStdioServers({
-      enabledIds: ["github", "postgres"],
+      enabledIds: ["postgres"],
       cwd: null,
-      env: { GH_TOKEN: "gh-secret", PATH: "C:/bin", DATABASE_URL: "postgres://local/db" },
+      platform: "linux",
+      env: { PATH: "/usr/local/bin", DATABASE_URL: url },
     });
-    expect(servers[0]?.env).toMatchObject({
-      GITHUB_PERSONAL_ACCESS_TOKEN: "gh-secret",
-      PATH: "C:/bin",
+    expect(servers[0]).toEqual({
+      id: "postgres",
+      command: "npx",
+      args: ["-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+      env: {
+        PATH: "/usr/local/bin",
+        DSN: url,
+        DATABASE_URL: url,
+      },
     });
-    expect(servers[1]?.args.at(-1)).toBe("postgres://local/db");
+    expect(servers[0]?.args.join(" ")).not.toContain(url);
     expect(MCP_MARKETPLACE_SERVERS.map((server) => server.id)).toEqual([
       "filesystem",
       "memory",
-      "github",
       "postgres",
     ]);
+    const postgresEntry = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "postgres");
+    expect(postgresEntry?.args).toEqual([
+      "-y",
+      "@bytebase/dbhub",
+      "--transport",
+      "stdio",
+      "--readonly",
+    ]);
+    expect(postgresEntry?.description).toContain("@bytebase/dbhub");
+  });
+
+  it("prefers explicit credentials over environment variables and falls back when blank", () => {
+    const servers = marketplaceStdioServers({
+      enabledIds: ["postgres"],
+      cwd: null,
+      platform: "linux",
+      env: {
+        DATABASE_URL: "postgres://env/db",
+      },
+      credentials: {
+        postgresDatabaseUrl: "  postgres://settings/db  ",
+      },
+    });
+    expect(servers[0]?.env?.DSN).toBe("postgres://settings/db");
+    expect(servers[0]?.env?.DATABASE_URL).toBe("postgres://settings/db");
+
+    const fallbackServers = marketplaceStdioServers({
+      enabledIds: ["postgres"],
+      cwd: null,
+      platform: "linux",
+      env: {
+        DATABASE_URL: "postgres://env-fallback/db",
+      },
+      credentials: {
+        postgresDatabaseUrl: null,
+      },
+    });
+    expect(fallbackServers[0]?.env?.DSN).toBe("postgres://env-fallback/db");
+  });
+
+  it("preserves Windows, POSIX/XDG, proxy, TLS, npm, and Node manager env vars case-insensitively on win32", () => {
+    const winEnv: NodeJS.ProcessEnv = {
+      Path: "C:\\Program Files\\nodejs",
+      appdata: "C:\\Users\\dev\\AppData\\Roaming",
+      LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local",
+      USERPROFILE: "C:\\Users\\dev",
+      "programfiles(x86)": "C:\\Program Files (x86)",
+      ProgramFiles: "C:\\Program Files",
+      CommonProgramFiles: "C:\\Program Files\\Common Files",
+      SystemDrive: "C:",
+      SystemRoot: "C:\\Windows",
+      ComSpec: "C:\\Windows\\System32\\cmd.exe",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      TEMP: "C:\\Temp",
+      TMP: "C:\\Temp",
+      npm_config_cache: "C:\\npm-cache",
+      https_proxy: "http://proxy.corp:8080",
+      HTTP_PROXY: "http://proxy.corp:8080",
+      NO_PROXY: "localhost,127.0.0.1",
+      ALL_PROXY: "socks5://proxy.corp:1080",
+      NODE_EXTRA_CA_CERTS: "C:\\certs\\corp.pem",
+      SSL_CERT_FILE: "C:\\certs\\ca.pem",
+      SSL_CERT_DIR: "C:\\certs",
+      NVM_DIR: "C:\\nvm",
+      FNM_DIR: "C:\\fnm",
+      VOLTA_HOME: "C:\\volta",
+      ASDF_DATA_DIR: "C:\\asdf",
+      MISE_DATA_DIR: "C:\\mise",
+      UNRELATED_SECRET: "do-not-forward",
+    };
+    const [winPostgres] = marketplaceStdioServers({
+      enabledIds: ["postgres"],
+      cwd: null,
+      platform: "win32",
+      env: winEnv,
+      credentials: { postgresDatabaseUrl: "postgres://localhost/win" },
+    });
+    expect(winPostgres?.env).toEqual({
+      ...Object.fromEntries(Object.entries(winEnv).filter(([key]) => key !== "UNRELATED_SECRET")),
+      DSN: "postgres://localhost/win",
+      DATABASE_URL: "postgres://localhost/win",
+    });
+
+    const posixEnv: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin",
+      HOME: "/home/dev",
+      XDG_CONFIG_HOME: "/home/dev/.config",
+      XDG_CACHE_HOME: "/home/dev/.cache",
+      XDG_DATA_HOME: "/home/dev/.local/share",
+      http_proxy: "http://proxy:8080",
+      https_proxy: "http://proxy:8080",
+      no_proxy: "localhost",
+      all_proxy: "socks5://proxy:1080",
+      NODE_EXTRA_CA_CERTS: "/etc/ssl/corp.pem",
+      VOLTA_HOME: "/home/dev/.volta",
+      appdata: "should-not-match-on-posix",
+      UNRELATED_SECRET: "do-not-forward",
+    };
+    const [posixPostgres] = marketplaceStdioServers({
+      enabledIds: ["postgres"],
+      cwd: null,
+      platform: "linux",
+      env: posixEnv,
+      credentials: { postgresDatabaseUrl: "postgres://localhost/test" },
+    });
+    expect(posixPostgres?.env).toEqual({
+      PATH: "/usr/bin",
+      HOME: "/home/dev",
+      XDG_CONFIG_HOME: "/home/dev/.config",
+      XDG_CACHE_HOME: "/home/dev/.cache",
+      XDG_DATA_HOME: "/home/dev/.local/share",
+      http_proxy: "http://proxy:8080",
+      https_proxy: "http://proxy:8080",
+      no_proxy: "localhost",
+      all_proxy: "socks5://proxy:1080",
+      NODE_EXTRA_CA_CERTS: "/etc/ssl/corp.pem",
+      VOLTA_HOME: "/home/dev/.volta",
+      DSN: "postgres://localhost/test",
+      DATABASE_URL: "postgres://localhost/test",
+    });
   });
 
   it("treats omitted v1 stdio as supported and v2 false as unsupported", () => {
@@ -94,11 +318,79 @@ describe("marketplaceStdioServers", () => {
     ).toEqual([{ type: "http", name: "eccode" }, marketplace]);
   });
 
-  it("keeps the catalog toggle rules", () => {
+  it("normalizes and toggles enabled MCP marketplace IDs", () => {
+    expect(normalizeEnabledMcpMarketplaceIds(undefined)).toEqual([]);
+    expect(normalizeEnabledMcpMarketplaceIds(["github", "filesystem", "memory"])).toEqual([
+      "filesystem",
+      "memory",
+    ]);
+    expect(
+      normalizeEnabledMcpMarketplaceIds([
+        "postgres",
+        "unknown",
+        "memory",
+        "postgres",
+        "github",
+        "filesystem",
+        "memory",
+      ]),
+    ).toEqual(["postgres", "memory", "filesystem"]);
     expect(toggleMcpMarketplaceServer(["memory"], "filesystem", true)).toEqual([
       "memory",
       "filesystem",
     ]);
     expect(toggleMcpMarketplaceServer([], "not-a-server", true)).toEqual([]);
+    expect(toggleMcpMarketplaceServer([], "github", true)).toEqual([]);
+    expect(toggleMcpMarketplaceServer(["memory", "filesystem"], "memory", false)).toEqual([
+      "filesystem",
+    ]);
+  });
+});
+
+describe("McpMarketplaceCredentials schema & ServerSettingsPatch merge", () => {
+  it("exposes secret field and secret reference annotations on McpMarketplaceCredentials", () => {
+    expect(secretSettingsFields(McpMarketplaceCredentials)).toEqual(["postgresDatabaseUrl"]);
+    const ref = {
+      kind: "secret-ref" as const,
+      provider: SecretProviderId.make("op-1"),
+      reference: "op://vault/postgres/dsn",
+    };
+    expect(
+      secretReferencesInSettings(McpMarketplaceCredentials, {
+        postgresDatabaseUrl: ref,
+      }),
+    ).toEqual([{ field: "postgresDatabaseUrl", key: undefined, reference: ref }]);
+  });
+
+  it("partially merges mcpMarketplaceCredentials while preserving empty-string clears", () => {
+    const base = decodeServerSettings({
+      enabledMcpMarketplaceIds: ["filesystem", "postgres"],
+      mcpMarketplaceCredentials: {
+        postgresDatabaseUrl: "postgres://initial/db",
+      },
+    });
+
+    const updatedPostgres = applyServerSettingsPatch(base, {
+      mcpMarketplaceCredentials: {
+        postgresDatabaseUrl: "postgres://updated/db",
+      },
+    });
+    expect(updatedPostgres.mcpMarketplaceCredentials).toEqual({
+      postgresDatabaseUrl: "postgres://updated/db",
+    });
+
+    const clearedPostgres = applyServerSettingsPatch(updatedPostgres, {
+      mcpMarketplaceCredentials: {
+        postgresDatabaseUrl: "",
+      },
+    });
+    expect(clearedPostgres.mcpMarketplaceCredentials).toEqual({
+      postgresDatabaseUrl: "",
+    });
+
+    const clearedEnabled = applyServerSettingsPatch(clearedPostgres, {
+      enabledMcpMarketplaceIds: [],
+    });
+    expect(clearedEnabled.enabledMcpMarketplaceIds).toEqual([]);
   });
 });

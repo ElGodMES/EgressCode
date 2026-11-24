@@ -81,8 +81,9 @@ describe("read block formatting extensions", () => {
 
     const omittedOut = formatReadBlock(omitted);
     expect(omittedOut).toBe(
-      "src/extra.ts L50-49/120 (typescript, 512B, truncated, batch_line_cap, next_start_line=50)",
+      "src/extra.ts [omitted: batch output cap reached; re-read with start_line=50] (typescript, 512B, 120 lines, batch_line_cap)",
     );
+    expect(omittedOut).not.toContain("L50-49/120");
     expect(countReadBlockContentLines(omittedOut)).toBe(0);
 
     const dedupOut = formatReadBlock(dedup);
@@ -111,6 +112,129 @@ describe("read block formatting extensions", () => {
     expect(countReadBlockContentLines(batched)).toBe(2);
     expect(batched).toContain("already read earlier in this run");
     expect(batched).toContain("batch_line_cap");
+    expect(batched).toContain(
+      "src/extra.ts [omitted: batch output cap reached; re-read with start_line=50]",
+    );
+    expect(batched).not.toContain("L50-49/120");
+  });
+
+  it("emits deferred 0-line headers instead of inverted ranges under byte caps and preserves past_eof and empty files", () => {
+    const first: FormatReadBlockInput = {
+      path: "src/first.ts",
+      language: "typescript",
+      sizeBytes: 4000,
+      startLine: 1,
+      endLine: 40,
+      totalLines: 100,
+      truncated: true,
+      lines: Array.from({ length: 40 }, (_, i) => `const first_${i} = "${"a".repeat(60)}";`),
+    };
+    const deferredWithStart: FormatReadBlockInput = {
+      path: "src/deferred.ts",
+      language: "typescript",
+      sizeBytes: 146011,
+      startLine: 1181,
+      endLine: 1220,
+      totalLines: 3829,
+      truncated: true,
+      lines: Array.from({ length: 40 }, (_, i) => `const deferred_${i} = "${"b".repeat(60)}";`),
+    };
+    const deferredAfterBatchClamp: FormatReadBlockInput = {
+      path: "src/clamped.ts",
+      language: "typescript",
+      sizeBytes: 22616,
+      startLine: 1,
+      endLine: 82,
+      totalLines: 670,
+      truncated: true,
+      batchLineCap: true,
+      nextStartLine: 83,
+      lines: Array.from({ length: 82 }, (_, i) => `const clamped_${i} = "${"c".repeat(120)}";`),
+    };
+
+    const acpCapped = formatCappedReadBlocks(
+      [first, deferredWithStart, deferredAfterBatchClamp],
+      900,
+    );
+    expect(Buffer.byteLength(acpCapped, "utf8")).toBeLessThanOrEqual(900);
+    expect(acpCapped).toContain(
+      "src/deferred.ts [omitted: batch output cap reached; re-read with start_line=1181] (typescript, 146011B, 3829 lines)",
+    );
+    expect(acpCapped).toContain(
+      "src/clamped.ts [omitted: batch output cap reached; re-read with start_line=1] (typescript, 22616B, 670 lines, batch_line_cap)",
+    );
+    expect(acpCapped).not.toMatch(/L1181-1180\/3829|L1-0\/670/);
+
+    // MAX_BATCH_READ_OUTPUT_BYTES (64 KiB) cap omits trailing non-empty slices without inverted ranges.
+    const hugeFirst: FormatReadBlockInput = {
+      path: "src/huge.ts",
+      language: "typescript",
+      sizeBytes: 70000,
+      startLine: 1,
+      endLine: 100,
+      totalLines: 200,
+      truncated: true,
+      lines: Array.from({ length: 100 }, (_, i) => `const huge_${i} = "${"h".repeat(700)}";`),
+    };
+    const wideDeferred: FormatReadBlockInput = {
+      ...deferredWithStart,
+      lines: Array.from({ length: 10 }, (_, i) => `const deferred_${i} = "${"b".repeat(500)}";`),
+    };
+    const maxBatchCapped = formatCappedReadBlocks([hugeFirst, wideDeferred], 64 * 1024);
+    expect(Buffer.byteLength(maxBatchCapped, "utf8")).toBeLessThanOrEqual(64 * 1024);
+    expect(maxBatchCapped).toContain(
+      "src/deferred.ts [omitted: batch output cap reached; re-read with start_line=1181] (typescript, 146011B, 3829 lines)",
+    );
+    expect(maxBatchCapped).not.toContain("L1181-1180/3829");
+
+    // fitReadBlockToByteCap allowZeroLines fallback emits deferred symbol header.
+    const zeroFallback = fitReadBlockToByteCap(
+      {
+        path: "src/worker.ts",
+        language: "typescript",
+        sizeBytes: 4096,
+        startLine: 118,
+        endLine: 140,
+        totalLines: 300,
+        truncated: false,
+        symbolHeader: "[fn process_batch L118-L175]",
+        lines: [`export function process_batch() { return "${"x".repeat(200)}"; }`],
+      },
+      180,
+      true,
+    );
+    expect(zeroFallback).toBe(
+      "src/worker.ts [fn process_batch L118-L175] [omitted: batch output cap reached; re-read with start_line=118] (typescript, 4096B, 300 lines, symbol_truncated)",
+    );
+    expect(zeroFallback).not.toContain("L118-117/300");
+
+    // past_eof preserves past_eof without inverted start > end and without suggesting re-read.
+    const pastEof = formatReadBlock({
+      path: "src/small.ts",
+      language: "typescript",
+      sizeBytes: 92,
+      startLine: 4,
+      endLine: 3,
+      totalLines: 3,
+      truncated: true,
+      lines: [],
+    });
+    expect(pastEof).toBe("src/small.ts [past_eof] (typescript, 92B, 3 lines)");
+    expect(pastEof).not.toContain("L4-3/3");
+    expect(pastEof).not.toContain("re-read with start_line=");
+
+    // Genuinely empty 0-line file remains unchanged.
+    const empty = formatReadBlock({
+      path: "empty.txt",
+      language: "text",
+      sizeBytes: 0,
+      startLine: 1,
+      endLine: 0,
+      totalLines: 0,
+      truncated: false,
+      lines: [],
+    });
+    expect(empty).toBe("empty.txt L1-0/0 (text, 0B)");
   });
 
   it("marks symbol_truncated when fitReadBlockToByteCap truncates a symbol block", () => {

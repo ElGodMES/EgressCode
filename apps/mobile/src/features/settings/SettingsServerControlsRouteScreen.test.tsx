@@ -46,6 +46,21 @@ vi.mock("../../state/preferences", () => ({
 }));
 vi.mock("./components/AutoSettleDaysField", () => ({ AutoSettleDaysField: () => null }));
 vi.mock("./components/IssueTrackerSection", () => ({ IssueTrackerSection: () => null }));
+vi.mock("./components/McpServersSection", () => ({
+  McpServersSection: (props: {
+    readonly environments: ReadonlyArray<{ readonly environmentId: string }>;
+    readonly canWrite: (environmentId: string) => boolean;
+  }) => (
+    <div
+      data-testid="mcp-servers-section"
+      data-environments={props.environments.map((env) => env.environmentId).join(",")}
+      data-writable={props.environments
+        .filter((env) => props.canWrite(env.environmentId))
+        .map((env) => env.environmentId)
+        .join(",")}
+    />
+  ),
+}));
 vi.mock("./components/SourceControlProvidersSection", () => ({
   SourceControlProvidersSection: () => null,
 }));
@@ -143,6 +158,7 @@ vi.mock("./settings-environment-filter", () => ({
 }));
 
 import {
+  SettingsEnvironmentSourceControlRouteScreen,
   SettingsThreadsRouteScreen,
   SettingsWorktreesRouteScreen,
 } from "./SettingsServerControlsRouteScreen";
@@ -235,5 +251,23 @@ describe("SettingsServerControlsRouteScreen", () => {
       (button) => button.textContent === "Auto-settle merged threads",
     )!;
     expect(autoSettle.disabled).toBe(true);
+  });
+
+  it("renders McpServersSection on the source-control page when no single project is selected", () => {
+    mocks.targets = [environment("local", "Local"), environment("remote", "Remote")];
+    mocks.readOnly = new Set(["remote"]);
+    act(() => root.render(<SettingsEnvironmentSourceControlRouteScreen />));
+
+    const section = container.querySelector<HTMLDivElement>('[data-testid="mcp-servers-section"]');
+    expect(section).not.toBeNull();
+    expect(section?.dataset.environments).toBe("local,remote");
+    expect(section?.dataset.writable).toBe("local");
+  });
+
+  it("hides McpServersSection when filtering by a single project", () => {
+    mocks.projectSelected = true;
+    act(() => root.render(<SettingsEnvironmentSourceControlRouteScreen />));
+
+    expect(container.querySelector('[data-testid="mcp-servers-section"]')).toBeNull();
   });
 });

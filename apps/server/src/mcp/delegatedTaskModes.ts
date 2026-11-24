@@ -72,10 +72,11 @@ function normalizeSpecialistRoleToken(
   raw: string | null | undefined,
 ): SpecialistAgentRoleId | undefined {
   if (raw === undefined || raw === null) return undefined;
-  const normalized = raw.trim().toLowerCase().replace(/[\s_]+/g, "-");
-  return SPECIALIST_ROLE_ID_SET.has(normalized)
-    ? (normalized as SpecialistAgentRoleId)
-    : undefined;
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-");
+  return SPECIALIST_ROLE_ID_SET.has(normalized) ? (normalized as SpecialistAgentRoleId) : undefined;
 }
 
 function inferSpecialistRoleFromHeader(
@@ -176,7 +177,9 @@ export function findDelegatedRole(roles: ReadonlyArray<AgentRole>, explicit: str
   if (normalized.length === 0) return undefined;
   const hyphenated = normalized.replace(/[\s_]+/g, "-");
   const fromConfigured =
-    roles.find((role) => role.id.toLowerCase() === normalized || role.id.toLowerCase() === hyphenated) ??
+    roles.find(
+      (role) => role.id.toLowerCase() === normalized || role.id.toLowerCase() === hyphenated,
+    ) ??
     roles.find(
       (role) =>
         role.label.toLowerCase() === normalized ||
@@ -190,8 +193,7 @@ export function findDelegatedRole(roles: ReadonlyArray<AgentRole>, explicit: str
         (role.id === "reviewer" && normalized === "review") ||
         (role.id === "researcher" && normalized === "research") ||
         (role.id === "test-engineer" && normalized === "test") ||
-        (role.id === "implementer" &&
-          (normalized === "implementation" || normalized === "coder")),
+        (role.id === "implementer" && (normalized === "implementation" || normalized === "coder")),
     );
   if (fromConfigured !== undefined) return fromConfigured;
   const specialistId =
@@ -556,7 +558,10 @@ export function isReadOnlyDelegatedRole(
   prompt: string | null | undefined,
   title?: string | null | undefined,
 ): boolean {
-  const normalizedRole = role?.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  const normalizedRole = role
+    ?.trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-");
   if (normalizedRole !== undefined && normalizedRole.length > 0) {
     if (READ_ONLY_DELEGATED_ROLES.has(normalizedRole)) {
       return true;
@@ -571,7 +576,10 @@ export function isReadOnlyDelegatedRole(
   if (prompt === undefined || prompt === null || prompt.length === 0) {
     return false;
   }
-  const inferred = delegatedRoleFromPrompt(prompt)?.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  const inferred = delegatedRoleFromPrompt(prompt)
+    ?.trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-");
   return inferred !== undefined && READ_ONLY_DELEGATED_ROLES.has(inferred);
 }
 

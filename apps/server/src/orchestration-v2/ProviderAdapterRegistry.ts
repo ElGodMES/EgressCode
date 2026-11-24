@@ -203,7 +203,8 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
                 ? undefined
                 : models.find(
                     (candidate) =>
-                      candidate.slug === modelSlug || candidate.aliases?.includes(modelSlug) === true,
+                      candidate.slug === modelSlug ||
+                      candidate.aliases?.includes(modelSlug) === true,
                   );
           const optionDescriptors =
             options?.modelMetadata?.optionDescriptors ??
@@ -271,9 +272,7 @@ function makeRegistry(
         return resolveValidatedProviderCapabilities({
           staticCapabilities,
           ...(options?.model === undefined ? {} : { model: options.model }),
-          ...(options?.modelMetadata === undefined
-            ? {}
-            : { modelMetadata: options.modelMetadata }),
+          ...(options?.modelMetadata === undefined ? {} : { modelMetadata: options.modelMetadata }),
           ...(options?.constraints === undefined ? {} : { constraints: options.constraints }),
         });
       },

@@ -354,11 +354,17 @@ function EcWsReadSliceQueryBody({
   const result: ProjectReadFileSliceResult | null = query.data;
   const isLoading = query.isPending && result === null;
   const headerPath = result?.resolvedRelativePath || slice.displayPath;
+  const hasContentRange =
+    result !== null && result.endLine >= result.startLine && result.endLine > 0;
   const headerLabel =
-    result && result.endLine > 0
-      ? `${headerPath}:${result.startLine}-${result.endLine}`
-      : headerPath;
-  const canCopy = result !== null && result.status === "ok" && result.endLine > 0;
+    result === null
+      ? slice.chipLabel
+      : hasContentRange
+        ? `${headerPath}:${result.startLine}-${result.endLine}`
+        : result.status === "ok" && result.totalLines > 0
+          ? `${headerPath}:${result.startLine}`
+          : headerPath;
+  const canCopy = result !== null && result.status === "ok" && hasContentRange;
   const canOpenTarget = result !== null && result.exists && result.resolvedRelativePath.length > 0;
   const targetLine = result?.status === "ok" ? result.startLine : 1;
   const hasHostEditor = canOperateHost && availableEditors.length > 0;
@@ -566,12 +572,15 @@ function SliceResultBody({
       </p>
     );
   }
-  if (result.totalLines === 0 || result.endLine === 0) {
+  if (result.totalLines === 0) {
     return (
       <p className="px-3 py-2 text-xs text-muted-foreground">
         <T>File is empty.</T>
       </p>
     );
+  }
+  if (result.endLine < result.startLine || result.endLine === 0) {
+    return null;
   }
 
   const lines = result.contents.split("\n");

@@ -28,12 +28,10 @@ const BuildHintSchema = Schema.Struct({
 
 export const BuildHintToolkit = Toolkit.make(
   Tool.make("ec_build_hint", {
-    description: "Check/reserve/release file overlap.",
+    description: "Check/reserve/release per-root path + files.",
     parameters: Schema.Struct({
       action: Schema.optionalKey(Schema.Literals(["check", "reserve", "release"])),
-      path: Schema.optionalKey(
-        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)),
-      ),
+      path: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(1_000))),
       files: Schema.optionalKey(
         Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))).check(
           Schema.isMinLength(1),

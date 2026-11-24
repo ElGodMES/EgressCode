@@ -199,6 +199,10 @@ export function sourceControlHostSettingsSearchId(kind: string) {
   return `source-control-host-${kind}` as const;
 }
 
+export function mcpServerSettingsSearchId(id: string) {
+  return `mcp-server-${id}` as const;
+}
+
 /** Each host's own settings: its accounts and token, or the fields of its settings form. */
 export function sourceControlHostSearchItems(
   definitions: ReadonlyArray<SourceControlDefinition>,
@@ -479,12 +483,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Boring sidebar (group by project)",
     to: "/settings/labs",
     searchTerms: ["beta folders project tree classic sidebar"],
-  },
-  {
-    id: "mcp-marketplace",
-    title: "MCP Marketplace",
-    to: "/settings/labs",
-    searchTerms: ["mcp server marketplace install tools stdio npx catalog"],
   },
   {
     id: "boring-sidebar-multiline",
@@ -1254,6 +1252,15 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["linear jira issues tracker team api key connect bind project"],
   },
   {
+    id: "mcp-servers",
+    title: msg("MCP servers"),
+    to: "/settings/source-control",
+    scope: "environment-defaults",
+    searchTerms: [
+      "mcp server marketplace install tools stdio npx catalog filesystem memory postgres dbhub",
+    ],
+  },
+  {
     id: "source-control",
     title: "Source control",
     to: "/settings/source-control",
@@ -1282,6 +1289,16 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
   },
   ...sourceControlHostSearchItems(sourceControlClients.definitions),
+  {
+    id: mcpServerSettingsSearchId("postgres"),
+    title: msg("Postgres MCP credentials"),
+    to: "/settings/source-control",
+    scope: "environment-defaults",
+    environmentOnly: true,
+    searchTerms: [
+      "postgres postgresql mcp server database url connection string credential dbhub database_url dsn",
+    ],
+  },
   {
     id: "source-control-writing-style",
     title: "Commit and pull request writing",
@@ -1522,11 +1539,13 @@ const SPLIT_SETTINGS_PATHS: ReadonlySet<string> = new Set([
   "/settings/appearance",
   "/settings/source-control",
   "/settings/connections",
+  "/settings/labs",
   ...Object.keys(RENAMED_SETTINGS_PATHS),
 ]);
 // Section anchors that moved but are not search results themselves.
 const MOVED_SECTION_ANCHORS: Readonly<Record<string, SettingsPath>> = {
   "authorized-clients": "/settings/access",
+  "mcp-marketplace": "/settings/source-control",
   "text-generation": "/settings/threads",
   about: "/settings/about",
 };

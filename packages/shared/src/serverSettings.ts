@@ -401,6 +401,8 @@ export function applyServerSettingsPatch(
     backgroundActivity,
     worktreeCleanup: worktreeCleanupPatch,
     // Merged per entry below; its `null` removals must not reach deepMerge.
+    enabledMcpMarketplaceIds: enabledMcpMarketplaceIdsPatch,
+    mcpMarketplaceCredentials: mcpMarketplaceCredentialsPatch,
     usageLimitSources: usageLimitSourcesPatch,
     textGenerators: textGeneratorsPatch,
     secretProviders: secretProvidersPatch,
@@ -615,6 +617,21 @@ export function applyServerSettingsPatch(
       : {}),
     ...(patch.defaultProjectScripts !== undefined
       ? { defaultProjectScripts: patch.defaultProjectScripts }
+      : {}),
+    ...(enabledMcpMarketplaceIdsPatch !== undefined
+      ? { enabledMcpMarketplaceIds: [...enabledMcpMarketplaceIdsPatch] }
+      : {}),
+    ...(mcpMarketplaceCredentialsPatch !== undefined
+      ? {
+          mcpMarketplaceCredentials: {
+            ...current.mcpMarketplaceCredentials,
+            ...(mcpMarketplaceCredentialsPatch.postgresDatabaseUrl !== undefined
+              ? {
+                  postgresDatabaseUrl: mcpMarketplaceCredentialsPatch.postgresDatabaseUrl,
+                }
+              : {}),
+          },
+        }
       : {}),
     ...(usageLimitSourcesPatch !== undefined
       ? {

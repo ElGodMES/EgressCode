@@ -1956,13 +1956,15 @@ it.effect(
           const empty = expectText(yield* call("ec_ws_read", { path: "empty.txt" }));
           expect(empty).toBe("empty.txt L1-0/0 (text, 0B)");
 
-          // Start past EOF -> L<total+1>-<total>/<total>, truncated, no line rows.
+          // Start past EOF -> [past_eof] indicator, no inverted range, no re-read hint, no line rows.
           const pastEof = expectText(
             yield* call("ec_ws_read", { path: "parser.ts", start_line: 10 }),
           );
           expect(pastEof).toBe(
-            `parser.ts L4-3/3 (typescript, ${Buffer.byteLength(regexSource, "utf8")}B, truncated)`,
+            `parser.ts [past_eof] (typescript, ${Buffer.byteLength(regexSource, "utf8")}B, 3 lines)`,
           );
+          expect(pastEof).not.toContain("L4-3/3");
+          expect(pastEof).not.toContain("re-read with start_line=");
 
           const first = expectText(yield* call("ec_ws_read", { path: "big.txt" }));
           const firstLines = first.split("\n");
@@ -4518,7 +4520,11 @@ it.effect(
         yield* Effect.gen(function* () {
           const batch = expectText(
             yield* call("ec_ws_read", {
-              reads: [{ path: "src/part1.ts" }, { path: "src/part2.ts" }, { path: "src/part3.ts" }],
+              reads: [
+                { path: "src/part1.ts" },
+                { path: "src/part2.ts" },
+                { path: "src/part3.ts", start_line: 15 },
+              ],
             }),
           );
           expect(Buffer.byteLength(batch, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
@@ -4527,8 +4533,9 @@ it.effect(
             /src\/part2\.ts L1-\d+\/60 \(typescript, \d+B, truncated, next_start_line=\d+\)/,
           );
           expect(batch).toMatch(
-            /src\/part3\.ts L1-0\/60 \(typescript, \d+B, truncated, next_start_line=1\)/,
+            /src\/part3\.ts \[omitted: batch output cap reached; re-read with start_line=15\] \(typescript, \d+B, 60 lines\)/,
           );
+          expect(batch).not.toMatch(/src\/part3\.ts L15-14\/60|src\/part3\.ts L1-0\/60/);
 
           // >64 KiB uncapped batch slice still caps inline to <=10 KiB for ACP callers instead of erroring.
           const wideBatch = expectText(
@@ -6016,10 +6023,11 @@ it.effect(
             /^f4\.txt L10-59\/260 \(text, \d+B, truncated, batch_line_cap, next_start_line=60\)$/,
           );
           expect(block4Lines).toHaveLength(51);
-          // 5th slice omitted with 0 lines, batch_line_cap, next_start_line=25.
+          // 5th slice omitted with 0 lines, batch_line_cap, deferred re-read header at start_line=25.
           expect(blocks[4]).toMatch(
-            /^f5\.txt L25-24\/260 \(text, \d+B, truncated, batch_line_cap, next_start_line=25\)$/,
+            /^f5\.txt \[omitted: batch output cap reached; re-read with start_line=25\] \(text, \d+B, 260 lines, batch_line_cap\)$/,
           );
+          expect(blocks[4]).not.toContain("L25-24/260");
           // Omitted slice f5.txt was NOT falsely marked as read in run state.
           const followUp = expectText(
             yield* call("ec_ws_read", { path: "f5.txt", start_line: 25, max_lines: 5 }),

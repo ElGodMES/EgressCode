@@ -55,6 +55,8 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ProviderHost from "@egresscode/provider-core/server/ProviderHost";
+import * as MarketplaceMcp from "@egresscode/provider-core/server/MarketplaceMcp";
+import { openCodeMarketplaceMcpServers } from "@egresscode/shared/mcpMarketplace";
 import { mcpToolPresentation } from "@egresscode/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@egresscode/provider-core/server/ProviderEventLoggers";
@@ -1039,8 +1041,16 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const host = yield* ProviderHost.ProviderHost;
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+  const capturedMarketplace = yield* Effect.serviceOption(MarketplaceMcp.MarketplaceMcp);
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const messageIdClock = yield* Ref.make({ epochMillis: -1, counter: 0 });
+  const readMarketplaceServers = (input: MarketplaceMcp.MarketplaceMcpReadInput) =>
+    Effect.serviceOption(MarketplaceMcp.MarketplaceMcp).pipe(
+      Effect.flatMap((current) => {
+        const service = Option.orElse(current, () => capturedMarketplace);
+        return Option.isSome(service) ? service.value.servers(input) : Effect.succeed([]);
+      }),
+    );
 
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
@@ -1091,6 +1101,29 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               },
             }),
           );
+        }
+        if (!connection.external) {
+          const marketplaceServers = openCodeMarketplaceMcpServers(
+            yield* readMarketplaceServers({
+              cwd,
+              env: options.environment,
+            }),
+          );
+          for (const server of marketplaceServers) {
+            yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
+              client.mcp.add({
+                name: server.name,
+                config: server.config,
+              }),
+            ).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to register marketplace MCP server in OpenCode", {
+                  server: server.name,
+                  cause,
+                }),
+              ),
+            );
+          }
         }
 
         const now = yield* DateTime.now;

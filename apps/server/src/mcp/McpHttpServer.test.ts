@@ -861,6 +861,22 @@ it("keeps cross-tool routing out of the delegate_task description", () => {
   expect(description).not.toContain("Prefer native");
 });
 
+it("exposes compact telemetry fields on delegate_task, task_status, and ec_thread_read success schemas", () => {
+  for (const tool of [
+    OrchestratorToolkit.tools.delegate_task,
+    OrchestratorToolkit.tools.task_status,
+  ]) {
+    const fields = Object.keys(tool.successSchema.fields);
+    expect(fields).toEqual(expect.arrayContaining(["durationMs", "activeDurationMs", "usage"]));
+  }
+  const threadReadFields = Object.keys(
+    OrchestratorToolkit.tools.ec_thread_read.successSchema.fields,
+  );
+  expect(threadReadFields).toEqual(
+    expect.arrayContaining(["durationMs", "activeDurationMs", "usage"]),
+  );
+});
+
 it.effect(
   "registers the pull request toolkit and surfaces a missing capability as a tool error",
   () =>

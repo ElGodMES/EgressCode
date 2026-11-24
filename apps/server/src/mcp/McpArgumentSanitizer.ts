@@ -115,6 +115,26 @@ const shouldUseWinPath = (unquoted: string, mode: PathMode): boolean => {
   return false;
 };
 
+export const isAbsoluteBuildHintInput = (raw: string): boolean => {
+  const unquoted = stripOuterQuotesAndTrim(raw);
+  if (unquoted.length === 0 || unquoted.startsWith("~") || unquoted.includes("\0")) {
+    return false;
+  }
+  if (unquoted.startsWith("//")) {
+    return /^\/\/\?\//.test(unquoted) || /^\/\/[^/]+\/[^/]+/.test(unquoted);
+  }
+  if (unquoted.startsWith("\\\\")) {
+    return /^\\\\\?\\/.test(unquoted) || /^\\\\[^\\]+\\[^\\]+/.test(unquoted);
+  }
+  if (/^[a-zA-Z]:/.test(unquoted)) {
+    return /^[a-zA-Z]:[/\\]/.test(unquoted);
+  }
+  if (/^\/[a-zA-Z]:/.test(unquoted)) {
+    return /^\/[a-zA-Z]:[/\\]/.test(unquoted);
+  }
+  return unquoted.startsWith("/");
+};
+
 const isAbsoluteLikePath = (unquoted: string, mode: PathMode): boolean => {
   if (unquoted.length === 0) return false;
   if (/^[a-zA-Z]:([/\\]|$)/.test(unquoted)) return true;
@@ -503,6 +523,33 @@ const combineCanonicalRootAndSubpath = (
   return canonicalRoot.endsWith("/")
     ? `${canonicalRoot}${relativeSubpath}`
     : `${canonicalRoot}/${relativeSubpath}`;
+};
+
+export const matchPathAgainstAllowedRoots = (
+  rawCandidate: string,
+  context: McpSanitizerRootContext,
+) => {
+  const effectiveRoots = getEffectiveAllowedRoots(context);
+  const mode = buildPathMode(context, effectiveRoots);
+  const outcome = matchCandidateAgainstRoots(rawCandidate, effectiveRoots, context, mode);
+  if (outcome.match === undefined) {
+    return { match: undefined, escaped: outcome.escaped };
+  }
+  const m = outcome.match;
+  return {
+    match: {
+      canonicalRoot: m.canonicalRoot,
+      relativeSubpath: m.relativeSubpath,
+      canonicalPath: combineCanonicalRootAndSubpath(
+        m.canonicalRoot,
+        m.relativeSubpath,
+        m.isWindowsRoot,
+      ),
+      viaAlias: m.viaAlias,
+      isWindowsRoot: m.isWindowsRoot,
+    },
+    escaped: false,
+  };
 };
 
 const sanitizePathArray = (
@@ -1247,10 +1294,18 @@ export const sanitizeToolArguments = <T = unknown>(
       }
     }
   } else if (toolName === "ec_build_hint") {
-    if (typeof next.path === "string" && next.path.trim().length > 0) {
-      const rawPath = next.path;
+    const hasExplicitPath = typeof next.path === "string" && next.path.trim().length > 0;
+    const isReleaseById =
+      next.action === "release" &&
+      typeof next.reservationId === "string" &&
+      next.reservationId.trim().length > 0;
+    let explicitPathMatchedAllowedRoot = false;
+
+    if (hasExplicitPath) {
+      const rawPath = next.path as string;
       const outcome = matchCandidateAgainstRoots(rawPath, effectiveRoots, context, mode);
       if (outcome.match !== undefined) {
+        explicitPathMatchedAllowedRoot = true;
         const m = outcome.match;
         const rewritten = combineCanonicalRootAndSubpath(
           m.canonicalRoot,
@@ -1276,11 +1331,117 @@ export const sanitizeToolArguments = <T = unknown>(
         }
       }
     }
+
     if (Array.isArray(next.files)) {
-      const filesRes = sanitizePathArray(next.files, undefined, false, coercions);
-      if (filesRes.changed) {
-        ensureCopy();
-        next.files = filesRes.value;
+      const rawFiles: ReadonlyArray<unknown> = next.files;
+      let inferredFromFiles = false;
+      if (!hasExplicitPath && !isReleaseById && rawFiles.length > 0 && effectiveRoots.length > 0) {
+        let inferredRoot: string | undefined;
+        let allMatchedSameRoot = true;
+        let anyAlias = false;
+        let anyPathNormalized = false;
+        let anyCasingCanonicalized = false;
+        const rewrittenFiles: unknown[] = [];
+
+        for (const item of rawFiles) {
+          if (typeof item !== "string" || !isAbsoluteBuildHintInput(item)) {
+            allMatchedSameRoot = false;
+            break;
+          }
+          const outcome = matchCandidateAgainstRoots(item, effectiveRoots, context, mode);
+          if (outcome.match === undefined || outcome.escaped) {
+            allMatchedSameRoot = false;
+            break;
+          }
+          const m = outcome.match;
+          if (inferredRoot === undefined) {
+            inferredRoot = m.canonicalRoot;
+          } else if (inferredRoot !== m.canonicalRoot) {
+            allMatchedSameRoot = false;
+            break;
+          }
+          const rewritten = combineCanonicalRootAndSubpath(
+            m.canonicalRoot,
+            m.relativeSubpath,
+            m.isWindowsRoot,
+          );
+          rewrittenFiles.push(rewritten);
+          if (m.viaAlias) {
+            anyAlias = true;
+          } else if (rewritten !== item) {
+            const sanitizedRaw = sanitizeHostPath(item, mode).value;
+            if (sanitizedRaw !== item) anyPathNormalized = true;
+            if (sanitizedRaw !== rewritten) anyCasingCanonicalized = true;
+          }
+        }
+
+        if (allMatchedSameRoot && inferredRoot !== undefined) {
+          inferredFromFiles = true;
+          ensureCopy();
+          next.path = inferredRoot;
+          next.files = rewrittenFiles;
+          coercions.add("root_inferred_from_abs_path");
+          if (anyAlias) coercions.add("root_alias_canonicalized");
+          if (anyPathNormalized) coercions.add("path_normalized");
+          if (anyCasingCanonicalized) coercions.add("root_casing_canonicalized");
+        }
+      }
+
+      if (!inferredFromFiles) {
+        if (explicitPathMatchedAllowedRoot) {
+          let filesChanged = false;
+          const rewrittenFiles = rawFiles.map((item) => {
+            if (typeof item !== "string") return item;
+            const unquoted = stripOuterQuotesAndTrim(item);
+            if (isAbsoluteBuildHintInput(unquoted)) {
+              const outcome = matchCandidateAgainstRoots(item, effectiveRoots, context, mode);
+              if (outcome.match !== undefined && !outcome.escaped) {
+                const m = outcome.match;
+                const rewritten = combineCanonicalRootAndSubpath(
+                  m.canonicalRoot,
+                  m.relativeSubpath,
+                  m.isWindowsRoot,
+                );
+                if (rewritten !== item) {
+                  filesChanged = true;
+                  if (m.viaAlias) {
+                    coercions.add("root_alias_canonicalized");
+                  } else {
+                    const sanitizedRaw = sanitizeHostPath(item, mode).value;
+                    if (sanitizedRaw !== item) coercions.add("path_normalized");
+                    if (sanitizedRaw !== rewritten) coercions.add("root_casing_canonicalized");
+                  }
+                }
+                return rewritten;
+              }
+              if (!outcome.escaped && isExplicitWindowsShape(unquoted)) {
+                const sanitized = sanitizeWinPath(item);
+                if (sanitized !== item) {
+                  filesChanged = true;
+                  coercions.add("path_normalized");
+                }
+                return sanitized;
+              }
+              return item;
+            }
+            const cleaned = sanitizeRelativePath(item);
+            if (cleaned !== item) {
+              filesChanged = true;
+              coercions.add("path_normalized");
+            }
+            return cleaned;
+          });
+          if (filesChanged) {
+            ensureCopy();
+            next.files = rewrittenFiles;
+          }
+        } else {
+          const filesRes = sanitizePathArray(rawFiles, undefined, false, coercions);
+          if (filesRes.changed) {
+            ensureCopy();
+            next.files = filesRes.value;
+          }
+        }
       }
     }
   }

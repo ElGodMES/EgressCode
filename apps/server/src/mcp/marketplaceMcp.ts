@@ -1,24 +1,292 @@
-import { marketplaceStdioServers } from "@egresscode/shared/mcpMarketplace";
+import {
+  type McpServerDiscoveryItem,
+  type McpServersDiscoveryResult,
+  type ServerSettings,
+  type SettingsSecretValue,
+} from "@egresscode/contracts";
 import * as MarketplaceMcp from "@egresscode/provider-core/server/MarketplaceMcp";
+import * as SecretResolver from "@egresscode/secret-provider-core/server/SecretResolver";
+import * as HostProcess from "@egresscode/shared/HostProcess";
+import {
+  MCP_MARKETPLACE_SERVERS,
+  marketplaceStdioServers,
+  normalizeEnabledMcpMarketplaceIds,
+  type McpMarketplaceResolvedCredentials,
+} from "@egresscode/shared/mcpMarketplace";
+import { isCommandAvailable, mergePathEntries, setWindowsPath } from "@egresscode/shared/shell";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 
-import * as ServerSettings from "../serverSettings.ts";
+import * as ServerSettingsModule from "../serverSettings.ts";
+import { SECRET_REDACTED } from "../settingsSecrets.ts";
 
-export const layer = Layer.effect(
-  MarketplaceMcp.MarketplaceMcp,
-  Effect.gen(function* () {
-    const settings = yield* ServerSettings.ServerSettingsService;
-    return MarketplaceMcp.MarketplaceMcp.of({
-      servers: Effect.fn("MarketplaceMcp.MarketplaceMcp.servers")(function* (input) {
-        const value = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
-        if (value === null) return [];
-        return marketplaceStdioServers({
-          enabledIds: value.enabledMcpMarketplaceIds,
-          cwd: input.cwd,
-          env: input.env,
-        });
-      }),
-    });
-  }),
+export const NPX_INSTALL_HINT =
+  "Install Node.js (which includes npx) and ensure npx is on the server PATH.";
+
+const UNRESOLVED_SECRET_DETAIL = "Saved secret reference could not be resolved.";
+
+interface ResolvedCredential {
+  readonly value: string | undefined;
+  readonly source: McpServerDiscoveryItem["credentialSource"];
+  readonly envVarName?: string;
+  readonly detail?: string;
+}
+
+export class McpServersDiscovery extends Context.Service<
+  McpServersDiscovery,
+  {
+    readonly discover: Effect.Effect<McpServersDiscoveryResult>;
+  }
+>()("ec/mcp/marketplaceMcp/McpServersDiscovery") {}
+
+function readEnvMatch(
+  env: NodeJS.ProcessEnv,
+  names: readonly string[],
+  platform: NodeJS.Platform,
+): { readonly name: string; readonly value: string } | undefined {
+  for (const name of names) {
+    const direct = env[name]?.trim();
+    if (direct) return { name, value: direct };
+    if (platform !== "win32") continue;
+    const lower = name.toLowerCase();
+    for (const [key, value] of Object.entries(env)) {
+      if (key.toLowerCase() !== lower) continue;
+      const trimmed = value?.trim();
+      if (trimmed) return { name, value: trimmed };
+    }
+  }
+  return undefined;
+}
+
+const resolveMarketplaceEnv = Effect.fn("MarketplaceMcp.resolveMarketplaceEnv")(function* (
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): Effect.fn.Return<
+  { readonly env: NodeJS.ProcessEnv; readonly npxAvailable: boolean },
+  never,
+  FileSystem.FileSystem | Path.Path
+> {
+  if (yield* isCommandAvailable("npx", { env })) {
+    return { env, npxAvailable: true };
+  }
+
+  const path = yield* Path.Path;
+  const execPath = yield* HostProcess.ExecutablePath;
+  const extraEntries: string[] = [];
+  const execDir = execPath.trim().length > 0 ? path.dirname(execPath) : "";
+  if (execDir.length > 0) {
+    extraEntries.push(execDir);
+  }
+  if (platform === "win32") {
+    const programFiles = readEnvMatch(env, ["ProgramFiles", "PROGRAMFILES"], platform)?.value;
+    if (programFiles !== undefined) {
+      extraEntries.push(path.join(programFiles, "nodejs"));
+    }
+    const appData = readEnvMatch(env, ["APPDATA"], platform)?.value;
+    if (appData !== undefined) {
+      extraEntries.push(path.join(appData, "npm"));
+    }
+  }
+  if (extraEntries.length === 0) {
+    return { env, npxAvailable: false };
+  }
+
+  const delimiter = platform === "win32" ? ";" : ":";
+  const existingPath = readEnvMatch(env, ["PATH"], platform)?.value;
+  const mergedPath = mergePathEntries(existingPath, extraEntries.join(delimiter), platform);
+  if (mergedPath === undefined || mergedPath === existingPath) {
+    return { env, npxAvailable: false };
+  }
+
+  const augmentedEnv: NodeJS.ProcessEnv = { ...env };
+  if (platform === "win32") {
+    setWindowsPath(augmentedEnv, mergedPath);
+  } else {
+    augmentedEnv.PATH = mergedPath;
+  }
+
+  return (yield* isCommandAvailable("npx", { env: augmentedEnv }))
+    ? { env: augmentedEnv, npxAvailable: true }
+    : { env, npxAvailable: false };
+});
+
+const resolveSavedSecretValue = Effect.fn("MarketplaceMcp.resolveSavedSecretValue")(function* (
+  value: SettingsSecretValue | undefined,
+  capturedResolver: Option.Option<SecretResolver.SecretResolver["Service"]>,
+): Effect.fn.Return<
+  | { readonly status: "absent" }
+  | { readonly status: "resolved"; readonly value: string }
+  | { readonly status: "unresolved" }
+> {
+  if (value === undefined) return { status: "absent" };
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || trimmed === SECRET_REDACTED) return { status: "absent" };
+    return { status: "resolved", value: trimmed };
+  }
+  const currentResolver = yield* Effect.serviceOption(SecretResolver.SecretResolver);
+  const resolver = Option.orElse(capturedResolver, () => currentResolver);
+  if (Option.isNone(resolver)) return { status: "unresolved" };
+  const resolved = yield* resolver.value
+    .read([value])
+    .pipe(Effect.orElseSucceed((): ReadonlyArray<string | undefined> => [undefined]));
+  const trimmed = resolved[0]?.trim();
+  if (!trimmed) return { status: "unresolved" };
+  return { status: "resolved", value: trimmed };
+});
+
+const resolvePostgresCredential = Effect.fn("MarketplaceMcp.resolvePostgresCredential")(
+  function* (input: {
+    readonly settings: ServerSettings | null;
+    readonly env: NodeJS.ProcessEnv;
+    readonly platform: NodeJS.Platform;
+    readonly capturedResolver: Option.Option<SecretResolver.SecretResolver["Service"]>;
+  }): Effect.fn.Return<ResolvedCredential> {
+    const fromSettings = yield* resolveSavedSecretValue(
+      input.settings?.mcpMarketplaceCredentials?.postgresDatabaseUrl,
+      input.capturedResolver,
+    );
+    if (fromSettings.status === "resolved") {
+      return { value: fromSettings.value, source: "settings" };
+    }
+    if (fromSettings.status === "unresolved") {
+      return { value: undefined, source: "none", detail: UNRESOLVED_SECRET_DETAIL };
+    }
+
+    const fromEnv = readEnvMatch(input.env, ["DATABASE_URL"], input.platform);
+    if (fromEnv !== undefined) {
+      return { value: fromEnv.value, source: "environment", envVarName: fromEnv.name };
+    }
+
+    return { value: undefined, source: "none" };
+  },
+);
+
+const makeMarketplaceMcp = Effect.gen(function* () {
+  const settingsService = yield* ServerSettingsModule.ServerSettingsService;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const capturedResolver = yield* Effect.serviceOption(SecretResolver.SecretResolver);
+
+  const provideFsPath = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
+    effect.pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+
+  return MarketplaceMcp.MarketplaceMcp.of({
+    servers: Effect.fn("MarketplaceMcp.MarketplaceMcp.servers")(function* (input) {
+      const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
+      if (settings === null) return [];
+      const enabledIds = normalizeEnabledMcpMarketplaceIds(settings.enabledMcpMarketplaceIds);
+      if (enabledIds.length === 0) return [];
+
+      const platform = yield* HostProcess.Platform;
+      const { env: effectiveEnv, npxAvailable } = yield* provideFsPath(
+        resolveMarketplaceEnv(input.env, platform),
+      );
+      if (!npxAvailable) return [];
+
+      const needsPostgres = enabledIds.includes("postgres");
+      const postgres = needsPostgres
+        ? yield* resolvePostgresCredential({
+            settings,
+            env: effectiveEnv,
+            platform,
+            capturedResolver,
+          })
+        : undefined;
+
+      const credentials: McpMarketplaceResolvedCredentials =
+        postgres?.value !== undefined ? { postgresDatabaseUrl: postgres.value } : {};
+      const resolvedEnabledIds = enabledIds.filter((id) => {
+        if (id === "postgres") return postgres?.value !== undefined;
+        return true;
+      });
+
+      return marketplaceStdioServers({
+        enabledIds: resolvedEnabledIds,
+        cwd: input.cwd,
+        env: effectiveEnv,
+        platform,
+        npxAvailable,
+        credentials,
+      });
+    }),
+  });
+});
+
+const makeMcpServersDiscovery = Effect.gen(function* () {
+  const settingsService = yield* ServerSettingsModule.ServerSettingsService;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const capturedResolver = yield* Effect.serviceOption(SecretResolver.SecretResolver);
+
+  const provideFsPath = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
+    effect.pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+
+  return McpServersDiscovery.of({
+    discover: Effect.gen(function* () {
+      const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
+      const platform = yield* HostProcess.Platform;
+      const env = yield* HostProcess.Environment;
+      const { env: effectiveEnv, npxAvailable } = yield* provideFsPath(
+        resolveMarketplaceEnv(env, platform),
+      );
+
+      const postgres = yield* resolvePostgresCredential({
+        settings,
+        env: effectiveEnv,
+        platform,
+        capturedResolver,
+      });
+
+      const servers: McpServerDiscoveryItem[] = MCP_MARKETPLACE_SERVERS.map((server) => {
+        if (server.id === "postgres") {
+          const detail = !npxAvailable
+            ? undefined
+            : postgres.source === "environment"
+              ? postgres.envVarName
+              : postgres.detail;
+          return {
+            id: server.id,
+            runtimeAvailable: npxAvailable,
+            configStatus: !npxAvailable
+              ? "unavailable"
+              : postgres.value !== undefined
+                ? "ready"
+                : "not_configured",
+            credentialSource: postgres.source,
+            ...(detail !== undefined ? { detail } : {}),
+          };
+        }
+        return {
+          id: server.id,
+          runtimeAvailable: npxAvailable,
+          configStatus: npxAvailable ? "ready" : "unavailable",
+          credentialSource: "none",
+        };
+      });
+
+      return {
+        npxAvailable,
+        installHint: NPX_INSTALL_HINT,
+        servers,
+      } satisfies McpServersDiscoveryResult;
+    }),
+  });
+});
+
+export const discoveryLayer = Layer.effect(McpServersDiscovery, makeMcpServersDiscovery);
+
+export const layer = Layer.merge(
+  Layer.effect(MarketplaceMcp.MarketplaceMcp, makeMarketplaceMcp),
+  discoveryLayer,
 );

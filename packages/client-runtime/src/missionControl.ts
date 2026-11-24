@@ -679,11 +679,9 @@ export function deriveScratchpadEpistemicBadge(
   const display = SCRATCHPAD_KIND_DISPLAY[metadata.kind];
   const expiresAtMs =
     metadata.expiresAt !== undefined ? Date.parse(metadata.expiresAt) : Number.NaN;
-  const expired =
-    nowMs !== undefined && Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs;
+  const expired = nowMs !== undefined && Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs;
   const stale = metadata.stale === true || expired;
-  const staleReason =
-    metadata.staleReason ?? (expired ? "Entry expired" : null);
+  const staleReason = metadata.staleReason ?? (expired ? "Entry expired" : null);
   return {
     kind: metadata.kind,
     label: display.label,
@@ -860,7 +858,8 @@ export function filterScratchpadEntries(
     }
     if (query.length === 0) return true;
     const tagText = entry.metadata?.tags?.join(" ") ?? "";
-    const haystack = `${entry.text}\n${entry.heading ?? ""}\n${entry.author ?? ""}\n${entry.staleReason ?? ""}\n${entry.root ?? ""}\n${tagText}`.toLowerCase();
+    const haystack =
+      `${entry.text}\n${entry.heading ?? ""}\n${entry.author ?? ""}\n${entry.staleReason ?? ""}\n${entry.root ?? ""}\n${tagText}`.toLowerCase();
     return haystack.includes(query);
   });
 }
@@ -1145,7 +1144,8 @@ export interface ExecutionModeTransitionViewModel {
   readonly turnId: string | null;
 }
 
-const INTRODUCED_ROLE_REASON_REGEX = /^(?:role|introduce|introduce_role|add_role):(?<role>[a-z-]+)$/iu;
+const INTRODUCED_ROLE_REASON_REGEX =
+  /^(?:role|introduce|introduce_role|add_role):(?<role>[a-z-]+)$/iu;
 
 function extractIntroducedRoles(
   transition: ExecutionModeTransitionInput,
@@ -1310,8 +1310,7 @@ export function deriveExecutionTelemetryViewModel(
   const totalTokens = Math.max(attributedTokens, rawTotalTokens);
   const overheadRatio =
     attributedTokens > 0 ? Math.min(1, data.coordinationOverheadTokens / attributedTokens) : 0;
-  const directRatio =
-    attributedTokens > 0 ? Math.min(1, data.directTokens / attributedTokens) : 0;
+  const directRatio = attributedTokens > 0 ? Math.min(1, data.directTokens / attributedTokens) : 0;
   const overheadPercent = roundOneDecimal(overheadRatio * 100);
   const directPercent = attributedTokens > 0 ? roundOneDecimal(100 - overheadPercent) : 0;
 

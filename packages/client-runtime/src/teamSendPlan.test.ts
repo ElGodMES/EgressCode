@@ -184,7 +184,9 @@ describe("teamSendPlan core team planning", () => {
       enabled: true,
       isAvailable: true,
       status: "ready",
-      models: [{ slug: "custom-acp-model", name: "ACP Model", isCustom: false, capabilities: null }],
+      models: [
+        { slug: "custom-acp-model", name: "ACP Model", isCustom: false, capabilities: null },
+      ],
     };
     const acpLead = createModelSelection(acpId, "custom-acp-model", [
       { id: "customFlag", value: "on" },
@@ -282,8 +284,9 @@ describe("teamSendPlan core team planning", () => {
   });
 
   it("keeps per-route TeamSendOverride state isolated across routes", () => {
-    let overrides: Readonly<Record<string, { readonly sendToTeam: boolean; readonly sendWithoutTeam: boolean }>> =
-      {};
+    let overrides: Readonly<
+      Record<string, { readonly sendToTeam: boolean; readonly sendWithoutTeam: boolean }>
+    > = {};
     overrides = applyTeamSendOverridePatch(overrides, "thread-a", { sendToTeam: true });
 
     expect(readTeamSendOverride(overrides, "thread-a")).toEqual({
@@ -400,7 +403,12 @@ describe("resolveAdaptiveExecutionSendPlan", () => {
       minParallel: 6,
       maxParallel: 16,
     },
-    { mode: "custom", expectedIdleCompaction: "beforeCacheExpires", minParallel: 3, maxParallel: 3 },
+    {
+      mode: "custom",
+      expectedIdleCompaction: "beforeCacheExpires",
+      minParallel: 3,
+      maxParallel: 3,
+    },
   ];
 
   it.each(usageSaverCases)(
@@ -470,7 +478,11 @@ describe("resolveAdaptiveExecutionSendPlan", () => {
     const manualAugmented = resolveAdaptiveExecutionSendPlan({
       adaptiveSettings: {
         executionMode: "manual",
-        capabilities: { scratchpadPolicy: "enabled", checklistPolicy: "disabled", teamPolicy: "disabled" },
+        capabilities: {
+          scratchpadPolicy: "enabled",
+          checklistPolicy: "disabled",
+          teamPolicy: "disabled",
+        },
       },
       messageText: "Track findings",
       isExistingTeam: false,
@@ -527,7 +539,10 @@ describe("resolveAdaptiveExecutionSendPlan", () => {
 
   it("merges route overrides cleanly and honors explicit idleCompaction off", () => {
     const merged = resolveEffectiveAdaptiveExecutionSettings(
-      { executionMode: "auto", orchestrationPolicy: { maxParallelAgents: 6, reservationConflictMode: "enforce" } },
+      {
+        executionMode: "auto",
+        orchestrationPolicy: { maxParallelAgents: 6, reservationConflictMode: "enforce" },
+      },
       { executionMode: "hybrid", capabilities: { scratchpadPolicy: "enabled" } },
     );
     expect(merged.executionMode).toBe("hybrid");

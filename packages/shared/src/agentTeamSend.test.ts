@@ -144,6 +144,9 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(leadPrompt).toContain(
       "On transient MCP disconnect from `delegate_task`, immediately retry once with the exact same `clientRequestId`.",
     );
+    expect(leadPrompt).toContain(
+      "Call `ec_build_hint` per root (`path` + read/written `files`) before build/release",
+    );
     const executionLoop = leadPrompt.split("12. Execution loop:")[1];
     expect(executionLoop).toContain('Use the returned `summary` after `mode: "wait"`');
     expect(executionLoop).toContain('For `mode: "async"` wakeups, call `task_status` only');

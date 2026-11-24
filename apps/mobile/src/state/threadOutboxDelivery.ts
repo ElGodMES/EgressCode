@@ -1128,10 +1128,7 @@ export function createThreadOutboxDelivery(): {
       );
       return yield* restoreQueuedMessage(persistedMessage, `${title}. ${detail}`);
     }
-    if (
-      queuedMessage.compactBeforeSend === true &&
-      dispatchPlan.turnIdleCompaction !== undefined
-    ) {
+    if (queuedMessage.compactBeforeSend === true && dispatchPlan.turnIdleCompaction !== undefined) {
       if (!hasAccess()) return;
       // Queued, since steering a running turn with a compaction is rejected.
       const compactionResult = yield* deliveryCommand(threadEnvironment.startTurn, {

@@ -268,7 +268,9 @@ describe("MissionControlChecklistDag", () => {
 
     // Hierarchy depth & rollup (2 completed out of 4 children)
     expect(html).toContain('data-checklist-item-id="root-task" data-depth="0"');
-    expect(html).toContain('data-checklist-item-id="child-verified" data-depth="1" data-parent-id="root-task"');
+    expect(html).toContain(
+      'data-checklist-item-id="child-verified" data-depth="1" data-parent-id="root-task"',
+    );
     expect(html).toContain("2/4");
     expect(html).toContain("1 failed");
 

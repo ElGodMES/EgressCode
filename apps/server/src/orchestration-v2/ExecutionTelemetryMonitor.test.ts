@@ -202,7 +202,11 @@ describe("ExecutionTelemetryMonitor", () => {
           bytes: 1_536,
           overheadTokens: 180,
         });
-        yield* monitor.recordMcpToolCall({ scopeKey, agentId: "agent:coder", toolName: "ec_ws_read" });
+        yield* monitor.recordMcpToolCall({
+          scopeKey,
+          agentId: "agent:coder",
+          toolName: "ec_ws_read",
+        });
         yield* monitor.recordMcpToolCall({
           scopeKey,
           agentId: "agent:coder",
@@ -244,10 +248,29 @@ describe("ExecutionTelemetryMonitor", () => {
           sliceKey: "L1-80",
         });
 
-        yield* monitor.recordVerification({ scopeKey, agentId: "agent:reviewer", passed: false, kind: "test" });
-        yield* monitor.recordRecovery({ scopeKey, agentId: "agent:coder", reason: "fix failing assertion" });
-        yield* monitor.recordVerification({ scopeKey, agentId: "agent:reviewer", passed: true, kind: "test" });
-        yield* monitor.recordVerification({ scopeKey, agentId: "agent:reviewer", passed: true, kind: "lint" });
+        yield* monitor.recordVerification({
+          scopeKey,
+          agentId: "agent:reviewer",
+          passed: false,
+          kind: "test",
+        });
+        yield* monitor.recordRecovery({
+          scopeKey,
+          agentId: "agent:coder",
+          reason: "fix failing assertion",
+        });
+        yield* monitor.recordVerification({
+          scopeKey,
+          agentId: "agent:reviewer",
+          passed: true,
+          kind: "test",
+        });
+        yield* monitor.recordVerification({
+          scopeKey,
+          agentId: "agent:reviewer",
+          passed: true,
+          kind: "lint",
+        });
 
         const snapshot = yield* monitor.getSnapshot(scopeKey);
         assert.strictEqual(snapshot.contextInjectionBytes, 4_096);
@@ -268,37 +291,39 @@ describe("ExecutionTelemetryMonitor", () => {
       }),
   );
 
-  it.effect("advances scope duration deterministically with TestClock and locks on finishScope", () =>
-    Effect.gen(function* () {
-      const monitor = yield* ExecutionTelemetryMonitor;
-      const scopeKey = "thread:clock:duration";
-      const customUsageSaver: UsageSaverSettings = {
-        mode: "custom",
-        customBudget: { maxDurationMs: 60_000 },
-        preserveVerificationQuality: true,
-      };
+  it.effect(
+    "advances scope duration deterministically with TestClock and locks on finishScope",
+    () =>
+      Effect.gen(function* () {
+        const monitor = yield* ExecutionTelemetryMonitor;
+        const scopeKey = "thread:clock:duration";
+        const customUsageSaver: UsageSaverSettings = {
+          mode: "custom",
+          customBudget: { maxDurationMs: 60_000 },
+          preserveVerificationQuality: true,
+        };
 
-      yield* monitor.startScope(scopeKey, { mode: "augmented", usageSaver: customUsageSaver });
-      yield* TestClock.adjust(Duration.seconds(50));
+        yield* monitor.startScope(scopeKey, { mode: "augmented", usageSaver: customUsageSaver });
+        yield* TestClock.adjust(Duration.seconds(50));
 
-      const warnEval = yield* monitor.evaluateBudget({ scopeKey });
-      assert.strictEqual(warnEval.status, "warning");
-      assert.deepStrictEqual(warnEval.warningDimensions, ["durationMs"]);
-      assert.isTrue(warnEval.shouldWarn);
-      assert.isFalse(warnEval.shouldBlockAction);
+        const warnEval = yield* monitor.evaluateBudget({ scopeKey });
+        assert.strictEqual(warnEval.status, "warning");
+        assert.deepStrictEqual(warnEval.warningDimensions, ["durationMs"]);
+        assert.isTrue(warnEval.shouldWarn);
+        assert.isFalse(warnEval.shouldBlockAction);
 
-      yield* TestClock.adjust(Duration.seconds(15));
-      const exceededEval = yield* monitor.evaluateBudget({ scopeKey });
-      assert.strictEqual(exceededEval.status, "exceeded");
-      assert.deepStrictEqual(exceededEval.exceededDimensions, ["durationMs"]);
-      assert.isTrue(exceededEval.shouldBlockAction);
+        yield* TestClock.adjust(Duration.seconds(15));
+        const exceededEval = yield* monitor.evaluateBudget({ scopeKey });
+        assert.strictEqual(exceededEval.status, "exceeded");
+        assert.deepStrictEqual(exceededEval.exceededDimensions, ["durationMs"]);
+        assert.isTrue(exceededEval.shouldBlockAction);
 
-      const finalSnapshot = yield* monitor.finishScope(scopeKey);
-      assert.strictEqual(finalSnapshot.durationMs, 65_000);
+        const finalSnapshot = yield* monitor.finishScope(scopeKey);
+        assert.strictEqual(finalSnapshot.durationMs, 65_000);
 
-      yield* TestClock.adjust(Duration.seconds(30));
-      assert.strictEqual((yield* monitor.getSnapshot(scopeKey)).durationMs, 65_000);
-    }).pipe(Effect.provide(ExecutionTelemetryMonitorLive)),
+        yield* TestClock.adjust(Duration.seconds(30));
+        assert.strictEqual((yield* monitor.getSnapshot(scopeKey)).durationMs, 65_000);
+      }).pipe(Effect.provide(ExecutionTelemetryMonitorLive)),
   );
 
   it.effect("ExecutionTelemetryMonitorNoop returns empty snapshots without mutating state", () =>
@@ -399,12 +424,8 @@ describe("Usage Saver budget evaluation & preserveVerificationQuality invariant"
       "costUsd",
     ]);
     assert.isAbove(regularEval.overheadRatio, 0.35);
-    assert.isTrue(
-      regularEval.recommendations.some((rec) => rec.includes("Coordination overhead")),
-    );
-    assert.isTrue(
-      regularEval.recommendations.some((rec) => rec.includes("repeated file reads")),
-    );
+    assert.isTrue(regularEval.recommendations.some((rec) => rec.includes("Coordination overhead")));
+    assert.isTrue(regularEval.recommendations.some((rec) => rec.includes("repeated file reads")));
 
     // Required verification steps are NEVER blocked or throttled when preserveVerificationQuality is true.
     const verificationEval = evaluateExecutionBudgetStatus({
@@ -714,9 +735,9 @@ describe("RunMetrics adaptive telemetry forwarding", () => {
     () =>
       Effect.gen(function* () {
         const monitor = yield* makeExecutionTelemetryMonitor();
-        const forwardedRef = yield* Ref.make<Array<{ readonly scopeKey: string; readonly mode?: string }>>(
-          [],
-        );
+        const forwardedRef = yield* Ref.make<
+          Array<{ readonly scopeKey: string; readonly mode?: string }>
+        >([]);
         const threadId = ThreadId.make("thread:adaptive:metrics");
         const scopeKey = "team:adaptive:metrics";
         const provider = ProviderInstanceId.make("p-adaptive-1");

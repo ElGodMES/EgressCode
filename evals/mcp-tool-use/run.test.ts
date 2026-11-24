@@ -680,6 +680,12 @@ it("rebuilds the template from this checkout and sends a child EC's task prompt"
   const generalPrompt = taskPrompt({ task: "Survey the repo", role: "general" });
   assert.include(generalPrompt, STANDING_CHILD_PREAMBLE);
   assert.notInclude(generalPrompt, "Act as the");
+
+  for (const role of ["review", "reviewer"] as const) {
+    const reviewerPrompt = taskPrompt({ task: "Review changes", role: role as "review" });
+    assert.include(reviewerPrompt, '- `ec_scratchpad` ("read" only).');
+    assert.notInclude(reviewerPrompt, '`ec_scratchpad` ("read"/"append")');
+  }
 });
 
 it("lists link tools only while a case turns the beta on, and sends chips as EC projects them", () => {

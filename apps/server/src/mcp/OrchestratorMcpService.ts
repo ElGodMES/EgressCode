@@ -1785,6 +1785,242 @@ function threadDetail(
   };
 }
 
+type CompactTelemetryUsage = NonNullable<OrchestratorMcpDelegateTaskResult["usage"]>;
+
+type TelemetryProviderTurn = OrchestrationV2ThreadProjection["providerTurns"][number];
+
+function providerTurnUsage(
+  turn: Pick<TelemetryProviderTurn, "tokenUsage" | "turnTokenUsage">,
+): CompactTelemetryUsage | null {
+  const billed = turn.turnTokenUsage;
+  if (
+    billed !== undefined &&
+    billed.usageStatus !== "unavailable" &&
+    (billed.inputTokens !== undefined ||
+      billed.cachedInputTokens !== undefined ||
+      billed.outputTokens !== undefined ||
+      billed.reasoningTokens !== undefined)
+  ) {
+    return {
+      inputTokens: billed.inputTokens ?? 0,
+      cachedInputTokens: billed.cachedInputTokens ?? 0,
+      outputTokens: billed.outputTokens ?? 0,
+      reasoningTokens: billed.reasoningTokens ?? 0,
+    };
+  }
+  const live = turn.tokenUsage;
+  if (
+    live !== undefined &&
+    (live.inputTokens !== undefined ||
+      live.cachedInputTokens !== undefined ||
+      live.outputTokens !== undefined ||
+      live.reasoningOutputTokens !== undefined)
+  ) {
+    return {
+      inputTokens: live.inputTokens ?? 0,
+      cachedInputTokens: live.cachedInputTokens ?? 0,
+      outputTokens: live.outputTokens ?? 0,
+      reasoningTokens: live.reasoningOutputTokens ?? 0,
+    };
+  }
+  return null;
+}
+
+function toEpochMillisOrNull(value: DateTime.Utc | null | undefined): number | null {
+  return DateTime.isDateTime(value) ? DateTime.toEpochMillis(value) : null;
+}
+
+function providerTurnsForRuns(
+  providerTurns: ReadonlyArray<TelemetryProviderTurn> | undefined,
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "activeAttemptId" | "rootNodeId">>,
+): ReadonlyArray<TelemetryProviderTurn> {
+  if (providerTurns === undefined || providerTurns.length === 0 || runs.length === 0) return [];
+  const attemptIds = new Set<string>();
+  const rootNodeIds = new Set<string>();
+  for (const run of runs) {
+    if (run.activeAttemptId != null) attemptIds.add(run.activeAttemptId);
+    if (run.rootNodeId != null) rootNodeIds.add(run.rootNodeId);
+  }
+  if (attemptIds.size === 0 && rootNodeIds.size === 0) return [];
+  const matched: Array<TelemetryProviderTurn> = [];
+  const seen = new Set<unknown>();
+  for (const turn of providerTurns) {
+    const belongs =
+      (turn.runAttemptId != null && attemptIds.has(turn.runAttemptId)) ||
+      (turn.nodeId != null && rootNodeIds.has(turn.nodeId));
+    if (!belongs) continue;
+    const key = turn.id ?? turn;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    matched.push(turn);
+  }
+  return matched;
+}
+
+function sumTelemetryUsage(
+  turns: ReadonlyArray<Pick<TelemetryProviderTurn, "tokenUsage" | "turnTokenUsage">>,
+): CompactTelemetryUsage | null {
+  let total: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    reasoningTokens: number;
+  } | null = null;
+  for (const turn of turns) {
+    const usage = providerTurnUsage(turn);
+    if (usage === null) continue;
+    if (total === null) {
+      total = {
+        inputTokens: usage.inputTokens,
+        cachedInputTokens: usage.cachedInputTokens,
+        outputTokens: usage.outputTokens,
+        reasoningTokens: usage.reasoningTokens,
+      };
+    } else {
+      total.inputTokens += usage.inputTokens;
+      total.cachedInputTokens += usage.cachedInputTokens;
+      total.outputTokens += usage.outputTokens;
+      total.reasoningTokens += usage.reasoningTokens;
+    }
+  }
+  return total;
+}
+
+function runDurationMs(
+  run: Pick<OrchestrationV2Run, "status" | "startedAt" | "completedAt">,
+  nowMs: number,
+): number | null {
+  const startMs = toEpochMillisOrNull(run.startedAt);
+  if (startMs === null) return null;
+  const completedMs = toEpochMillisOrNull(run.completedAt);
+  const endMs =
+    completedMs !== null
+      ? completedMs
+      : ThreadManagementService.isTerminalRunStatus(run.status)
+        ? null
+        : nowMs;
+  if (endMs === null) return null;
+  return Math.max(0, Math.round(endMs - startMs));
+}
+
+function computeRunsTelemetry(
+  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  nowMs: number,
+  options?: {
+    readonly isTerminal?: boolean;
+    readonly terminalCompletedAt?: DateTime.Utc | null;
+  },
+): {
+  readonly durationMs: number | null;
+  readonly activeDurationMs: number | null;
+  readonly usage: CompactTelemetryUsage | null;
+} {
+  let minStartMs: number | null = null;
+  let maxCompletedMs: number | null = null;
+  let hasActiveRun = false;
+  const intervals: Array<{ readonly start: number; readonly end: number }> = [];
+
+  for (const run of runs) {
+    const isActive = !ThreadManagementService.isTerminalRunStatus(run.status);
+    const startMs = toEpochMillisOrNull(run.startedAt);
+    if (isActive && startMs !== null) {
+      hasActiveRun = true;
+    }
+    if (startMs === null) continue;
+    if (minStartMs === null || startMs < minStartMs) minStartMs = startMs;
+    const completedMs = toEpochMillisOrNull(run.completedAt);
+    const endMs = completedMs !== null ? completedMs : isActive ? nowMs : null;
+    if (endMs !== null) {
+      if (completedMs !== null && (maxCompletedMs === null || endMs > maxCompletedMs)) {
+        maxCompletedMs = endMs;
+      }
+      intervals.push({ start: startMs, end: Math.max(startMs, endMs) });
+    }
+  }
+
+  let activeDurationMs: number | null = null;
+  if (intervals.length > 0) {
+    intervals.sort((a, b) => a.start - b.start || a.end - b.end);
+    let totalActive = 0;
+    let current = intervals[0]!;
+    for (let i = 1; i < intervals.length; i++) {
+      const next = intervals[i]!;
+      if (next.start <= current.end) {
+        current = { start: current.start, end: Math.max(current.end, next.end) };
+      } else {
+        totalActive += current.end - current.start;
+        current = next;
+      }
+    }
+    totalActive += current.end - current.start;
+    activeDurationMs = Math.max(0, Math.round(totalActive));
+  }
+
+  const isTerminal = options?.isTerminal ?? !hasActiveRun;
+  let wallEndMs: number | null = null;
+  if (minStartMs !== null) {
+    if (!isTerminal) {
+      wallEndMs = nowMs;
+    } else {
+      const taskCompletedMs = toEpochMillisOrNull(options?.terminalCompletedAt);
+      if (maxCompletedMs !== null && taskCompletedMs !== null) {
+        wallEndMs = Math.max(maxCompletedMs, taskCompletedMs);
+      } else {
+        wallEndMs = maxCompletedMs ?? taskCompletedMs;
+      }
+    }
+  }
+
+  const durationMs =
+    minStartMs !== null && wallEndMs !== null
+      ? Math.max(0, Math.round(wallEndMs - minStartMs))
+      : null;
+
+  return {
+    durationMs,
+    activeDurationMs,
+    usage: sumTelemetryUsage(providerTurnsForRuns(projection.providerTurns, runs)),
+  };
+}
+
+function runsForDelegatedTask(
+  child: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+  taskId: NodeId,
+  followupRuns: ReadonlyArray<OrchestrationV2Run> | undefined,
+  fallbackRuns: ReadonlyArray<OrchestrationV2Run | undefined>,
+): ReadonlyArray<OrchestrationV2Run> {
+  const extra = fallbackRuns.filter((run): run is OrchestrationV2Run => run !== undefined);
+  if (followupRuns !== undefined) {
+    const byId = new Map<RunId, OrchestrationV2Run>();
+    for (const run of followupRuns) byId.set(run.id, run);
+    for (const run of extra) byId.set(run.id, run);
+    return [...byId.values()];
+  }
+  const otherTaskIds = new Set<NodeId>();
+  for (const run of child.runs) {
+    if (run.delegatedTaskId !== undefined && run.delegatedTaskId !== taskId) {
+      otherTaskIds.add(run.delegatedTaskId);
+    }
+  }
+  const baseRuns =
+    otherTaskIds.size === 0
+      ? child.runs
+      : (() => {
+          const excludedRunIds = new Set<RunId>();
+          for (const otherTaskId of otherTaskIds) {
+            for (const run of delegatedTaskRuns(child, otherTaskId)) {
+              excludedRunIds.add(run.id);
+            }
+          }
+          return child.runs.filter((run) => !excludedRunIds.has(run.id));
+        })();
+  if (baseRuns.length > 0) return baseRuns;
+  const byId = new Map<RunId, OrchestrationV2Run>();
+  for (const run of extra) byId.set(run.id, run);
+  return [...byId.values()];
+}
+
 function runExecutedModel(
   projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
   run: Pick<OrchestrationV2Run, "activeAttemptId"> | undefined,
@@ -1797,6 +2033,7 @@ function runExecutedModel(
 function threadRun(
   projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
   run: OrchestrationV2Run,
+  nowMs: number,
 ): OrchestratorMcpThreadRun {
   return {
     runId: run.id,
@@ -1808,6 +2045,8 @@ function threadRun(
     requestedAt: DateTime.formatIso(run.requestedAt),
     startedAt: run.startedAt === null ? null : DateTime.formatIso(run.startedAt),
     completedAt: run.completedAt === null ? null : DateTime.formatIso(run.completedAt),
+    durationMs: runDurationMs(run, nowMs),
+    usage: sumTelemetryUsage(providerTurnsForRuns(projection.providerTurns, [run])),
   };
 }
 
@@ -2328,10 +2567,7 @@ const make = Effect.gen(function* () {
 
   const checkOwnedChecklistItemBeforeSettle = Effect.fn(
     "OrchestratorMcpService.checkOwnedChecklistItemBeforeSettle",
-  )(function* (
-    store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
-    taskId: NodeId,
-  ) {
+  )(function* (store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>, taskId: NodeId) {
     if (Option.isNone(store)) return undefined;
     const context = yield* store.value
       .provide(
@@ -3556,6 +3792,17 @@ const make = Effect.gen(function* () {
           taskContext,
         })
       : undefined;
+    const nowMs = yield* Clock.currentTimeMillis;
+    const telemetryRuns = runsForDelegatedTask(childControls, task.id, followupRuns, [
+      childRun,
+      taskResultRun,
+      terminalRun,
+      activeOrQueuedRecoveryRun,
+    ]);
+    const telemetry = computeRunsTelemetry(childControls, telemetryRuns, nowMs, {
+      isTerminal: isTerminalTaskStatus(status),
+      terminalCompletedAt: task.completedAt,
+    });
     const result = {
       taskId: task.id,
       childThreadId: task.childThreadId,
@@ -3608,6 +3855,9 @@ const make = Effect.gen(function* () {
         : {}),
       ...(task.tokenBudget === undefined ? {} : { tokenBudget: task.tokenBudget }),
       ...(task.tokenBudgetState === undefined ? {} : { tokenBudgetState: task.tokenBudgetState }),
+      durationMs: telemetry.durationMs,
+      activeDurationMs: telemetry.activeDurationMs,
+      usage: telemetry.usage,
     } satisfies OrchestratorMcpDelegateTaskResult;
     const response: OrchestratorMcpDelegateTaskResult =
       endsTaskWait(result) || task.completionDelivery?.state === "disposed"
@@ -3844,9 +4094,7 @@ const make = Effect.gen(function* () {
               ? [`- checklistItemId: ${taskContext.checklistItemId}`]
               : []),
             ...(receipt?.baseSha || receipt?.headSha
-              ? [
-                  `- commits: ${receipt.baseSha ?? "unknown"}..${receipt.headSha ?? "unknown"}`,
-                ]
+              ? [`- commits: ${receipt.baseSha ?? "unknown"}..${receipt.headSha ?? "unknown"}`]
               : []),
             ...(filteredReceipt.files.length > 0
               ? [
@@ -4406,6 +4654,22 @@ const make = Effect.gen(function* () {
           ),
         );
     }
+    const nowMs = yield* Clock.currentTimeMillis;
+    const remoteTelemetry = yield* Effect.suspend(() =>
+      remoteDelegation.taskTelemetry === undefined
+        ? Effect.succeed(null)
+        : remoteDelegation.taskTelemetry(task.id),
+    ).pipe(Effect.catchDefect(() => Effect.succeed(null)));
+    const taskStartedMs = toEpochMillisOrNull(task.startedAt);
+    const taskCompletedMs = toEpochMillisOrNull(task.completedAt);
+    const fallbackDurationMs =
+      status === "starting" || taskStartedMs === null
+        ? null
+        : terminal
+          ? taskCompletedMs === null
+            ? null
+            : Math.max(0, Math.round(taskCompletedMs - taskStartedMs))
+          : Math.max(0, Math.round(nowMs - taskStartedMs));
     return {
       taskId: task.id,
       childThreadId: null,
@@ -4435,6 +4699,12 @@ const make = Effect.gen(function* () {
       hasPendingQuestion: false,
       pendingApproval: null,
       waitTimedOut,
+      durationMs:
+        remoteTelemetry?.durationMs !== undefined && remoteTelemetry.durationMs !== null
+          ? remoteTelemetry.durationMs
+          : fallbackDurationMs,
+      activeDurationMs: remoteTelemetry?.activeDurationMs ?? null,
+      usage: remoteTelemetry?.usage ?? null,
     } satisfies OrchestratorMcpDelegateTaskResult;
   });
 
@@ -6079,7 +6349,8 @@ const make = Effect.gen(function* () {
             parent.thread.projectId,
           ).settings;
           const orchestrationPolicy =
-            settings.adaptiveExecution?.orchestrationPolicy ?? DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY;
+            settings.adaptiveExecution?.orchestrationPolicy ??
+            DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY;
           effectiveUsageSaver =
             resolvedProjectSettings.usageSaver ??
             settings.usageSaver ??
@@ -6090,10 +6361,9 @@ const make = Effect.gen(function* () {
             1,
             Math.min(orchestrationPolicy.maxParallelAgents, usageSaverProfile.maxParallelAgentsCap),
           );
-          const { subagents: parentSubagents } = yield* loadThreadRecords(
-            scope.thread.threadId,
-            ["subagents"],
-          );
+          const { subagents: parentSubagents } = yield* loadThreadRecords(scope.thread.threadId, [
+            "subagents",
+          ]);
           const peerAppOwnedSubagents = parentSubagents.filter(
             (candidate) =>
               candidate.origin === "app_owned" &&
@@ -6127,8 +6397,7 @@ const make = Effect.gen(function* () {
               (candidate) => candidate.id === effectiveChecklistItemId,
             );
             const itemClaimedOrUnknown =
-              currentChecklistItem === undefined ||
-              currentChecklistItem.status === "in_progress";
+              currentChecklistItem === undefined || currentChecklistItem.status === "in_progress";
             if (itemClaimedOrUnknown) {
               for (const activeCandidate of activePeerSubagents) {
                 const activeContext = yield* readDelegatedTaskContextUnlocked(activeCandidate.id);
@@ -7284,13 +7553,14 @@ const make = Effect.gen(function* () {
         { concurrency: 1 },
       );
       const messagesByThreadId = new Map(sourceMessages);
+      const nowMs = yield* Clock.currentTimeMillis;
       const thread = threadDetail(
         scope,
         target,
         runCount,
         timeline.totalItems,
         shell,
-        yield* Clock.currentTimeMillis,
+        nowMs,
         input.afterPosition === undefined &&
           input.beforePosition === undefined &&
           input.itemId === undefined,
@@ -7298,9 +7568,23 @@ const make = Effect.gen(function* () {
       const recentRuns = target.runs
         .toSorted((left, right) => right.ordinal - left.ordinal)
         .slice(0, runLimit)
-        .map((run) => threadRun(target, run));
+        .map((run) => threadRun(target, run, nowMs));
+      const { durationMs, activeDurationMs, usage } = computeRunsTelemetry(
+        target,
+        target.runs,
+        nowMs,
+      );
       const { items, start } = timelineItemsWithinBudget(
-        { thread, recentRuns, nextPosition: null, hasMore: false, earlierPosition: null },
+        {
+          thread,
+          recentRuns,
+          durationMs,
+          activeDurationMs,
+          usage,
+          nextPosition: null,
+          hasMore: false,
+          earlierPosition: null,
+        },
         timeline.items.map((row) => ({
           row,
           maxChars,
@@ -7363,6 +7647,9 @@ const make = Effect.gen(function* () {
       return {
         thread,
         recentRuns,
+        durationMs,
+        activeDurationMs,
+        usage,
         items,
         nextPosition: items.at(-1)?.position ?? null,
         hasMore: timeline.hasMore || (!newestFirst && items.length < timeline.items.length),

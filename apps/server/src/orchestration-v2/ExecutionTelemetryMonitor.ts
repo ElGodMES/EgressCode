@@ -60,7 +60,10 @@ export interface RecordProviderTurnUsageInput {
   readonly isRoot?: boolean;
   readonly attribution?: ExecutionTelemetryAttribution;
   readonly category?: ExecutionTelemetryCategory;
-  readonly turn: Pick<OrchestrationV2ProviderTurn, "id" | "tokenUsage" | "turnTokenUsage" | "model">;
+  readonly turn: Pick<
+    OrchestrationV2ProviderTurn,
+    "id" | "tokenUsage" | "turnTokenUsage" | "model"
+  >;
   readonly rates?: ModelTokenCostRates;
 }
 
@@ -257,7 +260,11 @@ function resolveModelTokenCostRates(model?: string | null): ModelTokenCostRates 
       outputPerMillionUsd: 4.0,
     };
   }
-  if (normalized.includes("gpt-5") || normalized.includes("gpt-4.1") || normalized.includes("gpt-4o")) {
+  if (
+    normalized.includes("gpt-5") ||
+    normalized.includes("gpt-4.1") ||
+    normalized.includes("gpt-4o")
+  ) {
     if (normalized.includes("mini") || normalized.includes("nano")) {
       return {
         inputPerMillionUsd: 0.4,
@@ -364,21 +371,13 @@ export function extractTelemetryTokensFromTurn(
   const live = turn.tokenUsage;
   const ledger = turn.turnTokenUsage;
 
-  const ledgerInput =
-    (ledger?.inputTokens ?? 0) + (ledger?.otherUsage?.inputTokens ?? 0);
-  const ledgerOutput =
-    (ledger?.outputTokens ?? 0) + (ledger?.otherUsage?.outputTokens ?? 0);
+  const ledgerInput = (ledger?.inputTokens ?? 0) + (ledger?.otherUsage?.inputTokens ?? 0);
+  const ledgerOutput = (ledger?.outputTokens ?? 0) + (ledger?.otherUsage?.outputTokens ?? 0);
 
   const inputTokens = Math.max(live?.inputTokens ?? 0, ledgerInput);
   const outputTokens = Math.max(live?.outputTokens ?? 0, ledgerOutput);
-  const cachedInputTokens = Math.max(
-    live?.cachedInputTokens ?? 0,
-    ledger?.cachedInputTokens ?? 0,
-  );
-  const reasoningTokens = Math.max(
-    live?.reasoningOutputTokens ?? 0,
-    ledger?.reasoningTokens ?? 0,
-  );
+  const cachedInputTokens = Math.max(live?.cachedInputTokens ?? 0, ledger?.cachedInputTokens ?? 0);
+  const reasoningTokens = Math.max(live?.reasoningOutputTokens ?? 0, ledger?.reasoningTokens ?? 0);
 
   const observedCostUsd =
     ledger?.cost !== undefined &&
@@ -550,17 +549,12 @@ export function evaluateExecutionBudgetStatus(
     }
   }
 
-  const totalAttributed =
-    input.snapshot.directTokens + input.snapshot.coordinationOverheadTokens;
+  const totalAttributed = input.snapshot.directTokens + input.snapshot.coordinationOverheadTokens;
   const overheadRatio =
     totalAttributed > 0 ? input.snapshot.coordinationOverheadTokens / totalAttributed : 0;
 
   const status: ExecutionBudgetLevel =
-    exceededDimensions.length > 0
-      ? "exceeded"
-      : warningDimensions.length > 0
-        ? "warning"
-        : "ok";
+    exceededDimensions.length > 0 ? "exceeded" : warningDimensions.length > 0 ? "warning" : "ok";
 
   const verificationExempted =
     status === "exceeded" &&
@@ -714,10 +708,7 @@ function materializeSnapshot(
 export class ExecutionTelemetryMonitor extends Context.Service<
   ExecutionTelemetryMonitor,
   {
-    readonly startScope: (
-      scopeKey: string,
-      options?: StartScopeOptions,
-    ) => Effect.Effect<void>;
+    readonly startScope: (scopeKey: string, options?: StartScopeOptions) => Effect.Effect<void>;
     readonly finishScope: (scopeKey: string) => Effect.Effect<ExecutionTelemetrySnapshot>;
     readonly recordTokenUsage: (
       input: RecordTokenUsageInput,
@@ -829,7 +820,9 @@ export const makeExecutionTelemetryMonitor = Effect.fn("ExecutionTelemetryMonito
           reasoningTokens: rawReasoning,
           ...(input.model !== undefined ? { model: input.model } : {}),
           ...(input.rates !== undefined ? { rates: input.rates } : {}),
-          ...(input.observedCostUsd !== undefined ? { observedCostUsd: input.observedCostUsd } : {}),
+          ...(input.observedCostUsd !== undefined
+            ? { observedCostUsd: input.observedCostUsd }
+            : {}),
         });
 
         let deltaInput = rawInput;
@@ -1054,7 +1047,9 @@ export const makeExecutionTelemetryMonitor = Effect.fn("ExecutionTelemetryMonito
       return yield* Ref.modify(scopesRef, (scopes) => {
         const scope = getOrCreateScope(scopes, input.scopeKey);
         applyDeltaToScopeAndAgent(scope, input.agentId, {
-          ...(input.durationMs !== undefined ? { durationMs: toNonNegativeInt(input.durationMs) } : {}),
+          ...(input.durationMs !== undefined
+            ? { durationMs: toNonNegativeInt(input.durationMs) }
+            : {}),
           ...(input.directTokens !== undefined
             ? { directTokens: toNonNegativeInt(input.directTokens) }
             : {}),
@@ -1106,7 +1101,8 @@ export const makeExecutionTelemetryMonitor = Effect.fn("ExecutionTelemetryMonito
       const scopes = yield* Ref.get(scopesRef);
       const scope = scopes.get(input.scopeKey);
       const snapshot = materializeSnapshot(scope, nowMs);
-      const effectiveUsageSaver = input.usageSaver ?? scope?.usageSaver ?? DEFAULT_USAGE_SAVER_SETTINGS;
+      const effectiveUsageSaver =
+        input.usageSaver ?? scope?.usageSaver ?? DEFAULT_USAGE_SAVER_SETTINGS;
       return evaluateExecutionBudgetStatus({
         snapshot,
         usageSaver: effectiveUsageSaver,
@@ -1145,7 +1141,8 @@ export const makeExecutionTelemetryMonitor = Effect.fn("ExecutionTelemetryMonito
       evaluateBudget,
       resetScope,
     });
-  });
+  },
+);
 
 export const makeNoopExecutionTelemetryMonitor = (): ExecutionTelemetryMonitor["Service"] => {
   const noopVoid = () => Effect.void;

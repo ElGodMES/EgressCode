@@ -13,6 +13,7 @@ import {
   getSettingsSearchTargetScope,
   getThreadAutoSettlementSearchAvailability,
   isSettingsSearchScopeAvailable,
+  mcpServerSettingsSearchId,
   movedSettingsPath,
   searchSettings,
   SETTINGS_NAV_GROUPS,
@@ -369,6 +370,34 @@ describe("source control host search items", () => {
   });
 });
 
+describe("MCP server search items", () => {
+  it("routes MCP server searches to Source control & issues instead of Labs", () => {
+    for (const query of ["mcp", "marketplace", "filesystem", "memory", "postgres"]) {
+      const results = searchSettings(query);
+      expect(results.some((item) => item.to === "/settings/labs")).toBe(false);
+      expect(results).toContainEqual(
+        expect.objectContaining({
+          id: "mcp-servers",
+          to: "/settings/source-control",
+          scope: "environment-defaults",
+        }),
+      );
+    }
+  });
+
+  it("deep-links the Postgres MCP credential target and omits removed GitHub MCP", () => {
+    expect(
+      searchSettings("github mcp").some((item) => item.id === mcpServerSettingsSearchId("github")),
+    ).toBe(false);
+    expect(searchSettings("postgres mcp")[0]).toMatchObject({
+      id: mcpServerSettingsSearchId("postgres"),
+      to: "/settings/source-control",
+      scope: "environment-defaults",
+      environmentOnly: true,
+    });
+  });
+});
+
 describe("movedSettingsPath", () => {
   it("sends old links to the page their row moved to", () => {
     expect(movedSettingsPath("/settings/general", "text-generation-model")).toBe(
@@ -386,6 +415,7 @@ describe("movedSettingsPath", () => {
     expect(movedSettingsPath("/settings/storage", "")).toBe("/settings/maintenance");
     expect(movedSettingsPath("/settings/integrations", "devices")).toBe("/settings/devices");
     expect(movedSettingsPath("/settings/beta", "")).toBe("/settings/labs");
+    expect(movedSettingsPath("/settings/labs", "mcp-marketplace")).toBe("/settings/source-control");
   });
 
   it("leaves current pages alone", () => {
@@ -393,5 +423,6 @@ describe("movedSettingsPath", () => {
     expect(movedSettingsPath("/settings/projects", "project-defaults")).toBeNull();
     expect(movedSettingsPath("/settings/connections", "remote-environments")).toBeNull();
     expect(movedSettingsPath("/settings/appearance", "theme")).toBeNull();
+    expect(movedSettingsPath("/settings/labs", "boring-sidebar")).toBeNull();
   });
 });

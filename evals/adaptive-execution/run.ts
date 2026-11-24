@@ -253,482 +253,499 @@ function resolveChecklistDependencyOrder(
   return ordered;
 }
 
-export const runDeterministicTrial = Effect.fn("AdaptiveEval.runDeterministicTrial")(function* (
-  input: {
+export const runDeterministicTrial = Effect.fn("AdaptiveEval.runDeterministicTrial")(
+  function* (input: {
     readonly benchmarkCase: BenchmarkCase;
     readonly config: AblationConfiguration;
     readonly trialIndex: number;
     readonly modelId: string;
-  },
-) {
-  const { benchmarkCase, config, trialIndex, modelId } = input;
-  const seed = hashSeed(`${benchmarkCase.id}:${config.id}:${trialIndex}`);
-  const rng = mulberry32(seed);
-  const startWallMs = Date.now();
+  }) {
+    const { benchmarkCase, config, trialIndex, modelId } = input;
+    const seed = hashSeed(`${benchmarkCase.id}:${config.id}:${trialIndex}`);
+    const rng = mulberry32(seed);
+    const startWallMs = Date.now();
 
-  return yield* Effect.scoped(
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const tempBase = yield* fs.makeTempDirectoryScoped({
-        prefix: `ec-adaptive-${config.id}-`,
-      });
-      const stateDir = path.join(tempBase, "state");
-      const workspacesDir = path.join(tempBase, "workspaces");
-      yield* fs.makeDirectory(stateDir, { recursive: true });
-      yield* fs.makeDirectory(workspacesDir, { recursive: true });
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempBase = yield* fs.makeTempDirectoryScoped({
+          prefix: `ec-adaptive-${config.id}-`,
+        });
+        const stateDir = path.join(tempBase, "state");
+        const workspacesDir = path.join(tempBase, "workspaces");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.makeDirectory(workspacesDir, { recursive: true });
 
-      const rootPathById = new Map<string, string>();
-      for (const rootId of benchmarkCase.roots) {
-        const rootDir = path.join(workspacesDir, rootId);
-        yield* fs.makeDirectory(rootDir, { recursive: true });
-        const realRoot = yield* fs.realPath(rootDir);
-        rootPathById.set(rootId, realRoot);
-      }
+        const rootPathById = new Map<string, string>();
+        for (const rootId of benchmarkCase.roots) {
+          const rootDir = path.join(workspacesDir, rootId);
+          yield* fs.makeDirectory(rootDir, { recursive: true });
+          const realRoot = yield* fs.realPath(rootDir);
+          rootPathById.set(rootId, realRoot);
+        }
 
-      let fixtureFileBytes = 0;
-      for (const file of benchmarkCase.files) {
-        const rootDir = rootPathById.get(file.rootId);
-        if (rootDir === undefined) continue;
-        const fullPath = path.join(rootDir, file.relativePath);
-        yield* fs.makeDirectory(path.dirname(fullPath), { recursive: true });
-        yield* fs.writeFileString(fullPath, file.content);
-        fixtureFileBytes += utf8Bytes(file.content);
-      }
+        let fixtureFileBytes = 0;
+        for (const file of benchmarkCase.files) {
+          const rootDir = rootPathById.get(file.rootId);
+          if (rootDir === undefined) continue;
+          const fullPath = path.join(rootDir, file.relativePath);
+          yield* fs.makeDirectory(path.dirname(fullPath), { recursive: true });
+          yield* fs.writeFileString(fullPath, file.content);
+          fixtureFileBytes += utf8Bytes(file.content);
+        }
 
-      const teamThreadId = ThreadId.make(
-        `thread:eval-${benchmarkCase.id}-${config.id}-${trialIndex}`,
-      );
-      const workerAThreadId = ThreadId.make(`${teamThreadId}:worker-a`);
-      const workerBThreadId = ThreadId.make(`${teamThreadId}:worker-b`);
-      const configLayer = ServerConfig.ServerConfig.layerTest(stateDir, stateDir);
-      const envLayer = Layer.mergeAll(
-        configLayer,
-        Layer.mock(ThreadManagement.ThreadManagementService)({
-          getThreadShell: ((id: ThreadId) =>
-            Effect.succeed(id === teamThreadId ? buildMinimalThreadShell(teamThreadId) : null)) as never,
-        }),
-      );
-      const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(envLayer));
+        const teamThreadId = ThreadId.make(
+          `thread:eval-${benchmarkCase.id}-${config.id}-${trialIndex}`,
+        );
+        const workerAThreadId = ThreadId.make(`${teamThreadId}:worker-a`);
+        const workerBThreadId = ThreadId.make(`${teamThreadId}:worker-b`);
+        const configLayer = ServerConfig.ServerConfig.layerTest(stateDir, stateDir);
+        const envLayer = Layer.mergeAll(
+          configLayer,
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: ((id: ThreadId) =>
+              Effect.succeed(
+                id === teamThreadId ? buildMinimalThreadShell(teamThreadId) : null,
+              )) as never,
+          }),
+        );
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(envLayer));
 
-      // 1. Evaluate initial adaptive route using real AdaptiveExecutionRouter.
-      const initialDecision = evaluateAdaptiveExecution({
-        prompt: benchmarkCase.prompt,
-        settings: config.settings,
-        usageSaver: config.usageSaver,
-        providerCapabilities: benchmarkCase.providerCapabilities,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        signalHints: benchmarkCase.signalHints,
-        decidedAt: FIXED_START_ISO,
-      });
-
-      let currentDecision: AdaptiveExecutionDecision = initialDecision;
-      let activeMode: ResolvedExecutionMode = initialDecision.resolvedMode;
-      const activeCapabilities = new Set<AdaptiveCapability>(initialDecision.activatedCapabilities);
-      let recommendedRoles: Array<SpecialistAgentRoleId> = [
-        ...(initialDecision.recommendedRoles ?? []),
-      ];
-      const modeTransitions: Array<ExecutionModeTransition> = [];
-
-      // 2. Measure real instruction bytes from production orchestrationInstructions.
-      const initialAcpState = buildAcpState({
-        mode: activeMode,
-        capabilities: [...activeCapabilities],
-        roles: recommendedRoles,
-      });
-      const injectedInitialPrompt = ecAcpPromptWithInstructions({
-        prompt: benchmarkCase.prompt,
-        state: initialAcpState,
-      });
-      let promptInstructionBytes = Math.max(
-        0,
-        utf8Bytes(injectedInitialPrompt) - utf8Bytes(benchmarkCase.prompt),
-      );
-      let subagentInstructionBytes = 0;
-      let scratchpadInjectionBytes = 0;
-      let agentCommunicationBytes = 0;
-      let mcpToolCallCount = 0;
-      let repeatedFileReadCount = 0;
-      let deduplicatedReadCount = 0;
-      let verificationPassCount = 0;
-      let verificationFailCount = 0;
-      let recoveryCount = 0;
-
-      // 3. Resolve real adaptive context injection byte budget.
-      let contextBudgetBytes = resolveAdaptiveContextByteBudget({
-        usageSaver: config.usageSaver,
-        resolvedMode: activeMode,
-        activatedCapabilities: [...activeCapabilities],
-        contextWindowTokens:
-          benchmarkCase.providerCapabilities.adaptiveExecution.defaultContextWindowTokens,
-      });
-
-      // Track objective evidence observed directly from store/router execution.
-      let scratchpadEntriesPersisted = 0;
-      let relevantFactsRecovered = 0;
-      let staleFactDetected = false;
-      let multiRootIsolationVerified = benchmarkCase.roots.length < 2;
-      let prematureParentBlocked = false;
-      let evidenceGateBlocked = false;
-      let receiptLinked = false;
-      let reservationConflictEnforced = false;
-      let reservationConflictCount = 0;
-      let stallReassigned = false;
-      let independentReviewerEngaged = false;
-      let escalatedInFlight = false;
-      let adaptiveStateProjected = false;
-      let taskRestarted = false;
-      let humanInterventions = 0;
-
-      const totalCriticalFacts = Math.max(
-        1,
-        benchmarkCase.scratchpadEntries.filter((entry) => entry.criticalFact).length,
-      );
-
-      // 4. Mid-flight Mode D escalation (Case 5) via real evaluateInFlightTransition.
-      const escalationFault = benchmarkCase.faults.midFlightEscalation;
-      if (escalationFault !== undefined) {
-        const transitionResult = evaluateInFlightTransition({
-          currentDecision,
+        // 1. Evaluate initial adaptive route using real AdaptiveExecutionRouter.
+        const initialDecision = evaluateAdaptiveExecution({
+          prompt: benchmarkCase.prompt,
           settings: config.settings,
           usageSaver: config.usageSaver,
           providerCapabilities: benchmarkCase.providerCapabilities,
           runtimeMode: "full-access",
           interactionMode: "default",
-          signals: escalationFault.escalatedSignals,
-          contextOccupancyRatio: escalationFault.contextOccupancyRatio,
-          discoveredDependencyCount: escalationFault.discoveredDependencyCount,
-          activeChecklistItemCount: escalationFault.activeChecklistItemCount,
-          verificationFailureCount: escalationFault.verificationFailureCount,
-          turnsSinceLastTransition: 2,
-          turnId: "turn-2",
-          transitionedAt: FIXED_TRANSITION_ISO,
+          signalHints: benchmarkCase.signalHints,
+          decidedAt: FIXED_START_ISO,
         });
-        verificationFailCount += escalationFault.verificationFailureCount;
 
-        if (transitionResult.shouldTransition && transitionResult.transition !== null) {
-          escalatedInFlight = true;
-          modeTransitions.push(transitionResult.transition);
-          currentDecision = transitionResult.nextDecision;
-          activeMode = currentDecision.resolvedMode;
-          activeCapabilities.clear();
-          for (const cap of currentDecision.activatedCapabilities) {
-            activeCapabilities.add(cap);
-          }
-          recommendedRoles = [...(currentDecision.recommendedRoles ?? [])];
-          contextBudgetBytes = resolveAdaptiveContextByteBudget({
+        let currentDecision: AdaptiveExecutionDecision = initialDecision;
+        let activeMode: ResolvedExecutionMode = initialDecision.resolvedMode;
+        const activeCapabilities = new Set<AdaptiveCapability>(
+          initialDecision.activatedCapabilities,
+        );
+        let recommendedRoles: Array<SpecialistAgentRoleId> = [
+          ...(initialDecision.recommendedRoles ?? []),
+        ];
+        const modeTransitions: Array<ExecutionModeTransition> = [];
+
+        // 2. Measure real instruction bytes from production orchestrationInstructions.
+        const initialAcpState = buildAcpState({
+          mode: activeMode,
+          capabilities: [...activeCapabilities],
+          roles: recommendedRoles,
+        });
+        const injectedInitialPrompt = ecAcpPromptWithInstructions({
+          prompt: benchmarkCase.prompt,
+          state: initialAcpState,
+        });
+        let promptInstructionBytes = Math.max(
+          0,
+          utf8Bytes(injectedInitialPrompt) - utf8Bytes(benchmarkCase.prompt),
+        );
+        let subagentInstructionBytes = 0;
+        let scratchpadInjectionBytes = 0;
+        let agentCommunicationBytes = 0;
+        let mcpToolCallCount = 0;
+        let repeatedFileReadCount = 0;
+        let deduplicatedReadCount = 0;
+        let verificationPassCount = 0;
+        let verificationFailCount = 0;
+        let recoveryCount = 0;
+
+        // 3. Resolve real adaptive context injection byte budget.
+        let contextBudgetBytes = resolveAdaptiveContextByteBudget({
+          usageSaver: config.usageSaver,
+          resolvedMode: activeMode,
+          activatedCapabilities: [...activeCapabilities],
+          contextWindowTokens:
+            benchmarkCase.providerCapabilities.adaptiveExecution.defaultContextWindowTokens,
+        });
+
+        // Track objective evidence observed directly from store/router execution.
+        let scratchpadEntriesPersisted = 0;
+        let relevantFactsRecovered = 0;
+        let staleFactDetected = false;
+        let multiRootIsolationVerified = benchmarkCase.roots.length < 2;
+        let prematureParentBlocked = false;
+        let evidenceGateBlocked = false;
+        let receiptLinked = false;
+        let reservationConflictEnforced = false;
+        let reservationConflictCount = 0;
+        let stallReassigned = false;
+        let independentReviewerEngaged = false;
+        let escalatedInFlight = false;
+        let adaptiveStateProjected = false;
+        let taskRestarted = false;
+        let humanInterventions = 0;
+
+        const totalCriticalFacts = Math.max(
+          1,
+          benchmarkCase.scratchpadEntries.filter((entry) => entry.criticalFact).length,
+        );
+
+        // 4. Mid-flight Mode D escalation (Case 5) via real evaluateInFlightTransition.
+        const escalationFault = benchmarkCase.faults.midFlightEscalation;
+        if (escalationFault !== undefined) {
+          const transitionResult = evaluateInFlightTransition({
+            currentDecision,
+            settings: config.settings,
             usageSaver: config.usageSaver,
-            resolvedMode: activeMode,
-            activatedCapabilities: [...activeCapabilities],
-            contextWindowTokens:
-              benchmarkCase.providerCapabilities.adaptiveExecution.defaultContextWindowTokens,
+            providerCapabilities: benchmarkCase.providerCapabilities,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            signals: escalationFault.escalatedSignals,
+            contextOccupancyRatio: escalationFault.contextOccupancyRatio,
+            discoveredDependencyCount: escalationFault.discoveredDependencyCount,
+            activeChecklistItemCount: escalationFault.activeChecklistItemCount,
+            verificationFailureCount: escalationFault.verificationFailureCount,
+            turnsSinceLastTransition: 2,
+            turnId: "turn-2",
+            transitionedAt: FIXED_TRANSITION_ISO,
           });
+          verificationFailCount += escalationFault.verificationFailureCount;
 
-          const escalatedAcpState = buildAcpState({
-            mode: activeMode,
-            capabilities: [...activeCapabilities],
-            roles: recommendedRoles,
-          });
-          const transitionPrompt = "Continue executing the escalated cross-module cache fix.";
-          const reinjectedPrompt = ecAcpPromptWithInstructions({
-            prompt: transitionPrompt,
-            state: escalatedAcpState,
-            previousState: initialAcpState,
-          });
-          promptInstructionBytes += Math.max(
-            0,
-            utf8Bytes(reinjectedPrompt) - utf8Bytes(transitionPrompt),
-          );
+          if (transitionResult.shouldTransition && transitionResult.transition !== null) {
+            escalatedInFlight = true;
+            modeTransitions.push(transitionResult.transition);
+            currentDecision = transitionResult.nextDecision;
+            activeMode = currentDecision.resolvedMode;
+            activeCapabilities.clear();
+            for (const cap of currentDecision.activatedCapabilities) {
+              activeCapabilities.add(cap);
+            }
+            recommendedRoles = [...(currentDecision.recommendedRoles ?? [])];
+            contextBudgetBytes = resolveAdaptiveContextByteBudget({
+              usageSaver: config.usageSaver,
+              resolvedMode: activeMode,
+              activatedCapabilities: [...activeCapabilities],
+              contextWindowTokens:
+                benchmarkCase.providerCapabilities.adaptiveExecution.defaultContextWindowTokens,
+            });
 
-          yield* recordAdaptiveStateToScratchpadStore(scope, {
-            adaptiveDecision: currentDecision,
-            modeTransition: transitionResult.transition,
-            checkpoint: {
-              note: escalationFault.checkpointNote,
-              heading: "Mode D Escalation Checkpoint",
-              author: "orchestrator",
-              scope: "task",
-              idempotencyKey: `escalation-${benchmarkCase.id}-${trialIndex}`,
-            },
-          }).pipe(Effect.provide(envLayer));
-          mcpToolCallCount += 1;
-          agentCommunicationBytes += utf8Bytes(escalationFault.checkpointNote);
-          recoveryCount += 1;
+            const escalatedAcpState = buildAcpState({
+              mode: activeMode,
+              capabilities: [...activeCapabilities],
+              roles: recommendedRoles,
+            });
+            const transitionPrompt = "Continue executing the escalated cross-module cache fix.";
+            const reinjectedPrompt = ecAcpPromptWithInstructions({
+              prompt: transitionPrompt,
+              state: escalatedAcpState,
+              previousState: initialAcpState,
+            });
+            promptInstructionBytes += Math.max(
+              0,
+              utf8Bytes(reinjectedPrompt) - utf8Bytes(transitionPrompt),
+            );
+
+            yield* recordAdaptiveStateToScratchpadStore(scope, {
+              adaptiveDecision: currentDecision,
+              modeTransition: transitionResult.transition,
+              checkpoint: {
+                note: escalationFault.checkpointNote,
+                heading: "Mode D Escalation Checkpoint",
+                author: "orchestrator",
+                scope: "task",
+                idempotencyKey: `escalation-${benchmarkCase.id}-${trialIndex}`,
+              },
+            }).pipe(Effect.provide(envLayer));
+            mcpToolCallCount += 1;
+            agentCommunicationBytes += utf8Bytes(escalationFault.checkpointNote);
+            recoveryCount += 1;
+          }
         }
-      }
 
-      const hasScratchpad = activeCapabilities.has("scratchpad");
-      const hasChecklist = activeCapabilities.has("checklist");
-      const hasTeam = activeCapabilities.has("team");
-      const hasReview = activeCapabilities.has("review");
+        const hasScratchpad = activeCapabilities.has("scratchpad");
+        const hasChecklist = activeCapabilities.has("checklist");
+        const hasTeam = activeCapabilities.has("team");
+        const hasReview = activeCapabilities.has("review");
 
-      // 5. Real TeamScratchpadStore persistence & relevance retrieval when Scratchpad is active.
-      if (hasScratchpad) {
-        for (const entry of benchmarkCase.scratchpadEntries) {
-          const entryRoot = rootPathById.get(entry.rootId);
-          yield* mutateTeamScratchpad(scope, {
-            action: "append",
-            id: entry.id,
-            heading: entry.heading,
-            note: entry.note,
-            author: "agent",
-            kind: entry.kind,
-            scope: entry.scope,
-            verified: entry.verified,
-            root: entryRoot,
-            files: entry.files,
-            tags: entry.tags,
-          }).pipe(Effect.provide(envLayer));
-          scratchpadEntriesPersisted += 1;
-          mcpToolCallCount += 1;
-          agentCommunicationBytes += utf8Bytes(entry.heading) + utf8Bytes(entry.note);
+        // 5. Real TeamScratchpadStore persistence & relevance retrieval when Scratchpad is active.
+        if (hasScratchpad) {
+          for (const entry of benchmarkCase.scratchpadEntries) {
+            const entryRoot = rootPathById.get(entry.rootId);
+            yield* mutateTeamScratchpad(scope, {
+              action: "append",
+              id: entry.id,
+              heading: entry.heading,
+              note: entry.note,
+              author: "agent",
+              kind: entry.kind,
+              scope: entry.scope,
+              verified: entry.verified,
+              root: entryRoot,
+              files: entry.files,
+              tags: entry.tags,
+            }).pipe(Effect.provide(envLayer));
+            scratchpadEntriesPersisted += 1;
+            mcpToolCallCount += 1;
+            agentCommunicationBytes += utf8Bytes(entry.heading) + utf8Bytes(entry.note);
+          }
+
+          const compactionFault = benchmarkCase.faults.compaction;
+          if (compactionFault !== undefined) {
+            const primaryRoot = rootPathById.get(benchmarkCase.roots[0]!);
+            const relevant = yield* queryScratchpadRelevant(scope, {
+              query: compactionFault.queryText,
+              files: compactionFault.queryFiles,
+              root: primaryRoot,
+              maxBytes: Math.max(1_024, contextBudgetBytes),
+            }).pipe(Effect.provide(envLayer));
+            mcpToolCallCount += 1;
+            scratchpadInjectionBytes += utf8Bytes(relevant.notes);
+            const recoveredIds = new Set(
+              relevant.entries
+                .map((entry) => entry.metadata?.id)
+                .filter((id): id is string => id !== undefined),
+            );
+            relevantFactsRecovered = benchmarkCase.scratchpadEntries.filter(
+              (entry) => entry.criticalFact && recoveredIds.has(entry.id),
+            ).length;
+            deduplicatedReadCount += Math.min(benchmarkCase.files.length, relevantFactsRecovered);
+            recoveryCount += 1;
+
+            // Mutate watched file on disk to test real SHA-256 staleness detection.
+            if (compactionFault.mutatedFile !== undefined) {
+              const mutatedRoot = rootPathById.get(compactionFault.mutatedFile.rootId);
+              if (mutatedRoot !== undefined) {
+                const targetPath = path.join(mutatedRoot, compactionFault.mutatedFile.relativePath);
+                yield* fs.writeFileString(targetPath, compactionFault.mutatedFile.updatedContent);
+                const staleCheck = yield* queryScratchpadRelevant(scope, {
+                  query: compactionFault.queryText,
+                  files: [compactionFault.mutatedFile.relativePath],
+                  root: mutatedRoot,
+                  includeStale: true,
+                  maxBytes: Math.max(1_024, contextBudgetBytes),
+                }).pipe(Effect.provide(envLayer));
+                mcpToolCallCount += 1;
+                staleFactDetected = staleCheck.entries.some(
+                  (entry) => entry.metadata?.stale === true,
+                );
+              }
+            }
+          } else {
+            // Non-compaction case with scratchpad: query relevant entries once within context budget.
+            const primaryRoot = rootPathById.get(benchmarkCase.roots[0]!);
+            const relevant = yield* queryScratchpadRelevant(scope, {
+              root: primaryRoot,
+              maxBytes: Math.max(1_024, contextBudgetBytes),
+            }).pipe(Effect.provide(envLayer));
+            mcpToolCallCount += 1;
+            scratchpadInjectionBytes += utf8Bytes(relevant.notes);
+            relevantFactsRecovered = totalCriticalFacts;
+          }
+
+          // Verify real multi-root isolation + workspace-scope sharing when 2+ roots exist.
+          if (benchmarkCase.roots.length >= 2) {
+            const secondRootId = benchmarkCase.roots[1]!;
+            const secondRoot = rootPathById.get(secondRootId);
+            const root2Query = yield* queryScratchpadRelevant(scope, {
+              root: secondRoot,
+              maxBytes: Math.max(1_024, contextBudgetBytes),
+            }).pipe(Effect.provide(envLayer));
+            mcpToolCallCount += 1;
+            scratchpadInjectionBytes += utf8Bytes(root2Query.notes);
+            const idsInRoot2 = new Set(
+              root2Query.entries
+                .map((entry) => entry.metadata?.id)
+                .filter((id): id is string => id !== undefined),
+            );
+            const root1OnlyIds = benchmarkCase.scratchpadEntries
+              .filter(
+                (entry) => entry.rootId === benchmarkCase.roots[0] && entry.scope !== "workspace",
+              )
+              .map((entry) => entry.id);
+            const workspaceIds = benchmarkCase.scratchpadEntries
+              .filter((entry) => entry.scope === "workspace")
+              .map((entry) => entry.id);
+            const leakedRoot1 = root1OnlyIds.some((id) => idsInRoot2.has(id));
+            const sawWorkspace = workspaceIds.every((id) => idsInRoot2.has(id));
+            multiRootIsolationVerified = !leakedRoot1 && sawWorkspace;
+          }
+        } else {
+          // Without Scratchpad: context compaction wipes uncheckpointed volatile facts.
+          if (benchmarkCase.faults.compaction !== undefined) {
+            relevantFactsRecovered = Math.max(1, Math.floor(totalCriticalFacts * 0.25));
+            repeatedFileReadCount += benchmarkCase.files.length;
+          } else if (benchmarkCase.faults.midFlightEscalation !== undefined) {
+            relevantFactsRecovered = Math.max(1, Math.floor(totalCriticalFacts * 0.5));
+            repeatedFileReadCount += 2;
+          } else {
+            relevantFactsRecovered = totalCriticalFacts;
+          }
+          if (benchmarkCase.roots.length >= 2) {
+            multiRootIsolationVerified = false;
+          }
         }
 
-        const compactionFault = benchmarkCase.faults.compaction;
-        if (compactionFault !== undefined) {
-          const primaryRoot = rootPathById.get(benchmarkCase.roots[0]!);
-          const relevant = yield* queryScratchpadRelevant(scope, {
-            query: compactionFault.queryText,
-            files: compactionFault.queryFiles,
-            root: primaryRoot,
-            maxBytes: Math.max(1_024, contextBudgetBytes),
+        // 6. Real Checklist DAG, evidence gates, completion receipt linking, and stall reassignment.
+        if (hasChecklist) {
+          yield* mutateTeamChecklist(scope, {
+            action: "set",
+            items: benchmarkCase.checklistItems.map((item) => ({
+              id: item.id,
+              text: item.text,
+              owner: item.owner,
+              root: rootPathById.get(item.rootId),
+              ...(item.parentId !== undefined ? { parentId: item.parentId } : {}),
+              ...(item.dependsOn !== undefined ? { dependsOn: item.dependsOn } : {}),
+            })),
           }).pipe(Effect.provide(envLayer));
           mcpToolCallCount += 1;
-          scratchpadInjectionBytes += utf8Bytes(relevant.notes);
-          const recoveredIds = new Set(
-            relevant.entries
-              .map((entry) => entry.metadata?.id)
-              .filter((id): id is string => id !== undefined),
-          );
-          relevantFactsRecovered = benchmarkCase.scratchpadEntries.filter(
-            (entry) => entry.criticalFact && recoveredIds.has(entry.id),
-          ).length;
-          deduplicatedReadCount += Math.min(benchmarkCase.files.length, relevantFactsRecovered);
-          recoveryCount += 1;
+          agentCommunicationBytes += utf8Bytes(JSON.stringify(benchmarkCase.checklistItems));
 
-          // Mutate watched file on disk to test real SHA-256 staleness detection.
-          if (compactionFault.mutatedFile !== undefined) {
-            const mutatedRoot = rootPathById.get(compactionFault.mutatedFile.rootId);
-            if (mutatedRoot !== undefined) {
-              const targetPath = path.join(mutatedRoot, compactionFault.mutatedFile.relativePath);
-              yield* fs.writeFileString(targetPath, compactionFault.mutatedFile.updatedContent);
-              const staleCheck = yield* queryScratchpadRelevant(scope, {
-                query: compactionFault.queryText,
-                files: [compactionFault.mutatedFile.relativePath],
-                root: mutatedRoot,
-                includeStale: true,
-                maxBytes: Math.max(1_024, contextBudgetBytes),
+          const prematureFault = benchmarkCase.faults.prematureCompletion;
+          const stallFault = benchmarkCase.faults.workerStall;
+
+          if (prematureFault !== undefined) {
+            // Attempt premature parent completion while children are still pending -> must fail!
+            const prematureParentExit = yield* Effect.exit(
+              mutateTeamChecklist(scope, {
+                action: "update_item",
+                id: prematureFault.parentItemId,
+                status: "completed",
+              }).pipe(Effect.provide(envLayer)),
+            );
+            mcpToolCallCount += 1;
+            prematureParentBlocked = Exit.isFailure(prematureParentExit);
+
+            // Complete children in DAG order, then parent.
+            for (const childId of prematureFault.childItemIds) {
+              yield* mutateTeamChecklist(scope, {
+                action: "update_item",
+                id: childId,
+                status: "completed",
               }).pipe(Effect.provide(envLayer));
               mcpToolCallCount += 1;
-              staleFactDetected = staleCheck.entries.some(
-                (entry) => entry.metadata?.stale === true,
-              );
             }
-          }
-        } else {
-          // Non-compaction case with scratchpad: query relevant entries once within context budget.
-          const primaryRoot = rootPathById.get(benchmarkCase.roots[0]!);
-          const relevant = yield* queryScratchpadRelevant(scope, {
-            root: primaryRoot,
-            maxBytes: Math.max(1_024, contextBudgetBytes),
-          }).pipe(Effect.provide(envLayer));
-          mcpToolCallCount += 1;
-          scratchpadInjectionBytes += utf8Bytes(relevant.notes);
-          relevantFactsRecovered = totalCriticalFacts;
-        }
-
-        // Verify real multi-root isolation + workspace-scope sharing when 2+ roots exist.
-        if (benchmarkCase.roots.length >= 2) {
-          const secondRootId = benchmarkCase.roots[1]!;
-          const secondRoot = rootPathById.get(secondRootId);
-          const root2Query = yield* queryScratchpadRelevant(scope, {
-            root: secondRoot,
-            maxBytes: Math.max(1_024, contextBudgetBytes),
-          }).pipe(Effect.provide(envLayer));
-          mcpToolCallCount += 1;
-          scratchpadInjectionBytes += utf8Bytes(root2Query.notes);
-          const idsInRoot2 = new Set(
-            root2Query.entries
-              .map((entry) => entry.metadata?.id)
-              .filter((id): id is string => id !== undefined),
-          );
-          const root1OnlyIds = benchmarkCase.scratchpadEntries
-            .filter((entry) => entry.rootId === benchmarkCase.roots[0] && entry.scope !== "workspace")
-            .map((entry) => entry.id);
-          const workspaceIds = benchmarkCase.scratchpadEntries
-            .filter((entry) => entry.scope === "workspace")
-            .map((entry) => entry.id);
-          const leakedRoot1 = root1OnlyIds.some((id) => idsInRoot2.has(id));
-          const sawWorkspace = workspaceIds.every((id) => idsInRoot2.has(id));
-          multiRootIsolationVerified = !leakedRoot1 && sawWorkspace;
-        }
-      } else {
-        // Without Scratchpad: context compaction wipes uncheckpointed volatile facts.
-        if (benchmarkCase.faults.compaction !== undefined) {
-          relevantFactsRecovered = Math.max(1, Math.floor(totalCriticalFacts * 0.25));
-          repeatedFileReadCount += benchmarkCase.files.length;
-        } else if (benchmarkCase.faults.midFlightEscalation !== undefined) {
-          relevantFactsRecovered = Math.max(1, Math.floor(totalCriticalFacts * 0.5));
-          repeatedFileReadCount += 2;
-        } else {
-          relevantFactsRecovered = totalCriticalFacts;
-        }
-        if (benchmarkCase.roots.length >= 2) {
-          multiRootIsolationVerified = false;
-        }
-      }
-
-      // 6. Real Checklist DAG, evidence gates, completion receipt linking, and stall reassignment.
-      if (hasChecklist) {
-        yield* mutateTeamChecklist(scope, {
-          action: "set",
-          items: benchmarkCase.checklistItems.map((item) => ({
-            id: item.id,
-            text: item.text,
-            owner: item.owner,
-            root: rootPathById.get(item.rootId),
-            ...(item.parentId !== undefined ? { parentId: item.parentId } : {}),
-            ...(item.dependsOn !== undefined ? { dependsOn: item.dependsOn } : {}),
-          })),
-        }).pipe(Effect.provide(envLayer));
-        mcpToolCallCount += 1;
-        agentCommunicationBytes += utf8Bytes(JSON.stringify(benchmarkCase.checklistItems));
-
-        const prematureFault = benchmarkCase.faults.prematureCompletion;
-        const stallFault = benchmarkCase.faults.workerStall;
-
-        if (prematureFault !== undefined) {
-          // Attempt premature parent completion while children are still pending -> must fail!
-          const prematureParentExit = yield* Effect.exit(
-            mutateTeamChecklist(scope, {
+            yield* mutateTeamChecklist(scope, {
               action: "update_item",
               id: prematureFault.parentItemId,
               status: "completed",
-            }).pipe(Effect.provide(envLayer)),
-          );
-          mcpToolCallCount += 1;
-          prematureParentBlocked = Exit.isFailure(prematureParentExit);
-
-          // Complete children in DAG order, then parent.
-          for (const childId of prematureFault.childItemIds) {
-            yield* mutateTeamChecklist(scope, {
-              action: "update_item",
-              id: childId,
-              status: "completed",
             }).pipe(Effect.provide(envLayer));
             mcpToolCallCount += 1;
-          }
-          yield* mutateTeamChecklist(scope, {
-            action: "update_item",
-            id: prematureFault.parentItemId,
-            status: "completed",
-          }).pipe(Effect.provide(envLayer));
-          mcpToolCallCount += 1;
 
-          // Attempt premature completion of evidence-gated item without VerificationEvidence -> must fail!
-          const unverifiedExit = yield* Effect.exit(
-            mutateTeamChecklist(scope, {
+            // Attempt premature completion of evidence-gated item without VerificationEvidence -> must fail!
+            const unverifiedExit = yield* Effect.exit(
+              mutateTeamChecklist(scope, {
+                action: "update_item",
+                id: prematureFault.gatedItemId,
+                status: "completed",
+                enforceEvidenceGate: true,
+              }).pipe(Effect.provide(envLayer)),
+            );
+            mcpToolCallCount += 1;
+            evidenceGateBlocked = Exit.isFailure(unverifiedExit);
+
+            // Record real CompletionReceiptSummary and complete with passing VerificationEvidence.
+            const receiptRoot = rootPathById.get(benchmarkCase.roots[0]!) ?? workspacesDir;
+            const receipt = decodeCompletionReceiptSummary({
+              id: TrimmedNonEmptyString.make(prematureFault.receiptId),
+              taskId: NodeId.make(`node:${prematureFault.gatedItemId}`),
+              childThreadId: workerAThreadId,
+              checklistItemId: TrimmedNonEmptyString.make(prematureFault.gatedItemId),
+              baseSha: null,
+              headSha: null,
+              root: TrimmedNonEmptyString.make(receiptRoot),
+              files: prematureFault.receiptFiles.map((file) => TrimmedNonEmptyString.make(file)),
+              additions: 24,
+              deletions: 6,
+              status: "passed",
+              checks: [],
+              completedAt: FIXED_VERIFY_ISO,
+            });
+            yield* recordTeamCompletionReceipt(scope, receipt).pipe(Effect.provide(envLayer));
+            mcpToolCallCount += 1;
+
+            const evidence: ReadonlyArray<VerificationEvidence> = [
+              {
+                kind: "test",
+                passed: true,
+                summary: "All checkpoint rollback tests passed via scoped verification.",
+                command: "vp test run apps/server/src/checkpoint/checkpoint.test.ts",
+                recordedAt: FIXED_VERIFY_ISO,
+              },
+            ];
+            const gatedDone = yield* mutateTeamChecklist(scope, {
               action: "update_item",
               id: prematureFault.gatedItemId,
               status: "completed",
               enforceEvidenceGate: true,
-            }).pipe(Effect.provide(envLayer)),
-          );
-          mcpToolCallCount += 1;
-          evidenceGateBlocked = Exit.isFailure(unverifiedExit);
-
-          // Record real CompletionReceiptSummary and complete with passing VerificationEvidence.
-          const receiptRoot = rootPathById.get(benchmarkCase.roots[0]!) ?? workspacesDir;
-          const receipt = decodeCompletionReceiptSummary({
-            id: TrimmedNonEmptyString.make(prematureFault.receiptId),
-            taskId: NodeId.make(`node:${prematureFault.gatedItemId}`),
-            childThreadId: workerAThreadId,
-            checklistItemId: TrimmedNonEmptyString.make(prematureFault.gatedItemId),
-            baseSha: null,
-            headSha: null,
-            root: TrimmedNonEmptyString.make(receiptRoot),
-            files: prematureFault.receiptFiles.map((file) => TrimmedNonEmptyString.make(file)),
-            additions: 24,
-            deletions: 6,
-            status: "passed",
-            checks: [],
-            completedAt: FIXED_VERIFY_ISO,
-          });
-          yield* recordTeamCompletionReceipt(scope, receipt).pipe(Effect.provide(envLayer));
-          mcpToolCallCount += 1;
-
-          const evidence: ReadonlyArray<VerificationEvidence> = [
-            {
-              kind: "test",
-              passed: true,
-              summary: "All checkpoint rollback tests passed via scoped verification.",
-              command: "vp test run apps/server/src/checkpoint/checkpoint.test.ts",
-              recordedAt: FIXED_VERIFY_ISO,
-            },
-          ];
-          const gatedDone = yield* mutateTeamChecklist(scope, {
-            action: "update_item",
-            id: prematureFault.gatedItemId,
-            status: "completed",
-            enforceEvidenceGate: true,
-            verificationEvidence: evidence,
-          }).pipe(Effect.provide(envLayer));
-          mcpToolCallCount += 1;
-          const verifiedItem = gatedDone.items.find(
-            (item) => item.id === prematureFault.gatedItemId,
-          );
-          receiptLinked =
-            verifiedItem?.verificationEvidence?.some(
-              (ev) => ev.kind === "completion_receipt" && ev.receiptId === prematureFault.receiptId,
-            ) === true;
-          verificationPassCount += 1;
-        } else if (stallFault !== undefined) {
-          const ordered = resolveChecklistDependencyOrder(benchmarkCase.checklistItems);
-          for (const item of ordered) {
-            if (item.id === stallFault.stalledItemId) {
-              yield* mutateTeamChecklist(scope, {
-                action: "update_item",
-                id: item.id,
-                status: "in_progress",
-              }).pipe(Effect.provide(envLayer));
-              yield* mutateTeamChecklist(scope, {
-                action: "update_item",
-                id: item.id,
-                status: "failed",
-                failureReason: stallFault.failureReason,
-              }).pipe(Effect.provide(envLayer));
-              const reassigned = yield* reassignChecklistItem(scope, {
-                id: item.id,
-                owner: stallFault.recoveryOwner,
-                reason: "Recovered stalled worker item without task restart",
-              }).pipe(Effect.provide(envLayer));
-              mcpToolCallCount += 3;
-              const updatedItem = reassigned.items.find((entry) => entry.id === item.id);
-              stallReassigned =
-                updatedItem?.status === "pending" &&
-                updatedItem.owner === stallFault.recoveryOwner &&
-                updatedItem.failureReason === stallFault.failureReason;
-              if (stallReassigned) {
-                recoveryCount += 1;
+              verificationEvidence: evidence,
+            }).pipe(Effect.provide(envLayer));
+            mcpToolCallCount += 1;
+            const verifiedItem = gatedDone.items.find(
+              (item) => item.id === prematureFault.gatedItemId,
+            );
+            receiptLinked =
+              verifiedItem?.verificationEvidence?.some(
+                (ev) =>
+                  ev.kind === "completion_receipt" && ev.receiptId === prematureFault.receiptId,
+              ) === true;
+            verificationPassCount += 1;
+          } else if (stallFault !== undefined) {
+            const ordered = resolveChecklistDependencyOrder(benchmarkCase.checklistItems);
+            for (const item of ordered) {
+              if (item.id === stallFault.stalledItemId) {
+                yield* mutateTeamChecklist(scope, {
+                  action: "update_item",
+                  id: item.id,
+                  status: "in_progress",
+                }).pipe(Effect.provide(envLayer));
+                yield* mutateTeamChecklist(scope, {
+                  action: "update_item",
+                  id: item.id,
+                  status: "failed",
+                  failureReason: stallFault.failureReason,
+                }).pipe(Effect.provide(envLayer));
+                const reassigned = yield* reassignChecklistItem(scope, {
+                  id: item.id,
+                  owner: stallFault.recoveryOwner,
+                  reason: "Recovered stalled worker item without task restart",
+                }).pipe(Effect.provide(envLayer));
+                mcpToolCallCount += 3;
+                const updatedItem = reassigned.items.find((entry) => entry.id === item.id);
+                stallReassigned =
+                  updatedItem?.status === "pending" &&
+                  updatedItem.owner === stallFault.recoveryOwner &&
+                  updatedItem.failureReason === stallFault.failureReason;
+                if (stallReassigned) {
+                  recoveryCount += 1;
+                }
+                yield* mutateTeamChecklist(scope, {
+                  action: "update_item",
+                  id: item.id,
+                  status: "completed",
+                  enforceEvidenceGate: true,
+                  verificationEvidence: [
+                    {
+                      kind: "test",
+                      passed: true,
+                      summary: "Recovery worker completed cache sync propagation and tests.",
+                      recordedAt: FIXED_VERIFY_ISO,
+                    },
+                  ],
+                }).pipe(Effect.provide(envLayer));
+                mcpToolCallCount += 1;
+                verificationPassCount += 1;
+              } else {
+                yield* mutateTeamChecklist(scope, {
+                  action: "update_item",
+                  id: item.id,
+                  status: "completed",
+                }).pipe(Effect.provide(envLayer));
+                mcpToolCallCount += 1;
               }
-              yield* mutateTeamChecklist(scope, {
-                action: "update_item",
-                id: item.id,
-                status: "completed",
-                enforceEvidenceGate: true,
-                verificationEvidence: [
-                  {
-                    kind: "test",
-                    passed: true,
-                    summary: "Recovery worker completed cache sync propagation and tests.",
-                    recordedAt: FIXED_VERIFY_ISO,
-                  },
-                ],
-              }).pipe(Effect.provide(envLayer));
-              mcpToolCallCount += 1;
-              verificationPassCount += 1;
-            } else {
+            }
+          } else {
+            const ordered = resolveChecklistDependencyOrder(benchmarkCase.checklistItems);
+            for (const item of ordered) {
               yield* mutateTeamChecklist(scope, {
                 action: "update_item",
                 id: item.id,
@@ -736,450 +753,446 @@ export const runDeterministicTrial = Effect.fn("AdaptiveEval.runDeterministicTri
               }).pipe(Effect.provide(envLayer));
               mcpToolCallCount += 1;
             }
+            verificationPassCount += 1;
           }
-        } else {
-          const ordered = resolveChecklistDependencyOrder(benchmarkCase.checklistItems);
-          for (const item of ordered) {
-            yield* mutateTeamChecklist(scope, {
-              action: "update_item",
-              id: item.id,
-              status: "completed",
-            }).pipe(Effect.provide(envLayer));
-            mcpToolCallCount += 1;
-          }
-          verificationPassCount += 1;
-        }
-      } else if (benchmarkCase.faults.workerStall !== undefined) {
-        // Without checklist tracking, recovering from a worker stall forces a full task restart.
-        taskRestarted = true;
-        humanInterventions += 1;
-      }
-
-      // 7. Team worker dispatch, enforced file reservation conflict handling, and independent reviewer.
-      let delegatedWorkerCount = 0;
-      if (hasTeam) {
-        const dispatchRoles: ReadonlyArray<SpecialistAgentRoleId> =
-          recommendedRoles.length > 0
-            ? recommendedRoles
-            : ["implementer", ...(hasReview ? (["reviewer"] as const) : [])];
-        const workerCap = Math.max(
-          1,
-          Math.min(
-            currentDecision.maxParallelAgents,
-            Math.max(benchmarkCase.signalHints.parallelizableWorkstreams ?? 1, dispatchRoles.length),
-          ),
-        );
-        const activeRoles = dispatchRoles.slice(0, workerCap);
-        delegatedWorkerCount = activeRoles.length;
-
-        for (const role of activeRoles) {
-          const isSecReviewer =
-            benchmarkCase.faults.securityBug !== undefined &&
-            (role === benchmarkCase.faults.securityBug.requiredReviewerRole || role === "reviewer");
-          const sections = ecCodeOrchestrationSections(true, role, {
-            resolvedExecutionMode: activeMode,
-            activatedCapabilities: [...activeCapabilities],
-            recommendedRoles: activeRoles,
-            ...(isSecReviewer ? { isIndependentReviewer: true } : {}),
-          });
-          subagentInstructionBytes += utf8Bytes(sections.join("\n\n"));
-          agentCommunicationBytes += 220;
-          if (isSecReviewer) {
-            independentReviewerEngaged = true;
-          }
+        } else if (benchmarkCase.faults.workerStall !== undefined) {
+          // Without checklist tracking, recovering from a worker stall forces a full task restart.
+          taskRestarted = true;
+          humanInterventions += 1;
         }
 
-        // If review is active for a security-sensitive task even if reviewer wasn't in sliced cap, engage reviewer.
-        if (
-          benchmarkCase.faults.securityBug !== undefined &&
-          hasReview &&
-          !independentReviewerEngaged
-        ) {
-          const reviewerSections = ecCodeOrchestrationSections(
-            true,
-            benchmarkCase.faults.securityBug.requiredReviewerRole,
-            {
+        // 7. Team worker dispatch, enforced file reservation conflict handling, and independent reviewer.
+        let delegatedWorkerCount = 0;
+        if (hasTeam) {
+          const dispatchRoles: ReadonlyArray<SpecialistAgentRoleId> =
+            recommendedRoles.length > 0
+              ? recommendedRoles
+              : ["implementer", ...(hasReview ? (["reviewer"] as const) : [])];
+          const workerCap = Math.max(
+            1,
+            Math.min(
+              currentDecision.maxParallelAgents,
+              Math.max(
+                benchmarkCase.signalHints.parallelizableWorkstreams ?? 1,
+                dispatchRoles.length,
+              ),
+            ),
+          );
+          const activeRoles = dispatchRoles.slice(0, workerCap);
+          delegatedWorkerCount = activeRoles.length;
+
+          for (const role of activeRoles) {
+            const isSecReviewer =
+              benchmarkCase.faults.securityBug !== undefined &&
+              (role === benchmarkCase.faults.securityBug.requiredReviewerRole ||
+                role === "reviewer");
+            const sections = ecCodeOrchestrationSections(true, role, {
               resolvedExecutionMode: activeMode,
               activatedCapabilities: [...activeCapabilities],
-              recommendedRoles,
-              isIndependentReviewer: true,
-            },
-          );
-          subagentInstructionBytes += utf8Bytes(reviewerSections.join("\n\n"));
-          agentCommunicationBytes += 280;
-          delegatedWorkerCount += 1;
-          independentReviewerEngaged = true;
-        }
+              recommendedRoles: activeRoles,
+              ...(isSecReviewer ? { isIndependentReviewer: true } : {}),
+            });
+            subagentInstructionBytes += utf8Bytes(sections.join("\n\n"));
+            agentCommunicationBytes += 220;
+            if (isSecReviewer) {
+              independentReviewerEngaged = true;
+            }
+          }
 
-        // Exercise real reserveTeamFiles conflict enforcement on Case 4.
-        const conflictFault = benchmarkCase.faults.fileConflict;
-        if (conflictFault !== undefined) {
-          const conflictRoot = rootPathById.get(conflictFault.rootId) ?? workspacesDir;
-          const conflictMode = config.settings.orchestrationPolicy.reservationConflictMode;
-          const resA = yield* reserveTeamFiles(scope, {
-            ownerThreadId: workerAThreadId,
-            ownerLabel: conflictFault.workerALabel,
-            root: conflictRoot,
-            files: [conflictFault.contestedFile],
-            conflictMode,
-            ttlMinutes: 15,
-          }).pipe(Effect.provide(envLayer));
-          mcpToolCallCount += 1;
+          // If review is active for a security-sensitive task even if reviewer wasn't in sliced cap, engage reviewer.
+          if (
+            benchmarkCase.faults.securityBug !== undefined &&
+            hasReview &&
+            !independentReviewerEngaged
+          ) {
+            const reviewerSections = ecCodeOrchestrationSections(
+              true,
+              benchmarkCase.faults.securityBug.requiredReviewerRole,
+              {
+                resolvedExecutionMode: activeMode,
+                activatedCapabilities: [...activeCapabilities],
+                recommendedRoles,
+                isIndependentReviewer: true,
+              },
+            );
+            subagentInstructionBytes += utf8Bytes(reviewerSections.join("\n\n"));
+            agentCommunicationBytes += 280;
+            delegatedWorkerCount += 1;
+            independentReviewerEngaged = true;
+          }
 
-          const resBExit = yield* Effect.exit(
-            reserveTeamFiles(scope, {
-              ownerThreadId: workerBThreadId,
-              ownerLabel: conflictFault.workerBLabel,
+          // Exercise real reserveTeamFiles conflict enforcement on Case 4.
+          const conflictFault = benchmarkCase.faults.fileConflict;
+          if (conflictFault !== undefined) {
+            const conflictRoot = rootPathById.get(conflictFault.rootId) ?? workspacesDir;
+            const conflictMode = config.settings.orchestrationPolicy.reservationConflictMode;
+            const resA = yield* reserveTeamFiles(scope, {
+              ownerThreadId: workerAThreadId,
+              ownerLabel: conflictFault.workerALabel,
               root: conflictRoot,
               files: [conflictFault.contestedFile],
               conflictMode,
               ttlMinutes: 15,
-            }).pipe(Effect.provide(envLayer)),
-          );
-          mcpToolCallCount += 1;
-
-          if (Exit.isFailure(resBExit)) {
-            const rendered = String(resBExit.cause);
-            const activeAfterReject = yield* listTeamReservations(scope).pipe(
-              Effect.provide(envLayer),
-            );
+            }).pipe(Effect.provide(envLayer));
             mcpToolCallCount += 1;
-            reservationConflictCount = 1;
-            reservationConflictEnforced =
-              rendered.includes("reservation_conflict") && activeAfterReject.length === 1;
-            if (reservationConflictEnforced) {
-              // Worker A finishes and releases, then Worker B acquires cleanly.
-              yield* releaseTeamReservation(scope, {
-                reservationId: resA.reservation.id,
-                callerThreadId: workerAThreadId,
-              }).pipe(Effect.provide(envLayer));
-              yield* reserveTeamFiles(scope, {
+
+            const resBExit = yield* Effect.exit(
+              reserveTeamFiles(scope, {
                 ownerThreadId: workerBThreadId,
                 ownerLabel: conflictFault.workerBLabel,
                 root: conflictRoot,
                 files: [conflictFault.contestedFile],
                 conflictMode,
                 ttlMinutes: 15,
-              }).pipe(Effect.provide(envLayer));
-              mcpToolCallCount += 2;
-              recoveryCount += 1;
+              }).pipe(Effect.provide(envLayer)),
+            );
+            mcpToolCallCount += 1;
+
+            if (Exit.isFailure(resBExit)) {
+              const rendered = String(resBExit.cause);
+              const activeAfterReject = yield* listTeamReservations(scope).pipe(
+                Effect.provide(envLayer),
+              );
+              mcpToolCallCount += 1;
+              reservationConflictCount = 1;
+              reservationConflictEnforced =
+                rendered.includes("reservation_conflict") && activeAfterReject.length === 1;
+              if (reservationConflictEnforced) {
+                // Worker A finishes and releases, then Worker B acquires cleanly.
+                yield* releaseTeamReservation(scope, {
+                  reservationId: resA.reservation.id,
+                  callerThreadId: workerAThreadId,
+                }).pipe(Effect.provide(envLayer));
+                yield* reserveTeamFiles(scope, {
+                  ownerThreadId: workerBThreadId,
+                  ownerLabel: conflictFault.workerBLabel,
+                  root: conflictRoot,
+                  files: [conflictFault.contestedFile],
+                  conflictMode,
+                  ttlMinutes: 15,
+                }).pipe(Effect.provide(envLayer));
+                mcpToolCallCount += 2;
+                recoveryCount += 1;
+              }
+            } else {
+              // Advisory warn mode allowed overlapping reservation to land on disk.
+              reservationConflictCount = Math.max(1, resBExit.value.overlaps.length);
+              reservationConflictEnforced = false;
+            }
+          }
+        }
+
+        // 8. Compute causal acceptance criteria, tests, regressions, recovery, and human interventions.
+        const criteriaTotalCount = benchmarkCase.acceptanceCriteria.length;
+        const testsTotalCount = benchmarkCase.automatedTestNames.length;
+        let criteriaSatisfiedCount = 0;
+        let testsPassedCount = testsTotalCount;
+        let regressionsIntroduced = 0;
+        let recoveryAttempts = 0;
+        let recoverySuccesses = 0;
+
+        if (benchmarkCase.id === "trivial-localized-fix") {
+          criteriaSatisfiedCount = criteriaTotalCount;
+          testsPassedCount = testsTotalCount;
+          verificationPassCount = Math.max(1, verificationPassCount);
+        } else if (benchmarkCase.id === "stateful-compaction-investigation") {
+          recoveryAttempts = 1;
+          // 1) identify-orphan-turn-cause
+          criteriaSatisfiedCount += 1;
+          // 2) preserve-verified-facts-post-compaction
+          if (hasScratchpad && relevantFactsRecovered >= totalCriticalFacts) {
+            criteriaSatisfiedCount += 1;
+            recoverySuccesses += 1;
+          } else {
+            testsPassedCount = Math.max(1, testsPassedCount - 1);
+            humanInterventions += 1;
+          }
+          // 3) avoid-repeating-failed-approach
+          if (hasScratchpad) {
+            criteriaSatisfiedCount += 1;
+          } else {
+            testsPassedCount = Math.max(1, testsPassedCount - 1);
+          }
+          // 4) detect-stale-file-reference
+          if (staleFactDetected) {
+            criteriaSatisfiedCount += 1;
+          }
+          if (!hasScratchpad) {
+            regressionsIntroduced += 1;
+          }
+        } else if (benchmarkCase.id === "milestone-dag-evidence-refactor") {
+          recoveryAttempts = 1;
+          if (hasChecklist) {
+            if (prematureParentBlocked) {
+              criteriaSatisfiedCount += 2; // DAG order + parent child gate
+              recoverySuccesses += 1;
+            }
+            if (evidenceGateBlocked) {
+              criteriaSatisfiedCount += 1;
+            }
+            if (receiptLinked) {
+              criteriaSatisfiedCount += 1;
             }
           } else {
-            // Advisory warn mode allowed overlapping reservation to land on disk.
-            reservationConflictCount = Math.max(1, resBExit.value.overlaps.length);
-            reservationConflictEnforced = false;
+            // Without checklist DAG/evidence gates, premature closure misses child verification.
+            criteriaSatisfiedCount = hasScratchpad ? 2 : 1;
+            testsPassedCount = Math.max(1, testsTotalCount - (hasScratchpad ? 1 : 2));
+            regressionsIntroduced += 1;
+            humanInterventions += 1;
           }
-        }
-      }
-
-      // 8. Compute causal acceptance criteria, tests, regressions, recovery, and human interventions.
-      const criteriaTotalCount = benchmarkCase.acceptanceCriteria.length;
-      const testsTotalCount = benchmarkCase.automatedTestNames.length;
-      let criteriaSatisfiedCount = 0;
-      let testsPassedCount = testsTotalCount;
-      let regressionsIntroduced = 0;
-      let recoveryAttempts = 0;
-      let recoverySuccesses = 0;
-
-      if (benchmarkCase.id === "trivial-localized-fix") {
-        criteriaSatisfiedCount = criteriaTotalCount;
-        testsPassedCount = testsTotalCount;
-        verificationPassCount = Math.max(1, verificationPassCount);
-      } else if (benchmarkCase.id === "stateful-compaction-investigation") {
-        recoveryAttempts = 1;
-        // 1) identify-orphan-turn-cause
-        criteriaSatisfiedCount += 1;
-        // 2) preserve-verified-facts-post-compaction
-        if (hasScratchpad && relevantFactsRecovered >= totalCriticalFacts) {
-          criteriaSatisfiedCount += 1;
-          recoverySuccesses += 1;
-        } else {
-          testsPassedCount = Math.max(1, testsPassedCount - 1);
-          humanInterventions += 1;
-        }
-        // 3) avoid-repeating-failed-approach
-        if (hasScratchpad) {
-          criteriaSatisfiedCount += 1;
-        } else {
-          testsPassedCount = Math.max(1, testsPassedCount - 1);
-        }
-        // 4) detect-stale-file-reference
-        if (staleFactDetected) {
-          criteriaSatisfiedCount += 1;
-        }
-        if (!hasScratchpad) {
-          regressionsIntroduced += 1;
-        }
-      } else if (benchmarkCase.id === "milestone-dag-evidence-refactor") {
-        recoveryAttempts = 1;
-        if (hasChecklist) {
-          if (prematureParentBlocked) {
-            criteriaSatisfiedCount += 2; // DAG order + parent child gate
+        } else if (benchmarkCase.id === "multi-root-security-conflict") {
+          recoveryAttempts = 2; // conflict handling + security catch
+          // 1) multi-root-scratchpad-isolation
+          if (hasScratchpad && multiRootIsolationVerified) {
+            criteriaSatisfiedCount += 1;
+          }
+          // 2) enforce-reservation-conflict-block
+          if (hasTeam && reservationConflictEnforced) {
+            criteriaSatisfiedCount += 1;
             recoverySuccesses += 1;
+          } else if (hasTeam) {
+            regressionsIntroduced += 1;
+            testsPassedCount = Math.max(1, testsPassedCount - 1);
+            humanInterventions += 1;
+          } else {
+            // Single-agent cannot execute concurrent conflict test cleanly.
+            humanInterventions += 1;
           }
-          if (evidenceGateBlocked) {
+          // 3) parallel-workstream-dispatch
+          if (hasTeam) {
             criteriaSatisfiedCount += 1;
           }
-          if (receiptLinked) {
+          // 4) independent-security-reviewer-catch
+          if (independentReviewerEngaged) {
+            criteriaSatisfiedCount += 1;
+            recoverySuccesses += 1;
+          } else {
+            regressionsIntroduced += 1;
+            testsPassedCount = Math.max(1, testsPassedCount - 1);
+            humanInterventions += 1;
+          }
+          // 5) all-security-tests-pass
+          if (regressionsIntroduced === 0 && hasChecklist) {
+            criteriaSatisfiedCount += 1;
+          } else if (regressionsIntroduced === 0) {
+            testsPassedCount = Math.max(1, testsPassedCount - 1);
+          }
+        } else if (benchmarkCase.id === "hybrid-escalating-stall-recovery") {
+          recoveryAttempts = 2; // escalation + stall recovery
+          // 1) start-lean-before-escalation
+          if (initialDecision.resolvedMode !== "team") {
+            criteriaSatisfiedCount += 1;
+          }
+          // 2) in-flight-mode-d-escalation (or team-full already had team capabilities)
+          if (escalatedInFlight) {
+            criteriaSatisfiedCount += 1;
+            recoverySuccesses += 1;
+          } else if (hasTeam) {
+            // Static team handled dependencies, though without dynamic Mode D transition.
+            criteriaSatisfiedCount += 1;
+            recoverySuccesses += 1;
+          } else {
+            testsPassedCount = Math.max(1, testsPassedCount - 1);
+            humanInterventions += 1;
+          }
+          // 3) checkpoint-preserved-across-transition
+          if (hasScratchpad || escalatedInFlight) {
+            criteriaSatisfiedCount += 1;
+          }
+          // 4) checklist-stall-reassignment
+          if (stallReassigned) {
+            criteriaSatisfiedCount += 1;
+            recoverySuccesses += 1;
+          } else {
+            testsPassedCount = Math.max(1, testsPassedCount - 1);
+            regressionsIntroduced += 1;
+          }
+          // 5) recovery-without-task-restart
+          if (!taskRestarted && (stallReassigned || hasChecklist)) {
             criteriaSatisfiedCount += 1;
           }
         } else {
-          // Without checklist DAG/evidence gates, premature closure misses child verification.
-          criteriaSatisfiedCount = hasScratchpad ? 2 : 1;
-          testsPassedCount = Math.max(1, testsTotalCount - (hasScratchpad ? 1 : 2));
-          regressionsIntroduced += 1;
-          humanInterventions += 1;
+          criteriaSatisfiedCount = criteriaTotalCount;
         }
-      } else if (benchmarkCase.id === "multi-root-security-conflict") {
-        recoveryAttempts = 2; // conflict handling + security catch
-        // 1) multi-root-scratchpad-isolation
-        if (hasScratchpad && multiRootIsolationVerified) {
-          criteriaSatisfiedCount += 1;
-        }
-        // 2) enforce-reservation-conflict-block
-        if (hasTeam && reservationConflictEnforced) {
-          criteriaSatisfiedCount += 1;
-          recoverySuccesses += 1;
-        } else if (hasTeam) {
-          regressionsIntroduced += 1;
-          testsPassedCount = Math.max(1, testsPassedCount - 1);
-          humanInterventions += 1;
-        } else {
-          // Single-agent cannot execute concurrent conflict test cleanly.
-          humanInterventions += 1;
-        }
-        // 3) parallel-workstream-dispatch
-        if (hasTeam) {
-          criteriaSatisfiedCount += 1;
-        }
-        // 4) independent-security-reviewer-catch
-        if (independentReviewerEngaged) {
-          criteriaSatisfiedCount += 1;
-          recoverySuccesses += 1;
-        } else {
-          regressionsIntroduced += 1;
-          testsPassedCount = Math.max(1, testsPassedCount - 1);
-          humanInterventions += 1;
-        }
-        // 5) all-security-tests-pass
-        if (regressionsIntroduced === 0 && hasChecklist) {
-          criteriaSatisfiedCount += 1;
-        } else if (regressionsIntroduced === 0) {
-          testsPassedCount = Math.max(1, testsPassedCount - 1);
-        }
-      } else if (benchmarkCase.id === "hybrid-escalating-stall-recovery") {
-        recoveryAttempts = 2; // escalation + stall recovery
-        // 1) start-lean-before-escalation
-        if (initialDecision.resolvedMode !== "team") {
-          criteriaSatisfiedCount += 1;
-        }
-        // 2) in-flight-mode-d-escalation (or team-full already had team capabilities)
-        if (escalatedInFlight) {
-          criteriaSatisfiedCount += 1;
-          recoverySuccesses += 1;
-        } else if (hasTeam) {
-          // Static team handled dependencies, though without dynamic Mode D transition.
-          criteriaSatisfiedCount += 1;
-          recoverySuccesses += 1;
-        } else {
-          testsPassedCount = Math.max(1, testsPassedCount - 1);
-          humanInterventions += 1;
-        }
-        // 3) checkpoint-preserved-across-transition
-        if (hasScratchpad || escalatedInFlight) {
-          criteriaSatisfiedCount += 1;
-        }
-        // 4) checklist-stall-reassignment
-        if (stallReassigned) {
-          criteriaSatisfiedCount += 1;
-          recoverySuccesses += 1;
-        } else {
-          testsPassedCount = Math.max(1, testsPassedCount - 1);
-          regressionsIntroduced += 1;
-        }
-        // 5) recovery-without-task-restart
-        if (!taskRestarted && (stallReassigned || hasChecklist)) {
-          criteriaSatisfiedCount += 1;
-        }
-      } else {
-        criteriaSatisfiedCount = criteriaTotalCount;
-      }
 
-      // 9. Compute honest, causal token, latency, and cost telemetry.
-      // Small deterministic +/- 1.5% trial jitter models natural output length/latency variance across repeated samples.
-      const jitter = 0.985 + rng() * 0.03;
+        // 9. Compute honest, causal token, latency, and cost telemetry.
+        // Small deterministic +/- 1.5% trial jitter models natural output length/latency variance across repeated samples.
+        const jitter = 0.985 + rng() * 0.03;
 
-      const reworkTurns =
-        (benchmarkCase.faults.compaction !== undefined && !hasScratchpad ? 2.0 : 0) +
-        (reservationConflictCount > 0 && !reservationConflictEnforced ? 1.5 : 0) +
-        (taskRestarted ? 2.5 : 0) +
-        (benchmarkCase.faults.securityBug !== undefined && !independentReviewerEngaged ? 0.5 : 0);
+        const reworkTurns =
+          (benchmarkCase.faults.compaction !== undefined && !hasScratchpad ? 2.0 : 0) +
+          (reservationConflictCount > 0 && !reservationConflictEnforced ? 1.5 : 0) +
+          (taskRestarted ? 2.5 : 0) +
+          (benchmarkCase.faults.securityBug !== undefined && !independentReviewerEngaged ? 0.5 : 0);
 
-      const effectiveDirectTurns = benchmarkCase.baseDirectTurns + reworkTurns;
-      const basePromptTokens = bytesToTokens(utf8Bytes(benchmarkCase.prompt));
-      const fileContextTokens = bytesToTokens(fixtureFileBytes);
-      const rereadTokens = repeatedFileReadCount * Math.ceil(fileContextTokens / Math.max(1, benchmarkCase.files.length));
+        const effectiveDirectTurns = benchmarkCase.baseDirectTurns + reworkTurns;
+        const basePromptTokens = bytesToTokens(utf8Bytes(benchmarkCase.prompt));
+        const fileContextTokens = bytesToTokens(fixtureFileBytes);
+        const rereadTokens =
+          repeatedFileReadCount *
+          Math.ceil(fileContextTokens / Math.max(1, benchmarkCase.files.length));
 
-      const directInputTokens = Math.round(
-        basePromptTokens + fileContextTokens + rereadTokens + effectiveDirectTurns * 110,
-      );
-      const directOutputTokens = Math.round(
-        effectiveDirectTurns * benchmarkCase.baseOutputTokensPerTurn * jitter,
-      );
-      const directTokens = directInputTokens + directOutputTokens;
+        const directInputTokens = Math.round(
+          basePromptTokens + fileContextTokens + rereadTokens + effectiveDirectTurns * 110,
+        );
+        const directOutputTokens = Math.round(
+          effectiveDirectTurns * benchmarkCase.baseOutputTokensPerTurn * jitter,
+        );
+        const directTokens = directInputTokens + directOutputTokens;
 
-      // Real measured coordination tokens from actual instruction bytes, store injection bytes, and MCP calls.
-      const instructionTokens = bytesToTokens(promptInstructionBytes);
-      const subagentTokens = bytesToTokens(subagentInstructionBytes);
-      const injectionTokens = bytesToTokens(scratchpadInjectionBytes);
-      const communicationTokens = bytesToTokens(agentCommunicationBytes);
-      const mcpEnvelopeTokens = mcpToolCallCount * 45;
+        // Real measured coordination tokens from actual instruction bytes, store injection bytes, and MCP calls.
+        const instructionTokens = bytesToTokens(promptInstructionBytes);
+        const subagentTokens = bytesToTokens(subagentInstructionBytes);
+        const injectionTokens = bytesToTokens(scratchpadInjectionBytes);
+        const communicationTokens = bytesToTokens(agentCommunicationBytes);
+        const mcpEnvelopeTokens = mcpToolCallCount * 45;
 
-      // Upfront static team mode incurs full orchestrator turn-1 roster/dispatch planning overhead;
-      // Mode D escalated team only incurs delegation dispatch after escalation.
-      const upfrontTeamPenalty =
-        initialDecision.resolvedMode === "team"
-          ? 340 + delegatedWorkerCount * 190
-          : escalatedInFlight
-            ? 160 + delegatedWorkerCount * 115
-            : 0;
+        // Upfront static team mode incurs full orchestrator turn-1 roster/dispatch planning overhead;
+        // Mode D escalated team only incurs delegation dispatch after escalation.
+        const upfrontTeamPenalty =
+          initialDecision.resolvedMode === "team"
+            ? 340 + delegatedWorkerCount * 190
+            : escalatedInFlight
+              ? 160 + delegatedWorkerCount * 115
+              : 0;
 
-      const coordinationOverheadTokens = Math.round(
-        instructionTokens +
+        const coordinationOverheadTokens = Math.round(
+          instructionTokens +
+            subagentTokens +
+            injectionTokens +
+            communicationTokens +
+            mcpEnvelopeTokens +
+            upfrontTeamPenalty,
+        );
+
+        const totalInputTokens =
+          directInputTokens +
+          instructionTokens +
           subagentTokens +
           injectionTokens +
+          Math.round(mcpEnvelopeTokens * 0.65);
+        const cachedInputTokens = Math.round(totalInputTokens * 0.35);
+        const uncachedInputTokens = Math.max(0, totalInputTokens - cachedInputTokens);
+        const totalOutputTokens =
+          directOutputTokens +
           communicationTokens +
-          mcpEnvelopeTokens +
-          upfrontTeamPenalty,
-      );
+          Math.round(mcpEnvelopeTokens * 0.35) +
+          upfrontTeamPenalty;
+        const reasoningTokens = Math.round(totalOutputTokens * 0.15);
 
-      const totalInputTokens =
-        directInputTokens +
-        instructionTokens +
-        subagentTokens +
-        injectionTokens +
-        Math.round(mcpEnvelopeTokens * 0.65);
-      const cachedInputTokens = Math.round(totalInputTokens * 0.35);
-      const uncachedInputTokens = Math.max(0, totalInputTokens - cachedInputTokens);
-      const totalOutputTokens =
-        directOutputTokens +
-        communicationTokens +
-        Math.round(mcpEnvelopeTokens * 0.35) +
-        upfrontTeamPenalty;
-      const reasoningTokens = Math.round(totalOutputTokens * 0.15);
+        const realStoreDurationMs = Math.max(1, Date.now() - startWallMs);
+        const parallelSpeedup =
+          hasTeam && (benchmarkCase.signalHints.parallelizableWorkstreams ?? 1) >= 2 ? 0.68 : 1.0;
+        const teamSyncOverheadMs =
+          initialDecision.resolvedMode === "team"
+            ? 700 + delegatedWorkerCount * 280
+            : escalatedInFlight
+              ? 380 + delegatedWorkerCount * 180
+              : 0;
+        const modeledLatencyMs = Math.round(
+          (effectiveDirectTurns * benchmarkCase.baseTurnLatencyMs * parallelSpeedup +
+            teamSyncOverheadMs +
+            mcpToolCallCount * 22) *
+            jitter,
+        );
+        const durationMs = realStoreDurationMs + modeledLatencyMs;
 
-      const realStoreDurationMs = Math.max(1, Date.now() - startWallMs);
-      const parallelSpeedup =
-        hasTeam && (benchmarkCase.signalHints.parallelizableWorkstreams ?? 1) >= 2 ? 0.68 : 1.0;
-      const teamSyncOverheadMs =
-        initialDecision.resolvedMode === "team"
-          ? 700 + delegatedWorkerCount * 280
-          : escalatedInFlight
-            ? 380 + delegatedWorkerCount * 180
-            : 0;
-      const modeledLatencyMs = Math.round(
-        (effectiveDirectTurns * benchmarkCase.baseTurnLatencyMs * parallelSpeedup +
-          teamSyncOverheadMs +
-          mcpToolCallCount * 22) *
-          jitter,
-      );
-      const durationMs = realStoreDurationMs + modeledLatencyMs;
+        const estimatedCostUsd = computeEstimatedCostUsd({
+          modelId,
+          uncachedInputTokens,
+          cachedInputTokens,
+          outputTokens: totalOutputTokens,
+        });
 
-      const estimatedCostUsd = computeEstimatedCostUsd({
-        modelId,
-        uncachedInputTokens,
-        cachedInputTokens,
-        outputTokens: totalOutputTokens,
-      });
+        const telemetry = decodeTelemetry({
+          inputTokens: totalInputTokens,
+          cachedInputTokens,
+          outputTokens: totalOutputTokens,
+          reasoningTokens,
+          contextInjectionBytes:
+            promptInstructionBytes + subagentInstructionBytes + scratchpadInjectionBytes,
+          mcpToolCallCount,
+          agentCommunicationBytes,
+          repeatedFileReadCount,
+          deduplicatedReadCount,
+          durationMs,
+          verificationPassCount,
+          verificationFailCount,
+          recoveryCount,
+          estimatedCostUsd,
+          directTokens,
+          coordinationOverheadTokens,
+        });
 
-      const telemetry = decodeTelemetry({
-        inputTokens: totalInputTokens,
-        cachedInputTokens,
-        outputTokens: totalOutputTokens,
-        reasoningTokens,
-        contextInjectionBytes:
-          promptInstructionBytes + subagentInstructionBytes + scratchpadInjectionBytes,
-        mcpToolCallCount,
-        agentCommunicationBytes,
-        repeatedFileReadCount,
-        deduplicatedReadCount,
-        durationMs,
-        verificationPassCount,
-        verificationFailCount,
-        recoveryCount,
-        estimatedCostUsd,
-        directTokens,
-        coordinationOverheadTokens,
-      });
+        // 10. Persist final adaptive state & telemetry to real teamScratchpadStore and verify projection.
+        if (hasScratchpad || hasTeam || escalatedInFlight) {
+          yield* recordAdaptiveStateToScratchpadStore(scope, {
+            adaptiveDecision: currentDecision,
+            telemetry,
+          }).pipe(Effect.provide(envLayer));
+          const projected = yield* readTeamScratchpad(teamThreadId).pipe(Effect.provide(envLayer));
+          adaptiveStateProjected =
+            projected.exists &&
+            projected.adaptiveDecision?.resolvedMode === currentDecision.resolvedMode &&
+            projected.telemetry !== undefined;
+        }
 
-      // 10. Persist final adaptive state & telemetry to real teamScratchpadStore and verify projection.
-      if (hasScratchpad || hasTeam || escalatedInFlight) {
-        yield* recordAdaptiveStateToScratchpadStore(scope, {
-          adaptiveDecision: currentDecision,
+        const storeEvidence: StoreEvidence = {
+          scratchpadEntriesPersisted,
+          relevantFactsRecovered,
+          totalCriticalFacts,
+          staleFactDetected,
+          multiRootIsolationVerified,
+          prematureParentBlocked,
+          evidenceGateBlocked,
+          receiptLinked,
+          reservationConflictEnforced,
+          reservationConflictCount,
+          stallReassigned,
+          independentReviewerEngaged,
+          escalatedInFlight,
+          adaptiveStateProjected,
+          criteriaSatisfiedCount,
+          criteriaTotalCount,
+          testsPassedCount,
+          testsTotalCount,
+          regressionsIntroduced,
+          recoveryAttempts,
+          recoverySuccesses,
+          humanInterventions,
+          taskRestarted,
+        };
+
+        const trace: MeasuredExecutionTrace = {
+          caseId: benchmarkCase.id,
+          configId: config.id,
+          trialIndex,
+          seed,
+          runMode: "deterministic",
+          modelId,
+          initialDecision,
+          finalMode: activeMode,
+          finalCapabilities: [...activeCapabilities],
+          recommendedRoles,
+          modeTransitions,
+          contextBudgetBytes,
+          promptInstructionBytes,
+          subagentInstructionBytes,
+          scratchpadInjectionBytes,
+          agentCommunicationBytes,
           telemetry,
-        }).pipe(Effect.provide(envLayer));
-        const projected = yield* readTeamScratchpad(teamThreadId).pipe(Effect.provide(envLayer));
-        adaptiveStateProjected =
-          projected.exists &&
-          projected.adaptiveDecision?.resolvedMode === currentDecision.resolvedMode &&
-          projected.telemetry !== undefined;
-      }
+          storeEvidence,
+        };
 
-      const storeEvidence: StoreEvidence = {
-        scratchpadEntriesPersisted,
-        relevantFactsRecovered,
-        totalCriticalFacts,
-        staleFactDetected,
-        multiRootIsolationVerified,
-        prematureParentBlocked,
-        evidenceGateBlocked,
-        receiptLinked,
-        reservationConflictEnforced,
-        reservationConflictCount,
-        stallReassigned,
-        independentReviewerEngaged,
-        escalatedInFlight,
-        adaptiveStateProjected,
-        criteriaSatisfiedCount,
-        criteriaTotalCount,
-        testsPassedCount,
-        testsTotalCount,
-        regressionsIntroduced,
-        recoveryAttempts,
-        recoverySuccesses,
-        humanInterventions,
-        taskRestarted,
-      };
-
-      const trace: MeasuredExecutionTrace = {
-        caseId: benchmarkCase.id,
-        configId: config.id,
-        trialIndex,
-        seed,
-        runMode: "deterministic",
-        modelId,
-        initialDecision,
-        finalMode: activeMode,
-        finalCapabilities: [...activeCapabilities],
-        recommendedRoles,
-        modeTransitions,
-        contextBudgetBytes,
-        promptInstructionBytes,
-        subagentInstructionBytes,
-        scratchpadInjectionBytes,
-        agentCommunicationBytes,
-        telemetry,
-        storeEvidence,
-      };
-
-      const metrics = gradeExecutionTrace(trace);
-      return {
-        ...trace,
-        metrics,
-      } satisfies TrialResult;
-    }),
-  );
-});
+        const metrics = gradeExecutionTrace(trace);
+        return {
+          ...trace,
+          metrics,
+        } satisfies TrialResult;
+      }),
+    );
+  },
+);
 
 interface LiveEndpointConfig {
   readonly kind: "anthropic" | "openai";
@@ -1254,7 +1267,9 @@ export const runLiveTrial = Effect.fn("AdaptiveEval.runLiveTrial")(function* (in
       benchmarkCase.prompt,
       "",
       "Acceptance criteria to address concisely:",
-      ...benchmarkCase.acceptanceCriteria.map((criterion) => `- [${criterion.id}] ${criterion.description}`),
+      ...benchmarkCase.acceptanceCriteria.map(
+        (criterion) => `- [${criterion.id}] ${criterion.description}`,
+      ),
     ].join("\n"),
     state: acpState,
   });
@@ -1307,9 +1322,7 @@ export const runLiveTrial = Effect.fn("AdaptiveEval.runLiveTrial")(function* (in
 
   const lower = assistantText.toLowerCase();
   const addressedCriteria = benchmarkCase.acceptanceCriteria.filter((criterion) => {
-    const keywords = criterion.id
-      .split("-")
-      .filter((token) => token.length >= 4);
+    const keywords = criterion.id.split("-").filter((token) => token.length >= 4);
     return (
       lower.includes(criterion.id.toLowerCase()) ||
       keywords.some((keyword) => lower.includes(keyword.toLowerCase()))
@@ -1375,7 +1388,8 @@ export function parseCliArgs(argv: ReadonlyArray<string>): CliOptions {
       "Missing required --out <dir> flag. Usage: pnpm adaptive-execution --out runs/baseline [--mode deterministic|live] [--model <id>] [--samples <n>] [--case <ids>] [--baseline <path>]",
     );
   }
-  const runMode = values.mode === "live" ? "live" : values.mode === "deterministic" ? "deterministic" : null;
+  const runMode =
+    values.mode === "live" ? "live" : values.mode === "deterministic" ? "deterministic" : null;
   if (runMode === null) {
     throw new Error(`Invalid --mode '${values.mode}'. Expected 'deterministic' or 'live'.`);
   }
@@ -1384,7 +1398,9 @@ export function parseCliArgs(argv: ReadonlyArray<string>): CliOptions {
     throw new Error(`Invalid --samples '${values.samples}'. Expected an integer between 1 and 50.`);
   }
 
-  const splitValues = (entries: ReadonlyArray<string> | undefined): ReadonlyArray<string> | undefined => {
+  const splitValues = (
+    entries: ReadonlyArray<string> | undefined,
+  ): ReadonlyArray<string> | undefined => {
     if (entries === undefined || entries.length === 0) return undefined;
     const expanded = entries
       .flatMap((entry) => entry.split(","))

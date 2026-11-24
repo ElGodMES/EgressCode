@@ -164,8 +164,7 @@ const adaptiveOrchestrationSections = (
   }
 
   // Mode C (team) or Mode D escalated with specialist roles / independent reviewer guidance.
-  const includeScratchpad =
-    adaptive.activatedCapabilities === undefined || caps.has("scratchpad");
+  const includeScratchpad = adaptive.activatedCapabilities === undefined || caps.has("scratchpad");
   const includeChecklist = adaptive.activatedCapabilities === undefined || caps.has("checklist");
   const rolesBullet = subagent ? undefined : formatSpecialistRolesBullet(adaptive.recommendedRoles);
 
@@ -174,7 +173,7 @@ const adaptiveOrchestrationSections = (
     "",
     "Ordinary coding tasks need no EC tools.",
     "",
-    '- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider\'s model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider\'s model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.',
+    "- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:\"worktree\"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.",
     rosterResolved
       ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET
       : EC_CODE_ORCHESTRATION_DISCOVERY_BULLET,
@@ -470,7 +469,11 @@ export function ecOrchestrationPrompt(input: {
   if (!input.orchestrationDelivered) {
     return prependEcOrchestrationInstructions(
       input.prompt,
-      orchestrationInstructions(input.hasDeviceTools, input.rosterResolved === true, input.adaptive),
+      orchestrationInstructions(
+        input.hasDeviceTools,
+        input.rosterResolved === true,
+        input.adaptive,
+      ),
     );
   }
   return input.hasDeviceTools && !input.deviceInstructionsDelivered

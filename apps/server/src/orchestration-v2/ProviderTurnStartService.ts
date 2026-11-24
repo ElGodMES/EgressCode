@@ -376,7 +376,8 @@ export function formatSelectiveAdaptiveTeamState(input: {
   const checklistLines =
     wantsChecklist && input.checklistItems !== undefined && input.checklistItems.length > 0
       ? input.checklistItems.map(
-          (item) => `- [${item.status}] ${item.id}${item.owner ? ` (${item.owner})` : ""} ${item.text}`,
+          (item) =>
+            `- [${item.status}] ${item.id}${item.owner ? ` (${item.owner})` : ""} ${item.text}`,
         )
       : [];
   const trimmedScratchpad =
@@ -488,12 +489,10 @@ function mergeFollowUpSignals(
       base.requiresCrossSurfaceParity || followUp.requiresCrossSurfaceParity,
     requiresIndependentVerification:
       base.requiresIndependentVerification || followUp.requiresIndependentVerification,
-    hasSecuritySensitiveScope:
-      base.hasSecuritySensitiveScope || followUp.hasSecuritySensitiveScope,
+    hasSecuritySensitiveScope: base.hasSecuritySensitiveScope || followUp.hasSecuritySensitiveScope,
     hasExistingScratchpadState:
       base.hasExistingScratchpadState || followUp.hasExistingScratchpadState,
-    hasExistingChecklistState:
-      base.hasExistingChecklistState || followUp.hasExistingChecklistState,
+    hasExistingChecklistState: base.hasExistingChecklistState || followUp.hasExistingChecklistState,
     ...(detectedDomains.length > 0 ? { detectedDomains } : {}),
     promptCharCount: Math.max(base.promptCharCount, followUp.promptCharCount),
   };
@@ -662,56 +661,58 @@ export const layer: Layer.Layer<
         Effect.provideService(Path.Path, path),
         Effect.provideService(ServerConfig.ServerConfig, serverConfig),
         Effect.provideService(ThreadManagementService.ThreadManagementService, threadManagement),
-        Effect.catchCause(() => Effect.succeed<OrchestrationV2ThreadScratchpad | undefined>(undefined)),
+        Effect.catchCause(() =>
+          Effect.succeed<OrchestrationV2ThreadScratchpad | undefined>(undefined),
+        ),
       );
     });
 
-    const loadSelectiveModeContext = Effect.fn(
-      "ProviderTurnStartService.loadSelectiveModeContext",
-    )(function* (input: {
-      readonly decision: AdaptiveExecutionDecision;
-      readonly teamScope: Effect.Success<ReturnType<typeof teamScratchpadScope>>;
-      readonly taskText: string;
-      readonly root: string | undefined;
-      readonly maxBytes: number;
-    }) {
-      if (input.maxBytes <= 0) return undefined;
-      const wantsChecklist = input.decision.activatedCapabilities.includes("checklist");
-      const wantsScratchpad = input.decision.activatedCapabilities.includes("scratchpad");
-      if (!wantsChecklist && !wantsScratchpad) return undefined;
+    const loadSelectiveModeContext = Effect.fn("ProviderTurnStartService.loadSelectiveModeContext")(
+      function* (input: {
+        readonly decision: AdaptiveExecutionDecision;
+        readonly teamScope: Effect.Success<ReturnType<typeof teamScratchpadScope>>;
+        readonly taskText: string;
+        readonly root: string | undefined;
+        readonly maxBytes: number;
+      }) {
+        if (input.maxBytes <= 0) return undefined;
+        const wantsChecklist = input.decision.activatedCapabilities.includes("checklist");
+        const wantsScratchpad = input.decision.activatedCapabilities.includes("scratchpad");
+        if (!wantsChecklist && !wantsScratchpad) return undefined;
 
-      const checklistItems = wantsChecklist
-        ? yield* readTeamChecklist(input.teamScope).pipe(
-            Effect.map((result) => result.items),
-            Effect.catchCause(() =>
-              Effect.succeed<ReadonlyArray<OrchestrationV2ThreadScratchpadItem>>([]),
-            ),
-          )
-        : undefined;
-      const scratchpadBudget =
-        wantsChecklist && checklistItems !== undefined && checklistItems.length > 0
-          ? Math.max(256, Math.floor(input.maxBytes / 2))
-          : input.maxBytes;
-      const scratchpadNotes = wantsScratchpad
-        ? yield* queryScratchpadRelevant(input.teamScope, {
-            query: input.taskText,
-            ...(input.root !== undefined ? { root: input.root } : {}),
-            maxBytes: scratchpadBudget,
-            limit: 10,
-            excludeHypotheses: true,
-          }).pipe(
-            Effect.map((result) => result.notes),
-            Effect.catchCause(() => Effect.succeed("")),
-          )
-        : undefined;
-      return formatSelectiveAdaptiveTeamState({
-        mode: input.decision.resolvedMode,
-        activatedCapabilities: input.decision.activatedCapabilities,
-        ...(checklistItems !== undefined ? { checklistItems } : {}),
-        ...(scratchpadNotes !== undefined ? { scratchpadNotes } : {}),
-        maxBytes: input.maxBytes,
-      });
-    });
+        const checklistItems = wantsChecklist
+          ? yield* readTeamChecklist(input.teamScope).pipe(
+              Effect.map((result) => result.items),
+              Effect.catchCause(() =>
+                Effect.succeed<ReadonlyArray<OrchestrationV2ThreadScratchpadItem>>([]),
+              ),
+            )
+          : undefined;
+        const scratchpadBudget =
+          wantsChecklist && checklistItems !== undefined && checklistItems.length > 0
+            ? Math.max(256, Math.floor(input.maxBytes / 2))
+            : input.maxBytes;
+        const scratchpadNotes = wantsScratchpad
+          ? yield* queryScratchpadRelevant(input.teamScope, {
+              query: input.taskText,
+              ...(input.root !== undefined ? { root: input.root } : {}),
+              maxBytes: scratchpadBudget,
+              limit: 10,
+              excludeHypotheses: true,
+            }).pipe(
+              Effect.map((result) => result.notes),
+              Effect.catchCause(() => Effect.succeed("")),
+            )
+          : undefined;
+        return formatSelectiveAdaptiveTeamState({
+          mode: input.decision.resolvedMode,
+          activatedCapabilities: input.decision.activatedCapabilities,
+          ...(checklistItems !== undefined ? { checklistItems } : {}),
+          ...(scratchpadNotes !== undefined ? { scratchpadNotes } : {}),
+          maxBytes: input.maxBytes,
+        });
+      },
+    );
 
     const evaluateFollowUpAdaptiveTransition = Effect.fn(
       "ProviderTurnStartService.evaluateFollowUpAdaptiveTransition",
@@ -868,9 +869,7 @@ export const layer: Layer.Layer<
                 maxBytes: selectiveBudget,
               })
             : undefined;
-        const adaptiveContextNote = [transitionNote, selectiveContext]
-          .filter(Boolean)
-          .join("\n\n");
+        const adaptiveContextNote = [transitionNote, selectiveContext].filter(Boolean).join("\n\n");
         const updatedTelemetry = yield* input.telemetryMonitor.recordContextInjection({
           scopeKey,
           bytes: utf8ByteLength(adaptiveContextNote),

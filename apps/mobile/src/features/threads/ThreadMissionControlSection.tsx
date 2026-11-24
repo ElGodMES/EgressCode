@@ -580,10 +580,7 @@ function AdaptiveStrategyCard(props: {
                   transition.releasedRoles.length > 0 ? (
                     <View className="min-w-0 flex-row flex-wrap items-center gap-1 pt-0.5">
                       {transition.activatedCapabilities.map((cap) => (
-                        <View
-                          key={`tr-cap:${cap.id}`}
-                          className="rounded-full bg-card px-2 py-0.5"
-                        >
+                        <View key={`tr-cap:${cap.id}`} className="rounded-full bg-card px-2 py-0.5">
                           <Text className="text-2xs text-foreground-secondary">{cap.label}</Text>
                         </View>
                       ))}

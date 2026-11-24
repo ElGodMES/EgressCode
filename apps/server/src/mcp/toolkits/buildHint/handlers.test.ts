@@ -37,6 +37,7 @@ import { taskPrompt } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import { WorkspaceNativePathIdentity } from "../workspace/handlers.ts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 
 import * as BuildHintHandlers from "./handlers.ts";
@@ -156,6 +157,9 @@ type SubagentLineageStub = Pick<OrchestrationV2Subagent, "origin" | "childThread
 
 const makeLayer = (input: {
   readonly workspaceRoot: string;
+  readonly additionalWorkspaceRoots?: ReadonlyArray<string>;
+  readonly nativePathIdentity?: (candidatePath: string) => string | undefined;
+  readonly projectMissing?: boolean;
   readonly callerId?: ThreadId;
   readonly subagent?: boolean;
   readonly shells: Readonly<Record<string, OrchestrationV2ThreadShell>>;
@@ -185,6 +189,9 @@ const makeLayer = (input: {
       Layer.mergeAll(
         NodeServices.layer,
         ...(input.configLayer === undefined ? [] : [input.configLayer]),
+        ...(input.nativePathIdentity === undefined
+          ? []
+          : [Layer.succeed(WorkspaceNativePathIdentity, input.nativePathIdentity)]),
         Layer.succeed(McpInvocationContext.McpInvocationContext, {
           environmentId,
           requestNamespace: `provider:${callerId}`,
@@ -267,6 +274,7 @@ const makeLayer = (input: {
         }),
         Layer.mock(ProjectService.ProjectService)({
           getById: (id) => {
+            if (input.projectMissing) return Effect.succeedNone;
             const record = input.projects?.[id];
             if (record !== undefined) return Effect.succeedSome(record);
             return Effect.succeedSome({
@@ -290,7 +298,7 @@ const makeLayer = (input: {
         Layer.mock(ServerSettings.ServerSettingsService)({
           getSettings: Effect.succeed({
             ...DEFAULT_SERVER_SETTINGS,
-            additionalWorkspaceRoots: [],
+            additionalWorkspaceRoots: input.additionalWorkspaceRoots ?? [],
           }),
         }),
       ),
@@ -1308,6 +1316,411 @@ it.effect(
           files: ["src/auth/login.ts"],
         }).pipe(Effect.provide(forCaller(coderBId)));
         expect(afterRelease?.clear).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const resolveTestMappedDrive = (candidatePath: string): string | undefined => {
+  const lower = candidatePath.toLowerCase();
+  if (lower === "z:\\web") return "\\\\server\\Egress\\HWSCH\\Web";
+  if (lower.startsWith("z:\\web\\")) {
+    return `\\\\server\\Egress\\HWSCH\\Web\\${candidatePath.slice("z:\\web\\".length)}`;
+  }
+  return undefined;
+};
+
+it.effect(
+  "ec_build_hint returns distinct invalid_request diagnostics for omitted path, relative files, outside-root files, and non-absolute path",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const rustRoot = "C:\\RustWeb";
+        const webRoot = "\\\\server\\Egress\\HWSCH\\Web";
+        const shells = {
+          [callerThreadId]: makeShell(callerThreadId, { title: "Caller" }),
+        };
+        const withRoots = makeLayer({
+          workspaceRoot: rustRoot,
+          additionalWorkspaceRoots: [webRoot],
+          shells,
+        });
+        const withoutRoots = makeLayer({
+          workspaceRoot: rustRoot,
+          projectMissing: true,
+          shells,
+        });
+
+        for (const omitted of [{}, { path: "" }, { path: "   " }] as const) {
+          const missingAll = yield* expectCallFailure("ec_build_hint", omitted).pipe(
+            Effect.provide(withRoots),
+          );
+          expect(missingAll.code).toBe("invalid_request");
+          expect(missingAll.message).toBe(
+            "Missing required 'path' folder argument. Pass an absolute folder in 'path' and at least one entry in 'files'.",
+          );
+        }
+
+        const relWithRoots = yield* expectCallFailure("ec_build_hint", {
+          files: ["tools/src"],
+        }).pipe(Effect.provide(withRoots));
+        expect(relWithRoots.code).toBe("invalid_request");
+        expect(relWithRoots.message).toBe(
+          "Missing required 'path' folder argument for relative 'files' entries. Pass one workspace root in 'path' per call (known roots: 'C:\\RustWeb', '\\\\server\\Egress\\HWSCH\\Web').",
+        );
+
+        const relWithoutRoots = yield* expectCallFailure("ec_build_hint", {
+          files: ["tools\\src"],
+        }).pipe(Effect.provide(withoutRoots));
+        expect(relWithoutRoots.code).toBe("invalid_request");
+        expect(relWithoutRoots.message).toBe(
+          "Missing required 'path' folder argument for relative 'files' entries. Pass an absolute workspace root folder in 'path'.",
+        );
+
+        const outsideWithRoots = yield* expectCallFailure("ec_build_hint", {
+          files: ["C:/OtherRepo/src/main.rs"],
+        }).pipe(Effect.provide(withRoots));
+        expect(outsideWithRoots.code).toBe("invalid_request");
+        expect(outsideWithRoots.message).toBe(
+          "Missing required 'path' folder argument: 'files' is outside known workspace roots ('C:\\RustWeb', '\\\\server\\Egress\\HWSCH\\Web'). Pass an explicit absolute folder in 'path' per root.",
+        );
+
+        const escapingWithRoots = yield* expectCallFailure("ec_build_hint", {
+          files: ["C:/RustWeb/../Outside/main.rs"],
+        }).pipe(Effect.provide(withRoots));
+        expect(escapingWithRoots.code).toBe("invalid_request");
+        expect(escapingWithRoots.message).toBe(
+          "Missing required 'path' folder argument: 'files' is outside known workspace roots ('C:\\RustWeb', '\\\\server\\Egress\\HWSCH\\Web'). Pass an explicit absolute folder in 'path' per root.",
+        );
+
+        const outsideWithoutRoots = yield* expectCallFailure("ec_build_hint", {
+          files: ["C:/OtherRepo/src/main.rs"],
+        }).pipe(Effect.provide(withoutRoots));
+        expect(outsideWithoutRoots.code).toBe("invalid_request");
+        expect(outsideWithoutRoots.message).toBe(
+          "Missing required 'path' folder argument. Pass an explicit absolute folder in 'path'.",
+        );
+
+        for (const badPath of ["tools/src", "tools\\src", "~/repo", "C:", "C:foo"] as const) {
+          const failure = yield* expectCallFailure("ec_build_hint", {
+            path: badPath,
+            files: ["src/lib.rs"],
+          }).pipe(Effect.provide(withRoots));
+          expect(failure.code).toBe("invalid_request");
+          expect(failure.message).toBe(
+            `Build hint 'path' must be an absolute folder path (got '${badPath}').`,
+          );
+        }
+
+        const missingFilesWithExplicitPath = yield* expectCallFailure("ec_build_hint", {
+          path: rustRoot,
+        }).pipe(Effect.provide(withRoots));
+        expect(missingFilesWithExplicitPath.code).toBe("invalid_request");
+        expect(missingFilesWithExplicitPath.message).toBe("Pass at least one entry in 'files'.");
+
+        const tildeFile = yield* expectCallFailure("ec_build_hint", {
+          files: ["~/secret.rs"],
+        }).pipe(Effect.provide(withRoots));
+        expect(tildeFile.code).toBe("invalid_request");
+        expect(tildeFile.message).toBe("Build hint files must be file or folder paths.");
+
+        const nulFile = yield* expectCallFailure("ec_build_hint", {
+          files: ["C:/RustWeb/a\0b.rs"],
+        }).pipe(Effect.provide(withRoots));
+        expect(nulFile.code).toBe("invalid_request");
+        expect(nulFile.message).toBe("Build hint files must be file or folder paths.");
+      }),
+    ),
+);
+
+it.effect(
+  "ec_build_hint infers single root when path is omitted across POSIX, Windows drive, UNC, and mapped-drive aliases",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const peerId = ThreadId.make("thread:build-hint-peer-infer");
+        const peerRunId = RunId.make("run:build-hint-peer-infer");
+        const shells = {
+          [callerThreadId]: makeShell(callerThreadId, { title: "Caller" }),
+          [peerId]: makeShell(peerId, {
+            title: "Peer Builder",
+            status: "running",
+            activeRunId: peerRunId,
+          }),
+        };
+
+        const posixResult = yield* call("ec_build_hint", {
+          files: ["/repo/tools/src"],
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              workspaceRoot: "/repo",
+              shells,
+              records: {
+                [peerId]: {
+                  runs: [makeRun(peerRunId, 1, "running")],
+                  turnItems: [fileChangeItem(peerRunId, 1, "/repo/tools/src/main.rs")],
+                },
+              },
+            }),
+          ),
+        );
+        expect(posixResult?.clear).toBe(false);
+        expect((posixResult?.hints as ReadonlyArray<Record<string, string>>)?.[0]?.root).toBe(
+          "/repo",
+        );
+
+        const rustRoot = "C:\\RustWeb";
+        const webRoot = "\\\\server\\Egress\\HWSCH\\Web";
+
+        const winDriveResult = yield* call("ec_build_hint", {
+          path: "",
+          files: ["C:\\RustWeb\\src\\lib.rs", "c:/rustweb/Cargo.toml"],
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              workspaceRoot: rustRoot,
+              additionalWorkspaceRoots: [webRoot],
+              shells,
+              records: {
+                [peerId]: {
+                  runs: [makeRun(peerRunId, 1, "running")],
+                  turnItems: [fileChangeItem(peerRunId, 1, "C:\\RustWeb\\src\\lib.rs")],
+                },
+              },
+            }),
+          ),
+        );
+        expect(winDriveResult?.clear).toBe(false);
+        expect((winDriveResult?.hints as ReadonlyArray<Record<string, string>>)?.[0]?.root).toBe(
+          rustRoot,
+        );
+
+        const uncPeerDeclaredResult = yield* call("ec_build_hint", {
+          files: ["\\\\server\\Egress\\HWSCH\\Web\\app.js", "//server/Egress/HWSCH/Web/index.html"],
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              workspaceRoot: rustRoot,
+              additionalWorkspaceRoots: [webRoot],
+              nativePathIdentity: resolveTestMappedDrive,
+              shells,
+              records: {
+                [peerId]: {
+                  runs: [makeRun(peerRunId, 1, "running")],
+                  turnItems: [
+                    dynamicToolItem(peerRunId, 1, "mcp__eccode__ec_build_hint", {
+                      files: ["//server/Egress/HWSCH/Web/app.js"],
+                    }),
+                    commandItem(peerRunId, 2, "node release.js", "running"),
+                  ],
+                },
+              },
+            }),
+          ),
+        );
+        expect(uncPeerDeclaredResult?.clear).toBe(false);
+        expect(
+          (uncPeerDeclaredResult?.hints as ReadonlyArray<Record<string, string>>)?.[0]?.root,
+        ).toBe(webRoot);
+
+        const mappedDriveCheckResult = yield* call("ec_build_hint", {
+          files: ["Z:/Web/app.js", "Z:\\Web\\index.html"],
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              workspaceRoot: rustRoot,
+              additionalWorkspaceRoots: [webRoot],
+              nativePathIdentity: resolveTestMappedDrive,
+              shells,
+              records: {
+                [peerId]: {
+                  runs: [makeRun(peerRunId, 1, "running")],
+                  turnItems: [
+                    fileChangeItem(peerRunId, 1, "\\\\server\\Egress\\HWSCH\\Web\\app.js"),
+                  ],
+                },
+              },
+            }),
+          ),
+        );
+        expect(mappedDriveCheckResult?.clear).toBe(false);
+
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-build-hint-mapped-" }),
+          ),
+        );
+        const teamId = callerThreadId;
+        const coderAId = ThreadId.make("thread:build-hint-mapped-a");
+        const coderBId = ThreadId.make("thread:build-hint-mapped-b");
+        const teamShells = {
+          [teamId]: makeShell(teamId, { title: "Orchestrator" }),
+          [coderAId]: makeShell(coderAId, {
+            title: "Coder A",
+            parentThreadId: teamId,
+            relationshipToParent: "subagent",
+          }),
+          [coderBId]: makeShell(coderBId, {
+            title: "Coder B",
+            parentThreadId: teamId,
+            relationshipToParent: "subagent",
+          }),
+        };
+        const forTeamCaller = (callerId: ThreadId) =>
+          makeLayer({
+            workspaceRoot: rustRoot,
+            additionalWorkspaceRoots: [webRoot],
+            nativePathIdentity: resolveTestMappedDrive,
+            callerId,
+            subagent: callerId !== teamId,
+            shells: teamShells,
+            configLayer,
+          });
+
+        yield* TestClock.adjust(Duration.millis(Date.UTC(2026, 10, 18, 19, 0, 0)));
+
+        const reservedInferred = yield* call("ec_build_hint", {
+          action: "reserve",
+          files: ["Z:/Web/app.js", "Z:\\Web\\index.html"],
+        }).pipe(Effect.provide(forTeamCaller(coderAId)));
+        expect(reservedInferred?.clear).toBe(true);
+        const reservation = reservedInferred?.reservation as Record<string, unknown>;
+        expect(reservation?.root).toBe(webRoot);
+        expect(reservation?.files).toEqual(["app.js", "index.html"]);
+
+        const siblingCheck = yield* call("ec_build_hint", {
+          path: "//server/Egress/HWSCH/Web",
+          files: ["Z:/Web/app.js"],
+        }).pipe(Effect.provide(forTeamCaller(coderBId)));
+        expect(siblingCheck?.clear).toBe(false);
+        expect(
+          (siblingCheck?.reservations as ReadonlyArray<Record<string, unknown>>)?.[0]?.id,
+        ).toBe(reservation?.id);
+
+        const reservedExplicitUnc = yield* call("ec_build_hint", {
+          action: "reserve",
+          path: webRoot,
+          files: ["Z:/Web/extra.js"],
+        }).pipe(Effect.provide(forTeamCaller(coderAId)));
+        expect(reservedExplicitUnc?.clear).toBe(true);
+        expect((reservedExplicitUnc?.reservation as Record<string, unknown>)?.files).toEqual([
+          "extra.js",
+        ]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_build_hint rejects omitted path when files spans multiple roots", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const rustRoot = "C:\\RustWeb";
+      const webRoot = "\\\\server\\Egress\\HWSCH\\Web";
+      const shells = {
+        [callerThreadId]: makeShell(callerThreadId, { title: "Caller" }),
+      };
+      const withRoots = makeLayer({
+        workspaceRoot: rustRoot,
+        additionalWorkspaceRoots: [webRoot],
+        nativePathIdentity: resolveTestMappedDrive,
+        shells,
+      });
+      const withoutRoots = makeLayer({
+        workspaceRoot: rustRoot,
+        projectMissing: true,
+        shells,
+      });
+
+      const directMulti = yield* expectCallFailure("ec_build_hint", {
+        files: ["C:/RustWeb/src/lib.rs", "\\\\server\\Egress\\HWSCH\\Web\\app.js"],
+      }).pipe(Effect.provide(withRoots));
+      expect(directMulti.code).toBe("invalid_request");
+      expect(directMulti.message).toBe(
+        "Build hint 'files' spans multiple roots ('C:\\RustWeb', '\\\\server\\Egress\\HWSCH\\Web') while 'path' was omitted. Call ec_build_hint once per root folder with an explicit 'path' and that root's 'files'.",
+      );
+
+      const mappedMulti = yield* expectCallFailure("ec_build_hint", {
+        files: ["C:/RustWeb/src/lib.rs", "Z:/Web/app.js"],
+      }).pipe(Effect.provide(withRoots));
+      expect(mappedMulti.code).toBe("invalid_request");
+      expect(mappedMulti.message).toBe(
+        "Build hint 'files' spans multiple roots ('C:\\RustWeb', '\\\\server\\Egress\\HWSCH\\Web') while 'path' was omitted. Call ec_build_hint once per root folder with an explicit 'path' and that root's 'files'.",
+      );
+
+      const matchedPlusUnmatched = yield* expectCallFailure("ec_build_hint", {
+        files: ["C:/RustWeb/src/lib.rs", "D:/Other/main.rs"],
+      }).pipe(Effect.provide(withRoots));
+      expect(matchedPlusUnmatched.code).toBe("invalid_request");
+      expect(matchedPlusUnmatched.message).toBe(
+        "Build hint 'files' spans multiple roots ('C:\\RustWeb', 'D:\\') while 'path' was omitted. Call ec_build_hint once per root folder with an explicit 'path' and that root's 'files'.",
+      );
+
+      const unmatchedDistinctAnchors = yield* expectCallFailure("ec_build_hint", {
+        files: ["C:/Other/a.rs", "D:/Another/b.rs"],
+      }).pipe(Effect.provide(withoutRoots));
+      expect(unmatchedDistinctAnchors.code).toBe("invalid_request");
+      expect(unmatchedDistinctAnchors.message).toBe(
+        "Build hint 'files' spans multiple roots ('C:\\', 'D:\\') while 'path' was omitted. Call ec_build_hint once per root folder with an explicit 'path' and that root's 'files'.",
+      );
+    }),
+  ),
+);
+
+it.effect(
+  "ec_build_hint release normalizes blank path with reservationId and infers single root when releasing by files",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const rustRoot = "C:\\RustWeb";
+        const webRoot = "\\\\server\\Egress\\HWSCH\\Web";
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-build-hint-rel-" }),
+          ),
+        );
+        const shells = {
+          [callerThreadId]: makeShell(callerThreadId, { title: "Orchestrator" }),
+        };
+        const layer = makeLayer({
+          workspaceRoot: rustRoot,
+          additionalWorkspaceRoots: [webRoot],
+          nativePathIdentity: resolveTestMappedDrive,
+          shells,
+          configLayer,
+        });
+
+        yield* TestClock.adjust(Duration.millis(Date.UTC(2026, 10, 18, 20, 0, 0)));
+
+        const first = yield* call("ec_build_hint", {
+          action: "reserve",
+          files: ["Z:/Web/app.js"],
+        }).pipe(Effect.provide(layer));
+        const firstId = (first?.reservation as Record<string, unknown>)?.id;
+
+        const releasedById = yield* call("ec_build_hint", {
+          action: "release",
+          reservationId: firstId,
+          path: "",
+        }).pipe(Effect.provide(layer));
+        expect(releasedById?.released).toBe(true);
+
+        yield* call("ec_build_hint", {
+          action: "reserve",
+          files: ["Z:/Web/app.js"],
+        }).pipe(Effect.provide(layer));
+
+        const releasedByFiles = yield* call("ec_build_hint", {
+          action: "release",
+          path: "   ",
+          files: ["Z:/Web/app.js"],
+        }).pipe(Effect.provide(layer));
+        expect(releasedByFiles?.released).toBe(true);
+
+        const multiRootRelease = yield* expectCallFailure("ec_build_hint", {
+          action: "release",
+          files: ["C:/RustWeb/src/lib.rs", "Z:/Web/app.js"],
+        }).pipe(Effect.provide(layer));
+        expect(multiRootRelease.code).toBe("invalid_request");
+        expect(multiRootRelease.message).toContain("spans multiple roots");
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -373,7 +373,8 @@ describe("adaptiveRouter: Usage Saver and user autonomy", () => {
     });
     expect(efficiencyBudget).toBeLessThan(maxVerifyBudget);
 
-    const moderatePrompt = "Update packages/provider-core/src/a.ts and packages/provider-core/src/b.ts.";
+    const moderatePrompt =
+      "Update packages/provider-core/src/a.ts and packages/provider-core/src/b.ts.";
     const effModerate = evaluateAdaptiveExecution({
       prompt: moderatePrompt,
       settings: efficiencySettings,
@@ -423,7 +424,8 @@ describe("adaptiveRouter: Usage Saver and user autonomy", () => {
     expect(budget).toBeGreaterThanOrEqual(1_024);
 
     const decision = evaluateAdaptiveExecution({
-      prompt: "Parallel multi-root refactor across apps/server/a.ts, apps/web/b.tsx, apps/mobile/c.tsx.",
+      prompt:
+        "Parallel multi-root refactor across apps/server/a.ts, apps/web/b.tsx, apps/mobile/c.tsx.",
       usageSaver: customUsageSaver,
       signalHints: { workspaceRootCount: 2, parallelizableWorkstreams: 3 },
       decidedAt: FIXED_TIMESTAMP,

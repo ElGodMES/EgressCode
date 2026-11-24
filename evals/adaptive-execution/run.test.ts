@@ -65,23 +65,29 @@ function requireAggregate(
   return found;
 }
 
-it.effect("validates all 9 ablation configurations and 5 benchmark cases against production contracts", () =>
-  Effect.sync(() => {
-    expect(ABLATION_CONFIGURATIONS).toHaveLength(9);
-    expect(ABLATION_CONFIGURATIONS.map((entry) => entry.id)).toEqual([...ABLATION_CONFIGURATION_IDS]);
-    for (const config of ABLATION_CONFIGURATIONS) {
-      expect(() => decodeAdaptiveSettings(config.settings)).not.toThrow();
-      expect(() => decodeUsageSaver(config.usageSaver)).not.toThrow();
-    }
+it.effect(
+  "validates all 9 ablation configurations and 5 benchmark cases against production contracts",
+  () =>
+    Effect.sync(() => {
+      expect(ABLATION_CONFIGURATIONS).toHaveLength(9);
+      expect(ABLATION_CONFIGURATIONS.map((entry) => entry.id)).toEqual([
+        ...ABLATION_CONFIGURATION_IDS,
+      ]);
+      for (const config of ABLATION_CONFIGURATIONS) {
+        expect(() => decodeAdaptiveSettings(config.settings)).not.toThrow();
+        expect(() => decodeUsageSaver(config.usageSaver)).not.toThrow();
+      }
 
-    expect(BENCHMARK_CASES).toHaveLength(5);
-    expect(BENCHMARK_CASES.some((entry) => entry.isControl && entry.tier === "trivial")).toBe(true);
-    for (const benchmarkCase of BENCHMARK_CASES) {
-      expect(benchmarkCase.source.length).toBeGreaterThan(20);
-      expect(benchmarkCase.acceptanceCriteria.length).toBeGreaterThanOrEqual(2);
-      expect(() => decodeProviderCaps(benchmarkCase.providerCapabilities)).not.toThrow();
-    }
-  }),
+      expect(BENCHMARK_CASES).toHaveLength(5);
+      expect(BENCHMARK_CASES.some((entry) => entry.isControl && entry.tier === "trivial")).toBe(
+        true,
+      );
+      for (const benchmarkCase of BENCHMARK_CASES) {
+        expect(benchmarkCase.source.length).toBeGreaterThan(20);
+        expect(benchmarkCase.acceptanceCriteria.length).toBeGreaterThanOrEqual(2);
+        expect(() => decodeProviderCaps(benchmarkCase.providerCapabilities)).not.toThrow();
+      }
+    }),
 );
 
 it.effect(
@@ -375,121 +381,125 @@ it.effect(
     ).pipe(Effect.provide(evalLayer)),
 );
 
-it.effect("computes exact distribution statistics, baseline directionality, and CLI flag parsing", () =>
-  Effect.sync(() => {
-    const dist = computeMetricDistribution([10, 20, 30, 40, 100]);
-    expect(dist.mean).toBe(40);
-    expect(dist.median).toBe(30);
-    expect(dist.p95).toBe(100);
-    expect(dist.min).toBe(10);
-    expect(dist.max).toBe(100);
-    expect(dist.samples).toBe(5);
-    expect(dist.stdDev).toBeGreaterThan(31);
+it.effect(
+  "computes exact distribution statistics, baseline directionality, and CLI flag parsing",
+  () =>
+    Effect.sync(() => {
+      const dist = computeMetricDistribution([10, 20, 30, 40, 100]);
+      expect(dist.mean).toBe(40);
+      expect(dist.median).toBe(30);
+      expect(dist.p95).toBe(100);
+      expect(dist.min).toBe(10);
+      expect(dist.max).toBe(100);
+      expect(dist.samples).toBe(5);
+      expect(dist.stdDev).toBeGreaterThan(31);
 
-    const parsed = parseCliArgs([
-      "--out",
-      "runs/test",
-      "--model",
-      "gpt-5.4-mini",
-      "--samples",
-      "4",
-      "--mode",
-      "deterministic",
-      "--case",
-      "trivial-localized-fix,multi-root-security-conflict",
-      "--config",
-      "native-single,adaptive-auto",
-      "--baseline",
-      "runs/prev/results.json",
-    ]);
-    expect(parsed.outDir).toBe("runs/test");
-    expect(parsed.modelId).toBe("gpt-5.4-mini");
-    expect(parsed.samples).toBe(4);
-    expect(parsed.runMode).toBe("deterministic");
-    expect(parsed.caseIds).toEqual(["trivial-localized-fix", "multi-root-security-conflict"]);
-    expect(parsed.configIds).toEqual(["native-single", "adaptive-auto"]);
-    expect(parsed.baselinePath).toBe("runs/prev/results.json");
+      const parsed = parseCliArgs([
+        "--out",
+        "runs/test",
+        "--model",
+        "gpt-5.4-mini",
+        "--samples",
+        "4",
+        "--mode",
+        "deterministic",
+        "--case",
+        "trivial-localized-fix,multi-root-security-conflict",
+        "--config",
+        "native-single,adaptive-auto",
+        "--baseline",
+        "runs/prev/results.json",
+      ]);
+      expect(parsed.outDir).toBe("runs/test");
+      expect(parsed.modelId).toBe("gpt-5.4-mini");
+      expect(parsed.samples).toBe(4);
+      expect(parsed.runMode).toBe("deterministic");
+      expect(parsed.caseIds).toEqual(["trivial-localized-fix", "multi-root-security-conflict"]);
+      expect(parsed.configIds).toEqual(["native-single", "adaptive-auto"]);
+      expect(parsed.baselinePath).toBe("runs/prev/results.json");
 
-    expect(() => parseCliArgs(["--mode", "deterministic"])).toThrow(/--out/);
-    expect(() => parseCliArgs(["--out", "runs/x", "--mode", "fake"])).toThrow(/Invalid --mode/);
+      expect(() => parseCliArgs(["--mode", "deterministic"])).toThrow(/--out/);
+      expect(() => parseCliArgs(["--out", "runs/x", "--mode", "fake"])).toThrow(/Invalid --mode/);
 
-    // Verify lower-is-better vs higher-is-better baseline delta classification.
-    const makeStubReport = (tokens: number, correctness: number) =>
-      decodeAblationSuiteReport({
-        schemaVersion: 1,
-        generatedAt: "2026-11-24T08:00:00.000Z",
-        runMode: "deterministic",
-        modelId: DEFAULT_EVAL_MODEL,
-        samplesPerCell: 1,
-        caseIds: ["trivial-localized-fix"],
-        configIds: ["adaptive-auto"],
-        trials: [],
-        caseConfigSummaries: [],
-        configAggregates: [
-          {
-            configId: "adaptive-auto",
-            caseCount: 1,
-            trialCount: 1,
-            metrics: {
-              functionalCorrectness: computeMetricDistribution([correctness]),
-              acceptanceCriteriaSatisfaction: computeMetricDistribution([1]),
-              automatedTestPassRate: computeMetricDistribution([1]),
-              regressionRate: computeMetricDistribution([0]),
-              taskCompletionRate: computeMetricDistribution([1]),
-              codeQualityScore: computeMetricDistribution([0.95]),
-              contextRetentionScore: computeMetricDistribution([1]),
-              recoverySuccessRate: computeMetricDistribution([1]),
-              humanInterventionCount: computeMetricDistribution([0]),
-              tokenConsumption: computeMetricDistribution([tokens]),
-              executionDurationMs: computeMetricDistribution([1500]),
-              coordinationOverheadRatio: computeMetricDistribution([0.1]),
-              estimatedCostUsd: computeMetricDistribution([0.01]),
+      // Verify lower-is-better vs higher-is-better baseline delta classification.
+      const makeStubReport = (tokens: number, correctness: number) =>
+        decodeAblationSuiteReport({
+          schemaVersion: 1,
+          generatedAt: "2026-11-24T08:00:00.000Z",
+          runMode: "deterministic",
+          modelId: DEFAULT_EVAL_MODEL,
+          samplesPerCell: 1,
+          caseIds: ["trivial-localized-fix"],
+          configIds: ["adaptive-auto"],
+          trials: [],
+          caseConfigSummaries: [],
+          configAggregates: [
+            {
+              configId: "adaptive-auto",
+              caseCount: 1,
+              trialCount: 1,
+              metrics: {
+                functionalCorrectness: computeMetricDistribution([correctness]),
+                acceptanceCriteriaSatisfaction: computeMetricDistribution([1]),
+                automatedTestPassRate: computeMetricDistribution([1]),
+                regressionRate: computeMetricDistribution([0]),
+                taskCompletionRate: computeMetricDistribution([1]),
+                codeQualityScore: computeMetricDistribution([0.95]),
+                contextRetentionScore: computeMetricDistribution([1]),
+                recoverySuccessRate: computeMetricDistribution([1]),
+                humanInterventionCount: computeMetricDistribution([0]),
+                tokenConsumption: computeMetricDistribution([tokens]),
+                executionDurationMs: computeMetricDistribution([1500]),
+                coordinationOverheadRatio: computeMetricDistribution([0.1]),
+                estimatedCostUsd: computeMetricDistribution([0.01]),
+              },
             },
-          },
-        ],
-      });
+          ],
+        });
 
-    const diff = compareAgainstBaseline(
-      makeStubReport(900, 0.98),
-      makeStubReport(1200, 0.9),
-      "runs/base/results.json",
-    );
-    const adaptiveDiff = diff.configDeltas[0]!;
-    const tokenDelta = adaptiveDiff.deltas.find((d) => d.metric === "tokenConsumption");
-    const corrDelta = adaptiveDiff.deltas.find((d) => d.metric === "functionalCorrectness");
-    expect(tokenDelta?.delta).toBe(-300);
-    expect(tokenDelta?.improved).toBe(true);
-    expect(corrDelta?.delta).toBe(0.08);
-    expect(corrDelta?.improved).toBe(true);
-  }),
+      const diff = compareAgainstBaseline(
+        makeStubReport(900, 0.98),
+        makeStubReport(1200, 0.9),
+        "runs/base/results.json",
+      );
+      const adaptiveDiff = diff.configDeltas[0]!;
+      const tokenDelta = adaptiveDiff.deltas.find((d) => d.metric === "tokenConsumption");
+      const corrDelta = adaptiveDiff.deltas.find((d) => d.metric === "functionalCorrectness");
+      expect(tokenDelta?.delta).toBe(-300);
+      expect(tokenDelta?.improved).toBe(true);
+      expect(corrDelta?.delta).toBe(0.08);
+      expect(corrDelta?.improved).toBe(true);
+    }),
 );
 
-it.effect("fails fast in --mode live when API credentials are absent rather than fabricating outputs", () =>
-  Effect.gen(function* () {
-    const savedAnthropic = process.env.ANTHROPIC_API_KEY;
-    const savedOpenAi = process.env.OPENAI_API_KEY;
-    delete process.env.ANTHROPIC_API_KEY;
-    delete process.env.OPENAI_API_KEY;
-    try {
-      const exit = yield* Effect.exit(
-        runAblationSuite({
-          runMode: "live",
-          modelId: "claude-sonnet-4-6",
-          caseIds: ["trivial-localized-fix"],
-          configIds: ["native-single"],
-          samples: 1,
-        }),
-      );
-      // Either fails immediately due to missing credentials or proxy unavailability (never silently succeeds with fake live data).
-      if (Exit.isFailure(exit)) {
-        expect(String(exit.cause).length).toBeGreaterThan(0);
-      } else {
-        // Only possible if a real local vibeproxy is configured and responded live; verify runMode is marked live.
-        expect(exit.value.report.runMode).toBe("live");
+it.effect(
+  "fails fast in --mode live when API credentials are absent rather than fabricating outputs",
+  () =>
+    Effect.gen(function* () {
+      const savedAnthropic = process.env.ANTHROPIC_API_KEY;
+      const savedOpenAi = process.env.OPENAI_API_KEY;
+      delete process.env.ANTHROPIC_API_KEY;
+      delete process.env.OPENAI_API_KEY;
+      try {
+        const exit = yield* Effect.exit(
+          runAblationSuite({
+            runMode: "live",
+            modelId: "claude-sonnet-4-6",
+            caseIds: ["trivial-localized-fix"],
+            configIds: ["native-single"],
+            samples: 1,
+          }),
+        );
+        // Either fails immediately due to missing credentials or proxy unavailability (never silently succeeds with fake live data).
+        if (Exit.isFailure(exit)) {
+          expect(String(exit.cause).length).toBeGreaterThan(0);
+        } else {
+          // Only possible if a real local vibeproxy is configured and responded live; verify runMode is marked live.
+          expect(exit.value.report.runMode).toBe("live");
+        }
+      } finally {
+        if (savedAnthropic !== undefined) process.env.ANTHROPIC_API_KEY = savedAnthropic;
+        if (savedOpenAi !== undefined) process.env.OPENAI_API_KEY = savedOpenAi;
       }
-    } finally {
-      if (savedAnthropic !== undefined) process.env.ANTHROPIC_API_KEY = savedAnthropic;
-      if (savedOpenAi !== undefined) process.env.OPENAI_API_KEY = savedOpenAi;
-    }
-  }).pipe(Effect.provide(evalLayer)),
+    }).pipe(Effect.provide(evalLayer)),
 );

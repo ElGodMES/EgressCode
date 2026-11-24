@@ -2941,7 +2941,59 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             modelId,
             ...(meta === undefined ? {} : { _meta: meta }),
           };
-          return runLoggedRequest("session/set_model", payload, acp.agent.setSessionModel(payload));
+          return Ref.get(configOptionUpdates).pipe(
+            Effect.flatMap((updatesBefore) =>
+              runLoggedRequest(
+                "session/set_model",
+                payload,
+                acp.agent.setSessionModel(payload),
+              ).pipe(
+                Effect.tap((response) =>
+                  Effect.gen(function* () {
+                    const responseRecord = response as {
+                      readonly configOptions?: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null;
+                      readonly models?: EffectAcpSchema.SessionModelState | null;
+                    };
+                    if (Array.isArray(responseRecord.configOptions)) {
+                      const updatesNow = yield* Ref.get(configOptionUpdates);
+                      if (updatesNow === updatesBefore) {
+                        yield* updateConfigOptions({
+                          configOptions: responseRecord.configOptions,
+                        });
+                        const reportedMode = parseSessionModeState({
+                          configOptions: responseRecord.configOptions,
+                        });
+                        if (reportedMode !== undefined) {
+                          yield* Ref.set(modeStateRef, reportedMode);
+                        }
+                      }
+                    }
+                    yield* Ref.update(startStateRef, (state): AcpStartState => {
+                      if (state._tag !== "Started") return state;
+                      const currentModels = state.result.sessionSetupResult.models;
+                      const nextModels =
+                        responseRecord.models != null
+                          ? responseRecord.models
+                          : currentModels != null
+                            ? { ...currentModels, currentModelId: modelId }
+                            : undefined;
+                      if (nextModels === undefined) return state;
+                      return {
+                        _tag: "Started",
+                        result: {
+                          ...state.result,
+                          sessionSetupResult: {
+                            ...state.result.sessionSetupResult,
+                            models: nextModels,
+                          } as AcpSessionRuntimeStartResult["sessionSetupResult"],
+                        },
+                      };
+                    });
+                  }),
+                ),
+              ),
+            ),
+          );
         }),
       ),
     setConfigOption,

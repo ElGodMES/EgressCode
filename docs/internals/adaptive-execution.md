@@ -20,12 +20,12 @@ Egress Code selects orchestration overhead per turn rather than forcing every ta
 
 Users configure `AdaptiveExecutionSettings.executionMode` (`auto`, `native`, `augmented`, `team`, `hybrid`, or `manual`) alongside `CapabilityActivationPolicy` (`scratchpadPolicy`, `checklistPolicy`, `teamPolicy`, each `auto`, `enabled`, or `disabled`) in [`adaptiveExecution.ts`](../../packages/contracts/src/adaptiveExecution.ts). At turn start, [`ProviderTurnStartService.ts`](../../apps/server/src/orchestration-v2/ProviderTurnStartService.ts) evaluates `extractTaskSignalProfile` and `evaluateAdaptiveExecution` in [`adaptiveRouter.ts`](../../packages/provider-core/src/adaptiveRouter.ts) to resolve one of four runtime modes:
 
-| Resolved mode | Label | Active capabilities | Typical trigger |
-| --- | --- | --- | --- |
-| `native` | Mode A | None (zero orchestration injection) | Trivial or localized single-file tasks, slash commands, or explicit `native` mode. |
-| `augmented` | Mode B | Selective `scratchpad` and/or `checklist` (optional `compaction`) | Moderate multi-file tasks needing persistent findings or verification tracking without subagent fan-out. |
-| `team` | Mode C | `team`, `scratchpad`, `checklist`, `reservations`, `review` | Complex or multi-workstream tasks, cross-surface parity work, or security-sensitive diffs requiring independent verification. |
-| `hybrid` | Mode D | Starts lean (Mode A or B) and adapts mid-flight | Uncertain or evolving scope where starting with a full team upfront would waste tokens. |
+| Resolved mode | Label  | Active capabilities                                               | Typical trigger                                                                                                               |
+| ------------- | ------ | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `native`      | Mode A | None (zero orchestration injection)                               | Trivial or localized single-file tasks, slash commands, or explicit `native` mode.                                            |
+| `augmented`   | Mode B | Selective `scratchpad` and/or `checklist` (optional `compaction`) | Moderate multi-file tasks needing persistent findings or verification tracking without subagent fan-out.                      |
+| `team`        | Mode C | `team`, `scratchpad`, `checklist`, `reservations`, `review`       | Complex or multi-workstream tasks, cross-surface parity work, or security-sensitive diffs requiring independent verification. |
+| `hybrid`      | Mode D | Starts lean (Mode A or B) and adapts mid-flight                   | Uncertain or evolving scope where starting with a full team upfront would waste tokens.                                       |
 
 Key invariants:
 
@@ -95,33 +95,33 @@ Static adapter declarations never override live runtime health. [`resolveValidat
 
 Static baseline capabilities across all 11 provider drivers:
 
-| Driver | Compaction | Default context window | Native task mgmt | Structured output | Reasoning effort | Cost telemetry | Max concurrent subagents |
-| --- | :---: | ---: | :---: | :---: | :---: | :---: | ---: |
-| `claude` ([`ClaudeAdapterV2.ts`](../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts)) | Yes | `200,000` | Yes | No | Yes | Yes | `4` |
-| `codex` ([`CodexAdapterV2.ts`](../../apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts)) | Yes | `200,000` | Yes | Yes | Yes | Yes | `6` |
-| `antigravity` ([`AntigravityAdapterV2.ts`](../../apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts)) | No | `1,000,000` | Yes | No | Yes | Yes | `0` |
-| `cursor` ([`provider-cursor`](../../packages/provider-cursor/src/server/adapter.ts)) | Yes | `200,000` | Yes | No | Yes | Yes | `4` |
-| `fx` ([`provider-fx`](../../packages/provider-fx/src/server/adapter.ts)) | No | Model-driven (`null`) | No | No | Yes | No | `4` |
-| `grok` ([`provider-grok`](../../packages/provider-grok/src/server/adapter.ts)) | Yes | `256,000` | Yes | No | Yes | Yes | `4` |
-| `kiro` ([`provider-kiro`](../../packages/provider-kiro/src/server/adapter.ts)) | Yes | Model-driven (`null`) | Yes | No | Yes | No | `4` |
-| `muse` ([`provider-muse`](../../packages/provider-muse/src/server/adapter.ts)) | Yes | Model-driven (`null`) | Yes | No | Yes | Yes | `4` |
-| `opencode` ([`provider-opencode`](../../packages/provider-opencode/src/server/v2/adapter.ts)) | Yes | Model-driven (`null`) | Yes | No | Yes | Yes | `4` |
-| `pi` ([`provider-pi`](../../packages/provider-pi/src/server/adapter.ts)) | Yes | Model-driven (`null`) | No | No | Yes | Yes | `4` |
-| `acp-registry` ([`provider-acp-registry`](../../packages/provider-acp-registry/src/server/adapter.ts)) | Yes | Model-driven (`null`) | Per-agent* | No | Copilot only | Devin / GLM | `4` (Claude/Devin/Copilot) or `0` |
+| Driver                                                                                                               | Compaction | Default context window | Native task mgmt | Structured output | Reasoning effort | Cost telemetry |          Max concurrent subagents |
+| -------------------------------------------------------------------------------------------------------------------- | :--------: | ---------------------: | :--------------: | :---------------: | :--------------: | :------------: | --------------------------------: |
+| `claude` ([`ClaudeAdapterV2.ts`](../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts))                |    Yes     |              `200,000` |       Yes        |        No         |       Yes        |      Yes       |                               `4` |
+| `codex` ([`CodexAdapterV2.ts`](../../apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts))                   |    Yes     |              `200,000` |       Yes        |        Yes        |       Yes        |      Yes       |                               `6` |
+| `antigravity` ([`AntigravityAdapterV2.ts`](../../apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts)) |     No     |            `1,000,000` |       Yes        |        No         |       Yes        |      Yes       |                               `0` |
+| `cursor` ([`provider-cursor`](../../packages/provider-cursor/src/server/adapter.ts))                                 |    Yes     |              `200,000` |       Yes        |        No         |       Yes        |      Yes       |                               `4` |
+| `fx` ([`provider-fx`](../../packages/provider-fx/src/server/adapter.ts))                                             |     No     |  Model-driven (`null`) |        No        |        No         |       Yes        |       No       |                               `4` |
+| `grok` ([`provider-grok`](../../packages/provider-grok/src/server/adapter.ts))                                       |    Yes     |              `256,000` |       Yes        |        No         |       Yes        |      Yes       |                               `4` |
+| `kiro` ([`provider-kiro`](../../packages/provider-kiro/src/server/adapter.ts))                                       |    Yes     |  Model-driven (`null`) |       Yes        |        No         |       Yes        |       No       |                               `4` |
+| `muse` ([`provider-muse`](../../packages/provider-muse/src/server/adapter.ts))                                       |    Yes     |  Model-driven (`null`) |       Yes        |        No         |       Yes        |      Yes       |                               `4` |
+| `opencode` ([`provider-opencode`](../../packages/provider-opencode/src/server/v2/adapter.ts))                        |    Yes     |  Model-driven (`null`) |       Yes        |        No         |       Yes        |      Yes       |                               `4` |
+| `pi` ([`provider-pi`](../../packages/provider-pi/src/server/adapter.ts))                                             |    Yes     |  Model-driven (`null`) |        No        |        No         |       Yes        |      Yes       |                               `4` |
+| `acp-registry` ([`provider-acp-registry`](../../packages/provider-acp-registry/src/server/adapter.ts))               |    Yes     |  Model-driven (`null`) |    Per-agent*    |        No         |   Copilot only   |  Devin / GLM   | `4` (Claude/Devin/Copilot) or `0` |
 
-*\*For `acp-registry`, `supportsNativeTaskManagement` and `maxConcurrentSubagents: 4` are enabled for `claude`, `devin`, and `copilot` registry agents and `0` otherwise.*
+_\*For `acp-registry`, `supportsNativeTaskManagement` and `maxConcurrentSubagents: 4` are enabled for `claude`, `devin`, and `copilot` registry agents and `0` otherwise._
 
 ## Usage Saver and budget enforcement
 
 [`resolveUsageSaverProfile`](../../packages/provider-core/src/adaptiveRouter.ts) and [`resolveExecutionBudgetLimits`](../../apps/server/src/orchestration-v2/ExecutionTelemetryMonitor.ts) translate `UsageSaverSettings` into both routing thresholds and runtime ceilings:
 
-| Preset | Soft warn | Max total tokens | Max duration | Max MCP calls | Context multiplier | Parallel cap | Threshold offset (S / C / T) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `efficiency-first` | 75% | `60,000` | `180s` | `40` | `0.55x` | `2` | `+0.12 / +0.12 / +0.15` |
-| `balanced` (default) | 80% | `150,000` | `600s` | `100` | `1.00x` | `16` | `0 / 0 / 0` |
-| `quality-first` | 85% | `300,000` | `1,200s` | `200` | `1.40x` | `16` | `-0.08 / -0.08 / -0.08` |
-| `maximum-verification` | 85% | `500,000` | `1,800s` | `300` | `1.75x` | `16` | `-0.14 / -0.14 / -0.14` |
-| `custom` | 80% | Custom (`customBudget`) | Custom | Custom | Derived from budget | Custom | Derived from budget |
+| Preset                 | Soft warn |        Max total tokens | Max duration | Max MCP calls |  Context multiplier | Parallel cap | Threshold offset (S / C / T) |
+| ---------------------- | --------: | ----------------------: | -----------: | ------------: | ------------------: | -----------: | ---------------------------- |
+| `efficiency-first`     |       75% |                `60,000` |       `180s` |          `40` |             `0.55x` |          `2` | `+0.12 / +0.12 / +0.15`      |
+| `balanced` (default)   |       80% |               `150,000` |       `600s` |         `100` |             `1.00x` |         `16` | `0 / 0 / 0`                  |
+| `quality-first`        |       85% |               `300,000` |     `1,200s` |         `200` |             `1.40x` |         `16` | `-0.08 / -0.08 / -0.08`      |
+| `maximum-verification` |       85% |               `500,000` |     `1,800s` |         `300` |             `1.75x` |         `16` | `-0.14 / -0.14 / -0.14`      |
+| `custom`               |       80% | Custom (`customBudget`) |       Custom |        Custom | Derived from budget |       Custom | Derived from budget          |
 
 **Verification quality preservation (`preserveVerificationQuality`):** Default `true` (and forced `true` in `maximum-verification`). In [`evaluateExecutionBudgetStatus`](../../apps/server/src/orchestration-v2/ExecutionTelemetryMonitor.ts), when a run exceeds a token, duration, MCP call, or cost ceiling, non-verification fan-out is throttled or blocked, while required verification steps (`isVerificationStep === true`, such as scoped tests, typechecks, lint, or independent review) remain exempted (`verificationExempted: true`) so budget caps do not silently degrade correctness.
 
@@ -131,17 +131,17 @@ Static baseline capabilities across all 11 provider drivers:
 
 [`evals/adaptive-execution/run.ts`](../../evals/adaptive-execution/run.ts) imports production contracts, `adaptiveRouter`, `orchestrationInstructions`, and `teamScratchpadStore` directly against isolated per-trial temporary directories. Measured baseline across all 9 ablation configurations and 5 controlled tiers (`--mode deterministic --samples 3 --model claude-sonnet-4-6`, 135 isolated real-store trials):
 
-| Configuration | Func Corr | Accept Crit | Test Pass | Regress | Complete | Code Qual | Context Ret | Recovery | Human Int | Tokens (mean / p95) | Duration ms | Coord Ratio | Est Cost |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `native-single` | 37.6% | 34.0% | 59.3% | 22.3% | 20.0% | 67.3% | 75.0% | 20.0% | 1.20 | 2865 / 4001 | 5299 | 14.5% | `$0.0288` |
-| `single-scratchpad` | 63.6% | 62.0% | 77.7% | 15.7% | 40.0% | 80.6% | 100.0% | 40.0% | 1.00 | 3608 / 5070 | 5026 | 38.9% | `$0.0304` |
-| `single-checklist` | 61.8% | 57.0% | 76.0% | 10.7% | 45.7% | 78.8% | 75.0% | 50.0% | 0.80 | 3609 / 5022 | 4979 | 39.1% | `$0.0308` |
-| `single-scratchpad-checklist` | 82.8% | 80.0% | 89.3% | 4.0% | 66.7% | 90.2% | 100.0% | 70.0% | 0.60 | 3772 / 5512 | 4694 | 46.9% | `$0.0311` |
-| `team-bare` | 45.0% | 42.0% | 66.0% | 22.3% | 26.8% | 68.8% | 75.0% | 40.0% | 0.80 | 7932 / 11013 | 6416 | 68.2% | `$0.0536` |
-| `team-scratchpad` | 71.0% | 70.0% | 84.3% | 15.7% | 48.6% | 82.1% | 100.0% | 60.0% | 0.60 | 8226 / 11668 | 6161 | 71.9% | `$0.0543` |
-| `team-checklist` | 69.2% | 65.0% | 82.7% | 10.7% | 58.6% | 80.3% | 75.0% | 70.0% | 0.40 | 8243 / 11619 | 6127 | 71.9% | `$0.0547` |
-| `team-full` | 97.8% | 96.0% | 100.0% | 0.0% | 96.0% | 97.0% | 100.0% | 100.0% | 0.00 | 8389 / 11594 | 5579 | 76.5% | `$0.0535` |
-| `adaptive-auto` | 100.0% | 100.0% | 100.0% | 0.0% | 100.0% | 97.6% | 100.0% | 100.0% | 0.00 | 5433 / 11640 | 4565 | 52.3% | `$0.0380` |
+| Configuration                 | Func Corr | Accept Crit | Test Pass | Regress | Complete | Code Qual | Context Ret | Recovery | Human Int | Tokens (mean / p95) | Duration ms | Coord Ratio |  Est Cost |
+| ----------------------------- | --------: | ----------: | --------: | ------: | -------: | --------: | ----------: | -------: | --------: | ------------------: | ----------: | ----------: | --------: |
+| `native-single`               |     37.6% |       34.0% |     59.3% |   22.3% |    20.0% |     67.3% |       75.0% |    20.0% |      1.20 |         2865 / 4001 |        5299 |       14.5% | `$0.0288` |
+| `single-scratchpad`           |     63.6% |       62.0% |     77.7% |   15.7% |    40.0% |     80.6% |      100.0% |    40.0% |      1.00 |         3608 / 5070 |        5026 |       38.9% | `$0.0304` |
+| `single-checklist`            |     61.8% |       57.0% |     76.0% |   10.7% |    45.7% |     78.8% |       75.0% |    50.0% |      0.80 |         3609 / 5022 |        4979 |       39.1% | `$0.0308` |
+| `single-scratchpad-checklist` |     82.8% |       80.0% |     89.3% |    4.0% |    66.7% |     90.2% |      100.0% |    70.0% |      0.60 |         3772 / 5512 |        4694 |       46.9% | `$0.0311` |
+| `team-bare`                   |     45.0% |       42.0% |     66.0% |   22.3% |    26.8% |     68.8% |       75.0% |    40.0% |      0.80 |        7932 / 11013 |        6416 |       68.2% | `$0.0536` |
+| `team-scratchpad`             |     71.0% |       70.0% |     84.3% |   15.7% |    48.6% |     82.1% |      100.0% |    60.0% |      0.60 |        8226 / 11668 |        6161 |       71.9% | `$0.0543` |
+| `team-checklist`              |     69.2% |       65.0% |     82.7% |   10.7% |    58.6% |     80.3% |       75.0% |    70.0% |      0.40 |        8243 / 11619 |        6127 |       71.9% | `$0.0547` |
+| `team-full`                   |     97.8% |       96.0% |    100.0% |    0.0% |    96.0% |     97.0% |      100.0% |   100.0% |      0.00 |        8389 / 11594 |        5579 |       76.5% | `$0.0535` |
+| `adaptive-auto`               |    100.0% |      100.0% |    100.0% |    0.0% |   100.0% |     97.6% |      100.0% |   100.0% |      0.00 |        5433 / 11640 |        4565 |       52.3% | `$0.0380` |
 
 Key baseline findings:
 

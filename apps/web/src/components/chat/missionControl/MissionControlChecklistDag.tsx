@@ -75,10 +75,7 @@ export interface MissionControlChecklistDagProps {
     | OrchestrationV2FileReservationMode
     | undefined;
   readonly scratchpad?:
-    | Pick<
-        OrchestrationV2ThreadScratchpad,
-        "adaptiveDecision" | "modeTransitions" | "telemetry"
-      >
+    | Pick<OrchestrationV2ThreadScratchpad, "adaptiveDecision" | "modeTransitions" | "telemetry">
     | null
     | undefined;
   readonly defaultStrategyExpanded?: boolean;
@@ -384,10 +381,7 @@ function ExecutionTelemetryStrip({
           </Badge>
         ) : null}
         {telemetryVm.verificationTotalCount > 0 ? (
-          <Badge
-            size="sm"
-            variant={telemetryVm.verificationFailCount > 0 ? "error" : "success"}
-          >
+          <Badge size="sm" variant={telemetryVm.verificationFailCount > 0 ? "error" : "success"}>
             <span className="tabular-nums">
               {gt("Verify: {passed} pass · {failed} fail", {
                 passed: String(telemetryVm.verificationPassCount),
@@ -928,7 +922,10 @@ export function MissionControlChecklistDag({
   let failedVerificationCount = 0;
   let unverifiedCount = 0;
   for (const dagItem of dagItems) {
-    const summary = summarizeVerificationEvidence(dagItem.item.verificationEvidence, dagItem.receipt);
+    const summary = summarizeVerificationEvidence(
+      dagItem.item.verificationEvidence,
+      dagItem.receipt,
+    );
     if (summary.status === "verified") verifiedCount += 1;
     else if (summary.status === "failed") failedVerificationCount += 1;
     else unverifiedCount += 1;
