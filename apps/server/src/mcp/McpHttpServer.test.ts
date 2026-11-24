@@ -2436,24 +2436,53 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           (yield* reviewer.call("ec_build_hint", { action: "check" })).structuredContent,
         ).toEqual({});
         expect((yield* reviewer.call("ec_thread_read", {})).structuredContent).toEqual({});
+        expect(yield* reviewer.call("delegate_task", {})).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+        });
+        expect(yield* reviewer.call("schedule_task", {})).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+        });
+        expect(yield* reviewer.call("ec_scratchpad", { action: "append" })).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+        });
         for (const listedTool of reviewerListed) {
           if (listedTool === "tool_search") continue;
           expect(
             McpToolAccess.isToolListedForDelegatedRole("reviewer", listedTool),
             `reviewer listed ${listedTool}`,
           ).toBe(true);
+          const args =
+            listedTool === "ec_checklist" || listedTool === "ec_scratchpad"
+              ? { action: "read" }
+              : {};
           expect(
-            (yield* reviewer.call(listedTool, {})).structuredContent,
+            (yield* reviewer.call(listedTool, args)).structuredContent,
             `reviewer tools/call ${listedTool}`,
           ).toEqual({});
         }
         if (deferred) {
           yield* reviewer.call("tool_search", { query: "browser workbench" });
           expect(yield* reviewer.listed).toEqual(
-            [...reviewerDeferred, "component_workbench", "preview_open"].sort(),
+            [...reviewerDeferred, "component_workbench"].sort(),
           );
-          expect((yield* reviewer.call("preview_open", {})).structuredContent).toEqual({});
-          expect((yield* reviewer.call("component_workbench", {})).structuredContent).toEqual({});
+          expect(yield* reviewer.call("preview_open", {})).toMatchObject({
+            isError: true,
+            content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+          });
+          expect(
+            (yield* reviewer.call("component_workbench", { kind: "html" })).structuredContent,
+          ).toEqual({});
+          expect(yield* reviewer.call("component_workbench", {})).toMatchObject({
+            isError: true,
+            content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+          });
+          expect(yield* reviewer.call("component_workbench", { kind: "component" })).toMatchObject({
+            isError: true,
+            content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+          });
         }
         const coder = yield* session("coderToken", deferred);
         expect(yield* coder.listed).toEqual(deferred ? coderDeferred : coderCore);

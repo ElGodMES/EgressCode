@@ -517,13 +517,16 @@ export function buildAgentTeamSendPlan(input: {
   const providerFor = (instanceId: ModelSelection["instanceId"]) =>
     input.providerInstanceEntries.find((entry) => entry.instanceId === instanceId);
   const sanitizeSelection = (selection: ModelSelection) => {
-    const model = providerFor(selection.instanceId)?.models.find(
-      (candidate) => candidate.slug === selection.model,
-    );
-    return sanitizeModelSelectionOptions(
-      selection,
-      model && (model.capabilities?.optionDescriptors ?? []).map((option) => option.id),
-    );
+    const provider = providerFor(selection.instanceId);
+    const model = provider?.models.find((candidate) => candidate.slug === selection.model);
+    const optionDescriptors = model?.capabilities?.optionDescriptors;
+    const isDynamicAcpProvider =
+      provider?.driverKind === "acp" || provider?.driverKind === "acpRegistry";
+    const supportedOptionIds =
+      optionDescriptors === undefined || (isDynamicAcpProvider && optionDescriptors.length === 0)
+        ? undefined
+        : optionDescriptors.map((option) => option.id);
+    return sanitizeModelSelectionOptions(selection, supportedOptionIds);
   };
   const effectiveRoleAssignments = new Map(input.roleAssignments);
   if (

@@ -180,6 +180,86 @@ function sendPromptWhenIdle<A>(
   );
 }
 
+const ACP_EMPTY_TURN_RESPONSE_ERROR_RE = /ended its turn without a response/i;
+const ACP_EMPTY_TURN_FAILURE_MESSAGE =
+  "The model ended its turn without a response. Send a message to continue.";
+const ACP_EMPTY_TURN_NUDGE_PROMPT = "Output your final response now without calling further tools.";
+
+function isEmptyTurnResponseMessage(message: unknown): boolean {
+  return typeof message === "string" && ACP_EMPTY_TURN_RESPONSE_ERROR_RE.test(message);
+}
+
+function isEmptyTurnResponseError(errorOrMessage: unknown): boolean {
+  if (isEmptyTurnResponseMessage(errorOrMessage)) return true;
+  if (
+    typeof errorOrMessage === "object" &&
+    errorOrMessage !== null &&
+    "_tag" in errorOrMessage &&
+    errorOrMessage._tag === "AcpRequestError"
+  ) {
+    const requestError = errorOrMessage as EffectAcpErrors.AcpRequestError;
+    return (
+      isEmptyTurnResponseMessage(requestError.errorMessage) ||
+      isEmptyTurnResponseMessage(requestError.data) ||
+      isEmptyTurnResponseMessage(unknownRecord(requestError.data)?.message)
+    );
+  }
+  const record = unknownRecord(errorOrMessage);
+  if (record === undefined) return false;
+  return (
+    isEmptyTurnResponseMessage(record.message) ||
+    isEmptyTurnResponseMessage(record.errorMessage) ||
+    isEmptyTurnResponseMessage(unknownRecord(record.data)?.message)
+  );
+}
+
+function hasPriorReasoningOrToolWork(context: ActiveAcpTurn): boolean {
+  return (
+    context.tools.size > 0 ||
+    context.reasoning.current !== null ||
+    context.reasoning.nextSegment > 0
+  );
+}
+
+function hasVisibleAssistantText(context: ActiveAcpTurn): boolean {
+  if ((context.assistant.current?.text.trim().length ?? 0) > 0) return true;
+  if (context.assistant.hasClosedUnnamedText) return true;
+  for (const segment of context.assistant.closedNamedSegments.values()) {
+    if (segment.text.trim().length > 0) return true;
+  }
+  return false;
+}
+
+function matchAcpModeId(
+  availableModes: ReadonlyArray<{ readonly id: string; readonly name: string }> | undefined,
+  requestedValue: string,
+): string | undefined {
+  if (availableModes === undefined || availableModes.length === 0) return undefined;
+  const exact = availableModes.find((mode) => mode.id === requestedValue);
+  if (exact !== undefined) return exact.id;
+  const lower = requestedValue.trim().toLowerCase();
+  if (lower.length === 0) return undefined;
+  return (
+    availableModes.find((mode) => mode.id.trim().toLowerCase() === lower)?.id ??
+    availableModes.find((mode) => mode.name.trim().toLowerCase() === lower)?.id
+  );
+}
+
+function matchAcpSelectChoiceValue(
+  options: Extract<EffectAcpSchema.SessionConfigOption, { readonly type: "select" }>["options"],
+  requestedValue: string,
+): string | undefined {
+  const choices = options.flatMap((entry) => ("value" in entry ? [entry] : entry.options));
+  const exact = choices.find((choice) => choice.value === requestedValue);
+  if (exact !== undefined) return exact.value;
+  const lower = requestedValue.trim().toLowerCase();
+  if (lower.length === 0) return undefined;
+  return (
+    choices.find((choice) => choice.value.trim().toLowerCase() === lower)?.value ??
+    choices.find((choice) => choice.name.trim().toLowerCase() === lower)?.value
+  );
+}
+
 /**
  * Emit first chunks and segment-close events immediately; coalesce later chunks into full-text snapshots.
  * This avoids quadratic output; scheduled flushes can run late under host load.
@@ -1726,6 +1806,7 @@ interface ActiveTextStream {
   current: ActiveTextSegment | null;
   nextSegment: number;
   readonly closedNamedSegments: Map<string, ActiveTextSegment>;
+  hasClosedUnnamedText: boolean;
 }
 
 interface AcpNativeBuildConfiguration {
@@ -3411,6 +3492,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* emitTextSegment(context, kind, true);
           if (segment.sourceMessageId !== null) {
             stream.closedNamedSegments.set(segment.sourceMessageId, segment);
+          } else if (segment.text.trim().length > 0) {
+            stream.hasClosedUnnamedText = true;
           }
           stream.current = null;
         });
@@ -7384,10 +7467,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   // tool already seen under the same id so policy can tell a
                   // read from a write.
                   const knownTool = context?.tools.get(params.toolCall.toolCallId);
+                  const knownToolMeta = unknownRecord(knownTool?.data.meta) as
+                    | NonNullable<EffectAcpSchema.RequestPermissionRequest["toolCall"]["_meta"]>
+                    | undefined;
                   const delegatedRole = yield* activeDelegatedRoleFor(context, params.sessionId);
-                  const policyRequest =
+                  const policyRequest: EffectAcpSchema.RequestPermissionRequest =
                     (params.toolCall.kind == null && knownTool?.kind !== undefined) ||
-                    (params.toolCall.title == null && knownTool?.title !== undefined)
+                    (params.toolCall.title == null && knownTool?.title !== undefined) ||
+                    (params.toolCall._meta == null && knownToolMeta !== undefined) ||
+                    (params.toolCall.rawInput == null && knownTool?.data.rawInput !== undefined)
                       ? {
                           ...params,
                           toolCall: {
@@ -7397,6 +7485,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                               : {}),
                             ...(params.toolCall.title == null && knownTool?.title !== undefined
                               ? { title: knownTool.title }
+                              : {}),
+                            ...(params.toolCall._meta == null && knownToolMeta !== undefined
+                              ? { _meta: knownToolMeta }
+                              : {}),
+                            ...(params.toolCall.rawInput == null &&
+                            knownTool?.data.rawInput !== undefined
+                              ? { rawInput: knownTool.data.rawInput }
                               : {}),
                           },
                         }
@@ -8245,20 +8340,63 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // Under a policy ceiling, a mode the user picks applies only when the flavor can place
           // it under the ceiling; an unknown mode could be the agent's own skip-approval mode.
           const ceiling = runtimePolicy.maxRuntimeMode;
+          const availableConfigIds = new Set(configOptions.map((option) => option.id));
+          const hasNativeConfigWithSyntheticModeId = availableConfigIds.has(
+            ACP_SESSION_MODE_OPTION_ID,
+          );
+          const isLegacyModeAliasId = (id: string) =>
+            id === "mode" && !availableConfigIds.has("mode");
+          const nativeModeConfigOption = configOptions.find(
+            (
+              option,
+            ): option is Extract<
+              EffectAcpSchema.SessionConfigOption,
+              { readonly type: "select" }
+            > => option.type === "select" && option.category === "mode",
+          );
+          const initialModeState = yield* runtime.getModeState;
           const isModeChoice = (id: string) =>
             id === ACP_SESSION_MODE_OPTION_ID ||
+            isLegacyModeAliasId(id) ||
             configOptions.some(
               (option) =>
                 option.id === id &&
                 (option.category === "mode" || option.category === "collaboration_mode"),
             );
+          const canonicalModeValueForCeiling = (selection: {
+            readonly id: string;
+            readonly value: string;
+          }): string => {
+            const configOption = configOptions.find((option) => option.id === selection.id);
+            if (configOption?.type === "select" && configOption.category === "mode") {
+              return (
+                matchAcpSelectChoiceValue(configOption.options, selection.value) ?? selection.value
+              );
+            }
+            if (selection.id === ACP_SESSION_MODE_OPTION_ID || isLegacyModeAliasId(selection.id)) {
+              const matchedMode = matchAcpModeId(initialModeState?.availableModes, selection.value);
+              if (matchedMode !== undefined) return matchedMode;
+              if (
+                selection.id === ACP_SESSION_MODE_OPTION_ID &&
+                nativeModeConfigOption !== undefined
+              ) {
+                return (
+                  matchAcpSelectChoiceValue(nativeModeConfigOption.options, selection.value) ??
+                  selection.value
+                );
+              }
+            }
+            return selection.value;
+          };
           const withinCeiling = (selection: { readonly id: string; readonly value: unknown }) => {
             if (ceiling === undefined || ceiling === "full-access" || !isModeChoice(selection.id)) {
               return true;
             }
             const granted =
               typeof selection.value === "string"
-                ? flavor.runtimeModeForSessionMode?.(selection.value)
+                ? flavor.runtimeModeForSessionMode?.(
+                    canonicalModeValueForCeiling({ id: selection.id, value: selection.value }),
+                  )
                 : undefined;
             return granted !== undefined && !isRuntimeModeAbove(granted, ceiling);
           };
@@ -8277,16 +8415,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ];
             },
           );
-          const availableConfigIds = new Set(configOptions.map((option) => option.id));
-          const hasNativeConfigWithSyntheticModeId = availableConfigIds.has(
-            ACP_SESSION_MODE_OPTION_ID,
-          );
           const modeSelection = hasNativeConfigWithSyntheticModeId
             ? undefined
-            : optionSelections.find((selection) => selection.id === ACP_SESSION_MODE_OPTION_ID);
-          const configSelections = hasNativeConfigWithSyntheticModeId
-            ? optionSelections
-            : optionSelections.filter((selection) => selection.id !== ACP_SESSION_MODE_OPTION_ID);
+            : (optionSelections.find((selection) => selection.id === ACP_SESSION_MODE_OPTION_ID) ??
+              optionSelections.find((selection) => isLegacyModeAliasId(selection.id)));
+          const configSelections = optionSelections.filter(
+            (selection) =>
+              !(
+                (!hasNativeConfigWithSyntheticModeId &&
+                  selection.id === ACP_SESSION_MODE_OPTION_ID) ||
+                isLegacyModeAliasId(selection.id)
+              ),
+          );
           // Probe descriptors union models; skip options absent from the live session and use agent defaults.
           const unsupportedConfigIds = configSelections
             .map((selection) => selection.id)
@@ -8305,23 +8445,30 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             if (!availableConfigIds.has(selection.id)) continue;
             // Advertised values union models; skip per-model rejections instead of failing session open.
             const option = configOptions.find((candidate) => candidate.id === selection.id);
+            let valueToApply = selection.value;
             if (
               option !== undefined &&
               option.type === "select" &&
               typeof selection.value === "string"
             ) {
-              const advertisedValues = option.options.flatMap((entry) =>
-                "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
-              );
-              if (!advertisedValues.includes(selection.value)) continue;
+              if (option.category === "mode") {
+                const matchedChoice = matchAcpSelectChoiceValue(option.options, selection.value);
+                if (matchedChoice === undefined) continue;
+                valueToApply = matchedChoice;
+              } else {
+                const advertisedValues = option.options.flatMap((entry) =>
+                  "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
+                );
+                if (!advertisedValues.includes(selection.value)) continue;
+              }
             }
-            yield* runtime.setConfigOption(selection.id, selection.value).pipe(
+            yield* runtime.setConfigOption(selection.id, valueToApply).pipe(
               Effect.catchTags({
                 AcpRequestError: (error) =>
                   error.code === -32602
                     ? Effect.logWarning("ACP session rejected a configuration option value", {
                         optionId: selection.id,
-                        value: selection.value,
+                        value: valueToApply,
                         detail: error.message,
                       })
                     : Effect.fail(error),
@@ -8348,11 +8495,48 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (
             !modeLocked &&
             modeSelection !== undefined &&
-            typeof modeSelection.value === "string" &&
-            modeState?.availableModes.some((mode) => mode.id === modeSelection.value) === true &&
-            modeState.currentModeId !== modeSelection.value
+            typeof modeSelection.value === "string"
           ) {
-            yield* runtime.setMode(modeSelection.value);
+            const matchedModeId = matchAcpModeId(modeState?.availableModes, modeSelection.value);
+            if (matchedModeId !== undefined && modeState?.currentModeId !== matchedModeId) {
+              yield* runtime.setMode(matchedModeId);
+            }
+            if (modeSelection.id === ACP_SESSION_MODE_OPTION_ID) {
+              const liveModeConfigOption = (yield* runtime.getConfigOptions).find(
+                (
+                  option,
+                ): option is Extract<
+                  EffectAcpSchema.SessionConfigOption,
+                  { readonly type: "select" }
+                > =>
+                  option.type === "select" &&
+                  option.category === "mode" &&
+                  !configSelections.some((selection) => selection.id === option.id),
+              );
+              if (liveModeConfigOption !== undefined) {
+                const matchedChoice = matchAcpSelectChoiceValue(
+                  liveModeConfigOption.options,
+                  modeSelection.value,
+                );
+                if (
+                  matchedChoice !== undefined &&
+                  liveModeConfigOption.currentValue !== matchedChoice
+                ) {
+                  yield* runtime.setConfigOption(liveModeConfigOption.id, matchedChoice).pipe(
+                    Effect.catchTags({
+                      AcpRequestError: (error) =>
+                        error.code === -32602
+                          ? Effect.logWarning("ACP session rejected a configuration option value", {
+                              optionId: liveModeConfigOption.id,
+                              value: matchedChoice,
+                              detail: error.message,
+                            })
+                          : Effect.fail(error),
+                    }),
+                  );
+                }
+              }
+            }
           }
           const effectiveModeState = yield* runtime.getModeState;
           const effectiveConfigOptions = yield* runtime.getConfigOptions;
@@ -9264,9 +9448,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 (yield* Ref.get(activeSessionSetup))?.initializeResult.protocolVersion === 2
                   ? promptParts?.prompt
                   : undefined,
-              user: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
-              assistant: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
-              reasoning: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
+              user: {
+                current: null,
+                nextSegment: 0,
+                closedNamedSegments: new Map(),
+                hasClosedUnnamedText: false,
+              },
+              assistant: {
+                current: null,
+                nextSegment: 0,
+                closedNamedSegments: new Map(),
+                hasClosedUnnamedText: false,
+              },
+              reasoning: {
+                current: null,
+                nextSegment: 0,
+                closedNamedSegments: new Map(),
+                hasClosedUnnamedText: false,
+              },
               contextUsage: rememberedContextUsage ?? turnInput.providerThread.contextUsage ?? null,
               nativeMetadata: initialNativeMetadata,
               tools: new Map(),
@@ -9475,20 +9674,105 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const compactSession = isCompactionMessage(turnInput.message)
               ? flavor.compactSession
               : undefined;
-            yield* (
-              compactSession === undefined
-                ? sendPromptWhenIdle(context, () =>
-                    runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
-                  )
-                : Deferred.succeed(context.promptDispatched, undefined).pipe(
-                    Effect.andThen(compactSession.compact(runtime, requestedSessionId)),
-                    Effect.as({ stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse),
-                  )
-            ).pipe(
+            const isDelegatedTurn =
+              (yield* activeDelegatedRoleFor(context, requestedSessionId)) !== undefined ||
+              turnInput.message.createdBy === "agent";
+            const runTurnPrompt = Effect.gen(function* () {
+              if (compactSession !== undefined) {
+                yield* Deferred.succeed(context.promptDispatched, undefined);
+                yield* compactSession.compact(runtime, requestedSessionId);
+                return {
+                  result: { stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse,
+                  nudged: false,
+                };
+              }
+              let nudgeAttempted = false;
+              const shouldNudgeForOutcome = Effect.fnUntraced(function* (
+                outcome:
+                  | { readonly _tag: "Response"; readonly result: EffectAcpSchema.PromptResponse }
+                  | { readonly _tag: "Error"; readonly error: EffectAcpErrors.AcpError },
+              ) {
+                if (nudgeAttempted || !isDelegatedTurn || followsAgentWorkState) {
+                  return false;
+                }
+                const matchesEmptyOutcome =
+                  outcome._tag === "Response"
+                    ? outcome.result.stopReason === "end_turn" ||
+                      (outcome.result.stopReason === "error" &&
+                        isEmptyTurnResponseError(outcome.result.error))
+                    : isEmptyTurnResponseError(outcome.error);
+                if (!matchesEmptyOutcome) return false;
+                const decision = yield* runRuntimeCallbackAtGeneration(
+                  promptGeneration,
+                  Effect.sync(() => {
+                    if (
+                      context.interrupted ||
+                      context.finalized ||
+                      pendingStopCloseTurn === context
+                    ) {
+                      return false;
+                    }
+                    return (
+                      hasPriorReasoningOrToolWork(context) && !hasVisibleAssistantText(context)
+                    );
+                  }),
+                );
+                return Option.isSome(decision) && decision.value;
+              });
+              const runNudgePrompt = Effect.gen(function* () {
+                nudgeAttempted = true;
+                if (context.interrupted || context.finalized || pendingStopCloseTurn === context) {
+                  return {
+                    result: { stopReason: "cancelled" } satisfies EffectAcpSchema.PromptResponse,
+                    nudged: false,
+                  };
+                }
+                const nudgeDispatched = yield* Deferred.make<void>();
+                const nudgeReleased = yield* Deferred.make<void>();
+                context.lastProgressAt = yield* Clock.currentTimeMillis;
+                const result = yield* sendPromptWhenIdle(context, () =>
+                  runtime.prompt(
+                    {
+                      prompt: [{ type: "text", text: ACP_EMPTY_TURN_NUDGE_PROMPT }],
+                    },
+                    {
+                      dispatched: nudgeDispatched,
+                      released: nudgeReleased,
+                    },
+                  ),
+                );
+                return { result, nudged: true };
+              });
+
+              const initialExit = yield* Effect.exit(
+                sendPromptWhenIdle(context, () =>
+                  runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                ),
+              );
+              if (Exit.isSuccess(initialExit)) {
+                const result = initialExit.value;
+                if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
+                  context.promptUsage = result.usage ?? context.promptUsage;
+                }
+                if (yield* shouldNudgeForOutcome({ _tag: "Response", result })) {
+                  return yield* runNudgePrompt;
+                }
+                return { result, nudged: false };
+              }
+              const initialError = Cause.findError(initialExit.cause);
+              if (
+                Result.isSuccess(initialError) &&
+                (yield* shouldNudgeForOutcome({ _tag: "Error", error: initialError.success }))
+              ) {
+                return yield* runNudgePrompt;
+              }
+              return yield* Effect.failCause(initialExit.cause);
+            });
+            yield* runTurnPrompt.pipe(
               // Settle the wire before the completion callback's permit so a settled-soft
               // Stop sees the native return. Capture usage only before finalize: a late
               // response must not flip a settled turn.
-              Effect.tap((result) =>
+              Effect.tap(({ result }) =>
                 Effect.sync(() => {
                   if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
                     context.promptUsage = result.usage ?? context.promptUsage;
@@ -9500,7 +9784,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 ),
               ),
               Effect.tap(() => options.testHooks?.afterPromptWireSettled?.() ?? Effect.void),
-              Effect.flatMap((result) =>
+              Effect.flatMap(({ result, nudged }) =>
                 runRuntimeCallbackAtGeneration(
                   promptGeneration,
                   Effect.gen(function* () {
@@ -9529,8 +9813,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     if (hiddenFailure !== undefined) {
                       yield* Ref.set(runtimeRestartRequired, true);
                     }
+                    const emptyDelegatedResponseFailure =
+                      nudged &&
+                      !context.interrupted &&
+                      result.stopReason === "end_turn" &&
+                      !hasVisibleAssistantText(context)
+                        ? makeProviderFailure({
+                            class: "provider_error",
+                            message: ACP_EMPTY_TURN_FAILURE_MESSAGE,
+                          })
+                        : undefined;
                     const failure =
                       hiddenFailure ??
+                      emptyDelegatedResponseFailure ??
                       (context.interrupted
                         ? undefined
                         : stopReasonFailure(result.stopReason, result.error));

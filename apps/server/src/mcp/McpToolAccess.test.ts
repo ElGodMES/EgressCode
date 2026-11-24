@@ -400,9 +400,29 @@ it.each([
   ["coder", "ec_ws_replace", true],
   ["coder", "ec_diff", true],
   ["coder", "ec_verify", true],
-  ["reviewer", "ec_ws_replace", true],
+  ["reviewer", "tool_search", true],
+  ["reviewer", "ec_ws_map", true],
+  ["reviewer", "ec_ws_read", true],
   ["reviewer", "ec_diff", true],
   ["reviewer", "ec_verify", true],
+  ["reviewer", "ec_verify_diff", true],
+  ["reviewer", "ec_build_hint", true],
+  ["reviewer", "ec_scratchpad", true],
+  ["reviewer", "ec_checklist", true],
+  ["reviewer", "ec_lesson_add", true],
+  ["reviewer", "ec_thread_read", true],
+  ["reviewer", "pull_request_read", true],
+  ["reviewer", "ci_logs", true],
+  ["reviewer", "list_issues", true],
+  ["reviewer", "ec_preview_list", true],
+  ["reviewer", "component_workbench", true],
+  ["reviewer", "ec_ws_replace", false],
+  ["reviewer", "delegate_task", false],
+  ["reviewer", "preview_open", false],
+  ["reviewer", "schedule_task", false],
+  ["reviewer", "task_status", false],
+  ["reviewer", "task_cancel", false],
+  ["reviewer", "ec_background_wait", false],
   [undefined, "ec_ws_replace", true],
 ] as const)("lists %s role's %s tool when allowed", (role, tool, listed) => {
   expect(McpToolAccess.isToolListedForDelegatedRole(role, tool)).toBe(listed);
@@ -458,21 +478,25 @@ const LinkedProbeToolkit = Toolkit.make(
   Tool.make("ec_ws_replace", linkedProbe),
   Tool.make("ec_scratchpad", {
     ...probe,
-    parameters: Schema.Struct({ action: Schema.Literals(["read", "append", "write", "clear"]) }),
+    parameters: Schema.Struct({
+      action: Schema.optionalKey(Schema.Literals(["read", "append", "write", "clear"])),
+    }),
   }),
   Tool.make("ec_checklist", {
     ...probe,
     parameters: Schema.Struct({
-      action: Schema.Literals([
-        "read",
-        "add_item",
-        "update_item",
-        "remove_item",
-        "set",
-        "add",
-        "update",
-        "clear",
-      ]),
+      action: Schema.optionalKey(
+        Schema.Literals([
+          "read",
+          "add_item",
+          "update_item",
+          "remove_item",
+          "set",
+          "add",
+          "update",
+          "clear",
+        ]),
+      ),
     }),
   }),
   Tool.make("ec_build_hint", {
@@ -484,7 +508,7 @@ const LinkedProbeToolkit = Toolkit.make(
   Tool.make("component_workbench", {
     ...probe,
     parameters: Schema.Struct({
-      kind: Schema.Literals(["html", "component"]),
+      kind: Schema.optionalKey(Schema.Literals(["html", "component"])),
       html: Schema.optionalKey(Schema.String),
       path: Schema.optionalKey(Schema.String),
       checkParityPaths: Schema.optionalKey(Schema.Array(Schema.String)),
@@ -508,7 +532,24 @@ const LinkedProbeToolkit = Toolkit.make(
       cwd: Schema.optionalKey(Schema.String),
     }),
   }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  Tool.make("ec_lesson_add", probe),
+  Tool.make("ec_thread_read", probe),
+  Tool.make("pull_request_read", probe),
+  Tool.make("ci_logs", probe),
+  Tool.make("ec_preview_list", probe),
+  Tool.make("delegate_task", {
+    ...probe,
+    parameters: Schema.Struct({
+      role: Schema.optionalKey(Schema.String),
+    }),
+  }),
+  Tool.make("preview_open", probe),
+  Tool.make("schedule_task", probe),
   Tool.make("task_status", {
+    ...probe,
+    parameters: Schema.Struct({ taskId: NodeId }),
+  }),
+  Tool.make("task_cancel", {
     ...probe,
     parameters: Schema.Struct({ taskId: NodeId }),
   }),
@@ -539,7 +580,16 @@ const linkedProbeServer = McpHttpServer.toolkitRegistration(
     ec_diff: McpToolAccess.readsAsCaller(ranHere),
     ec_verify_diff: McpToolAccess.actsAsCaller(ranHere),
     ec_verify: McpToolAccess.actsAsCaller(ranHere),
+    ec_lesson_add: McpToolAccess.reads(ranHere),
+    ec_thread_read: McpToolAccess.reads(ranHere),
+    pull_request_read: McpToolAccess.reads(ranHere),
+    ci_logs: McpToolAccess.reads(ranHere),
+    ec_preview_list: McpToolAccess.reads(ranHere),
+    delegate_task: McpToolAccess.reads(ranHere),
+    preview_open: McpToolAccess.reads(ranHere),
+    schedule_task: McpToolAccess.reads(ranHere),
     task_status: McpToolAccess.reads(ranHere),
+    task_cancel: McpToolAccess.reads(ranHere),
     ec_background_wait: McpToolAccess.reads(ranHere),
     reads: McpToolAccess.reads(ranHere),
     writes: McpToolAccess.writes(ranHere),
@@ -663,9 +713,82 @@ it.effect.each([
     { taskIds: [inspectorTaskId, coderTaskId] },
     "capability_denied",
   ],
+  ["ec_ws_read", reviewerThreadId, {}, "here"],
+  ["ec_ws_replace", reviewerThreadId, {}, "capability_denied"],
+  ["ec_ws_replace", reviewerThreadId, { environmentId: box }, "capability_denied"],
+  ["ec_lesson_add", reviewerThreadId, {}, "here"],
+  ["ec_thread_read", reviewerThreadId, {}, "here"],
+  ["pull_request_read", reviewerThreadId, {}, "here"],
+  ["ci_logs", reviewerThreadId, {}, "here"],
+  ["ec_preview_list", reviewerThreadId, {}, "here"],
+  ["ec_build_hint", reviewerThreadId, {}, "here"],
+  ["ec_build_hint", reviewerThreadId, { action: "check" }, "here"],
+  ["ec_build_hint", reviewerThreadId, { action: "reserve" }, "capability_denied"],
+  ["ec_build_hint", reviewerThreadId, { action: "release" }, "capability_denied"],
+  ["ec_scratchpad", reviewerThreadId, {}, "capability_denied"],
+  ["ec_scratchpad", reviewerThreadId, { action: "read" }, "here"],
+  ["ec_scratchpad", reviewerThreadId, { action: "append" }, "capability_denied"],
+  ["ec_scratchpad", reviewerThreadId, { action: "write" }, "capability_denied"],
+  ["ec_scratchpad", reviewerThreadId, { action: "clear" }, "capability_denied"],
+  ["ec_checklist", reviewerThreadId, {}, "here"],
+  ["ec_checklist", reviewerThreadId, { action: "read" }, "here"],
+  ["ec_checklist", reviewerThreadId, { action: "set" }, "capability_denied"],
+  ["ec_checklist", reviewerThreadId, { action: "add_item" }, "capability_denied"],
+  ["ec_checklist", reviewerThreadId, { action: "update_item" }, "capability_denied"],
+  ["ec_checklist", reviewerThreadId, { action: "remove_item" }, "capability_denied"],
+  ["ec_checklist", reviewerThreadId, { action: "add" }, "capability_denied"],
+  ["ec_checklist", reviewerThreadId, { action: "update" }, "capability_denied"],
+  ["ec_checklist", reviewerThreadId, { action: "clear" }, "capability_denied"],
+  ["component_workbench", reviewerThreadId, { kind: "html", html: "<p>ok</p>" }, "here"],
+  ["component_workbench", reviewerThreadId, {}, "capability_denied"],
+  [
+    "component_workbench",
+    reviewerThreadId,
+    { kind: "html", path: "mockup.html" },
+    "capability_denied",
+  ],
+  [
+    "component_workbench",
+    reviewerThreadId,
+    { kind: "html", html: "<p>ok</p>", checkParityPaths: ["a.ts"] },
+    "capability_denied",
+  ],
+  [
+    "component_workbench",
+    reviewerThreadId,
+    { kind: "component", path: "Button.tsx" },
+    "capability_denied",
+  ],
+  ["delegate_task", reviewerThreadId, { role: "inspector" }, "capability_denied"],
+  ["preview_open", reviewerThreadId, {}, "capability_denied"],
+  ["schedule_task", reviewerThreadId, {}, "capability_denied"],
+  ["task_status", reviewerThreadId, { taskId: inspectorTaskId }, "capability_denied"],
+  ["task_cancel", reviewerThreadId, { taskId: inspectorTaskId }, "capability_denied"],
+  ["ec_background_wait", reviewerThreadId, { taskIds: [inspectorTaskId] }, "capability_denied"],
 ] as const)("applies role access to %s from %s with %j", ([tool, threadId, params, expected]) =>
   Effect.gen(function* () {
     expect(yield* call(tool, threadCaller(threadId), params)).toBe(expected);
+  }).pipe(Effect.provide(linkedProbeServer)),
+);
+
+it.effect("maintains list/call parity for delegated reviewer tools", () =>
+  Effect.gen(function* () {
+    const sampleParams: Readonly<Record<string, Record<string, unknown>>> = {
+      component_workbench: { kind: "html", html: "<p>ok</p>" },
+      ec_build_hint: { action: "check" },
+      ec_checklist: { action: "read" },
+      ec_scratchpad: { action: "read" },
+      task_status: { taskId: inspectorTaskId },
+      task_cancel: { taskId: inspectorTaskId },
+      ec_background_wait: { taskIds: [inspectorTaskId] },
+    };
+    for (const tool of Object.keys(LinkedProbeToolkit.tools)) {
+      const listed = McpToolAccess.isToolListedForDelegatedRole("reviewer", tool);
+      const outcome = yield* call(tool, threadCaller(reviewerThreadId), sampleParams[tool] ?? {});
+      expect(outcome, `reviewer parity for ${tool} (listed=${String(listed)})`).toBe(
+        listed ? "here" : "capability_denied",
+      );
+    }
   }).pipe(Effect.provide(linkedProbeServer)),
 );
 

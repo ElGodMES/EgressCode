@@ -4,6 +4,8 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { extractMcpToolCallIdentity, parsePermissionRequest } from "./runtimeModel.ts";
+
 export interface AcpRuntimePolicy {
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode?: ProviderInteractionMode;
@@ -217,6 +219,16 @@ export function acpPermissionDisposition(
   runtimePolicy: AcpRuntimePolicy,
   request: EffectAcpSchema.RequestPermissionRequest,
 ): AcpPermissionDisposition {
+  const toolKind = request.toolCall.kind ?? "other";
+  if (isReadOnlyDelegatedRole(runtimePolicy.delegatedRole) && toolKind === "other") {
+    const parsed = parsePermissionRequest(request);
+    const mcp =
+      parsed.toolCall === undefined ? undefined : extractMcpToolCallIdentity(parsed.toolCall);
+    // EC's authenticated MCP server enforces per-role and per-mode boundaries.
+    if (mcp?.server === "eccode" && mcp.viaShellFallback !== true) {
+      return acpReadDisposition(runtimePolicy);
+    }
+  }
   return acpOperationDisposition(runtimePolicy, {
     kind: request.toolCall.kind,
     locations: request.toolCall.locations,

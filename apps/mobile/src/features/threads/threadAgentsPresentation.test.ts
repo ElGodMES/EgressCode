@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { resolveSubagentOptionTraits } from "@egresscode/client-runtime/state/subagent-display";
 import {
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
@@ -6,12 +7,17 @@ import {
 import {
   NodeId,
   ProviderDriverKind,
+  ProviderInstanceId,
   RunId,
   ThreadId,
+  TurnItemId,
+  type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2SubagentWorkflow,
+  type OrchestrationV2TurnItem,
 } from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
 
+import { buildThreadFeed } from "../../lib/threadActivity";
 import {
   nextWorkflowSelection,
   resolveSubagentRowPresentation,
@@ -348,5 +354,115 @@ describe("resolveSubagentStopTarget", () => {
         nativeTaskRef: { ...native.nativeTaskRef, nativeId: "" },
       }),
     ).toBeNull();
+  });
+});
+
+describe("mobile subagent delegation deduplication & option traits", () => {
+  const parentThreadId = ThreadId.make("parent");
+  const runId = RunId.make("run-1");
+  const updatedAt = DateTime.makeUnsafe("2026-11-20T00:00:00Z");
+
+  function projectedItem(
+    item: OrchestrationV2TurnItem,
+    position: number,
+  ): OrchestrationV2ProjectedTurnItem {
+    return {
+      position,
+      visibility: "local",
+      sourceThreadId: parentThreadId,
+      sourceItemId: item.id,
+      item,
+    };
+  }
+
+  it("deduplicates ACP call_mcp_tool delegate_task rows in buildThreadFeed while keeping other MCP calls visible", () => {
+    const baseItem = {
+      threadId: parentThreadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      startedAt: null,
+      completedAt: null,
+      updatedAt,
+    } as const;
+    const subagent: OrchestrationV2TurnItem = {
+      ...baseItem,
+      id: TurnItemId.make("subagent-item"),
+      type: "subagent",
+      subagentId: NodeId.make("node:command:mcp:parent:delegate-task:req-1"),
+      origin: "app_owned",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      providerInstanceId: ProviderInstanceId.make("devin"),
+      childThreadId: ThreadId.make("child-1"),
+      title: "Inspect auth",
+      prompt: "Inspect auth flow",
+      status: "running",
+      result: null,
+    };
+    const wrappedDelegate: OrchestrationV2TurnItem = {
+      ...baseItem,
+      id: TurnItemId.make("wrapped-delegate"),
+      type: "dynamic_tool",
+      toolName: "call_mcp_tool",
+      title: "Calling delegate_task",
+      status: "running",
+      input: {
+        ServerName: "eccode",
+        ToolName: "delegate_task",
+        Arguments: { clientRequestId: "req-1", task: "Inspect auth flow" },
+      },
+      output: undefined,
+    };
+    const nonEcWrapper: OrchestrationV2TurnItem = {
+      ...baseItem,
+      id: TurnItemId.make("other-mcp-delegate"),
+      type: "dynamic_tool",
+      toolName: "call_mcp_tool",
+      title: "Calling delegate_task",
+      status: "running",
+      input: {
+        ServerName: "other-server",
+        ToolName: "delegate_task",
+        Arguments: { clientRequestId: "req-1", task: "Inspect auth flow" },
+      },
+      output: undefined,
+    };
+
+    const feed = buildThreadFeed([
+      projectedItem(wrappedDelegate, 0),
+      projectedItem(subagent, 1),
+      projectedItem(nonEcWrapper, 2),
+    ]);
+    const activityIds = feed.flatMap((entry) =>
+      entry.type === "activity-group"
+        ? entry.activities.map((activity) => activity.projectedItem.item.id)
+        : [],
+    );
+
+    expect(activityIds).toEqual([subagent.id, nonEcWrapper.id]);
+  });
+
+  it("resolves non-effort subagent option traits even when runtime model differs or descriptors are missing", () => {
+    const instanceId = ProviderInstanceId.make("devin");
+    expect(
+      resolveSubagentOptionTraits({
+        model: "claude-sonnet-4-6",
+        providerInstanceId: instanceId,
+        modelSelection: {
+          instanceId,
+          model: "devin-default",
+          options: [
+            { id: "effort", value: "high" },
+            { id: "fastMode", value: true },
+            { id: "mode", value: "smart" },
+          ],
+        },
+        provider: undefined,
+      }),
+    ).toEqual([{ id: "mode", label: "Mode", value: "Smart", text: "Mode: Smart" }]);
   });
 });

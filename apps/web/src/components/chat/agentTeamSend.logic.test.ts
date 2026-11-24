@@ -266,6 +266,195 @@ describe("Agent Team Send Plan", () => {
     expect(plan?.leadPrompt).not.toContain('"reasoningEffort","value":"high"');
   });
 
+  it("preserves Reviewer and teammate ACP options when optionDescriptors is undefined or empty while stripping stale non-ACP empty-descriptor options", () => {
+    const acpUndefinedId = ProviderInstanceId.make("acp-undef-inst");
+    const acpEmptyId = ProviderInstanceId.make("acp-empty-inst");
+    const acpRegistryEmptyId = ProviderInstanceId.make("acp-registry-empty-inst");
+    const acpTypedId = ProviderInstanceId.make("acp-typed-inst");
+    const codexUndefinedId = ProviderInstanceId.make("codex-undef-inst");
+    const codexEmptyId = ProviderInstanceId.make("codex-empty-inst");
+
+    const entries: ReadonlyArray<ProviderInstanceEntry> = [
+      mockEntries[0]!,
+      {
+        instanceId: acpUndefinedId,
+        displayName: "ACP Undef",
+        driverKind: ProviderDriverKind.make("acp"),
+        enabled: true,
+        isAvailable: true,
+        installed: true,
+        isDefault: false,
+        status: "ready",
+        models: [
+          { slug: "devin-default", name: "Devin Default", isCustom: false, capabilities: {} },
+        ],
+        snapshot: null as never,
+      },
+      {
+        instanceId: acpEmptyId,
+        displayName: "ACP Empty",
+        driverKind: ProviderDriverKind.make("acp"),
+        enabled: true,
+        isAvailable: true,
+        installed: true,
+        isDefault: false,
+        status: "ready",
+        models: [
+          {
+            slug: "devin-smart",
+            name: "Devin Smart",
+            isCustom: false,
+            capabilities: { optionDescriptors: [] },
+          },
+        ],
+        snapshot: null as never,
+      },
+      {
+        instanceId: acpRegistryEmptyId,
+        displayName: "Devin",
+        driverKind: ProviderDriverKind.make("acpRegistry"),
+        enabled: true,
+        isAvailable: true,
+        installed: true,
+        isDefault: false,
+        status: "ready",
+        models: [
+          {
+            slug: "default",
+            name: "Default",
+            isCustom: false,
+            capabilities: { optionDescriptors: [] },
+          },
+        ],
+        snapshot: null as never,
+      },
+      {
+        instanceId: acpTypedId,
+        displayName: "ACP Typed",
+        driverKind: ProviderDriverKind.make("acp"),
+        enabled: true,
+        isAvailable: true,
+        installed: true,
+        isDefault: false,
+        status: "ready",
+        models: [
+          {
+            slug: "devin-typed",
+            name: "Devin Typed",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "mode",
+                  label: "Mode",
+                  type: "select",
+                  options: [{ id: "smart", label: "Smart" }],
+                },
+              ],
+            },
+          },
+        ],
+        snapshot: null as never,
+      },
+      {
+        instanceId: codexUndefinedId,
+        displayName: "Codex Undef",
+        driverKind: ProviderDriverKind.make("codex"),
+        enabled: true,
+        isAvailable: true,
+        installed: true,
+        isDefault: false,
+        status: "ready",
+        models: [{ slug: "gpt-5-undef", name: "GPT-5 Undef", isCustom: false, capabilities: null }],
+        snapshot: null as never,
+      },
+      {
+        instanceId: codexEmptyId,
+        displayName: "Codex Empty",
+        driverKind: ProviderDriverKind.make("codex"),
+        enabled: true,
+        isAvailable: true,
+        installed: true,
+        isDefault: false,
+        status: "ready",
+        models: [
+          {
+            slug: "gpt-5-static",
+            name: "GPT-5 Static",
+            isCustom: false,
+            capabilities: { optionDescriptors: [] },
+          },
+        ],
+        snapshot: null as never,
+      },
+    ];
+
+    const reviewerAcpUndef = createModelSelection(acpUndefinedId, "devin-default", [
+      { id: "mode", value: "smart" },
+    ]);
+    const coderAcpEmpty = createModelSelection(acpEmptyId, "devin-smart", [
+      { id: "mode", value: "smart" },
+    ]);
+    const plannerAcpRegistryEmpty = createModelSelection(acpRegistryEmptyId, "default", [
+      { id: "mode", value: "smart" },
+    ]);
+    const designerAcpTyped = createModelSelection(acpTypedId, "devin-typed", [
+      { id: "mode", value: "smart" },
+      { id: "stale", value: "drop-me" },
+    ]);
+    const inspectorCodexUndef = createModelSelection(codexUndefinedId, "gpt-5-undef", [
+      { id: "reasoningEffort", value: "low" },
+    ]);
+    const extraCodexEmpty = createModelSelection(codexEmptyId, "gpt-5-static", [
+      { id: "staleOption", value: "drop-me" },
+    ]);
+
+    const plan = buildAgentTeamSendPlan({
+      selections: [
+        mockSelections[0]!,
+        plannerAcpRegistryEmpty,
+        coderAcpEmpty,
+        designerAcpTyped,
+        reviewerAcpUndef,
+        inspectorCodexUndef,
+        extraCodexEmpty,
+      ],
+      providerInstanceEntries: entries,
+      messageText: "Review the PR",
+      roleAssignments: new Map([
+        ["orchestrator", mockSelections[0]!],
+        ["planner", plannerAcpRegistryEmpty],
+        ["coder", coderAcpEmpty],
+        ["designer", designerAcpTyped],
+        ["reviewer", reviewerAcpUndef],
+        ["inspector", inspectorCodexUndef],
+      ]),
+      roles: DEFAULT_AGENT_ROLES,
+    });
+
+    expect(plan).not.toBeNull();
+    expect(plan?.leadPrompt).toContain(
+      '- Reviewer (ACP Undef): providerInstanceId "acp-undef-inst", model "devin-default", options [{"id":"mode","value":"smart"}].',
+    );
+    expect(plan?.leadPrompt).toContain(
+      '- Coder (ACP Empty): providerInstanceId "acp-empty-inst", model "devin-smart", options [{"id":"mode","value":"smart"}].',
+    );
+    expect(plan?.leadPrompt).toContain(
+      '- Planner (Devin): providerInstanceId "acp-registry-empty-inst", model "default", options [{"id":"mode","value":"smart"}].',
+    );
+    expect(plan?.leadPrompt).toContain(
+      '- Designer (ACP Typed): providerInstanceId "acp-typed-inst", model "devin-typed", options [{"id":"mode","value":"smart"}].',
+    );
+    expect(plan?.leadPrompt).toContain(
+      '- Inspector (Codex Undef): providerInstanceId "codex-undef-inst", model "gpt-5-undef", options [{"id":"reasoningEffort","value":"low"}].',
+    );
+    expect(plan?.leadPrompt).toContain(
+      '- Codex Empty: providerInstanceId "codex-empty-inst", model "gpt-5-static".',
+    );
+    expect(plan?.leadPrompt).not.toContain("staleOption");
+    expect(plan?.leadPrompt).not.toContain("drop-me");
+  });
+
   it("routes read-only probes to Inspector in the lead prompt", () => {
     const plan = buildAgentTeamSendPlan({
       selections: [mockSelections[0]!, mockSelections[1]!],

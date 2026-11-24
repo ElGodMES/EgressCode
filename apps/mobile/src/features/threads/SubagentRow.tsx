@@ -6,10 +6,18 @@ import {
 } from "@egresscode/client-runtime/state/provider-instance-display";
 import {
   resolveSubagentMetadata,
+  resolveSubagentOptionTraits,
   subagentCardDetail,
 } from "@egresscode/client-runtime/state/subagent-display";
-import { formatSubagentEffort } from "@egresscode/client-runtime/state/thread-execution";
+import {
+  formatSubagentEffort,
+  REASONING_EFFORT_OPTION_IDS,
+} from "@egresscode/client-runtime/state/thread-execution";
 import type { EnvironmentId, OrchestrationV2Subagent } from "@egresscode/contracts";
+import {
+  getModelSelectionStringOptionValue,
+  resolveSelectableModel,
+} from "@egresscode/shared/model";
 import { msg, T, useMessages, Var } from "gt-react-native";
 import type { ReactNode } from "react";
 import { View } from "react-native";
@@ -36,7 +44,9 @@ type SubagentRowSubagent = Pick<
   | "progress"
   | "result"
   | "remoteChild"
->;
+> & {
+  readonly origin?: OrchestrationV2Subagent["origin"];
+};
 
 export function SubagentRow(props: {
   readonly environmentId: EnvironmentId;
@@ -148,7 +158,9 @@ function SubagentMetadata(props: {
     parent ? scopeProjectRef(environmentId, parent.projectId) : null,
   );
   const childProject = useProject(child ? scopeProjectRef(environmentId, child.projectId) : null);
-  const selection = subagent.modelSelection;
+  const selection =
+    subagent.modelSelection ??
+    (subagent.origin !== "provider_native" ? child?.modelSelection : undefined);
   const { modelLabel, modelSlug, workspace } = resolveSubagentMetadata(
     {
       model: subagent.model,
@@ -162,7 +174,30 @@ function SubagentMetadata(props: {
     messages,
   );
   const branchLabel = messages(msg("Branch", { $context: "field label" }));
-  const effort = formatSubagentEffort({ modelSlug, modelSelection: selection, provider });
+  const matchingSelection =
+    selection?.instanceId === subagent.providerInstanceId ? selection : undefined;
+  const selectionSlug =
+    matchingSelection && provider
+      ? (resolveSelectableModel(provider.driver, matchingSelection.model, provider.models) ??
+        matchingSelection.model.trim())
+      : (matchingSelection?.model.trim() ?? null);
+  const effort =
+    formatSubagentEffort({ modelSlug, modelSelection: matchingSelection, provider }) ??
+    formatSubagentEffort({
+      modelSlug: selectionSlug,
+      modelSelection: matchingSelection,
+      provider,
+    }) ??
+    REASONING_EFFORT_OPTION_IDS.map((id) =>
+      getModelSelectionStringOptionValue(matchingSelection, id),
+    ).find(Boolean) ??
+    null;
+  const optionTraits = resolveSubagentOptionTraits({
+    model: subagent.model,
+    providerInstanceId: subagent.providerInstanceId,
+    modelSelection: selection,
+    provider,
+  });
   return (
     <View className="min-w-0 flex-row items-center gap-1.5">
       {showBadge ? (
@@ -179,10 +214,14 @@ function SubagentMetadata(props: {
       ) : (
         <ProviderIcon provider={driver} iconUrl={provider?.iconUrl} size={12} />
       )}
-      <Text className="min-w-0 shrink text-xs text-foreground-muted" numberOfLines={1}>
+      <Text
+        className="min-w-0 shrink text-xs text-foreground-muted"
+        numberOfLines={optionTraits.length > 0 ? 2 : 1}
+      >
         {provider ? `${resolveProviderInstanceDisplayName(provider)} · ` : ""}
         {modelLabel}
         {effort ? ` · ${effort}` : ""}
+        {optionTraits.length > 0 ? ` · ${optionTraits.map((trait) => trait.text).join(" · ")}` : ""}
       </Text>
       {workspace.map(({ label, value }) => (
         // Preserve the label against flattening without making it a separate accessibility stop.

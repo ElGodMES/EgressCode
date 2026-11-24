@@ -17,7 +17,9 @@ import {
   PLANNER_PROMPT_MARKER,
   plannerDelegationModes,
   reconcilePreinjectedStandingPreamble,
+  resolveInteractionMode,
   resolveRuntimeMode,
+  reviewerDelegationModes,
   STANDING_CHILD_PREAMBLE,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
@@ -232,6 +234,105 @@ describe("delegatedTaskModes leaf Inspector", () => {
       );
       expect(resolved).toBe("approval-required");
     }),
+  );
+
+  it.effect(
+    "defaults Reviewer to full-access/default with ceiling clamping and step-down while preserving explicit escalation checks",
+    () =>
+      Effect.gen(function* () {
+        expect(reviewerDelegationModes({})).toEqual({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          clampRuntimeMode: true,
+          clampInteractionMode: true,
+        });
+        expect(
+          reviewerDelegationModes({ runtimeMode: "inherit", interactionMode: "inherit" }),
+        ).toEqual({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          clampRuntimeMode: true,
+          clampInteractionMode: true,
+        });
+        expect(
+          reviewerDelegationModes({ runtimeMode: "full-access", interactionMode: "plan" }),
+        ).toEqual({
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+          clampRuntimeMode: false,
+          clampInteractionMode: false,
+        });
+
+        const fullTarget = {
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          supportedRuntimeModes: ["approval-required", "auto", "full-access"] as const,
+        };
+        const narrowTarget = {
+          modelSelection: { instanceId: ProviderInstanceId.make("narrow"), model: "narrow" },
+          supportedRuntimeModes: ["approval-required", "auto"] as const,
+        };
+        const piTarget = {
+          modelSelection: { instanceId: ProviderInstanceId.make("pi"), model: "pi" },
+          supportedRuntimeModes: ["approval-required", "full-access"] as const,
+        };
+
+        const defaults = reviewerDelegationModes({});
+        expect(
+          yield* resolveRuntimeMode("full-access", defaults.runtimeMode, fullTarget, {
+            clampToCeiling: defaults.clampRuntimeMode,
+          }),
+        ).toBe("full-access");
+        expect(
+          yield* resolveRuntimeMode("auto", defaults.runtimeMode, fullTarget, {
+            clampToCeiling: defaults.clampRuntimeMode,
+          }),
+        ).toBe("auto");
+        expect(
+          yield* resolveRuntimeMode("full-access", defaults.runtimeMode, narrowTarget, {
+            clampToCeiling: defaults.clampRuntimeMode,
+          }),
+        ).toBe("auto");
+        expect(
+          yield* resolveRuntimeMode("auto", defaults.runtimeMode, piTarget, {
+            clampToCeiling: defaults.clampRuntimeMode,
+          }),
+        ).toBe("approval-required");
+
+        expect(
+          yield* resolveInteractionMode("default", defaults.interactionMode, {
+            clampToCeiling: defaults.clampInteractionMode,
+          }),
+        ).toBe("default");
+        expect(
+          yield* resolveInteractionMode("plan", defaults.interactionMode, {
+            clampToCeiling: defaults.clampInteractionMode,
+          }),
+        ).toBe("plan");
+
+        const explicit = reviewerDelegationModes({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const escalation = yield* resolveRuntimeMode("auto", explicit.runtimeMode, fullTarget, {
+          clampToCeiling: explicit.clampRuntimeMode,
+        }).pipe(Effect.flip);
+        expect(escalation.code).toBe("runtime_mode_escalation_denied");
+
+        const unsupported = yield* resolveRuntimeMode(
+          "full-access",
+          explicit.runtimeMode,
+          narrowTarget,
+          { clampToCeiling: explicit.clampRuntimeMode },
+        ).pipe(Effect.flip);
+        expect(unsupported.code).toBe("invalid_request");
+
+        const interactionEscalation = yield* resolveInteractionMode(
+          "plan",
+          explicit.interactionMode,
+          { clampToCeiling: explicit.clampInteractionMode },
+        ).pipe(Effect.flip);
+        expect(interactionEscalation.code).toBe("interaction_mode_escalation_denied");
+      }),
   );
 
   it("refuses nested Inspector delegation and concurrent leaf Inspectors", () => {

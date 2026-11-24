@@ -6549,6 +6549,1057 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   it.effect(
+    "inherits configured role preset options across primary, routine, and fallback targets, preserves ACP/empty-descriptor options, merges partial overrides, and prevents cross-target bleed",
+    () =>
+      Effect.gen(function* () {
+        const devinInstanceId = ProviderInstanceId.make("devin");
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const acpFallbackInstanceId = ProviderInstanceId.make("acp-fallback");
+        const unconfiguredInstanceId = ProviderInstanceId.make("codex-other");
+        const inherited = {
+          instanceId: codexInstanceId,
+          model: "gpt-5.4",
+          options: [{ id: "reasoningEffort", value: "medium" }],
+        } as const;
+        const rolesWithPresets = DEFAULT_AGENT_ROLES.map((role) =>
+          role.id === "coder"
+            ? {
+                ...role,
+                routineModelSelection: {
+                  instanceId: claudeInstanceId,
+                  model: "claude-haiku-4-5",
+                  options: [
+                    { id: "effort", value: "low" },
+                    { id: "fastMode", value: true },
+                  ],
+                },
+                fallbackModelSelection: {
+                  instanceId: acpFallbackInstanceId,
+                  model: "acp-fallback-model",
+                  options: [
+                    { id: "mode", value: "deep" },
+                    { id: "thinking", value: "max" },
+                  ],
+                },
+              }
+            : role,
+        );
+        const commands: Array<{
+          readonly modelSelection: {
+            readonly instanceId: ProviderInstanceId;
+            readonly model: string;
+            readonly options?: ReadonlyArray<{ readonly id: string; readonly value: unknown }>;
+          };
+        }> = [];
+        let latestSubagent: unknown = null;
+        let latestChildSelection: unknown = inherited;
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(latestSubagent === null ? [] : [latestSubagent], inherited)
+                  : ({
+                      ...childProjection,
+                      thread: {
+                        ...childProjection.thread,
+                        modelSelection: latestChildSelection,
+                      },
+                    } as unknown as OrchestrationV2ThreadProjection),
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                const selection = (
+                  command as {
+                    readonly modelSelection: {
+                      readonly instanceId: ProviderInstanceId;
+                      readonly model: string;
+                      readonly options?: ReadonlyArray<{
+                        readonly id: string;
+                        readonly value: unknown;
+                      }>;
+                    };
+                  }
+                ).modelSelection;
+                commands.push({ modelSelection: selection });
+                latestChildSelection = selection;
+                const nextTask = {
+                  id: NodeId.make(`node:role-opt-${commands.length}`),
+                  threadId: parentThreadId,
+                  origin: "app_owned",
+                  childThreadId,
+                  providerInstanceId: selection.instanceId,
+                  model: selection.model,
+                  modelSelection: selection,
+                  status: "running",
+                  result: null,
+                };
+                latestSubagent = nextTask;
+                return {
+                  sequence: commands.length,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: nextTask } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            agentRoles: rolesWithPresets,
+            agentRoleAssignments: {
+              coder: {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "effort", value: "high" },
+                ],
+              },
+            },
+          }),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: inherited.model,
+            }),
+            {
+              ...providerSnapshot({
+                instanceId: devinInstanceId,
+                driver: ProviderDriverKind.make("acpRegistry"),
+                model: "devin-default",
+              }),
+              models: [
+                {
+                  slug: "devin-default",
+                  name: "Devin Default",
+                  isCustom: false,
+                  capabilities: { optionDescriptors: [] },
+                },
+                {
+                  slug: "devin-other",
+                  name: "Devin Other",
+                  isCustom: false,
+                  capabilities: { optionDescriptors: [] },
+                },
+              ],
+            },
+            {
+              ...providerSnapshot({
+                instanceId: claudeInstanceId,
+                driver: ProviderDriverKind.make("claudeAgent"),
+                model: "claude-haiku-4-5",
+              }),
+              models: [
+                {
+                  slug: "claude-haiku-4-5",
+                  name: "Claude Haiku",
+                  isCustom: false,
+                  capabilities: null,
+                },
+              ],
+            },
+            {
+              ...providerSnapshot({
+                instanceId: acpFallbackInstanceId,
+                driver: ProviderDriverKind.make("acp"),
+                model: "acp-fallback-model",
+              }),
+              models: [
+                {
+                  slug: "acp-fallback-model",
+                  name: "ACP Fallback",
+                  aliases: ["acp-fb"],
+                  isCustom: false,
+                  capabilities: { optionDescriptors: [] },
+                },
+              ],
+            },
+            providerSnapshot({
+              instanceId: unconfiguredInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: "gpt-5.4-unconfigured",
+            }),
+          ]),
+          adapterRegistryLayer([
+            codexInstanceId,
+            devinInstanceId,
+            claudeInstanceId,
+            acpFallbackInstanceId,
+            unconfiguredInstanceId,
+          ]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          // 1. Omitted target inherits primary ACP/Devin preset options even with empty optionDescriptors.
+          const primaryOmitted = yield* service.delegateTask(scope, {
+            task: "Primary omitted target.",
+            role: "implementation",
+            mode: "async",
+            clientRequestId: "opt-primary-omitted",
+          });
+          assert.deepEqual(primaryOmitted.options, [
+            { id: "mode", value: "smart" },
+            { id: "effort", value: "high" },
+          ]);
+
+          // 2. Target with providerInstanceId only (model omitted) inherits model + options.
+          yield* service.delegateTask(scope, {
+            task: "Primary provider only.",
+            role: "implementation",
+            target: { providerInstanceId: devinInstanceId },
+            mode: "async",
+            clientRequestId: "opt-primary-provider-only",
+          });
+
+          // 3. Partial target.options overrides specified keys while preserving omitted preset keys.
+          yield* service.delegateTask(scope, {
+            task: "Primary partial override.",
+            role: "implementation",
+            target: yield* decodeTarget({
+              providerInstanceId: devinInstanceId,
+              model: "devin-default",
+              options: [{ id: "effort", value: "low" }],
+            }),
+            mode: "async",
+            clientRequestId: "opt-primary-partial",
+          });
+
+          // 4. Explicit empty target.options clears preset options.
+          yield* service.delegateTask(scope, {
+            task: "Primary explicit clear.",
+            role: "implementation",
+            target: yield* decodeTarget({
+              providerInstanceId: devinInstanceId,
+              model: "devin-default",
+              options: [],
+            }),
+            mode: "async",
+            clientRequestId: "opt-primary-clear",
+          });
+
+          // 5. Explicit target matching routineModelSelection inherits routine options even without tier: "routine".
+          yield* service.delegateTask(scope, {
+            task: "Routine explicit target.",
+            role: "implementation",
+            target: { providerInstanceId: claudeInstanceId, model: "claude-haiku-4-5" },
+            mode: "async",
+            clientRequestId: "opt-routine-explicit",
+          });
+
+          // 6. Explicit target matching fallbackModelSelection by alias inherits fallback options for non-inspector roles and merges overrides.
+          yield* service.delegateTask(scope, {
+            task: "Fallback alias target.",
+            role: "implementation",
+            target: yield* decodeTarget({
+              providerInstanceId: acpFallbackInstanceId,
+              model: "ACP-FB",
+              options: [{ id: "thinking", value: "low" }],
+            }),
+            mode: "async",
+            clientRequestId: "opt-fallback-alias-partial",
+          });
+
+          // 7. Unconfigured providerInstanceId never inherits incompatible role preset options.
+          yield* service.delegateTask(scope, {
+            task: "Unconfigured provider.",
+            role: "implementation",
+            target: { providerInstanceId: unconfiguredInstanceId, model: "gpt-5.4-unconfigured" },
+            mode: "async",
+            clientRequestId: "opt-unconfigured-provider",
+          });
+
+          // 8. Different model on same provider never inherits incompatible role preset options.
+          yield* service.delegateTask(scope, {
+            task: "Different model on same provider.",
+            role: "implementation",
+            target: { providerInstanceId: devinInstanceId, model: "devin-other" },
+            mode: "async",
+            clientRequestId: "opt-different-model",
+          });
+
+          assert.deepEqual(
+            commands.map((entry) => entry.modelSelection),
+            [
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "effort", value: "high" },
+                ],
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "effort", value: "high" },
+                ],
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "effort", value: "low" },
+                ],
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [],
+              },
+              {
+                instanceId: claudeInstanceId,
+                model: "claude-haiku-4-5",
+                options: [
+                  { id: "effort", value: "low" },
+                  { id: "fastMode", value: true },
+                ],
+              },
+              {
+                instanceId: acpFallbackInstanceId,
+                model: "acp-fallback-model",
+                options: [
+                  { id: "mode", value: "deep" },
+                  { id: "thinking", value: "low" },
+                ],
+              },
+              {
+                instanceId: unconfiguredInstanceId,
+                model: "gpt-5.4-unconfigured",
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "devin-other",
+              },
+            ],
+          );
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect(
+    "normalizes legacy mode options and case-insensitive mode choices to _ec/session-mode before validation",
+    () =>
+      Effect.gen(function* () {
+        const devinInstanceId = ProviderInstanceId.make("acpRegistry_devin");
+        const inherited = { instanceId: codexInstanceId, model: "gpt-5.4" } as const;
+        const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
+        const commands: Array<{
+          readonly modelSelection: {
+            readonly instanceId: ProviderInstanceId;
+            readonly model: string;
+            readonly options?: ReadonlyArray<{ readonly id: string; readonly value: unknown }>;
+          };
+        }> = [];
+        let latestSubagent: unknown = null;
+        let latestChildSelection: unknown = inherited;
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(latestSubagent === null ? [] : [latestSubagent], inherited)
+                  : ({
+                      ...childProjection,
+                      thread: {
+                        ...childProjection.thread,
+                        modelSelection: latestChildSelection,
+                      },
+                    } as unknown as OrchestrationV2ThreadProjection),
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                const selection = (
+                  command as {
+                    readonly modelSelection: {
+                      readonly instanceId: ProviderInstanceId;
+                      readonly model: string;
+                      readonly options?: ReadonlyArray<{
+                        readonly id: string;
+                        readonly value: unknown;
+                      }>;
+                    };
+                  }
+                ).modelSelection;
+                commands.push({ modelSelection: selection });
+                latestChildSelection = selection;
+                const nextTask = {
+                  id: NodeId.make(`node:session-mode-${commands.length}`),
+                  threadId: parentThreadId,
+                  origin: "app_owned",
+                  childThreadId,
+                  providerInstanceId: selection.instanceId,
+                  model: selection.model,
+                  modelSelection: selection,
+                  status: "running",
+                  result: null,
+                };
+                latestSubagent = nextTask;
+                return {
+                  sequence: commands.length,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: nextTask } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            agentRoleAssignments: {
+              coder: {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [{ id: "mode", value: "Smart" }],
+              },
+            },
+          }),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: inherited.model,
+            }),
+            {
+              ...providerSnapshot({
+                instanceId: devinInstanceId,
+                driver: ProviderDriverKind.make("acpRegistry"),
+                model: "devin-default",
+              }),
+              models: [
+                {
+                  slug: "devin-default",
+                  name: "Devin Default",
+                  isCustom: false,
+                  capabilities: {
+                    optionDescriptors: [
+                      {
+                        id: "_ec/session-mode",
+                        label: "Mode",
+                        type: "select",
+                        options: [
+                          { id: "smart", label: "Smart" },
+                          { id: "fast", label: "Fast" },
+                        ],
+                      },
+                      {
+                        id: "effort",
+                        label: "Effort",
+                        type: "select",
+                        options: [
+                          { id: "high", label: "High" },
+                          { id: "low", label: "Low" },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ]),
+          adapterRegistryLayer([codexInstanceId, devinInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const exactLegacy = yield* service.delegateTask(scope, {
+            task: "Legacy mode id lowercase.",
+            target: yield* decodeTarget({
+              providerInstanceId: devinInstanceId,
+              model: "devin-default",
+              options: [{ id: "mode", value: "smart" }],
+            }),
+            mode: "async",
+            clientRequestId: "session-mode-legacy-exact",
+          });
+          assert.deepEqual(exactLegacy.options, [{ id: "_ec/session-mode", value: "smart" }]);
+
+          yield* service.delegateTask(scope, {
+            task: "Legacy mode id capitalized label.",
+            target: yield* decodeTarget({
+              providerInstanceId: devinInstanceId,
+              model: "devin-default",
+              options: [{ id: "mode", value: "Smart" }],
+            }),
+            mode: "async",
+            clientRequestId: "session-mode-legacy-label",
+          });
+
+          yield* service.delegateTask(scope, {
+            task: "Role preset with legacy mode id.",
+            role: "implementation",
+            mode: "async",
+            clientRequestId: "session-mode-role-preset",
+          });
+
+          yield* service.delegateTask(scope, {
+            task: "Both legacy mode and explicit _ec/session-mode.",
+            target: yield* decodeTarget({
+              providerInstanceId: devinInstanceId,
+              model: "devin-default",
+              options: [
+                { id: "mode", value: "fast" },
+                { id: "_ec/session-mode", value: "Smart" },
+              ],
+            }),
+            mode: "async",
+            clientRequestId: "session-mode-dedupe",
+          });
+
+          assert.deepEqual(
+            commands.map((entry) => entry.modelSelection),
+            [
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [{ id: "_ec/session-mode", value: "smart" }],
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [{ id: "_ec/session-mode", value: "smart" }],
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [{ id: "_ec/session-mode", value: "smart" }],
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [{ id: "_ec/session-mode", value: "smart" }],
+              },
+            ],
+          );
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect(
+    "carries forward prior task options on resumeFromTaskId without cross-provider bleed",
+    () =>
+      Effect.gen(function* () {
+        const devinInstanceId = ProviderInstanceId.make("acpRegistry_devin");
+        const inherited = { instanceId: codexInstanceId, model: "gpt-5.4" } as const;
+        const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
+        const priorOptions = [
+          { id: "_ec/session-mode", value: "smart" },
+          { id: "effort", value: "high" },
+        ] as const;
+        const priorTaskSelection = {
+          instanceId: devinInstanceId,
+          model: "devin-default",
+          options: [...priorOptions],
+        };
+        const priorTasks = [1, 2, 3, 4, 5].map((index) => ({
+          taskId: NodeId.make(`node:resume-opt-prior-${index}`),
+          childThreadId: ThreadId.make(`thread-resume-opt-prior-${index}`),
+          runId: RunId.make(`run-resume-opt-prior-${index}`),
+        }));
+        const commands: Array<{
+          readonly modelSelection: {
+            readonly instanceId: ProviderInstanceId;
+            readonly model: string;
+            readonly options?: ReadonlyArray<{ readonly id: string; readonly value: unknown }>;
+          };
+        }> = [];
+        const createdSubagents: Array<Record<string, unknown>> = priorTasks.map((entry) => ({
+          id: entry.taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId: entry.childThreadId,
+          providerInstanceId: devinInstanceId,
+          driver: "acpRegistry",
+          model: "devin-default",
+          modelSelection: priorTaskSelection,
+          prompt: "Prior failed Devin task.",
+          status: "failed",
+          result: "Prior failure",
+        }));
+        const childThreadsById = new Map<string, OrchestrationV2ThreadProjection>(
+          priorTasks.map((entry) => [
+            entry.childThreadId,
+            {
+              ...childProjection,
+              thread: {
+                ...childProjection.thread,
+                id: entry.childThreadId,
+                providerInstanceId: devinInstanceId,
+                modelSelection: priorTaskSelection,
+              },
+              runs: [
+                {
+                  id: entry.runId,
+                  ordinal: 1,
+                  status: "failed",
+                  delegatedTaskId: entry.taskId,
+                  modelSelection: priorTaskSelection,
+                },
+              ],
+            } as unknown as OrchestrationV2ThreadProjection,
+          ]),
+        );
+
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(createdSubagents, inherited)
+                  : (childThreadsById.get(threadId) ??
+                      ({
+                        ...childProjection,
+                        thread: {
+                          ...childProjection.thread,
+                          id: threadId,
+                          modelSelection: inherited,
+                        },
+                      } as unknown as OrchestrationV2ThreadProjection)),
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                const selection = (
+                  command as {
+                    readonly modelSelection: {
+                      readonly instanceId: ProviderInstanceId;
+                      readonly model: string;
+                      readonly options?: ReadonlyArray<{
+                        readonly id: string;
+                        readonly value: unknown;
+                      }>;
+                    };
+                  }
+                ).modelSelection;
+                const resumedFromTaskId = (
+                  command as { readonly resumedFromTaskId?: NodeId | undefined }
+                ).resumedFromTaskId;
+                commands.push({ modelSelection: selection });
+                const nextChildId = ThreadId.make(`thread-resumed-opt-${commands.length}`);
+                const nextTask = {
+                  id: NodeId.make(`node:resumed-opt-${commands.length}`),
+                  threadId: parentThreadId,
+                  origin: "app_owned",
+                  childThreadId: nextChildId,
+                  providerInstanceId: selection.instanceId,
+                  model: selection.model,
+                  modelSelection: selection,
+                  ...(resumedFromTaskId === undefined ? {} : { resumedFromTaskId }),
+                  status: "running",
+                  result: null,
+                };
+                createdSubagents.push(nextTask);
+                childThreadsById.set(nextChildId, {
+                  ...childProjection,
+                  thread: {
+                    ...childProjection.thread,
+                    id: nextChildId,
+                    providerInstanceId: selection.instanceId,
+                    modelSelection: selection,
+                  },
+                } as unknown as OrchestrationV2ThreadProjection);
+                return {
+                  sequence: commands.length,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: nextTask } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({}),
+          providerRegistryLayer([
+            {
+              ...providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                model: inherited.model,
+              }),
+              models: [
+                {
+                  slug: inherited.model,
+                  name: "GPT 5.4",
+                  isCustom: false,
+                  capabilities: {
+                    optionDescriptors: [
+                      {
+                        id: "effort",
+                        label: "Effort",
+                        type: "select",
+                        options: [
+                          { id: "high", label: "High" },
+                          { id: "low", label: "Low" },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            {
+              ...providerSnapshot({
+                instanceId: devinInstanceId,
+                driver: ProviderDriverKind.make("acpRegistry"),
+                model: "devin-default",
+              }),
+              models: [
+                {
+                  slug: "devin-default",
+                  name: "Devin Default",
+                  isCustom: false,
+                  capabilities: {
+                    optionDescriptors: [
+                      {
+                        id: "_ec/session-mode",
+                        label: "Mode",
+                        type: "select",
+                        options: [
+                          { id: "smart", label: "Smart" },
+                          { id: "fast", label: "Fast" },
+                        ],
+                      },
+                      {
+                        id: "effort",
+                        label: "Effort",
+                        type: "select",
+                        options: [
+                          { id: "high", label: "High" },
+                          { id: "low", label: "Low" },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ]),
+          adapterRegistryLayer([codexInstanceId, devinInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const omittedTarget = yield* service.delegateTask(scope, {
+            task: "Resume with omitted target.",
+            resumeFromTaskId: priorTasks[0]!.taskId,
+            mode: "async",
+            clientRequestId: "resume-opt-omitted-target",
+          });
+          assert.deepEqual(omittedTarget.options, [...priorOptions]);
+
+          yield* service.delegateTask(scope, {
+            task: "Resume with omitted options.",
+            resumeFromTaskId: priorTasks[1]!.taskId,
+            target: { providerInstanceId: devinInstanceId, model: "devin-default" },
+            mode: "async",
+            clientRequestId: "resume-opt-omitted-options",
+          });
+
+          yield* service.delegateTask(scope, {
+            task: "Resume with partial override.",
+            resumeFromTaskId: priorTasks[2]!.taskId,
+            target: yield* decodeTarget({
+              providerInstanceId: devinInstanceId,
+              model: "devin-default",
+              options: [{ id: "effort", value: "low" }],
+            }),
+            mode: "async",
+            clientRequestId: "resume-opt-partial-override",
+          });
+
+          yield* service.delegateTask(scope, {
+            task: "Resume with explicit empty options.",
+            resumeFromTaskId: priorTasks[3]!.taskId,
+            target: yield* decodeTarget({
+              providerInstanceId: devinInstanceId,
+              model: "devin-default",
+              options: [],
+            }),
+            mode: "async",
+            clientRequestId: "resume-opt-clear",
+          });
+
+          yield* service.delegateTask(scope, {
+            task: "Resume on different provider.",
+            resumeFromTaskId: priorTasks[4]!.taskId,
+            target: { providerInstanceId: codexInstanceId, model: inherited.model },
+            mode: "async",
+            clientRequestId: "resume-opt-cross-provider",
+          });
+
+          assert.deepEqual(
+            commands.map((entry) => entry.modelSelection),
+            [
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [
+                  { id: "_ec/session-mode", value: "smart" },
+                  { id: "effort", value: "high" },
+                ],
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [
+                  { id: "_ec/session-mode", value: "smart" },
+                  { id: "effort", value: "high" },
+                ],
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [
+                  { id: "_ec/session-mode", value: "smart" },
+                  { id: "effort", value: "low" },
+                ],
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "devin-default",
+                options: [],
+              },
+              {
+                instanceId: codexInstanceId,
+                model: inherited.model,
+              },
+            ],
+          );
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect(
+    "defaults delegated Reviewers to full-access/default, clamps to stricter parent ceilings and narrower provider modes, and still rejects explicit escalations",
+    () =>
+      Effect.gen(function* () {
+        const narrowProviderId = ProviderInstanceId.make("narrow-reviewer");
+        const runScenario = (input: {
+          readonly parentRuntimeMode:
+            | "approval-required"
+            | "auto-accept-edits"
+            | "auto"
+            | "full-access";
+          readonly parentInteractionMode: "default" | "plan";
+          readonly role: "review" | "reviewer";
+          readonly runtimeMode?:
+            | "inherit"
+            | "approval-required"
+            | "auto-accept-edits"
+            | "auto"
+            | "full-access";
+          readonly interactionMode?: "inherit" | "default" | "plan";
+          readonly targetInstanceId?: ProviderInstanceId;
+        }) =>
+          Effect.gen(function* () {
+            const commands: Array<{
+              readonly runtimeMode: string;
+              readonly interactionMode: string;
+            }> = [];
+            let latestSubagent: unknown = null;
+            const dependencies = Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                hasReceipt: () => Effect.succeed(false),
+                assertProviderInstanceEnabled: () => Effect.void,
+                isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+                getThreadRecords: (threadId) =>
+                  Effect.succeed(
+                    threadId === parentThreadId
+                      ? ({
+                          ...parentProjection(latestSubagent === null ? [] : [latestSubagent]),
+                          thread: {
+                            ...parentProjection([]).thread,
+                            runtimeMode: input.parentRuntimeMode,
+                            interactionMode: input.parentInteractionMode,
+                          },
+                        } as unknown as OrchestrationV2ThreadProjection)
+                      : childProjection,
+                  ),
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    const dispatched = command as {
+                      readonly runtimeMode: string;
+                      readonly interactionMode: string;
+                      readonly modelSelection: {
+                        readonly instanceId: ProviderInstanceId;
+                        readonly model: string;
+                      };
+                    };
+                    commands.push({
+                      runtimeMode: dispatched.runtimeMode,
+                      interactionMode: dispatched.interactionMode,
+                    });
+                    const nextTask = {
+                      id: NodeId.make(`node:reviewer-mode-${commands.length}`),
+                      threadId: parentThreadId,
+                      origin: "app_owned",
+                      childThreadId,
+                      providerInstanceId: dispatched.modelSelection.instanceId,
+                      model: dispatched.modelSelection.model,
+                      status: "running",
+                      result: null,
+                    };
+                    latestSubagent = nextTask;
+                    return {
+                      sequence: commands.length,
+                      storedEvents: [{ event: { type: "subagent.updated", payload: nextTask } }],
+                    } as never;
+                  }),
+              }),
+              ServerSettings.layerTest(),
+              providerRegistryLayer([
+                {
+                  ...providerSnapshot({
+                    instanceId: codexInstanceId,
+                    driver: ProviderDriverKind.make("codex"),
+                    model: "gpt-5.4",
+                  }),
+                  supportedRuntimeModes: ["approval-required", "auto", "full-access"],
+                },
+                {
+                  ...providerSnapshot({
+                    instanceId: narrowProviderId,
+                    driver: ProviderDriverKind.make("codex"),
+                    model: "gpt-5.4",
+                  }),
+                  supportedRuntimeModes: ["approval-required", "auto"],
+                },
+              ]),
+              adapterRegistryLayer([codexInstanceId, narrowProviderId]),
+              Layer.mock(ProjectService.ProjectService)({}),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            );
+            return yield* Effect.gen(function* () {
+              const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+              return yield* service
+                .delegateTask(scope, {
+                  task: "Audit the diff and verify.",
+                  role: input.role as "review",
+                  ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+                  ...(input.interactionMode === undefined
+                    ? {}
+                    : { interactionMode: input.interactionMode }),
+                  ...(input.targetInstanceId === undefined
+                    ? {}
+                    : { target: { providerInstanceId: input.targetInstanceId, model: "gpt-5.4" } }),
+                  mode: "async",
+                  clientRequestId: `reviewer-modes-${input.role}-${input.parentRuntimeMode}-${input.parentInteractionMode}-${input.runtimeMode ?? "omitted"}-${input.interactionMode ?? "omitted"}-${input.targetInstanceId ?? "default"}`,
+                })
+                .pipe(
+                  Effect.map(() => ({ ok: true as const, command: commands[0]! })),
+                  Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+                );
+            }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+          });
+
+        for (const role of ["review", "reviewer"] as const) {
+          assert.deepEqual(
+            yield* runScenario({
+              role,
+              parentRuntimeMode: "full-access",
+              parentInteractionMode: "default",
+            }),
+            { ok: true, command: { runtimeMode: "full-access", interactionMode: "default" } },
+          );
+          assert.deepEqual(
+            yield* runScenario({
+              role,
+              parentRuntimeMode: "full-access",
+              parentInteractionMode: "default",
+              runtimeMode: "inherit",
+              interactionMode: "inherit",
+            }),
+            { ok: true, command: { runtimeMode: "full-access", interactionMode: "default" } },
+          );
+          assert.deepEqual(
+            yield* runScenario({
+              role,
+              parentRuntimeMode: "auto",
+              parentInteractionMode: "plan",
+            }),
+            { ok: true, command: { runtimeMode: "auto", interactionMode: "plan" } },
+          );
+          assert.deepEqual(
+            yield* runScenario({
+              role,
+              parentRuntimeMode: "full-access",
+              parentInteractionMode: "default",
+              targetInstanceId: narrowProviderId,
+            }),
+            { ok: true, command: { runtimeMode: "auto", interactionMode: "default" } },
+          );
+          assert.deepEqual(
+            yield* runScenario({
+              role,
+              parentRuntimeMode: "full-access",
+              parentInteractionMode: "default",
+              runtimeMode: "auto",
+              interactionMode: "plan",
+            }),
+            { ok: true, command: { runtimeMode: "auto", interactionMode: "plan" } },
+          );
+        }
+
+        const runtimeEscalation = yield* runScenario({
+          role: "review",
+          parentRuntimeMode: "auto",
+          parentInteractionMode: "default",
+          runtimeMode: "full-access",
+        });
+        assert.isFalse(runtimeEscalation.ok);
+        if (!runtimeEscalation.ok) {
+          assert.equal(runtimeEscalation.error.code, "runtime_mode_escalation_denied");
+        }
+
+        const unsupportedExplicit = yield* runScenario({
+          role: "review",
+          parentRuntimeMode: "full-access",
+          parentInteractionMode: "default",
+          runtimeMode: "full-access",
+          targetInstanceId: narrowProviderId,
+        });
+        assert.isFalse(unsupportedExplicit.ok);
+        if (!unsupportedExplicit.ok) {
+          assert.equal(unsupportedExplicit.error.code, "invalid_request");
+        }
+
+        const interactionEscalation = yield* runScenario({
+          role: "reviewer",
+          parentRuntimeMode: "full-access",
+          parentInteractionMode: "plan",
+          interactionMode: "default",
+        });
+        assert.isFalse(interactionEscalation.ok);
+        if (!interactionEscalation.ok) {
+          assert.equal(interactionEscalation.error.code, "interaction_mode_escalation_denied");
+        }
+      }),
+  );
+
+  it.effect(
     "proactively substitutes role.fallbackModelSelection when the resolved quota window is exhausted until resetsAt expires",
     () =>
       Effect.gen(function* () {

@@ -2600,6 +2600,21 @@ export function buildThreadFeed(
   // Thread-wide facts that change rows anywhere in the feed. A cached prefix
   // is reused only while these match the build that produced it.
   // An answer that started a later run stays a normal message at that run's position.
+  const isDelegateTaskDynamicTool = (
+    item: Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }>,
+  ): boolean => {
+    const wrapper = unwrapMcpWrapperToolCall({
+      toolName: item.toolName,
+      title: item.title,
+      args: item.input,
+    });
+    const toolName = wrapper
+      ? isEcMcpServerName(wrapper.serverName)
+        ? `eccode.${wrapper.toolName}`
+        : null
+      : item.toolName;
+    return resolveEcMcpToolDefinition(toolName)?.summaryAction === "delegate";
+  };
   const foldedAnswerRunIdByMessageId = new Map<string, RunId | null>();
   const delegationCandidates: OrchestrationV2TurnItem[] = [];
   for (const { item } of visibleTurnItems) {
@@ -2608,7 +2623,7 @@ export function buildThreadFeed(
     } else if (
       item.type === "subagent" ||
       (item.type === "dynamic_tool" &&
-        resolveEcMcpToolDefinition(item.toolName)?.summaryAction === "delegate" &&
+        isDelegateTaskDynamicTool(item) &&
         !workEntryDisplayIndicatesToolFailure({
           id: item.id,
           createdAt: "",

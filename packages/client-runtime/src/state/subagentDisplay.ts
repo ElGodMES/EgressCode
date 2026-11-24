@@ -4,6 +4,8 @@ import type {
   OrchestrationV2TurnItemStatus,
   OrchestrationV2ThreadShell,
   OrchestrationProjectShell,
+  ProviderInstanceId,
+  ProviderOptionDescriptor,
   ServerProvider,
   RunId,
   TurnItemId,
@@ -11,7 +13,11 @@ import type {
 import { formatModelSlugName, resolveSelectableModel } from "@egresscode/shared/model";
 import { stripDelegatedPromptMarker } from "@egresscode/shared/delegatedPrompt";
 import { fileBasename } from "@egresscode/shared/path";
-import { resolveEcMcpToolDefinition } from "@egresscode/shared/ecMcpToolPresentation";
+import {
+  isEcMcpServerName,
+  resolveEcMcpToolDefinition,
+  unwrapMcpWrapperToolCall,
+} from "@egresscode/shared/ecMcpToolPresentation";
 import { compactDynamicToolOutput } from "@egresscode/shared/toolOutput";
 import { ecToolResultIndicatesFailure } from "../ecToolSummary.ts";
 import { resolveModelShortName } from "../providerClients.ts";
@@ -153,6 +159,129 @@ export function resolveSubagentMetadata(
   return { modelLabel, modelSlug: slug ?? model ?? null, workspace };
 }
 
+// Mirrors REASONING_EFFORT_OPTION_IDS plus speed options handled separately in subagent cards.
+const SUBAGENT_EXCLUDED_OPTION_IDS: ReadonlySet<string> = new Set([
+  "reasoningEffort",
+  "effort",
+  "reasoning",
+  "variant",
+  "reasoning_effort",
+  "thinking_level",
+  "fastMode",
+  "serviceTier",
+]);
+
+function humanizeSubagentOptionToken(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return "";
+  const spaced = trimmed
+    .replace(/([a-z0-9])([A-Z])/gu, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, "$1 $2")
+    .replace(/[_-]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (spaced.length === 0) return trimmed;
+  return spaced
+    .split(" ")
+    .map((word) => word.replace(/^[a-z]/u, (ch) => ch.toUpperCase()))
+    .join(" ");
+}
+
+function humanizeSubagentOptionLabel(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (trimmed === "_ec/session-mode") return "Mode";
+  const withoutInternalPrefix = trimmed.startsWith("_ec/") ? trimmed.slice("_ec/".length) : trimmed;
+  return humanizeSubagentOptionToken(withoutInternalPrefix || trimmed);
+}
+
+export function resolveSubagentOptionTraits(input: {
+  readonly model?: string | null | undefined;
+  readonly providerInstanceId?: ProviderInstanceId | undefined;
+  readonly modelSelection?: ModelSelection | undefined;
+  readonly provider?: Pick<ServerProvider, "driver" | "models"> | null | undefined;
+  readonly optionDescriptors?: ReadonlyArray<ProviderOptionDescriptor> | undefined;
+}): ReadonlyArray<{
+  readonly id: string;
+  readonly label: string;
+  readonly value: string;
+  readonly text: string;
+}> {
+  const matchingSelection =
+    input.modelSelection &&
+    (input.providerInstanceId === undefined ||
+      input.modelSelection.instanceId === input.providerInstanceId)
+      ? input.modelSelection
+      : undefined;
+  const options = matchingSelection?.options;
+  if (!options || options.length === 0) return [];
+
+  const descriptorGroups: Array<ReadonlyArray<ProviderOptionDescriptor>> = [];
+  if (input.optionDescriptors && input.optionDescriptors.length > 0) {
+    descriptorGroups.push(input.optionDescriptors);
+  }
+  if (input.provider) {
+    const candidateModels = [input.model?.trim(), matchingSelection.model.trim()].filter(
+      (value): value is string => Boolean(value),
+    );
+    const seenSlugs = new Set<string>();
+    for (const candidate of candidateModels) {
+      const slug =
+        resolveSelectableModel(input.provider.driver, candidate, input.provider.models) ??
+        candidate;
+      if (seenSlugs.has(slug)) continue;
+      seenSlugs.add(slug);
+      const descriptors = input.provider.models.find((m) => m.slug === slug)?.capabilities
+        ?.optionDescriptors;
+      if (descriptors && descriptors.length > 0) {
+        descriptorGroups.push(descriptors);
+      }
+    }
+  }
+
+  const findDescriptor = (id: string): ProviderOptionDescriptor | undefined => {
+    for (const group of descriptorGroups) {
+      const match = group.find((descriptor) => descriptor.id === id);
+      if (match !== undefined) return match;
+    }
+    return undefined;
+  };
+
+  const traits: Array<{
+    readonly id: string;
+    readonly label: string;
+    readonly value: string;
+    readonly text: string;
+  }> = [];
+  const seenIds = new Set<string>();
+  for (const option of options) {
+    const id = option.id.trim();
+    if (id.length === 0 || SUBAGENT_EXCLUDED_OPTION_IDS.has(id) || seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const descriptor = findDescriptor(id);
+    const label = descriptor?.label.trim() || humanizeSubagentOptionLabel(id);
+    let formattedValue: string;
+    if (typeof option.value === "boolean") {
+      formattedValue = option.value ? "On" : "Off";
+    } else {
+      const trimmedValue = option.value.trim();
+      if (trimmedValue.length === 0) continue;
+      const choiceLabel =
+        descriptor?.type === "select"
+          ? descriptor.options.find((choice) => choice.id === trimmedValue)?.label.trim()
+          : undefined;
+      formattedValue = choiceLabel || humanizeSubagentOptionToken(trimmedValue);
+    }
+    traits.push({
+      id,
+      label,
+      value: formattedValue,
+      text: `${label}: ${formattedValue}`,
+    });
+  }
+  return traits;
+}
+
 export function subagentDetailPreview(input: {
   readonly status: OrchestrationV2TurnItemStatus;
   readonly result?: string | null | undefined;
@@ -261,10 +390,11 @@ export function duplicateDelegateTaskItemIds(
     if (
       item.type !== "dynamic_tool" ||
       item.runId === null ||
-      (item.status !== "running" && item.status !== "completed") ||
-      resolveEcMcpToolDefinition(item.toolName)?.summaryAction !== "delegate"
+      (item.status !== "running" && item.status !== "completed")
     )
       continue;
+    const delegatedCall = resolveDelegateTaskCall(item);
+    if (delegatedCall === null) continue;
     const children = childrenByRun.get(item.runId);
     if (children === undefined) continue;
     const output = compactDynamicToolOutput(item.output);
@@ -272,7 +402,7 @@ export function duplicateDelegateTaskItemIds(
     if (output?.taskId !== undefined) {
       if (children.delete(output.taskId)) duplicates.add(item.id);
     } else if (item.status === "running") {
-      inFlight.push({ id: item.id, input: delegationArguments(item.input), children });
+      inFlight.push({ id: item.id, input: delegatedCall.input, children });
     }
   }
 
@@ -297,7 +427,28 @@ export function duplicateDelegateTaskItemIds(
   return duplicates;
 }
 
+function resolveDelegateTaskCall(
+  item: Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }>,
+): { readonly input: Record<string, unknown> | undefined } | null {
+  const wrapper = unwrapMcpWrapperToolCall({
+    toolName: item.toolName,
+    title: item.title,
+    args: item.input,
+  });
+  const toolName = wrapper
+    ? isEcMcpServerName(wrapper.serverName)
+      ? `eccode.${wrapper.toolName}`
+      : null
+    : item.toolName;
+  if (resolveEcMcpToolDefinition(toolName)?.summaryAction !== "delegate") return null;
+  return {
+    input: wrapper ? wrapper.argumentsRecord : delegationArguments(item.input),
+  };
+}
+
 function delegationArguments(input: unknown): Record<string, unknown> | undefined {
+  const wrapper = unwrapMcpWrapperToolCall({ args: input });
+  if (wrapper) return wrapper.argumentsRecord;
   if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
   const record = input as Record<string, unknown>;
   if (typeof record.toolName !== "string" || !("args" in record)) return record;

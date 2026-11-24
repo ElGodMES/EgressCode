@@ -1330,7 +1330,7 @@ export function withTrackedPermissionToolCall(
   tracked: AcpToolCallState | undefined,
 ): EffectAcpSchema.RequestPermissionRequest {
   if (tracked === undefined) return params;
-  const { title, kind, rawInput } = params.toolCall;
+  const { title, kind, rawInput, _meta } = params.toolCall;
   return {
     ...params,
     toolCall: {
@@ -1342,6 +1342,13 @@ export function withTrackedPermissionToolCall(
       ...(kind === undefined && tracked.kind === "execute" ? { kind: "execute" as const } : {}),
       ...(rawInput === undefined && tracked.data.rawInput !== undefined
         ? { rawInput: tracked.data.rawInput }
+        : {}),
+      ...(_meta === undefined && isRecord(tracked.data.meta)
+        ? {
+            _meta: tracked.data.meta as NonNullable<
+              EffectAcpSchema.RequestPermissionRequest["toolCall"]["_meta"]
+            >,
+          }
         : {}),
     },
   };
@@ -1360,6 +1367,7 @@ export function parsePermissionRequest(
       rawOutput: params.toolCall.rawOutput,
       content: params.toolCall.content,
       locations: params.toolCall.locations,
+      _meta: params.toolCall._meta,
     },
     { fallbackStatus: "pending" },
   );

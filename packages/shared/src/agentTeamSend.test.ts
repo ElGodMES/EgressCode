@@ -8,6 +8,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   type AgentTeamProviderSnapshot,
   buildAgentTeamLeadPrompt,
+  formatAgentTeamLeadPrompt,
   hasAgentTeamLeadPreamble,
   initialAgentTeamRequest,
   isAgentTeamThread,
@@ -168,6 +169,65 @@ describe("buildAgentTeamLeadPrompt", () => {
       'Inspector (Codex): providerInstanceId "codex", model "gpt-5.4-mini".',
     );
     expect(leadPrompt).toContain("User request:");
+  });
+
+  it("emits ACP mode options on Reviewer Teammates lines when sanitizeSelection preserves undefined descriptors", () => {
+    const devinId = ProviderInstanceId.make("acpRegistry_devin");
+    const orchestrator: ModelSelection = {
+      instanceId: claudeId,
+      model: "claude-opus-4-6",
+    };
+    const reviewer: ModelSelection = {
+      instanceId: devinId,
+      model: "default",
+      options: [{ id: "mode", value: "smart" }],
+    };
+    const allProviders = new Map<ProviderInstanceId, AgentTeamProviderSnapshot>([
+      ...providers,
+      [
+        devinId,
+        {
+          instanceId: devinId,
+          displayName: "Devin",
+          enabled: true,
+          isAvailable: true,
+          status: "ready",
+        },
+      ],
+    ]);
+
+    const preserved = formatAgentTeamLeadPrompt({
+      selections: [orchestrator, reviewer],
+      roles: DEFAULT_AGENT_ROLES,
+      roleAssignments: new Map([
+        ["orchestrator", orchestrator],
+        ["reviewer", reviewer],
+      ]),
+      leadSelection: orchestrator,
+      providerFor: (instanceId) => allProviders.get(instanceId),
+      sanitizeSelection: (selection) => sanitizeModelSelectionOptions(selection, undefined),
+      isFollowUp: false,
+    });
+    expect(preserved).toContain(
+      '- Reviewer (Devin): providerInstanceId "acpRegistry_devin", model "default", options [{"id":"mode","value":"smart"}].',
+    );
+
+    const stripped = formatAgentTeamLeadPrompt({
+      selections: [orchestrator, reviewer],
+      roles: DEFAULT_AGENT_ROLES,
+      roleAssignments: new Map([
+        ["orchestrator", orchestrator],
+        ["reviewer", reviewer],
+      ]),
+      leadSelection: orchestrator,
+      providerFor: (instanceId) => allProviders.get(instanceId),
+      sanitizeSelection: (selection) => sanitizeModelSelectionOptions(selection, []),
+      isFollowUp: false,
+    });
+    expect(stripped).toContain(
+      '- Reviewer (Devin): providerInstanceId "acpRegistry_devin", model "default".',
+    );
+    expect(stripped).not.toContain('"mode"');
   });
 
   it("preserves custom lead and teammate prompts", () => {

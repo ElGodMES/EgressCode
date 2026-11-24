@@ -1,3 +1,4 @@
+import type { RuntimeMode } from "@egresscode/contracts";
 import type * as AcpSchema from "effect-acp/compat";
 import {
   acpPermissionDisposition,
@@ -126,4 +127,21 @@ export function devinAnswerablePermissionOptions(
   request: AcpSchema.RequestPermissionRequest,
 ): ReadonlyArray<AcpSchema.PermissionOption> {
   return request.options.filter((option) => option.optionId.trim() !== "plan_bypass");
+}
+
+/** Standard Devin modes still gate tools via session/request_permission; bypass skips approval. */
+export function devinRuntimeModeForSessionMode(modeId: string): RuntimeMode | undefined {
+  const normalized = modeId.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (/bypass/i.test(normalized)) {
+    return "full-access";
+  }
+  switch (normalized) {
+    case "plan":
+    case "smart":
+    case "code":
+      return "approval-required";
+    default:
+      return undefined;
+  }
 }

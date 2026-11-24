@@ -70,22 +70,30 @@ export function resolveRuntimeMode(
     readonly modelSelection: ModelSelection;
     readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
   },
+  options?: {
+    readonly clampToCeiling?: boolean | undefined;
+  },
 ): Effect.Effect<RuntimeMode, OrchestratorMcpFailure> {
   const inherited = requested === undefined || requested === "inherit";
-  const resolved = inherited ? parentMode : requested;
-  if (runtimeModeRank(resolved) > runtimeModeRank(parentMode)) {
-    return Effect.fail(
-      new OrchestratorMcpFailure({
-        code: "runtime_mode_escalation_denied",
-        message: `Child runtime mode ${resolved} is broader than parent mode ${parentMode}.`,
-      }),
-    );
+  const clamp = inherited || options?.clampToCeiling === true;
+  const candidate = inherited ? parentMode : requested;
+  let resolved = candidate;
+  if (runtimeModeRank(candidate) > runtimeModeRank(parentMode)) {
+    if (!clamp) {
+      return Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "runtime_mode_escalation_denied",
+          message: `Child runtime mode ${candidate} is broader than parent mode ${parentMode}.`,
+        }),
+      );
+    }
+    resolved = parentMode;
   }
   const supported = target?.supportedRuntimeModes;
   if (supported === undefined || supported.length === 0 || supported.includes(resolved)) {
     return Effect.succeed(resolved);
   }
-  if (!inherited) {
+  if (!clamp) {
     return Effect.fail(
       new OrchestratorMcpFailure({
         code: "invalid_request",
@@ -105,16 +113,25 @@ export function resolveRuntimeMode(
 export function resolveInteractionMode(
   parentMode: ProviderInteractionMode,
   requested: OrchestratorMcpInteractionMode | undefined,
+  options?: {
+    readonly clampToCeiling?: boolean | undefined;
+  },
 ): Effect.Effect<ProviderInteractionMode, OrchestratorMcpFailure> {
-  const resolved = requested === undefined || requested === "inherit" ? parentMode : requested;
-  return interactionModeRank(resolved) > interactionModeRank(parentMode)
-    ? Effect.fail(
+  const inherited = requested === undefined || requested === "inherit";
+  const clamp = inherited || options?.clampToCeiling === true;
+  const candidate = inherited ? parentMode : requested;
+  if (interactionModeRank(candidate) > interactionModeRank(parentMode)) {
+    if (!clamp) {
+      return Effect.fail(
         new OrchestratorMcpFailure({
           code: "interaction_mode_escalation_denied",
-          message: `Child interaction mode ${resolved} is broader than parent mode ${parentMode}.`,
+          message: `Child interaction mode ${candidate} is broader than parent mode ${parentMode}.`,
         }),
-      )
-    : Effect.succeed(resolved);
+      );
+    }
+    return Effect.succeed(parentMode);
+  }
+  return Effect.succeed(candidate);
 }
 
 export const STANDING_CHILD_PREAMBLE = `Before editing, call ec_lesson_read for the root named in the task, or the thread workspace when none is named. Read that root's AGENTS.md. Read the \`.agents/skills/<name>/SKILL.md\` whose description matches the task. Follow them. After a user correction, a failed approach, or a review finding that would recur, call ec_lesson_add on that root. A clean success writes no lesson. Before a cargo build, release.js, mini-release, or stage-deploy, call ec_build_hint on that folder with the files the build reads or writes. When clear is false, report the hint links to the user and wait. Do not build.`;
@@ -219,6 +236,31 @@ export function plannerDelegationModes(
   input: Pick<OrchestratorMcpDelegateTaskInput, "role" | "runtimeMode" | "interactionMode">,
 ) {
   return { runtimeMode: input.runtimeMode ?? "inherit", interactionMode: "plan" as const };
+}
+
+/**
+ * Default delegated Reviewers to full-access/default so review verification
+ * tools (`ec_verify`, `ec_verify_diff`) succeed on Round 1, while clamping
+ * defaulted modes to the parent ceiling and stepping down across narrower
+ * target provider modes. Explicit non-"inherit" caller modes remain strict.
+ */
+export function reviewerDelegationModes(
+  input: Pick<OrchestratorMcpDelegateTaskInput, "runtimeMode" | "interactionMode">,
+): {
+  readonly runtimeMode: OrchestratorMcpRuntimeMode;
+  readonly interactionMode: OrchestratorMcpInteractionMode;
+  readonly clampRuntimeMode: boolean;
+  readonly clampInteractionMode: boolean;
+} {
+  const defaultRuntime = input.runtimeMode === undefined || input.runtimeMode === "inherit";
+  const defaultInteraction =
+    input.interactionMode === undefined || input.interactionMode === "inherit";
+  return {
+    runtimeMode: defaultRuntime ? "full-access" : input.runtimeMode,
+    interactionMode: defaultInteraction ? "default" : input.interactionMode,
+    clampRuntimeMode: defaultRuntime,
+    clampInteractionMode: defaultInteraction,
+  };
 }
 
 export function restrictedDelegateTaskDenial(

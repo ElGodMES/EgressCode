@@ -439,7 +439,7 @@ const inspectorTools = new Set([
   "tool_search",
 ]);
 
-const plannerTools = new Set([
+const sharedReadOnlyTools = [
   "orchestrator_capabilities",
   "ec_thread_list",
   "ec_thread_read",
@@ -455,12 +455,14 @@ const plannerTools = new Set([
   "list_issues",
   "read_issue",
   "list_thread_issues",
-  "ec_checklist",
   "ec_lesson_add",
-  "task_status",
-  "task_cancel",
-  "ec_background_wait",
-]);
+] as const;
+
+const taskControlTools = new Set(["task_status", "task_cancel", "ec_background_wait"]);
+
+const plannerTools = new Set([...sharedReadOnlyTools, "ec_checklist", ...taskControlTools]);
+
+const reviewerTools = new Set([...sharedReadOnlyTools, "ec_verify", "ec_verify_diff"]);
 
 const leafInspectorListedTools = INSPECTOR_CORE_TOOLS;
 
@@ -473,12 +475,22 @@ const plannerListedTools = new Set([
   "component_workbench",
 ]);
 
+const reviewerListedTools = new Set([
+  ...inspectorTools,
+  ...reviewerTools,
+  "ec_checklist",
+  "ec_scratchpad",
+  "ec_build_hint",
+  "component_workbench",
+]);
+
 export function isToolListedForDelegatedRole(
   role: DelegatedLineageRole | undefined,
   tool: string,
 ): boolean {
   if (role === "inspector") return leafInspectorListedTools.has(tool);
   if (role === "planner") return plannerListedTools.has(tool);
+  if (role === "reviewer") return reviewerListedTools.has(tool);
   return true;
 }
 
@@ -509,35 +521,43 @@ type DelegatedToolParams = Parameters<typeof restrictedDelegateTaskDenial>[1] & 
   readonly checkParityPaths?: unknown;
 };
 
+const isAllowedBuildHintCheck = (params: DelegatedToolParams) =>
+  params.action === undefined || params.action === "check";
+
+const isAllowedInlineHtmlWorkbench = (params: DelegatedToolParams) =>
+  params.kind === "html" && params.path === undefined && params.checkParityPaths === undefined;
+
 function delegatedToolDenial(
   role: DelegatedLineageRole | undefined,
   tool: string,
   params: DelegatedToolParams,
 ): OrchestratorMcpFailure | undefined {
-  if (role !== "inspector" && role !== "planner") return undefined;
-  if (tool === "delegate_task") return restrictedDelegateTaskDenial(role, params);
+  if (role !== "inspector" && role !== "planner" && role !== "reviewer") return undefined;
+  if (tool === "delegate_task" && (role === "inspector" || role === "planner")) {
+    return restrictedDelegateTaskDenial(role, params);
+  }
   if (role === "planner") {
     if (plannerTools.has(tool)) return undefined;
     if (tool === "ec_scratchpad" && params.action === "append") return undefined;
-    if (tool === "ec_build_hint" && (params.action === undefined || params.action === "check")) {
+    if (tool === "ec_build_hint" && isAllowedBuildHintCheck(params)) return undefined;
+    if (tool === "component_workbench" && isAllowedInlineHtmlWorkbench(params)) return undefined;
+  }
+  if (role === "reviewer") {
+    if (reviewerTools.has(tool)) return undefined;
+    if (tool === "ec_scratchpad" && params.action === "read") {
       return undefined;
     }
-    if (
-      tool === "component_workbench" &&
-      params.kind === "html" &&
-      params.path === undefined &&
-      params.checkParityPaths === undefined
-    ) {
+    if (tool === "ec_checklist" && (params.action === undefined || params.action === "read")) {
       return undefined;
     }
+    if (tool === "ec_build_hint" && isAllowedBuildHintCheck(params)) return undefined;
+    if (tool === "component_workbench" && isAllowedInlineHtmlWorkbench(params)) return undefined;
   }
   return new OrchestratorMcpFailure({
     code: "capability_denied",
     message: `The delegated ${role} role cannot use ${tool} with these parameters.`,
   });
 }
-
-const taskControlTools = new Set(["task_status", "task_cancel", "ec_background_wait"]);
 
 const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAccess")(function* (
   threadsAtRegistration: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,

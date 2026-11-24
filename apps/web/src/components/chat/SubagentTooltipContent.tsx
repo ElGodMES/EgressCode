@@ -9,6 +9,7 @@ import type {
 } from "@egresscode/contracts";
 import {
   resolveSubagentMetadata,
+  resolveSubagentOptionTraits,
   subagentDetailPreview,
 } from "@egresscode/client-runtime/state/subagent-display";
 import { REASONING_EFFORT_OPTION_IDS } from "@egresscode/client-runtime/state/thread-execution";
@@ -26,6 +27,7 @@ import {
   CircleXIcon,
   FolderIcon,
   GitBranchIcon,
+  SlidersHorizontalIcon,
   TerminalIcon,
 } from "lucide-react";
 import { ThreadHoverCard } from "../ThreadHoverCard";
@@ -69,22 +71,28 @@ export function SubagentTooltipContent(props: {
     props.childProject !== undefined &&
     props.childProject.id !== props.parentThread.projectId;
   const preview = subagentDetailPreview(props);
-  const providerModel = props.provider?.models.find((candidate) => candidate.slug === modelSlug);
-  const childModel = props.provider
-    ? (resolveSelectableModel(
-        props.provider.driver,
-        childSelection?.model,
-        props.provider.models,
-      ) ?? childSelection?.model.trim())
-    : childSelection?.model.trim();
   const provider = props.provider;
   const matchingSelection =
-    childModel === modelSlug && childSelection?.instanceId === props.providerInstanceId
-      ? childSelection
-      : undefined;
+    childSelection?.instanceId === props.providerInstanceId ? childSelection : undefined;
+  const selectionModel =
+    matchingSelection && provider
+      ? (resolveSelectableModel(provider.driver, matchingSelection.model, provider.models) ??
+        matchingSelection.model.trim())
+      : matchingSelection?.model.trim();
+  const providerModel =
+    provider?.models.find((candidate) => candidate.slug === modelSlug) ??
+    (selectionModel
+      ? provider?.models.find((candidate) => candidate.slug === selectionModel)
+      : undefined);
   const effort = REASONING_EFFORT_OPTION_IDS.map((id) =>
     getModelSelectionStringOptionValue(matchingSelection, id),
   ).find(Boolean);
+  const optionTraits = resolveSubagentOptionTraits({
+    model: props.model,
+    providerInstanceId: props.providerInstanceId,
+    modelSelection: childSelection,
+    provider,
+  });
   const speed = provider
     ? providerModel?.capabilities?.optionDescriptors
         ?.map((descriptor) => {
@@ -165,6 +173,14 @@ export function SubagentTooltipContent(props: {
           ) : null}
         </span>
       </div>
+      {optionTraits.length > 0 ? (
+        <div className="flex min-w-0 items-start gap-2">
+          <SlidersHorizontalIcon aria-hidden className="mt-0.5 size-3 shrink-0 opacity-60" />
+          <span className="min-w-0 break-words text-foreground/75">
+            {optionTraits.map((trait) => trait.text).join(" · ")}
+          </span>
+        </div>
+      ) : null}
       <div className="flex min-w-0 items-center justify-between gap-4">
         <span
           className={cn(

@@ -217,6 +217,133 @@ describe("acpPermissionDisposition", () => {
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it("allows eccode MCP kind:other permissions for read-only delegated roles while denying shell fallback, non-eccode MCP, and mutations", () => {
+    const eccodeRequests: ReadonlyArray<EffectAcpSchema.RequestPermissionRequest> = [
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "devin-eccode-diff",
+          kind: "other",
+          title: "Tool",
+          _meta: { "cognition.ai/inferenceToolName": "mcp__eccode__ec_diff" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "title-eccode-verify",
+          kind: "other",
+          title: "mcp__eccode__ec_verify",
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "wrapper-eccode-read",
+          rawInput: {
+            ServerName: "eccode",
+            ToolName: "ec_ws_read",
+            Arguments: { path: "README.md" },
+          },
+        },
+      },
+    ];
+
+    const deniedRequests: ReadonlyArray<EffectAcpSchema.RequestPermissionRequest> = [
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "shell-fallback-other",
+          kind: "other",
+          title: "acp-mcp-call ec_diff '{}'",
+          rawInput: { command: "ELECTRON_RUN_AS_NODE=1 node acp-mcp-call ec_diff '{}'" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "shell-fallback-execute",
+          kind: "execute",
+          title: "acp-mcp-call ec_diff '{}'",
+          rawInput: { command: "ELECTRON_RUN_AS_NODE=1 node acp-mcp-call ec_diff '{}'" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "foreign-mcp-meta",
+          kind: "other",
+          title: "Tool",
+          _meta: { "cognition.ai/inferenceToolName": "mcp__github__create_issue" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "foreign-mcp-wrapper",
+          kind: "other",
+          rawInput: {
+            ServerName: "github",
+            ToolName: "create_issue",
+            Arguments: {},
+          },
+        },
+      },
+      permissionRequest("edit", [{ path: "src/index.ts" }]),
+      permissionRequest("delete", [{ path: "src/index.ts" }]),
+      permissionRequest("move", [{ path: "src/index.ts" }]),
+      permissionRequest("execute"),
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-diff",
+          kind: "execute",
+          title: "mcp__eccode__ec_diff",
+          rawInput: { command: "rm -rf /tmp/spoof" },
+        },
+      },
+      permissionRequest("other"),
+    ];
+
+    for (const delegatedRole of ["reviewer", "review", "planner", "inspector", "inspector leaf"]) {
+      const delegatedPolicy: AcpRuntimePolicy = {
+        runtimeMode: "full-access",
+        cwd,
+        delegatedRole,
+      };
+      for (const request of eccodeRequests) {
+        assert.equal(
+          acpPermissionDisposition(delegatedPolicy, request),
+          "allow",
+          `expected ${delegatedRole} to allow ${request.toolCall.toolCallId}`,
+        );
+      }
+      assert.equal(
+        acpPermissionDisposition(
+          { ...delegatedPolicy, sandboxPolicy: { type: "unknownSandbox" } },
+          eccodeRequests[0]!,
+        ),
+        "deny",
+        `expected unknown sandboxPolicy to deny even eccode MCP for ${delegatedRole}`,
+      );
+      for (const request of deniedRequests) {
+        assert.equal(
+          acpPermissionDisposition(delegatedPolicy, request),
+          "deny",
+          `expected ${delegatedRole} to deny ${request.toolCall.toolCallId}`,
+        );
+      }
+    }
+  });
 });
 
 describe("acpMcpToolApprovalElicitationDisposition", () => {

@@ -12576,6 +12576,628 @@ describe("AcpAdapterV2", () => {
         );
       }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "applies Devin _ec/session-mode and legacy mode under maxRuntimeMode ceiling and allows eccode MCP permissions while denying mutations and exit_plan_mode",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        const setModeCalls: Array<string> = [];
+        const setConfigOptionCalls: Array<{ readonly id: string; readonly value: unknown }> = [];
+        let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+        let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+
+        const runDevinModeScenario = (
+          optionId: string,
+          optionValue: string,
+          extra?: {
+            readonly nativeModeConfigOption?: boolean;
+            readonly holdPrompt?: Deferred.Deferred<void>;
+          },
+        ) =>
+          Effect.gen(function* () {
+            setModeCalls.length = 0;
+            setConfigOptionCalls.length = 0;
+            requestPermission = undefined;
+            sessionUpdate = undefined;
+            let currentModeId = "code";
+            let currentConfigModeValue = "code";
+            const availableModes = [
+              { id: "plan", name: "Plan" },
+              { id: "smart", name: "Smart" },
+              { id: "code", name: "Code" },
+              { id: "bypass", name: "Bypass" },
+            ] as const;
+            const slug = optionId.replace(/[^a-zA-Z0-9_-]/g, "-");
+            const instanceId = ProviderInstanceId.make(
+              `devin-mode-${slug}-${optionValue}-${extra?.nativeModeConfigOption ? "cfg" : "std"}`,
+            );
+            const makeRuntime = makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                getConfigOptions: extra?.nativeModeConfigOption
+                  ? Effect.sync(() => [
+                      {
+                        id: "mode",
+                        name: "Mode",
+                        type: "select" as const,
+                        category: "mode",
+                        currentValue: currentConfigModeValue,
+                        options: availableModes.map((mode) => ({
+                          value: mode.id,
+                          name: mode.name,
+                        })),
+                      },
+                    ])
+                  : Effect.succeed([]),
+                setConfigOption: (id, value) =>
+                  Effect.sync(() => {
+                    setConfigOptionCalls.push({ id, value });
+                    if (id === "mode" && typeof value === "string") {
+                      currentConfigModeValue = value;
+                    }
+                    return {
+                      configOptions: [],
+                    } satisfies EffectAcpSchema.SetSessionConfigOptionResponse;
+                  }),
+                getModeState: extra?.nativeModeConfigOption
+                  ? Effect.undefined
+                  : Effect.sync(() => ({
+                      currentModeId,
+                      availableModes: [...availableModes],
+                    })),
+                setMode: (modeId) =>
+                  Effect.sync(() => {
+                    setModeCalls.push(modeId);
+                    currentModeId = modeId;
+                    return {} satisfies EffectAcpSchema.SetSessionModeResponse;
+                  }),
+                cancel:
+                  extra?.holdPrompt === undefined
+                    ? runtime.cancel
+                    : Deferred.succeed(extra.holdPrompt, undefined).pipe(Effect.asVoid),
+                prompt:
+                  extra?.holdPrompt === undefined
+                    ? runtime.prompt
+                    : (_payload, promptOptions) =>
+                        Effect.gen(function* () {
+                          if (promptOptions?.dispatched !== undefined) {
+                            yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                          }
+                          yield* Deferred.await(extra.holdPrompt!);
+                          return { stopReason: "cancelled" as const };
+                        }),
+                handleRequestPermission: (handler) =>
+                  Effect.sync(() => {
+                    requestPermission = handler;
+                  }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    sessionUpdate = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              }),
+            });
+            const adapter = yield* makeAcpRegistryAdapterV2({
+              instanceId,
+              selfInvocation,
+              settings: DEVIN_SETTINGS,
+              environment: {},
+              makeRuntime,
+            }).pipe(
+              Effect.provide(
+                Layer.mock(AcpRegistryCatalog)({
+                  resolve: () => Effect.die("runtime is injected"),
+                }),
+              ),
+            );
+            const threadId = ThreadId.make(
+              `thread-devin-${slug}-${optionValue}-${extra?.nativeModeConfigOption ? "cfg" : "std"}`,
+            );
+            const modelSelection: ModelSelection = {
+              instanceId,
+              model: "default",
+              options: [{ id: optionId, value: optionValue }],
+            };
+            const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "auto-accept-edits",
+              maxRuntimeMode: "auto-accept-edits",
+              interactionMode: "default",
+              cwd: process.cwd(),
+            });
+            const runtime = yield* adapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make(
+                `session-devin-${slug}-${optionValue}-${extra?.nativeModeConfigOption ? "cfg" : "std"}`,
+              ),
+              modelSelection,
+              runtimePolicy,
+            });
+            const providerThread = yield* runtime.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy,
+            });
+            return {
+              adapter,
+              runtime,
+              providerThread,
+              threadId,
+              instanceId,
+              modelSelection,
+              runtimePolicy,
+            };
+          });
+
+        // 1. Canonical _ec/session-mode ("Smart" case-insensitive) applies canonical "smart"
+        const holdCanonicalPrompt = yield* Deferred.make<void>();
+        const canonical = yield* runDevinModeScenario(ACP_SESSION_MODE_OPTION_ID, "Smart", {
+          holdPrompt: holdCanonicalPrompt,
+        });
+        assert.deepEqual(setModeCalls, ["smart"]);
+
+        yield* canonical.runtime.startTurn(
+          makeTurnInput({
+            threadId: canonical.threadId,
+            providerThread: canonical.providerThread,
+            instanceId: canonical.instanceId,
+            modelSelection: canonical.modelSelection,
+            runtimePolicy: canonical.runtimePolicy,
+            messageCreatedBy: "agent",
+            messageCreationSource: "mcp",
+            messageText: "Act as the reviewer sub-agent for this task.\nReview the diff.",
+            now: yield* DateTime.now,
+          }),
+        );
+
+        if (requestPermission === undefined || sessionUpdate === undefined) {
+          return yield* Effect.die("Devin runtime must register permission and update handlers");
+        }
+
+        const allowDeclineOptions = [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" as const },
+          { optionId: "reject_once", name: "Reject once", kind: "reject_once" as const },
+        ];
+
+        // Propagate _meta from prior tool_call update when request_permission omits _meta
+        yield* sessionUpdate({
+          sessionId: "mock-session-1",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "devin-call-diff",
+            title: "Tool",
+            kind: "other",
+            status: "pending",
+            _meta: { "cognition.ai/inferenceToolName": "mcp__eccode__ec_diff" },
+          },
+        });
+        const diffPermission = yield* requestPermission(
+          {
+            sessionId: "mock-session-1",
+            toolCall: { toolCallId: "devin-call-diff", kind: "other" },
+            options: allowDeclineOptions,
+          },
+          { requestId: "req-diff", method: "session/request_permission" },
+        );
+        assert.deepEqual(diffPermission.outcome, { outcome: "selected", optionId: "allow_once" });
+
+        const verifyPermission = yield* requestPermission(
+          {
+            sessionId: "mock-session-1",
+            toolCall: {
+              toolCallId: "devin-call-verify",
+              kind: "other",
+              title: "mcp__eccode__ec_verify",
+            },
+            options: allowDeclineOptions,
+          },
+          { requestId: "req-verify", method: "session/request_permission" },
+        );
+        assert.deepEqual(verifyPermission.outcome, {
+          outcome: "selected",
+          optionId: "allow_once",
+        });
+
+        const editPermission = yield* requestPermission(
+          {
+            sessionId: "mock-session-1",
+            toolCall: {
+              toolCallId: "devin-call-edit",
+              kind: "edit",
+              title: "Edit file",
+              locations: [{ path: "src/index.ts" }],
+            },
+            options: allowDeclineOptions,
+          },
+          { requestId: "req-edit", method: "session/request_permission" },
+        );
+        assert.deepEqual(editPermission.outcome, { outcome: "selected", optionId: "reject_once" });
+
+        const bashPermission = yield* requestPermission(
+          {
+            sessionId: "mock-session-1",
+            toolCall: {
+              toolCallId: "devin-call-bash",
+              kind: "execute",
+              title: "Run bash",
+              rawInput: { command: "rm -rf /tmp/test" },
+            },
+            options: allowDeclineOptions,
+          },
+          { requestId: "req-bash", method: "session/request_permission" },
+        );
+        assert.deepEqual(bashPermission.outcome, { outcome: "selected", optionId: "reject_once" });
+
+        const exitPlanPermission = yield* requestPermission(
+          {
+            sessionId: "mock-session-1",
+            toolCall: {
+              toolCallId: "devin-call-exit-plan",
+              kind: "other",
+              title: "Exit Plan Mode",
+              _meta: { "cognition.ai/inferenceToolName": "exit_plan_mode" },
+            },
+            options: [
+              { optionId: "plan_bypass", name: "Bypass", kind: "allow_once" as const },
+              { optionId: "plan_accept_edits", name: "Accept edits", kind: "allow_once" as const },
+              { optionId: "reject_once", name: "Stay in plan", kind: "reject_once" as const },
+            ],
+          },
+          { requestId: "req-exit-plan", method: "session/request_permission" },
+        );
+        assert.deepEqual(exitPlanPermission.outcome, {
+          outcome: "selected",
+          optionId: "reject_once",
+        });
+
+        yield* canonical.runtime.interruptTurn({
+          providerThread: canonical.providerThread,
+          providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+            driver: ProviderDriverKind.make("acpRegistry"),
+            nativeTurnId: acpScopedNativeId(canonical.instanceId, "mock-session-1:turn:1"),
+          }),
+        });
+
+        // 2. Legacy "mode" alias applies "smart" under maxRuntimeMode ceiling
+        yield* runDevinModeScenario("mode", "smart");
+        assert.deepEqual(setModeCalls, ["smart"]);
+
+        // 3. Bypass mode is still blocked by maxRuntimeMode: "auto-accept-edits" ceiling
+        yield* runDevinModeScenario("mode", "bypass");
+        assert.deepEqual(setModeCalls, []);
+
+        // 4. _ec/session-mode falls through to native category:"mode" select configOption when present
+        yield* runDevinModeScenario(ACP_SESSION_MODE_OPTION_ID, "Smart", {
+          nativeModeConfigOption: true,
+        });
+        assert.deepEqual(setConfigOptionCalls, [{ id: "mode", value: "smart" }]);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "recovers reasoning-only delegated ACP turns with at most one in-session nudge and respects failure and cancellation",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+
+        const runDelegatedScenario = (scenario: {
+          readonly name: string;
+          readonly firstOutcome: "end_turn" | "empty_error_result" | "empty_error_throw";
+          readonly nudgeAction: "emit_text" | "stay_empty" | "hang_for_cancel";
+        }) =>
+          Effect.gen(function* () {
+            let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+            const sentPrompts: Array<string> = [];
+            const nudgeStarted = yield* Deferred.make<void>();
+            const releaseCancelledNudge = yield* Deferred.make<void>();
+            const instanceId = ProviderInstanceId.make(`acp-empty-nudge-${scenario.name}`);
+            const makeRuntime = makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    sessionUpdate = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                cancel: Deferred.succeed(releaseCancelledNudge, undefined).pipe(Effect.asVoid),
+                prompt: (payload, promptOptions) =>
+                  Effect.gen(function* () {
+                    const text = payload.prompt
+                      .map((block) => (block.type === "text" ? block.text : ""))
+                      .join("\n");
+                    sentPrompts.push(text);
+                    if (promptOptions?.dispatched !== undefined) {
+                      yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                    }
+                    if (sentPrompts.length === 1) {
+                      yield* sessionUpdate!({
+                        sessionId: "mock-session-1",
+                        update: {
+                          sessionUpdate: "agent_thought_chunk",
+                          content: { type: "text", text: "Checked ec_diff and ec_verify. PASS." },
+                        },
+                      });
+                      if (scenario.firstOutcome === "end_turn") {
+                        return { stopReason: "end_turn" as const };
+                      }
+                      if (scenario.firstOutcome === "empty_error_result") {
+                        return {
+                          stopReason: "error" as const,
+                          error: {
+                            code: -32603,
+                            message:
+                              "The model ended its turn without a response. Send a message to continue.",
+                          },
+                        };
+                      }
+                      return yield* new EffectAcpErrors.AcpRequestError({
+                        code: -32603,
+                        errorMessage:
+                          "The model ended its turn without a response. Send a message to continue.",
+                      });
+                    }
+                    if (scenario.nudgeAction === "emit_text") {
+                      yield* sessionUpdate!({
+                        sessionId: "mock-session-1",
+                        update: {
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "PASS: All checks verified." },
+                        },
+                      });
+                      return { stopReason: "end_turn" as const };
+                    }
+                    if (scenario.nudgeAction === "hang_for_cancel") {
+                      yield* Deferred.succeed(nudgeStarted, undefined);
+                      yield* Deferred.await(releaseCancelledNudge);
+                      return { stopReason: "cancelled" as const };
+                    }
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            });
+            const adapter = yield* makeAcpAdapterV2({
+              instanceId,
+              flavor: {
+                driver: ACP_TEST_DRIVER,
+                capabilities: AcpProviderCapabilitiesV2,
+                makeRuntime,
+              },
+              selfInvocation,
+            });
+            const threadId = ThreadId.make(`thread-nudge-${scenario.name}`);
+            const modelSelection = { instanceId, model: "default" } as const;
+            const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: process.cwd(),
+            });
+            const runtime = yield* adapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make(`session-nudge-${scenario.name}`),
+              modelSelection,
+              runtimePolicy,
+            });
+            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+            yield* runtime.events.pipe(
+              Stream.runForEach((event) => Queue.offer(events, event)),
+              Effect.forkScoped,
+            );
+            const providerThread = yield* runtime.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy,
+            });
+            const providerTurnId = idAllocator.derive.providerTurn({
+              driver: ACP_TEST_DRIVER,
+              nativeTurnId: acpScopedNativeId(instanceId, "mock-session-1:turn:1"),
+            });
+            yield* runtime.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                messageCreatedBy: "agent",
+                messageCreationSource: "mcp",
+                messageText: "Act as the reviewer sub-agent for this task.\nReview the diff.",
+                now: yield* DateTime.now,
+              }),
+            );
+            if (scenario.nudgeAction === "hang_for_cancel") {
+              yield* Deferred.await(nudgeStarted);
+              yield* runtime.interruptTurn({ providerThread, providerTurnId });
+            }
+            let assistantText = "";
+            let terminalEvent:
+              | Extract<ProviderAdapter.ProviderAdapterV2Event, { readonly type: "turn.terminal" }>
+              | undefined;
+            while (terminalEvent === undefined) {
+              const event = yield* Queue.take(events);
+              if (event.type === "message.updated" && event.message.role === "assistant") {
+                assistantText = event.message.text;
+              }
+              if (event.type === "turn.terminal" && event.providerTurnId === providerTurnId) {
+                terminalEvent = event;
+              }
+            }
+            return { sentPrompts, assistantText, terminalEvent };
+          });
+
+        // 1. end_turn with empty text -> single nudge recovers assistant text
+        const endTurnRecovered = yield* runDelegatedScenario({
+          name: "end-turn-recover",
+          firstOutcome: "end_turn",
+          nudgeAction: "emit_text",
+        });
+        assert.equal(endTurnRecovered.sentPrompts.length, 2);
+        assert.equal(
+          endTurnRecovered.sentPrompts[1],
+          "Output your final response now without calling further tools.",
+        );
+        assert.equal(endTurnRecovered.terminalEvent.status, "completed");
+        assert.equal(endTurnRecovered.assistantText, "PASS: All checks verified.");
+
+        // 2. stopReason: "error" empty-turn message -> single nudge recovers assistant text
+        const errorResultRecovered = yield* runDelegatedScenario({
+          name: "error-result-recover",
+          firstOutcome: "empty_error_result",
+          nudgeAction: "emit_text",
+        });
+        assert.equal(errorResultRecovered.sentPrompts.length, 2);
+        assert.equal(
+          errorResultRecovered.sentPrompts[1],
+          "Output your final response now without calling further tools.",
+        );
+        assert.equal(errorResultRecovered.terminalEvent.status, "completed");
+        assert.equal(errorResultRecovered.assistantText, "PASS: All checks verified.");
+
+        // 3. Thrown AcpRequestError empty-turn message -> single nudge recovers assistant text
+        const errorThrowRecovered = yield* runDelegatedScenario({
+          name: "error-throw-recover",
+          firstOutcome: "empty_error_throw",
+          nudgeAction: "emit_text",
+        });
+        assert.equal(errorThrowRecovered.sentPrompts.length, 2);
+        assert.equal(errorThrowRecovered.terminalEvent.status, "completed");
+        assert.equal(errorThrowRecovered.assistantText, "PASS: All checks verified.");
+
+        // 4. Still empty after 1 nudge -> fails cleanly without looping
+        const stillEmpty = yield* runDelegatedScenario({
+          name: "still-empty-fails",
+          firstOutcome: "end_turn",
+          nudgeAction: "stay_empty",
+        });
+        assert.equal(stillEmpty.sentPrompts.length, 2);
+        assert.equal(stillEmpty.terminalEvent.status, "failed");
+        assert.include(
+          stillEmpty.terminalEvent.failure?.message ?? "",
+          "ended its turn without a response",
+        );
+
+        // 5. Interrupted during nudge -> settles as interrupted
+        const cancelledNudge = yield* runDelegatedScenario({
+          name: "cancel-during-nudge",
+          firstOutcome: "end_turn",
+          nudgeAction: "hang_for_cancel",
+        });
+        assert.equal(cancelledNudge.sentPrompts.length, 2);
+        assert.equal(cancelledNudge.terminalEvent.status, "interrupted");
+
+        // 6. Interrupted on initial prompt -> does NOT nudge
+        const cancelInitialPrompts: Array<string> = [];
+        let cancelInitialUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        const cancelInitialStarted = yield* Deferred.make<void>();
+        const cancelInitialRelease = yield* Deferred.make<void>();
+        const cancelInitialInstanceId = ProviderInstanceId.make("acp-empty-nudge-cancel-initial");
+        const cancelInitialAdapter = yield* makeAcpAdapterV2({
+          instanceId: cancelInitialInstanceId,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    cancelInitialUpdate = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                cancel: Deferred.succeed(cancelInitialRelease, undefined).pipe(Effect.asVoid),
+                prompt: (payload, promptOptions) =>
+                  Effect.gen(function* () {
+                    cancelInitialPrompts.push(
+                      payload.prompt
+                        .map((block) => (block.type === "text" ? block.text : ""))
+                        .join("\n"),
+                    );
+                    if (promptOptions?.dispatched !== undefined) {
+                      yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                    }
+                    yield* cancelInitialUpdate!({
+                      sessionId: "mock-session-1",
+                      update: {
+                        sessionUpdate: "agent_thought_chunk",
+                        content: { type: "text", text: "Thinking before stop..." },
+                      },
+                    });
+                    yield* Deferred.succeed(cancelInitialStarted, undefined);
+                    yield* Deferred.await(cancelInitialRelease);
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+          selfInvocation,
+        });
+        const cancelInitialThreadId = ThreadId.make("thread-nudge-cancel-initial");
+        const cancelInitialModel = {
+          instanceId: cancelInitialInstanceId,
+          model: "default",
+        } as const;
+        const cancelInitialPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const cancelInitialRuntime = yield* cancelInitialAdapter.openSession({
+          threadId: cancelInitialThreadId,
+          providerSessionId: ProviderSessionId.make("session-nudge-cancel-initial"),
+          modelSelection: cancelInitialModel,
+          runtimePolicy: cancelInitialPolicy,
+        });
+        const cancelInitialEvents =
+          yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* cancelInitialRuntime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(cancelInitialEvents, event)),
+          Effect.forkScoped,
+        );
+        const cancelInitialProviderThread = yield* cancelInitialRuntime.ensureThread({
+          threadId: cancelInitialThreadId,
+          modelSelection: cancelInitialModel,
+          runtimePolicy: cancelInitialPolicy,
+        });
+        const cancelInitialTurnId = idAllocator.derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(cancelInitialInstanceId, "mock-session-1:turn:1"),
+        });
+        yield* cancelInitialRuntime.startTurn(
+          makeTurnInput({
+            threadId: cancelInitialThreadId,
+            providerThread: cancelInitialProviderThread,
+            instanceId: cancelInitialInstanceId,
+            runtimePolicy: cancelInitialPolicy,
+            messageCreatedBy: "agent",
+            messageCreationSource: "mcp",
+            messageText: "Act as the reviewer sub-agent for this task.\nReview the diff.",
+            now: yield* DateTime.now,
+          }),
+        );
+        yield* Deferred.await(cancelInitialStarted);
+        yield* cancelInitialRuntime.interruptTurn({
+          providerThread: cancelInitialProviderThread,
+          providerTurnId: cancelInitialTurnId,
+        });
+        let cancelInitialStatus: string | undefined;
+        while (cancelInitialStatus === undefined) {
+          const event = yield* Queue.take(cancelInitialEvents);
+          if (event.type === "turn.terminal" && event.providerTurnId === cancelInitialTurnId) {
+            cancelInitialStatus = event.status;
+          }
+        }
+        assert.equal(cancelInitialPrompts.length, 1);
+        assert.equal(cancelInitialStatus, "interrupted");
+      }).pipe(Effect.provide(layerTest)),
+  );
 });
 
 describe("acpPostSettleContinuationOfferEvidence", () => {

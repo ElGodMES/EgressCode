@@ -9,6 +9,7 @@ import {
   extractDevinSubagentUpdate,
   devinAnswerablePermissionOptions,
   devinPermissionDisposition,
+  devinRuntimeModeForSessionMode,
 } from "./devinAcp.ts";
 import { isDevinAcpRegistrySettings } from "./devinUsage.ts";
 import { extractDroidElicitationForm } from "./droidAcp.ts";
@@ -372,6 +373,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
           extractSubagentUpdate: extractDevinSubagentUpdate,
           permissionDisposition: devinPermissionDisposition,
           answerablePermissionOptions: devinAnswerablePermissionOptions,
+          runtimeModeForSessionMode: devinRuntimeModeForSessionMode,
         }
       : {}),
     ...(copilotRouting === undefined

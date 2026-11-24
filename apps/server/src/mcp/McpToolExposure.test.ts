@@ -282,7 +282,7 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
     expect(
       McpToolAccess.isToolListedForDelegatedRole("reviewer", "preview_open") &&
         exposure.isListed("s-reviewer", "preview_open", "reviewer"),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       McpToolAccess.isToolListedForDelegatedRole("reviewer", "component_workbench") &&
         exposure.isListed("s-reviewer", "component_workbench", "reviewer"),

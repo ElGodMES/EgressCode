@@ -187,6 +187,7 @@ import {
   restrictedDelegateTaskDenial,
   resolveInteractionMode,
   resolveRuntimeMode,
+  reviewerDelegationModes,
   runtimeModeRank,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
@@ -1102,12 +1103,79 @@ function providerConstraints(
   return constraints;
 }
 
+const SESSION_MODE_OPTION_ID = "_ec/session-mode";
+const LEGACY_MODE_OPTION_ID = "mode";
+
+function normalizeProviderOptionSelections<
+  Selections extends ReadonlyArray<ProviderOptionSelection> | undefined,
+>(
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+  selections: Selections,
+): Selections | ReadonlyArray<ProviderOptionSelection> {
+  const ultracodeNormalized = withLegacyUltracodeEffort(descriptors, selections);
+  if (
+    ultracodeNormalized === undefined ||
+    ultracodeNormalized.length === 0 ||
+    descriptors === undefined ||
+    descriptors.length === 0
+  ) {
+    return ultracodeNormalized;
+  }
+  const hasSessionMode = descriptors.some((descriptor) => descriptor.id === SESSION_MODE_OPTION_ID);
+  const hasLegacyMode = descriptors.some((descriptor) => descriptor.id === LEGACY_MODE_OPTION_ID);
+  const aliasLegacyMode = hasSessionMode && !hasLegacyMode;
+  const hasExplicitSessionMode =
+    aliasLegacyMode &&
+    ultracodeNormalized.some((selection) => selection.id === SESSION_MODE_OPTION_ID);
+
+  let changed = false;
+  const normalized: Array<ProviderOptionSelection> = [];
+  for (const selection of ultracodeNormalized) {
+    if (hasExplicitSessionMode && selection.id === LEGACY_MODE_OPTION_ID) {
+      changed = true;
+      continue;
+    }
+    const id =
+      aliasLegacyMode && selection.id === LEGACY_MODE_OPTION_ID
+        ? SESSION_MODE_OPTION_ID
+        : selection.id;
+    let value = selection.value;
+    if (
+      (id === SESSION_MODE_OPTION_ID || id === LEGACY_MODE_OPTION_ID) &&
+      typeof value === "string"
+    ) {
+      const descriptor = descriptors.find((candidate) => candidate.id === id);
+      if (
+        descriptor?.type === "select" &&
+        !descriptor.options.some((choice) => choice.id === value)
+      ) {
+        const needle = value.trim().toLowerCase();
+        const matched =
+          descriptor.options.find((choice) => choice.id.trim().toLowerCase() === needle) ??
+          descriptor.options.find((choice) => choice.label.trim().toLowerCase() === needle);
+        if (matched !== undefined) {
+          value = matched.id;
+        }
+      }
+    }
+    if (id !== selection.id || value !== selection.value) {
+      changed = true;
+      normalized.push({ id, value });
+    } else {
+      normalized.push(selection);
+    }
+  }
+  return changed ? normalized : ultracodeNormalized;
+}
+
 /** ec_thread_launch keeps a selection as given, so it can hold options its model does not have. */
 function knownOptions(
   options: ReadonlyArray<ProviderOptionSelection> | undefined,
   descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
 ): ReadonlyArray<ProviderOptionSelection> | undefined {
-  if (options === undefined || descriptors === undefined) return options;
+  if (options === undefined || descriptors === undefined || descriptors.length === 0) {
+    return options;
+  }
   return options.filter((option) => descriptors.some((descriptor) => descriptor.id === option.id));
 }
 
@@ -1124,7 +1192,7 @@ function invalidOptionSelections(
       continue;
     }
     seen.add(selection.id);
-    if (descriptors === undefined) continue;
+    if (descriptors === undefined || descriptors.length === 0) continue;
     const descriptor = descriptors.find((candidate) => candidate.id === selection.id);
     if (descriptor === undefined) {
       const known = descriptors.map((candidate) => candidate.id).join(", ");
@@ -2702,7 +2770,7 @@ const make = Effect.gen(function* () {
     const instanceId =
       input.target?.providerInstanceId ??
       (input.target?.driverKind === undefined
-        ? input.parent.thread.modelSelection.instanceId
+        ? (input.priorSelection?.instanceId ?? input.parent.thread.modelSelection.instanceId)
         : undefined);
     const resolved = resolveTarget(input);
     if (instanceId === undefined) return resolved;
@@ -2722,6 +2790,7 @@ const make = Effect.gen(function* () {
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
     readonly defaultRoleSelection?: ModelSelection | undefined;
+    readonly priorSelection?: ModelSelection | undefined;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
     readonly skipProjectEnablementFilter?: boolean;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
@@ -2773,7 +2842,8 @@ const make = Effect.gen(function* () {
         );
       }
     }
-    instanceId ??= input.parent.thread.modelSelection.instanceId;
+    instanceId ??=
+      input.priorSelection?.instanceId ?? input.parent.thread.modelSelection.instanceId;
 
     const provider = input.providers.find((candidate) => candidate.instanceId === instanceId);
     if (provider === undefined) {
@@ -2800,9 +2870,14 @@ const make = Effect.gen(function* () {
     }
 
     const inheritedSelection = input.parent.thread.modelSelection;
+    const matchingPriorSelection =
+      input.priorSelection !== undefined && input.priorSelection.instanceId === instanceId
+        ? input.priorSelection
+        : undefined;
     const requestedModel = input.target?.model;
     const model =
       requestedModel ??
+      matchingPriorSelection?.model ??
       (instanceId === inheritedSelection.instanceId
         ? inheritedSelection.model
         : provider.models[0]?.slug);
@@ -2814,18 +2889,69 @@ const make = Effect.gen(function* () {
     }
     if (requestedModel !== undefined) yield* requireAdvertisedModel(provider, requestedModel);
     const advertised = advertisedModel(provider, model);
-    const descriptors = advertised?.capabilities?.optionDescriptors;
-    const defaultRoleOptions =
-      input.defaultRoleSelection === undefined
+    const rawDescriptors = advertised?.capabilities?.optionDescriptors;
+    const descriptors =
+      rawDescriptors === undefined || rawDescriptors.length === 0 ? undefined : rawDescriptors;
+    const normalizedDefaultRoleOptions =
+      input.defaultRoleSelection?.options === undefined ||
+      input.defaultRoleSelection.options.length === 0
         ? undefined
         : sanitizeModelSelectionOptions(
-            input.defaultRoleSelection,
+            {
+              ...input.defaultRoleSelection,
+              options: normalizeProviderOptionSelections(
+                descriptors,
+                input.defaultRoleSelection.options,
+              ),
+            },
             descriptors?.map((descriptor) => descriptor.id),
           ).options;
-    const requestedOptions = withLegacyUltracodeEffort(
+    const normalizedPriorTaskOptions =
+      matchingPriorSelection?.options === undefined || matchingPriorSelection.options.length === 0
+        ? undefined
+        : sanitizeModelSelectionOptions(
+            {
+              ...matchingPriorSelection,
+              options: normalizeProviderOptionSelections(
+                descriptors,
+                matchingPriorSelection.options,
+              ),
+            },
+            descriptors?.map((descriptor) => descriptor.id),
+          ).options;
+    const normalizedExplicitOptions = normalizeProviderOptionSelections(
       descriptors,
-      input.target?.options ?? defaultRoleOptions,
+      input.target?.options,
     );
+    if (normalizedExplicitOptions !== undefined) {
+      const invalidExplicit = invalidOptionSelections(normalizedExplicitOptions, descriptors);
+      if (invalidExplicit.length > 0) {
+        return yield* failure(
+          "invalid_request",
+          `Model ${model} on provider ${instanceId} rejected options: ${invalidExplicit.join(" ")}`,
+        );
+      }
+    }
+    let requestedOptions: ReadonlyArray<ProviderOptionSelection> | undefined;
+    if (normalizedExplicitOptions !== undefined && normalizedExplicitOptions.length === 0) {
+      requestedOptions = [];
+    } else if (
+      normalizedDefaultRoleOptions !== undefined ||
+      normalizedPriorTaskOptions !== undefined ||
+      normalizedExplicitOptions !== undefined
+    ) {
+      const merged = new Map<string, ProviderOptionSelection>();
+      for (const selection of normalizedDefaultRoleOptions ?? []) {
+        merged.set(selection.id, selection);
+      }
+      for (const selection of normalizedPriorTaskOptions ?? []) {
+        merged.set(selection.id, selection);
+      }
+      for (const selection of normalizedExplicitOptions ?? []) {
+        merged.set(selection.id, selection);
+      }
+      requestedOptions = [...merged.values()];
+    }
     if (requestedOptions !== undefined) {
       const invalid = invalidOptionSelections(requestedOptions, descriptors);
       if (invalid.length > 0) {
@@ -2837,12 +2963,15 @@ const make = Effect.gen(function* () {
     }
 
     const inheritsOptions =
+      !(
+        matchingPriorSelection?.options !== undefined && matchingPriorSelection.options.length === 0
+      ) &&
       instanceId === inheritedSelection.instanceId &&
       (advertised?.slug ?? model) ===
         (advertisedModel(provider, inheritedSelection.model)?.slug ?? inheritedSelection.model);
     let options = inheritsOptions
       ? knownOptions(
-          withLegacyUltracodeEffort(descriptors, inheritedSelection.options),
+          normalizeProviderOptionSelections(descriptors, inheritedSelection.options),
           descriptors,
         )
       : undefined;
@@ -3130,7 +3259,8 @@ const make = Effect.gen(function* () {
         : (childControls.runs.find((run) => run.id === resultTransfer?.sourcePoint.runId) ??
           childRun);
     const modelSelection = executionRun?.modelSelection ??
-      childControls.thread.modelSelection ?? {
+      childControls.thread.modelSelection ??
+      task.modelSelection ?? {
         instanceId: task.providerInstanceId,
         model: task.model,
       };
@@ -3737,6 +3867,17 @@ const make = Effect.gen(function* () {
         ? priorWorktreePath
         : priorContext?.root?.trim() || undefined;
       const originalBaseSha = priorContext?.baseSha?.trim() || receiptBaseSha || null;
+      const childThreadModelSelection = sourceChildControls.thread?.modelSelection;
+      const priorModelSelection: ModelSelection | undefined =
+        sourceTask.modelSelection !== undefined
+          ? sourceTask.modelSelection.options === undefined &&
+            childThreadModelSelection !== undefined &&
+            childThreadModelSelection.instanceId === sourceTask.modelSelection.instanceId &&
+            childThreadModelSelection.model === sourceTask.modelSelection.model &&
+            childThreadModelSelection.options !== undefined
+            ? { ...sourceTask.modelSelection, options: childThreadModelSelection.options }
+            : sourceTask.modelSelection
+          : childThreadModelSelection;
 
       return {
         sourceTask,
@@ -3750,6 +3891,7 @@ const make = Effect.gen(function* () {
         hasPriorIsolatedWorktree,
         priorRoot,
         originalBaseSha,
+        priorModelSelection,
       } as const;
     },
   );
@@ -5331,8 +5473,20 @@ const make = Effect.gen(function* () {
         );
       }
       const providers = yield* loadProviders;
+      const reviewerModes =
+        input.role === "review" || (input.role as string | undefined) === "reviewer"
+          ? reviewerDelegationModes(input)
+          : undefined;
       let delegateInput =
-        input.role === "planner" ? { ...input, ...plannerDelegationModes(input) } : input;
+        input.role === "planner"
+          ? { ...input, ...plannerDelegationModes(input) }
+          : reviewerModes !== undefined
+            ? {
+                ...input,
+                runtimeMode: reviewerModes.runtimeMode,
+                interactionMode: reviewerModes.interactionMode,
+              }
+            : input;
       let defaultRoleSelection: ModelSelection | undefined;
       let loadedSettings: ServerSettingsData | undefined;
       let effectiveRoles: ReadonlyArray<AgentRole> | undefined;
@@ -5372,9 +5526,17 @@ const make = Effect.gen(function* () {
         const roleDefinition = findDelegatedRole(roles, role);
         const assignedSelection = assignments?.[role] ?? assignments?.[alias];
         const routineSelection = roleDefinition?.routineModelSelection ?? undefined;
+        const fallbackSelection = roleDefinition?.fallbackModelSelection ?? undefined;
         const requestedTier: OrchestratorMcpTaskTier | undefined = input.tier;
         const tierSelection =
           requestedTier === "routine" ? (routineSelection ?? assignedSelection) : assignedSelection;
+        const canonicalModelSlug = (
+          provider: ServerProvider | undefined,
+          modelSlug: string,
+        ): string =>
+          provider === undefined
+            ? modelSlug
+            : (advertisedModel(provider, modelSlug)?.slug ?? modelSlug);
         const matchesSelection = (
           candidate: ModelSelection | undefined,
         ): candidate is ModelSelection => {
@@ -5387,7 +5549,10 @@ const make = Effect.gen(function* () {
               input.target.providerInstanceId === candidate.instanceId) &&
             (input.target?.driverKind === undefined ||
               input.target.driverKind === candidateProvider?.driver) &&
-            (input.target?.model === undefined || input.target.model === candidate.model)
+            (input.target?.model === undefined ||
+              input.target.model === candidate.model ||
+              canonicalModelSlug(candidateProvider, input.target.model) ===
+                canonicalModelSlug(candidateProvider, candidate.model))
           );
         };
         if (
@@ -5400,17 +5565,15 @@ const make = Effect.gen(function* () {
             "No Inspector teammate is configured. Assign Inspector in agent team settings or pass target with the Inspector provider and model.",
           );
         }
-        const selectedRoleTarget = matchesSelection(tierSelection)
-          ? tierSelection
-          : role === "inspector"
-            ? matchesSelection(assignedSelection)
-              ? assignedSelection
-              : matchesSelection(routineSelection)
-                ? routineSelection
-                : matchesSelection(roleDefinition?.fallbackModelSelection ?? undefined)
-                  ? (roleDefinition?.fallbackModelSelection ?? undefined)
-                  : undefined
-            : undefined;
+        const hasTargetSelector =
+          input.target?.providerInstanceId !== undefined ||
+          input.target?.driverKind !== undefined ||
+          input.target?.model !== undefined;
+        const roleCandidateSelections =
+          hasTargetSelector || role === "inspector"
+            ? [tierSelection, assignedSelection, routineSelection, fallbackSelection]
+            : [tierSelection];
+        const selectedRoleTarget = roleCandidateSelections.find(matchesSelection);
         if (role === "inspector" && selectedRoleTarget === undefined) {
           return yield* failure(
             "invalid_request",
@@ -5428,8 +5591,6 @@ const make = Effect.gen(function* () {
               model: selectedRoleTarget.model,
             },
           };
-        } else if (matchesSelection(assignedSelection)) {
-          defaultRoleSelection = assignedSelection;
         }
       }
       const parentRun = parent.runs
@@ -5565,6 +5726,7 @@ const make = Effect.gen(function* () {
           target: delegateInput.target,
           providers,
           defaultRoleSelection,
+          priorSelection: resumeSource?.priorModelSelection,
           skipProjectEnablementFilter: accepted,
         });
         if (!accepted) {
@@ -5607,7 +5769,7 @@ const make = Effect.gen(function* () {
                   fallbackCandidate.selection.model,
                 );
                 const fallbackDescriptors = advertisedFallback?.capabilities?.optionDescriptors;
-                const fallbackOptions = withLegacyUltracodeEffort(
+                const fallbackOptions = normalizeProviderOptionSelections(
                   fallbackDescriptors,
                   fallbackCandidate.selection.options,
                 );
@@ -5627,10 +5789,12 @@ const make = Effect.gen(function* () {
           parent.thread.runtimeMode,
           delegateInput.runtimeMode,
           target,
+          reviewerModes?.clampRuntimeMode ? { clampToCeiling: true } : undefined,
         );
         const interactionMode = yield* resolveInteractionMode(
           parent.thread.interactionMode,
           delegateInput.interactionMode,
+          reviewerModes?.clampInteractionMode ? { clampToCeiling: true } : undefined,
         );
         let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
         let capturedRoot: string | undefined;
