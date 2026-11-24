@@ -172,4 +172,34 @@ describe("checkFxProviderStatus", () => {
       assert.equal(empty.draft.status, "ready");
     }),
   );
+
+  it.effect("offers Full access only when `fx status` lists that mode", () =>
+    Effect.gen(function* () {
+      // fx 0.0.13 lists no modes and has no full-access mode.
+      const withoutModes = yield* check(
+        JSON.stringify({
+          kind: "status",
+          model: "default",
+          auth: "fx login",
+          auth_refreshable: false,
+        }),
+      );
+      assert.deepEqual(withoutModes.draft.supportedRuntimeModes, ["approval-required", "auto"]);
+      // fx 0.0.14+ lists the ACP session modes (src/core/output/output_contracts.zig).
+      const withModes = yield* check(
+        JSON.stringify({
+          kind: "status",
+          model: "default",
+          auth: "fx login",
+          auth_refreshable: false,
+          modes: [{ id: "auto" }, { id: "ask" }, { id: "full-access" }],
+        }),
+      );
+      assert.deepEqual(withModes.draft.supportedRuntimeModes, [
+        "approval-required",
+        "auto",
+        "full-access",
+      ]);
+    }),
+  );
 });

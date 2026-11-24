@@ -433,7 +433,7 @@ export function IssuesPage() {
   ) : noneAnswered && list.error ? (
     <PullRequestsUnavailableState
       error={list.error}
-      onRetry={list.refresh}
+      onRetry={list.retry}
       refreshing={list.isPending}
     />
   ) : groups.length === 0 ? (
@@ -451,7 +451,7 @@ export function IssuesPage() {
       {list.error ? (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning-surface px-3 py-2 text-xs">
           <span>{list.error} Showing the issues that loaded.</span>
-          <Button size="xs" variant="outline" onClick={list.refresh}>
+          <Button size="xs" variant="outline" onClick={list.retry}>
             Retry
           </Button>
         </div>

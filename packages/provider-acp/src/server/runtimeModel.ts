@@ -1139,11 +1139,14 @@ const EC_MCP_TITLE_SUFFIX_CALL =
   /^(?<tool>[A-Za-z0-9][A-Za-z0-9_.-]*?)(?: \((?:ec[-_ ]?code|egress[-_ ]?code) MCP Server\)(?::|$)|[-_.](?:ec[-_ ]?code|egress[-_ ]?code)$)/i;
 
 /**
- * glm and Kimi use bare names; Antigravity uses "Running <tool>". Kimi appends
- * streamed JSON arguments. Require a name or JSON opening brace so built-ins
- * titled "<tool>: <description>" cannot impersonate an inventory entry.
+ * glm and Kimi use bare names. Kimi appends streamed JSON arguments. Require a
+ * name or JSON opening brace so built-ins titled "<tool>: <description>" cannot
+ * impersonate an inventory entry.
  */
-const EC_MCP_BARE_TITLE_CALL = /^(?:Running )?(?<tool>[A-Za-z0-9_]+)(?::\s*\{|$)/;
+const EC_MCP_BARE_TITLE_CALL = /^(?<tool>[A-Za-z0-9_]+)(?::\s*\{|$)/;
+
+// Antigravity titles calls "Running <tool>" or, from agy 1.5.8, "Run mcp_<server>_<tool>"; prompts end in "?".
+const ANTIGRAVITY_TOOL_TITLE = /^Run(?:ning)? (?<name>[^\s?]+)\??$/;
 
 /** ACP lacks typed MCP calls; recognize provider metadata and terminal fallback commands. */
 export function extractMcpToolCallIdentity(
@@ -1258,17 +1261,19 @@ export function extractMcpToolCallIdentity(
     ...(!rawName?.includes(".") ? [toolCall.data.title, toolCall.title] : []),
   ].filter((value): value is string => typeof value === "string");
   for (const candidate of candidates) {
-    const trimmed = candidate.trim().replace(/^Running\s+/i, "");
+    const trimmed = candidate.trim();
+    const name =
+      ANTIGRAVITY_TOOL_TITLE.exec(trimmed)?.groups?.name ?? trimmed.replace(/^Running\s+/i, "");
     const qualified = parseMcpQualifiedToolName(
-      normalizeEcMcpToolLabel(trimmed.replace(/:\s*\{[\s\S]*$/u, "")),
+      normalizeEcMcpToolLabel(name.replace(/:\s*\{[\s\S]*$/u, "")),
     );
     if (qualified) {
       return { server: qualified.isEcServer ? "eccode" : qualified.server, tool: qualified.tool };
     }
     const match =
-      EC_MCP_TITLE_CALL.exec(trimmed) ??
-      EC_MCP_TITLE_SUFFIX_CALL.exec(trimmed) ??
-      EC_MCP_BARE_TITLE_CALL.exec(trimmed);
+      EC_MCP_TITLE_CALL.exec(name) ??
+      EC_MCP_TITLE_SUFFIX_CALL.exec(name) ??
+      EC_MCP_BARE_TITLE_CALL.exec(name);
     const candidateTool = match?.groups?.tool;
     if (candidateTool !== undefined && EC_MCP_TOOL_NAMES.has(candidateTool)) {
       return { server: "eccode", tool: candidateTool };
