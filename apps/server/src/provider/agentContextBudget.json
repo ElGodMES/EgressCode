@@ -8,7 +8,7 @@
   "codexAdditionalContextBytes": 9201,
   "delegatedCoderTurn1WrapperBytes": 1477,
   "delegatedInspectorTurn1WrapperBytes": 2138,
-  "delegatedPlannerTurn1WrapperBytes": 1923,
-  "delegatedReviewerTurn1WrapperBytes": 1398,
-  "mcpToolListJsonBytes": 69899
+  "delegatedPlannerTurn1WrapperBytes": 2049,
+  "delegatedReviewerTurn1WrapperBytes": 1704,
+  "mcpToolListJsonBytes": 70289
 }

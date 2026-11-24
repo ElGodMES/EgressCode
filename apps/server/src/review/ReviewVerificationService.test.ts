@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -10,7 +11,13 @@ import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { ProjectId, ScopedVerifyMode, TrimmedNonEmptyString } from "@egresscode/contracts";
+import {
+  NodeId,
+  ProjectId,
+  ScopedVerifyMode,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { SpawnExecutableResolution } from "@egresscode/shared/shell";
 
@@ -20,8 +27,19 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  mutateTeamChecklist,
+  readTeamChecklist,
+  recordTeamDelegatedTaskContext,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
+import {
+  findOutOfScopeChangedFiles,
+  isChangedFileInChecklistScope,
+  scanForbiddenDiffPatterns,
+} from "./forbiddenDiffPatterns.ts";
 import * as ReviewVerificationService from "./ReviewVerificationService.ts";
 import {
   paginateAndCapScopedVerifyResult,
@@ -106,6 +124,7 @@ function makeTestLayer(input: {
   readonly changedFiles?: ReadonlyArray<string>;
   readonly worktreeRoot?: string | null;
   readonly hostEnv?: NodeJS.ProcessEnv;
+  readonly gitExecute?: GitVcsDriver.GitVcsDriver["Service"]["execute"];
 }) {
   return ReviewVerificationService.layer.pipe(
     Layer.provide(Layer.succeed(HostProcess.Environment, input.hostEnv ?? { PATH: "/usr/bin" })),
@@ -129,6 +148,7 @@ function makeTestLayer(input: {
     ),
     Layer.provide(
       Layer.mock(GitVcsDriver.GitVcsDriver)({
+        ...(input.gitExecute !== undefined ? { execute: input.gitExecute } : {}),
         listWorktreePaths: () => Effect.succeed([input.workspaceRoot]),
         listReviewChangedPaths: () =>
           Effect.succeed({
@@ -1586,5 +1606,834 @@ describe("ReviewVerificationService", () => {
           "Raw command output exceeded capture limit; counts may be incomplete.",
         );
       }),
+  );
+
+  it.effect(
+    "scanForbiddenDiffPatterns detects unauthorized markers, ignores string/regex literals, honors acceptanceCriteria allowlist, and catches out-of-scope files",
+    () =>
+      Effect.sync(() => {
+        const diffText = [
+          "diff --git a/apps/server/src/demo.ts b/apps/server/src/demo.ts",
+          "--- a/apps/server/src/demo.ts",
+          "+++ b/apps/server/src/demo.ts",
+          "@@ -1,3 +1,14 @@",
+          " export const ok = 1;",
+          '+const safeStrings = ["// TODO", "/* TODO", "eslint-disable", "oxlint-disable", "@ts-ignore", "@ts-expect-error", "unimplemented!()", "todo!()", ".skip(", ".todo(", "#[allow("];',
+          "+const safeTemplate = `// TODO ${ok} oxlint-disable`;",
+          "+const safeRegex = /eslint-disable|\\/\\/\\s*TODO/i;",
+          "+// TODO: finish later",
+          "+/* TODO block */",
+          "+// eslint-disable-next-line no-console",
+          "+// oxlint-disable-next-line eccode/no-unreasoned-state-sync -- needed",
+          "+// @ts-ignore bad type",
+          "+// @ts-expect-error temporary",
+          '+it.skip("skipped test", () => {});',
+          '+it.todo("later test");',
+          "diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs",
+          "--- a/crates/core/src/lib.rs",
+          "+++ b/crates/core/src/lib.rs",
+          "@@ -1,2 +1,7 @@",
+          " pub fn alive() {}",
+          "+#[allow(dead_code)]",
+          "+pub fn lifetime_ok<'a>(_x: &'a str) {",
+          "+    unimplemented!();",
+          '+    todo!("finish");',
+          "+}",
+          "diff --git a/apps/server/src/unrelated.ts b/apps/server/src/unrelated.ts",
+          "--- a/apps/server/src/unrelated.ts",
+          "+++ b/apps/server/src/unrelated.ts",
+          "@@ -1,1 +1,2 @@",
+          " export const keep = true;",
+          "+export const sneaky = 2;",
+        ].join("\n");
+
+        const violations = scanForbiddenDiffPatterns({
+          diffText,
+          allowedFiles: [String.raw`apps\server\src\demo.ts`, "crates/core/src/lib.rs"],
+          checklistItemId: "p4-test",
+        });
+
+        assert.deepStrictEqual(
+          violations.map((v) => [v.file, v.line, v.rule]),
+          [
+            ["apps/server/src/demo.ts", 5, "// TODO"],
+            ["apps/server/src/demo.ts", 6, "/* TODO"],
+            ["apps/server/src/demo.ts", 7, "eslint-disable"],
+            ["apps/server/src/demo.ts", 8, "oxlint-disable"],
+            ["apps/server/src/demo.ts", 9, "@ts-ignore"],
+            ["apps/server/src/demo.ts", 10, "@ts-expect-error"],
+            ["apps/server/src/demo.ts", 11, ".skip("],
+            ["apps/server/src/demo.ts", 12, ".todo("],
+            ["crates/core/src/lib.rs", 2, "#[allow("],
+            ["crates/core/src/lib.rs", 4, "unimplemented!("],
+            ["crates/core/src/lib.rs", 5, "todo!("],
+            ["apps/server/src/unrelated.ts", undefined, "out_of_scope_file"],
+          ],
+        );
+
+        // Allowlisting specific tokens in acceptanceCriteria permits ONLY those tokens
+        const partiallyAllowed = scanForbiddenDiffPatterns({
+          diffText,
+          allowedFiles: ["apps/server/src/demo.ts", "crates/core/src/lib.rs"],
+          acceptanceCriteria:
+            "Use oxlint-disable for external sync and #[allow( for FFI binding only.",
+          checklistItemId: "p4-test",
+        });
+        const remainingRules = partiallyAllowed.map((v) => v.rule);
+        assert.notInclude(remainingRules, "oxlint-disable");
+        assert.notInclude(remainingRules, "#[allow(");
+        assert.include(remainingRules, "// TODO");
+        assert.include(remainingRules, "eslint-disable");
+        assert.include(remainingRules, "@ts-ignore");
+        assert.include(remainingRules, "unimplemented!(");
+        assert.include(remainingRules, ".skip(");
+        assert.include(remainingRules, "out_of_scope_file");
+      }),
+  );
+
+  it.effect(
+    "scanForbiddenDiffPatterns handles spaced filenames, starless block TODOs, negated acceptanceCriteria, and bare directory scope prefixes",
+    () =>
+      Effect.sync(() => {
+        // (a) File paths with spaces must not split diff --git lines into bogus touched files
+        const spacedDiff = [
+          "diff --git a/docs/my file.md b/docs/my file.md",
+          "--- a/docs/my file.md",
+          "+++ b/docs/my file.md",
+          "@@ -1,1 +1,2 @@",
+          " # Title",
+          "+Updated body",
+        ].join("\n");
+        const spacedViolations = scanForbiddenDiffPatterns({
+          diffText: spacedDiff,
+          allowedFiles: ["docs/my file.md"],
+          checklistItemId: "p-space",
+        });
+        assert.deepStrictEqual(spacedViolations, []);
+
+        // (b) Multi-line block comment omitting leading '*' on continuation lines
+        const blockTodoDiff = [
+          "diff --git a/apps/server/src/block.ts b/apps/server/src/block.ts",
+          "--- a/apps/server/src/block.ts",
+          "+++ b/apps/server/src/block.ts",
+          "@@ -1,1 +1,5 @@",
+          " export const a = 1;",
+          "+/*",
+          "+  TODO: stub implementation",
+          "+*/",
+          "+export const b = 2;",
+        ].join("\n");
+        const blockTodoViolations = scanForbiddenDiffPatterns({
+          diffText: blockTodoDiff,
+          allowedFiles: ["apps/server/src"],
+        });
+        assert.deepStrictEqual(
+          blockTodoViolations.map((v) => [v.file, v.line, v.rule]),
+          [["apps/server/src/block.ts", 3, "/* TODO"]],
+        );
+
+        // (c) Negated acceptanceCriteria must NOT allowlist forbidden rules unless explicitly authorized
+        const negatedDiff = [
+          "diff --git a/apps/server/src/neg.ts b/apps/server/src/neg.ts",
+          "--- a/apps/server/src/neg.ts",
+          "+++ b/apps/server/src/neg.ts",
+          "@@ -1,1 +1,5 @@",
+          " export const x = 1;",
+          "+// TODO: remove me",
+          "+// @ts-ignore bad",
+          "+// eslint-disable-next-line no-console",
+          "+// @ts-expect-error intentional test",
+          "diff --git a/crates/core/src/neg.rs b/crates/core/src/neg.rs",
+          "--- a/crates/core/src/neg.rs",
+          "+++ b/crates/core/src/neg.rs",
+          "@@ -1,1 +1,2 @@",
+          " pub fn f() {",
+          "+    unimplemented!();",
+        ].join("\n");
+        const negatedViolations = scanForbiddenDiffPatterns({
+          diffText: negatedDiff,
+          allowedFiles: ["apps/server/src", "crates/core/src"],
+          acceptanceCriteria:
+            "Leave zero // TODO or @ts-ignore. No eslint-disable allowed; without unimplemented!(). Authorized: @ts-expect-error for type test.",
+        });
+        assert.deepStrictEqual(
+          negatedViolations.map((v) => [v.file, v.rule]),
+          [
+            ["apps/server/src/neg.ts", "// TODO"],
+            ["apps/server/src/neg.ts", "@ts-ignore"],
+            ["apps/server/src/neg.ts", "eslint-disable"],
+            ["crates/core/src/neg.rs", "unimplemented!("],
+          ],
+        );
+      }),
+  );
+
+  it.effect(
+    "isChangedFileInChecklistScope and findOutOfScopeChangedFiles support root prefix stripping, exact paths, bare directory prefixes, and /** globs",
+    () =>
+      Effect.sync(() => {
+        const allowed = [
+          "packages/contracts/src/settings.ts",
+          "apps/server/src/review",
+          "apps/web/src/components/**",
+        ];
+
+        // Exact path match & workspace-root prefix stripping (POSIX & Windows)
+        assert.strictEqual(
+          isChangedFileInChecklistScope(
+            "/repo/workspace/packages/contracts/src/settings.ts",
+            allowed,
+            "/repo/workspace",
+          ),
+          true,
+        );
+        assert.strictEqual(
+          isChangedFileInChecklistScope(
+            String.raw`C:\Github\EgressCode\packages\contracts\src\settings.ts`,
+            [String.raw`C:\Github\EgressCode\packages\contracts\src\settings.ts`],
+            String.raw`C:\Github\EgressCode`,
+          ),
+          true,
+        );
+
+        // Bare directory prefix matches children, NOT sibling prefix collisions
+        assert.strictEqual(
+          isChangedFileInChecklistScope("apps/server/src/review/forbiddenDiffPatterns.ts", allowed),
+          true,
+        );
+        assert.strictEqual(
+          isChangedFileInChecklistScope("apps/server/src/review-extra/other.ts", allowed),
+          false,
+        );
+
+        // Recursive glob entries match nested files
+        assert.strictEqual(
+          isChangedFileInChecklistScope("apps/web/src/components/dag/NodeCard.tsx", allowed),
+          true,
+        );
+
+        // Outside-root absolute path never matches relative allowed entries
+        assert.strictEqual(
+          isChangedFileInChecklistScope(
+            "/other/repo/packages/contracts/src/settings.ts",
+            allowed,
+            "/repo/workspace",
+          ),
+          false,
+        );
+
+        // findOutOfScopeChangedFiles returns sorted, normalized out-of-scope paths
+        assert.deepStrictEqual(
+          findOutOfScopeChangedFiles(
+            [
+              "/repo/workspace/apps/server/src/review/ReviewVerificationService.ts",
+              "/repo/workspace/apps/web/src/components/Board.tsx",
+              "/repo/workspace/apps/server/src/unrelated.ts",
+              "/repo/workspace/apps/server/src/review-extra/leak.ts",
+            ],
+            allowed,
+            "/repo/workspace",
+          ),
+          ["apps/server/src/review-extra/leak.ts", "apps/server/src/unrelated.ts"],
+        );
+      }),
+  );
+
+  it.effect(
+    "verifyDiff and checklist-linked verify fail on forbidden diff markers and out-of-scope edits",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-forbid-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-forbid-base-" });
+        const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
+        yield* fs.makeDirectory(appSrcDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "package.json"),
+          encodeJson({
+            name: "@acme/app",
+            scripts: { typecheck: "tsc --noEmit", test: "vitest run" },
+          }),
+        );
+        yield* fs.writeFileString(path.join(appSrcDir, "inScope.ts"), "export const x = 1;\n");
+
+        const diffText = [
+          "diff --git a/apps/app/src/inScope.ts b/apps/app/src/inScope.ts",
+          "--- a/apps/app/src/inScope.ts",
+          "+++ b/apps/app/src/inScope.ts",
+          "@@ -1,1 +1,2 @@",
+          " export const x = 1;",
+          "+// TODO: remove stub",
+          "diff --git a/apps/app/src/outOfScope.ts b/apps/app/src/outOfScope.ts",
+          "--- a/apps/app/src/outOfScope.ts",
+          "+++ b/apps/app/src/outOfScope.ts",
+          "@@ -1,1 +1,2 @@",
+          " export const y = 1;",
+          "+export const z = 2;",
+        ].join("\n");
+
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "" })),
+        );
+
+        const testLayer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner,
+          changedFiles: ["apps/app/src/inScope.ts", "apps/app/src/outOfScope.ts"],
+          gitExecute: (gitInput) =>
+            Effect.succeed({
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: gitInput.args[0] === "diff" ? diffText : "",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            }),
+        });
+
+        const diffResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verifyDiff(
+            {
+              runId: TrimmedNonEmptyString.make("run-forbidden-diff"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            },
+            {
+              checklistItem: {
+                id: "item-forbid",
+                files: ["apps/app/src/inScope.ts"],
+              },
+            },
+          );
+        }).pipe(Effect.provide(testLayer));
+
+        assert.strictEqual(diffResult.status, "failed");
+        assert.isTrue(
+          diffResult.diagnostics.some(
+            (d) => d.file === "apps/app/src/inScope.ts" && d.line === 2 && d.code === "// TODO",
+          ),
+        );
+        assert.isTrue(
+          diffResult.diagnostics.some(
+            (d) => d.file === "apps/app/src/outOfScope.ts" && d.code === "out_of_scope_file",
+          ),
+        );
+
+        const scopedResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify(
+            {
+              mode: ScopedVerifyMode.make("lint"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              files: [TrimmedNonEmptyString.make("apps/app/src/inScope.ts")],
+            },
+            {
+              checklistItem: {
+                id: "item-forbid",
+                files: ["apps/app/src/inScope.ts"],
+              },
+            },
+          );
+        }).pipe(Effect.provide(testLayer));
+
+        assert.strictEqual(scopedResult.passed, false);
+        assert.isTrue(
+          scopedResult.failures.some(
+            (f) => f.file === "apps/app/src/inScope.ts" && f.line === 2 && f.code === "// TODO",
+          ),
+        );
+        assert.isTrue(
+          scopedResult.failures.some(
+            (f) => f.file === "apps/app/src/outOfScope.ts" && f.code === "out_of_scope_file",
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "tracks <3 retries vs >=3 identical root errors, performs scoped shared-checkout restore, and skips retry mutation for independentReviewer",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-breaker-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-breaker-base-" });
+        const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
+        yield* fs.makeDirectory(appSrcDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "package.json"),
+          encodeJson({ name: "@acme/app", scripts: { typecheck: "tsc --noEmit" } }),
+        );
+        yield* fs.writeFileString(
+          path.join(appSrcDir, "target.ts"),
+          "export const x: string = 1;\n",
+        );
+
+        const teamThreadId = ThreadId.make("thread:team-breaker");
+        const coderThreadId = ThreadId.make("thread:coder-breaker");
+        const reviewerThreadId = ThreadId.make("thread:reviewer-breaker");
+        const baseSha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+
+        const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir);
+        const scope = yield* Effect.gen(function* () {
+          const teamScope = yield* teamScratchpadScope(teamThreadId);
+          yield* mutateTeamChecklist(teamScope, {
+            action: "set",
+            items: [
+              {
+                id: "item-breaker",
+                text: "Fix type error",
+                status: "in_progress",
+                owner: "Coder",
+                files: ["apps/app/src/target.ts"],
+                baseSha,
+              },
+            ],
+          });
+          yield* recordTeamDelegatedTaskContext(teamScope, {
+            taskId: NodeId.make("task-coder"),
+            childThreadId: coderThreadId,
+            checklistItemId: "item-breaker",
+            ownerRole: "implementation",
+            baseSha,
+          });
+          yield* recordTeamDelegatedTaskContext(teamScope, {
+            taskId: NodeId.make("task-reviewer"),
+            childThreadId: reviewerThreadId,
+            checklistItemId: "item-breaker",
+            ownerRole: "review",
+            baseSha,
+          });
+          return teamScope;
+        }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+
+        const gitCalls: Array<ReadonlyArray<string>> = [];
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            makeStaticHandle({
+              exitCode: 2,
+              stdout:
+                "src/target.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.\n",
+            }),
+          ),
+        );
+
+        const testLayer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner,
+          changedFiles: ["apps/app/src/target.ts"],
+          gitExecute: (gitInput) =>
+            Effect.sync(() => {
+              gitCalls.push(gitInput.args);
+              return {
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: "",
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              };
+            }),
+        });
+
+        // Read-only independentReviewer run fails verify without mutating retries
+        const reviewerRun = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify(
+            {
+              mode: ScopedVerifyMode.make("typecheck"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              files: [TrimmedNonEmptyString.make("apps/app/src/target.ts")],
+            },
+            {
+              teamScope: scope,
+              checklistItemId: "item-breaker",
+              callerThreadId: reviewerThreadId,
+              isIndependentReviewer: true,
+              isolation: "shared",
+            },
+          );
+        }).pipe(Effect.provide(testLayer));
+        assert.strictEqual(reviewerRun.passed, false);
+
+        const afterReviewer = yield* readTeamChecklist(scope);
+        const itemAfterReviewer = afterReviewer.items.find((i) => i.id === "item-breaker");
+        assert.strictEqual(itemAfterReviewer?.verificationRetryCount ?? 0, 0);
+        assert.strictEqual(itemAfterReviewer?.circuitBreakerTripped ?? false, false);
+
+        // Coder attempts 1 and 2 (<3) do not trip breaker or invoke git restore
+        for (const attempt of [1, 2]) {
+          const result = yield* Effect.gen(function* () {
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            return yield* service.verify(
+              {
+                mode: ScopedVerifyMode.make("typecheck"),
+                cwd: TrimmedNonEmptyString.make(workspaceRoot),
+                files: [TrimmedNonEmptyString.make("apps/app/src/target.ts")],
+              },
+              {
+                teamScope: scope,
+                checklistItemId: "item-breaker",
+                callerThreadId: coderThreadId,
+                isolation: "shared",
+              },
+            );
+          }).pipe(Effect.provide(testLayer));
+          assert.strictEqual(result.passed, false);
+          assert.isFalse(result.failures.some((f) => f.code === "circuit_breaker_tripped"));
+
+          const checklist = yield* readTeamChecklist(scope);
+          const item = checklist.items.find((i) => i.id === "item-breaker");
+          assert.strictEqual(item?.verificationRetryCount, attempt);
+          assert.strictEqual(item?.consecutiveSameRootErrorCount, attempt);
+          assert.strictEqual(item?.circuitBreakerTripped ?? false, false);
+          if (attempt === 2) {
+            assert.strictEqual(item?.lessonDistillationStatus, "required");
+          }
+        }
+        assert.isFalse(
+          gitCalls.some(
+            (args) => args[0] === "reset" || args[0] === "clean" || args[0] === "checkout",
+          ),
+        );
+
+        // Coder attempt 3 (>=3 identical root errors) trips breaker and executes ONLY scoped git checkout in shared checkout
+        const attempt3 = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify(
+            {
+              mode: ScopedVerifyMode.make("typecheck"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              files: [TrimmedNonEmptyString.make("apps/app/src/target.ts")],
+            },
+            {
+              teamScope: scope,
+              checklistItemId: "item-breaker",
+              callerThreadId: coderThreadId,
+              isolation: "shared",
+            },
+          );
+        }).pipe(Effect.provide(testLayer));
+
+        assert.strictEqual(attempt3.passed, false);
+        const breakerFailure = attempt3.failures.find((f) => f.code === "circuit_breaker_tripped");
+        assert.isDefined(breakerFailure);
+        assert.strictEqual(breakerFailure!.message.split("\n").length, 3);
+        assert.include(breakerFailure!.message, baseSha);
+
+        const afterTrip = yield* readTeamChecklist(scope);
+        const trippedItem = afterTrip.items.find((i) => i.id === "item-breaker");
+        assert.strictEqual(trippedItem?.circuitBreakerTripped, true);
+        assert.strictEqual(trippedItem?.status, "blocked");
+
+        assert.isFalse(gitCalls.some((args) => args[0] === "reset"));
+        assert.isFalse(gitCalls.some((args) => args[0] === "clean"));
+        assert.isTrue(
+          gitCalls.some(
+            (args) =>
+              args[0] === "checkout" &&
+              args[1] === baseSha &&
+              args[2] === "--" &&
+              args[3] === "apps/app/src/target.ts",
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "executes git reset --hard <baseSha> and git clean -fd in a real isolated git worktree when circuit breaker trips",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-wt-breaker-base-" });
+        const mainRepo = yield* fs.makeTempDirectoryScoped({ prefix: "ec-wt-breaker-main-" });
+        const worktreeDir = path.join(baseDir, "isolated-wt");
+
+        const runGit = (cwd: string, args: ReadonlyArray<string>) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const handle = yield* realSpawner.spawn(ChildProcess.make("git", args, { cwd }));
+              const [stdout, stderr, exitCode] = yield* Effect.all(
+                [
+                  Stream.mkString(Stream.decodeText(handle.stdout)),
+                  Stream.mkString(Stream.decodeText(handle.stderr)),
+                  handle.exitCode,
+                ],
+                { concurrency: 3 },
+              );
+              if (Number(exitCode) !== 0) {
+                return yield* Effect.die(`git ${args.join(" ")} failed: ${stderr}`);
+              }
+              return stdout.trim();
+            }),
+          );
+
+        yield* runGit(mainRepo, ["init"]);
+        yield* runGit(mainRepo, ["config", "user.email", "test@example.com"]);
+        yield* runGit(mainRepo, ["config", "user.name", "Test User"]);
+        yield* fs.writeFileString(path.join(mainRepo, "tracked.ts"), "export const v = 1;\n");
+        yield* runGit(mainRepo, ["add", "tracked.ts"]);
+        yield* runGit(mainRepo, ["commit", "-m", "initial clean commit"]);
+        const baseSha = yield* runGit(mainRepo, ["rev-parse", "HEAD"]);
+        yield* runGit(mainRepo, ["worktree", "add", "-b", "wt-breaker", worktreeDir, baseSha]);
+
+        // Dirty the isolated worktree with a tracked edit AND an untracked file
+        yield* fs.writeFileString(path.join(worktreeDir, "tracked.ts"), "export const v = 999;\n");
+        yield* fs.writeFileString(path.join(worktreeDir, "stray-untracked.tmp"), "junk\n");
+        // Also leave a local edit in mainRepo to confirm mainRepo is untouched
+        yield* fs.writeFileString(path.join(mainRepo, "main-keep.tmp"), "keep-main\n");
+
+        const teamThreadId = ThreadId.make("thread:team-wt-breaker");
+        const configLayer = ServerConfig.layerTest(mainRepo, baseDir);
+        const scope = yield* Effect.gen(function* () {
+          const teamScope = yield* teamScratchpadScope(teamThreadId);
+          yield* mutateTeamChecklist(teamScope, {
+            action: "set",
+            items: [
+              {
+                id: "item-wt-breaker",
+                text: "Implement feature in worktree",
+                status: "in_progress",
+                owner: "Coder",
+                files: ["tracked.ts"],
+                baseSha,
+              },
+            ],
+          });
+          return teamScope;
+        }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+
+        const mockStepSpawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            makeStaticHandle({
+              exitCode: 1,
+              stderr: "AssertionError: expected 1 to equal 2\n",
+            }),
+          ),
+        );
+
+        const realGitLayer = GitVcsDriver.layer.pipe(
+          Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, realSpawner)),
+          Layer.provide(configLayer),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+        const testLayer = ReviewVerificationService.layer.pipe(
+          Layer.provide(Layer.succeed(HostProcess.Environment, { PATH: "/usr/bin" })),
+          Layer.provide(KnownWorkspaces.layer),
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provide(
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              listShells: () =>
+                Effect.succeed([
+                  {
+                    id: ProjectId.make("project-wt"),
+                    title: "Worktree Project",
+                    workspaceRoot: mainRepo,
+                    defaultModelSelection: null,
+                    scripts: [],
+                    createdAt: "2026-01-01T00:00:00.000Z",
+                    updatedAt: "2026-01-01T00:00:00.000Z",
+                  },
+                ]),
+            }),
+          ),
+          Layer.provide(realGitLayer),
+          Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, mockStepSpawner)),
+          Layer.provide(
+            ServerSettings.ServerSettingsService.layerTest({
+              worktreesDirectory: baseDir,
+              previousWorktreesDirectories: [],
+            }),
+          ),
+          Layer.provide(configLayer),
+          Layer.provideMerge(NodeServices.layer),
+        );
+
+        let thirdResult: Awaited<ReturnType<typeof Effect.runPromise>> | undefined;
+        for (const attempt of [1, 2, 3]) {
+          const res = yield* Effect.gen(function* () {
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            return yield* service.verifyDiff(
+              {
+                runId: TrimmedNonEmptyString.make(`run-wt-${attempt}`),
+                cwd: TrimmedNonEmptyString.make(worktreeDir),
+                verifyCmd: TrimmedNonEmptyString.make("vp test run tracked.test.ts"),
+              },
+              {
+                teamScope: scope,
+                checklistItemId: "item-wt-breaker",
+              },
+            );
+          }).pipe(Effect.provide(testLayer));
+          assert.strictEqual(res.status, "failed");
+          if (attempt === 3) {
+            thirdResult = res;
+            const breakerDiag = res.diagnostics.find((d) => d.code === "circuit_breaker_tripped");
+            assert.isDefined(breakerDiag);
+            assert.strictEqual(breakerDiag!.message.split("\n").length, 3);
+            assert.include(breakerDiag!.message, baseSha);
+          }
+        }
+        assert.isDefined(thirdResult);
+
+        // Worktree tracked file restored to baseSha and untracked file removed
+        const restoredTracked = yield* fs.readFileString(path.join(worktreeDir, "tracked.ts"));
+        assert.strictEqual(restoredTracked, "export const v = 1;\n");
+        const strayExists = yield* fs.exists(path.join(worktreeDir, "stray-untracked.tmp"));
+        assert.strictEqual(strayExists, false);
+        // Main repo untouched
+        const mainKeepExists = yield* fs.exists(path.join(mainRepo, "main-keep.tmp"));
+        assert.strictEqual(mainKeepExists, true);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "never runs git reset --hard or git clean -fd on a non-worktree repo even when isolation='worktree' is passed",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-nonwt-breaker-base-" });
+        const regularRepo = yield* fs.makeTempDirectoryScoped({ prefix: "ec-nonwt-breaker-repo-" });
+
+        const runGit = (cwd: string, args: ReadonlyArray<string>) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const handle = yield* realSpawner.spawn(ChildProcess.make("git", args, { cwd }));
+              const [stdout, stderr, exitCode] = yield* Effect.all(
+                [
+                  Stream.mkString(Stream.decodeText(handle.stdout)),
+                  Stream.mkString(Stream.decodeText(handle.stderr)),
+                  handle.exitCode,
+                ],
+                { concurrency: 3 },
+              );
+              if (Number(exitCode) !== 0) {
+                return yield* Effect.die(`git ${args.join(" ")} failed: ${stderr}`);
+              }
+              return stdout.trim();
+            }),
+          );
+
+        yield* runGit(regularRepo, ["init"]);
+        yield* runGit(regularRepo, ["config", "user.email", "test@example.com"]);
+        yield* runGit(regularRepo, ["config", "user.name", "Test User"]);
+        yield* fs.writeFileString(path.join(regularRepo, "tracked.ts"), "export const v = 1;\n");
+        yield* fs.writeFileString(path.join(regularRepo, "unrelated.ts"), "export const u = 1;\n");
+        yield* runGit(regularRepo, ["add", "tracked.ts", "unrelated.ts"]);
+        yield* runGit(regularRepo, ["commit", "-m", "initial commit"]);
+        const baseSha = yield* runGit(regularRepo, ["rev-parse", "HEAD"]);
+
+        // Dirty scoped file, unrelated tracked file, AND create an untracked user file
+        yield* fs.writeFileString(path.join(regularRepo, "tracked.ts"), "export const v = 999;\n");
+        yield* fs.writeFileString(path.join(regularRepo, "unrelated.ts"), "export const u = 42;\n");
+        yield* fs.writeFileString(path.join(regularRepo, "user-untracked.tmp"), "keep-me\n");
+
+        const teamThreadId = ThreadId.make("thread:team-nonwt-breaker");
+        const configLayer = ServerConfig.layerTest(regularRepo, baseDir);
+        const scope = yield* Effect.gen(function* () {
+          const teamScope = yield* teamScratchpadScope(teamThreadId);
+          yield* mutateTeamChecklist(teamScope, {
+            action: "set",
+            items: [
+              {
+                id: "item-nonwt-breaker",
+                text: "Edit tracked.ts in non-worktree secondary repo",
+                status: "in_progress",
+                owner: "Coder",
+                files: ["tracked.ts"],
+                baseSha,
+              },
+            ],
+          });
+          return teamScope;
+        }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+
+        const mockStepSpawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            makeStaticHandle({
+              exitCode: 1,
+              stderr: "AssertionError: persistent non-worktree failure\n",
+            }),
+          ),
+        );
+
+        const realGitLayer = GitVcsDriver.layer.pipe(
+          Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, realSpawner)),
+          Layer.provide(configLayer),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+        const testLayer = ReviewVerificationService.layer.pipe(
+          Layer.provide(Layer.succeed(HostProcess.Environment, { PATH: "/usr/bin" })),
+          Layer.provide(KnownWorkspaces.layer),
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provide(
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              listShells: () =>
+                Effect.succeed([
+                  {
+                    id: ProjectId.make("project-nonwt"),
+                    title: "Regular Repo Project",
+                    workspaceRoot: regularRepo,
+                    defaultModelSelection: null,
+                    scripts: [],
+                    createdAt: "2026-01-01T00:00:00.000Z",
+                    updatedAt: "2026-01-01T00:00:00.000Z",
+                  },
+                ]),
+            }),
+          ),
+          Layer.provide(realGitLayer),
+          Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, mockStepSpawner)),
+          Layer.provide(
+            ServerSettings.ServerSettingsService.layerTest({
+              worktreesDirectory: baseDir,
+              previousWorktreesDirectories: [],
+            }),
+          ),
+          Layer.provide(configLayer),
+          Layer.provideMerge(NodeServices.layer),
+        );
+
+        for (const attempt of [1, 2, 3]) {
+          const res = yield* Effect.gen(function* () {
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            return yield* service.verifyDiff(
+              {
+                runId: TrimmedNonEmptyString.make(`run-nonwt-${attempt}`),
+                cwd: TrimmedNonEmptyString.make(regularRepo),
+                verifyCmd: TrimmedNonEmptyString.make("vp test run tracked.test.ts"),
+              },
+              {
+                teamScope: scope,
+                checklistItemId: "item-nonwt-breaker",
+                isolation: "worktree",
+              },
+            );
+          }).pipe(Effect.provide(testLayer));
+          assert.strictEqual(res.status, "failed");
+        }
+
+        // Scoped tracked.ts is safely restored to baseSha via scoped checkout
+        const restoredTracked = yield* fs.readFileString(path.join(regularRepo, "tracked.ts"));
+        assert.strictEqual(restoredTracked, "export const v = 1;\n");
+        // Unrelated tracked edits AND untracked files MUST survive (no git reset --hard / clean -fd)
+        const unrelatedContent = yield* fs.readFileString(path.join(regularRepo, "unrelated.ts"));
+        assert.strictEqual(unrelatedContent, "export const u = 42;\n");
+        const untrackedExists = yield* fs.exists(path.join(regularRepo, "user-untracked.tmp"));
+        assert.strictEqual(untrackedExists, true);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

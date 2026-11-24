@@ -271,6 +271,15 @@ export const CHECKLIST_ITEM_STATUSES = [
 export const ChecklistItemStatus = Schema.Literals(CHECKLIST_ITEM_STATUSES);
 export type ChecklistItemStatus = typeof ChecklistItemStatus.Type;
 
+export const LESSON_DISTILLATION_STATUSES = [
+  "not_required",
+  "required",
+  "distilled",
+  "waived_non_constraint",
+] as const;
+export const LessonDistillationStatus = Schema.Literals(LESSON_DISTILLATION_STATUSES);
+export type LessonDistillationStatus = typeof LessonDistillationStatus.Type;
+
 export const VERIFICATION_EVIDENCE_KINDS = [
   "test",
   "typecheck",

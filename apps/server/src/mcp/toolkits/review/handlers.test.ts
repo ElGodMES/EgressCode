@@ -17,20 +17,29 @@ import {
 } from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 
+import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ReviewVerificationService from "../../../review/ReviewVerificationService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import {
+  mutateTeamChecklist,
+  readTeamChecklist,
+  recordTeamDelegatedTaskContext,
+  teamScratchpadScope,
+} from "../../../teamScratchpadStore.ts";
 import { ACP_INLINE_CAP_BYTES, ACP_REGISTRY_INLINE_CAP_BYTES } from "../../acpCallers.ts";
 import { taskPrompt } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import { assertVerificationAccess } from "../../threadAccess.ts";
 import * as ReviewHandlers from "./handlers.ts";
 import { ReviewToolkit } from "./tools.ts";
 
@@ -851,4 +860,348 @@ it.effect("ec_verify and ec_verify_diff admit delegated worktree cwds only", () 
     }
     expect(seenVerifies).toHaveLength(1);
   }),
+);
+
+it.effect(
+  "assertVerificationAccess and review handlers allow live read-only independentReviewer while denying inspector and non-reviewer read-only threads",
+  () =>
+    Effect.gen(function* () {
+      const seenDiffOptions: Array<
+        ReviewVerificationService.VerificationProtocolOptions | undefined
+      > = [];
+      const seenVerifyOptions: Array<
+        ReviewVerificationService.VerificationProtocolOptions | undefined
+      > = [];
+
+      const modeShellFor = (
+        threadId: ThreadId,
+        overrides?: Partial<ReturnType<typeof shellFor>>,
+      ) => ({
+        ...shellFor(threadId),
+        ...overrides,
+      });
+
+      const makeModeLayer = (
+        shellOverrideByThread: ReadonlyMap<ThreadId, Partial<ReturnType<typeof shellFor>>>,
+      ) => {
+        const getShell = (threadId: ThreadId) =>
+          modeShellFor(threadId, shellOverrideByThread.get(threadId));
+        return Layer.mergeAll(
+          McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadShell: (threadId) => Effect.succeed(getShell(threadId)),
+            getThreadRecords: (threadId, _fields, filter) =>
+              Effect.succeed({
+                ...idleThreadProjection(getShell(threadId)),
+                subagents:
+                  threadId === orchestratorThreadId
+                    ? delegatedSubagentRecords.filter(
+                        (task) =>
+                          task.childThreadId !== null &&
+                          filter?.subagentChildThreadIds?.includes(task.childThreadId) === true,
+                      )
+                    : [],
+              }),
+            getProjectThreadRecords: (input) =>
+              Effect.succeed({
+                ...idleThreadProjection(getShell(input.threadId)),
+                subagents: input.threadId === orchestratorThreadId ? delegatedSubagentRecords : [],
+              }),
+          }),
+          mockProject,
+          mockSettings,
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+            verifyDiff: (input, options) =>
+              Effect.sync(() => {
+                seenDiffOptions.push(options);
+                return {
+                  runId: input.runId,
+                  cwd: input.cwd,
+                  status: "passed" as const,
+                  startedAt: "2026-11-22T00:00:00.000Z",
+                  completedAt: "2026-11-22T00:00:01.000Z",
+                  checks: [],
+                  diagnostics: [],
+                  truncated: false,
+                };
+              }),
+            verify: (_input, options) =>
+              Effect.sync(() => {
+                seenVerifyOptions.push(options);
+                return {
+                  passed: true,
+                  exitCode: 0,
+                  durationMs: 1,
+                  command: "vp test run apps/server/src/ok.test.ts",
+                  counts: { total: 1, passed: 1, failed: 0, skipped: 0, errors: 0, warnings: 0 },
+                  failures: [],
+                  truncated: false,
+                };
+              }),
+          }),
+        );
+      };
+
+      const readOnlyLayer = makeModeLayer(
+        new Map([
+          [reviewerThreadId, { runtimeMode: "approval-required", interactionMode: "plan" }],
+          [coderThreadId, { runtimeMode: "approval-required", interactionMode: "default" }],
+          [inspectorThreadId, { runtimeMode: "full-access", interactionMode: "default" }],
+        ]),
+      );
+
+      // Read-only independentReviewer succeeds on both ec_verify_diff and ec_verify
+      const reviewerDiff = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify_diff", {})
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(readOnlyLayer),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(reviewerThreadId),
+        ),
+      );
+      expect(Result.isSuccess(reviewerDiff)).toBe(true);
+      expect(seenDiffOptions[0]?.isIndependentReviewer).toBe(true);
+
+      const reviewerVerify = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify", { mode: "lint" })
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(readOnlyLayer),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(reviewerThreadId),
+        ),
+      );
+      expect(Result.isSuccess(reviewerVerify)).toBe(true);
+      expect(seenVerifyOptions[0]?.isIndependentReviewer).toBe(true);
+
+      // Non-reviewer read-only Coder thread is still denied
+      const readOnlyCoder = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify", { mode: "lint" })
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(readOnlyLayer),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(coderThreadId)),
+      );
+      expect(Result.isFailure(readOnlyCoder)).toBe(true);
+      if (Result.isFailure(readOnlyCoder)) {
+        expect(readOnlyCoder.failure).toMatchObject({ code: "capability_denied" });
+      }
+
+      // Leaf Inspector is denied directly by assertVerificationAccess even in full-access/default
+      const inspectorDirect = yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const shell = yield* threads.getThreadShell(inspectorThreadId);
+        return yield* assertVerificationAccess(
+          {
+            scope: scopeFor(inspectorThreadId),
+            threads,
+            caller: shell ?? undefined,
+            limits: { runtimeMode: "full-access", interactionMode: "default" },
+          },
+          "Verification denied.",
+        ).pipe(Effect.result);
+      }).pipe(Effect.provide(readOnlyLayer));
+      expect(Result.isFailure(inspectorDirect)).toBe(true);
+      if (Result.isFailure(inspectorDirect)) {
+        expect(inspectorDirect.failure).toMatchObject({ code: "capability_denied" });
+      }
+
+      // Settled independentReviewer without active run is denied with parent_not_active
+      const settledReviewerLayer = makeModeLayer(
+        new Map([
+          [
+            reviewerThreadId,
+            { runtimeMode: "approval-required", interactionMode: "plan", activeRunId: null },
+          ],
+        ]),
+      );
+      const settledReviewer = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify", { mode: "lint" })
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(settledReviewerLayer),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(reviewerThreadId),
+        ),
+      );
+      expect(Result.isFailure(settledReviewer)).toBe(true);
+      if (Result.isFailure(settledReviewer)) {
+        expect(settledReviewer.failure).toMatchObject({ code: "parent_not_active" });
+      }
+    }),
+);
+
+it.effect(
+  "ec_verify_diff blocks custom verifyCmd overrides unless matching item.verifyCmd and does not mutate Coder retries for independentReviewer",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-handler-base-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-handler-ws-" });
+      const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir);
+
+      // Seed checklist item with pinned verifyCmd and delegated contexts for coder & reviewer
+      const seededScope = yield* Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(orchestratorThreadId);
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            {
+              id: "item-verify-gate",
+              text: "Verify protocol gate",
+              status: "in_progress",
+              owner: "Coder",
+              files: ["apps/server/src/demo.ts"],
+              verifyCmd: "vp test run apps/server/src/demo.test.ts",
+            },
+          ],
+        });
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make("task-reviewer-1"),
+          childThreadId: reviewerThreadId,
+          checklistItemId: "item-verify-gate",
+          ownerRole: "review",
+          baseSha: null,
+        });
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make("task-coder-1"),
+          childThreadId: coderThreadId,
+          checklistItemId: "item-verify-gate",
+          ownerRole: "implementation",
+          baseSha: null,
+        });
+        return scope;
+      }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+
+      const seen: Array<{
+        readonly input: ReviewVerifyDiffInput;
+        readonly options: ReviewVerificationService.VerificationProtocolOptions | undefined;
+      }> = [];
+
+      const layer = Layer.mergeAll(
+        McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+        mockThreadManagement,
+        Layer.mock(ProjectService.ProjectService)({
+          getById: (id) =>
+            id === projectId
+              ? Effect.succeedSome({
+                  id: projectId,
+                  title: "Verify Project",
+                  workspaceRoot,
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: "2026-10-23T00:00:00.000Z",
+                  updatedAt: "2026-10-23T00:00:00.000Z",
+                  deletedAt: null,
+                })
+              : Effect.succeedNone,
+        }),
+        mockSettings,
+        configLayer,
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+          verifyDiff: (input, options) =>
+            Effect.sync(() => {
+              seen.push({ input, options });
+              return {
+                runId: input.runId,
+                cwd: input.cwd,
+                status: "failed" as const,
+                startedAt: "2026-11-22T00:00:00.000Z",
+                completedAt: "2026-11-22T00:00:01.000Z",
+                checks: [],
+                diagnostics: [],
+                truncated: false,
+              };
+            }),
+        }),
+      );
+
+      const runDiff = (callerId: ThreadId, verifyCmd?: string) =>
+        Effect.gen(function* () {
+          const built = yield* ReviewToolkit;
+          return yield* built
+            .handle("ec_verify_diff", {
+              checklistItemId: TrimmedNonEmptyString.make("item-verify-gate"),
+              ...(verifyCmd !== undefined
+                ? { verifyCmd: TrimmedNonEmptyString.make(verifyCmd) }
+                : {}),
+            })
+            .pipe(
+              Stream.unwrap,
+              Stream.run(Sink.last()),
+              Effect.flatMap(Effect.fromOption),
+              Effect.result,
+            );
+        }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(callerId)),
+        );
+
+      // Reviewer cannot override verifyCmd to an arbitrary command
+      const reviewerOverride = yield* runDiff(reviewerThreadId, "echo hijacked");
+      expect(Result.isFailure(reviewerOverride)).toBe(true);
+      if (Result.isFailure(reviewerOverride)) {
+        expect(reviewerOverride.failure).toMatchObject({ code: "capability_denied" });
+      }
+
+      // Coder cannot override a pinned item.verifyCmd either
+      const coderOverride = yield* runDiff(coderThreadId, "echo hijacked");
+      expect(Result.isFailure(coderOverride)).toBe(true);
+      if (Result.isFailure(coderOverride)) {
+        expect(coderOverride.failure).toMatchObject({ code: "capability_denied" });
+      }
+
+      // Reviewer CAN pass the exact pinned item.verifyCmd
+      const reviewerMatching = yield* runDiff(
+        reviewerThreadId,
+        "vp test run apps/server/src/demo.test.ts",
+      );
+      expect(Result.isSuccess(reviewerMatching)).toBe(true);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.options?.isIndependentReviewer).toBe(true);
+      expect(seen[0]?.options?.checklistItemId).toBe("item-verify-gate");
+
+      // Checklist retry count was never mutated
+      const checklistAfter = yield* readTeamChecklist(seededScope).pipe(
+        Effect.provide(NodeServices.layer),
+      );
+      const itemAfter = checklistAfter.items.find((entry) => entry.id === "item-verify-gate");
+      expect(itemAfter?.verificationRetryCount ?? 0).toBe(0);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

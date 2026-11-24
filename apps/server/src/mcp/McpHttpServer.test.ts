@@ -2237,6 +2237,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         tool("ec_verify_diff", "Verifies diff review coverage."),
         tool("ec_verify", "Runs scoped workspace verification."),
         tool("ec_thread_read"),
+        tool("ec_thread_search", "Searches threads."),
         conditionalTool("ec_build_hint", "Checks workspace build hints."),
         conditionalTool("component_workbench", "Renders an inline HTML workbench."),
         tool("delegate_task", "Delegates a task."),
@@ -2261,6 +2262,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
               ec_verify_diff: reads,
               ec_verify: reads,
               ec_thread_read: reads,
+              ec_thread_search: reads,
               ec_build_hint: reads,
               component_workbench: reads,
               delegate_task: reads,
@@ -2369,7 +2371,9 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       ].sort();
       const plannerDeferred = [...plannerCore, "tool_search"].sort();
       const reviewerCore = [
-        ...inspectorTools.filter((name) => name !== "ec_ws_map" && name !== "ec_ws_recent"),
+        ...inspectorTools.filter(
+          (name) => name !== "ec_scratchpad" && name !== "ec_ws_map" && name !== "ec_ws_recent",
+        ),
         "ec_build_hint",
         "ec_diff",
         "ec_verify",
@@ -2391,6 +2395,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "ec_build_hint",
         "ec_diff",
         "ec_thread_read",
+        "ec_thread_search",
         "ec_verify",
         "ec_verify_diff",
         "preview_open",
@@ -2427,6 +2432,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         const planner = yield* session("plannerToken", deferred);
         expect(yield* planner.listed).toEqual(deferred ? plannerDeferred : plannerCore);
         expect((yield* planner.call("ec_thread_read", {})).structuredContent).toEqual({});
+        expect((yield* planner.call("ec_thread_search", {})).structuredContent).toEqual({});
         expect((yield* planner.call("ec_diff", {})).structuredContent).toEqual({});
         expect(yield* planner.call("ec_verify", {})).toMatchObject({
           isError: true,
@@ -2460,7 +2466,15 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           isError: true,
           content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
         });
+        expect(yield* reviewer.call("ec_scratchpad", { action: "read" })).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+        });
         expect(yield* reviewer.call("ec_scratchpad", { action: "append" })).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+        });
+        expect(yield* reviewer.call("ec_thread_search", {})).toMatchObject({
           isError: true,
           content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
         });
@@ -2470,17 +2484,14 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
             McpToolAccess.isToolListedForDelegatedRole("reviewer", listedTool),
             `reviewer listed ${listedTool}`,
           ).toBe(true);
-          const args =
-            listedTool === "ec_checklist" || listedTool === "ec_scratchpad"
-              ? { action: "read" }
-              : {};
+          const args = listedTool === "ec_checklist" ? { action: "read" } : {};
           expect(
             (yield* reviewer.call(listedTool, args)).structuredContent,
             `reviewer tools/call ${listedTool}`,
           ).toEqual({});
         }
         if (deferred) {
-          yield* reviewer.call("tool_search", { query: "browser workbench" });
+          yield* reviewer.call("tool_search", { query: "browser workbench ec_thread_search" });
           expect(yield* reviewer.listed).toEqual(
             [...reviewerDeferred, "component_workbench"].sort(),
           );
@@ -2503,6 +2514,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         const coder = yield* session("coderToken", deferred);
         expect(yield* coder.listed).toEqual(deferred ? coderDeferred : coderCore);
         expect((yield* coder.call("ec_thread_read", {})).structuredContent).toEqual({});
+        expect((yield* coder.call("ec_thread_search", {})).structuredContent).toEqual({});
         expect((yield* coder.call("schedule_task", {})).structuredContent).toEqual({});
         if (deferred) {
           yield* coder.call("tool_search", { query: "browser workbench" });

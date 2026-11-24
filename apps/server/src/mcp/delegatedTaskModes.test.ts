@@ -529,11 +529,15 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     "`ec_checklist`",
     '`ec_scratchpad` (`action: "append"`)',
     "`ec_build_hint`",
+    "`ec_ws_map`",
+    "`ec_ws_symbols`",
     "`ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend])",
     "`ec_ws_read` (<=6 slices/call, max_lines<=200 (120 def, 600 batch), { path, symbol, context_lines? }, force: true)",
   ]) {
     expect(planner).toContain(snippet);
   }
+  expect(planner).toContain("ec_ws_symbols");
+  expect(planner).toContain("exploratory dead-ends");
 
   for (const role of ["implementation", "coder"] as const) {
     const prompt = taskPrompt(
@@ -566,14 +570,15 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     expect(delegatedRoleFromPrompt(prompt)).toBe(role);
     expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
     for (const snippet of [
-      "`ec_diff` (paths, cursor: string), `ec_verify`/`ec_verify_diff`",
+      "`ec_diff` (paths, cursor: string), `ec_verify`, `ec_verify_diff`",
+      '`ec_checklist` ("read" only)',
       "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]",
       "`ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true",
-      '`ec_scratchpad` ("read" only)',
+      "zero chat/scratchpad context",
     ]) {
       expect(prompt).toContain(snippet);
     }
-    expect(prompt).not.toContain('`ec_scratchpad` ("read"/"append")');
+    expect(prompt).not.toContain("ec_scratchpad");
     expect(prompt).not.toContain("`ec_ws_replace`");
     expect(prompt).not.toContain("`eccode.ec_ws_replace`");
   }
@@ -590,6 +595,43 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
       expect(prompt.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)).toBe(true);
     }
   }
+});
+
+it("preserves leading role-header inference safety across updated Planner, Coder, and Reviewer default briefs", () => {
+  const plannerBrief = DEFAULT_AGENT_ROLES.find((role) => role.id === "planner")!.prompt!;
+  const coderBrief = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder")!.prompt!;
+  const reviewerBrief = DEFAULT_AGENT_ROLES.find((role) => role.id === "reviewer")!.prompt!;
+
+  expect(resolveSpecialistRoleId(undefined, plannerBrief)).toBeUndefined();
+  expect(isIndependentReviewerRole(undefined, plannerBrief)).toBe(false);
+  expect(resolveSpecialistRoleId(undefined, coderBrief)).toBeUndefined();
+  expect(isIndependentReviewerRole(undefined, coderBrief)).toBe(false);
+  expect(isReadOnlyDelegatedRole(undefined, coderBrief)).toBe(false);
+
+  expect(resolveSpecialistRoleId(undefined, reviewerBrief)).toBe("reviewer");
+  expect(isIndependentReviewerRole(undefined, reviewerBrief)).toBe(true);
+  expect(isReadOnlyDelegatedRole(undefined, reviewerBrief)).toBe(true);
+
+  const plannerPrompt = taskPrompt(
+    { role: "planner", task: "Spec the retry protocol." },
+    { roles: DEFAULT_AGENT_ROLES },
+  );
+  expect(isPlannerPrompt(plannerPrompt)).toBe(true);
+  expect(delegatedRoleFromPrompt(plannerPrompt)).toBe("planner");
+  expect(plannerPrompt).toContain("ec_ws_symbols");
+  expect(plannerPrompt).toContain("exploratory dead-ends");
+
+  const reviewerPrompt = taskPrompt(
+    { role: "review", task: "Audit the diff." },
+    { roles: DEFAULT_AGENT_ROLES },
+  );
+  expect(delegatedRoleFromPrompt(reviewerPrompt)).toBe("review");
+  expect(reviewerPrompt).toContain("zero chat/scratchpad context");
+  expect(reviewerPrompt).toContain(
+    "`ec_diff` (paths, cursor: string), `ec_verify`, `ec_verify_diff`",
+  );
+  expect(reviewerPrompt).toContain('`ec_checklist` ("read" only)');
+  expect(reviewerPrompt).not.toContain('`ec_scratchpad` ("read" only)');
 });
 
 describe("reconcilePreinjectedStandingPreamble", () => {
@@ -949,8 +991,9 @@ describe("delegatedRootContext adaptive filtering and reviewer independence", ()
               completedAt: "2026-11-24T00:00:00.000Z",
             });
 
-            // 2. Independent reviewer receives verified facts, objective criteria, and receipts,
-            //    never peer hypotheses, unverified handoffs, or unrelated-root entries.
+            // 2. Independent reviewer receives objective checklist criteria and receipts only,
+            //    with all scratchpad notes (including verified_fact, hypotheses, handoffs, and
+            //    unrelated-root entries) stripped for strict zero-chat-context isolation.
             const reviewerCtx = yield* loadPreinjectedRootContext(loader, {
               root: rootA,
               task: "Audit src/auth.ts token verification",
@@ -969,7 +1012,10 @@ describe("delegatedRootContext adaptive filtering and reviewer independence", ()
             });
             expect(reviewerCtx).toBeDefined();
             expect(reviewerCtx).toContain("<preinjected_team_state>");
-            expect(reviewerCtx).toContain("Auth middleware verifies Ed25519 signature");
+            expect(reviewerCtx).toContain(
+              "all scratchpad notes and peer prose omitted for independent review",
+            );
+            expect(reviewerCtx).not.toContain("Auth middleware verifies Ed25519 signature");
             expect(reviewerCtx).toContain("verifyCmd=vp test run src/auth.test.ts");
             expect(reviewerCtx).toContain("acceptanceCriteria=Reject expired signatures with 401");
             expect(reviewerCtx).toContain("Verification Receipts:");

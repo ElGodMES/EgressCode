@@ -24,11 +24,18 @@ import * as Effect from "effect/Effect";
 
 import type { OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
+import {
+  delegatedRoleFromPrompt,
+  isIndependentReviewerRole,
+  isLeafInspectorPrompt,
+  resolveInteractionMode,
+  resolveRuntimeMode,
+} from "./delegatedTaskModes.ts";
 import { fencingLinkOrigin } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 const delegatedTaskPrefix = "thread:delegated-task:";
+const MAX_VERIFICATION_LINEAGE_DEPTH = 8;
 
 const suggestedThreadId = (threadId: ThreadId) => {
   if (!threadId.startsWith(delegatedTaskPrefix)) return ThreadId.make(`mcp:${threadId}`);
@@ -221,6 +228,91 @@ export const assertFullAccess = (context: Caller, message: string) =>
   context.limits.runtimeMode === "full-access" && context.limits.interactionMode === "default"
     ? Effect.void
     : Effect.fail(new OrchestratorMcpFailure({ code: "capability_denied", message }));
+
+/**
+ * Allows live full-access/default callers and live delegated independentReviewer threads
+ * to run scoped verification tools while denying Leaf Inspectors and non-reviewer read-only threads.
+ */
+export const assertVerificationAccess = Effect.fn("mcp.assertVerificationAccess")(function* (
+  context: Caller,
+  message: string,
+) {
+  yield* assertLiveCaller(context);
+  const hasFullAccess =
+    context.limits.runtimeMode === "full-access" && context.limits.interactionMode === "default";
+  let isIndependentReviewer = false;
+
+  if (context.scope.thread !== undefined && context.caller !== undefined) {
+    let current:
+      | Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage" | "delegatedFrom">
+      | undefined = context.caller;
+    for (
+      let depth = 0;
+      depth < MAX_VERIFICATION_LINEAGE_DEPTH && current !== undefined;
+      depth += 1
+    ) {
+      if (current.delegatedFrom != null) {
+        const { messages } = yield* context.threads
+          .getThreadRecords(current.id, ["messages"], { messageRoles: ["user"] })
+          .pipe(
+            Effect.orElseSucceed(() => ({
+              messages: [] as ReadonlyArray<{ readonly text: string }>,
+            })),
+          );
+        const openingPrompt = messages[0]?.text;
+        const delegatedRole = delegatedRoleFromPrompt(openingPrompt);
+        if (
+          delegatedRole === "inspector" ||
+          (openingPrompt !== undefined && isLeafInspectorPrompt(openingPrompt))
+        ) {
+          return yield* new OrchestratorMcpFailure({ code: "capability_denied", message });
+        }
+        if (isIndependentReviewerRole(delegatedRole, openingPrompt, current.title)) {
+          isIndependentReviewer = true;
+        }
+        break;
+      }
+      const currentId: ThreadId = current.id;
+      const parentId: ThreadId | null =
+        current.lineage?.relationshipToParent === "subagent"
+          ? (current.lineage.parentThreadId ?? null)
+          : null;
+      if (parentId === null) break;
+      const parentRecord:
+        | {
+            readonly thread: Pick<
+              OrchestrationV2ThreadShell,
+              "id" | "title" | "lineage" | "delegatedFrom"
+            >;
+            readonly subagents: ReadonlyArray<{
+              readonly childThreadId: ThreadId | null;
+              readonly prompt: string;
+            }>;
+          }
+        | undefined = yield* context.threads
+        .getThreadRecords(parentId, ["subagents"], { subagentChildThreadIds: [currentId] })
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (parentRecord === undefined) break;
+      const matchedTask = parentRecord.subagents.find((task) => task.childThreadId === currentId);
+      if (matchedTask !== undefined) {
+        const delegatedRole = delegatedRoleFromPrompt(matchedTask.prompt);
+        if (delegatedRole === "inspector" || isLeafInspectorPrompt(matchedTask.prompt)) {
+          return yield* new OrchestratorMcpFailure({ code: "capability_denied", message });
+        }
+        if (isIndependentReviewerRole(delegatedRole, matchedTask.prompt, current.title)) {
+          isIndependentReviewer = true;
+        }
+      }
+      current = parentRecord.thread;
+    }
+  }
+
+  if (!hasFullAccess && !isIndependentReviewer) {
+    return yield* new OrchestratorMcpFailure({ code: "capability_denied", message });
+  }
+
+  return { isIndependentReviewer, hasFullAccess };
+});
 
 export const resolveProjectId = (context: Caller, projectId: ProjectId | undefined) =>
   projectId !== undefined

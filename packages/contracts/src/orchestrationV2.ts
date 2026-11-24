@@ -61,6 +61,7 @@ import {
   ChecklistItemStatus,
   ExecutionModeTransition,
   ExecutionTelemetrySnapshot,
+  LessonDistillationStatus,
   ScratchpadEntryMetadata,
   VerificationEvidence,
 } from "./adaptiveExecution.ts";
@@ -4126,6 +4127,13 @@ export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
   verificationEvidence: Schema.optional(
     Schema.Array(VerificationEvidence).check(Schema.isMaxLength(50)),
   ),
+  verificationRetryCount: Schema.optional(NonNegativeInt),
+  consecutiveSameRootErrorCount: Schema.optional(NonNegativeInt),
+  lastRootErrorSignature: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
+  circuitBreakerTripped: Schema.optional(Schema.Boolean),
+  circuitBreakerSummary: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(2_048))),
+  lessonDistillationStatus: Schema.optional(LessonDistillationStatus),
+  distilledLessonId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
 });
 export type OrchestrationV2ThreadScratchpadItem = typeof OrchestrationV2ThreadScratchpadItem.Type;
 

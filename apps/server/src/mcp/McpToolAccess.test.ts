@@ -1,3 +1,5 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -6,6 +8,8 @@ import {
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   type OrchestratorMcpTaskRole,
+  type OrchestratorMcpThreadReadResult,
+  ProjectId,
   ProviderInstanceId,
   ProviderInteractionMode,
   RuntimeMode,
@@ -20,14 +24,34 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 
+import * as ServerConfig from "../config.ts";
 import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
-import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ReviewVerificationService from "../review/ReviewVerificationService.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
+import * as McpToolExposure from "./McpToolExposure.ts";
+import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
+import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import { taskPrompt } from "./delegatedTaskModes.ts";
+import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
+import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
+import * as ReviewHandlers from "./toolkits/review/handlers.ts";
+import { ReviewToolkit } from "./toolkits/review/tools.ts";
+import * as ScratchpadHandlers from "./toolkits/scratchpad/handlers.ts";
+import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
+import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
+import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 
 const supervisedThreadId = ThreadId.make("thread:supervised");
 const planThreadId = ThreadId.make("thread:plan");
@@ -393,6 +417,7 @@ it.each([
   ["planner", "ec_thread_read", true],
   ["planner", "ec_build_hint", true],
   ["planner", "ec_checklist", true],
+  ["planner", "ec_scratchpad", true],
   ["planner", "ec_diff", true],
   ["planner", "ec_verify", false],
   ["planner", "component_workbench", true],
@@ -407,10 +432,12 @@ it.each([
   ["reviewer", "ec_verify", true],
   ["reviewer", "ec_verify_diff", true],
   ["reviewer", "ec_build_hint", true],
-  ["reviewer", "ec_scratchpad", true],
+  ["planner", "ec_thread_search", true],
+  ["reviewer", "ec_scratchpad", false],
   ["reviewer", "ec_checklist", true],
   ["reviewer", "ec_lesson_add", true],
   ["reviewer", "ec_thread_read", true],
+  ["reviewer", "ec_thread_search", false],
   ["reviewer", "pull_request_read", true],
   ["reviewer", "ci_logs", true],
   ["reviewer", "list_issues", true],
@@ -534,6 +561,7 @@ const LinkedProbeToolkit = Toolkit.make(
   }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_lesson_add", probe),
   Tool.make("ec_thread_read", probe),
+  Tool.make("ec_thread_search", probe),
   Tool.make("pull_request_read", probe),
   Tool.make("ci_logs", probe),
   Tool.make("ec_preview_list", probe),
@@ -582,6 +610,7 @@ const linkedProbeServer = McpHttpServer.toolkitRegistration(
     ec_verify: McpToolAccess.actsAsCaller(ranHere),
     ec_lesson_add: McpToolAccess.reads(ranHere),
     ec_thread_read: McpToolAccess.reads(ranHere),
+    ec_thread_search: McpToolAccess.reads(ranHere),
     pull_request_read: McpToolAccess.reads(ranHere),
     ci_logs: McpToolAccess.reads(ranHere),
     ec_preview_list: McpToolAccess.reads(ranHere),
@@ -641,6 +670,7 @@ it.effect.each([
   ["ec_ws_replace", plannerThreadId, { environmentId: box }, "capability_denied"],
   ["ec_scratchpad", inspectorThreadId, { action: "read" }, "here"],
   ["ec_scratchpad", inspectorThreadId, { action: "append" }, "capability_denied"],
+  ["ec_scratchpad", plannerThreadId, { action: "read" }, "here"],
   ["ec_scratchpad", plannerThreadId, { action: "append" }, "here"],
   ["ec_scratchpad", plannerThreadId, { action: "write" }, "capability_denied"],
   ["ec_scratchpad", plannerThreadId, { action: "clear" }, "capability_denied"],
@@ -726,7 +756,7 @@ it.effect.each([
   ["ec_build_hint", reviewerThreadId, { action: "reserve" }, "capability_denied"],
   ["ec_build_hint", reviewerThreadId, { action: "release" }, "capability_denied"],
   ["ec_scratchpad", reviewerThreadId, {}, "capability_denied"],
-  ["ec_scratchpad", reviewerThreadId, { action: "read" }, "here"],
+  ["ec_scratchpad", reviewerThreadId, { action: "read" }, "capability_denied"],
   ["ec_scratchpad", reviewerThreadId, { action: "append" }, "capability_denied"],
   ["ec_scratchpad", reviewerThreadId, { action: "write" }, "capability_denied"],
   ["ec_scratchpad", reviewerThreadId, { action: "clear" }, "capability_denied"],
@@ -760,6 +790,8 @@ it.effect.each([
     "capability_denied",
   ],
   ["delegate_task", reviewerThreadId, { role: "inspector" }, "capability_denied"],
+  ["ec_thread_search", reviewerThreadId, {}, "capability_denied"],
+  ["ec_thread_search", plannerThreadId, {}, "here"],
   ["preview_open", reviewerThreadId, {}, "capability_denied"],
   ["schedule_task", reviewerThreadId, {}, "capability_denied"],
   ["task_status", reviewerThreadId, { taskId: inspectorTaskId }, "capability_denied"],
@@ -890,4 +922,325 @@ it.effect("refuses to build a thread-bound tool that outside clients would be of
       "reads_as_caller acts as its calling thread",
     );
   }),
+);
+
+it.effect(
+  "enforces independentReviewer protocol tools/list and tools/call parity across real handlers",
+  () =>
+    Effect.gen(function* () {
+      const protocolProjectId = ProjectId.make("project-protocol-parity");
+      const securityReviewerThreadId = ThreadId.make("thread:delegated-security-reviewer");
+      const protocolShell = (threadId: ThreadId) =>
+        threadId === securityReviewerThreadId
+          ? {
+              ...liveThreadShell(threadId),
+              projectId: protocolProjectId,
+              lineage: {
+                rootThreadId: fullAccessThreadId,
+                parentThreadId: fullAccessThreadId,
+                relationshipToParent: "subagent" as const,
+              },
+            }
+          : {
+              ...probeShell(threadId),
+              projectId: protocolProjectId,
+            };
+      const protocolTasks: ReadonlyArray<{
+        readonly threadId: ThreadId;
+        readonly id?: NodeId;
+        readonly childThreadId?: ThreadId;
+        readonly prompt: string;
+      }> = [
+        ...probeTasks.map(({ threadId: owner, childThreadId, id, role }) => ({
+          threadId: owner,
+          ...(id !== undefined ? { id } : {}),
+          ...(childThreadId !== undefined ? { childThreadId } : {}),
+          prompt: taskPrompt({ role, task: "Audit the diff." }),
+        })),
+        {
+          threadId: fullAccessThreadId,
+          childThreadId: securityReviewerThreadId,
+          prompt: "Team Security-Reviewer. Audit the diff for security flaws.",
+        },
+      ];
+      const protocolThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: (threadId) => Effect.succeed(protocolShell(threadId)),
+        getThreadRecords: (threadId, _fields, filter) =>
+          Effect.succeed({
+            ...idleThreadProjection(protocolShell(threadId)),
+            subagents: protocolTasks.flatMap(({ threadId: owner, childThreadId, id, prompt }) =>
+              owner === threadId &&
+              ((childThreadId !== undefined &&
+                filter?.subagentChildThreadIds?.includes(childThreadId)) ||
+                (id !== undefined && filter?.subagentIds?.includes(id)))
+                ? [
+                    {
+                      id,
+                      threadId: owner,
+                      childThreadId,
+                      origin: "app_owned",
+                      prompt,
+                      title: null,
+                    } as OrchestrationV2Subagent,
+                  ]
+                : [],
+            ),
+          }),
+        getProjectThreadRecords: (input) =>
+          Effect.succeed({
+            ...idleThreadProjection(protocolShell(input.threadId)),
+            subagents: protocolTasks.flatMap(({ threadId: owner, childThreadId, id, prompt }) =>
+              owner === input.threadId
+                ? [
+                    {
+                      id,
+                      threadId: owner,
+                      childThreadId,
+                      origin: "app_owned",
+                      prompt,
+                      title: null,
+                    } as OrchestrationV2Subagent,
+                  ]
+                : [],
+            ),
+          }),
+      });
+      const protocolServices = Layer.mergeAll(
+        protocolThreads,
+        ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-tool-access-parity-" }),
+        ServerSettings.ServerSettingsService.layerTest({}),
+        Layer.mock(ProjectService.ProjectService)({
+          getById: (id) =>
+            id === protocolProjectId
+              ? Effect.succeedSome({
+                  id: protocolProjectId,
+                  title: "Protocol Parity Project",
+                  workspaceRoot: process.cwd(),
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: "2026-11-24T00:00:00.000Z",
+                  updatedAt: "2026-11-24T00:00:00.000Z",
+                  deletedAt: null,
+                })
+              : Effect.succeedNone,
+        }),
+        Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+          verify: () =>
+            Effect.succeed({
+              passed: true,
+              exitCode: 0,
+              durationMs: 1,
+              command: "vp check",
+              counts: { total: 1, passed: 1, failed: 0, skipped: 0, errors: 0, warnings: 0 },
+              failures: [],
+              truncated: false,
+            }),
+          verifyDiff: (input) =>
+            Effect.succeed({
+              runId: input.runId,
+              cwd: input.cwd,
+              status: "passed" as const,
+              startedAt: "2026-11-24T00:00:00.000Z",
+              completedAt: "2026-11-24T00:00:01.000Z",
+              checks: [],
+              diagnostics: [],
+              truncated: false,
+            }),
+        }),
+        Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+          readThread: (_scope, input) =>
+            Effect.succeed({
+              thread: {
+                threadId: input.threadId,
+                projectId: protocolProjectId,
+                title: "Reviewer self thread",
+                createdBy: "agent" as const,
+                creationSource: "mcp" as const,
+                status: "running" as const,
+                latestRunId: null,
+                activeRunId: null,
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5.4",
+                runtimeMode: "full-access" as const,
+                interactionMode: "default" as const,
+                linkedPullRequest: null,
+                titleRegeneration: null,
+                branch: null,
+                worktreePath: null,
+                parentThreadId: fullAccessThreadId,
+                relationshipToParent: "subagent" as const,
+                runCount: 0,
+                itemCount: 0,
+                pendingRequestCount: 0,
+                archived: false,
+                settled: false,
+                settledAt: null,
+                snoozed: false,
+                snoozedUntil: null,
+                createdAt: "2026-11-24T00:00:00.000Z",
+                updatedAt: "2026-11-24T00:00:00.000Z",
+              },
+              recentRuns: [],
+              items: [],
+              nextPosition: null,
+              hasMore: false,
+            } satisfies OrchestratorMcpThreadReadResult),
+        }),
+        Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+        Layer.mock(ThreadSearch.ThreadSearch)({
+          searchThreads: () => Effect.succeed({ matches: [] }),
+        }),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        Layer.mock(PeerForwarding.PeerForwarding)({}),
+        Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+        Layer.mock(PeerLinks.PeerLinks)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+      ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+      const protocolServerLayer = Layer.mergeAll(
+        McpHttpServer.toolkitRegistration(ScratchpadToolkit, ScratchpadHandlers.layer),
+        McpHttpServer.toolkitRegistration(OrchestratorToolkit, OrchestratorHandlers.layer),
+        McpHttpServer.toolkitRegistration(ReviewToolkit, ReviewHandlers.layer),
+        McpHttpServer.toolkitRegistration(ThreadToolkit, ThreadHandlers.layer),
+      ).pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(protocolServices),
+      );
+
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const allTools = server.tools.map(({ tool }) => tool);
+        const exposure = McpToolExposure.make(
+          () => allTools.map(({ name, description }) => ({ name, description: description ?? "" })),
+          () => Effect.void,
+        );
+
+        const eagerListed = (role: "inspector" | "planner" | "reviewer" | "coder") =>
+          new Set(
+            allTools
+              .filter(
+                (tool) =>
+                  McpToolAccess.isToolListedForDelegatedRole(role, tool.name) &&
+                  McpToolAccess.isToolEagerlyListedForDelegatedRole(role, tool.name),
+              )
+              .map((tool) => tool.name),
+          );
+        const deferredListed = (
+          sessionId: string,
+          role: "inspector" | "planner" | "reviewer" | "coder",
+        ) =>
+          new Set(
+            allTools
+              .filter(
+                (tool) =>
+                  McpToolAccess.isToolListedForDelegatedRole(role, tool.name) &&
+                  exposure.isListed(sessionId, tool.name, role),
+              )
+              .map((tool) => tool.name),
+          );
+
+        const reviewerEager = eagerListed("reviewer");
+        expect(reviewerEager.has("ec_scratchpad")).toBe(false);
+        expect(reviewerEager.has("ec_thread_search")).toBe(false);
+        expect(reviewerEager.has("ec_verify")).toBe(true);
+        expect(reviewerEager.has("ec_verify_diff")).toBe(true);
+        expect(reviewerEager.has("ec_checklist")).toBe(true);
+
+        const reviewerDeferredBeforeSearch = deferredListed("s-reviewer-protocol", "reviewer");
+        expect(reviewerDeferredBeforeSearch.has("ec_scratchpad")).toBe(false);
+        expect(reviewerDeferredBeforeSearch.has("ec_thread_search")).toBe(false);
+        expect(reviewerDeferredBeforeSearch.has("ec_verify")).toBe(true);
+        expect(reviewerDeferredBeforeSearch.has("ec_verify_diff")).toBe(true);
+        yield* exposure.search(
+          "s-reviewer-protocol",
+          "ec_scratchpad ec_thread_read ec_thread_search",
+        );
+        const reviewerDeferredAfterSearch = deferredListed("s-reviewer-protocol", "reviewer");
+        expect(reviewerDeferredAfterSearch.has("ec_scratchpad")).toBe(false);
+        expect(reviewerDeferredAfterSearch.has("ec_thread_search")).toBe(false);
+        expect(reviewerDeferredAfterSearch.has("ec_thread_read")).toBe(true);
+
+        const callRaw = (name: string, threadId: ThreadId, args: Record<string, unknown>) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(
+                McpInvocationContext.McpInvocationContext,
+                threadCaller(threadId),
+              ),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            );
+
+        const textOf = (res: McpSchema.CallToolResult) =>
+          res.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+
+        // tools/call denies ec_scratchpad (both read and append) for independentReviewer.
+        const reviewerScratchpadRead = yield* callRaw("ec_scratchpad", reviewerThreadId, {
+          action: "read",
+        });
+        expect(reviewerScratchpadRead.isError).toBe(true);
+        expect(textOf(reviewerScratchpadRead)).toContain(
+          "The delegated reviewer role cannot access ec_scratchpad",
+        );
+
+        const reviewerScratchpadAppend = yield* callRaw("ec_scratchpad", reviewerThreadId, {
+          action: "append",
+          note: "should fail",
+        });
+        expect(reviewerScratchpadAppend.isError).toBe(true);
+        expect(textOf(reviewerScratchpadAppend)).toContain("ec_scratchpad");
+
+        // tools/call denies ec_thread_search for reviewer (McpToolAccess) and specialist independentReviewer (handler).
+        const reviewerThreadSearch = yield* callRaw("ec_thread_search", reviewerThreadId, {
+          query: "coder secret",
+        });
+        expect(reviewerThreadSearch.isError).toBe(true);
+        expect(textOf(reviewerThreadSearch)).toContain("capability_denied");
+        expect(textOf(reviewerThreadSearch)).toContain("ec_thread_search");
+        expect(textOf(reviewerThreadSearch)).toContain("ec_checklist");
+
+        const specialistReviewerThreadSearch = yield* callRaw(
+          "ec_thread_search",
+          securityReviewerThreadId,
+          { query: "coder secret" },
+        );
+        expect(specialistReviewerThreadSearch.isError).toBe(true);
+        expect(textOf(specialistReviewerThreadSearch)).toContain("capability_denied");
+        expect(textOf(specialistReviewerThreadSearch)).toContain("ec_thread_search");
+        expect(textOf(specialistReviewerThreadSearch)).toContain("ec_checklist");
+
+        const coderThreadSearch = yield* callRaw("ec_thread_search", coderThreadId, {
+          query: "coder secret",
+        });
+        expect(coderThreadSearch.isError).not.toBe(true);
+
+        // tools/call denies sibling/Coder ec_thread_read while allowing self-thread read.
+        const reviewerSiblingThreadRead = yield* callRaw("ec_thread_read", reviewerThreadId, {
+          threadId: coderThreadId,
+        });
+        expect(reviewerSiblingThreadRead.isError).toBe(true);
+        expect(textOf(reviewerSiblingThreadRead)).toContain("ec_thread_read");
+
+        const reviewerSelfThreadRead = yield* callRaw("ec_thread_read", reviewerThreadId, {
+          threadId: reviewerThreadId,
+        });
+        expect(reviewerSelfThreadRead.isError).not.toBe(true);
+
+        // tools/call permits ec_verify and ec_verify_diff for independentReviewer.
+        const reviewerVerify = yield* callRaw("ec_verify", reviewerThreadId, { mode: "lint" });
+        expect(reviewerVerify.isError).not.toBe(true);
+
+        const reviewerVerifyDiff = yield* callRaw("ec_verify_diff", reviewerThreadId, {});
+        expect(reviewerVerifyDiff.isError).not.toBe(true);
+
+        // Cross-role parity: Planner and Inspector keep ec_scratchpad read access and omit ec_verify.
+        expect(eagerListed("planner").has("ec_scratchpad")).toBe(true);
+        expect(eagerListed("planner").has("ec_verify")).toBe(false);
+        expect(eagerListed("inspector").has("ec_scratchpad")).toBe(true);
+        expect(eagerListed("inspector").has("ec_verify")).toBe(false);
+        expect(eagerListed("coder").has("ec_scratchpad")).toBe(true);
+        expect(eagerListed("coder").has("ec_verify")).toBe(true);
+        expect(eagerListed("coder").has("ec_verify_diff")).toBe(true);
+      }).pipe(Effect.provide(protocolServerLayer));
+    }),
 );

@@ -3,9 +3,7 @@ import {
   type CompletionReceiptSummary,
   OrchestratorMcpDelegateTaskInput,
   type OrchestrationV2Run,
-  type OrchestrationV2ScratchpadEntry,
   type OrchestrationV2ThreadScratchpadItem,
-  type ScratchpadEntryKind,
   type UsageSaverSettings,
 } from "@egresscode/contracts";
 import { resolveAdaptiveContextByteBudget } from "@egresscode/provider-core/adaptiveRouter";
@@ -1616,13 +1614,6 @@ export interface DelegatedRootContextLoader {
   ) => Effect.Effect<string | undefined, never, FileSystem.FileSystem | Path.Path>;
 }
 
-const REVIEWER_ALLOWED_SCRATCHPAD_KINDS: ReadonlySet<ScratchpadEntryKind> = new Set([
-  "verified_fact",
-  "constraint",
-  "decision",
-  "file_ref",
-]);
-
 const TASK_FILE_PATH_RE =
   /(?:^|[\s`"'([])((?:[a-zA-Z0-9._-]+\/)+[a-zA-Z0-9._-]+\.[a-zA-Z0-9]{1,12})\b/g;
 
@@ -1684,34 +1675,6 @@ const readTeamAdaptiveDecision = Effect.fn("DelegatedRootContext.readTeamAdaptiv
   },
 );
 
-function filterReviewerScratchpadEntries(
-  entries: ReadonlyArray<OrchestrationV2ScratchpadEntry>,
-  maxBytes: number,
-): string {
-  const allowed = entries.filter(
-    (entry) =>
-      entry.metadata !== undefined && REVIEWER_ALLOWED_SCRATCHPAD_KINDS.has(entry.metadata.kind),
-  );
-  if (allowed.length === 0 || maxBytes <= 0) return "";
-  const lines: Array<string> = [];
-  let remaining = maxBytes;
-  for (const entry of allowed) {
-    const text = entry.text.trim();
-    if (text.length === 0) continue;
-    const sep = lines.length > 0 ? 2 : 0;
-    const bytes = utf8ByteLength(text);
-    if (bytes + sep > remaining) {
-      if (lines.length === 0) {
-        lines.push(truncateUtf8OnLineBoundary(text, remaining, "[...truncated]").text);
-      }
-      break;
-    }
-    lines.push(text);
-    remaining -= bytes + sep;
-  }
-  return lines.join("\n\n");
-}
-
 function formatChecklistItemLine(
   item: OrchestrationV2ThreadScratchpadItem,
   independentReviewer: boolean,
@@ -1719,7 +1682,7 @@ function formatChecklistItemLine(
   const ownerPart = !independentReviewer && item.owner ? ` (${item.owner})` : "";
   const details: Array<string> = [];
   if (item.files !== undefined && item.files.length > 0) {
-    details.push(`files=[${item.files.slice(0, 8).join(", ")}]`);
+    details.push(`files=[${item.files.slice(0, independentReviewer ? 16 : 8).join(", ")}]`);
   }
   if (item.verifyCmd !== undefined && item.verifyCmd.trim().length > 0) {
     details.push(`verifyCmd=${item.verifyCmd.trim()}`);
@@ -1728,7 +1691,7 @@ function formatChecklistItemLine(
     details.push(`acceptanceCriteria=${item.acceptanceCriteria.trim()}`);
   }
   if (independentReviewer && item.baseSha !== undefined && item.baseSha.trim().length > 0) {
-    details.push(`baseSha=${item.baseSha.trim().slice(0, 12)}`);
+    details.push(`baseSha=${item.baseSha.trim()}`);
   }
   if (
     independentReviewer &&
@@ -1813,22 +1776,21 @@ export const loadPreinjectedRootContext = Effect.fn(
   const canonicalRoot =
     input.root !== undefined ? normalizeProjectPathForDispatch(input.root) : undefined;
   const taskFiles = extractTaskFilePaths(input.task, input.taskFiles);
-  const scratchpadQueryBudget = Math.max(
-    1_024,
-    independentReviewer ? Math.max(adaptiveBudgetBytes * 2, 4_096) : adaptiveBudgetBytes,
-  );
+  const scratchpadQueryBudget = Math.max(1_024, adaptiveBudgetBytes);
   const [checklist, scratchpad, receipts] = yield* Effect.all(
     [
       readTeamChecklist(teamScope),
-      queryScratchpadRelevant(teamScope, {
-        root: canonicalRoot,
-        files: taskFiles.length > 0 ? taskFiles : undefined,
-        query: input.task.trim().slice(0, 500) || undefined,
-        limit: independentReviewer ? 30 : 10,
-        maxBytes: scratchpadQueryBudget,
-        includeStale: false,
-        excludeHypotheses: independentReviewer,
-      }),
+      independentReviewer
+        ? Effect.succeed({ exists: false, notes: "" })
+        : queryScratchpadRelevant(teamScope, {
+            root: canonicalRoot,
+            files: taskFiles.length > 0 ? taskFiles : undefined,
+            query: input.task.trim().slice(0, 500) || undefined,
+            limit: 10,
+            maxBytes: scratchpadQueryBudget,
+            includeStale: false,
+            excludeHypotheses: false,
+          }),
       independentReviewer
         ? listTeamCompletionReceipts(teamScope).pipe(Effect.catchCause(() => Effect.succeed([])))
         : Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
@@ -1856,9 +1818,8 @@ export const loadPreinjectedRootContext = Effect.fn(
 
   const sectionBudget = Math.max(1_024, adaptiveBudgetBytes);
   const items = checklist.items.map((item) => formatChecklistItemLine(item, independentReviewer));
-  const scratchpadNotes = independentReviewer
-    ? filterReviewerScratchpadEntries(scratchpad.entries, sectionBudget)
-    : scratchpad.notes;
+  // Strict zero-chat-context isolation: never inject any ec_scratchpad entries into independent reviewers.
+  const scratchpadNotes = independentReviewer ? "" : scratchpad.notes;
   const receiptsSection = independentReviewer
     ? formatVerificationReceiptsSection(receipts, Math.min(2_048, sectionBudget))
     : "";
@@ -1881,7 +1842,7 @@ export const loadPreinjectedRootContext = Effect.fn(
     workspace === undefined ? "" : PREINJECTED_ROOT_CONTEXT_GUIDANCE,
     workspace,
     independentReviewer
-      ? "Objective team evidence is included below (peer hypotheses and unverified conclusions omitted for independent review). Verify diffs and commands directly via ec_diff and ec_verify."
+      ? "Objective team evidence is included below (all scratchpad notes and peer prose omitted for independent review). Verify diffs and commands directly via ec_diff and ec_verify."
       : "Team state is included below. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries.",
     state,
   ]

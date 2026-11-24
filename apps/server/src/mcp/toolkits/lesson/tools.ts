@@ -4,6 +4,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
+import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
@@ -16,6 +17,7 @@ const dependencies = [
   ThreadManagementService.ThreadManagementService,
   ProjectService.ProjectService,
   ServerSettings.ServerSettingsService,
+  ServerConfig.ServerConfig,
   FileSystem.FileSystem,
   Path.Path,
   VcsProcess.VcsProcess,
@@ -239,12 +241,14 @@ export const LessonToolkit = Toolkit.make(
     parameters: Schema.Struct({
       text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
       root: WorkspaceRoot,
+      checklistItemId: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
       ...LessonTagsSchema.fields,
     }),
     success: Schema.Struct({
       root: Schema.String,
       lesson: LessonSchema,
       deduplicated: Schema.Boolean,
+      checklistItemId: Schema.optional(Schema.String),
     }),
     failure: OrchestratorMcpFailure,
     dependencies,

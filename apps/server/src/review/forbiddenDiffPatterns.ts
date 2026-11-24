@@ -1,0 +1,699 @@
+type ForbiddenDiffRule =
+  | "// TODO"
+  | "/* TODO"
+  | "eslint-disable"
+  | "oxlint-disable"
+  | "@ts-ignore"
+  | "@ts-expect-error"
+  | "unimplemented!("
+  | "todo!("
+  | ".skip("
+  | ".todo("
+  | "#[allow("
+  | "out_of_scope_file";
+
+export interface ForbiddenDiffViolation {
+  readonly file: string;
+  readonly line?: number;
+  readonly rule: ForbiddenDiffRule;
+  readonly message: string;
+}
+
+interface ScanForbiddenDiffInput {
+  readonly diffText: string;
+  readonly changedFiles?: ReadonlyArray<string>;
+  readonly allowedFiles?: ReadonlyArray<string>;
+  readonly root?: string;
+  readonly acceptanceCriteria?: string;
+  readonly checklistItemId?: string;
+}
+
+interface CommentSpan {
+  readonly kind: "line" | "block";
+  readonly text: string;
+}
+
+interface SplitLineResult {
+  readonly codeText: string;
+  readonly comments: ReadonlyArray<CommentSpan>;
+  readonly nextInBlockComment: boolean;
+}
+
+interface PatternSpec {
+  readonly rule: Exclude<ForbiddenDiffRule, "out_of_scope_file">;
+  readonly regex: RegExp;
+  readonly description: string;
+}
+
+const COMMENT_PATTERNS: ReadonlyArray<PatternSpec> = [
+  {
+    rule: "// TODO",
+    regex: /\/\/\s*TODO\b/i,
+    description: "Unauthorized '// TODO' marker added in diff.",
+  },
+  {
+    rule: "/* TODO",
+    regex: /(?:^|\/\*\*?|\*)\s*TODO\b/im,
+    description: "Unauthorized '/* TODO' marker added in diff.",
+  },
+  {
+    rule: "eslint-disable",
+    regex: /\beslint-disable(?:-next-line|-line)?\b/i,
+    description: "Unauthorized 'eslint-disable' suppression added in diff.",
+  },
+  {
+    rule: "oxlint-disable",
+    regex: /\boxlint-disable(?:-next-line|-line)?\b/i,
+    description: "Unauthorized 'oxlint-disable' suppression added in diff.",
+  },
+  {
+    rule: "@ts-ignore",
+    regex: /@ts-ignore\b/,
+    description: "Unauthorized '@ts-ignore' suppression added in diff.",
+  },
+  {
+    rule: "@ts-expect-error",
+    regex: /@ts-expect-error\b/,
+    description: "Unauthorized '@ts-expect-error' suppression added in diff.",
+  },
+];
+
+const CODE_PATTERNS: ReadonlyArray<PatternSpec> = [
+  {
+    rule: "unimplemented!(",
+    regex: /\bunimplemented!\s*\(/,
+    description: "Unauthorized 'unimplemented!(' stub macro added in diff.",
+  },
+  {
+    rule: "todo!(",
+    regex: /\btodo!\s*\(/,
+    description: "Unauthorized 'todo!(' stub macro added in diff.",
+  },
+  {
+    rule: ".skip(",
+    regex: /\.skip\s*\(/,
+    description: "Unauthorized '.skip(' test skip marker added in diff.",
+  },
+  {
+    rule: ".todo(",
+    regex: /\.todo\s*\(/,
+    description: "Unauthorized '.todo(' test placeholder added in diff.",
+  },
+  {
+    rule: "#[allow(",
+    regex: /#!?\[\s*allow\s*\(/,
+    description: "Unauthorized '#[allow(' lint suppression attribute added in diff.",
+  },
+];
+
+const REGEX_PRECEDING_TOKENS = new Set([
+  "",
+  "(",
+  "[",
+  "{",
+  ",",
+  ";",
+  ":",
+  "=",
+  "!",
+  "?",
+  "&",
+  "|",
+  "^",
+  "~",
+  "+",
+  "-",
+  "*",
+  "%",
+  "<",
+  ">",
+  "return",
+  "case",
+  "throw",
+  "in",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "await",
+  "yield",
+  "new",
+  "else",
+  "do",
+]);
+
+const HUNK_HEADER_RE = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/;
+const RUST_CHAR_LITERAL_RE = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}|.)|[^'\\])'/;
+const RUST_RAW_STRING_OPEN_RE = /^(?:b)?r(#*)"/;
+const IDENT_CHAR_RE = /[A-Za-z0-9_$]/;
+
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, "\\")
+      .replace(/\\t/g, "\t")
+      .replace(/\\n/g, "\n");
+  }
+  return trimmed;
+}
+
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:\//;
+
+function normalizeScopePath(raw: string, root?: string | undefined): string {
+  let normalized = unquoteGitPath(raw).replace(/\\/g, "/").trim();
+  if (normalized.length === 0) return "";
+  if (root !== undefined && root.trim().length > 0) {
+    const normalizedRoot = unquoteGitPath(root).replace(/\\/g, "/").trim().replace(/\/+$/, "");
+    if (normalizedRoot.length > 0) {
+      const isWinRoot = WINDOWS_DRIVE_PREFIX_RE.test(normalizedRoot);
+      const cmpPath = isWinRoot ? normalized.toLowerCase() : normalized;
+      const cmpRoot = isWinRoot ? normalizedRoot.toLowerCase() : normalizedRoot;
+      if (cmpPath === cmpRoot) {
+        return ".";
+      }
+      if (cmpPath.startsWith(`${cmpRoot}/`)) {
+        normalized = normalized.slice(normalizedRoot.length + 1);
+      } else if (normalized.startsWith("/") || WINDOWS_DRIVE_PREFIX_RE.test(normalized)) {
+        return normalized.replace(/\/+$/, "");
+      }
+    }
+  }
+  while (normalized.startsWith("./")) {
+    normalized = normalized.slice(2);
+  }
+  if (root === undefined || root.trim().length === 0) {
+    while (normalized.startsWith("/")) {
+      normalized = normalized.slice(1);
+    }
+  }
+  while (normalized.length > 1 && normalized.endsWith("/")) {
+    normalized = normalized.slice(0, -1);
+  }
+  return normalized;
+}
+
+function normalizeRelativePosixPath(raw: string): string {
+  return normalizeScopePath(raw);
+}
+
+function parseGitHeaderPath(rawPath: string): string | null {
+  const cleaned = unquoteGitPath(rawPath);
+  if (cleaned === "/dev/null" || cleaned.length === 0) return null;
+  const withoutPrefix =
+    cleaned.startsWith("a/") || cleaned.startsWith("b/") ? cleaned.slice(2) : cleaned;
+  const normalized = normalizeRelativePosixPath(withoutPrefix);
+  return normalized.length > 0 ? normalized : null;
+}
+
+function isRustFile(filePath: string): boolean {
+  return filePath.toLowerCase().endsWith(".rs");
+}
+
+const ACCEPTANCE_CLAUSE_SPLIT_RE = /[\r\n;]+|\.(?=\s|$)|\b(?:but|except|however)\b/i;
+const NEGATION_WORD_RE =
+  /\b(?:no|zero|without|forbid|forbids|forbidding|forbidden|unauthorized|never|not|reject|rejects|rejected|rejecting|disallow|disallows|disallowed|disallowing|prohibit|prohibits|prohibited|prohibiting)\b/i;
+const POSITIVE_AUTH_RE =
+  /\b(?:authoriz(?:e|ed|es|ing)|allow(?:ed|ing|s)?|permit(?:ted|ting|s)?)\b/i;
+const TRAILING_NEGATION_RE =
+  /^[^,.;(]*?(?:\b(?:not\s+(?:allowed|permitted|authorized|used|left)|is\s+not|are\s+not|must\s+not|should\s+not|cannot\s+be|can\s+not\s+be)\b|\b(?:forbidden|disallowed|prohibited|rejected|unauthorized)\b)/i;
+
+function isRuleAllowlisted(
+  rule: ForbiddenDiffRule,
+  acceptanceCriteria: string | undefined,
+): boolean {
+  if (acceptanceCriteria === undefined || acceptanceCriteria.trim().length === 0) return false;
+  if (rule === "out_of_scope_file") return false;
+  const target = rule.toLowerCase();
+  const clauses = acceptanceCriteria.split(ACCEPTANCE_CLAUSE_SPLIT_RE);
+  for (const rawClause of clauses) {
+    const clause = rawClause.trim();
+    if (clause.length === 0) continue;
+    const lowerClause = clause.toLowerCase();
+    let searchFrom = 0;
+    while (searchFrom < lowerClause.length) {
+      const pos = lowerClause.indexOf(target, searchFrom);
+      if (pos < 0) break;
+      searchFrom = pos + target.length;
+      const before = clause.slice(0, pos);
+      const after = clause.slice(pos + target.length);
+      if (TRAILING_NEGATION_RE.test(after)) continue;
+      if (!NEGATION_WORD_RE.test(before)) {
+        return true;
+      }
+      const subSegments = before.split(/[,(]/);
+      const latestSubSegment = subSegments[subSegments.length - 1] ?? "";
+      if (
+        subSegments.length > 1 &&
+        !NEGATION_WORD_RE.test(latestSubSegment) &&
+        POSITIVE_AUTH_RE.test(latestSubSegment)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function scanRegexLiteralEnd(line: string, slashIndex: number): number {
+  let inCharClass = false;
+  let index = slashIndex + 1;
+  if (index >= line.length) return -1;
+  while (index < line.length) {
+    const ch = line[index]!;
+    if (ch === "\\") {
+      index += 2;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      index += 1;
+      continue;
+    }
+    if (ch === "]") {
+      inCharClass = false;
+      index += 1;
+      continue;
+    }
+    if (ch === "/" && !inCharClass) {
+      let end = index + 1;
+      while (end < line.length && /[a-z]/i.test(line[end]!)) {
+        end += 1;
+      }
+      return end;
+    }
+    index += 1;
+  }
+  return -1;
+}
+
+function scanTemplateSegment(
+  line: string,
+  startIndex: number,
+  templateBraceStack: Array<number>,
+): number {
+  let index = startIndex;
+  while (index < line.length) {
+    const ch = line[index]!;
+    if (ch === "\\") {
+      index += 2;
+      continue;
+    }
+    if (ch === "`") {
+      return index + 1;
+    }
+    if (ch === "$" && line[index + 1] === "{") {
+      templateBraceStack.push(0);
+      return index + 2;
+    }
+    index += 1;
+  }
+  return line.length;
+}
+
+function splitLineCodeAndComments(
+  line: string,
+  startInBlockComment: boolean,
+  rustMode: boolean,
+): SplitLineResult {
+  let inBlockComment = startInBlockComment;
+  const codeChars: Array<string> = [];
+  const comments: Array<CommentSpan> = [];
+  const templateBraceStack: Array<number> = [];
+  let lastSignificantToken = "";
+  let index = 0;
+
+  while (index < line.length) {
+    if (inBlockComment) {
+      const closeIndex = line.indexOf("*/", index);
+      if (closeIndex >= 0) {
+        comments.push({ kind: "block", text: line.slice(index, closeIndex + 2) });
+        codeChars.push(" ");
+        index = closeIndex + 2;
+        inBlockComment = false;
+      } else {
+        comments.push({ kind: "block", text: line.slice(index) });
+        break;
+      }
+      continue;
+    }
+
+    const ch = line[index]!;
+    const next = line[index + 1];
+
+    if (ch === "/" && next === "/") {
+      comments.push({ kind: "line", text: line.slice(index) });
+      break;
+    }
+
+    if (ch === "/" && next === "*") {
+      const closeIndex = line.indexOf("*/", index + 2);
+      if (closeIndex >= 0) {
+        comments.push({ kind: "block", text: line.slice(index, closeIndex + 2) });
+        codeChars.push(" ");
+        index = closeIndex + 2;
+      } else {
+        comments.push({ kind: "block", text: line.slice(index) });
+        inBlockComment = true;
+        break;
+      }
+      continue;
+    }
+
+    if (rustMode && (ch === "r" || ch === "b")) {
+      const prevChar = index > 0 ? line[index - 1]! : "";
+      if (!IDENT_CHAR_RE.test(prevChar)) {
+        const rawMatch = RUST_RAW_STRING_OPEN_RE.exec(line.slice(index));
+        if (rawMatch !== null) {
+          const closingDelim = `"${rawMatch[1]!}`;
+          const closePos = line.indexOf(closingDelim, index + rawMatch[0].length);
+          index = closePos >= 0 ? closePos + closingDelim.length : line.length;
+          codeChars.push(" ");
+          lastSignificantToken = "literal";
+          continue;
+        }
+      }
+    }
+
+    if (ch === '"') {
+      index += 1;
+      while (index < line.length) {
+        if (line[index] === "\\") {
+          index += 2;
+          continue;
+        }
+        if (line[index] === '"') {
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+      codeChars.push(" ");
+      lastSignificantToken = "literal";
+      continue;
+    }
+
+    if (ch === "'") {
+      if (rustMode) {
+        const charMatch = RUST_CHAR_LITERAL_RE.exec(line.slice(index));
+        if (charMatch !== null) {
+          index += charMatch[0].length;
+          codeChars.push(" ");
+          lastSignificantToken = "literal";
+          continue;
+        }
+        codeChars.push(ch);
+        lastSignificantToken = ch;
+        index += 1;
+        continue;
+      }
+      index += 1;
+      while (index < line.length) {
+        if (line[index] === "\\") {
+          index += 2;
+          continue;
+        }
+        if (line[index] === "'") {
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+      codeChars.push(" ");
+      lastSignificantToken = "literal";
+      continue;
+    }
+
+    if (!rustMode && ch === "`") {
+      const beforeDepth = templateBraceStack.length;
+      index = scanTemplateSegment(line, index + 1, templateBraceStack);
+      codeChars.push(" ");
+      lastSignificantToken = templateBraceStack.length > beforeDepth ? "{" : "literal";
+      continue;
+    }
+
+    if (!rustMode && templateBraceStack.length > 0 && ch === "{") {
+      templateBraceStack[templateBraceStack.length - 1] =
+        templateBraceStack[templateBraceStack.length - 1]! + 1;
+      codeChars.push(ch);
+      lastSignificantToken = "{";
+      index += 1;
+      continue;
+    }
+
+    if (!rustMode && templateBraceStack.length > 0 && ch === "}") {
+      const depth = templateBraceStack[templateBraceStack.length - 1]!;
+      if (depth === 0) {
+        templateBraceStack.pop();
+        const beforeDepth = templateBraceStack.length;
+        index = scanTemplateSegment(line, index + 1, templateBraceStack);
+        codeChars.push(" ");
+        lastSignificantToken = templateBraceStack.length > beforeDepth ? "{" : "literal";
+        continue;
+      }
+      templateBraceStack[templateBraceStack.length - 1] = depth - 1;
+      codeChars.push(ch);
+      lastSignificantToken = "}";
+      index += 1;
+      continue;
+    }
+
+    if (!rustMode && ch === "/" && REGEX_PRECEDING_TOKENS.has(lastSignificantToken)) {
+      const regexEnd = scanRegexLiteralEnd(line, index);
+      if (regexEnd > index) {
+        index = regexEnd;
+        codeChars.push(" ");
+        lastSignificantToken = "literal";
+        continue;
+      }
+    }
+
+    if (IDENT_CHAR_RE.test(ch)) {
+      let end = index + 1;
+      while (end < line.length && IDENT_CHAR_RE.test(line[end]!)) {
+        end += 1;
+      }
+      const ident = line.slice(index, end);
+      codeChars.push(ident);
+      lastSignificantToken = ident;
+      index = end;
+      continue;
+    }
+
+    codeChars.push(ch);
+    if (!/\s/.test(ch)) {
+      lastSignificantToken = ch;
+    }
+    index += 1;
+  }
+
+  return {
+    codeText: codeChars.join(""),
+    comments,
+    nextInBlockComment: inBlockComment,
+  };
+}
+
+function isNormalizedFileInChecklistScope(
+  filePath: string,
+  allowedNormalized: ReadonlyArray<string>,
+): boolean {
+  if (filePath.length === 0) return false;
+  const isOutsideAbsolute = filePath.startsWith("/") || WINDOWS_DRIVE_PREFIX_RE.test(filePath);
+  for (const allowed of allowedNormalized) {
+    if (filePath === allowed) return true;
+    if (allowed === "." || allowed === "**" || allowed === "/**") {
+      if (!isOutsideAbsolute) return true;
+      continue;
+    }
+    if (allowed.endsWith("/**")) {
+      const prefix = allowed.slice(0, -3);
+      if (prefix.length === 0) {
+        if (!isOutsideAbsolute) return true;
+      } else if (filePath === prefix || filePath.startsWith(`${prefix}/`)) {
+        return true;
+      }
+      continue;
+    }
+    if (filePath.startsWith(`${allowed}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isChangedFileInChecklistScope(
+  changedFile: string,
+  allowedFiles: ReadonlyArray<string>,
+  root?: string,
+): boolean {
+  const allowedNormalized = allowedFiles
+    .map((entry) => normalizeScopePath(entry, root))
+    .filter((entry) => entry.length > 0);
+  if (allowedNormalized.length === 0) return true;
+  const normalizedChanged = normalizeScopePath(changedFile, root);
+  return isNormalizedFileInChecklistScope(normalizedChanged, allowedNormalized);
+}
+
+export function findOutOfScopeChangedFiles(
+  changedFiles: ReadonlyArray<string>,
+  allowedFiles: ReadonlyArray<string>,
+  root?: string,
+): ReadonlyArray<string> {
+  const allowedNormalized = allowedFiles
+    .map((entry) => normalizeScopePath(entry, root))
+    .filter((entry) => entry.length > 0);
+  if (allowedNormalized.length === 0) return [];
+  const normalizedChanged = new Set<string>();
+  for (const file of changedFiles) {
+    const normalized = normalizeScopePath(file, root);
+    if (normalized.length > 0) normalizedChanged.add(normalized);
+  }
+  const outOfScope: Array<string> = [];
+  for (const filePath of [...normalizedChanged].sort()) {
+    if (!isNormalizedFileInChecklistScope(filePath, allowedNormalized)) {
+      outOfScope.push(filePath);
+    }
+  }
+  return outOfScope;
+}
+
+export function scanForbiddenDiffPatterns(
+  input: ScanForbiddenDiffInput,
+): ReadonlyArray<ForbiddenDiffViolation> {
+  const violations: Array<ForbiddenDiffViolation> = [];
+  const touchedFiles = new Set<string>();
+
+  let currentFile: string | null = null;
+  let newLineNumber = 0;
+  let inHunk = false;
+  let inBlockComment = false;
+
+  const lines = input.diffText.split(/\r?\n/);
+  for (const rawLine of lines) {
+    if (rawLine.startsWith("diff --git ")) {
+      inHunk = false;
+      inBlockComment = false;
+      currentFile = null;
+      continue;
+    }
+    if (!inHunk && rawLine.startsWith("rename from ")) {
+      const fromPath = parseGitHeaderPath(rawLine.slice("rename from ".length));
+      if (fromPath !== null) touchedFiles.add(fromPath);
+      continue;
+    }
+    if (!inHunk && rawLine.startsWith("rename to ")) {
+      const toPath = parseGitHeaderPath(rawLine.slice("rename to ".length));
+      if (toPath !== null) touchedFiles.add(toPath);
+      continue;
+    }
+    if (!inHunk && rawLine.startsWith("--- ")) {
+      const oldPath = parseGitHeaderPath(rawLine.slice(4));
+      if (oldPath !== null) touchedFiles.add(oldPath);
+      continue;
+    }
+    if (rawLine.startsWith("+++ ")) {
+      const nextPath = parseGitHeaderPath(rawLine.slice(4));
+      currentFile = nextPath;
+      if (nextPath !== null) touchedFiles.add(nextPath);
+      inHunk = false;
+      inBlockComment = false;
+      continue;
+    }
+    if (rawLine.startsWith("@@ ")) {
+      const match = HUNK_HEADER_RE.exec(rawLine);
+      if (match !== null) {
+        newLineNumber = Number.parseInt(match[1]!, 10);
+        inHunk = true;
+        inBlockComment = false;
+      }
+      continue;
+    }
+    if (!inHunk || currentFile === null) continue;
+
+    if (rawLine.startsWith("+")) {
+      const content = rawLine.slice(1);
+      const split = splitLineCodeAndComments(content, inBlockComment, isRustFile(currentFile));
+      inBlockComment = split.nextInBlockComment;
+
+      const matchedRulesOnLine = new Set<ForbiddenDiffRule>();
+      for (const span of split.comments) {
+        for (const pattern of COMMENT_PATTERNS) {
+          if (matchedRulesOnLine.has(pattern.rule)) continue;
+          if (pattern.rule === "// TODO" && span.kind !== "line") continue;
+          if (pattern.rule === "/* TODO" && span.kind !== "block") continue;
+          if (isRuleAllowlisted(pattern.rule, input.acceptanceCriteria)) continue;
+          if (pattern.regex.test(span.text)) {
+            matchedRulesOnLine.add(pattern.rule);
+            violations.push({
+              file: currentFile,
+              line: newLineNumber,
+              rule: pattern.rule,
+              message: `${pattern.description} Remove it or explicitly authorize "${pattern.rule}" in acceptanceCriteria.`,
+            });
+          }
+        }
+      }
+
+      for (const pattern of CODE_PATTERNS) {
+        if (matchedRulesOnLine.has(pattern.rule)) continue;
+        if (isRuleAllowlisted(pattern.rule, input.acceptanceCriteria)) continue;
+        if (pattern.regex.test(split.codeText)) {
+          matchedRulesOnLine.add(pattern.rule);
+          violations.push({
+            file: currentFile,
+            line: newLineNumber,
+            rule: pattern.rule,
+            message: `${pattern.description} Remove it or explicitly authorize "${pattern.rule}" in acceptanceCriteria.`,
+          });
+        }
+      }
+
+      newLineNumber += 1;
+      continue;
+    }
+
+    if (rawLine.startsWith(" ")) {
+      const split = splitLineCodeAndComments(
+        rawLine.slice(1),
+        inBlockComment,
+        isRustFile(currentFile),
+      );
+      inBlockComment = split.nextInBlockComment;
+      newLineNumber += 1;
+      continue;
+    }
+  }
+
+  if (input.changedFiles !== undefined) {
+    for (const changed of input.changedFiles) {
+      const normalized = normalizeScopePath(changed, input.root);
+      if (normalized.length > 0) touchedFiles.add(normalized);
+    }
+  }
+
+  const allowedNormalized = (input.allowedFiles ?? [])
+    .map((entry) => normalizeScopePath(entry, input.root))
+    .filter((entry) => entry.length > 0);
+  if (allowedNormalized.length > 0) {
+    const scopeLabel =
+      input.checklistItemId !== undefined
+        ? `checklist item "${input.checklistItemId}"`
+        : "checklist item";
+    for (const filePath of findOutOfScopeChangedFiles(
+      [...touchedFiles],
+      allowedNormalized,
+      input.root,
+    )) {
+      violations.push({
+        file: filePath,
+        rule: "out_of_scope_file",
+        message: `Modified file "${filePath}" is outside ${scopeLabel} allowed files scope (${allowedNormalized.join(", ")}).`,
+      });
+    }
+  }
+
+  return violations;
+}

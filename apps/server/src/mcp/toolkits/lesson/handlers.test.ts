@@ -32,9 +32,17 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 
+import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import {
+  mutateTeamChecklist,
+  readTeamChecklist,
+  recordChecklistVerificationAttempt,
+  recordTeamDelegatedTaskContext,
+  teamScratchpadScope,
+} from "../../../teamScratchpadStore.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -103,6 +111,7 @@ const makeLayer = (input: {
   readonly onGetThreadShell?: (id: ThreadId) => void;
   readonly subagents?: ReadonlyArray<OrchestrationV2Subagent>;
   readonly messages?: ReadonlyArray<OrchestrationV2ConversationMessage>;
+  readonly configLayer?: Layer.Layer<ServerConfig.ServerConfig>;
 }) => {
   const shells = input.shells ?? {
     [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
@@ -146,8 +155,14 @@ const makeLayer = (input: {
         : [],
   );
   const subagentRecords = input.subagents ?? defaultSubagents;
+  const configLayer =
+    input.configLayer ??
+    ServerConfig.layerTest(input.workspaceRoot, { prefix: "ec-lesson-state-" }).pipe(
+      Layer.provide(NodeServices.layer),
+    );
   const baseServices = Layer.mergeAll(
     NodeServices.layer,
+    configLayer,
     Layer.succeed(VcsProcess.VcsProcess, VcsProcess.VcsProcess.of({ run: notGit })),
     Layer.succeed(
       McpInvocationContext.McpInvocationContext,
@@ -1455,6 +1470,329 @@ it.effect(
           const agents = yield* fs.readFileString(path.join(realRoot, "AGENTS.md"));
           expect(agents).toContain(standingRule);
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_lesson_add advertises checklistItemId and validates 1-2 sentence rules for checklist-linked lessons",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_add).properties).toMatchObject({
+          checklistItemId: { type: "string", maxLength: 128 },
+        });
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-lesson-distill-sentences-",
+        });
+        const realRoot = yield* fs.realPath(workspaceRoot);
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(realRoot, { prefix: "ec-lesson-distill-state-" }),
+          ),
+        );
+        const scope = yield* teamScratchpadScope(parentThreadId).pipe(Effect.provide(configLayer));
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [{ id: "slice-1", text: "Distill retry constraint", status: "in_progress" }],
+        });
+
+        yield* pinClock;
+        yield* Effect.gen(function* () {
+          const tooLong = yield* callWithFailure("ec_lesson_add", {
+            checklistItemId: "slice-1",
+            text: "First check handlers.ts before editing. Second run vp test run. Third verify lint passes.",
+          });
+          expect(tooLong).toMatchObject({ code: "invalid_request" });
+          expect(yield* fs.exists(path.join(realRoot, ".agents", "lessons.md"))).toBe(false);
+
+          const blankId = yield* callWithFailure("ec_lesson_add", {
+            checklistItemId: "   ",
+            text: "Keep checklist ids non-empty when linking lessons.",
+          });
+          expect(blankId).toMatchObject({ code: "invalid_request" });
+
+          const missingId = yield* callWithFailure("ec_lesson_add", {
+            checklistItemId: "does-not-exist",
+            text: "Verify checklist item exists before writing lessons.",
+          });
+          expect(missingId).toMatchObject({ code: "invalid_request" });
+          expect(yield* fs.exists(path.join(realRoot, ".agents", "lessons.md"))).toBe(false);
+
+          const accepted = yield* call("ec_lesson_add", {
+            checklistItemId: "slice-1",
+            text: "Handle e.g. apps/server/src/handlers.ts and `a. b. c.` (i.e. v1.2.3 config) cleanly. Always run `vp test run` before settling.",
+          });
+          const lesson = accepted?.lesson as LessonEntry | undefined;
+          expect(accepted).toMatchObject({
+            root: realRoot,
+            deduplicated: false,
+            checklistItemId: "slice-1",
+          });
+          expect(lesson?.id).toMatch(/^[0-9a-f]{8}$/);
+
+          const checklist = yield* readTeamChecklist(scope);
+          expect(checklist.items[0]).toMatchObject({
+            id: "slice-1",
+            lessonDistillationStatus: "distilled",
+            distilledLessonId: lesson!.id,
+          });
+        }).pipe(
+          Effect.provide(
+            makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot, configLayer }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_lesson_add reuses exact and near-duplicate lesson IDs while linking distilledLessonId on the checklist item",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-lesson-distill-dedupe-",
+        });
+        const realRoot = yield* fs.realPath(workspaceRoot);
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(realRoot, { prefix: "ec-lesson-dedupe-state-" }),
+          ),
+        );
+        const scope = yield* teamScratchpadScope(parentThreadId).pipe(Effect.provide(configLayer));
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            { id: "slice-exact", text: "Exact duplicate distillation", status: "in_progress" },
+            { id: "slice-near", text: "Near duplicate distillation", status: "in_progress" },
+          ],
+        });
+
+        yield* pinClock;
+        yield* Effect.gen(function* () {
+          const initial = yield* call("ec_lesson_add", {
+            text: "Run scoped verification before settling `teamScratchpadStore.ts`.",
+          });
+          const initialLesson = initial?.lesson as LessonEntry | undefined;
+          expect(initialLesson).toBeDefined();
+          const originalId = initialLesson!.id;
+
+          const exactReuse = yield* call("ec_lesson_add", {
+            checklistItemId: "slice-exact",
+            text: "Run scoped verification before settling `teamScratchpadStore.ts`.",
+          });
+          expect(exactReuse).toMatchObject({
+            deduplicated: true,
+            checklistItemId: "slice-exact",
+            lesson: { id: originalId, occurrences: 2 },
+          });
+
+          const nearReuse = yield* call("ec_lesson_add", {
+            checklistItemId: "slice-near",
+            text: "run the scoped verification before settling `teamScratchpadStore.ts`",
+          });
+          expect(nearReuse).toMatchObject({
+            deduplicated: true,
+            checklistItemId: "slice-near",
+            lesson: { id: originalId, occurrences: 3 },
+          });
+
+          const checklist = yield* readTeamChecklist(scope);
+          expect(checklist.items.find((item) => item.id === "slice-exact")).toMatchObject({
+            lessonDistillationStatus: "distilled",
+            distilledLessonId: originalId,
+          });
+          expect(checklist.items.find((item) => item.id === "slice-near")).toMatchObject({
+            lessonDistillationStatus: "distilled",
+            distilledLessonId: originalId,
+          });
+        }).pipe(
+          Effect.provide(
+            makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot, configLayer }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_lesson_add falls back to active delegated checklistItemId and handles removed inferred items gracefully",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-lesson-distill-inferred-",
+        });
+        const realRoot = yield* fs.realPath(workspaceRoot);
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(realRoot, { prefix: "ec-lesson-inferred-state-" }),
+          ),
+        );
+        const scope = yield* teamScratchpadScope(parentThreadId).pipe(Effect.provide(configLayer));
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [{ id: "delegated-item", text: "Active delegated slice", status: "in_progress" }],
+        });
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make("node:delegated-task:lesson-1"),
+          childThreadId,
+          checklistItemId: "delegated-item",
+          ownerRole: "coder",
+          baseSha: null,
+          root: realRoot,
+        });
+
+        yield* pinClock;
+        yield* Effect.gen(function* () {
+          const rejected = yield* callWithFailure("ec_lesson_add", {
+            text: "First sentence. Second sentence. Third sentence.",
+          });
+          expect(rejected).toMatchObject({ code: "invalid_request" });
+
+          const linked = yield* call("ec_lesson_add", {
+            text: "Keep delegated `checklistItemId` fallback scoped to unsettled tasks. Record the resulting ID on the checklist item.",
+          });
+          const lesson = linked?.lesson as LessonEntry;
+          expect(linked).toMatchObject({
+            deduplicated: false,
+            checklistItemId: "delegated-item",
+          });
+
+          const checklist = yield* readTeamChecklist(scope);
+          expect(checklist.items[0]).toMatchObject({
+            id: "delegated-item",
+            lessonDistillationStatus: "distilled",
+            distilledLessonId: lesson.id,
+          });
+
+          // Remove the checklist item and confirm the inferred fallback degrades gracefully.
+          yield* mutateTeamChecklist(scope, {
+            action: "clear",
+            expectedRevision: checklist.revision,
+          });
+          const afterRemoval = yield* call("ec_lesson_add", {
+            text: "Removed inferred checklist items should not block recording lessons.",
+          });
+          expect(afterRemoval).toMatchObject({
+            root: realRoot,
+            deduplicated: false,
+          });
+          expect(afterRemoval).not.toHaveProperty("checklistItemId");
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: childThreadId,
+              subagent: true,
+              workspaceRoot: realRoot,
+              configLayer,
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_lesson_add unlocks enforceEvidenceGate completion after more than one verification retry",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-lesson-distill-unlock-",
+        });
+        const realRoot = yield* fs.realPath(workspaceRoot);
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(realRoot, { prefix: "ec-lesson-unlock-state-" }),
+          ),
+        );
+        const scope = yield* teamScratchpadScope(parentThreadId).pipe(Effect.provide(configLayer));
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [{ id: "retry-item", text: "Fix flaky schema decode", status: "in_progress" }],
+        });
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make("node:delegated-task:lesson-unlock"),
+          childThreadId,
+          checklistItemId: "retry-item",
+          ownerRole: "coder",
+          baseSha: null,
+          root: realRoot,
+        });
+
+        yield* recordChecklistVerificationAttempt(scope, {
+          id: "retry-item",
+          passed: false,
+          rootErrorSignature: "TS2322: type mismatch in handlers.ts",
+        });
+        yield* recordChecklistVerificationAttempt(scope, {
+          id: "retry-item",
+          passed: false,
+          rootErrorSignature: "TS2345: schema mismatch in tools.ts",
+        });
+        const passingEvidence = {
+          kind: "test" as const,
+          command: "vp test run apps/server/src/mcp/toolkits/lesson/handlers.test.ts",
+          passed: true,
+          summary: "All tests passed",
+          recordedAt: PINNED_ISO,
+        };
+        yield* recordChecklistVerificationAttempt(scope, {
+          id: "retry-item",
+          passed: true,
+          evidence: passingEvidence,
+        });
+
+        const blockedExit = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "update_item",
+            id: "retry-item",
+            status: "completed",
+            enforceEvidenceGate: true,
+          }),
+        );
+        expect(Exit.isFailure(blockedExit)).toBe(true);
+
+        yield* pinClock;
+        const added = yield* call("ec_lesson_add", {
+          text: "Always align Schema.Struct fields in `tools.ts` with handler return types. Run package typecheck after editing tool schemas.",
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: childThreadId,
+              subagent: true,
+              workspaceRoot: realRoot,
+              configLayer,
+            }),
+          ),
+        );
+        const lesson = added?.lesson as LessonEntry;
+        expect(added).toMatchObject({
+          checklistItemId: "retry-item",
+          deduplicated: false,
+        });
+
+        const completed = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "retry-item",
+          status: "completed",
+          enforceEvidenceGate: true,
+        });
+        expect(completed.items[0]).toMatchObject({
+          id: "retry-item",
+          status: "completed",
+          verificationRetryCount: 2,
+          lessonDistillationStatus: "distilled",
+          distilledLessonId: lesson.id,
+        });
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

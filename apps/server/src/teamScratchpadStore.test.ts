@@ -11,10 +11,12 @@ import {
   type Project,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -35,20 +37,26 @@ import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts
 import * as ProjectService from "./project/ProjectService.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import {
+  claimChecklistItemForDelegation,
   findOverlappingTeamReservations,
+  findTeamDelegatedTaskContextByChildThread,
   listTeamCompletionReceipts,
   listTeamReservations,
   mutateTeamChecklist,
   mutateTeamScratchpad,
+  normalizeRootErrorSignature,
   queryScratchpadRelevant,
   readTeamChecklist,
   readTeamScratchpad,
   readTeamScratchpadNotes,
   reassignChecklistItem,
   recordAdaptiveStateToScratchpadStore,
+  recordChecklistVerificationAttempt,
   recordTeamCompletionReceipt,
+  recordTeamDelegatedTaskContext,
   releaseTeamReservation,
   reserveTeamFiles,
+  settleTeamDelegatedTask,
   teamScratchpadScope,
 } from "./teamScratchpadStore.ts";
 
@@ -827,6 +835,515 @@ it.effect(
         }).pipe(Effect.provide(configLayer));
         expect(resBAfterExpiry.reservation.ownerThreadId).toBe(ownerB);
         expect(resBAfterExpiry.overlaps).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "truncates fenced and raw terminal/stack-trace scratchpad log blocks exceeding 49 lines while preserving concise markdown notes",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-store-logcap-" });
+        const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const marker = "[... raw log truncated at 49 lines (<50 line protocol cap) ...]";
+
+        const fencedLines = Array.from({ length: 65 }, (_, i) => `log line ${i + 1}`);
+        const fencedNote = `### Build Failure\n\`\`\`log\n${fencedLines.join("\n")}\n\`\`\`\nSummary after fence.`;
+        const appended = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Coder",
+          note: fencedNote,
+        }).pipe(Effect.provide(configLayer));
+
+        const readAfterFenced = yield* readTeamScratchpadNotes(scope, { maxBytes: 32_768 }).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(readAfterFenced.notes).toContain("log line 1");
+        expect(readAfterFenced.notes).toContain("log line 49");
+        expect(readAfterFenced.notes).not.toContain("log line 50");
+        expect(readAfterFenced.notes).toContain(marker);
+        expect(readAfterFenced.notes).toContain("Summary after fence.");
+
+        const stackLines = [
+          "Error: database connection refused",
+          ...Array.from(
+            { length: 60 },
+            (_, i) => `    at frame${i + 1} (apps/server/src/db.ts:${i + 1}:5)`,
+          ),
+        ];
+        const writtenStack = yield* mutateTeamScratchpad(scope, {
+          action: "write",
+          expectedRevision: appended.revision,
+          note: `## Diagnosis\nShort summary.\n\n${stackLines.join("\n")}\n\n## Next\n- Retry after fix`,
+        }).pipe(Effect.provide(configLayer));
+
+        const readAfterWrite = yield* readTeamScratchpadNotes(scope, { maxBytes: 32_768 }).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(readAfterWrite.notes).toContain("Error: database connection refused");
+        expect(readAfterWrite.notes).toContain("frame48");
+        expect(readAfterWrite.notes).not.toContain("frame49");
+        expect(readAfterWrite.notes).toContain(marker);
+        expect(readAfterWrite.notes).toContain("## Next\n- Retry after fix");
+
+        // Concise markdown notes under 50 lines remain untouched verbatim.
+        const concise = [
+          "## Architecture Notes",
+          ...Array.from({ length: 20 }, (_, i) => `- Decision ${i + 1}: keep it compact`),
+        ].join("\n");
+        yield* mutateTeamScratchpad(scope, {
+          action: "write",
+          expectedRevision: writtenStack.revision,
+          note: concise,
+        }).pipe(Effect.provide(configLayer));
+        const readConcise = yield* readTeamScratchpadNotes(scope, { maxBytes: 32_768 }).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(readConcise.notes).toBe(concise);
+        expect(readConcise.notes).not.toContain(marker);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "tracks verification retries, trips 3-strike identical-root-error circuit breaker with 3-line summary, and resets only on Planner spec revision",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-store-breaker-" });
+        const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+
+        const sigA1 = normalizeRootErrorSignature(
+          "2026-11-24T08:10:01.123Z FAIL apps/server/src/auth.ts:42:10 - error TS2322: Type 'string' is not assignable to 'number' (124ms) at 0x7ff0abcd",
+        );
+        const sigA2 = normalizeRootErrorSignature(
+          "2026-11-24T08:15:22.999Z FAIL apps/server/src/auth.ts:99:2 - error TS2322: Type 'string' is not assignable to 'number' (856ms) at 0x7ff01234",
+        );
+        const sigB = normalizeRootErrorSignature(
+          "apps/server/src/auth.ts(10,5): error TS2304: Cannot find name 'foo'",
+        );
+        expect(sigA1).toBe(sigA2);
+        expect(sigA1).not.toBe(sigB);
+        expect(sigA1.length).toBeLessThanOrEqual(256);
+        expect(normalizeRootErrorSignature("x".repeat(400)).length).toBeLessThanOrEqual(256);
+
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            {
+              id: "task-1",
+              text: "Implement auth handler",
+              status: "in_progress",
+              files: ["apps/server/src/auth.ts"],
+              verifyCmd: "vp test run apps/server/src/auth.test.ts",
+              acceptanceCriteria: "Auth handler passes tests",
+              baseSha: "0123456789abcdef0123456789abcdef01234567",
+            },
+          ],
+        }).pipe(Effect.provide(configLayer));
+
+        const fail1 = yield* recordChecklistVerificationAttempt(scope, {
+          id: "task-1",
+          passed: false,
+          rootErrorSignature:
+            "2026-11-24T08:10:01Z apps/server/src/auth.ts:12:4 - error TS2322: Type mismatch (50ms)",
+        }).pipe(Effect.provide(configLayer));
+        expect(fail1.circuitBreakerTripped).toBe(false);
+        expect(fail1.circuitBreakerJustTripped).toBe(false);
+        expect(fail1.item.verificationRetryCount).toBe(1);
+        expect(fail1.item.consecutiveSameRootErrorCount).toBe(1);
+        expect(fail1.item.lessonDistillationStatus).toBeUndefined();
+
+        const fail2 = yield* recordChecklistVerificationAttempt(scope, {
+          id: "task-1",
+          passed: false,
+          rootErrorSignature: "apps/server/src/auth.ts:30:1 - error TS2304: Missing symbol",
+        }).pipe(Effect.provide(configLayer));
+        expect(fail2.circuitBreakerTripped).toBe(false);
+        expect(fail2.item.verificationRetryCount).toBe(2);
+        expect(fail2.item.consecutiveSameRootErrorCount).toBe(1);
+        expect(fail2.item.lessonDistillationStatus).toBe("required");
+
+        const passMid = yield* recordChecklistVerificationAttempt(scope, {
+          id: "task-1",
+          passed: true,
+        }).pipe(Effect.provide(configLayer));
+        expect(passMid.item.consecutiveSameRootErrorCount).toBe(0);
+        expect(passMid.item.verificationRetryCount).toBe(2);
+        expect(passMid.item.lessonDistillationStatus).toBe("required");
+
+        const streak1 = yield* recordChecklistVerificationAttempt(scope, {
+          id: "task-1",
+          passed: false,
+          rootErrorSignature:
+            "2026-11-24T09:00:01Z apps/server/src/auth.ts:10:2 - error TS2322: Type mismatch (11ms) 0xdeadbeef",
+        }).pipe(Effect.provide(configLayer));
+        expect(streak1.circuitBreakerTripped).toBe(false);
+        expect(streak1.item.consecutiveSameRootErrorCount).toBe(1);
+
+        const streak2 = yield* recordChecklistVerificationAttempt(scope, {
+          id: "task-1",
+          passed: false,
+          rootErrorSignature:
+            "2026-11-24T09:01:02Z apps/server/src/auth.ts:22:9 - error TS2322: Type mismatch (22ms) 0xcafebabe",
+        }).pipe(Effect.provide(configLayer));
+        expect(streak2.circuitBreakerTripped).toBe(false);
+        expect(streak2.item.consecutiveSameRootErrorCount).toBe(2);
+
+        const streak3 = yield* recordChecklistVerificationAttempt(scope, {
+          id: "task-1",
+          passed: false,
+          rootErrorSignature:
+            "2026-11-24T09:02:03Z apps/server/src/auth.ts:55:1 - error TS2322: Type mismatch (33ms) 0xfeedface",
+        }).pipe(Effect.provide(configLayer));
+        expect(streak3.circuitBreakerTripped).toBe(true);
+        expect(streak3.circuitBreakerJustTripped).toBe(true);
+        expect(streak3.item.status).toBe("blocked");
+        expect(streak3.item.circuitBreakerTripped).toBe(true);
+        expect(streak3.item.consecutiveSameRootErrorCount).toBe(3);
+        const summaryLines = (streak3.item.circuitBreakerSummary ?? "").split("\n");
+        expect(summaryLines).toHaveLength(3);
+        expect(summaryLines[0]).toContain("3");
+        expect(summaryLines[0]).toContain("TS2322");
+        expect(summaryLines[1]).toContain("apps/server/src/auth.ts");
+        expect(summaryLines[1]).toContain("0123456789abcdef0123456789abcdef01234567");
+        expect(summaryLines[2]?.toLowerCase()).toContain("planner");
+
+        const blockedInProgress = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "update_item",
+            id: "task-1",
+            status: "in_progress",
+            text: "Implement auth handler",
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(blockedInProgress)).toBe(true);
+
+        const blockedCompleted = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "update_item",
+            id: "task-1",
+            status: "completed",
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(blockedCompleted)).toBe(true);
+
+        const blockedClaim = yield* Effect.exit(
+          claimChecklistItemForDelegation(scope, {
+            id: "task-1",
+            claimToken: "claim-1",
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(blockedClaim)).toBe(true);
+
+        const revised = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "task-1",
+          acceptanceCriteria: "Revised auth handler spec using branded UserId",
+          status: "in_progress",
+        }).pipe(Effect.provide(configLayer));
+        const revisedItem = revised.items.find((item) => item.id === "task-1");
+        expect(revisedItem?.circuitBreakerTripped).toBe(false);
+        expect(revisedItem?.consecutiveSameRootErrorCount).toBe(0);
+        expect(revisedItem?.circuitBreakerSummary).toBeUndefined();
+        expect(revisedItem?.status).toBe("in_progress");
+        expect(revisedItem?.verificationRetryCount).toBe(5);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "enforces retry lesson distillation gate on completion and guards settleTeamDelegatedTask against tripped or undistilled items",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-store-distill-" });
+        const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            {
+              id: "item-distill",
+              text: "Needs distillation after >1 retries",
+              status: "in_progress",
+            },
+            {
+              id: "item-waive",
+              text: "Waived non-constraint after >1 retries",
+              status: "in_progress",
+            },
+            { id: "item-tripped", text: "Tripped breaker item", status: "in_progress" },
+          ],
+        }).pipe(Effect.provide(configLayer));
+
+        const passingEvidence = [
+          {
+            kind: "test" as const,
+            passed: true,
+            summary: "Suite passed",
+            recordedAt: "2026-11-24T08:30:00.000Z",
+          },
+        ];
+
+        for (const id of ["item-distill", "item-waive"] as const) {
+          yield* recordChecklistVerificationAttempt(scope, {
+            id,
+            passed: false,
+            rootErrorSignature: "error 1",
+          }).pipe(Effect.provide(configLayer));
+          yield* recordChecklistVerificationAttempt(scope, {
+            id,
+            passed: false,
+            rootErrorSignature: "error 2",
+          }).pipe(Effect.provide(configLayer));
+        }
+
+        const blockedDistill = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "update_item",
+            id: "item-distill",
+            status: "completed",
+            enforceEvidenceGate: true,
+            verificationEvidence: passingEvidence,
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(blockedDistill)).toBe(true);
+
+        const blockedBlankWaiver = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "update_item",
+            id: "item-waive",
+            status: "completed",
+            enforceEvidenceGate: true,
+            verificationEvidence: passingEvidence,
+            lessonDistillationStatus: "waived_non_constraint",
+            reason: "   ",
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(blockedBlankWaiver)).toBe(true);
+
+        const waivedOk = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "item-waive",
+          status: "completed",
+          enforceEvidenceGate: true,
+          verificationEvidence: passingEvidence,
+          lessonDistillationStatus: "waived_non_constraint",
+          reason: "Transient CI network timeout, not a repository constraint.",
+        }).pipe(Effect.provide(configLayer));
+        expect(waivedOk.items.find((item) => item.id === "item-waive")?.status).toBe("completed");
+
+        const taskDistillId = NodeId.make("node:delegated-distill");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: taskDistillId,
+          childThreadId: ownerA,
+          checklistItemId: "item-distill",
+          ownerRole: "coder",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        const foundByChild = yield* findTeamDelegatedTaskContextByChildThread(scope, ownerA).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(foundByChild?.taskId).toBe(taskDistillId);
+
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: taskDistillId,
+          terminalRunId: RunId.make("run:distill-1"),
+          terminalStatus: "completed",
+        }).pipe(Effect.provide(configLayer));
+        const afterUnsettledDistill = yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(
+          afterUnsettledDistill.items.find((item) => item.id === "item-distill")?.status,
+        ).not.toBe("completed");
+
+        const distilledDone = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "item-distill",
+          status: "completed",
+          enforceEvidenceGate: true,
+          verificationEvidence: passingEvidence,
+          lessonDistillationStatus: "distilled",
+          distilledLessonId: "les-9a8b7c6d",
+        }).pipe(Effect.provide(configLayer));
+        const doneDistillItem = distilledDone.items.find((item) => item.id === "item-distill");
+        expect(doneDistillItem?.status).toBe("completed");
+        expect(doneDistillItem?.distilledLessonId).toBe("les-9a8b7c6d");
+        expect(doneDistillItem?.lessonDistillationStatus).toBe("distilled");
+
+        for (let i = 0; i < 3; i += 1) {
+          yield* recordChecklistVerificationAttempt(scope, {
+            id: "item-tripped",
+            passed: false,
+            rootErrorSignature: "same fatal root error",
+          }).pipe(Effect.provide(configLayer));
+        }
+        const taskTrippedId = NodeId.make("node:delegated-tripped");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: taskTrippedId,
+          childThreadId: ownerB,
+          checklistItemId: "item-tripped",
+          ownerRole: "coder",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: taskTrippedId,
+          terminalRunId: RunId.make("run:tripped-1"),
+          terminalStatus: "completed",
+        }).pipe(Effect.provide(configLayer));
+        const afterTrippedSettle = yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        );
+        const trippedItem = afterTrippedSettle.items.find((item) => item.id === "item-tripped");
+        expect(trippedItem?.status).toBe("blocked");
+        expect(trippedItem?.circuitBreakerTripped).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "rejects reasonless waived_non_constraint, prevents settleTeamDelegatedTask bypass, and supports two-step waiver completion",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-waiver-gate-" });
+        const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+        const teamThreadId = ThreadId.make("thread:team-waiver-gate");
+        const workerA = ThreadId.make("thread:worker-waiver-a");
+        const workerB = ThreadId.make("thread:worker-waiver-b");
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            { id: "item-bypass", text: "Attempt reasonless waiver bypass", status: "in_progress" },
+            { id: "item-two-step", text: "Legitimate two-step waiver", status: "in_progress" },
+          ],
+        }).pipe(Effect.provide(configLayer));
+
+        for (const id of ["item-bypass", "item-two-step"] as const) {
+          yield* recordChecklistVerificationAttempt(scope, {
+            id,
+            passed: false,
+            rootErrorSignature: "transient error 1",
+          }).pipe(Effect.provide(configLayer));
+          yield* recordChecklistVerificationAttempt(scope, {
+            id,
+            passed: false,
+            rootErrorSignature: "transient error 2",
+          }).pipe(Effect.provide(configLayer));
+        }
+
+        // (a) Reject setting lessonDistillationStatus='waived_non_constraint' without a non-empty reason
+        const reasonlessWaive = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "update_item",
+            id: "item-bypass",
+            lessonDistillationStatus: "waived_non_constraint",
+          }).pipe(Effect.provide(configLayer)),
+        );
+        expect(Exit.isFailure(reasonlessWaive)).toBe(true);
+        if (Exit.isFailure(reasonlessWaive)) {
+          const failure = Cause.squash(reasonlessWaive.cause) as { readonly code?: string };
+          expect(failure.code).toBe("invalid_request");
+        }
+
+        // Even if legacy/corrupt sidecar meta on disk has waived_non_constraint without waiverReason,
+        // settleTeamDelegatedTask must refuse to mark it completed.
+        const metaPath = path.join(scope.dir, "checklist-meta.json");
+        const metaJson = JSON.parse(yield* fs.readFileString(metaPath)) as {
+          version: number;
+          items: Record<string, Record<string, unknown>>;
+        };
+        metaJson.items["item-bypass"] = {
+          ...metaJson.items["item-bypass"],
+          lessonDistillationStatus: "waived_non_constraint",
+        };
+        delete metaJson.items["item-bypass"]!["lessonDistillationWaiverReason"];
+        yield* fs.writeFileString(metaPath, `${JSON.stringify(metaJson, null, 2)}\n`);
+
+        const taskBypassId = NodeId.make("node:delegated-waiver-bypass");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: taskBypassId,
+          childThreadId: workerA,
+          checklistItemId: "item-bypass",
+          ownerRole: "coder",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: taskBypassId,
+          terminalRunId: RunId.make("run:waiver-bypass-1"),
+          terminalStatus: "completed",
+        }).pipe(Effect.provide(configLayer));
+        const afterBypassSettle = yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer));
+        expect(afterBypassSettle.items.find((item) => item.id === "item-bypass")?.status).not.toBe(
+          "completed",
+        );
+
+        // (b) Legitimate two-step waiver: Step 1 waives with non-empty reason; Step 2 completes without repeating reason
+        const waivedStep1 = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "item-two-step",
+          lessonDistillationStatus: "waived_non_constraint",
+          reason: "Ephemeral CI registry timeout unrelated to repository constraints.",
+        }).pipe(Effect.provide(configLayer));
+        expect(
+          waivedStep1.items.find((item) => item.id === "item-two-step")?.lessonDistillationStatus,
+        ).toBe("waived_non_constraint");
+
+        const passingEvidence = [
+          {
+            kind: "test" as const,
+            passed: true,
+            summary: "Suite passed after retry",
+            recordedAt: "2026-11-24T09:00:00.000Z",
+          },
+        ];
+        const completedStep2 = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "item-two-step",
+          status: "completed",
+          enforceEvidenceGate: true,
+          verificationEvidence: passingEvidence,
+        }).pipe(Effect.provide(configLayer));
+        expect(completedStep2.items.find((item) => item.id === "item-two-step")?.status).toBe(
+          "completed",
+        );
+
+        // And settleTeamDelegatedTask succeeds when a valid persisted waiver reason is present
+        yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "item-two-step",
+          status: "in_progress",
+        }).pipe(Effect.provide(configLayer));
+        const taskValidWaiverId = NodeId.make("node:delegated-valid-waiver");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: taskValidWaiverId,
+          childThreadId: workerB,
+          checklistItemId: "item-two-step",
+          ownerRole: "coder",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: taskValidWaiverId,
+          terminalRunId: RunId.make("run:waiver-valid-1"),
+          terminalStatus: "completed",
+        }).pipe(Effect.provide(configLayer));
+        const afterValidSettle = yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer));
+        expect(afterValidSettle.items.find((item) => item.id === "item-two-step")?.status).toBe(
+          "completed",
+        );
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

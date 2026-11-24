@@ -738,6 +738,79 @@ describe("ServerSettings agentRoles across versions", () => {
     ).toBe(customDesigner);
   });
 
+  it("encodes 6-stage closed-loop protocol rules in Planner, Coder, and Reviewer defaults and migrates previous defaults", () => {
+    const planner = DEFAULT_AGENT_ROLES.find((role) => role.id === "planner");
+    const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
+    const reviewer = DEFAULT_AGENT_ROLES.find((role) => role.id === "reviewer");
+
+    expect(planner?.prompt?.startsWith("Team Planner (read-only).")).toBe(true);
+    expect(planner?.prompt).toContain("AGENTS.md");
+    expect(planner?.prompt).toContain("ec_ws_map");
+    expect(planner?.prompt).toContain("ec_ws_symbols");
+    expect(planner?.prompt).toContain("acceptanceCriteria");
+    expect(planner?.prompt).toContain("verifyCmd");
+    expect(planner?.prompt).toContain("exploratory dead-ends");
+    expect(planner?.prompt?.length).toBeLessThanOrEqual(2_000);
+
+    expect(coder?.prompt?.startsWith("Team Coder.")).toBe(true);
+    expect(coder?.prompt).toContain("<50-line scratchpad log cap");
+    expect(coder?.prompt).toContain("// TODO");
+    expect(coder?.prompt).toContain("unimplemented!()");
+    expect(coder?.prompt).toContain(".skip/.todo");
+    expect(coder?.prompt).toContain("#[allow(...)]");
+    expect(coder?.prompt).toContain("eslint-disable");
+    expect(coder?.prompt).toContain("oxlint-disable");
+    expect(coder?.prompt).toContain("@ts-ignore");
+    expect(coder?.prompt).toContain("@ts-expect-error");
+    expect(coder?.prompt).toContain("circuit breaker");
+    expect(coder?.prompt).toContain("1-2 sentence deduplicated ec_lesson_add");
+    expect(coder?.prompt?.length).toBeLessThanOrEqual(2_000);
+
+    expect(reviewer?.prompt?.startsWith("Team Reviewer (read-only).")).toBe(true);
+    expect(reviewer?.prompt).toContain("zero chat/scratchpad context");
+    expect(reviewer?.prompt).toContain("ec_thread_read");
+    expect(reviewer?.prompt).toContain("ec_checklist");
+    expect(reviewer?.prompt).toContain("ec_verify_diff");
+    expect(reviewer?.prompt).toContain("stubbed logic");
+    expect(reviewer?.prompt).toContain("hardcoded mocks");
+    expect(reviewer?.prompt).toContain("skipped assertions");
+    expect(reviewer?.prompt?.length).toBeLessThanOrEqual(2_000);
+
+    const priorDefaults = [
+      {
+        id: "planner",
+        label: "Planner",
+        prompt:
+          'Team Planner (read-only). Use <preinjected_workspace_context> and <handoff_context> directly; read ec_scratchpad only for missing headings. Never duplicate a completed survey or run broad ec_ws_search/ec_ws_read loops; delegate at most one bounded Inspector survey (role: "inspector", mode: "wait") when critical touchpoints are missing, and limit your own reads to <=4 targeted slices via ec_ws_read (<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap, { path, symbol, context_lines? }, force: true to re-read) or compact ec_ws_search (limit: 20, context_lines: 1, <=5, [kind name Lstart-Lend]). Produce the smallest decision-complete, file-disjoint plan in ec_checklist (owner, root, explicit files, dependsOn, verifyCmd, acceptanceCriteria) splitting edits into small parallel Coder slices (<=4-6 files). Append concise decisions/risks to ec_scratchpad only if recordToScratchpad is unset. Call ec_lesson_add only on recurring corrections; output plan only and never edit source files.',
+      },
+      {
+        id: "coder",
+        label: "Coder",
+        prompt:
+          'Team Coder. Trust <preinjected_workspace_context> and <handoff_context>; read ec_scratchpad only for missing context and never re-read AGENTS.md or ec_lesson_read unless you need lines past a truncation or a matching SKILL.md. When running in an isolated worktree (isolation: "worktree"), keep 100% of reads, edits, and verification strictly inside your worktree root; never mirror edits into the main checkout and never git commit/push unless explicitly instructed. Never call ec_checklist(action: "set"); track local subtasks internally. Use compact ec_ws_search (limit: 20, context_lines: 1, <=5, cursor as string, [kind name Lstart-Lend]), batched ec_ws_read (<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap, { path, symbol, context_lines? }, force: true to re-read), and ec_ws_replace over shell scripts or whole-file rewrites. Follow TDD for bug fixes (prove the regression test fails before applying the fix). Verify using eccode.ec_verify (scoped tests, package typecheck, lint) instead of unscoped repo-wide typechecks, and check ec_diff(statOnly: true) to confirm strict file-scope discipline. Call ec_build_hint before any build/release and ec_lesson_add only on recurring pitfalls. Return exact worktree path, changed file:line list, and verbatim ec_verify output; request at most one clarification round-trip through Orchestrator if requirements are ambiguous.',
+      },
+      {
+        id: "reviewer",
+        label: "Reviewer",
+        prompt:
+          "Team Reviewer (read-only). Trust <preinjected_workspace_context> and <handoff_context>; read ec_scratchpad only for headings not already provided. Independently audit the full diff via eccode.ec_diff (targeting the Coder's worktree root when isolated) and run eccode.ec_verify (scoped tests, package typechecks, lint, and AgentContextBudget.test.ts when MCP/prompts change). Never edit source files, commit, or push. Systematically check every diff across five axes: (1) functional correctness and edge cases, (2) concurrency/atomicity/crash-recovery races, (3) security boundaries (path confinement, command/delimiter injection, secret/env sanitization, approval boundaries), (4) cross-surface parity (contracts, server, web/desktop/mobile, i18n), and (5) strict scope/test soundness (proving tests exercise real behavior without mocks hiding bugs). Call ec_lesson_add only on recurring pitfalls. Return a concise PASS/FAIL verdict with severity-ranked file:line findings (trigger + impact + fix) and verbatim ec_verify output.",
+      },
+    ];
+
+    const migrated = normalizeAgentRoles(priorDefaults);
+    for (const previous of priorDefaults) {
+      expect(migrated.find((role) => role.id === previous.id)?.prompt).toBe(
+        DEFAULT_AGENT_ROLES.find((role) => role.id === previous.id)?.prompt,
+      );
+    }
+
+    const customReviewer = "Custom Reviewer brief that must remain untouched.";
+    expect(
+      normalizeAgentRoles([{ id: "reviewer", label: "Reviewer", prompt: customReviewer }])[0]
+        ?.prompt,
+    ).toBe(customReviewer);
+  });
+
   it("appends the Inspector role to a stored setting that has all five legacy builtins", () => {
     const legacyRoles = [
       {

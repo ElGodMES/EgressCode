@@ -9,6 +9,7 @@ import {
   type ExecutionModeTransition,
   type ExecutionModeTransitionDirection,
   type ExecutionTelemetrySnapshot,
+  type LessonDistillationStatus,
   type OrchestrationV2FileReservation,
   type OrchestrationV2FileReservationMode,
   type OrchestrationV2ThreadScratchpad,
@@ -77,6 +78,13 @@ export interface DerivedChecklistDagItem {
   readonly blockedReason: string | null;
   readonly failureReason: string | null;
   readonly verificationSummary: VerificationEvidenceSummary;
+  readonly verificationRetryCount: number;
+  readonly consecutiveSameRootErrorCount: number;
+  readonly lastRootErrorSignature: string | null;
+  readonly circuitBreakerTripped: boolean;
+  readonly circuitBreakerSummary: string | null;
+  readonly lessonDistillationStatus: LessonDistillationStatus;
+  readonly distilledLessonId: string | null;
 }
 
 export interface DerivedChecklistTreeNode {
@@ -250,8 +258,31 @@ export function deriveChecklistDagState(
       if (dependency.status === "completed") satisfiedIds.push(dependencyId);
       else blockingIds.push(dependencyId);
     }
-    const executionStatus: ChecklistDagExecutionStatus =
-      item.status === "completed"
+    const circuitBreakerTripped = item.circuitBreakerTripped === true;
+    const circuitBreakerSummary =
+      item.circuitBreakerSummary !== undefined && item.circuitBreakerSummary.trim().length > 0
+        ? item.circuitBreakerSummary
+        : null;
+    const verificationRetryCount = item.verificationRetryCount ?? 0;
+    const consecutiveSameRootErrorCount = item.consecutiveSameRootErrorCount ?? 0;
+    const lastRootErrorSignature =
+      item.lastRootErrorSignature !== undefined && item.lastRootErrorSignature.trim().length > 0
+        ? item.lastRootErrorSignature
+        : null;
+    const distilledLessonId =
+      item.distilledLessonId !== undefined && item.distilledLessonId.trim().length > 0
+        ? item.distilledLessonId
+        : null;
+    const lessonDistillationStatus: LessonDistillationStatus =
+      item.lessonDistillationStatus ??
+      (distilledLessonId !== null
+        ? "distilled"
+        : verificationRetryCount > 1
+          ? "required"
+          : "not_required");
+    const executionStatus: ChecklistDagExecutionStatus = circuitBreakerTripped
+      ? "blocked"
+      : item.status === "completed"
         ? "completed"
         : item.status === "failed"
           ? "failed"
@@ -262,8 +293,17 @@ export function deriveChecklistDagState(
               : blockingIds.length === 0
                 ? "ready"
                 : "blocked";
-    const readiness: ChecklistDagReadiness =
-      executionStatus === "failed" ? "blocked" : executionStatus;
+    const readiness: ChecklistDagReadiness = circuitBreakerTripped
+      ? "blocked"
+      : executionStatus === "failed"
+        ? "blocked"
+        : executionStatus;
+    const explicitBlockedReason =
+      item.blockedReason !== undefined && item.blockedReason.trim().length > 0
+        ? item.blockedReason
+        : null;
+    const blockedReason =
+      explicitBlockedReason ?? (circuitBreakerTripped ? circuitBreakerSummary : null);
     const receipt = receiptsByItemId.get(item.id) ?? null;
     const verificationSummary = summarizeVerificationEvidence(item.verificationEvidence, receipt);
     const validParentId =
@@ -281,9 +321,16 @@ export function deriveChecklistDagState(
       discoveredFromId: item.discoveredFromId ?? null,
       depth: computeParentDepth(item.id, itemsById),
       childIds: childrenByParentId.get(item.id) ?? [],
-      blockedReason: item.blockedReason ?? null,
+      blockedReason,
       failureReason: item.failureReason ?? null,
       verificationSummary,
+      verificationRetryCount,
+      consecutiveSameRootErrorCount,
+      lastRootErrorSignature,
+      circuitBreakerTripped,
+      circuitBreakerSummary,
+      lessonDistillationStatus,
+      distilledLessonId,
     };
   });
 

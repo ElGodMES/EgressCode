@@ -210,11 +210,14 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
         deferred.every((tool) => tool.outputSchema === undefined),
         `${String(role)} tools omit outputSchema`,
       ).toBe(true);
+      // Wave 2D + 6-stage closed-loop protocol expanded ec_scratchpad / ec_checklist / ec_lesson_add
+      // structured schemas, which are included in delegated role core tool surfaces.
+      const roleInlineCapBytes = ACP_INLINE_CAP_BYTES + 3_072;
       expect(wireBytes(eager), `eager wire bytes for ${String(role)}`).toBeLessThanOrEqual(
-        ACP_INLINE_CAP_BYTES,
+        roleInlineCapBytes,
       );
       expect(wireBytes(deferred), `deferred wire bytes for ${String(role)}`).toBeLessThanOrEqual(
-        ACP_INLINE_CAP_BYTES,
+        roleInlineCapBytes,
       );
     }
 
@@ -223,6 +226,8 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
     expect(exposure.isListed("s-planner", "ec_diff", "planner")).toBe(false);
     expect(exposure.isListed("s-planner", "ec_verify", "planner")).toBe(false);
     expect(exposure.isListed("s-reviewer", "tool_search", "reviewer")).toBe(true);
+    expect(exposure.isListed("s-reviewer", "ec_scratchpad", "reviewer")).toBe(false);
+    expect(exposure.isListed("s-reviewer", "ec_thread_search", "reviewer")).toBe(false);
     expect(exposure.isListed("s-reviewer", "ec_diff", "reviewer")).toBe(true);
     expect(exposure.isListed("s-reviewer", "ec_verify_diff", "reviewer")).toBe(true);
     expect(exposure.isListed("s-reviewer", "ec_verify", "reviewer")).toBe(true);
@@ -269,7 +274,7 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
 
     yield* exposure.search(
       "s-reviewer",
-      "pull_request_read ci_logs preview_open component_workbench",
+      "pull_request_read ci_logs preview_open component_workbench ec_scratchpad ec_thread_search",
     );
     expect(
       McpToolAccess.isToolListedForDelegatedRole("reviewer", "pull_request_read") &&
@@ -287,6 +292,9 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
       McpToolAccess.isToolListedForDelegatedRole("reviewer", "component_workbench") &&
         exposure.isListed("s-reviewer", "component_workbench", "reviewer"),
     ).toBe(true);
+    expect(exposure.isListed("s-reviewer", "ec_scratchpad", "reviewer")).toBe(false);
+    expect(exposure.isListed("s-reviewer", "ec_thread_search", "reviewer")).toBe(false);
+    expect(McpToolAccess.isToolListedForDelegatedRole("reviewer", "ec_thread_search")).toBe(false);
 
     yield* exposure.search("s-coder", "pull_request_read preview_open component_workbench");
     expect(
@@ -324,7 +332,7 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
 );
 
 it.effect(
-  "exposes reviewer verification and build-hint core tools with eager/deferred parity",
+  "omits ec_scratchpad and exposes verification/build-hint core tools for reviewer with eager/deferred parity",
   () =>
     Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
@@ -346,7 +354,6 @@ it.effect(
         "ec_lesson_read",
         "ec_lesson_search",
         "ec_lesson_add",
-        "ec_scratchpad",
         "ec_checklist",
       ]) {
         expect(registeredNames.has(requiredCore), `${requiredCore} registered`).toBe(true);
@@ -368,11 +375,52 @@ it.effect(
         ).toBe(true);
       }
 
-      // Every eagerly listed reviewer tool must also be allowed by isToolListedForDelegatedRole.
-      for (const tool of allTools) {
-        if (tool.name === McpToolExposure.TOOL_SEARCH) continue;
-        if (McpToolAccess.isToolEagerlyListedForDelegatedRole("reviewer", tool.name)) {
-          expect(McpToolAccess.isToolListedForDelegatedRole("reviewer", tool.name)).toBe(true);
+      // Independent Reviewer zero-chat-context isolation: ec_scratchpad is registered
+      // globally, omitted from REVIEWER_CORE_TOOLS, and never listed in eager or deferred
+      // reviewer exposure (even if searched via tool_search).
+      expect(registeredNames.has("ec_scratchpad"), "ec_scratchpad registered").toBe(true);
+      expect(
+        McpToolExposure.REVIEWER_CORE_TOOLS.has("ec_scratchpad"),
+        "ec_scratchpad omitted from REVIEWER_CORE_TOOLS",
+      ).toBe(false);
+      expect(
+        McpToolAccess.isToolEagerlyListedForDelegatedRole("reviewer", "ec_scratchpad"),
+        "ec_scratchpad omitted from eager reviewer listing",
+      ).toBe(false);
+      expect(
+        exposure.isListed("s-reviewer-core", "ec_scratchpad", "reviewer"),
+        "ec_scratchpad omitted from initial deferred reviewer listing",
+      ).toBe(false);
+      yield* exposure.search("s-reviewer-core", "ec_scratchpad");
+      expect(
+        exposure.isListed("s-reviewer-core", "ec_scratchpad", "reviewer"),
+        "ec_scratchpad stays omitted from deferred reviewer listing after tool_search",
+      ).toBe(false);
+
+      // ec_thread_read is omitted from eager reviewer core tools but remains discoverable
+      // via tool_search (for self-thread reads; sibling/Coder thread reads are denied at call time).
+      expect(registeredNames.has("ec_thread_read"), "ec_thread_read registered").toBe(true);
+      expect(McpToolExposure.REVIEWER_CORE_TOOLS.has("ec_thread_read")).toBe(false);
+      expect(McpToolAccess.isToolListedForDelegatedRole("reviewer", "ec_thread_read")).toBe(true);
+      expect(exposure.isListed("s-reviewer-core", "ec_thread_read", "reviewer")).toBe(false);
+      yield* exposure.search("s-reviewer-core", "ec_thread_read");
+      expect(exposure.isListed("s-reviewer-core", "ec_thread_read", "reviewer")).toBe(true);
+
+      // Every eagerly listed tool for every delegated role must also be allowed by
+      // isToolListedForDelegatedRole and initially listed in deferred exposure.
+      for (const role of ["inspector", "planner", "reviewer", "coder"] as const) {
+        for (const tool of allTools) {
+          if (tool.name === McpToolExposure.TOOL_SEARCH) continue;
+          if (McpToolAccess.isToolEagerlyListedForDelegatedRole(role, tool.name)) {
+            expect(
+              McpToolAccess.isToolListedForDelegatedRole(role, tool.name),
+              `${role} listed parity for eager ${tool.name}`,
+            ).toBe(true);
+            expect(
+              exposure.isListed(`s-${role}-parity`, tool.name, role),
+              `${role} deferred parity for eager ${tool.name}`,
+            ).toBe(true);
+          }
         }
       }
     }).pipe(Effect.provide(layerAdvertisedToolsWithSearch)),

@@ -1,22 +1,33 @@
-import { OrchestratorMcpFailure } from "@egresscode/contracts";
+import {
+  type OrchestrationV2ThreadShell,
+  OrchestratorMcpFailure,
+  type ThreadId,
+} from "@egresscode/contracts";
 import { utf8TailSlice } from "@egresscode/shared/scratchpad";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { Tool } from "effect/ai";
 
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
+  findTeamDelegatedTaskContextByChildThread,
   mutateTeamChecklist,
   mutateTeamScratchpad,
   readTeamChecklist,
   readTeamScratchpadNotes,
   resolveTeamThreadId,
   teamScratchpadScope,
+  type TeamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
 import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
-import { isLeafInspectorPrompt } from "../../delegatedTaskModes.ts";
+import {
+  delegatedRoleFromPrompt,
+  isIndependentReviewerRole,
+  isLeafInspectorPrompt,
+} from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertLiveCaller, type Caller, loadCaller } from "../../threadAccess.ts";
@@ -32,6 +43,83 @@ const LEAF_INSPECTOR_SCRATCHPAD_MUTATION_DENIED =
   "Leaf Inspector threads have read-only access to ec_scratchpad (action: 'read' only).";
 const LEAF_INSPECTOR_CHECKLIST_DENIED =
   "Leaf Inspector threads have read-only access to ec_checklist (action: 'read' only).";
+const INDEPENDENT_REVIEWER_SCRATCHPAD_DENIED =
+  "Independent Reviewer threads cannot access ec_scratchpad (zero-chat-context isolation policy). Use ec_checklist, ec_diff, and ec_verify instead.";
+
+const isCallerIndependentReviewer = Effect.fn("ScratchpadHandlers.isCallerIndependentReviewer")(
+  function* (scope: TeamScratchpadScope) {
+    const invocation = yield* McpInvocationContext.McpInvocationContext;
+    const callerThreadId = invocation.thread?.threadId;
+    if (callerThreadId === undefined) return false;
+
+    const delegatedTask = yield* findTeamDelegatedTaskContextByChildThread(scope, callerThreadId);
+    if (delegatedTask !== undefined && isIndependentReviewerRole(delegatedTask.ownerRole)) {
+      return true;
+    }
+
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const shell = yield* threads
+      .getThreadShell(callerThreadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (shell === null) return false;
+
+    let current:
+      | Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage" | "delegatedFrom">
+      | undefined = shell;
+    for (let depth = 0; depth < MAX_LINEAGE_DEPTH && current !== undefined; depth += 1) {
+      if (current.delegatedFrom != null) {
+        const { messages } = yield* threads
+          .getThreadRecords(current.id, ["messages"], { messageRoles: ["user"] })
+          .pipe(
+            Effect.orElseSucceed(() => ({
+              messages: [] as ReadonlyArray<{ readonly text: string }>,
+            })),
+          );
+        const openingPrompt = messages[0]?.text;
+        return isIndependentReviewerRole(
+          delegatedRoleFromPrompt(openingPrompt),
+          openingPrompt,
+          current.title,
+        );
+      }
+      const currentId: ThreadId = current.id;
+      const parentId: ThreadId | null =
+        current.lineage.relationshipToParent === "subagent" ? current.lineage.parentThreadId : null;
+      if (parentId === null) return false;
+      const parentRecord:
+        | {
+            readonly thread: Pick<
+              OrchestrationV2ThreadShell,
+              "id" | "title" | "lineage" | "delegatedFrom"
+            >;
+            readonly subagents: ReadonlyArray<{
+              readonly origin: string;
+              readonly childThreadId: ThreadId | null;
+              readonly prompt: string;
+            }>;
+          }
+        | undefined = yield* threads
+        .getThreadRecords(parentId, ["subagents"], { subagentChildThreadIds: [currentId] })
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (parentRecord === undefined) return false;
+      const matchedTask = parentRecord.subagents.find(
+        (task) => task.origin === "app_owned" && task.childThreadId === currentId,
+      );
+      if (
+        matchedTask !== undefined &&
+        isIndependentReviewerRole(
+          delegatedRoleFromPrompt(matchedTask.prompt),
+          matchedTask.prompt,
+          current.title,
+        )
+      ) {
+        return true;
+      }
+      current = parentRecord.thread;
+    }
+    return false;
+  },
+);
 
 /**
  * The calling thread's team file pair. Subagents and delegated descendants
@@ -173,6 +261,12 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
   input: Tool.Parameters<typeof ScratchpadToolkit.tools.ec_scratchpad>,
 ) {
   const scope = yield* resolveCallerTeamScope();
+  if (yield* isCallerIndependentReviewer(scope)) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: INDEPENDENT_REVIEWER_SCRATCHPAD_DENIED,
+    });
+  }
   const rootsContext =
     input.root !== undefined ? yield* resolveOptionalWorkspaceRootsContext() : undefined;
   const canonicalRoot =

@@ -25,8 +25,12 @@ import {
   type ReviewVerifyCheckResult,
   type ReviewVerifyDiffInput,
   type ReviewVerifyDiffResult,
+  type ScopedVerifyCounts,
+  type ScopedVerifyFailure,
   type ScopedVerifyInput,
   type ScopedVerifyResult,
+  type ThreadId,
+  type VerificationEvidence,
 } from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import {
@@ -37,8 +41,18 @@ import {
 } from "@egresscode/shared/shell";
 
 import * as ServerConfig from "../config.ts";
+import { isIndependentReviewerRole } from "../mcp/delegatedTaskModes.ts";
+import {
+  findTeamDelegatedTaskContextByChildThread,
+  normalizeRootErrorSignature,
+  readTeamChecklist,
+  recordChecklistVerificationAttempt,
+  teamScratchpadScope,
+  type TeamScratchpadScope,
+} from "../teamScratchpadStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
+import { scanForbiddenDiffPatterns, type ForbiddenDiffViolation } from "./forbiddenDiffPatterns.ts";
 import {
   DEFAULT_SCOPED_VERIFY_MAX_BYTES,
   formatScopedVerifyCommand,
@@ -76,6 +90,10 @@ const STRIPPED_ENV_NAME =
 
 const TYPESCRIPT_SOURCE_FILE = /\.[cm]?tsx?$/;
 const CARGO_RELEVANT_FILE = /(?:^|\/)(?:Cargo\.(?:toml|lock)|[^/]+\.rs)$/;
+const FULL_HEX_SHA_RE = /^[0-9a-f]{40}$/i;
+const MAX_SYNTHETIC_UNTRACKED_BYTES = 512 * 1024;
+const GITDIR_LINE_RE = /^gitdir:\s*(.+)$/im;
+const WORKTREE_GITDIR_RE = /(?:^|\/)worktrees(?:\/|$)/i;
 
 const UnknownJsonString = Schema.fromJsonString(Schema.Unknown);
 const decodeUnknownJson = Schema.decodeUnknownOption(UnknownJsonString);
@@ -311,6 +329,114 @@ interface SpawnedStepOutput {
   readonly outputTruncated: boolean;
 }
 
+function toForbiddenDiffDiagnostic(violation: ForbiddenDiffViolation): ReviewDiagnosticItem {
+  return {
+    id: TrimmedNonEmptyString.make(
+      `lint-${fnv1a64(`forbidden|${violation.file}|${violation.line ?? ""}|${violation.rule}|${violation.message}`)}`,
+    ),
+    source: "lint",
+    severity: "error",
+    file: violation.file,
+    ...(violation.line !== undefined ? { line: violation.line } : {}),
+    code: violation.rule,
+    message: violation.message,
+  };
+}
+
+function toForbiddenDiffScopedFailure(violation: ForbiddenDiffViolation): ScopedVerifyFailure {
+  return {
+    file: violation.file,
+    ...(violation.line !== undefined ? { line: violation.line } : {}),
+    code: violation.rule,
+    message: violation.message,
+  };
+}
+
+function circuitBreakerDiagnostic(file: string, summary: string): ReviewDiagnosticItem {
+  return {
+    id: TrimmedNonEmptyString.make(`verify_cmd-${fnv1a64(`circuit_breaker|${file}|${summary}`)}`),
+    source: "verify_cmd",
+    severity: "error",
+    file,
+    code: "circuit_breaker_tripped",
+    message: summary,
+  };
+}
+
+function extractDiffHeaderPaths(diffText: string): Set<string> {
+  const paths = new Set<string>();
+  for (const line of diffText.split(/\r?\n/)) {
+    if (line.startsWith("+++ b/")) {
+      paths.add(line.slice("+++ b/".length).trim().replace(/\\/g, "/"));
+    } else if (line.startsWith("+++ ")) {
+      const raw = line.slice(4).trim();
+      if (raw !== "/dev/null") {
+        paths.add(raw.replace(/^"|"$/g, "").replace(/^b\//, "").replace(/\\/g, "/"));
+      }
+    }
+  }
+  return paths;
+}
+
+function deriveDiffRootErrorSignature(
+  diagnostics: ReadonlyArray<ReviewDiagnosticItem>,
+  checks: ReadonlyArray<ReviewVerifyCheckResult>,
+): string {
+  const primaryError = diagnostics.find((diag) => diag.severity === "error");
+  if (primaryError !== undefined) {
+    const parts = [
+      primaryError.source,
+      primaryError.code ?? "",
+      primaryError.file,
+      primaryError.message,
+    ].filter((part) => part.length > 0);
+    return normalizeRootErrorSignature(parts.join(" "));
+  }
+  const failedCheck = checks.find((check) => check.status === "failed");
+  if (failedCheck !== undefined) {
+    return normalizeRootErrorSignature(
+      `${failedCheck.source} ${failedCheck.logTail ?? `exit code ${failedCheck.exitCode ?? 1}`}`,
+    );
+  }
+  return "";
+}
+
+function deriveScopedRootErrorSignature(
+  failures: ReadonlyArray<ScopedVerifyFailure>,
+  command: string,
+  exitCode: number,
+): string {
+  const primary = failures[0];
+  if (primary !== undefined) {
+    const parts = [
+      primary.code ?? "",
+      primary.file,
+      primary.testName ?? "",
+      primary.message,
+    ].filter((part) => part.length > 0);
+    return normalizeRootErrorSignature(parts.join(" "));
+  }
+  return normalizeRootErrorSignature(`${command} exit code ${exitCode}`);
+}
+
+interface LinkedChecklistItemSnapshot {
+  readonly id: string;
+  readonly files?: ReadonlyArray<string>;
+  readonly acceptanceCriteria?: string;
+  readonly baseSha?: string;
+  readonly verifyCmd?: string;
+}
+
+export interface VerificationProtocolOptions {
+  readonly teamThreadId?: ThreadId;
+  readonly teamScope?: TeamScratchpadScope;
+  readonly checklistItemId?: string;
+  readonly callerThreadId?: ThreadId;
+  readonly isIndependentReviewer?: boolean;
+  readonly isolation?: "worktree" | "shared";
+  readonly checklistItem?: LinkedChecklistItemSnapshot;
+}
+
 interface ActiveVerificationRun {
   readonly fiber: Fiber.Fiber<ReviewVerifyDiffResult, ReviewVerificationError>;
   readonly cancelled: Ref.Ref<boolean>;
@@ -321,12 +447,14 @@ export class ReviewVerificationService extends Context.Service<
   {
     readonly verifyDiff: (
       input: ReviewVerifyDiffInput,
+      options?: VerificationProtocolOptions,
     ) => Effect.Effect<ReviewVerifyDiffResult, ReviewVerificationError>;
     readonly cancelVerifyDiff: (
       input: ReviewCancelVerifyDiffInput,
     ) => Effect.Effect<ReviewCancelVerifyDiffResult, ReviewVerificationError>;
     readonly verify: (
       input: ScopedVerifyInput,
+      options?: VerificationProtocolOptions,
     ) => Effect.Effect<ScopedVerifyResult, ReviewVerificationError>;
   }
 >()("ec/review/ReviewVerificationService") {}
@@ -560,9 +688,301 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const isGitWorktreeCheckout = Effect.fn("ReviewVerificationService.isGitWorktreeCheckout")(
+    function* (effectiveRoot: string) {
+      const dotGitPath = path.join(effectiveRoot, ".git");
+      const stat = yield* fileSystem.stat(dotGitPath).pipe(Effect.orElseSucceed(() => null));
+      if (stat === null || stat.type !== "File") return false;
+      const content = yield* fileSystem
+        .readFileString(dotGitPath)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (content === null) return false;
+      const match = GITDIR_LINE_RE.exec(content);
+      if (match === null) return false;
+      const gitDir = match[1]!.trim().replace(/\\/g, "/");
+      return WORKTREE_GITDIR_RE.test(gitDir);
+    },
+  );
+
+  const runOptionalGit = (input: GitVcsDriver.ExecuteGitInput) =>
+    git.execute(input).pipe(
+      Effect.orElseSucceed(() => null),
+      Effect.catchDefect(() => Effect.succeed(null)),
+    );
+
+  const readUnifiedDiffForScan = Effect.fn("ReviewVerificationService.readUnifiedDiffForScan")(
+    function* (params: {
+      readonly effectiveRoot: string;
+      readonly baseRef: string | undefined;
+      readonly changedFiles: ReadonlyArray<string>;
+      readonly scopedPaths?: ReadonlyArray<string> | undefined;
+    }) {
+      const pathspec =
+        params.scopedPaths !== undefined && params.scopedPaths.length > 0
+          ? ["--", ...params.scopedPaths]
+          : [];
+      const primaryRef = params.baseRef ?? "HEAD";
+      let result = yield* runOptionalGit({
+        operation: "ReviewVerificationService.readUnifiedDiff",
+        cwd: params.effectiveRoot,
+        args: ["diff", "--no-color", "--no-ext-diff", primaryRef, ...pathspec],
+        allowNonZeroExit: true,
+      });
+      if (result !== null && Number(result.exitCode) !== 0 && params.baseRef === undefined) {
+        result = yield* runOptionalGit({
+          operation: "ReviewVerificationService.readUnifiedDiffFallback",
+          cwd: params.effectiveRoot,
+          args: ["diff", "--no-color", "--no-ext-diff", ...pathspec],
+          allowNonZeroExit: true,
+        });
+      }
+
+      const chunks: Array<string> = [];
+      const rawDiff = result !== null && Number(result.exitCode) === 0 ? result.stdout : "";
+      if (rawDiff.length > 0) {
+        chunks.push(rawDiff);
+      }
+
+      const covered = extractDiffHeaderPaths(rawDiff);
+      const candidatesForUntracked =
+        params.scopedPaths !== undefined && params.scopedPaths.length > 0
+          ? params.changedFiles.filter((file) =>
+              params.scopedPaths!.includes(file.replace(/\\/g, "/")),
+            )
+          : params.changedFiles;
+
+      for (const relFile of candidatesForUntracked) {
+        const normalizedRel = relFile.replace(/\\/g, "/");
+        if (covered.has(normalizedRel)) continue;
+        const absFile = path.resolve(params.effectiveRoot, ...normalizedRel.split("/"));
+        if (!KnownWorkspaces.isWithinRoot(path, absFile, params.effectiveRoot)) continue;
+        const stat = yield* fileSystem.stat(absFile).pipe(Effect.orElseSucceed(() => null));
+        if (stat === null || stat.type !== "File") continue;
+        if (Number(stat.size) > MAX_SYNTHETIC_UNTRACKED_BYTES) continue;
+        const text = yield* fileSystem
+          .readFileString(absFile)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (text === null || text.includes("\0")) continue;
+        const fileLines = text.split(/\r?\n/);
+        const addedBody = fileLines.map((line) => `+${line}`).join("\n");
+        chunks.push(
+          [
+            `diff --git a/${normalizedRel} b/${normalizedRel}`,
+            "--- /dev/null",
+            `+++ b/${normalizedRel}`,
+            `@@ -0,0 +1,${fileLines.length} @@`,
+            addedBody,
+          ].join("\n"),
+        );
+      }
+
+      return chunks.join("\n");
+    },
+  );
+
+  const resolveChecklistProtocolContext = Effect.fn(
+    "ReviewVerificationService.resolveChecklistProtocolContext",
+  )(function* (
+    options: VerificationProtocolOptions | undefined,
+    inputThreadId: ThreadId | undefined,
+    inputChecklistItemId: string | undefined,
+  ) {
+    let teamScope = options?.teamScope;
+    if (teamScope === undefined && options?.teamThreadId !== undefined) {
+      teamScope = yield* teamScratchpadScope(options.teamThreadId).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, config),
+        Effect.provideService(Path.Path, path),
+      );
+    }
+
+    const callerThreadId = options?.callerThreadId ?? inputThreadId;
+    const delegatedTask =
+      teamScope !== undefined && callerThreadId !== undefined
+        ? yield* findTeamDelegatedTaskContextByChildThread(teamScope, callerThreadId).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
+
+    const isIndependentReviewer =
+      options?.isIndependentReviewer === true ||
+      isIndependentReviewerRole(delegatedTask?.ownerRole);
+
+    const checklistItemId =
+      options?.checklistItemId ??
+      inputChecklistItemId ??
+      delegatedTask?.checklistItemId ??
+      options?.checklistItem?.id;
+
+    let linkedItem: LinkedChecklistItemSnapshot | undefined = options?.checklistItem;
+    if (teamScope !== undefined && checklistItemId !== undefined) {
+      const checklist = yield* readTeamChecklist(teamScope).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.orElseSucceed(() => undefined),
+      );
+      const matched = checklist?.items.find((entry) => entry.id === checklistItemId);
+      if (matched !== undefined) {
+        const resolvedBaseSha = matched.baseSha ?? delegatedTask?.baseSha ?? undefined;
+        linkedItem = {
+          id: matched.id,
+          ...(matched.files !== undefined ? { files: matched.files } : {}),
+          ...(matched.acceptanceCriteria !== undefined
+            ? { acceptanceCriteria: matched.acceptanceCriteria }
+            : {}),
+          ...(resolvedBaseSha !== undefined ? { baseSha: resolvedBaseSha } : {}),
+          ...(matched.verifyCmd !== undefined ? { verifyCmd: matched.verifyCmd } : {}),
+        };
+      }
+    }
+
+    return {
+      teamScope,
+      checklistItemId,
+      isIndependentReviewer,
+      linkedItem,
+      isolation: options?.isolation,
+    };
+  });
+
+  const executeCircuitBreakerRollback = Effect.fn(
+    "ReviewVerificationService.executeCircuitBreakerRollback",
+  )(function* (params: {
+    readonly effectiveRoot: string;
+    readonly baseSha: string;
+    readonly files: ReadonlyArray<string> | undefined;
+    readonly isolation: "worktree" | "shared" | undefined;
+  }) {
+    const trimmedSha = params.baseSha.trim();
+    if (!FULL_HEX_SHA_RE.test(trimmedSha)) return;
+    if (!(yield* isAllowedWorkspacePath(params.effectiveRoot))) return;
+
+    const isIsolatedWorktree =
+      params.isolation !== "shared" && (yield* isGitWorktreeCheckout(params.effectiveRoot));
+
+    if (isIsolatedWorktree) {
+      yield* runOptionalGit({
+        operation: "ReviewVerificationService.circuitBreakerReset",
+        cwd: params.effectiveRoot,
+        args: ["reset", "--hard", trimmedSha],
+        allowNonZeroExit: true,
+      });
+      yield* runOptionalGit({
+        operation: "ReviewVerificationService.circuitBreakerClean",
+        cwd: params.effectiveRoot,
+        args: ["clean", "-fd"],
+        allowNonZeroExit: true,
+      });
+      return;
+    }
+
+    if (params.files === undefined || params.files.length === 0) return;
+    const normalized = GitVcsDriver.normalizeScopedReviewPaths(params.files);
+    if (!normalized.ok) return;
+    const confinedFiles = normalized.paths.filter((relPath) =>
+      KnownWorkspaces.isWithinRoot(
+        path,
+        path.resolve(params.effectiveRoot, ...relPath.split("/")),
+        params.effectiveRoot,
+      ),
+    );
+    if (confinedFiles.length === 0) return;
+
+    const batch = yield* runOptionalGit({
+      operation: "ReviewVerificationService.circuitBreakerScopedRestore",
+      cwd: params.effectiveRoot,
+      args: ["checkout", trimmedSha, "--", ...confinedFiles],
+      allowNonZeroExit: true,
+    });
+    if (batch !== null && Number(batch.exitCode) !== 0 && confinedFiles.length > 1) {
+      for (const relPath of confinedFiles) {
+        yield* runOptionalGit({
+          operation: "ReviewVerificationService.circuitBreakerScopedRestoreFile",
+          cwd: params.effectiveRoot,
+          args: ["checkout", trimmedSha, "--", relPath],
+          allowNonZeroExit: true,
+        });
+      }
+    }
+  });
+
+  const recordVerificationProtocolOutcome = Effect.fn(
+    "ReviewVerificationService.recordVerificationProtocolOutcome",
+  )(function* (params: {
+    readonly protocolContext: {
+      readonly teamScope: TeamScratchpadScope | undefined;
+      readonly checklistItemId: string | undefined;
+      readonly isIndependentReviewer: boolean;
+      readonly linkedItem: LinkedChecklistItemSnapshot | undefined;
+      readonly isolation: "worktree" | "shared" | undefined;
+    };
+    readonly effectiveRoot: string;
+    readonly passed: boolean;
+    readonly rootErrorSignature: string;
+    readonly evidenceKind: VerificationEvidence["kind"];
+    readonly summary: string;
+    readonly command?: string | undefined;
+  }) {
+    const { teamScope, checklistItemId, isIndependentReviewer, linkedItem, isolation } =
+      params.protocolContext;
+    if (teamScope === undefined || checklistItemId === undefined || isIndependentReviewer) {
+      return undefined;
+    }
+
+    const recordedAt = DateTime.formatIso(yield* DateTime.now);
+    const trimmedSummary =
+      params.summary.trim().slice(0, 1_000) || (params.passed ? "passed" : "failed");
+    const trimmedCommand = params.command?.trim().slice(0, 1_000);
+    const evidence: VerificationEvidence = {
+      kind: params.evidenceKind,
+      passed: params.passed,
+      summary: TrimmedNonEmptyString.make(trimmedSummary),
+      ...(trimmedCommand !== undefined && trimmedCommand.length > 0
+        ? { command: TrimmedNonEmptyString.make(trimmedCommand) }
+        : {}),
+      recordedAt,
+    };
+
+    const attempt = yield* recordChecklistVerificationAttempt(teamScope, {
+      id: checklistItemId,
+      passed: params.passed,
+      ...(!params.passed && params.rootErrorSignature.length > 0
+        ? { rootErrorSignature: params.rootErrorSignature }
+        : {}),
+      evidence,
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (attempt === undefined) return undefined;
+
+    const baseSha = attempt.item.baseSha ?? linkedItem?.baseSha;
+    if (
+      attempt.circuitBreakerJustTripped &&
+      baseSha !== undefined &&
+      FULL_HEX_SHA_RE.test(baseSha.trim())
+    ) {
+      yield* executeCircuitBreakerRollback({
+        effectiveRoot: params.effectiveRoot,
+        baseSha,
+        files: attempt.item.files ?? linkedItem?.files,
+        isolation,
+      });
+    }
+
+    return {
+      circuitBreakerTripped: attempt.circuitBreakerTripped,
+      circuitBreakerJustTripped: attempt.circuitBreakerJustTripped,
+      circuitBreakerSummary: attempt.item.circuitBreakerSummary,
+      fallbackFile: attempt.item.files?.[0] ?? linkedItem?.files?.[0] ?? "",
+    };
+  });
+
   const verifyDiff: ReviewVerificationService["Service"]["verifyDiff"] = Effect.fn(
     "ReviewVerificationService.verifyDiff",
-  )(function* (input) {
+  )(function* (input, options) {
     const candidateCwd = yield* assertWorkspaceBoundCwd(input.cwd);
 
     let normalizedPaths: ReadonlyArray<typeof TrimmedNonEmptyString.Type> | undefined;
@@ -992,8 +1412,119 @@ export const make = Effect.gen(function* () {
         currentSource = null;
       }
 
-      const completedAt = DateTime.formatIso(yield* DateTime.now);
+      const protocolContext = yield* resolveChecklistProtocolContext(
+        options,
+        input.threadId,
+        input.checklistItemId,
+      );
+      const linkedItem = protocolContext.linkedItem;
+      const diffBaseRef =
+        input.baseRef ??
+        (linkedItem?.baseSha !== undefined && FULL_HEX_SHA_RE.test(linkedItem.baseSha.trim())
+          ? linkedItem.baseSha.trim()
+          : undefined);
+      const diffText = yield* readUnifiedDiffForScan({
+        effectiveRoot,
+        baseRef: diffBaseRef,
+        changedFiles: changed.files,
+        scopedPaths: linkedItem === undefined ? explicitPaths : undefined,
+      });
+      const forbiddenViolations = scanForbiddenDiffPatterns({
+        diffText,
+        changedFiles: changed.files,
+        ...(linkedItem?.files !== undefined && linkedItem.files.length > 0
+          ? { allowedFiles: linkedItem.files }
+          : {}),
+        ...(linkedItem?.acceptanceCriteria !== undefined
+          ? { acceptanceCriteria: linkedItem.acceptanceCriteria }
+          : {}),
+        ...(linkedItem?.id !== undefined ? { checklistItemId: linkedItem.id } : {}),
+      });
+      if (forbiddenViolations.length > 0) {
+        appendDiagnostics(forbiddenViolations.map(toForbiddenDiffDiagnostic), false);
+        const violationLog = forbiddenViolations
+          .map(
+            (v) => `${v.file}${v.line !== undefined ? `:${v.line}` : ""} [${v.rule}] ${v.message}`,
+          )
+          .join("\n");
+        const lintCheckIndex = completedChecks.findIndex((check) => check.source === "lint");
+        if (lintCheckIndex >= 0) {
+          const existingLint = completedChecks[lintCheckIndex]!;
+          const mergedTail = [existingLint.logTail, violationLog]
+            .filter((part): part is string => part !== undefined && part.length > 0)
+            .join("\n")
+            .slice(-MAX_LOG_TAIL_CHARS);
+          completedChecks[lintCheckIndex] = {
+            ...existingLint,
+            status: "failed",
+            exitCode:
+              existingLint.exitCode === null || existingLint.exitCode === 0
+                ? 1
+                : existingLint.exitCode,
+            errorCount: existingLint.errorCount + forbiddenViolations.length,
+            logTail: mergedTail,
+          };
+        } else {
+          completedChecks.push({
+            source: "lint",
+            status: "failed",
+            exitCode: 1,
+            durationMs: 0,
+            errorCount: forbiddenViolations.length,
+            warningCount: 0,
+            logTail: violationLog.slice(-MAX_LOG_TAIL_CHARS),
+          });
+        }
+      }
+
       const anyFailed = completedChecks.some((check) => check.status === "failed");
+      const rootErrorSignature = anyFailed
+        ? deriveDiffRootErrorSignature(collectedDiagnostics, completedChecks)
+        : "";
+      const breakerOutcome = yield* recordVerificationProtocolOutcome({
+        protocolContext,
+        effectiveRoot,
+        passed: !anyFailed,
+        rootErrorSignature,
+        evidenceKind: "diff_verified",
+        summary: anyFailed
+          ? rootErrorSignature || "verifyDiff failed"
+          : `verifyDiff passed (${completedChecks.length} checks)`,
+        command: input.verifyCmd ?? "ec_verify_diff",
+      });
+      if (
+        anyFailed &&
+        breakerOutcome !== undefined &&
+        breakerOutcome.circuitBreakerTripped &&
+        breakerOutcome.circuitBreakerSummary !== undefined
+      ) {
+        const breakerDiag = circuitBreakerDiagnostic(
+          breakerOutcome.fallbackFile || fallbackFile,
+          breakerOutcome.circuitBreakerSummary,
+        );
+        if (!seenDiagnosticIds.has(breakerDiag.id)) {
+          seenDiagnosticIds.add(breakerDiag.id);
+          if (collectedDiagnostics.length >= MAX_VERIFY_DIAGNOSTICS) {
+            collectedDiagnostics[collectedDiagnostics.length - 1] = breakerDiag;
+          } else {
+            collectedDiagnostics.unshift(breakerDiag);
+          }
+        }
+        const failedIdx = completedChecks.findIndex((check) => check.status === "failed");
+        if (failedIdx >= 0) {
+          const failedCheck = completedChecks[failedIdx]!;
+          const combinedTail = [failedCheck.logTail, breakerOutcome.circuitBreakerSummary]
+            .filter((part): part is string => part !== undefined && part.length > 0)
+            .join("\n")
+            .slice(-MAX_LOG_TAIL_CHARS);
+          completedChecks[failedIdx] = {
+            ...failedCheck,
+            logTail: combinedTail,
+          };
+        }
+      }
+
+      const completedAt = DateTime.formatIso(yield* DateTime.now);
       return {
         runId: input.runId,
         cwd: input.cwd,
@@ -1113,7 +1644,7 @@ export const make = Effect.gen(function* () {
 
   const verify: ReviewVerificationService["Service"]["verify"] = Effect.fn(
     "ReviewVerificationService.verify",
-  )(function* (input) {
+  )(function* (input, options) {
     const candidateCwd = yield* assertWorkspaceBoundCwd(
       input.cwd,
       "ReviewVerificationService.verify",
@@ -1148,6 +1679,132 @@ export const make = Effect.gen(function* () {
     const sanitizedEnv = buildSanitizedVerificationEnv(hostEnv);
     const startMs = yield* Clock.currentTimeMillis;
 
+    const protocolContext = yield* resolveChecklistProtocolContext(options, undefined, undefined);
+    const evidenceKind: VerificationEvidence["kind"] =
+      input.mode === "test"
+        ? "test"
+        : input.mode === "typecheck"
+          ? "typecheck"
+          : input.mode === "lint"
+            ? "lint"
+            : "diff_verified";
+
+    const finalizeScopedVerify = Effect.fn("ReviewVerificationService.finalizeScopedVerify")(
+      function* (params: {
+        readonly passed: boolean;
+        readonly exitCode: number;
+        readonly durationMs: number;
+        readonly command: string;
+        readonly counts: ScopedVerifyCounts;
+        readonly allFailures: ReadonlyArray<ScopedVerifyFailure>;
+        readonly rawOutputTruncated?: boolean;
+      }) {
+        let passed = params.passed;
+        let exitCode = params.exitCode;
+        let counts = params.counts;
+        const allFailures: Array<ScopedVerifyFailure> = [...params.allFailures];
+        let effectiveRoot = candidateCwd;
+
+        const linkedItem = protocolContext.linkedItem;
+        if (linkedItem !== undefined) {
+          const diffBaseRef =
+            linkedItem.baseSha !== undefined && FULL_HEX_SHA_RE.test(linkedItem.baseSha.trim())
+              ? linkedItem.baseSha.trim()
+              : undefined;
+          const changed = yield* git
+            .listReviewChangedPaths({
+              cwd: candidateCwd,
+              ...(diffBaseRef !== undefined ? { baseRef: diffBaseRef } : {}),
+            })
+            .pipe(
+              Effect.orElseSucceed(() => ({
+                worktreeRoot: null,
+                files: [] as ReadonlyArray<string>,
+              })),
+              Effect.catchDefect(() =>
+                Effect.succeed({ worktreeRoot: null, files: [] as ReadonlyArray<string> }),
+              ),
+            );
+          if (changed.worktreeRoot !== null) {
+            const canonicalWorktree = yield* canonicalizePath(changed.worktreeRoot).pipe(
+              Effect.orElseSucceed(() => candidateCwd),
+            );
+            if (yield* isAllowedWorkspacePath(canonicalWorktree)) {
+              effectiveRoot = canonicalWorktree;
+            }
+          }
+          const diffText = yield* readUnifiedDiffForScan({
+            effectiveRoot,
+            baseRef: diffBaseRef,
+            changedFiles: changed.files,
+          });
+          const forbiddenViolations = scanForbiddenDiffPatterns({
+            diffText,
+            changedFiles: changed.files,
+            ...(linkedItem.files !== undefined && linkedItem.files.length > 0
+              ? { allowedFiles: linkedItem.files }
+              : {}),
+            ...(linkedItem.acceptanceCriteria !== undefined
+              ? { acceptanceCriteria: linkedItem.acceptanceCriteria }
+              : {}),
+            checklistItemId: linkedItem.id,
+          });
+          if (forbiddenViolations.length > 0) {
+            for (const violation of forbiddenViolations) {
+              allFailures.push(toForbiddenDiffScopedFailure(violation));
+            }
+            counts = {
+              ...counts,
+              errors: counts.errors + forbiddenViolations.length,
+            };
+            passed = false;
+            exitCode = exitCode === 0 ? 1 : exitCode;
+          }
+        }
+
+        const rootErrorSignature = !passed
+          ? deriveScopedRootErrorSignature(allFailures, params.command, exitCode)
+          : "";
+        const breakerOutcome = yield* recordVerificationProtocolOutcome({
+          protocolContext,
+          effectiveRoot,
+          passed,
+          rootErrorSignature,
+          evidenceKind,
+          summary: !passed
+            ? rootErrorSignature || `${input.mode} verify failed`
+            : `${input.mode} verify passed`,
+          command: params.command || `ec_verify:${input.mode}`,
+        });
+        if (
+          !passed &&
+          breakerOutcome !== undefined &&
+          breakerOutcome.circuitBreakerTripped &&
+          breakerOutcome.circuitBreakerSummary !== undefined
+        ) {
+          allFailures.unshift({
+            file: breakerOutcome.fallbackFile || fallbackFile,
+            code: "circuit_breaker_tripped",
+            message: breakerOutcome.circuitBreakerSummary,
+          });
+        }
+
+        return paginateAndCapScopedVerifyResult({
+          passed,
+          exitCode,
+          durationMs: params.durationMs,
+          command: params.command,
+          counts,
+          allFailures,
+          offset: parsedCursor.offset,
+          maxBytes,
+          ...(params.rawOutputTruncated !== undefined
+            ? { rawOutputTruncated: params.rawOutputTruncated }
+            : {}),
+        });
+      },
+    );
+
     if (input.mode === "test") {
       const args: Array<string> = ["test", "run"];
       if (input.testName !== undefined) {
@@ -1174,15 +1831,13 @@ export const make = Effect.gen(function* () {
       });
       const passed =
         step.exitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
-      return paginateAndCapScopedVerifyResult({
+      return yield* finalizeScopedVerify({
         passed,
         exitCode: step.exitCode,
         durationMs,
         command: formatScopedVerifyCommand([spec], candidateCwd),
         counts: parsed.counts,
         allFailures: parsed.failures,
-        offset: parsedCursor.offset,
-        maxBytes,
       });
     }
 
@@ -1190,7 +1845,7 @@ export const make = Effect.gen(function* () {
       const commands = yield* resolveScopedTypecheckCommands(candidateCwd, files);
       if (commands.length === 0) {
         const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
-        return {
+        return yield* finalizeScopedVerify({
           passed: true,
           exitCode: 0,
           durationMs,
@@ -1204,9 +1859,8 @@ export const make = Effect.gen(function* () {
             warnings: 0,
             ...(files !== undefined ? { targetFileErrors: 0, unrelatedErrors: 0 } : {}),
           },
-          failures: [],
-          truncated: false,
-        };
+          allFailures: [],
+        });
       }
       const rewrittenChunks: Array<string> = [];
       const stdoutLogs: Array<string> = [];
@@ -1250,15 +1904,13 @@ export const make = Effect.gen(function* () {
       });
       const passed =
         worstExitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
-      return paginateAndCapScopedVerifyResult({
+      return yield* finalizeScopedVerify({
         passed,
         exitCode: worstExitCode,
         durationMs,
         command: formatScopedVerifyCommand(commands, candidateCwd),
         counts: parsed.counts,
         allFailures: parsed.failures,
-        offset: parsedCursor.offset,
-        maxBytes,
         rawOutputTruncated,
       });
     }
@@ -1287,15 +1939,13 @@ export const make = Effect.gen(function* () {
       });
       const passed =
         step.exitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
-      return paginateAndCapScopedVerifyResult({
+      return yield* finalizeScopedVerify({
         passed,
         exitCode: step.exitCode,
         durationMs,
         command: formatScopedVerifyCommand([spec], candidateCwd),
         counts: parsed.counts,
         allFailures: parsed.failures,
-        offset: parsedCursor.offset,
-        maxBytes,
       });
     }
 
@@ -1320,15 +1970,13 @@ export const make = Effect.gen(function* () {
       fallbackFile,
     });
     const passed = step.exitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
-    return paginateAndCapScopedVerifyResult({
+    return yield* finalizeScopedVerify({
       passed,
       exitCode: step.exitCode,
       durationMs,
       command: formatScopedVerifyCommand([spec], candidateCwd),
       counts: parsed.counts,
       allFailures: parsed.failures,
-      offset: parsedCursor.offset,
-      maxBytes,
     });
   });
 

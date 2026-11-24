@@ -328,6 +328,7 @@ const PLANNER_TOOL_MAP = [
   "Native -> eccode tools (`eccode.*`):",
   '- Survey -> `delegate_task` (`role: "inspector"`, `title`, `mode: "wait"`), `task_status`.',
   '- Plan -> `ec_checklist`, `ec_scratchpad` (`action: "append"`), `ec_build_hint`.',
+  "- Ground -> `ec_ws_map`, `ec_ws_symbols` (defs/refs).",
   "- Search -> `ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]).",
   "- Read -> `ec_ws_read` (<=6 slices/call, max_lines<=200 (120 def, 600 batch), { path, symbol, context_lines? }, force: true).",
 ].join("\n");
@@ -343,11 +344,14 @@ const CODER_TOOL_MAP = [
 
 const REVIEWER_TOOL_MAP = [
   "Native -> eccode tools (`eccode.*`):",
-  "- `ec_diff` (paths, cursor: string), `ec_verify`/`ec_verify_diff`.",
+  "- `ec_diff` (paths, cursor: string), `ec_verify`, `ec_verify_diff`.",
+  '- `ec_checklist` ("read" only).',
   "- `ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend].",
   "- `ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true.",
-  '- `ec_scratchpad` ("read" only).',
 ].join("\n");
+
+const REVIEWER_FALLBACK_BRIEF =
+  "Adversarial read-only review: operate with zero chat/scratchpad context. Audit ONLY the Planner Spec (ec_checklist), raw git diff (ec_diff), and Verification Gate output (ec_verify/ec_verify_diff); reject stubbed logic, hardcoded mocks, skipped assertions, out-of-scope churn, or missing spec edge cases.";
 
 const READ_ONLY_SPECIALIST_TOOL_GUARDRAIL =
   "Read-only specialist role: inspect the workspace with bounded ec_ws_* reads/searches only. Do not edit files, call ec_ws_replace, or mutate repository state.";
@@ -738,7 +742,7 @@ ${task}`;
 function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): string {
   const brief =
     resolveDelegatedRoleBrief("planner", task, options) ??
-    'Plan in the read-only workspace. Use delegate_task with role: "inspector" for bounded local workspace surveys. Record the plan in ec_checklist and append findings to ec_scratchpad.';
+    'Plan read-only: ground in AGENTS.md, ec_ws_map, and ec_ws_symbols (or delegate_task with role: "inspector") to verify signatures/callers, then record scoped atomic ec_checklist specs (files, acceptanceCriteria, verifyCmd) without exploratory dead-ends.';
   const preinjected = hasActualPreinjectedWorkspaceContext(task, options);
   const body = preinjected
     ? `${PLANNER_TOOL_MAP}\n\n${preinjectedPromptHead(options)}${task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`
@@ -786,7 +790,13 @@ export function taskPrompt(
     headerSpecialist !== undefined || normalizeSpecialistRoleToken(explicitRole) !== undefined
       ? (effectiveSpecialist ?? roleLabel)
       : roleLabel;
-  const roleBrief = resolveDelegatedRoleBrief(briefLookupRole, input.task, options);
+  const normalizedRoleLabel = roleLabel.toLowerCase();
+  const roleBrief =
+    resolveDelegatedRoleBrief(briefLookupRole, input.task, options) ??
+    ((normalizedRoleLabel === "review" || normalizedRoleLabel === "reviewer") &&
+    !input.task.includes(REVIEWER_FALLBACK_BRIEF)
+      ? REVIEWER_FALLBACK_BRIEF
+      : undefined);
   const roleBriefSection = roleBrief === undefined ? "" : `${roleBrief}\n\n`;
   const isReadOnlyNonDefaultSpecialist =
     effectiveSpecialist !== undefined &&

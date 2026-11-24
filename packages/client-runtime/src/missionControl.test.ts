@@ -93,6 +93,153 @@ describe("deriveChecklistDagState", () => {
     expect(derived[0]!.receipt?.id).toBe("receipt-p3-1");
     expect(derived[1]!.receipt).toBeNull();
   });
+
+  it("derives retry, circuit-breaker, and lesson-distillation state and blocks tripped items", () => {
+    const breakerSummary =
+      "Line 1: Repeated root error\nLine 2: Reset to baseSha\nLine 3: Needs Planner update";
+    const items: ReadonlyArray<OrchestrationV2ThreadScratchpadItem> = [
+      checklistItem("clean", "pending"),
+      {
+        id: "retried-once",
+        text: "Retry once without distillation",
+        status: "in_progress",
+        verificationRetryCount: 1,
+        consecutiveSameRootErrorCount: 1,
+        lastRootErrorSignature: "vitest:assertion-error",
+      },
+      {
+        id: "distillation-required",
+        text: "Retried more than once",
+        status: "in_progress",
+        verificationRetryCount: 2,
+        consecutiveSameRootErrorCount: 1,
+        lastRootErrorSignature: "ts2322:missionControl.ts",
+        lessonDistillationStatus: "required",
+      },
+      {
+        id: "distillation-inferred",
+        text: "Retried more than once without explicit status",
+        status: "in_progress",
+        verificationRetryCount: 2,
+      },
+      {
+        id: "distilled",
+        text: "Distilled lesson linked",
+        status: "completed",
+        verificationRetryCount: 2,
+        lessonDistillationStatus: "distilled",
+        distilledLessonId: "61c42511",
+      },
+      {
+        id: "parent-epic",
+        text: "Parent epic",
+        status: "in_progress",
+      },
+      {
+        id: "tripped-fallback",
+        text: "Circuit breaker tripped without blockedReason",
+        status: "in_progress",
+        parentId: "parent-epic",
+        verificationRetryCount: 3,
+        consecutiveSameRootErrorCount: 3,
+        lastRootErrorSignature: "oxlint:no-test-in-loop",
+        circuitBreakerTripped: true,
+        circuitBreakerSummary: breakerSummary,
+        lessonDistillationStatus: "required",
+      },
+      {
+        id: "tripped-explicit-reason",
+        text: "Circuit breaker tripped with explicit blockedReason",
+        status: "pending",
+        blockedReason: "Waiting for Planner spec rewrite",
+        circuitBreakerTripped: true,
+        circuitBreakerSummary: breakerSummary,
+      },
+      {
+        id: "tripped-empty-reason",
+        text: "Circuit breaker tripped with blank blockedReason",
+        status: "failed",
+        blockedReason: "   ",
+        circuitBreakerTripped: true,
+        circuitBreakerSummary: breakerSummary,
+      },
+    ];
+
+    const derived = deriveChecklistDagState(items);
+    const byId = new Map(derived.map((entry) => [entry.item.id, entry] as const));
+
+    expect(byId.get("clean")).toMatchObject({
+      readiness: "ready",
+      executionStatus: "ready",
+      verificationRetryCount: 0,
+      consecutiveSameRootErrorCount: 0,
+      lastRootErrorSignature: null,
+      circuitBreakerTripped: false,
+      circuitBreakerSummary: null,
+      lessonDistillationStatus: "not_required",
+      distilledLessonId: null,
+    });
+
+    expect(byId.get("retried-once")).toMatchObject({
+      readiness: "in_progress",
+      executionStatus: "in_progress",
+      verificationRetryCount: 1,
+      consecutiveSameRootErrorCount: 1,
+      lastRootErrorSignature: "vitest:assertion-error",
+      circuitBreakerTripped: false,
+      lessonDistillationStatus: "not_required",
+      distilledLessonId: null,
+    });
+
+    expect(byId.get("distillation-required")).toMatchObject({
+      verificationRetryCount: 2,
+      lessonDistillationStatus: "required",
+      distilledLessonId: null,
+    });
+
+    expect(byId.get("distillation-inferred")).toMatchObject({
+      verificationRetryCount: 2,
+      lessonDistillationStatus: "required",
+      distilledLessonId: null,
+    });
+
+    expect(byId.get("distilled")).toMatchObject({
+      readiness: "completed",
+      executionStatus: "completed",
+      verificationRetryCount: 2,
+      lessonDistillationStatus: "distilled",
+      distilledLessonId: "61c42511",
+    });
+
+    expect(byId.get("tripped-fallback")).toMatchObject({
+      readiness: "blocked",
+      executionStatus: "blocked",
+      blockedReason: breakerSummary,
+      verificationRetryCount: 3,
+      consecutiveSameRootErrorCount: 3,
+      lastRootErrorSignature: "oxlint:no-test-in-loop",
+      circuitBreakerTripped: true,
+      circuitBreakerSummary: breakerSummary,
+      lessonDistillationStatus: "required",
+    });
+    expect(byId.get("parent-epic")?.childRollup.blocked).toBe(1);
+
+    expect(byId.get("tripped-explicit-reason")).toMatchObject({
+      readiness: "blocked",
+      executionStatus: "blocked",
+      blockedReason: "Waiting for Planner spec rewrite",
+      circuitBreakerTripped: true,
+      circuitBreakerSummary: breakerSummary,
+    });
+
+    expect(byId.get("tripped-empty-reason")).toMatchObject({
+      readiness: "blocked",
+      executionStatus: "blocked",
+      blockedReason: breakerSummary,
+      circuitBreakerTripped: true,
+      circuitBreakerSummary: breakerSummary,
+    });
+  });
 });
 
 describe("summarizeReservationConflicts", () => {

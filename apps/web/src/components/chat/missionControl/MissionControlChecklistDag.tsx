@@ -446,8 +446,22 @@ function ChecklistDagItemRow({
   const gt = useGT();
   const [filesExpanded, setFilesExpanded] = useState(false);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [breakerExpanded, setBreakerExpanded] = useState(false);
   const { dagItem, depth, isCollapsed, hasChildren, rollup } = treeNode;
-  const { item, executionStatus, blockingIds, receipt, blockedReason, failureReason } = dagItem;
+  const {
+    item,
+    executionStatus,
+    blockingIds,
+    receipt,
+    blockedReason,
+    failureReason,
+    verificationRetryCount,
+    consecutiveSameRootErrorCount,
+    circuitBreakerTripped,
+    circuitBreakerSummary,
+    lessonDistillationStatus,
+    distilledLessonId,
+  } = dagItem;
   const verificationSummary: VerificationEvidenceSummary = summarizeVerificationEvidence(
     item.verificationEvidence,
     receipt,
@@ -458,10 +472,33 @@ function ChecklistDagItemRow({
   const hasDetails = Boolean(item.verifyCmd || item.acceptanceCriteria);
   const pinnableBaseSha = receipt?.baseSha ?? item.baseSha ?? null;
   const visualDepth = Math.min(depth, 3);
+  const normalizedBreakerSummary = circuitBreakerSummary?.trim() || null;
+  const distinctBlockedReason =
+    blockedReason !== null &&
+    (!circuitBreakerTripped ||
+      normalizedBreakerSummary === null ||
+      blockedReason.trim() !== normalizedBreakerSummary)
+      ? blockedReason
+      : null;
+  const breakerSummaryLines = normalizedBreakerSummary
+    ? normalizedBreakerSummary.split(/\r?\n/u)
+    : [];
+  const hasOverflowBreakerLines = breakerSummaryLines.length > 3;
+  const visibleBreakerSummary =
+    normalizedBreakerSummary !== null
+      ? hasOverflowBreakerLines && !breakerExpanded
+        ? breakerSummaryLines.slice(0, 3).join("\n")
+        : normalizedBreakerSummary
+      : null;
   const showVerificationBadge =
     verificationSummary.totalCount > 0 ||
     executionStatus === "completed" ||
     executionStatus === "failed";
+  const showLessonBadge =
+    lessonDistillationStatus === "required" || lessonDistillationStatus === "distilled";
+  const shortLessonId = distilledLessonId ? distilledLessonId.trim().slice(0, 8) || null : null;
+  const showVerificationRow =
+    showVerificationBadge || verificationRetryCount > 0 || showLessonBadge;
 
   const statusLabel = (value: ChecklistDagExecutionStatus): string => {
     switch (value) {
@@ -545,10 +582,15 @@ function ChecklistDagItemRow({
   return (
     <li
       ref={(node) => registerRow(item.id, node)}
+      data-slot="checklist-dag-item"
       data-checklist-item-id={item.id}
       data-depth={String(depth)}
       data-parent-id={dagItem.parentId ?? undefined}
       data-execution-status={executionStatus}
+      data-circuit-breaker={circuitBreakerTripped ? "tripped" : undefined}
+      data-lesson-distillation={
+        lessonDistillationStatus !== "not_required" ? lessonDistillationStatus : undefined
+      }
       data-highlighted={isHighlighted ? "true" : undefined}
       className={cn(
         "min-w-0 max-w-full rounded-md border border-transparent px-1.5 py-1 transition-colors motion-reduce:transition-none",
@@ -559,7 +601,12 @@ function ChecklistDagItemRow({
       )}
     >
       <div className="flex min-w-0 items-start gap-1.5 text-xs leading-snug">
-        {executionStatus === "completed" ? (
+        {circuitBreakerTripped ? (
+          <ShieldAlertIcon
+            className="mt-0.5 size-3.5 shrink-0 text-destructive"
+            aria-hidden="true"
+          />
+        ) : executionStatus === "completed" ? (
           <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0 text-success" aria-hidden="true" />
         ) : executionStatus === "failed" ? (
           <XCircleIcon className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />
@@ -602,6 +649,17 @@ function ChecklistDagItemRow({
             <Badge size="sm" variant={statusVariant(executionStatus)}>
               {currentStatusLabel}
             </Badge>
+            {circuitBreakerTripped ? (
+              <Badge size="sm" variant="error" data-slot="checklist-circuit-breaker-badge">
+                <ShieldAlertIcon aria-hidden="true" />
+                <span>{gt("Stopped")}</span>
+                <code className="font-mono">
+                  {consecutiveSameRootErrorCount > 0
+                    ? `circuit_breaker(${consecutiveSameRootErrorCount}×)`
+                    : "circuit_breaker"}
+                </code>
+              </Badge>
+            ) : null}
             {item.owner ? (
               <Badge size="sm" variant="secondary">
                 {item.owner}
@@ -651,14 +709,33 @@ function ChecklistDagItemRow({
             {item.text}
           </span>
 
-          {blockedReason !== null ? (
-            <p
-              data-slot="checklist-blocked-reason"
-              className="min-w-0 break-words [overflow-wrap:anywhere] rounded bg-warning/8 px-1.5 py-0.5 text-2xs text-warning-foreground"
-            >
-              <span className="font-medium">{gt("Blocked:")} </span>
-              {blockedReason}
-            </p>
+          {circuitBreakerTripped && visibleBreakerSummary !== null ? (
+            <div className="min-w-0 max-w-full space-y-1">
+              <div
+                role="note"
+                data-slot="checklist-circuit-breaker-summary"
+                className="min-w-0 max-w-full rounded bg-destructive/8 px-1.5 py-1 font-mono text-2xs leading-snug break-words [overflow-wrap:anywhere] whitespace-pre-line text-destructive-foreground"
+              >
+                {visibleBreakerSummary}
+              </div>
+              {hasOverflowBreakerLines ? (
+                <Button
+                  variant="ghost-muted"
+                  size="micro"
+                  aria-expanded={breakerExpanded}
+                  onClick={() => setBreakerExpanded((prev) => !prev)}
+                >
+                  <span>{gt("Show")}</span>
+                  <ChevronDownIcon
+                    aria-hidden="true"
+                    className={cn(
+                      "transition-transform motion-reduce:transition-none",
+                      !breakerExpanded && "-rotate-90",
+                    )}
+                  />
+                </Button>
+              ) : null}
+            </div>
           ) : null}
 
           {failureReason !== null ? (
@@ -671,39 +748,115 @@ function ChecklistDagItemRow({
             </p>
           ) : null}
 
-          {showVerificationBadge ? (
+          {distinctBlockedReason !== null ? (
+            <p
+              data-slot="checklist-blocked-reason"
+              className="min-w-0 break-words [overflow-wrap:anywhere] rounded bg-warning/8 px-1.5 py-0.5 text-2xs text-warning-foreground"
+            >
+              <span className="font-medium">{gt("Blocked:")} </span>
+              {distinctBlockedReason}
+            </p>
+          ) : null}
+
+          {showVerificationRow ? (
             <div
               data-slot="checklist-verification-row"
               className="flex min-w-0 max-w-full flex-wrap items-center gap-1"
             >
-              <Badge
-                size="sm"
-                variant={
-                  verificationSummary.status === "verified"
-                    ? "success"
-                    : verificationSummary.status === "failed"
+              {showVerificationBadge ? (
+                <>
+                  <Badge
+                    size="sm"
+                    variant={
+                      verificationSummary.status === "verified"
+                        ? "success"
+                        : verificationSummary.status === "failed"
+                          ? "error"
+                          : "outline"
+                    }
+                    data-slot="checklist-verification-badge"
+                    data-verification-status={verificationSummary.status}
+                  >
+                    {verificationSummary.status === "verified" ? (
+                      <ShieldCheckIcon aria-hidden="true" />
+                    ) : verificationSummary.status === "failed" ? (
+                      <ShieldAlertIcon aria-hidden="true" />
+                    ) : null}
+                    <span>
+                      {verificationSummary.status === "unverified"
+                        ? gt("Unverified")
+                        : verificationSummary.label}
+                    </span>
+                  </Badge>
+                  {verificationSummary.kinds.map((kind) => (
+                    <Badge key={kind} size="sm" variant="outline" data-verification-kind={kind}>
+                      {evidenceKindLabel(kind)}
+                    </Badge>
+                  ))}
+                </>
+              ) : null}
+              {verificationRetryCount > 0 ? (
+                <Badge
+                  size="sm"
+                  variant={
+                    circuitBreakerTripped
                       ? "error"
-                      : "outline"
-                }
-                data-slot="checklist-verification-badge"
-                data-verification-status={verificationSummary.status}
-              >
-                {verificationSummary.status === "verified" ? (
-                  <ShieldCheckIcon aria-hidden="true" />
-                ) : verificationSummary.status === "failed" ? (
-                  <ShieldAlertIcon aria-hidden="true" />
-                ) : null}
-                <span>
-                  {verificationSummary.status === "unverified"
-                    ? gt("Unverified")
-                    : verificationSummary.label}
-                </span>
-              </Badge>
-              {verificationSummary.kinds.map((kind) => (
-                <Badge key={kind} size="sm" variant="outline" data-verification-kind={kind}>
-                  {evidenceKindLabel(kind)}
+                      : verificationRetryCount >= 2
+                        ? "warning"
+                        : "outline"
+                  }
+                  data-slot="checklist-retry-chip"
+                  data-retry-count={String(verificationRetryCount)}
+                >
+                  <span className="tabular-nums">{`${gt("Retry")} ×${verificationRetryCount}`}</span>
                 </Badge>
-              ))}
+              ) : null}
+              {lessonDistillationStatus === "required" ? (
+                <Badge
+                  size="sm"
+                  variant="warning"
+                  data-slot="checklist-lesson-badge"
+                  data-lesson-status="required"
+                >
+                  <code className="font-mono">{"ec_lesson_add"}</code>
+                  <span>{gt("Required")}</span>
+                </Badge>
+              ) : lessonDistillationStatus === "distilled" ? (
+                distilledLessonId !== null ? (
+                  <Tooltip>
+                    <TooltipTrigger
+                      data-slot="checklist-lesson-badge"
+                      render={
+                        <Badge
+                          size="sm"
+                          variant="success"
+                          data-slot="checklist-lesson-badge"
+                          data-lesson-status="distilled"
+                          data-lesson-id={distilledLessonId}
+                        />
+                      }
+                    >
+                      <CheckIcon aria-hidden="true" />
+                      <code className="font-mono">
+                        {shortLessonId ? `lesson:${shortLessonId}` : "lesson:distilled"}
+                      </code>
+                    </TooltipTrigger>
+                    <TooltipPopup side="top">
+                      <code className="font-mono text-2xs">{distilledLessonId}</code>
+                    </TooltipPopup>
+                  </Tooltip>
+                ) : (
+                  <Badge
+                    size="sm"
+                    variant="success"
+                    data-slot="checklist-lesson-badge"
+                    data-lesson-status="distilled"
+                  >
+                    <CheckIcon aria-hidden="true" />
+                    <code className="font-mono">{"lesson:distilled"}</code>
+                  </Badge>
+                )
+              ) : null}
             </div>
           ) : null}
 

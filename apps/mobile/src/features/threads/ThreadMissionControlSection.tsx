@@ -864,7 +864,21 @@ function ChecklistDagRow(props: {
   const { node, workspaceCwd, isLast, onToggleCollapse, onOpenPinnedTaskDiff } = props;
   const { dagItem, depth, hasChildren, isCollapsed, rollup } = node;
   const gt = useGT();
-  const { item, executionStatus, blockingIds, receipt, blockedReason, failureReason } = dagItem;
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const {
+    item,
+    executionStatus,
+    blockingIds,
+    receipt,
+    blockedReason,
+    failureReason,
+    verificationRetryCount,
+    consecutiveSameRootErrorCount,
+    circuitBreakerTripped,
+    circuitBreakerSummary,
+    lessonDistillationStatus,
+    distilledLessonId,
+  } = dagItem;
   const baseSha = receipt?.baseSha ?? item.baseSha ?? null;
   const scopedFiles = receipt && receipt.files.length > 0 ? receipt.files : (item.files ?? []);
   const canOpenPinnedDiff = baseSha !== null;
@@ -875,9 +889,23 @@ function ChecklistDagRow(props: {
     [item.verificationEvidence],
   );
   const evidenceTone = verificationEvidenceTone(evidenceSummary, gt);
+  const normalizedBreakerSummary = circuitBreakerSummary?.trim() || null;
+  const distinctBlockedReason =
+    blockedReason !== null &&
+    (!circuitBreakerTripped ||
+      normalizedBreakerSummary === null ||
+      blockedReason.trim() !== normalizedBreakerSummary)
+      ? blockedReason
+      : null;
+  const summaryLines = normalizedBreakerSummary ? normalizedBreakerSummary.split(/\r?\n/u) : [];
+  const needsSummaryExpand =
+    normalizedBreakerSummary !== null &&
+    (summaryLines.length > 3 || normalizedBreakerSummary.length > 180);
+  const shortLessonId = distilledLessonId ? distilledLessonId.trim().slice(0, 8) || null : null;
 
-  const statusSymbol =
-    executionStatus === "completed"
+  const statusSymbol = circuitBreakerTripped
+    ? "exclamationmark.shield"
+    : executionStatus === "completed"
       ? "checkmark.circle.fill"
       : executionStatus === "failed"
         ? "xmark.circle.fill"
@@ -886,8 +914,9 @@ function ChecklistDagRow(props: {
           : executionStatus === "blocked"
             ? "clock"
             : "circle";
-  const statusTint =
-    executionStatus === "completed"
+  const statusTint = circuitBreakerTripped
+    ? "accent-adaptive-rose-600-400"
+    : executionStatus === "completed"
       ? "accent-adaptive-emerald-600-400"
       : executionStatus === "failed"
         ? "accent-adaptive-rose-600-400"
@@ -898,6 +927,21 @@ function ChecklistDagRow(props: {
             : "accent-icon-muted";
 
   const indentPx = Math.min(depth, 3) * 14;
+  const rowAccessibilityLabel = [
+    gt("Open task diff for {task}", { task: item.text }),
+    tone.label,
+    circuitBreakerTripped ? gt("Stopped") : null,
+    verificationRetryCount > 0 ? `${gt("Retry")} ×${verificationRetryCount}` : null,
+    lessonDistillationStatus === "required"
+      ? "lesson:required"
+      : lessonDistillationStatus === "distilled"
+        ? shortLessonId
+          ? `lesson:${shortLessonId}`
+          : "lesson:distilled"
+        : null,
+  ]
+    .filter((part): part is string => part !== null)
+    .join(" · ");
 
   const handleOpenDiff = () => {
     if (baseSha === null) return;
@@ -956,6 +1000,25 @@ function ChecklistDagRow(props: {
             pillClassName={tone.pillClassName}
             textClassName={tone.textClassName}
           />
+          {circuitBreakerTripped ? (
+            <>
+              <StatusPill
+                size="compact"
+                label={
+                  consecutiveSameRootErrorCount > 0
+                    ? `${gt("Stopped")} · ${consecutiveSameRootErrorCount}×`
+                    : gt("Stopped")
+                }
+                pillClassName="bg-subtle"
+                textClassName="text-adaptive-rose-600-400"
+              />
+              <View className="rounded-full bg-subtle px-2 py-0.5">
+                <Text className="font-mono text-2xs text-adaptive-rose-600-400">
+                  {"circuit_breaker"}
+                </Text>
+              </View>
+            </>
+          ) : null}
           {hasChildren ? (
             <View className="rounded-full bg-subtle px-2 py-0.5">
               <Text className="text-2xs tabular-nums text-foreground-muted">
@@ -973,6 +1036,42 @@ function ChecklistDagRow(props: {
               pillClassName={evidenceTone.pillClassName}
               textClassName={evidenceTone.textClassName}
             />
+          ) : null}
+          {verificationRetryCount > 0 ? (
+            <StatusPill
+              size="compact"
+              label={`${gt("Retry")} ×${verificationRetryCount}`}
+              pillClassName={
+                circuitBreakerTripped
+                  ? "bg-subtle"
+                  : verificationRetryCount >= 2
+                    ? "bg-warning"
+                    : "bg-subtle"
+              }
+              textClassName={
+                circuitBreakerTripped
+                  ? "text-adaptive-rose-600-400"
+                  : verificationRetryCount >= 2
+                    ? "text-warning-foreground"
+                    : "text-foreground-secondary"
+              }
+            />
+          ) : null}
+          {lessonDistillationStatus === "required" ? (
+            <View className="rounded-full bg-warning px-2 py-0.5">
+              <Text className="font-mono text-2xs font-ec-bold text-warning-foreground">
+                {"lesson:required"}
+              </Text>
+            </View>
+          ) : lessonDistillationStatus === "distilled" ? (
+            <View className="max-w-full rounded-full bg-subtle px-2 py-0.5">
+              <Text
+                numberOfLines={1}
+                className="font-mono text-2xs font-ec-bold text-adaptive-emerald-600-400"
+              >
+                {shortLessonId ? `lesson:${shortLessonId}` : "lesson:distilled"}
+              </Text>
+            </View>
           ) : null}
           {item.owner ? (
             <View className="rounded-full bg-subtle px-2 py-0.5">
@@ -1001,15 +1100,39 @@ function ChecklistDagRow(props: {
           ) : null}
         </View>
 
+        {circuitBreakerTripped && normalizedBreakerSummary !== null ? (
+          <View className="min-w-0 gap-1 rounded-lg border border-border bg-subtle px-2.5 py-2">
+            <Text
+              numberOfLines={summaryExpanded ? undefined : 4}
+              className="font-mono text-2xs leading-normal text-adaptive-rose-600-400"
+            >
+              {normalizedBreakerSummary}
+            </Text>
+            {needsSummaryExpand ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: summaryExpanded }}
+                hitSlop={8}
+                onPress={() => setSummaryExpanded((prev) => !prev)}
+                className="self-start active:opacity-70"
+              >
+                <Text className="text-2xs font-ec-bold text-primary-text">
+                  {summaryExpanded ? gt("Show less") : gt("Show more")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
         {failureReason !== null ? (
           <Text numberOfLines={2} className="text-2xs leading-normal text-adaptive-rose-600-400">
             {gt("Failed: {reason}", { reason: failureReason })}
           </Text>
         ) : null}
 
-        {blockedReason !== null ? (
+        {distinctBlockedReason !== null ? (
           <Text numberOfLines={2} className="text-2xs leading-normal text-warning-foreground">
-            {gt("Blocked: {reason}", { reason: blockedReason })}
+            {gt("Blocked: {reason}", { reason: distinctBlockedReason })}
           </Text>
         ) : null}
 
@@ -1043,7 +1166,7 @@ function ChecklistDagRow(props: {
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={gt("Open task diff for {task}", { task: item.text })}
+      accessibilityLabel={rowAccessibilityLabel}
       onPress={handleOpenDiff}
       className="active:bg-subtle"
     >

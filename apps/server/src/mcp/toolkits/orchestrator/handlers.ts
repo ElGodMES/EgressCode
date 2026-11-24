@@ -1,16 +1,89 @@
-import { OrchestratorMcpFailure } from "@egresscode/contracts";
+import {
+  type OrchestrationV2ThreadShell,
+  OrchestratorMcpFailure,
+  type ThreadId,
+} from "@egresscode/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
 
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
+import { delegatedRoleFromPrompt, isIndependentReviewerRole } from "../../delegatedTaskModes.ts";
 import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
+
+const MAX_REVIEWER_LINEAGE_DEPTH = 8;
+const INDEPENDENT_REVIEWER_THREAD_READ_DENIED =
+  "Independent Reviewer threads cannot read sibling or Coder threads via ec_thread_read (zero-chat-context isolation policy). Use ec_checklist, ec_diff, and ec_verify instead.";
+
+const isCallerIndependentReviewerThread = Effect.fn(
+  "OrchestratorHandlers.isCallerIndependentReviewerThread",
+)(function* (callerThreadId: ThreadId) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const shell = yield* threads
+    .getThreadShell(callerThreadId)
+    .pipe(Effect.orElseSucceed(() => null));
+  if (shell === null) return false;
+
+  let current:
+    | Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage" | "delegatedFrom">
+    | undefined = shell;
+  for (let depth = 0; depth < MAX_REVIEWER_LINEAGE_DEPTH && current !== undefined; depth += 1) {
+    if (current.delegatedFrom != null) {
+      const { messages } = yield* threads
+        .getThreadRecords(current.id, ["messages"], { messageRoles: ["user"] })
+        .pipe(
+          Effect.orElseSucceed(() => ({
+            messages: [] as ReadonlyArray<{ readonly text: string }>,
+          })),
+        );
+      const openingPrompt = messages[0]?.text;
+      return isIndependentReviewerRole(
+        delegatedRoleFromPrompt(openingPrompt),
+        openingPrompt,
+        current.title,
+      );
+    }
+    const parentThreadId: ThreadId | null = current.lineage?.parentThreadId ?? null;
+    if (current.lineage?.relationshipToParent !== "subagent" || parentThreadId === null) {
+      return false;
+    }
+    const childId: ThreadId = current.id;
+    const parent: {
+      readonly thread: Pick<
+        OrchestrationV2ThreadShell,
+        "id" | "title" | "lineage" | "delegatedFrom"
+      >;
+      readonly subagents: ReadonlyArray<{
+        readonly childThreadId: ThreadId | null;
+        readonly prompt: string;
+        readonly title: string | null;
+      }>;
+    } | null = yield* threads
+      .getThreadRecords(parentThreadId, ["subagents"], { subagentChildThreadIds: [childId] })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (parent === null) return false;
+    const parentTask = parent.subagents.find((task) => task.childThreadId === childId);
+    if (
+      parentTask !== undefined &&
+      isIndependentReviewerRole(
+        delegatedRoleFromPrompt(parentTask.prompt),
+        parentTask.prompt,
+        parentTask.title ?? current.title,
+      )
+    ) {
+      return true;
+    }
+    current = parent.thread;
+  }
+  return false;
+});
 
 const handlers = {
   orchestrator_capabilities: McpToolAccess.reads((input) =>
@@ -160,6 +233,15 @@ const handlers = {
   ec_thread_read: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
+      if (scope.thread !== undefined && input.threadId !== scope.thread.threadId) {
+        const isReviewer = yield* isCallerIndependentReviewerThread(scope.thread.threadId);
+        if (isReviewer) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: INDEPENDENT_REVIEWER_THREAD_READ_DENIED,
+          });
+        }
+      }
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.readThread(scope, input);
     }),

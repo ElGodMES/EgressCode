@@ -500,4 +500,230 @@ describe("Mission Control companion components and usage providers", () => {
     expect(PROVIDER_PRESENTATION.acpRegistry.label).toBe("ACP Registry");
     expect(PROVIDER_PRESENTATION.acpRegistry.driverKind).toBe("acpRegistry");
   });
+
+  it("renders circuit-breaker badge and 3-line summary while deduplicating fallback blockedReason and preserving distinct blockedReason", () => {
+    const breakerSummary = [
+      "Circuit breaker tripped after 3 identical verification failures.",
+      "Root error: TS2322 Property 'circuitBreakerTripped' is missing.",
+      "Action: revise verifyCmd or acceptanceCriteria before retrying.",
+    ].join("\n");
+
+    const overflowSummary = [
+      "Line 1: breaker tripped",
+      "Line 2: identical root error",
+      "Line 3: revise plan",
+      "Line 4: extra diagnostic detail",
+    ].join("\n");
+
+    const checklist: ReadonlyArray<OrchestrationV2ThreadScratchpadItem> = [
+      {
+        id: "cb-dedup",
+        text: "Fix contract schema drift",
+        status: "blocked",
+        verificationRetryCount: 3,
+        consecutiveSameRootErrorCount: 3,
+        circuitBreakerTripped: true,
+        circuitBreakerSummary: breakerSummary,
+      },
+      {
+        id: "cb-distinct-blocked",
+        text: "Migrate worker outbox",
+        status: "blocked",
+        blockedReason: "Waiting for maintainer approval on schema bump.",
+        verificationRetryCount: 3,
+        consecutiveSameRootErrorCount: 3,
+        circuitBreakerTripped: true,
+        circuitBreakerSummary: overflowSummary,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <MissionControlChecklistDag
+        environmentId={environmentId}
+        threadId={threadId}
+        checklist={checklist}
+        receipts={[]}
+      />,
+    );
+
+    // Split per list item so assertions verify per-item behavior cleanly
+    const dedupStart = html.indexOf('data-checklist-item-id="cb-dedup"');
+    const distinctStart = html.indexOf('data-checklist-item-id="cb-distinct-blocked"');
+    expect(dedupStart).toBeGreaterThan(-1);
+    expect(distinctStart).toBeGreaterThan(dedupStart);
+
+    const dedupHtml = html.slice(dedupStart, distinctStart);
+    const distinctHtml = html.slice(distinctStart);
+
+    // First item: circuit breaker tripped, badge + 3-line summary rendered, fallback blockedReason deduplicated
+    expect(dedupHtml).toContain('data-circuit-breaker="tripped"');
+    expect(dedupHtml).toContain('data-slot="checklist-circuit-breaker-badge"');
+    expect(dedupHtml).toContain("Stopped");
+    expect(dedupHtml).toContain("circuit_breaker(3×)");
+    expect(dedupHtml).toContain('data-slot="checklist-circuit-breaker-summary"');
+    expect(dedupHtml).toContain('role="note"');
+    expect(dedupHtml).toContain("[overflow-wrap:anywhere]");
+    expect(dedupHtml).toContain("Circuit breaker tripped after 3 identical verification failures.");
+    expect(dedupHtml).toContain("Action: revise verifyCmd or acceptanceCriteria before retrying.");
+    expect(dedupHtml).not.toContain('data-slot="checklist-blocked-reason"');
+    // Retry chip escalates to error tone when circuitBreakerTripped
+    expect(dedupHtml).toContain('data-slot="checklist-retry-chip"');
+    expect(dedupHtml).toContain('data-retry-count="3"');
+    expect(dedupHtml).toContain("Retry ×3");
+
+    // Second item: >3 line summary clamped to 3 lines with Show button, distinct blockedReason preserved below summary
+    expect(distinctHtml).toContain('data-slot="checklist-circuit-breaker-summary"');
+    expect(distinctHtml).toContain("Line 1: breaker tripped");
+    expect(distinctHtml).toContain("Line 3: revise plan");
+    expect(distinctHtml).not.toContain("Line 4: extra diagnostic detail");
+    expect(distinctHtml).toContain(">Show<");
+    expect(distinctHtml).toContain('data-slot="checklist-blocked-reason"');
+    expect(distinctHtml).toContain("Waiting for maintainer approval on schema bump.");
+    expect(distinctHtml.indexOf('data-slot="checklist-circuit-breaker-summary"')).toBeLessThan(
+      distinctHtml.indexOf('data-slot="checklist-blocked-reason"'),
+    );
+  });
+
+  it("renders verification retry counter chip with tone escalation even when verificationEvidence is empty", () => {
+    const checklist: ReadonlyArray<OrchestrationV2ThreadScratchpadItem> = [
+      {
+        id: "retry-zero",
+        text: "Fresh task with no retries",
+        status: "in_progress",
+        verificationRetryCount: 0,
+      },
+      {
+        id: "retry-one",
+        text: "Task with single retry",
+        status: "in_progress",
+        verificationRetryCount: 1,
+      },
+      {
+        id: "retry-two",
+        text: "Task at lesson distillation threshold",
+        status: "in_progress",
+        verificationRetryCount: 2,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <MissionControlChecklistDag
+        environmentId={environmentId}
+        threadId={threadId}
+        checklist={checklist}
+        receipts={[]}
+      />,
+    );
+
+    const zeroStart = html.indexOf('data-checklist-item-id="retry-zero"');
+    const oneStart = html.indexOf('data-checklist-item-id="retry-one"');
+    const twoStart = html.indexOf('data-checklist-item-id="retry-two"');
+    const zeroHtml = html.slice(zeroStart, oneStart);
+    const oneHtml = html.slice(oneStart, twoStart);
+    const twoHtml = html.slice(twoStart);
+
+    // 0 retries: hidden
+    expect(zeroHtml).not.toContain('data-slot="checklist-retry-chip"');
+    expect(zeroHtml).not.toContain('data-slot="checklist-verification-row"');
+
+    // 1 retry: renders verification row even without verificationEvidence, neutral outline badge
+    expect(oneHtml).toContain('data-slot="checklist-verification-row"');
+    expect(oneHtml).not.toContain('data-slot="checklist-verification-badge"');
+    expect(oneHtml).toContain('data-slot="checklist-retry-chip"');
+    expect(oneHtml).toContain('data-retry-count="1"');
+    expect(oneHtml).toContain("Retry ×1");
+    expect(oneHtml).toContain("border-input");
+
+    // 2+ retries: warning tone badge
+    expect(twoHtml).toContain('data-slot="checklist-retry-chip"');
+    expect(twoHtml).toContain('data-retry-count="2"');
+    expect(twoHtml).toContain("Retry ×2");
+    expect(twoHtml).toContain("bg-warning/8");
+  });
+
+  it("renders lesson distillation indicators for required and distilled items while hiding not_required and waived_non_constraint", () => {
+    const checklist: ReadonlyArray<OrchestrationV2ThreadScratchpadItem> = [
+      {
+        id: "lesson-not-required",
+        text: "No distillation needed",
+        status: "completed",
+        lessonDistillationStatus: "not_required",
+      },
+      {
+        id: "lesson-waived",
+        text: "Transient flake waived",
+        status: "completed",
+        lessonDistillationStatus: "waived_non_constraint",
+      },
+      {
+        id: "lesson-required",
+        text: "Must record lesson before settling",
+        status: "in_progress",
+        verificationRetryCount: 2,
+        lessonDistillationStatus: "required",
+      },
+      {
+        id: "lesson-distilled-with-id",
+        text: "Recorded lesson with hash id",
+        status: "completed",
+        verificationRetryCount: 2,
+        lessonDistillationStatus: "distilled",
+        distilledLessonId: "18f08cf2abcdef99",
+      },
+      {
+        id: "lesson-distilled-no-id",
+        text: "Recorded lesson without explicit id",
+        status: "completed",
+        verificationRetryCount: 2,
+        lessonDistillationStatus: "distilled",
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <MissionControlChecklistDag
+        environmentId={environmentId}
+        threadId={threadId}
+        checklist={checklist}
+        receipts={[]}
+      />,
+    );
+
+    const notReqStart = html.indexOf('data-checklist-item-id="lesson-not-required"');
+    const waivedStart = html.indexOf('data-checklist-item-id="lesson-waived"');
+    const reqStart = html.indexOf('data-checklist-item-id="lesson-required"');
+    const distIdStart = html.indexOf('data-checklist-item-id="lesson-distilled-with-id"');
+    const distNoIdStart = html.indexOf('data-checklist-item-id="lesson-distilled-no-id"');
+
+    const notReqHtml = html.slice(notReqStart, waivedStart);
+    const waivedHtml = html.slice(waivedStart, reqStart);
+    const reqHtml = html.slice(reqStart, distIdStart);
+    const distIdHtml = html.slice(distIdStart, distNoIdStart);
+    const distNoIdHtml = html.slice(distNoIdStart);
+
+    // not_required & waived_non_constraint hide the visual badge
+    expect(notReqHtml).not.toContain('data-slot="checklist-lesson-badge"');
+    expect(notReqHtml).not.toContain("data-lesson-distillation=");
+    expect(waivedHtml).not.toContain('data-slot="checklist-lesson-badge"');
+    expect(waivedHtml).toContain('data-lesson-distillation="waived_non_constraint"');
+
+    // required: warning badge with ec_lesson_add + Required
+    expect(reqHtml).toContain('data-lesson-distillation="required"');
+    expect(reqHtml).toContain('data-slot="checklist-lesson-badge"');
+    expect(reqHtml).toContain('data-lesson-status="required"');
+    expect(reqHtml).toContain("ec_lesson_add");
+    expect(reqHtml).toContain("Required");
+
+    // distilled with ID: success badge with 8-char truncated ID and no native title attribute
+    expect(distIdHtml).toContain('data-lesson-distillation="distilled"');
+    expect(distIdHtml).toContain('data-slot="checklist-lesson-badge"');
+    expect(distIdHtml).toContain('data-lesson-status="distilled"');
+    expect(distIdHtml).toContain('data-lesson-id="18f08cf2abcdef99"');
+    expect(distIdHtml).toContain("lesson:18f08cf2");
+    expect(distIdHtml).not.toContain(" title=");
+
+    // distilled without ID: fallback lesson:distilled
+    expect(distNoIdHtml).toContain('data-slot="checklist-lesson-badge"');
+    expect(distNoIdHtml).toContain('data-lesson-status="distilled"');
+    expect(distNoIdHtml).toContain("lesson:distilled");
+  });
 });

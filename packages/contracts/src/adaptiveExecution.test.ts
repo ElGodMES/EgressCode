@@ -17,6 +17,8 @@ import {
   EXECUTION_MODES,
   ExecutionModeTransition,
   ExecutionTelemetrySnapshot,
+  LESSON_DISTILLATION_STATUSES,
+  LessonDistillationStatus,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ScratchpadEntry,
   OrchestrationV2ThreadScratchpad,
@@ -327,6 +329,27 @@ describe("ScratchpadEntryMetadata, ChecklistItemStatus, VerificationEvidence, an
     expect(item.parentId).toBe("wave-1");
     expect(item.discoveredFromId).toBe("audit-1");
     expect(item.verificationEvidence).toEqual([evidence]);
+  });
+
+  it("round-trips LessonDistillationStatus and rejects invalid literals", () => {
+    const decodeDistillation = Schema.decodeUnknownSync(LessonDistillationStatus);
+    const encodeDistillation = Schema.encodeSync(LessonDistillationStatus);
+
+    expect(LESSON_DISTILLATION_STATUSES).toEqual([
+      "not_required",
+      "required",
+      "distilled",
+      "waived_non_constraint",
+    ]);
+
+    for (const status of LESSON_DISTILLATION_STATUSES) {
+      const decoded = decodeDistillation(status);
+      expect(decoded).toBe(status);
+      expect(encodeDistillation(decoded)).toBe(status);
+    }
+
+    expect(() => decodeDistillation("pending")).toThrow();
+    expect(() => decodeDistillation("")).toThrow();
   });
 
   it("round-trips ExecutionTelemetrySnapshot and extended OrchestrationV2ThreadScratchpad", () => {

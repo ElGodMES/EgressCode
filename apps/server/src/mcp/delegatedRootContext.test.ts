@@ -17,10 +17,19 @@ import {
   DELEGATED_ROOT_LESSONS_MAX_ENTRIES,
   DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES,
   DELEGATED_ROOT_TRUNCATION_MARKER,
+  loadPreinjectedRootContext,
   ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
   resolveWorkspaceTargetRoot,
   utf8ByteLength,
 } from "./delegatedRootContext.ts";
+import { NodeId, ThreadId } from "@egresscode/contracts";
+import * as ServerConfig from "../config.ts";
+import {
+  mutateTeamChecklist,
+  mutateTeamScratchpad,
+  recordTeamCompletionReceipt,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
 
 describe("boundRunWorkspaceRoot", () => {
   it("returns the earliest bound run's root and treats an unusable bound root as a stop", () => {
@@ -1124,6 +1133,119 @@ describe("delegatedRootContext", () => {
             role: "coder",
           });
           expect(bothEmpty).toBeUndefined();
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "omits all scratchpad entries and exposes full 40-char baseSha and verification receipts for independent reviewers",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-reviewer-ctx-root-" });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-reviewer-ctx-" }),
+            ),
+          );
+          const fullBaseSha = "abcdef0123456789abcdef0123456789abcdef01";
+          const headSha = "0123456789abcdef0123456789abcdef01234567";
+          const teamThreadId = ThreadId.make("thread:reviewer-isolation-ctx");
+
+          yield* Effect.gen(function* () {
+            const teamScope = yield* teamScratchpadScope(teamThreadId);
+            yield* mutateTeamChecklist(teamScope, {
+              action: "set",
+              items: [
+                {
+                  id: "p5-iso",
+                  text: "Enforce zero-chat reviewer isolation",
+                  owner: "Coder",
+                  files: ["apps/server/src/mcp/delegatedRootContext.ts"],
+                  acceptanceCriteria: "Reviewer sees spec, diff, and verification only",
+                  verifyCmd: "vp test run apps/server/src/mcp/delegatedRootContext.test.ts",
+                  baseSha: fullBaseSha,
+                },
+              ],
+            });
+            yield* mutateTeamScratchpad(teamScope, {
+              action: "append",
+              author: "Coder",
+              heading: "Verified fact note",
+              kind: "verified_fact",
+              verified: true,
+              note: "SECRET_VERIFIED_FACT_PROSE_MUST_NOT_LEAK_TO_REVIEWER",
+            });
+            yield* mutateTeamScratchpad(teamScope, {
+              action: "append",
+              author: "Coder",
+              heading: "Hypothesis note",
+              kind: "hypothesis",
+              verified: false,
+              note: "SECRET_HYPOTHESIS_PROSE_MUST_NOT_LEAK_TO_REVIEWER",
+            });
+            yield* recordTeamCompletionReceipt(teamScope, {
+              id: "rcpt_reviewer_iso_1",
+              taskId: NodeId.make("node:coder-iso-1"),
+              childThreadId: ThreadId.make("thread:coder-iso-child-1"),
+              checklistItemId: "p5-iso",
+              ownerRole: "coder",
+              baseSha: fullBaseSha,
+              headSha,
+              root,
+              files: ["apps/server/src/mcp/delegatedRootContext.ts"],
+              additions: 12,
+              deletions: 4,
+              status: "passed",
+              checks: [
+                {
+                  source: "test",
+                  exitCode: 0,
+                  errorCount: 0,
+                  warningCount: 0,
+                  summary: "vp test run apps/server/src/mcp/delegatedRootContext.test.ts",
+                },
+              ],
+              completedAt: "2026-11-24T12:00:00.000Z",
+            });
+
+            const loader = createDelegatedRootContextLoader();
+            const reviewerContext = yield* loadPreinjectedRootContext(loader, {
+              root,
+              teamScope,
+              role: "reviewer",
+              delegatedRole: "review",
+              task: "Audit p5-iso changes independently.",
+            });
+            expect(reviewerContext).toBeDefined();
+            expect(reviewerContext!).toContain("<preinjected_team_state>");
+            expect(reviewerContext!).toContain("p5-iso");
+            expect(reviewerContext!).toContain("Enforce zero-chat reviewer isolation");
+            expect(reviewerContext!).toContain("apps/server/src/mcp/delegatedRootContext.ts");
+            expect(reviewerContext!).toContain("Reviewer sees spec, diff, and verification only");
+            expect(reviewerContext!).toContain(`baseSha=${fullBaseSha}`);
+            expect(reviewerContext!).toContain("Verification Receipts:");
+            expect(reviewerContext!).toContain("test:exit=0,err=0");
+            expect(reviewerContext!).not.toContain("Scratchpad:");
+            expect(reviewerContext!).not.toContain(
+              "SECRET_VERIFIED_FACT_PROSE_MUST_NOT_LEAK_TO_REVIEWER",
+            );
+            expect(reviewerContext!).not.toContain(
+              "SECRET_HYPOTHESIS_PROSE_MUST_NOT_LEAK_TO_REVIEWER",
+            );
+
+            const coderContext = yield* loadPreinjectedRootContext(loader, {
+              root,
+              teamScope,
+              role: "coder",
+              delegatedRole: "coder",
+              task: "Continue implementation.",
+            });
+            expect(coderContext).toBeDefined();
+            expect(coderContext!).toContain("Scratchpad:");
+            expect(coderContext!).toContain("SECRET_VERIFIED_FACT_PROSE_MUST_NOT_LEAK_TO_REVIEWER");
+          }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, configLayer)));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

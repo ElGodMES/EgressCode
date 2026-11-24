@@ -40,12 +40,14 @@ export const REVIEWER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_lesson_read",
   "ec_lesson_search",
   "ec_lesson_add",
-  "ec_scratchpad",
   "ec_checklist",
   "ec_verify",
   "ec_verify_diff",
   "ec_build_hint",
 ]);
+
+/** Tools hidden from Independent Reviewer tools/list (both eager and deferred). */
+const REVIEWER_HIDDEN_TOOLS: ReadonlySet<string> = new Set(["ec_scratchpad", "ec_thread_search"]);
 
 export const CODER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_ws_map",
@@ -194,7 +196,8 @@ export const make = (
       return found;
     }),
     isListed: (providerSessionId, tool, role) =>
-      isDirectToolForRole(role, tool) ||
-      (role !== "inspector" && loaded.get(providerSessionId)?.has(tool) === true),
+      !(role === "reviewer" && REVIEWER_HIDDEN_TOOLS.has(tool)) &&
+      (isDirectToolForRole(role, tool) ||
+        (role !== "inspector" && loaded.get(providerSessionId)?.has(tool) === true)),
   });
 };

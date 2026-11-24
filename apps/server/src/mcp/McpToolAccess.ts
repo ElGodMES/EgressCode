@@ -462,7 +462,11 @@ const taskControlTools = new Set(["task_status", "task_cancel", "ec_background_w
 
 const plannerTools = new Set([...sharedReadOnlyTools, "ec_checklist", ...taskControlTools]);
 
-const reviewerTools = new Set([...sharedReadOnlyTools, "ec_verify", "ec_verify_diff"]);
+const reviewerTools = new Set([
+  ...sharedReadOnlyTools.filter((tool) => tool !== "ec_thread_search"),
+  "ec_verify",
+  "ec_verify_diff",
+]);
 
 const leafInspectorListedTools = INSPECTOR_CORE_TOOLS;
 
@@ -479,7 +483,6 @@ const reviewerListedTools = new Set([
   ...inspectorTools,
   ...reviewerTools,
   "ec_checklist",
-  "ec_scratchpad",
   "ec_build_hint",
   "component_workbench",
 ]);
@@ -536,16 +539,32 @@ function delegatedToolDenial(
   if (tool === "delegate_task" && (role === "inspector" || role === "planner")) {
     return restrictedDelegateTaskDenial(role, params);
   }
+  if (role === "inspector") {
+    if (tool === "ec_scratchpad" && params.action === "read") return undefined;
+  }
   if (role === "planner") {
     if (plannerTools.has(tool)) return undefined;
-    if (tool === "ec_scratchpad" && params.action === "append") return undefined;
+    if (tool === "ec_scratchpad" && (params.action === "read" || params.action === "append")) {
+      return undefined;
+    }
     if (tool === "ec_build_hint" && isAllowedBuildHintCheck(params)) return undefined;
     if (tool === "component_workbench" && isAllowedInlineHtmlWorkbench(params)) return undefined;
   }
   if (role === "reviewer") {
     if (reviewerTools.has(tool)) return undefined;
-    if (tool === "ec_scratchpad" && params.action === "read") {
-      return undefined;
+    if (tool === "ec_scratchpad") {
+      return new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message:
+          "The delegated reviewer role cannot access ec_scratchpad (zero-chat-context isolation policy). Use ec_checklist, ec_diff, and ec_verify instead.",
+      });
+    }
+    if (tool === "ec_thread_search") {
+      return new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message:
+          "The delegated reviewer role cannot access ec_thread_search (zero-chat-context isolation policy). Use ec_checklist, ec_diff, and ec_verify instead.",
+      });
     }
     if (tool === "ec_checklist" && (params.action === undefined || params.action === "read")) {
       return undefined;
@@ -568,11 +587,7 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
   if (Option.isNone(invocation) || invocation.value.thread === undefined) return;
   const scope = invocation.value;
   const threadId = invocation.value.thread.threadId;
-  if (
-    inspectorTools.has(name) ||
-    ((name === "ec_scratchpad" || name === "ec_checklist") && params.action === "read")
-  )
-    return;
+  if (inspectorTools.has(name) || (name === "ec_checklist" && params.action === "read")) return;
 
   const threadsAtCall = yield* Effect.serviceOption(
     ThreadManagementService.ThreadManagementService,

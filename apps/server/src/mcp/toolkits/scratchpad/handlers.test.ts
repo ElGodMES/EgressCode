@@ -43,6 +43,7 @@ import {
   readFullTeamScratchpad,
   readTeamDelegatedTaskContext,
   readTeamScratchpad,
+  recordChecklistVerificationAttempt,
   recordTeamCompletionReceipt,
   recordTeamDelegatedTaskContext,
   releaseTeamReservation,
@@ -2963,6 +2964,219 @@ it.effect(
         }).pipe(Effect.provide(makeBuildHintLayer(coderBId)));
         expect(reservedB?.clear).toBe(true);
         expect(reservedB?.reservation?.ownerThreadId).toBe(coderBId);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "blocks independentReviewer threads from all ec_scratchpad actions while keeping ec_checklist read access",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "scratchpad-reviewer-block-" });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+
+        const teamThreadId = ThreadId.make("thread:team-rev");
+        const reviewerByLineageId = ThreadId.make("thread:reviewer-lineage");
+        const reviewerByContextId = ThreadId.make("thread:reviewer-context");
+        const coderId = ThreadId.make("thread:coder-rev");
+
+        const makeSubagentShell = (
+          id: ThreadId,
+          parentThreadId: ThreadId,
+        ): OrchestrationV2ThreadShell => ({
+          ...liveThreadShell(id),
+          lineage: {
+            rootThreadId: parentThreadId,
+            relationshipToParent: "subagent",
+            parentThreadId,
+          },
+        });
+
+        const makeLayer = makeCallerLayer(
+          {
+            [teamThreadId]: liveThreadShell(teamThreadId),
+            [reviewerByLineageId]: makeSubagentShell(reviewerByLineageId, teamThreadId),
+            [reviewerByContextId]: makeSubagentShell(reviewerByContextId, teamThreadId),
+            [coderId]: makeSubagentShell(coderId, teamThreadId),
+          },
+          configLayer,
+          {
+            [teamThreadId]: [
+              {
+                origin: "app_owned",
+                childThreadId: reviewerByLineageId,
+                prompt: taskPrompt({ task: "Adversarial review of diff", role: "review" }),
+              },
+              {
+                origin: "app_owned",
+                childThreadId: reviewerByContextId,
+                prompt: "Audit PR changes",
+              },
+              {
+                origin: "app_owned",
+                childThreadId: coderId,
+                prompt: taskPrompt({ task: "Implement slice", role: "implementation" }),
+              },
+            ],
+          },
+        );
+
+        yield* pinClock;
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make("node:reviewer-ctx"),
+          childThreadId: reviewerByContextId,
+          ownerRole: "security-reviewer",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+
+        // Seed scratchpad & checklist as Orchestrator.
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              note: "Internal implementation note",
+            }),
+          );
+          yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: [{ id: "slice-1", text: "Implement slice" }],
+            }),
+          );
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+
+        // Both reviewer threads are denied on ALL ec_scratchpad actions with policy guidance.
+        for (const reviewerId of [reviewerByLineageId, reviewerByContextId] as const) {
+          for (const params of [
+            { action: "read" as const },
+            { action: "append" as const, note: "should be blocked" },
+            { action: "write" as const, note: "should be blocked" },
+            { action: "clear" as const },
+          ]) {
+            const failure = yield* expectMcpFailure(
+              Effect.gen(function* () {
+                const toolkit = yield* ScratchpadToolkit;
+                return yield* toolkit
+                  .handle("ec_scratchpad", params)
+                  .pipe(Stream.unwrap, Stream.runCollect);
+              }).pipe(Effect.provide(makeLayer(reviewerId, true))),
+            );
+            expect(failure.code).toBe("capability_denied");
+            if (params.action === "read" || reviewerId === reviewerByContextId) {
+              expect(failure.message).toContain("ec_checklist");
+              expect(failure.message).toContain("ec_diff");
+              expect(failure.message).toContain("ec_verify");
+            }
+          }
+
+          // Reviewer still retains ec_checklist read access.
+          const checklistRead = yield* Effect.gen(function* () {
+            const toolkit = yield* ScratchpadToolkit;
+            return yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
+          }).pipe(Effect.provide(makeLayer(reviewerId, true)));
+          expect(checklistRead?.items).toHaveLength(1);
+        }
+
+        // Coder retains full ec_scratchpad access.
+        const coderRead = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
+        }).pipe(Effect.provide(makeLayer(coderId, true)));
+        expect(coderRead?.notes).toContain("Internal implementation note");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "exposes lessonDistillationStatus and distilledLessonId on ec_checklist and enforces retry distillation gate",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "checklist-distill-tool-" });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-distill-tool");
+
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: [{ id: "slice-distill", text: "Fix flaky parser", status: "in_progress" }],
+            }),
+          );
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+
+        yield* recordChecklistVerificationAttempt(scope, {
+          id: "slice-distill",
+          passed: false,
+          rootErrorSignature: "parse err 1",
+        }).pipe(Effect.provide(configLayer));
+        yield* recordChecklistVerificationAttempt(scope, {
+          id: "slice-distill",
+          passed: false,
+          rootErrorSignature: "parse err 2",
+        }).pipe(Effect.provide(configLayer));
+
+        const evidence = [
+          {
+            kind: "test" as const,
+            passed: true,
+            summary: "Parser tests green",
+            recordedAt: "2026-11-24T08:30:00.000Z",
+          },
+        ];
+
+        const blocked = yield* expectMcpFailure(
+          Effect.gen(function* () {
+            const toolkit = yield* ScratchpadToolkit;
+            return yield* toolkit
+              .handle("ec_checklist", {
+                action: "update_item",
+                id: "slice-distill",
+                status: "completed",
+                enforceEvidenceGate: true,
+                verificationEvidence: evidence,
+              })
+              .pipe(Stream.unwrap, Stream.runCollect);
+          }).pipe(Effect.provide(makeLayer(teamThreadId, false))),
+        );
+        expect(blocked.code).toBe("invalid_request");
+
+        const completed = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update_item",
+              id: "slice-distill",
+              status: "completed",
+              enforceEvidenceGate: true,
+              verificationEvidence: evidence,
+              lessonDistillationStatus: "distilled",
+              distilledLessonId: "les-12345678",
+            }),
+          );
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+        const done = completed?.items.find((item) => item.id === "slice-distill");
+        expect(done?.status).toBe("completed");
+        expect(done?.lessonDistillationStatus).toBe("distilled");
+        expect(done?.distilledLessonId).toBe("les-12345678");
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

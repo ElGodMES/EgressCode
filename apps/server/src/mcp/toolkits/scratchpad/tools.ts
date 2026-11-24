@@ -1,5 +1,6 @@
 import {
   ChecklistItemStatus,
+  LessonDistillationStatus,
   OrchestrationV2ScratchpadEntry,
   OrchestrationV2ThreadScratchpadItem,
   OrchestratorMcpFailure,
@@ -41,6 +42,8 @@ const ChecklistMetadataParams = {
   verificationEvidence: Schema.optional(
     Schema.Array(VerificationEvidence).check(Schema.isMaxLength(50)),
   ),
+  lessonDistillationStatus: Schema.optional(LessonDistillationStatus),
+  distilledLessonId: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
 };
 
 const ChecklistItemInputSchema = Schema.Struct({

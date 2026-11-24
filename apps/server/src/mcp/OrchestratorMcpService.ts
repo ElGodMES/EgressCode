@@ -225,6 +225,7 @@ import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import {
   claimChecklistItemForDelegation,
   delegatedTaskTerminalStatus,
+  findTeamDelegatedTaskContextByChildThread,
   findTeamDelegatedTaskContextByResumedFrom,
   hasDelegatedFinalSummary,
   listTeamCompletionReceipts,
@@ -247,10 +248,71 @@ import {
   transferTeamReservationsByOwner,
   withTeamDelegatedTaskRegistration,
 } from "../teamScratchpadStore.ts";
+import { findOutOfScopeChangedFiles } from "../review/forbiddenDiffPatterns.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+
+const FULL_HEX_SHA_RE = /^[0-9a-f]{40}$/i;
+const REVIEWER_HANDOFF_DIFF_MAX_BYTES = 10_240;
+const MAX_REVIEWER_LINEAGE_DEPTH = 8;
+const INDEPENDENT_REVIEWER_THREAD_READ_DENIED =
+  "Independent Reviewer threads cannot read sibling or Coder threads via ec_thread_read (zero-chat-context isolation policy). Use ec_checklist, ec_diff, and ec_verify instead.";
+
+function isFullHexSha(value: string | null | undefined): value is string {
+  return value !== undefined && value !== null && FULL_HEX_SHA_RE.test(value.trim());
+}
+
+function extractDiffFilePaths(diffText: string): ReadonlyArray<string> {
+  const seen = new Set<string>();
+  const paths: Array<string> = [];
+  for (const line of diffText.split(/\r?\n/)) {
+    const match = /^diff --git a\/(.+?) b\/(.+?)$/.exec(line);
+    if (!match) continue;
+    const candidate = (match[2] ?? "")
+      .trim()
+      .replace(/^"+|"+$/g, "")
+      .replaceAll("\\", "/")
+      .replace(/^(?:\.\/)+/, "")
+      .replace(/\/+$/, "");
+    if (candidate.length === 0 || seen.has(candidate)) continue;
+    seen.add(candidate);
+    paths.push(candidate);
+  }
+  return paths;
+}
+
+function formatReviewerDiffTruncationHint(
+  totalBytes: number,
+  limitBytes: number,
+  baseSha: string | null,
+  label: "diff" | "handoff",
+): string {
+  const ecDiffCall = baseSha !== null ? `call ec_diff with baseRef: "${baseSha}"` : "call ec_diff";
+  return `[... ${label} truncated from ${totalBytes} to ${limitBytes} UTF-8 bytes; ${ecDiffCall} for full diff ...]`;
+}
+
+function truncateReviewerDiffUtf8(
+  diffText: string,
+  maxBytes: number,
+  baseSha: string | null,
+): string {
+  const bytes = Buffer.from(diffText, "utf8");
+  if (bytes.length <= maxBytes) return diffText;
+  const marker = `\n${formatReviewerDiffTruncationHint(bytes.length, maxBytes, baseSha, "diff")}`;
+  const markerBytes = Buffer.byteLength(marker, "utf8");
+  if (maxBytes <= markerBytes) {
+    return new TextDecoder().decode(bytes.subarray(0, maxBytes), { stream: true });
+  }
+  const bodyBudget = maxBytes - markerBytes;
+  const lastNewline = bytes.lastIndexOf(10, bodyBudget);
+  const prefix =
+    lastNewline > 0
+      ? bytes.subarray(0, lastNewline).toString("utf8").replace(/\r$/, "")
+      : new TextDecoder().decode(bytes.subarray(0, bodyBudget), { stream: true });
+  return `${prefix}${marker}`;
+}
 
 function normalizeDelegatedOwnerRole(
   role: string | undefined,
@@ -3637,6 +3699,78 @@ const make = Effect.gen(function* () {
       : Effect.void;
   };
 
+  const isCallerIndependentReviewer = Effect.fn(
+    "OrchestratorMcpService.isCallerIndependentReviewer",
+  )(function* (callerThreadId: ThreadId) {
+    const store = yield* resolveTeamScopeOption(callerThreadId).pipe(
+      Effect.catchCause(() => Effect.succeedNone),
+    );
+    if (Option.isSome(store)) {
+      const delegatedTask = yield* store.value
+        .provide(findTeamDelegatedTaskContextByChildThread(store.value.scope, callerThreadId))
+        .pipe(Effect.catchCause(() => Effect.undefined));
+      if (delegatedTask !== undefined && isIndependentReviewerRole(delegatedTask.ownerRole)) {
+        return true;
+      }
+    }
+    const shell = yield* threadManagement
+      .getThreadShell(callerThreadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (shell === null) return false;
+    let current:
+      | Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage" | "delegatedFrom">
+      | undefined = shell;
+    for (let depth = 0; depth < MAX_REVIEWER_LINEAGE_DEPTH && current !== undefined; depth += 1) {
+      if (current.delegatedFrom != null) {
+        const { messages } = yield* threadManagement
+          .getThreadRecords(current.id, ["messages"], { messageRoles: ["user"] })
+          .pipe(
+            Effect.orElseSucceed(() => ({
+              messages: [] as ReadonlyArray<{ readonly text: string }>,
+            })),
+          );
+        const openingPrompt = messages[0]?.text;
+        return isIndependentReviewerRole(
+          delegatedRoleFromPrompt(openingPrompt),
+          openingPrompt,
+          current.title,
+        );
+      }
+      const parentThreadId: ThreadId | null = current.lineage?.parentThreadId ?? null;
+      if (current.lineage?.relationshipToParent !== "subagent" || parentThreadId === null) {
+        return false;
+      }
+      const childId: ThreadId = current.id;
+      const parent: {
+        readonly thread: Pick<
+          OrchestrationV2ThreadShell,
+          "id" | "title" | "lineage" | "delegatedFrom"
+        >;
+        readonly subagents: ReadonlyArray<{
+          readonly childThreadId: ThreadId | null;
+          readonly prompt: string;
+          readonly title: string | null;
+        }>;
+      } | null = yield* threadManagement
+        .getThreadRecords(parentThreadId, ["subagents"], { subagentChildThreadIds: [childId] })
+        .pipe(Effect.orElseSucceed(() => null));
+      if (parent === null) return false;
+      const parentTask = parent.subagents.find((task) => task.childThreadId === childId);
+      if (
+        parentTask !== undefined &&
+        isIndependentReviewerRole(
+          delegatedRoleFromPrompt(parentTask.prompt),
+          parentTask.prompt,
+          parentTask.title ?? current.title,
+        )
+      ) {
+        return true;
+      }
+      current = parent.thread;
+    }
+    return false;
+  });
+
   const loadReadableThread = Effect.fn("OrchestratorMcpService.loadReadableThread")(function* (
     scope: McpInvocationScope,
     threadId: ThreadId,
@@ -4478,7 +4612,12 @@ const make = Effect.gen(function* () {
   const loadHandoffContext = Effect.fn("OrchestratorMcpService.loadHandoffContext")(function* (
     scope: McpThreadInvocationScope,
     handoffTaskIds: ReadonlyArray<NodeId> | undefined,
-    options?: { readonly independentReviewer?: boolean | undefined },
+    options?: {
+      readonly independentReviewer?: boolean | undefined;
+      readonly parentThread?:
+        | Pick<OrchestrationV2ThreadShell, "worktreePath" | "projectId">
+        | undefined;
+    },
   ) {
     if (handoffTaskIds === undefined || handoffTaskIds.length === 0) return undefined;
     const independentReviewer = options?.independentReviewer === true;
@@ -4492,7 +4631,27 @@ const make = Effect.gen(function* () {
           .provide(listTeamCompletionReceipts(store.value.scope))
           .pipe(Effect.catchCause(() => Effect.succeed([])))
       : [];
-    const summaries = [];
+    const checklistItems =
+      independentReviewer && Option.isSome(store)
+        ? yield* store.value.provide(readTeamChecklist(store.value.scope)).pipe(
+            Effect.map((result) => result.items),
+            Effect.catchCause(() => Effect.succeed([])),
+          )
+        : [];
+    const fallbackProjectRoot =
+      independentReviewer && options?.parentThread !== undefined
+        ? (options.parentThread.worktreePath ??
+          Option.getOrUndefined(
+            yield* projects
+              .getById(options.parentThread.projectId)
+              .pipe(Effect.catchCause(() => Effect.succeedNone)),
+          )?.workspaceRoot)
+        : undefined;
+    const summaries: Array<{
+      readonly id: NodeId;
+      readonly summary: string;
+      readonly baseSha: string | null;
+    }> = [];
     for (const id of ids) {
       const task = tasks.find(
         (candidate) =>
@@ -4517,18 +4676,220 @@ const make = Effect.gen(function* () {
           `Handoff task ${id} must be a completed sibling with a final summary.`,
         );
       }
-      // If the sibling already recorded its verbatim summary to the shared
-      // scratchpad, ship a compact pointer instead of duplicating the body.
       const taskContext = Option.isSome(store)
         ? yield* store.value
             .provide(readTeamDelegatedTaskContext(store.value.scope, id))
             .pipe(Effect.catchCause(() => Effect.undefined))
         : undefined;
+      const receipt = receipts.find((candidate) => candidate.taskId === id);
+
+      if (independentReviewer) {
+        const receiptRole = receipt?.ownerRole ?? taskContext?.ownerRole;
+        const receiptChildThreadId = receipt?.childThreadId ?? task?.childThreadId ?? null;
+        let receiptTurnItems: ReadonlyArray<OrchestrationV2TurnItem> | undefined;
+        if (
+          receipt !== undefined &&
+          receipt.files.length > 0 &&
+          receiptChildThreadId !== null &&
+          isReadOnlyDelegatedRole(receiptRole, task?.prompt)
+        ) {
+          const childRecords = yield* threadManagement
+            .getThreadRecords(receiptChildThreadId, ["runs", "turnItems"], {
+              turnItemTypes: ["file_change", "dynamic_tool"],
+            })
+            .pipe(Effect.catchCause(() => Effect.undefined));
+          if (childRecords !== undefined) {
+            const taskRunIds = new Set(
+              childRecords.runs.filter((run) => run.delegatedTaskId === id).map((run) => run.id),
+            );
+            receiptTurnItems =
+              taskRunIds.size > 0
+                ? childRecords.turnItems.filter(
+                    (item) =>
+                      item.runId === undefined || item.runId === null || taskRunIds.has(item.runId),
+                  )
+                : childRecords.turnItems;
+          }
+        }
+        const filteredReceipt = filterReadOnlyDelegatedReceiptFiles({
+          role: receiptRole,
+          prompt: task?.prompt,
+          files: receipt?.files,
+          additions: receipt?.additions,
+          deletions: receipt?.deletions,
+          turnItems: receiptTurnItems,
+        });
+        const linkedChecklistItemId = taskContext?.checklistItemId ?? receipt?.checklistItemId;
+        const checklistItem =
+          linkedChecklistItemId !== undefined
+            ? checklistItems.find((candidate) => candidate.id === linkedChecklistItemId)
+            : undefined;
+        const shaCandidates = [
+          checklistItem?.baseSha?.trim(),
+          taskContext?.baseSha?.trim(),
+          receipt?.baseSha?.trim(),
+        ].filter(
+          (candidate): candidate is string => candidate !== undefined && candidate.length > 0,
+        );
+        const fullBaseSha =
+          shaCandidates.find((candidate) => isFullHexSha(candidate)) ?? shaCandidates[0] ?? null;
+
+        let diffRoot =
+          receipt?.root?.trim() ||
+          taskContext?.root?.trim() ||
+          checklistItem?.root?.trim() ||
+          undefined;
+        if (diffRoot === undefined && receiptChildThreadId !== null) {
+          const childShell = yield* threadManagement
+            .getThreadShell(receiptChildThreadId)
+            .pipe(Effect.catchCause(() => Effect.succeed(null)));
+          diffRoot = childShell?.worktreePath ?? undefined;
+        }
+        diffRoot ??= fallbackProjectRoot;
+
+        const rawDiff =
+          diffRoot !== undefined && fullBaseSha !== null
+            ? yield* gitDriver
+                .execute({
+                  operation: "OrchestratorMcpService.reviewerHandoffDiff",
+                  cwd: diffRoot,
+                  args: [
+                    "-c",
+                    "core.quotePath=false",
+                    "--no-optional-locks",
+                    "diff",
+                    "--no-color",
+                    "--no-renames",
+                    fullBaseSha,
+                    "--",
+                  ],
+                  allowNonZeroExit: true,
+                })
+                .pipe(
+                  Effect.map((result) =>
+                    Number(result.exitCode) === 0 ? result.stdout.trimEnd() : null,
+                  ),
+                  Effect.catchCause(() => Effect.succeed(null)),
+                )
+            : null;
+
+        const diffPaths =
+          rawDiff !== null && rawDiff.length > 0 ? extractDiffFilePaths(rawDiff) : [];
+        const changedFiles = [
+          ...new Set([
+            ...diffPaths,
+            ...filteredReceipt.files.map((file) =>
+              file
+                .trim()
+                .replace(/^"+|"+$/g, "")
+                .replaceAll("\\", "/")
+                .replace(/^(?:\.\/)+/, "")
+                .replace(/\/+$/, ""),
+            ),
+          ]),
+        ]
+          .filter((file) => file.length > 0)
+          .toSorted();
+        const outOfScopeFiles = findOutOfScopeChangedFiles(
+          changedFiles,
+          checklistItem?.files ?? [],
+          diffRoot,
+        );
+
+        const plannerSpecLines = [
+          "#### Planner Spec",
+          `- id: ${checklistItem?.id ?? linkedChecklistItemId ?? "(unlinked)"}`,
+          ...(checklistItem?.text ? [`- text: ${checklistItem.text}`] : []),
+          ...(checklistItem?.files && checklistItem.files.length > 0
+            ? [`- files: [${checklistItem.files.join(", ")}]`]
+            : []),
+          ...(checklistItem?.acceptanceCriteria
+            ? [`- acceptanceCriteria: ${checklistItem.acceptanceCriteria}`]
+            : []),
+          ...(checklistItem?.verifyCmd ? [`- verifyCmd: ${checklistItem.verifyCmd}`] : []),
+          `- baseSha: ${fullBaseSha ?? "unpinned"}`,
+        ];
+
+        const diffBudget = Math.max(
+          2_048,
+          Math.min(REVIEWER_HANDOFF_DIFF_MAX_BYTES, Math.floor(12_288 / Math.max(1, ids.length))),
+        );
+        const ecDiffCall =
+          fullBaseSha !== null ? `ec_diff with baseRef: "${fullBaseSha}"` : "ec_diff";
+        const diffSectionLines =
+          rawDiff !== null && rawDiff.length > 0
+            ? [
+                `#### Raw git diff (vs ${fullBaseSha})`,
+                "```diff",
+                truncateReviewerDiffUtf8(rawDiff, diffBudget, fullBaseSha),
+                "```",
+                `- inspect full or untracked changes via ${ecDiffCall}.`,
+              ]
+            : [
+                `#### Raw git diff${fullBaseSha !== null ? ` (vs ${fullBaseSha})` : ""}`,
+                `- no tracked diff captured; inspect workspace changes via ${ecDiffCall}.`,
+              ];
+
+        const checkLines =
+          receipt === undefined || receipt.checks.length === 0
+            ? ["- checks: (none recorded on receipt)"]
+            : [
+                "- checks:",
+                ...receipt.checks.map(
+                  (check) =>
+                    `  - ${check.source}: exit=${check.exitCode}, errors=${check.errorCount}, warnings=${check.warningCount}${check.summary ? ` | ${check.summary}` : ""}`,
+                ),
+              ];
+        const evidenceLines =
+          checklistItem?.verificationEvidence !== undefined &&
+          checklistItem.verificationEvidence.length > 0
+            ? [
+                "- verificationEvidence:",
+                ...checklistItem.verificationEvidence
+                  .slice(-5)
+                  .map(
+                    (ev) =>
+                      `  - ${ev.kind}: ${ev.passed ? "passed" : "failed"} | ${ev.summary}${ev.command ? ` (${ev.command})` : ""}`,
+                  ),
+              ]
+            : [];
+        const verificationLines = [
+          "#### Verification Gate Output",
+          `- receiptStatus: ${receipt?.status ?? "none"}`,
+          ...(fullBaseSha !== null || receipt?.headSha
+            ? [`- commits: ${fullBaseSha ?? "unknown"}..${receipt?.headSha ?? "unknown"}`]
+            : []),
+          ...(changedFiles.length > 0
+            ? [
+                `- files: ${changedFiles.slice(0, 16).join(", ")} (+${filteredReceipt.additions}/-${filteredReceipt.deletions})`,
+              ]
+            : []),
+          ...(outOfScopeFiles.length > 0
+            ? [
+                `- outOfScopeFiles: [${outOfScopeFiles.join(", ")}] (modified outside Planner Spec files scope)`,
+              ]
+            : []),
+          ...checkLines,
+          ...evidenceLines,
+          `- verify independently via ${ecDiffCall} and ec_verify.`,
+        ];
+
+        const reviewerSections = [
+          `Task ${id} (${task?.status ?? "completed"}): strict zero-chat-context review packet (Coder prose and scratchpad omitted).`,
+          plannerSpecLines.join("\n"),
+          diffSectionLines.join("\n"),
+          verificationLines.join("\n"),
+        ];
+        summaries.push({ id, summary: reviewerSections.join("\n\n"), baseSha: fullBaseSha });
+        continue;
+      }
+
+      // If the sibling already recorded its verbatim summary to the shared
+      // scratchpad, ship a compact pointer instead of duplicating the body.
       if (
         taskContext?.recordToScratchpad !== undefined &&
         taskContext.scratchpadRecordedKey !== undefined
       ) {
-        const receipt = receipts.find((candidate) => candidate.taskId === id);
         const receiptRole = receipt?.ownerRole ?? taskContext.ownerRole;
         const receiptChildThreadId = receipt?.childThreadId ?? task?.childThreadId ?? null;
         let receiptTurnItems: ReadonlyArray<OrchestrationV2TurnItem> | undefined;
@@ -4564,32 +4925,6 @@ const make = Effect.gen(function* () {
           deletions: receipt?.deletions,
           turnItems: receiptTurnItems,
         });
-        if (independentReviewer) {
-          const checkSummary =
-            receipt === undefined || receipt.checks.length === 0
-              ? undefined
-              : receipt.checks
-                  .map((c) => `${c.source}:exit=${c.exitCode},err=${c.errorCount}`)
-                  .join("; ");
-          const objectiveLines = [
-            `Task ${id} (${task?.status ?? "completed"}): objective evidence summary (peer conclusions omitted for independent review).`,
-            ...(taskContext.checklistItemId
-              ? [`- checklistItemId: ${taskContext.checklistItemId}`]
-              : []),
-            ...(receipt?.baseSha || receipt?.headSha
-              ? [`- commits: ${receipt.baseSha ?? "unknown"}..${receipt.headSha ?? "unknown"}`]
-              : []),
-            ...(filteredReceipt.files.length > 0
-              ? [
-                  `- files: ${filteredReceipt.files.slice(0, 12).join(", ")} (+${filteredReceipt.additions}/-${filteredReceipt.deletions})`,
-                ]
-              : []),
-            ...(checkSummary !== undefined ? [`- checks: ${checkSummary}`] : []),
-            "- verify independently via ec_diff and ec_verify.",
-          ];
-          summaries.push({ id, summary: objectiveLines.join("\n") });
-          continue;
-        }
         const pointer = formatHandoffPointer({
           taskId: id,
           status: task?.status ?? "completed",
@@ -4600,21 +4935,23 @@ const make = Effect.gen(function* () {
           summary,
           maxBytes: HANDOFF_POINTER_MAX_BYTES - Buffer.byteLength(`### Handoff (${id})\n`, "utf8"),
         });
-        summaries.push({ id, summary: pointer });
+        summaries.push({ id, summary: pointer, baseSha: null });
         continue;
       }
-      summaries.push({ id, summary });
+      summaries.push({ id, summary, baseSha: null });
     }
 
     const headings = summaries.map(({ id }) => `### Handoff (${id})\n`);
     let remaining = 32_768 - Buffer.byteLength(formatHandoffContext(headings.join("\n\n"))) - 8;
-    const sections = summaries.map(({ summary }, index) => {
+    const sections = summaries.map(({ summary, baseSha }, index) => {
       const limit = Math.max(
         0,
         Math.min(16_384, Math.floor(remaining / (summaries.length - index))),
       );
       const bytes = Buffer.from(summary, "utf8");
-      const marker = `\n[... handoff truncated from ${bytes.length} to ${limit} UTF-8 bytes; call ec_thread_read for full output ...]`;
+      const marker = independentReviewer
+        ? `\n${formatReviewerDiffTruncationHint(bytes.length, limit, baseSha, "handoff")}`
+        : `\n[... handoff truncated from ${bytes.length} to ${limit} UTF-8 bytes; call ec_thread_read for full output ...]`;
       const markerBytes = Buffer.byteLength(marker, "utf8");
       const bounded =
         bytes.length <= limit
@@ -6022,6 +6359,16 @@ const make = Effect.gen(function* () {
             `Checklist item ${options.checklistItemId} does not exist.`,
           );
         }
+        if (item.circuitBreakerTripped === true) {
+          const summaryBlock =
+            item.circuitBreakerSummary !== undefined && item.circuitBreakerSummary.trim().length > 0
+              ? `\n${item.circuitBreakerSummary.trim()}`
+              : "";
+          return yield* failure(
+            "invalid_request",
+            `Checklist item ${options.checklistItemId} has its circuit breaker tripped. Escalate to Planner to revise text, acceptanceCriteria, verifyCmd, or files before retrying Coder.${summaryBlock}`,
+          );
+        }
         if (item.status === "in_progress" && item.claim === options.claimToken) return;
         if (
           options.expectedPreviousClaimToken !== undefined &&
@@ -6115,6 +6462,57 @@ const make = Effect.gen(function* () {
             }),
           );
         }
+        let effectiveBaseSha =
+          registration.baseSha !== null && registration.baseSha.trim().length > 0
+            ? registration.baseSha.trim()
+            : null;
+        if (registration.checklistItemId !== undefined) {
+          if (!isFullHexSha(effectiveBaseSha) && normalizedRoot !== undefined) {
+            const resolvedHead = yield* gitDriver
+              .resolveCommit({ cwd: normalizedRoot, revision: "HEAD" })
+              .pipe(
+                Effect.map((resolved) => {
+                  const trimmed = resolved.commitSha.trim();
+                  return isFullHexSha(trimmed) ? trimmed : null;
+                }),
+                Effect.catchCause(() => Effect.succeed(null)),
+              );
+            if (resolvedHead !== null) {
+              effectiveBaseSha = resolvedHead;
+            }
+          }
+          if (isFullHexSha(effectiveBaseSha)) {
+            const pinnedChecklist = yield* store.value
+              .provide(
+                mutateTeamChecklist(
+                  store.value.scope,
+                  {
+                    action: "update_item",
+                    id: registration.checklistItemId,
+                    baseSha: effectiveBaseSha,
+                  },
+                  (item) => !isFullHexSha(item.baseSha),
+                ),
+              )
+              .pipe(Effect.catchCause(() => Effect.undefined));
+            const pinnedItem = pinnedChecklist?.items.find(
+              (candidate) => candidate.id === registration.checklistItemId,
+            );
+            if (isFullHexSha(pinnedItem?.baseSha)) {
+              effectiveBaseSha = pinnedItem.baseSha.trim();
+            }
+          } else {
+            const existingChecklist = yield* store.value
+              .provide(readTeamChecklist(store.value.scope))
+              .pipe(Effect.catchCause(() => Effect.undefined));
+            const existingItem = existingChecklist?.items.find(
+              (candidate) => candidate.id === registration.checklistItemId,
+            );
+            if (isFullHexSha(existingItem?.baseSha)) {
+              effectiveBaseSha = existingItem.baseSha.trim();
+            }
+          }
+        }
         const intentContext: TeamDelegatedTaskContext = {
           taskId: registration.plannedTaskId,
           childThreadId: registration.plannedChildThreadId,
@@ -6126,7 +6524,7 @@ const make = Effect.gen(function* () {
             : { resumedFromTaskId: registration.resumedFromTaskId }),
           checklistItemId: registration.checklistItemId,
           ownerRole: registration.ownerRole,
-          baseSha: registration.baseSha,
+          baseSha: effectiveBaseSha,
           recordToScratchpad: registration.recordToScratchpad,
           ...(registration.handoffTaskIds === undefined || registration.handoffTaskIds.length === 0
             ? {}
@@ -6445,6 +6843,7 @@ const make = Effect.gen(function* () {
           ? undefined
           : yield* loadHandoffContext(scope, input.handoffTaskIds, {
               independentReviewer: remoteIndependentReviewer,
+              parentThread: parent.thread,
             });
         const remoteTokenBudget =
           input.tokenBudget !== undefined
@@ -6750,6 +7149,7 @@ const make = Effect.gen(function* () {
           ? undefined
           : yield* loadHandoffContext(scope, delegateInput.handoffTaskIds, {
               independentReviewer,
+              parentThread: parent.thread,
             });
         const dispatchDelegatedTask = Effect.gen(function* () {
           const plannedTaskId = IdAllocator.derive.delegatedTaskNode({ commandId });
@@ -8062,6 +8462,17 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadListResult;
     }),
     readThread: Effect.fn("OrchestratorMcpService.readThread")(function* (scope, input) {
+      const callerIsIndependentReviewer =
+        scope.thread !== undefined
+          ? yield* isCallerIndependentReviewer(scope.thread.threadId)
+          : false;
+      if (
+        callerIsIndependentReviewer &&
+        scope.thread !== undefined &&
+        input.threadId !== scope.thread.threadId
+      ) {
+        return yield* failure("capability_denied", INDEPENDENT_REVIEWER_THREAD_READ_DENIED);
+      }
       const runLimit = input.runLimit ?? DEFAULT_THREAD_RUN_LIMIT;
       const { parent, target, shell, runCount } = yield* loadReadableThread(
         scope,
@@ -8075,7 +8486,7 @@ const make = Effect.gen(function* () {
       const newestFirst =
         input.beforePosition !== undefined ||
         (input.afterPosition === undefined && scope.thread !== undefined);
-      const timeline = yield* threadManagement
+      const rawTimeline = yield* threadManagement
         .getTimelinePage(input.threadId, {
           ...(input.afterPosition === undefined ? {} : { afterPosition: input.afterPosition }),
           ...(newestFirst
@@ -8086,6 +8497,23 @@ const make = Effect.gen(function* () {
           ...(input.itemId === undefined ? {} : { itemId: input.itemId }),
         })
         .pipe(Effect.mapError(threadManagementFailure));
+      if (
+        callerIsIndependentReviewer &&
+        scope.thread !== undefined &&
+        input.itemId !== undefined &&
+        rawTimeline.items.some((row) => row.sourceThreadId !== scope.thread?.threadId)
+      ) {
+        return yield* failure("capability_denied", INDEPENDENT_REVIEWER_THREAD_READ_DENIED);
+      }
+      const timeline =
+        callerIsIndependentReviewer && scope.thread !== undefined
+          ? {
+              ...rawTimeline,
+              items: rawTimeline.items.filter(
+                (row) => row.sourceThreadId === scope.thread?.threadId,
+              ),
+            }
+          : rawTimeline;
       const messageIdsByThread = new Map<ThreadId, Array<MessageId>>();
       for (const row of timeline.items) {
         if (row.item.type !== "user_message" && row.item.type !== "assistant_message") continue;

@@ -94,6 +94,7 @@ import {
   readTeamDelegatedTaskContext,
   readTeamScratchpadNotes,
   readTeamScratchpad,
+  recordChecklistVerificationAttempt,
   recordTeamCompletionReceipt,
   recordTeamDelegatedTaskContext,
   reserveTeamFiles,
@@ -101,10 +102,18 @@ import {
 } from "../teamScratchpadStore.ts";
 import { settleProjectedTeamDelegatedTask } from "../teamTaskLifecycle.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as McpInvocationContext from "./McpInvocationContext.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
+import * as McpToolAccess from "./McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
+import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
+import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
+import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import {
   ACP_CALLER_DRIVERS,
   ACP_INLINE_CAP_BYTES,
@@ -11352,6 +11361,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             });
             yield* service.delegateTask(scope, {
               role: "implementation",
+              handoffTaskIds: [singleLineSiblingId],
               task: "Implement the fix.",
               mode: "async",
               clientRequestId: "req-f46-coder",
@@ -11372,14 +11382,16 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             const prompts = yield* Ref.get(dispatchedPromptsRef);
             assert.equal(prompts.length, 4);
             assert.include(prompts[0]!, customReviewerBrief);
-            assert.include(prompts[0]!, "xxxxxxxxxx");
-            assert.include(
-              prompts[0]!,
-              "[... handoff truncated from 16385 to 16384 UTF-8 bytes; call ec_thread_read for full output ...]",
-            );
+            assert.notInclude(prompts[0]!, "xxxxxxxxxx");
+            assert.notInclude(prompts[0]!, "ec_thread_read");
             assert.include(
               prompts[1]!,
               DEFAULT_AGENT_ROLES.find((role) => role.id === "coder")!.prompt!,
+            );
+            assert.include(prompts[1]!, "xxxxxxxxxx");
+            assert.include(
+              prompts[1]!,
+              "[... handoff truncated from 16385 to 16384 UTF-8 bytes; call ec_thread_read for full output ...]",
             );
             assert.include(
               prompts[2]!,
@@ -14516,6 +14528,911 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           }).pipe(
             Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
           );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "pins clean 40-char baseSha onto checklistItemId before edits and preserves already-pinned baseSha",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-p5-basesha-ws-" });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-p5-basesha-state-" }),
+            ),
+          );
+          const parentThreadId = ThreadId.make("thread:p5-basesha-parent");
+          const projectId = ProjectId.make("project:p5-basesha");
+          const headSha = "1111111111111111111111111111111111111111";
+          const existingPinnedSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+          const dispatchedBaseShasRef = yield* Ref.make<Array<string | undefined>>([]);
+          const tasksRef = yield* Ref.make<Array<unknown>>([]);
+          const scratchpadScope = yield* teamScratchpadScope(parentThreadId).pipe(
+            Effect.provide(Layer.mergeAll(NodeServices.layer, configLayer)),
+          );
+          yield* mutateTeamChecklist(scratchpadScope, {
+            action: "set",
+            items: [
+              {
+                id: "item-unpinned",
+                text: "Implement unpinned slice",
+                owner: "Coder",
+                files: ["apps/server/src/a.ts"],
+              },
+              {
+                id: "item-pinned",
+                text: "Implement already-pinned slice",
+                owner: "Coder",
+                files: ["apps/server/src/b.ts"],
+                baseSha: existingPinnedSha,
+              },
+            ],
+          }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, configLayer)));
+
+          let nextOrdinal = 0;
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              cancelDelegatedTask: () => Effect.void,
+              listAppOwnedChildThreadIds: () => Effect.succeed([]),
+              getThreadShell: (id) =>
+                Effect.succeed({
+                  ...liveThreadShell(id),
+                  projectId,
+                  worktreePath: workspaceRoot,
+                }),
+              getThreadRecords: (threadId) =>
+                Ref.get(tasksRef).pipe(
+                  Effect.map((tasks) =>
+                    threadId === parentThreadId
+                      ? ({
+                          thread: {
+                            ...liveThreadShell(parentThreadId),
+                            projectId,
+                            worktreePath: workspaceRoot,
+                          },
+                          runs: [
+                            {
+                              id: RunId.make("run:p5-basesha-parent"),
+                              ordinal: 1,
+                              status: "running",
+                              rootNodeId: NodeId.make("node:p5-basesha-root"),
+                              providerInstanceId: codexInstanceId,
+                              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                            },
+                          ],
+                          subagents: tasks,
+                        } as unknown as OrchestrationV2ThreadProjection)
+                      : idleThreadProjection(liveThreadShell(threadId)),
+                  ),
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const checklistAtDispatch = yield* readTeamChecklist(scratchpadScope).pipe(
+                      Effect.provide(Layer.mergeAll(NodeServices.layer, configLayer)),
+                      Effect.orDie,
+                    );
+                    const targetItemId = nextOrdinal === 0 ? "item-unpinned" : "item-pinned";
+                    const itemAtDispatch = checklistAtDispatch.items.find(
+                      (candidate) => candidate.id === targetItemId,
+                    );
+                    yield* Ref.update(dispatchedBaseShasRef, (list) => [
+                      ...list,
+                      itemAtDispatch?.baseSha,
+                    ]);
+                    nextOrdinal += 1;
+                    const id = IdAllocator.derive.delegatedTaskNode({
+                      commandId: command.commandId,
+                    });
+                    const childThreadId = IdAllocator.derive.delegatedTaskThread({
+                      commandId: command.commandId,
+                    });
+                    const subagent = {
+                      id,
+                      threadId: parentThreadId,
+                      origin: "app_owned" as const,
+                      childThreadId,
+                      providerInstanceId: codexInstanceId,
+                      driver: "codex",
+                      model: "gpt-5.4",
+                      prompt: command.task,
+                      status: "running" as const,
+                      result: null,
+                    };
+                    yield* Ref.update(tasksRef, (list) => [...list, subagent]);
+                    return {
+                      sequence: nextOrdinal,
+                      storedEvents: [{ event: { type: "subagent.updated", payload: subagent } }],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              agentRoleAssignments: {
+                coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: projectId,
+                  title: "BaseSha Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () => Effect.succeed({ commitSha: headSha }),
+              execute: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scope = makeResumeScope(parentThreadId, "p5-basesha");
+            const task1 = yield* service.delegateTask(scope, {
+              role: "implementation",
+              checklistItemId: "item-unpinned",
+              task: "Implement unpinned slice.",
+              mode: "async",
+              clientRequestId: "p5-basesha-1",
+            });
+            const task2 = yield* service.delegateTask(scope, {
+              role: "implementation",
+              checklistItemId: "item-pinned",
+              task: "Implement already-pinned slice.",
+              mode: "async",
+              clientRequestId: "p5-basesha-2",
+            });
+
+            const observedAtDispatch = yield* Ref.get(dispatchedBaseShasRef);
+            assert.deepEqual(observedAtDispatch, [headSha, existingPinnedSha]);
+
+            const checklist = yield* readTeamChecklist(scratchpadScope);
+            assert.equal(
+              checklist.items.find((item) => item.id === "item-unpinned")?.baseSha,
+              headSha,
+            );
+            assert.equal(
+              checklist.items.find((item) => item.id === "item-pinned")?.baseSha,
+              existingPinnedSha,
+            );
+
+            const ctx1 = yield* readTeamDelegatedTaskContext(scratchpadScope, task1.taskId);
+            const ctx2 = yield* readTeamDelegatedTaskContext(scratchpadScope, task2.taskId);
+            assert.equal(ctx1?.baseSha, headSha);
+            assert.equal(ctx2?.baseSha, existingPinnedSha);
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rejects Coder delegation with invalid_request when checklist circuitBreakerTripped is true until Planner revises spec",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-p5-cb-ws-" });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-p5-cb-state-" }),
+            ),
+          );
+          const parentThreadId = ThreadId.make("thread:p5-cb-parent");
+          const projectId = ProjectId.make("project:p5-cb");
+          const headSha = "2222222222222222222222222222222222222222";
+          const tasksRef = yield* Ref.make<Array<unknown>>([]);
+          const scratchpadScope = yield* teamScratchpadScope(parentThreadId).pipe(
+            Effect.provide(Layer.mergeAll(NodeServices.layer, configLayer)),
+          );
+          yield* Effect.gen(function* () {
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [
+                {
+                  id: "item-cb",
+                  text: "Fix parser crash",
+                  owner: "Coder",
+                  files: ["apps/server/src/parser.ts"],
+                  acceptanceCriteria: "Parser handles empty input",
+                  verifyCmd: "vp test run apps/server/src/parser.test.ts",
+                  baseSha: headSha,
+                },
+              ],
+            });
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              yield* recordChecklistVerificationAttempt(scratchpadScope, {
+                id: "item-cb",
+                passed: false,
+                rootErrorSignature: "TS2345: Argument of type 'undefined' is not assignable",
+              });
+            }
+          }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, configLayer)));
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              cancelDelegatedTask: () => Effect.void,
+              listAppOwnedChildThreadIds: () => Effect.succeed([]),
+              getThreadShell: (id) =>
+                Effect.succeed({
+                  ...liveThreadShell(id),
+                  projectId,
+                  worktreePath: workspaceRoot,
+                }),
+              getThreadRecords: (threadId) =>
+                Ref.get(tasksRef).pipe(
+                  Effect.map((tasks) =>
+                    threadId === parentThreadId
+                      ? ({
+                          thread: {
+                            ...liveThreadShell(parentThreadId),
+                            projectId,
+                            worktreePath: workspaceRoot,
+                          },
+                          runs: [
+                            {
+                              id: RunId.make("run:p5-cb-parent"),
+                              ordinal: 1,
+                              status: "running",
+                              rootNodeId: NodeId.make("node:p5-cb-root"),
+                              providerInstanceId: codexInstanceId,
+                              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                            },
+                          ],
+                          subagents: tasks,
+                        } as unknown as OrchestrationV2ThreadProjection)
+                      : idleThreadProjection(liveThreadShell(threadId)),
+                  ),
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const id = IdAllocator.derive.delegatedTaskNode({
+                      commandId: command.commandId,
+                    });
+                    const childThreadId = IdAllocator.derive.delegatedTaskThread({
+                      commandId: command.commandId,
+                    });
+                    const subagent = {
+                      id,
+                      threadId: parentThreadId,
+                      origin: "app_owned" as const,
+                      childThreadId,
+                      providerInstanceId: codexInstanceId,
+                      driver: "codex",
+                      model: "gpt-5.4",
+                      prompt: command.task,
+                      status: "running" as const,
+                      result: null,
+                    };
+                    yield* Ref.update(tasksRef, (list) => [...list, subagent]);
+                    return {
+                      sequence: 1,
+                      storedEvents: [{ event: { type: "subagent.updated", payload: subagent } }],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              agentRoleAssignments: {
+                coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: projectId,
+                  title: "CircuitBreaker Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () => Effect.succeed({ commitSha: headSha }),
+              execute: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scope = makeResumeScope(parentThreadId, "p5-cb");
+            const trippedBefore = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (item) => item.id === "item-cb",
+            );
+            assert.equal(trippedBefore?.circuitBreakerTripped, true);
+            assert.isDefined(trippedBefore?.circuitBreakerSummary);
+
+            const blocked = yield* service
+              .delegateTask(scope, {
+                role: "implementation",
+                checklistItemId: "item-cb",
+                task: "Retry parser fix.",
+                mode: "async",
+                clientRequestId: "p5-cb-blocked",
+              })
+              .pipe(Effect.flip);
+            assert.equal(blocked.code, "invalid_request");
+            assert.include(blocked.message, "circuit breaker");
+            assert.include(blocked.message, "Planner");
+            assert.include(blocked.message, trippedBefore!.circuitBreakerSummary!);
+
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "update_item",
+              id: "item-cb",
+              acceptanceCriteria:
+                "Parser handles empty and undefined input via Option.fromNullable",
+            });
+            const unblocked = yield* service.delegateTask(scope, {
+              role: "implementation",
+              checklistItemId: "item-cb",
+              task: "Implement revised parser spec.",
+              mode: "async",
+              clientRequestId: "p5-cb-unblocked",
+            });
+            assert.isDefined(unblocked.taskId);
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "injects only Planner Spec, bounded raw git diff with ec_diff baseRef hint, and verification output for independentReviewer across recordToScratchpad set and unset",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-p5-rev-ws-" });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-p5-rev-state-" }),
+            ),
+          );
+          const parentThreadId = ThreadId.make("thread:p5-rev-parent");
+          const projectId = ProjectId.make("project:p5-rev");
+          const baseShaA = "3333333333333333333333333333333333333333";
+          const headShaA = "4444444444444444444444444444444444444444";
+          const baseShaB = "5555555555555555555555555555555555555555";
+          const headShaB = "6666666666666666666666666666666666666666";
+          const siblingWithScratchpadId = NodeId.make("node:p5-coder-with-sp");
+          const siblingNoScratchpadId = NodeId.make("node:p5-coder-no-sp");
+          const siblingThreadA = ThreadId.make("thread:p5-coder-child-a");
+          const siblingThreadB = ThreadId.make("thread:p5-coder-child-b");
+          const dispatchedPromptsRef = yield* Ref.make<Array<string>>([]);
+          const dispatchedSubagentsRef = yield* Ref.make<Array<unknown>>([]);
+
+          const largeDiffA = [
+            "diff --git a/apps/server/src/in-scope.ts b/apps/server/src/in-scope.ts",
+            "--- a/apps/server/src/in-scope.ts",
+            "+++ b/apps/server/src/in-scope.ts",
+            "@@ -1 +1,2 @@",
+            "+export const inScopeFix = true;",
+            "diff --git a/apps/server/src/out-of-scope.ts b/apps/server/src/out-of-scope.ts",
+            "--- a/apps/server/src/out-of-scope.ts",
+            "+++ b/apps/server/src/out-of-scope.ts",
+            "@@ -1 +1,200 @@",
+            ...Array.from(
+              { length: 240 },
+              (_, i) => `+const fillerLine${i} = "${"z".repeat(60)}";`,
+            ),
+          ].join("\n");
+          const smallDiffB = [
+            "diff --git a/apps/server/src/plain.ts b/apps/server/src/plain.ts",
+            "--- a/apps/server/src/plain.ts",
+            "+++ b/apps/server/src/plain.ts",
+            "@@ -1 +1,2 @@",
+            "+export const plainFix = 42;",
+          ].join("\n");
+
+          const scratchpadScope = yield* teamScratchpadScope(parentThreadId).pipe(
+            Effect.provide(Layer.mergeAll(NodeServices.layer, configLayer)),
+          );
+          yield* Effect.gen(function* () {
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [
+                {
+                  id: "item-rev-a",
+                  text: "Implement isolated diff A",
+                  owner: "Coder",
+                  files: ["apps/server/src/in-scope.ts"],
+                  acceptanceCriteria: "Only modify in-scope.ts and pass unit tests",
+                  verifyCmd: "vp test run apps/server/src/in-scope.test.ts",
+                  baseSha: baseShaA,
+                },
+                {
+                  id: "item-rev-b",
+                  text: "Implement isolated diff B",
+                  owner: "Coder",
+                  files: ["apps/server/src/**"],
+                  acceptanceCriteria: "Export plainFix constant",
+                  verifyCmd: "vp test run apps/server/src/plain.test.ts",
+                  baseSha: baseShaB,
+                },
+              ],
+            });
+            yield* mutateTeamScratchpad(scratchpadScope, {
+              action: "append",
+              author: "Coder",
+              heading: "Coder scratchpad prose",
+              kind: "verified_fact",
+              verified: true,
+              note: "SCRATCHPAD_PROSE_MUST_NOT_LEAK_TO_REVIEWER",
+            });
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: siblingWithScratchpadId,
+              childThreadId: siblingThreadA,
+              commandId: "cmd:p5-coder-a",
+              claimToken: "cmd:p5-coder-a",
+              registrationState: "bound",
+              checklistItemId: "item-rev-a",
+              ownerRole: "coder",
+              baseSha: baseShaA,
+              root: workspaceRoot,
+              recordToScratchpad: { heading: "Coder A report", author: "Coder" },
+              scratchpadRecordedKey: "recorded-a",
+            });
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: siblingNoScratchpadId,
+              childThreadId: siblingThreadB,
+              commandId: "cmd:p5-coder-b",
+              claimToken: "cmd:p5-coder-b",
+              registrationState: "bound",
+              checklistItemId: "item-rev-b",
+              ownerRole: "coder",
+              baseSha: baseShaB,
+              root: workspaceRoot,
+            });
+            yield* recordTeamCompletionReceipt(scratchpadScope, {
+              id: "rcpt_p5_a",
+              taskId: siblingWithScratchpadId,
+              childThreadId: siblingThreadA,
+              checklistItemId: "item-rev-a",
+              ownerRole: "coder",
+              baseSha: baseShaA,
+              headSha: headShaA,
+              root: workspaceRoot,
+              files: ["apps/server/src/in-scope.ts", "apps/server/src/out-of-scope.ts"],
+              additions: 241,
+              deletions: 0,
+              status: "passed",
+              checks: [
+                {
+                  source: "test",
+                  exitCode: 0,
+                  errorCount: 0,
+                  warningCount: 0,
+                  summary: "vp test run apps/server/src/in-scope.test.ts",
+                },
+              ],
+              completedAt: "2026-11-24T12:00:00.000Z",
+            });
+            yield* recordTeamCompletionReceipt(scratchpadScope, {
+              id: "rcpt_p5_b",
+              taskId: siblingNoScratchpadId,
+              childThreadId: siblingThreadB,
+              checklistItemId: "item-rev-b",
+              ownerRole: "coder",
+              baseSha: baseShaB,
+              headSha: headShaB,
+              root: workspaceRoot,
+              files: ["apps/server/src/plain.ts"],
+              additions: 1,
+              deletions: 0,
+              status: "passed",
+              checks: [
+                {
+                  source: "typecheck",
+                  exitCode: 0,
+                  errorCount: 0,
+                  warningCount: 0,
+                  summary: "vp run typecheck",
+                },
+              ],
+              completedAt: "2026-11-24T12:01:00.000Z",
+            });
+          }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, configLayer)));
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              cancelDelegatedTask: () => Effect.void,
+              listAppOwnedChildThreadIds: () => Effect.succeed([]),
+              getThreadShell: (id) =>
+                Effect.succeed({ ...liveThreadShell(id), projectId, worktreePath: workspaceRoot }),
+              getThreadRecords: (threadId) =>
+                Ref.get(dispatchedSubagentsRef).pipe(
+                  Effect.map((dispatchedSubagents) =>
+                    threadId === parentThreadId
+                      ? ({
+                          thread: {
+                            ...liveThreadShell(parentThreadId),
+                            projectId,
+                            worktreePath: workspaceRoot,
+                          },
+                          runs: [
+                            {
+                              id: RunId.make("run:p5-rev-parent"),
+                              ordinal: 1,
+                              status: "running",
+                              rootNodeId: NodeId.make("node:p5-rev-root"),
+                              providerInstanceId: codexInstanceId,
+                              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                            },
+                          ],
+                          subagents: [
+                            {
+                              id: siblingWithScratchpadId,
+                              threadId: parentThreadId,
+                              origin: "app_owned" as const,
+                              childThreadId: siblingThreadA,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: taskPrompt({ role: "implementation", task: "Implement A" }),
+                              status: "completed" as const,
+                              result: "CODER_NARRATIVE_WITH_SCRATCHPAD_SECRET_DO_NOT_LEAK",
+                              completionDelivery: { state: "acknowledged" as const },
+                            },
+                            {
+                              id: siblingNoScratchpadId,
+                              threadId: parentThreadId,
+                              origin: "app_owned" as const,
+                              childThreadId: siblingThreadB,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: taskPrompt({ role: "implementation", task: "Implement B" }),
+                              status: "completed" as const,
+                              result: "CODER_NARRATIVE_NO_SCRATCHPAD_SECRET_DO_NOT_LEAK",
+                              completionDelivery: { state: "acknowledged" as const },
+                            },
+                            ...dispatchedSubagents,
+                          ],
+                        } as unknown as OrchestrationV2ThreadProjection)
+                      : idleThreadProjection(liveThreadShell(threadId)),
+                  ),
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    yield* Ref.update(dispatchedPromptsRef, (list) => [...list, command.task]);
+                    const createdSubagent = {
+                      id: IdAllocator.derive.delegatedTaskNode({
+                        commandId: command.commandId,
+                      }),
+                      threadId: parentThreadId,
+                      origin: "app_owned" as const,
+                      childThreadId: IdAllocator.derive.delegatedTaskThread({
+                        commandId: command.commandId,
+                      }),
+                      providerInstanceId: codexInstanceId,
+                      driver: "codex",
+                      model: "gpt-5.4",
+                      prompt: command.task,
+                      status: "running" as const,
+                      result: null,
+                    };
+                    yield* Ref.update(dispatchedSubagentsRef, (list) => [...list, createdSubagent]);
+                    return {
+                      sequence: 1,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: createdSubagent,
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              agentRoleAssignments: { reviewer: { instanceId: codexInstanceId, model: "gpt-5.4" } },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({ id: projectId, title: "Rev", workspaceRoot } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () => Effect.succeed({ commitSha: headShaB }),
+              execute: (req) => {
+                const args = req.args.join(" ");
+                if (args.includes(baseShaA)) {
+                  return Effect.succeed({ exitCode: 0, stdout: largeDiffA, stderr: "" } as never);
+                }
+                if (args.includes(baseShaB)) {
+                  return Effect.succeed({ exitCode: 0, stdout: smallDiffB, stderr: "" } as never);
+                }
+                return Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never);
+              },
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scope = makeResumeScope(parentThreadId, "p5-rev");
+            yield* service.delegateTask(scope, {
+              role: "review",
+              handoffTaskIds: [siblingWithScratchpadId, siblingNoScratchpadId],
+              task: "Adversarially review both diffs.",
+              mode: "async",
+              clientRequestId: "p5-rev-1",
+            });
+
+            const prompts = yield* Ref.get(dispatchedPromptsRef);
+            assert.equal(prompts.length, 1);
+            const prompt = prompts[0]!;
+            assert.notInclude(prompt, "CODER_NARRATIVE_WITH_SCRATCHPAD_SECRET_DO_NOT_LEAK");
+            assert.notInclude(prompt, "CODER_NARRATIVE_NO_SCRATCHPAD_SECRET_DO_NOT_LEAK");
+            assert.notInclude(prompt, "SCRATCHPAD_PROSE_MUST_NOT_LEAK_TO_REVIEWER");
+            const handoffMatch = /<handoff_context\b[^>]*>([\s\S]*?)<\/handoff_context>/.exec(
+              prompt,
+            );
+            assert.isNotNull(handoffMatch);
+            assert.notInclude(handoffMatch![1]!, "ec_thread_read");
+            assert.notInclude(prompt, "call ec_thread_read for full output");
+            assert.notInclude(prompt, "Scratchpad:\n");
+            assert.include(prompt, "item-rev-a");
+            assert.include(prompt, "Only modify in-scope.ts and pass unit tests");
+            assert.include(prompt, baseShaA);
+            assert.include(prompt, "item-rev-b");
+            assert.include(prompt, "Export plainFix constant");
+            assert.include(prompt, baseShaB);
+            assert.include(prompt, "diff --git a/apps/server/src/in-scope.ts");
+            assert.include(prompt, "+export const inScopeFix = true;");
+            assert.include(prompt, "diff --git a/apps/server/src/plain.ts");
+            assert.include(prompt, "+export const plainFix = 42;");
+            assert.include(prompt, `baseRef: "${baseShaA}"`);
+            assert.include(prompt, "ec_diff");
+            assert.include(prompt, "vp test run apps/server/src/in-scope.test.ts");
+            assert.include(prompt, "vp run typecheck");
+            assert.include(prompt, "outOfScopeFiles");
+            assert.include(prompt, "apps/server/src/out-of-scope.ts");
+            assert.notInclude(prompt, "outOfScopeFiles: [apps/server/src/plain.ts]");
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "blocks independentReviewer ec_thread_read on sibling Coder threads with capability_denied in service and handler",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-p5-read-ws-" });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-p5-read-state-" }),
+            ),
+          );
+          const parentThreadId = ThreadId.make("thread:p5-read-parent");
+          const reviewerThreadId = ThreadId.make("thread:p5-read-reviewer");
+          const coderSiblingThreadId = ThreadId.make("thread:p5-read-coder");
+          const projectId = ProjectId.make("project:p5-read");
+          const reviewerTaskId = NodeId.make("node:p5-read-reviewer-task");
+
+          const parentShell = {
+            ...liveThreadShell(parentThreadId),
+            projectId,
+            worktreePath: workspaceRoot,
+          };
+          const reviewerShell = {
+            ...liveThreadShell(reviewerThreadId),
+            projectId,
+            worktreePath: workspaceRoot,
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent" as const,
+            },
+          };
+          const coderShell = {
+            ...liveThreadShell(coderSiblingThreadId),
+            projectId,
+            worktreePath: workspaceRoot,
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent" as const,
+            },
+          };
+          const reviewerSubagent = {
+            id: reviewerTaskId,
+            threadId: parentThreadId,
+            origin: "app_owned" as const,
+            childThreadId: reviewerThreadId,
+            providerInstanceId: codexInstanceId,
+            driver: "codex",
+            model: "gpt-5.4",
+            prompt: taskPrompt({ role: "review", task: "Audit the Coder diff." }),
+            status: "running" as const,
+            result: null,
+          };
+
+          const baseDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) =>
+                Effect.succeed(
+                  id === reviewerThreadId
+                    ? reviewerShell
+                    : id === coderSiblingThreadId
+                      ? coderShell
+                      : parentShell,
+                ),
+              getThreadRecords: (threadId) =>
+                Effect.succeed(
+                  threadId === parentThreadId
+                    ? ({
+                        ...idleThreadProjection(parentShell),
+                        thread: parentShell,
+                        subagents: [reviewerSubagent],
+                      } as unknown as OrchestrationV2ThreadProjection)
+                    : threadId === reviewerThreadId
+                      ? ({
+                          ...idleThreadProjection(reviewerShell),
+                          thread: reviewerShell,
+                        } as unknown as OrchestrationV2ThreadProjection)
+                      : ({
+                          ...idleThreadProjection(coderShell),
+                          thread: coderShell,
+                        } as unknown as OrchestrationV2ThreadProjection),
+                ),
+              getProjectThreadRecords: (input) =>
+                Effect.succeed({
+                  ...idleThreadProjection(
+                    input.threadId === coderSiblingThreadId ? coderShell : parentShell,
+                  ),
+                  thread: input.threadId === coderSiblingThreadId ? coderShell : parentShell,
+                } as unknown as OrchestrationV2ThreadProjection),
+              getRunCount: () => Effect.succeed(0),
+              getTimelinePage: () =>
+                Effect.succeed({
+                  items: [],
+                  totalItems: 0,
+                  nextPosition: null,
+                  earlierPosition: null,
+                  hasMore: false,
+                  hasEarlier: false,
+                }),
+            }),
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({ id: projectId, title: "Read", workspaceRoot } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            Layer.mock(PeerForwarding.PeerForwarding)({}),
+            Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+            Layer.mock(PeerLinks.PeerLinks)({}),
+            Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+          );
+          const serviceLayer = OrchestratorMcpService.layer.pipe(Layer.provideMerge(baseDeps));
+          const handlersLayer = McpToolAccess.HandlersLayer.layer(OrchestratorHandlers.layer).pipe(
+            Layer.provideMerge(serviceLayer),
+          );
+
+          const reviewerScope = makeResumeScope(reviewerThreadId, "p5-reviewer");
+          const parentScope = makeResumeScope(parentThreadId, "p5-parent");
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const serviceDenied = yield* service
+              .readThread(reviewerScope, { threadId: coderSiblingThreadId })
+              .pipe(Effect.flip);
+            assert.equal(serviceDenied.code, "capability_denied");
+            assert.include(serviceDenied.message, "ec_checklist");
+            assert.include(serviceDenied.message, "ec_diff");
+            assert.include(serviceDenied.message, "ec_verify");
+
+            const toolkit = yield* OrchestratorToolkit;
+            const handlerParts = yield* toolkit
+              .handle("ec_thread_read", { threadId: coderSiblingThreadId })
+              .pipe(
+                Stream.unwrap,
+                Stream.runCollect,
+                Effect.provideService(McpInvocationContext.McpInvocationContext, reviewerScope),
+                Effect.result,
+              );
+            const handlerFailure = Result.isFailure(handlerParts)
+              ? handlerParts.failure
+              : (() => {
+                  const last = handlerParts.success.at(-1);
+                  assert.isDefined(last);
+                  assert.equal(last!.isFailure, true);
+                  return last!.result;
+                })();
+            assert.equal((handlerFailure as { readonly code?: string }).code, "capability_denied");
+            assert.include(
+              (handlerFailure as { readonly message?: string }).message ?? "",
+              "ec_checklist",
+            );
+            assert.include(
+              (handlerFailure as { readonly message?: string }).message ?? "",
+              "ec_diff",
+            );
+            assert.include(
+              (handlerFailure as { readonly message?: string }).message ?? "",
+              "ec_verify",
+            );
+
+            // Parent orchestrator thread can still read the Coder thread normally.
+            const parentRead = yield* service.readThread(parentScope, {
+              threadId: coderSiblingThreadId,
+            });
+            assert.equal(parentRead.thread.threadId, coderSiblingThreadId);
+          }).pipe(Effect.provide(handlersLayer));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

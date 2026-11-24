@@ -7,6 +7,7 @@ import {
   CompletionReceiptSummary,
   ExecutionModeTransition,
   ExecutionTelemetrySnapshot,
+  LessonDistillationStatus,
   type NodeId,
   OrchestrationV2FileReservation,
   type OrchestrationV2FileReservationMode,
@@ -543,6 +544,14 @@ export interface TeamScratchpadChecklistItem extends Omit<ChecklistItem, "owner"
   readonly blockedReason?: string;
   readonly failureReason?: string;
   readonly verificationEvidence?: ReadonlyArray<VerificationEvidence>;
+  readonly verificationRetryCount?: number;
+  readonly consecutiveSameRootErrorCount?: number;
+  readonly lastRootErrorSignature?: string;
+  readonly circuitBreakerTripped?: boolean;
+  readonly circuitBreakerSummary?: string;
+  readonly lessonDistillationStatus?: LessonDistillationStatus;
+  readonly lessonDistillationWaiverReason?: string;
+  readonly distilledLessonId?: string;
 }
 
 export interface TeamChecklistResult {
@@ -570,9 +579,94 @@ interface ChecklistItemSidecarMeta {
   readonly failureReason?: string | undefined;
   readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
   readonly reassignmentHistory?: ReadonlyArray<ChecklistReassignmentRecord> | undefined;
+  readonly verificationRetryCount?: number | undefined;
+  readonly consecutiveSameRootErrorCount?: number | undefined;
+  readonly lastRootErrorSignature?: string | undefined;
+  readonly circuitBreakerTripped?: boolean | undefined;
+  readonly circuitBreakerSummary?: string | undefined;
+  readonly lessonDistillationStatus?: LessonDistillationStatus | undefined;
+  readonly lessonDistillationWaiverReason?: string | undefined;
+  readonly distilledLessonId?: string | undefined;
+}
+
+const MAX_ROOT_ERROR_SIGNATURE_LENGTH = 256;
+const CIRCUIT_BREAKER_ERROR_STREAK_THRESHOLD = 3;
+const ANSI_ESCAPE_REGEX = /\u001b\[[0-9;]*[A-Za-z]/gu;
+
+export function normalizeRootErrorSignature(raw: string): string {
+  return raw
+    .replace(ANSI_ESCAPE_REGEX, "")
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/giu, "")
+    .replace(/\[?\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b\]?/gu, "")
+    .replace(/\(\s*\d+(?:\.\d+)?\s*(?:ms|us|µs|ns|sec|secs|seconds|min|mins|s)\s*\)/giu, "")
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|us|µs|ns|sec|secs|seconds|min|mins|s)\b/giu, "")
+    .replace(/\b0x[0-9a-f]+\b/giu, "")
+    .replace(/\(\d+,\s*\d+\)/gu, "")
+    .replace(/\bline\s+\d+(?:,?\s*(?:col|column)\s+\d+)?\b/giu, "")
+    .replace(/(?<=\.[A-Za-z0-9]{1,8}):\d+(?::\d+)?/gu, "")
+    .replace(/:\d+:\d+\b/gu, "")
+    .replace(/[\r\n\t\s]+/gu, " ")
+    .trim()
+    .slice(0, MAX_ROOT_ERROR_SIGNATURE_LENGTH)
+    .trim();
+}
+
+function buildCircuitBreakerSummary(input: {
+  readonly itemId: string;
+  readonly rootErrorSignature: string;
+  readonly consecutiveCount: number;
+  readonly files?: ReadonlyArray<string> | undefined;
+  readonly baseSha?: string | undefined;
+}): string {
+  const sig = input.rootErrorSignature.slice(0, 200);
+  const scopeFiles =
+    input.files !== undefined && input.files.length > 0
+      ? input.files.slice(0, 8).join(", ") +
+        (input.files.length > 8 ? ` (+${input.files.length - 8} more)` : "")
+      : "unscoped";
+  const baseShaLabel = input.baseSha?.trim() || "unpinned";
+  const line1 = `Circuit breaker tripped on ${input.itemId} after ${input.consecutiveCount} consecutive identical root errors: ${sig}`;
+  const line2 = `Scope files: ${scopeFiles} | Clean baseSha: ${baseShaLabel}`;
+  const line3 =
+    "Action: Escalate to Planner to revise task spec (text, acceptanceCriteria, verifyCmd, or files) before retrying.";
+  return [line1, line2, line3].join("\n").slice(0, 2_048);
+}
+
+function didRevisePlannerSpec(previous: TeamScratchpadChecklistItem, next: ChecklistItem): boolean {
+  if (previous.text !== next.text) return true;
+  if ((previous.acceptanceCriteria ?? undefined) !== (next.acceptanceCriteria ?? undefined)) {
+    return true;
+  }
+  if ((previous.verifyCmd ?? undefined) !== (next.verifyCmd ?? undefined)) return true;
+  return JSON.stringify(previous.files ?? []) !== JSON.stringify(next.files ?? []);
+}
+
+function hasValidLessonDistillationWaiver(
+  item: TeamScratchpadChecklistItem,
+  reason?: string | undefined,
+): boolean {
+  return (
+    item.lessonDistillationStatus === "waived_non_constraint" &&
+    Boolean(reason?.trim() || item.lessonDistillationWaiverReason?.trim())
+  );
+}
+
+function isLessonDistillationPending(
+  item: TeamScratchpadChecklistItem,
+  reason?: string | undefined,
+): boolean {
+  if (item.lessonDistillationStatus === "required") return true;
+  if ((item.verificationRetryCount ?? 0) > 1) {
+    const hasDistilled =
+      item.lessonDistillationStatus === "distilled" && Boolean(item.distilledLessonId?.trim());
+    const isWaived = hasValidLessonDistillationWaiver(item, reason);
+    return !hasDistilled && !isWaived;
+  }
+  return false;
 }
 
 const decodeVerificationEvidenceOption = Schema.decodeUnknownOption(VerificationEvidence);
+const decodeLessonDistillationStatusOption = Schema.decodeUnknownOption(LessonDistillationStatus);
 
 const checklistMetaPath = (scope: TeamScratchpadScope, path: Path.Path): string =>
   path.join(scope.dir, TEAM_CHECKLIST_META_FILE_NAME);
@@ -656,6 +750,45 @@ function decodeChecklistMetaJson(raw: string): ReadonlyMap<string, ChecklistItem
       }
       if (history.length > 0) reassignmentHistory = history.slice(-20);
     }
+    const verificationRetryCount =
+      typeof record.verificationRetryCount === "number" &&
+      Number.isInteger(record.verificationRetryCount) &&
+      record.verificationRetryCount >= 0
+        ? record.verificationRetryCount
+        : undefined;
+    const consecutiveSameRootErrorCount =
+      typeof record.consecutiveSameRootErrorCount === "number" &&
+      Number.isInteger(record.consecutiveSameRootErrorCount) &&
+      record.consecutiveSameRootErrorCount >= 0
+        ? record.consecutiveSameRootErrorCount
+        : undefined;
+    const lastRootErrorSignature =
+      typeof record.lastRootErrorSignature === "string" &&
+      record.lastRootErrorSignature.trim().length > 0
+        ? record.lastRootErrorSignature.trim().slice(0, MAX_ROOT_ERROR_SIGNATURE_LENGTH)
+        : undefined;
+    const circuitBreakerTripped =
+      typeof record.circuitBreakerTripped === "boolean" ? record.circuitBreakerTripped : undefined;
+    const circuitBreakerSummary =
+      typeof record.circuitBreakerSummary === "string" &&
+      record.circuitBreakerSummary.trim().length > 0
+        ? record.circuitBreakerSummary.trim().slice(0, 2_048)
+        : undefined;
+    const distillationOption = decodeLessonDistillationStatusOption(
+      record.lessonDistillationStatus,
+    );
+    const lessonDistillationStatus = Option.isSome(distillationOption)
+      ? distillationOption.value
+      : undefined;
+    const lessonDistillationWaiverReason =
+      typeof record.lessonDistillationWaiverReason === "string" &&
+      record.lessonDistillationWaiverReason.trim().length > 0
+        ? record.lessonDistillationWaiverReason.trim().slice(0, 1_000)
+        : undefined;
+    const distilledLessonId =
+      typeof record.distilledLessonId === "string" && record.distilledLessonId.trim().length > 0
+        ? record.distilledLessonId.trim().slice(0, 64)
+        : undefined;
     const entry: ChecklistItemSidecarMeta = {
       ...(status !== undefined ? { status } : {}),
       ...(parentId !== undefined ? { parentId } : {}),
@@ -664,6 +797,14 @@ function decodeChecklistMetaJson(raw: string): ReadonlyMap<string, ChecklistItem
       ...(failureReason !== undefined ? { failureReason } : {}),
       ...(verificationEvidence !== undefined ? { verificationEvidence } : {}),
       ...(reassignmentHistory !== undefined ? { reassignmentHistory } : {}),
+      ...(verificationRetryCount !== undefined ? { verificationRetryCount } : {}),
+      ...(consecutiveSameRootErrorCount !== undefined ? { consecutiveSameRootErrorCount } : {}),
+      ...(lastRootErrorSignature !== undefined ? { lastRootErrorSignature } : {}),
+      ...(circuitBreakerTripped !== undefined ? { circuitBreakerTripped } : {}),
+      ...(circuitBreakerSummary !== undefined ? { circuitBreakerSummary } : {}),
+      ...(lessonDistillationStatus !== undefined ? { lessonDistillationStatus } : {}),
+      ...(lessonDistillationWaiverReason !== undefined ? { lessonDistillationWaiverReason } : {}),
+      ...(distilledLessonId !== undefined ? { distilledLessonId } : {}),
     };
     if (Object.keys(entry).length > 0) {
       map.set(id, entry);
@@ -691,6 +832,30 @@ function encodeChecklistMetaJson(meta: ReadonlyMap<string, ChecklistItemSidecarM
         : {}),
       ...(entry.reassignmentHistory !== undefined && entry.reassignmentHistory.length > 0
         ? { reassignmentHistory: entry.reassignmentHistory.slice(-20) }
+        : {}),
+      ...(entry.verificationRetryCount !== undefined
+        ? { verificationRetryCount: entry.verificationRetryCount }
+        : {}),
+      ...(entry.consecutiveSameRootErrorCount !== undefined
+        ? { consecutiveSameRootErrorCount: entry.consecutiveSameRootErrorCount }
+        : {}),
+      ...(entry.lastRootErrorSignature !== undefined
+        ? { lastRootErrorSignature: entry.lastRootErrorSignature }
+        : {}),
+      ...(entry.circuitBreakerTripped !== undefined
+        ? { circuitBreakerTripped: entry.circuitBreakerTripped }
+        : {}),
+      ...(entry.circuitBreakerSummary !== undefined
+        ? { circuitBreakerSummary: entry.circuitBreakerSummary }
+        : {}),
+      ...(entry.lessonDistillationStatus !== undefined
+        ? { lessonDistillationStatus: entry.lessonDistillationStatus }
+        : {}),
+      ...(entry.lessonDistillationWaiverReason !== undefined
+        ? { lessonDistillationWaiverReason: entry.lessonDistillationWaiverReason }
+        : {}),
+      ...(entry.distilledLessonId !== undefined
+        ? { distilledLessonId: entry.distilledLessonId }
         : {}),
     };
     if (Object.keys(cleaned).length > 0) {
@@ -721,6 +886,30 @@ const mergeChecklistWithSidecar = (
       ...(meta?.failureReason !== undefined ? { failureReason: meta.failureReason } : {}),
       ...(meta?.verificationEvidence !== undefined && meta.verificationEvidence.length > 0
         ? { verificationEvidence: meta.verificationEvidence }
+        : {}),
+      ...(meta?.verificationRetryCount !== undefined
+        ? { verificationRetryCount: meta.verificationRetryCount }
+        : {}),
+      ...(meta?.consecutiveSameRootErrorCount !== undefined
+        ? { consecutiveSameRootErrorCount: meta.consecutiveSameRootErrorCount }
+        : {}),
+      ...(meta?.lastRootErrorSignature !== undefined
+        ? { lastRootErrorSignature: meta.lastRootErrorSignature }
+        : {}),
+      ...(meta?.circuitBreakerTripped !== undefined
+        ? { circuitBreakerTripped: meta.circuitBreakerTripped }
+        : {}),
+      ...(meta?.circuitBreakerSummary !== undefined
+        ? { circuitBreakerSummary: meta.circuitBreakerSummary }
+        : {}),
+      ...(meta?.lessonDistillationStatus !== undefined
+        ? { lessonDistillationStatus: meta.lessonDistillationStatus }
+        : {}),
+      ...(meta?.lessonDistillationWaiverReason !== undefined
+        ? { lessonDistillationWaiverReason: meta.lessonDistillationWaiverReason }
+        : {}),
+      ...(meta?.distilledLessonId !== undefined
+        ? { distilledLessonId: meta.distilledLessonId }
         : {}),
     };
   });
@@ -874,6 +1063,8 @@ interface TeamChecklistItemInput extends Omit<ChecklistItemInput, "status"> {
   readonly blockedReason?: string | undefined;
   readonly failureReason?: string | undefined;
   readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
+  readonly lessonDistillationStatus?: LessonDistillationStatus | undefined;
+  readonly distilledLessonId?: string | undefined;
 }
 
 interface TeamChecklistMutationInput extends ChecklistItemMetadata {
@@ -897,6 +1088,8 @@ interface TeamChecklistMutationInput extends ChecklistItemMetadata {
   readonly blockedReason?: string | undefined;
   readonly failureReason?: string | undefined;
   readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
+  readonly lessonDistillationStatus?: LessonDistillationStatus | undefined;
+  readonly distilledLessonId?: string | undefined;
   readonly requireVerificationEvidence?: boolean | undefined;
   readonly enforceEvidenceGate?: boolean | undefined;
   readonly reason?: string | undefined;
@@ -906,13 +1099,18 @@ interface TeamChecklistMutationInput extends ChecklistItemMetadata {
 
 const buildItemsWithStableIds = (
   inputs: ReadonlyArray<TeamChecklistItemInput>,
+  reason?: string | undefined,
 ):
   | {
       readonly ok: true;
       readonly items: ReadonlyArray<ChecklistItem>;
       readonly sidecar: Map<string, ChecklistItemSidecarMeta>;
     }
-  | { readonly ok: false; readonly error: string } => {
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: "invalid_request" | undefined;
+    } => {
   const usedIds = new Set<string>();
   const built: Array<ChecklistItem> = [];
   const sidecar = new Map<string, ChecklistItemSidecarMeta>();
@@ -953,6 +1151,9 @@ const buildItemsWithStableIds = (
       blockedReason: rawItem.blockedReason,
       failureReason: rawItem.failureReason,
       verificationEvidence: rawItem.verificationEvidence,
+      lessonDistillationStatus: rawItem.lessonDistillationStatus,
+      distilledLessonId: rawItem.distilledLessonId,
+      reason,
     });
     if (!meta.ok) return meta;
     if (meta.meta !== undefined) {
@@ -969,6 +1170,9 @@ interface SidecarPatchInput {
   readonly blockedReason?: string | undefined;
   readonly failureReason?: string | undefined;
   readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
+  readonly lessonDistillationStatus?: LessonDistillationStatus | undefined;
+  readonly distilledLessonId?: string | undefined;
+  readonly reason?: string | undefined;
 }
 
 function mergeVerificationEvidence(
@@ -999,7 +1203,7 @@ function buildSidecarMetaFromPatch(
   patch: SidecarPatchInput,
 ):
   | { readonly ok: true; readonly meta: ChecklistItemSidecarMeta | undefined }
-  | { readonly ok: false; readonly error: string } {
+  | { readonly ok: false; readonly error: string; readonly code?: "invalid_request" | undefined } {
   let status = previous?.status;
   if (patch.status !== undefined) {
     status = patch.status === "blocked" || patch.status === "failed" ? patch.status : undefined;
@@ -1081,6 +1285,64 @@ function buildSidecarMetaFromPatch(
     verificationEvidence = mergeVerificationEvidence(previous?.verificationEvidence, decoded);
   }
 
+  let lessonDistillationStatus = previous?.lessonDistillationStatus;
+  let lessonDistillationWaiverReason = previous?.lessonDistillationWaiverReason;
+  if (patch.lessonDistillationStatus !== undefined) {
+    const option = decodeLessonDistillationStatusOption(patch.lessonDistillationStatus);
+    if (Option.isNone(option)) {
+      return {
+        ok: false,
+        error: `Invalid checklist item lessonDistillationStatus '${String(patch.lessonDistillationStatus)}'.`,
+      };
+    }
+    lessonDistillationStatus = option.value;
+    if (lessonDistillationStatus === "waived_non_constraint") {
+      const trimmedReason = patch.reason?.trim();
+      const existingWaiverReason = previous?.lessonDistillationWaiverReason?.trim();
+      if (trimmedReason !== undefined && trimmedReason.length > 0) {
+        if (trimmedReason.length > 1_000) {
+          return {
+            ok: false,
+            code: "invalid_request",
+            error: "Checklist item waiver 'reason' must be at most 1000 characters.",
+          };
+        }
+        lessonDistillationWaiverReason = trimmedReason;
+      } else if (
+        patch.reason === undefined &&
+        previous?.lessonDistillationStatus === "waived_non_constraint" &&
+        existingWaiverReason !== undefined &&
+        existingWaiverReason.length > 0
+      ) {
+        lessonDistillationWaiverReason = existingWaiverReason;
+      } else {
+        return {
+          ok: false,
+          code: "invalid_request",
+          error:
+            "Setting lessonDistillationStatus='waived_non_constraint' requires a non-empty 'reason' explaining why this retry is not a reusable repository constraint.",
+        };
+      }
+    } else {
+      lessonDistillationWaiverReason = undefined;
+    }
+  }
+
+  let distilledLessonId = previous?.distilledLessonId;
+  if (patch.distilledLessonId !== undefined) {
+    const trimmed = patch.distilledLessonId.trim();
+    if (trimmed.length === 0) {
+      distilledLessonId = undefined;
+    } else if (trimmed.length > 64) {
+      return {
+        ok: false,
+        error: "Checklist item 'distilledLessonId' must be at most 64 characters.",
+      };
+    } else {
+      distilledLessonId = trimmed;
+    }
+  }
+
   const next: ChecklistItemSidecarMeta = {
     ...(status !== undefined ? { status } : {}),
     ...(parentId !== undefined ? { parentId } : {}),
@@ -1093,6 +1355,24 @@ function buildSidecarMetaFromPatch(
     ...(previous?.reassignmentHistory !== undefined && previous.reassignmentHistory.length > 0
       ? { reassignmentHistory: previous.reassignmentHistory }
       : {}),
+    ...(previous?.verificationRetryCount !== undefined
+      ? { verificationRetryCount: previous.verificationRetryCount }
+      : {}),
+    ...(previous?.consecutiveSameRootErrorCount !== undefined
+      ? { consecutiveSameRootErrorCount: previous.consecutiveSameRootErrorCount }
+      : {}),
+    ...(previous?.lastRootErrorSignature !== undefined
+      ? { lastRootErrorSignature: previous.lastRootErrorSignature }
+      : {}),
+    ...(previous?.circuitBreakerTripped !== undefined
+      ? { circuitBreakerTripped: previous.circuitBreakerTripped }
+      : {}),
+    ...(previous?.circuitBreakerSummary !== undefined
+      ? { circuitBreakerSummary: previous.circuitBreakerSummary }
+      : {}),
+    ...(lessonDistillationStatus !== undefined ? { lessonDistillationStatus } : {}),
+    ...(lessonDistillationWaiverReason !== undefined ? { lessonDistillationWaiverReason } : {}),
+    ...(distilledLessonId !== undefined ? { distilledLessonId } : {}),
   };
   return { ok: true, meta: Object.keys(next).length > 0 ? next : undefined };
 }
@@ -1128,8 +1408,10 @@ function validateExtendedChecklistDagAndGates(input: {
   readonly action: TeamChecklistMutationInput["action"];
   readonly requireEvidence: boolean;
   readonly explicitEvidenceItemIds: ReadonlySet<string>;
+  readonly reason?: string | undefined;
 }): string | null {
-  const { nextItems, previousItems, action, requireEvidence, explicitEvidenceItemIds } = input;
+  const { nextItems, previousItems, action, requireEvidence, explicitEvidenceItemIds, reason } =
+    input;
   const byId = new Map(nextItems.map((item) => [item.id, item]));
   const prevById = new Map(previousItems.map((item) => [item.id, item]));
 
@@ -1206,6 +1488,13 @@ function validateExtendedChecklistDagAndGates(input: {
       }
     }
 
+    if (
+      item.circuitBreakerTripped === true &&
+      (item.status === "in_progress" || item.status === "completed")
+    ) {
+      return `Cannot mark checklist item '${item.id}' as '${item.status}' while its circuit breaker is tripped. Escalate to Planner to revise text, acceptanceCriteria, verifyCmd, or files first.`;
+    }
+
     if (item.status === "completed") {
       const incompleteChildren = nextItems.filter(
         (child) => child.parentId === item.id && child.status !== "completed",
@@ -1224,6 +1513,15 @@ function validateExtendedChecklistDagAndGates(input: {
         }
         if (explicitEvidenceItemIds.has(item.id) && evidence.length > 0 && !hasPassingEvidence) {
           return `Cannot complete checklist item '${item.id}' because all provided verificationEvidence failed.`;
+        }
+        if (requireEvidence && (item.verificationRetryCount ?? 0) > 1) {
+          const hasDistilledLesson =
+            item.lessonDistillationStatus === "distilled" &&
+            Boolean(item.distilledLessonId?.trim());
+          const hasWaiver = hasValidLessonDistillationWaiver(item, reason);
+          if (!hasDistilledLesson && !hasWaiver) {
+            return `Cannot complete checklist item '${item.id}' after ${item.verificationRetryCount} verification retries without lesson distillation (record a lesson via ec_lesson_add with distilledLessonId, or pass lessonDistillationStatus='waived_non_constraint' with a non-empty reason).`;
+          }
         }
       }
     }
@@ -1375,11 +1673,19 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           explicitEvidenceItemIds.add(targetId);
         }
         const metaResult = buildSidecarMetaFromPatch(nextSidecar.get(targetId), patch);
-        if (!metaResult.ok) return metaResult.error;
+        if (!metaResult.ok) return metaResult;
         if (metaResult.meta !== undefined) nextSidecar.set(targetId, metaResult.meta);
         else nextSidecar.delete(targetId);
         return null;
       };
+
+      const failFromMetaError = (metaError: {
+        readonly error: string;
+        readonly code?: "invalid_request" | undefined;
+      }) =>
+        metaError.code === "invalid_request"
+          ? new OrchestratorMcpFailure({ code: "invalid_request", message: metaError.error })
+          : new ScratchpadValidationError({ message: metaError.error });
 
       if (input.action === "add_item") {
         if (input.text === undefined) {
@@ -1400,8 +1706,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         const created = added.items[added.items.length - 1];
         if (created !== undefined) {
           const metaError = applyPatchToSidecar(created.id, input);
-          if (metaError !== null)
-            return yield* new ScratchpadValidationError({ message: metaError });
+          if (metaError !== null) return yield* failFromMetaError(metaError);
         }
       } else if (input.action === "update_item") {
         if (input.id === undefined) {
@@ -1418,7 +1723,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         if (!patched.ok) return yield* new ScratchpadValidationError({ message: patched.error });
         nextChecklist = patched.items;
         const metaError = applyPatchToSidecar(input.id.trim(), input);
-        if (metaError !== null) return yield* new ScratchpadValidationError({ message: metaError });
+        if (metaError !== null) return yield* failFromMetaError(metaError);
       } else if (input.action === "reassign_item") {
         if (input.id === undefined || input.id.trim().length === 0) {
           return yield* new OrchestratorMcpFailure({
@@ -1459,6 +1764,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           reassignedAt: nowIso,
         };
         nextSidecar.set(targetId, {
+          ...(prevMeta?.circuitBreakerTripped === true ? { status: "blocked" as const } : {}),
           ...(prevMeta?.parentId !== undefined ? { parentId: prevMeta.parentId } : {}),
           ...(prevMeta?.discoveredFromId !== undefined
             ? { discoveredFromId: prevMeta.discoveredFromId }
@@ -1469,6 +1775,30 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           ...(prevMeta?.verificationEvidence !== undefined &&
           prevMeta.verificationEvidence.length > 0
             ? { verificationEvidence: prevMeta.verificationEvidence }
+            : {}),
+          ...(prevMeta?.verificationRetryCount !== undefined
+            ? { verificationRetryCount: prevMeta.verificationRetryCount }
+            : {}),
+          ...(prevMeta?.consecutiveSameRootErrorCount !== undefined
+            ? { consecutiveSameRootErrorCount: prevMeta.consecutiveSameRootErrorCount }
+            : {}),
+          ...(prevMeta?.lastRootErrorSignature !== undefined
+            ? { lastRootErrorSignature: prevMeta.lastRootErrorSignature }
+            : {}),
+          ...(prevMeta?.circuitBreakerTripped !== undefined
+            ? { circuitBreakerTripped: prevMeta.circuitBreakerTripped }
+            : {}),
+          ...(prevMeta?.circuitBreakerSummary !== undefined
+            ? { circuitBreakerSummary: prevMeta.circuitBreakerSummary }
+            : {}),
+          ...(prevMeta?.lessonDistillationStatus !== undefined
+            ? { lessonDistillationStatus: prevMeta.lessonDistillationStatus }
+            : {}),
+          ...(prevMeta?.lessonDistillationWaiverReason !== undefined
+            ? { lessonDistillationWaiverReason: prevMeta.lessonDistillationWaiverReason }
+            : {}),
+          ...(prevMeta?.distilledLessonId !== undefined
+            ? { distilledLessonId: prevMeta.distilledLessonId }
             : {}),
           reassignmentHistory: [...(prevMeta?.reassignmentHistory ?? []), record].slice(-20),
         });
@@ -1489,8 +1819,8 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         nextChecklist = removed.items;
         nextSidecar.delete(input.id.trim());
       } else if (input.action === "set") {
-        const built = buildItemsWithStableIds(input.items ?? []);
-        if (!built.ok) return yield* new ScratchpadValidationError({ message: built.error });
+        const built = buildItemsWithStableIds(input.items ?? [], input.reason);
+        if (!built.ok) return yield* failFromMetaError(built);
         nextChecklist = built.items;
         nextSidecar.clear();
         for (const [id, meta] of built.sidecar) {
@@ -1526,9 +1856,12 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           working = added.items;
           const created = working[working.length - 1];
           if (created !== undefined) {
-            const metaError = applyPatchToSidecar(created.id, itemInput);
+            const metaError = applyPatchToSidecar(created.id, {
+              ...itemInput,
+              reason: input.reason,
+            });
             if (metaError !== null) {
-              return yield* new ScratchpadValidationError({ message: metaError });
+              return yield* failFromMetaError(metaError);
             }
           }
         }
@@ -1555,7 +1888,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         if (matchedItem !== undefined) {
           const metaError = applyPatchToSidecar(matchedItem.id, input);
           if (metaError !== null) {
-            return yield* new ScratchpadValidationError({ message: metaError });
+            return yield* failFromMetaError(metaError);
           }
         }
       } else if (input.action === "clear") {
@@ -1570,8 +1903,34 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         if (!survivingIds.has(id)) nextSidecar.delete(id);
       }
 
-      let mergedNext = mergeChecklistWithSidecar(nextChecklist, nextSidecar);
       const prevById = new Map(previousMerged.map((item) => [item.id, item]));
+      if (input.action === "update_item" || input.action === "update") {
+        for (const item of nextChecklist) {
+          const prev = prevById.get(item.id);
+          if (prev?.circuitBreakerTripped === true && didRevisePlannerSpec(prev, item)) {
+            const currentMeta = nextSidecar.get(item.id);
+            const resetStatus =
+              input.status === undefined &&
+              currentMeta?.status === "blocked" &&
+              currentMeta.blockedReason === undefined
+                ? undefined
+                : currentMeta?.status;
+            const {
+              circuitBreakerSummary: _droppedSummary,
+              status: _droppedStatus,
+              ...restMeta
+            } = currentMeta ?? {};
+            nextSidecar.set(item.id, {
+              ...restMeta,
+              ...(resetStatus !== undefined ? { status: resetStatus } : {}),
+              circuitBreakerTripped: false,
+              consecutiveSameRootErrorCount: 0,
+            });
+          }
+        }
+      }
+
+      let mergedNext = mergeChecklistWithSidecar(nextChecklist, nextSidecar);
       const newlyCompletedIds = mergedNext
         .filter((item) => {
           if (item.status !== "completed") return false;
@@ -1594,6 +1953,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         requireEvidence:
           input.requireVerificationEvidence === true || input.enforceEvidenceGate === true,
         explicitEvidenceItemIds,
+        reason: input.reason,
       });
       if (extendedValidationError !== null) {
         return yield* new ScratchpadValidationError({ message: extendedValidationError });
@@ -1615,6 +1975,204 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
       return {
         nextContent: !current.exists || content !== current.raw ? content : undefined,
         result: buildChecklistResult(scope.checklistPath, content, mergedNext, nextMetaRaw),
+      };
+    }),
+  );
+});
+
+interface RecordChecklistVerificationAttemptInput {
+  readonly id: string;
+  readonly passed: boolean;
+  readonly rootErrorSignature?: string | undefined;
+  readonly evidence?: VerificationEvidence | undefined;
+}
+
+interface RecordChecklistVerificationAttemptResult {
+  readonly revision: string;
+  readonly item: TeamScratchpadChecklistItem;
+  readonly circuitBreakerTripped: boolean;
+  readonly circuitBreakerJustTripped: boolean;
+}
+
+export const recordChecklistVerificationAttempt = Effect.fn(
+  "TeamScratchpadStore.recordChecklistVerificationAttempt",
+)(function* (
+  scope: TeamScratchpadScope,
+  input: RecordChecklistVerificationAttemptInput,
+): Effect.fn.Return<
+  RecordChecklistVerificationAttemptResult,
+  OrchestratorMcpFailure,
+  FileSystem.FileSystem | Path.Path
+> {
+  const targetId = input.id.trim();
+  if (targetId.length === 0) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "Pass a non-empty checklist item 'id' when recording a verification attempt.",
+    });
+  }
+  return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
+    Effect.gen(function* () {
+      const existing = parseScratchpad(current.raw);
+      const sidecar = yield* readChecklistSidecar(scope);
+      const mergedExisting = mergeChecklistWithSidecar(existing.checklist, sidecar.meta);
+      const existingItem = existing.checklist.find((candidate) => candidate.id === targetId);
+      const existingRich = mergedExisting.find((candidate) => candidate.id === targetId);
+      if (existingItem === undefined || existingRich === undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `No checklist item matched '${targetId}'.`,
+        });
+      }
+
+      const prevMeta = sidecar.meta.get(targetId);
+      let verificationEvidence = prevMeta?.verificationEvidence;
+      if (input.evidence !== undefined) {
+        const decodedEvidence = decodeVerificationEvidenceOption(input.evidence);
+        if (Option.isNone(decodedEvidence)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Invalid verificationEvidence entry on verification attempt.",
+          });
+        }
+        verificationEvidence = mergeVerificationEvidence(verificationEvidence, [
+          decodedEvidence.value,
+        ]);
+      }
+
+      const prevRetryCount = prevMeta?.verificationRetryCount ?? 0;
+      const prevStreak = prevMeta?.consecutiveSameRootErrorCount ?? 0;
+      const prevSignature = prevMeta?.lastRootErrorSignature;
+      const wasTripped = prevMeta?.circuitBreakerTripped === true;
+      const prevDistillation = prevMeta?.lessonDistillationStatus;
+
+      let nextRetryCount = prevRetryCount;
+      let nextStreak = prevStreak;
+      let nextSignature = prevSignature;
+      let nextTripped = wasTripped;
+      let nextSummary = prevMeta?.circuitBreakerSummary;
+      let nextDistillation = prevDistillation;
+      let circuitBreakerJustTripped = false;
+
+      if (input.passed) {
+        nextStreak = 0;
+      } else {
+        nextRetryCount = prevRetryCount + 1;
+        const normalizedSignature = normalizeRootErrorSignature(input.rootErrorSignature ?? "");
+        if (normalizedSignature.length > 0) {
+          nextStreak =
+            prevSignature !== undefined && normalizedSignature === prevSignature
+              ? prevStreak + 1
+              : 1;
+          nextSignature = normalizedSignature;
+        } else {
+          nextStreak = 0;
+          nextSignature = undefined;
+        }
+        if (
+          nextRetryCount > 1 &&
+          prevDistillation !== "distilled" &&
+          !(
+            prevDistillation === "waived_non_constraint" &&
+            Boolean(prevMeta?.lessonDistillationWaiverReason?.trim())
+          )
+        ) {
+          nextDistillation = "required";
+        }
+        if (nextStreak >= CIRCUIT_BREAKER_ERROR_STREAK_THRESHOLD) {
+          circuitBreakerJustTripped = !wasTripped;
+          nextTripped = true;
+          nextSummary = buildCircuitBreakerSummary({
+            itemId: targetId,
+            rootErrorSignature: nextSignature ?? "unknown root error",
+            consecutiveCount: nextStreak,
+            files: existingRich.files,
+            baseSha: existingRich.baseSha,
+          });
+        }
+      }
+
+      let nextChecklist = existing.checklist;
+      if (nextTripped && (existingItem.status !== "pending" || existingItem.claim !== undefined)) {
+        const patched = patchChecklistItem(existing.checklist, {
+          id: targetId,
+          status: "pending",
+          claim: null,
+        });
+        if (!patched.ok) {
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: patched.error,
+          });
+        }
+        nextChecklist = patched.items;
+      }
+
+      const nextSidecar = new Map<string, ChecklistItemSidecarMeta>(sidecar.meta);
+      const nextStatus = nextTripped ? ("blocked" as const) : prevMeta?.status;
+      const nextMeta: ChecklistItemSidecarMeta = {
+        ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+        ...(prevMeta?.parentId !== undefined ? { parentId: prevMeta.parentId } : {}),
+        ...(prevMeta?.discoveredFromId !== undefined
+          ? { discoveredFromId: prevMeta.discoveredFromId }
+          : {}),
+        ...(prevMeta?.blockedReason !== undefined ? { blockedReason: prevMeta.blockedReason } : {}),
+        ...(prevMeta?.failureReason !== undefined ? { failureReason: prevMeta.failureReason } : {}),
+        ...(verificationEvidence !== undefined && verificationEvidence.length > 0
+          ? { verificationEvidence }
+          : {}),
+        ...(prevMeta?.reassignmentHistory !== undefined && prevMeta.reassignmentHistory.length > 0
+          ? { reassignmentHistory: prevMeta.reassignmentHistory }
+          : {}),
+        verificationRetryCount: nextRetryCount,
+        consecutiveSameRootErrorCount: nextStreak,
+        ...(nextSignature !== undefined ? { lastRootErrorSignature: nextSignature } : {}),
+        ...(nextTripped
+          ? { circuitBreakerTripped: true }
+          : prevMeta?.circuitBreakerTripped !== undefined
+            ? { circuitBreakerTripped: prevMeta.circuitBreakerTripped }
+            : {}),
+        ...(nextSummary !== undefined ? { circuitBreakerSummary: nextSummary } : {}),
+        ...(nextDistillation !== undefined ? { lessonDistillationStatus: nextDistillation } : {}),
+        ...(nextDistillation === "waived_non_constraint" &&
+        prevMeta?.lessonDistillationWaiverReason !== undefined
+          ? { lessonDistillationWaiverReason: prevMeta.lessonDistillationWaiverReason }
+          : {}),
+        ...(prevMeta?.distilledLessonId !== undefined
+          ? { distilledLessonId: prevMeta.distilledLessonId }
+          : {}),
+      };
+      nextSidecar.set(targetId, nextMeta);
+
+      const content =
+        nextChecklist === existing.checklist
+          ? current.raw
+          : serializeScratchpad({ checklist: nextChecklist, notes: existing.rawNotes });
+      if (
+        nextChecklist !== existing.checklist &&
+        !verifyChecklistRoundTrip(content, nextChecklist)
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "Checklist serialization round-trip verification failed; aborted write.",
+        });
+      }
+
+      const nextMetaRaw = encodeChecklistMetaJson(nextSidecar);
+      if (nextMetaRaw !== sidecar.raw) {
+        yield* publishTeamFile(scope.dir, sidecar.metaPath, nextMetaRaw);
+      }
+
+      const mergedNext = mergeChecklistWithSidecar(nextChecklist, nextSidecar);
+      const updatedItem = mergedNext.find((candidate) => candidate.id === targetId)!;
+      return {
+        nextContent: !current.exists || content !== current.raw ? content : undefined,
+        result: {
+          revision: checklistRevision(content, nextMetaRaw),
+          item: updatedItem,
+          circuitBreakerTripped: nextTripped,
+          circuitBreakerJustTripped,
+        },
       };
     }),
   );
@@ -1670,6 +2228,22 @@ export const claimChecklistItemForDelegation = Effect.fn(
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: `Checklist item ${input.id} does not exist.`,
+        });
+      }
+      if (item.circuitBreakerTripped === true) {
+        if (input.repairOnly) {
+          return {
+            result: buildChecklistResult(
+              scope.checklistPath,
+              current.raw,
+              mergedExisting,
+              sidecar.raw,
+            ),
+          };
+        }
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `Checklist item ${input.id} has its circuit breaker tripped and must have its spec revised by Planner before claiming.`,
         });
       }
       if (item.status === "in_progress" && item.claim === input.claimToken) {
@@ -1842,6 +2416,143 @@ const EXCESS_BLANK_LINES_REGEX = /\n{3,}/gu;
 function stripPrivateThinkingBlocks(raw: string): string {
   if (!/<(?:thinking|thought)\b/iu.test(raw)) return raw;
   return raw.replace(THINKING_BLOCK_REGEX, "").replace(EXCESS_BLANK_LINES_REGEX, "\n\n").trim();
+}
+
+const MAX_SCRATCHPAD_RAW_LOG_LINES = 49;
+const SCRATCHPAD_RAW_LOG_TRUNCATION_MARKER =
+  "[... raw log truncated at 49 lines (<50 line protocol cap) ...]";
+const FENCE_OPEN_REGEX = /^\s*(`{3,}|~{3,})/;
+const MARKDOWN_HEADING_REGEX = /^\s{0,3}#{1,6}\s/;
+const MARKDOWN_LIST_ITEM_REGEX = /^\s{0,3}(?:[-*+]\s|\d+[.)]\s)/;
+const RAW_LOG_START_PATTERNS: ReadonlyArray<RegExp> = [
+  ANSI_ESCAPE_REGEX,
+  /^\s*at\s+\S+/u,
+  /^(?:[A-Z][A-Za-z0-9_]*Error|AssertionError|Error|Exception|FAIL|PASS|ERROR|WARN|WARNING|INFO|DEBUG|TRACE|FATAL|PANIC)(?:[:\s[(]|$)/u,
+  /^\s*(?:Caused by:|Traceback \(most recent call last\):|File ".*", line \d+|thread '.*' panicked at|stack backtrace:|-->\s+\S+:\d+|(?:error|warning|note|help)(?:\[[A-Z0-9]+\])?:)/iu,
+  /^\s*\d+:\s+(?:0x[0-9a-f]+|.+::)/iu,
+  /^\s*(?:\[\d{2,4}[-/:]\d{2}[^\]]*\]|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|\d{2}:\d{2}:\d{2}(?:\.\d+)?)\b/u,
+  /^\s*\[(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL|LOG|STDERR|STDOUT|FAIL|PASS|RUN|TEST)\]/iu,
+  /^\s*(?:[A-Za-z]:)?[^\s:]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?|\(\d+,\d+\))/u,
+  /^\s*(?:stdout|stderr)\s*\|/u,
+  /^\s*(?:✓|✗|×|❯|⎯{3,}|─{3,}|={5,}|-{5,})/u,
+  /^\s*(?:\$\s+|PS [A-Za-z]:\\|C:\\[^>]*>|npm (?:ERR!|WARN|notice)|ERR_PNPM_|VITEST|RUN\s+v\d|Test Files\s+\d|Tests\s+\d|Compiling |Finished |Running )/u,
+];
+const RAW_LOG_CONTINUATION_PATTERNS: ReadonlyArray<RegExp> = [
+  /^(?:\t|  +)\S/u,
+  /^\s*\d*\s*\|/u,
+  /^(?:Expected|Received|Actual|Diff)\b/u,
+  /^[+-]\s/u,
+];
+
+function isRawLogStartLine(line: string): boolean {
+  if (
+    line.trim().length === 0 ||
+    line.trim() === SCRATCHPAD_RAW_LOG_TRUNCATION_MARKER ||
+    MARKDOWN_HEADING_REGEX.test(line) ||
+    MARKDOWN_LIST_ITEM_REGEX.test(line)
+  ) {
+    return false;
+  }
+  return RAW_LOG_START_PATTERNS.some((pattern) => pattern.test(line));
+}
+
+function isRawLogContinuationLine(line: string): boolean {
+  if (
+    line.trim().length === 0 ||
+    line.trim() === SCRATCHPAD_RAW_LOG_TRUNCATION_MARKER ||
+    FENCE_OPEN_REGEX.test(line) ||
+    MARKDOWN_HEADING_REGEX.test(line) ||
+    MARKDOWN_LIST_ITEM_REGEX.test(line)
+  ) {
+    return false;
+  }
+  return (
+    RAW_LOG_START_PATTERNS.some((pattern) => pattern.test(line)) ||
+    RAW_LOG_CONTINUATION_PATTERNS.some((pattern) => pattern.test(line))
+  );
+}
+
+function truncateScratchpadRawLogs(raw: string): string {
+  const lines = raw.split(/\r?\n/u);
+  if (lines.length <= MAX_SCRATCHPAD_RAW_LOG_LINES) return raw;
+
+  const output: Array<string> = [];
+  let didTruncate = false;
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const fenceMatch = FENCE_OPEN_REGEX.exec(line);
+    if (fenceMatch !== null) {
+      const fenceToken = fenceMatch[1]!;
+      const fenceChar = fenceToken[0]!;
+      const closeRegex = new RegExp(`^\\s*${fenceChar}{${fenceToken.length},}\\s*$`);
+      const interior: Array<string> = [];
+      let closed = false;
+      let closingLine = "";
+      i += 1;
+      while (i < lines.length) {
+        const current = lines[i]!;
+        if (closeRegex.test(current)) {
+          closed = true;
+          closingLine = current;
+          i += 1;
+          break;
+        }
+        interior.push(current);
+        i += 1;
+      }
+      output.push(line);
+      const alreadyTruncated =
+        interior.length === MAX_SCRATCHPAD_RAW_LOG_LINES + 1 &&
+        interior[MAX_SCRATCHPAD_RAW_LOG_LINES] === SCRATCHPAD_RAW_LOG_TRUNCATION_MARKER;
+      if (interior.length > MAX_SCRATCHPAD_RAW_LOG_LINES && !alreadyTruncated) {
+        didTruncate = true;
+        output.push(...interior.slice(0, MAX_SCRATCHPAD_RAW_LOG_LINES));
+        output.push(SCRATCHPAD_RAW_LOG_TRUNCATION_MARKER);
+      } else {
+        output.push(...interior);
+      }
+      if (closed) output.push(closingLine);
+      continue;
+    }
+
+    if (isRawLogStartLine(line)) {
+      const block: Array<string> = [line];
+      i += 1;
+      while (i < lines.length) {
+        const candidate = lines[i]!;
+        if (isRawLogContinuationLine(candidate)) {
+          block.push(candidate);
+          i += 1;
+          continue;
+        }
+        if (
+          candidate.trim().length === 0 &&
+          i + 1 < lines.length &&
+          isRawLogContinuationLine(lines[i + 1]!)
+        ) {
+          block.push(candidate);
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      if (block.length > MAX_SCRATCHPAD_RAW_LOG_LINES) {
+        didTruncate = true;
+        output.push(...block.slice(0, MAX_SCRATCHPAD_RAW_LOG_LINES));
+        output.push(SCRATCHPAD_RAW_LOG_TRUNCATION_MARKER);
+      } else {
+        output.push(...block);
+      }
+      continue;
+    }
+
+    output.push(line);
+    i += 1;
+  }
+
+  return didTruncate ? output.join("\n") : raw;
 }
 
 function sha256Hex(value: string | Uint8Array): string {
@@ -3041,7 +3752,7 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
               message: "Pass a non-empty 'note' when calling ec_scratchpad with action 'append'.",
             });
           }
-          const stripped = stripPrivateThinkingBlocks(rawNote);
+          const stripped = truncateScratchpadRawLogs(stripPrivateThinkingBlocks(rawNote));
           const note = input.preserveVerbatim ? stripped : stripped.trim();
           if (note.trim().length === 0) {
             return yield* new OrchestratorMcpFailure({
@@ -3200,7 +3911,7 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
         }
 
         const existing = parseScratchpad(current.raw);
-        const nextNotes = stripPrivateThinkingBlocks(input.note ?? "");
+        const nextNotes = truncateScratchpadRawLogs(stripPrivateThinkingBlocks(input.note ?? ""));
         const content = serializeScratchpad({
           checklist: existing.checklist,
           notes: nextNotes,
@@ -4454,6 +5165,22 @@ export const readTeamDelegatedTaskContext = Effect.fn(
   );
 });
 
+export const findTeamDelegatedTaskContextByChildThread = Effect.fn(
+  "TeamScratchpadStore.findTeamDelegatedTaskContextByChildThread",
+)(function* (scope: TeamScratchpadScope, childThreadId: ThreadId) {
+  const path = yield* Path.Path;
+  const filePath = path.join(scope.dir, TEAM_DELEGATED_TASKS_FILE_NAME);
+  yield* assertConfinedTeamFile(scope.dir, filePath);
+  const current = yield* readScratchpadFile(filePath).pipe(
+    Effect.mapError((cause) => toStoreFailure("read", filePath, cause)),
+  );
+  if (!current.exists || current.raw.trim().length === 0) return undefined;
+  const matches = decodeDelegatedTasksJson(current.raw).filter(
+    (candidate) => candidate.childThreadId === childThreadId,
+  );
+  return matches.find((candidate) => isUnsettledDelegatedTaskContext(candidate)) ?? matches[0];
+});
+
 export const findTeamDelegatedTaskContextByResumedFrom = Effect.fn(
   "TeamScratchpadStore.findTeamDelegatedTaskContextByResumedFrom",
 )(function* (
@@ -4544,20 +5271,35 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
         const settlementKey = `${taskId}:${terminalRunId ?? "none"}:${terminalStatus}`;
         const completed = terminalStatus === "completed";
         if (checklistItemId !== undefined && context.checklistSettledKey !== settlementKey) {
-          yield* mutateTeamChecklist(
-            scope,
-            {
-              action: "update_item",
-              id: checklistItemId,
-              status: completed ? "completed" : "pending",
-              claim: null,
-            },
-            (item) =>
-              claimToken !== undefined
-                ? item.status === "in_progress" && item.claim === claimToken
-                : item.claim === undefined &&
-                  (completed ? item.status !== "completed" : item.status === "in_progress"),
-          );
+          const checklistBefore = yield* readTeamChecklist(scope);
+          const currentItem = checklistBefore.items.find((item) => item.id === checklistItemId);
+          const blockedByDistillation =
+            completed && currentItem !== undefined && isLessonDistillationPending(currentItem);
+          if (currentItem?.circuitBreakerTripped !== true) {
+            const targetStatus: ChecklistItemStatus =
+              completed && !blockedByDistillation ? "completed" : "pending";
+            yield* mutateTeamChecklist(
+              scope,
+              {
+                action: "update_item",
+                id: checklistItemId,
+                status: targetStatus,
+                claim: null,
+              },
+              (item) => {
+                if (item.circuitBreakerTripped === true) return false;
+                if (targetStatus === "completed" && isLessonDistillationPending(item)) {
+                  return false;
+                }
+                return claimToken !== undefined
+                  ? item.status === "in_progress" && item.claim === claimToken
+                  : item.claim === undefined &&
+                      (targetStatus === "completed"
+                        ? item.status !== "completed"
+                        : item.status === "in_progress");
+              },
+            );
+          }
           context = yield* recordTeamDelegatedTaskContext(scope, {
             ...context,
             checklistSettledKey: settlementKey,

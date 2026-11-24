@@ -52,6 +52,65 @@ it("round-trips legacy and typed scratchpad items through the wire schema", () =
   expect(() => decode({ ...typed, baseSha: "a".repeat(129) })).toThrow();
 });
 
+it("round-trips and validates retry, circuit-breaker, and lesson-distillation fields on scratchpad items", () => {
+  const decodeUnknown = Schema.decodeUnknownSync(OrchestrationV2ThreadScratchpadItem);
+  const encode = Schema.encodeSync(OrchestrationV2ThreadScratchpadItem);
+
+  const summary =
+    "Root error repeated 3 times\nWorktree reset to baseSha\nPlanner revision required";
+  const valid = {
+    id: "p1-item",
+    text: "Run verification gate",
+    status: "blocked",
+    verificationRetryCount: 3,
+    consecutiveSameRootErrorCount: 3,
+    lastRootErrorSignature: "ts2322:packages/contracts/src/orchestrationV2.ts",
+    circuitBreakerTripped: true,
+    circuitBreakerSummary: summary,
+    lessonDistillationStatus: "required",
+    distilledLessonId: "lesson-abc12345",
+  } as const;
+
+  const decoded = decodeUnknown({
+    ...valid,
+    lastRootErrorSignature: ` ${valid.lastRootErrorSignature} `,
+    circuitBreakerSummary: ` ${summary} `,
+    distilledLessonId: ` ${valid.distilledLessonId} `,
+  });
+  expect(decoded).toEqual(valid);
+  expect(encode(decoded)).toEqual(valid);
+
+  const atBounds = decodeUnknown({
+    id: "p1-bounds",
+    text: "Boundary check",
+    status: "pending",
+    verificationRetryCount: 0,
+    consecutiveSameRootErrorCount: 0,
+    lastRootErrorSignature: "s".repeat(256),
+    circuitBreakerTripped: false,
+    circuitBreakerSummary: "c".repeat(2_048),
+    lessonDistillationStatus: "waived_non_constraint",
+    distilledLessonId: "l".repeat(64),
+  });
+  expect(atBounds.lastRootErrorSignature).toHaveLength(256);
+  expect(atBounds.circuitBreakerSummary).toHaveLength(2_048);
+  expect(atBounds.distilledLessonId).toHaveLength(64);
+
+  expect(() => decodeUnknown({ ...valid, verificationRetryCount: -1 })).toThrow();
+  expect(() => decodeUnknown({ ...valid, verificationRetryCount: 1.5 })).toThrow();
+  expect(() => decodeUnknown({ ...valid, consecutiveSameRootErrorCount: -1 })).toThrow();
+  expect(() => decodeUnknown({ ...valid, consecutiveSameRootErrorCount: 2.5 })).toThrow();
+  expect(() => decodeUnknown({ ...valid, lastRootErrorSignature: "" })).toThrow();
+  expect(() => decodeUnknown({ ...valid, lastRootErrorSignature: "   " })).toThrow();
+  expect(() => decodeUnknown({ ...valid, lastRootErrorSignature: "s".repeat(257) })).toThrow();
+  expect(() => decodeUnknown({ ...valid, circuitBreakerTripped: "true" })).toThrow();
+  expect(() => decodeUnknown({ ...valid, circuitBreakerSummary: "" })).toThrow();
+  expect(() => decodeUnknown({ ...valid, circuitBreakerSummary: "c".repeat(2_049) })).toThrow();
+  expect(() => decodeUnknown({ ...valid, lessonDistillationStatus: "unknown" })).toThrow();
+  expect(() => decodeUnknown({ ...valid, distilledLessonId: "" })).toThrow();
+  expect(() => decodeUnknown({ ...valid, distilledLessonId: "l".repeat(65) })).toThrow();
+});
+
 const decodeOrchestrationV2TurnItemJson = Schema.decodeUnknownSync(OrchestrationV2TurnItemJson);
 const encodeOrchestrationV2TurnItemJson = Schema.encodeSync(OrchestrationV2TurnItemJson);
 const decodeOrchestrationV2Subagent = Schema.decodeUnknownSync(OrchestrationV2Subagent);

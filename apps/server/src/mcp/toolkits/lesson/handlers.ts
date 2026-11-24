@@ -19,6 +19,14 @@ import * as Result from "effect/Result";
 import type { Tool } from "effect/ai";
 
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import {
+  findTeamDelegatedTaskContextByChildThread,
+  mutateTeamChecklist,
+  readTeamChecklist,
+  resolveTeamThreadId,
+  teamScratchpadScope,
+  type TeamScratchpadScope,
+} from "../../../teamScratchpadStore.ts";
 import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -46,6 +54,7 @@ const MIN_READ_MAX_BYTES = 2;
 const DEFAULT_READ_MAX_BYTES = 8_192;
 const MAX_READ_MAX_BYTES = 16_384;
 const AGENTS_FILE = "AGENTS.md";
+const MAX_DISTILLED_LESSON_SENTENCES = 2;
 const LOCKED_RENAME_RETRIES = 20;
 const LOCKED_RENAME_RETRY_DELAY = "100 millis";
 
@@ -105,6 +114,32 @@ const SENTENCE_INITIAL_HYPHENATED_RE = /^[A-Z][a-z]*(?:-[a-z]+)+$/;
 const SENTENCE_END_PUNCT_RE = /[.!?;:]+$/;
 const TRAILING_BENIGN_PUNCT_RE = /[.,;:!?]+$/;
 const TRAILING_DOT_PATH_RE = /(?:^|[/\\])\.{1,2}$/;
+const SENTENCE_ABBREVIATIONS = new Set([
+  "e.g",
+  "i.e",
+  "vs",
+  "cf",
+  "fig",
+  "approx",
+  "dept",
+  "est",
+  "inc",
+  "ltd",
+  "corp",
+  "ref",
+  "refs",
+  "sec",
+  "vol",
+  "no",
+  "nos",
+  "dr",
+  "mr",
+  "mrs",
+  "ms",
+  "jr",
+  "sr",
+  "st",
+]);
 
 const isOrdinaryProse = (word: string, isSentenceStart: boolean): boolean => {
   if (!PLAIN_PROSE_WORD_RE.test(word) && !HYPHENATED_PROSE_WORD_RE.test(word)) {
@@ -136,6 +171,100 @@ const findClosingQuote = (text: string, openIndex: number, quote: string): numbe
     if (next === undefined || /[\s)\],.:;!?]/.test(next)) return i;
   }
   return -1;
+};
+
+const maskBacktickSpans = (text: string): string => {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      const close = findClosingQuote(text, i, "`");
+      if (close > i) {
+        out += "CODE";
+        i = close + 1;
+        continue;
+      }
+    }
+    out += text[i]!;
+    i += 1;
+  }
+  return out;
+};
+
+const countLessonSentences = (normalized: string): number => {
+  const masked = maskBacktickSpans(normalized);
+  let sentences = 0;
+  let hasContent = false;
+  let hasAlpha = false;
+  let i = 0;
+  while (i < masked.length) {
+    const ch = masked[i]!;
+    if (/[a-zA-Z]/.test(ch)) {
+      hasContent = true;
+      hasAlpha = true;
+      i += 1;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      hasContent = true;
+      i += 1;
+      continue;
+    }
+    if (ch !== "." && ch !== "!" && ch !== "?") {
+      i += 1;
+      continue;
+    }
+
+    let j = i + 1;
+    while (j < masked.length && (masked[j] === "." || masked[j] === "!" || masked[j] === "?")) {
+      j += 1;
+    }
+    const prev = i > 0 ? masked[i - 1]! : "";
+    let after = j;
+    while (after < masked.length && /["')\]}]/.test(masked[after]!)) {
+      after += 1;
+    }
+
+    let isBoundary =
+      hasContent &&
+      /[a-zA-Z0-9)"'\]}>]/.test(prev) &&
+      (after === masked.length || /\s/.test(masked[after]!));
+
+    if (isBoundary && j - i === 1 && ch === ".") {
+      let tokenStart = i;
+      while (tokenStart > 0 && /[a-zA-Z0-9.]/.test(masked[tokenStart - 1]!)) {
+        tokenStart -= 1;
+      }
+      const rawToken = masked.slice(tokenStart, i).replace(/^\.+/, "");
+      const lowerToken = rawToken.toLowerCase();
+      if (SENTENCE_ABBREVIATIONS.has(lowerToken)) {
+        isBoundary = false;
+      } else if (lowerToken === "etc") {
+        let nextWord = after;
+        while (nextWord < masked.length && /\s/.test(masked[nextWord]!)) {
+          nextWord += 1;
+        }
+        if (nextWord < masked.length && /[a-z]/.test(masked[nextWord]!)) {
+          isBoundary = false;
+        }
+      } else if (!hasAlpha && /^\d+$/.test(rawToken)) {
+        isBoundary = false;
+      }
+    }
+
+    if (isBoundary) {
+      sentences += 1;
+      hasContent = false;
+      hasAlpha = false;
+      i = after;
+    } else {
+      i = j;
+    }
+  }
+  if (hasContent) {
+    sentences += 1;
+  }
+  return sentences;
 };
 
 const segmentLessonText = (normalized: string): Array<RawSegment> => {
@@ -623,6 +752,100 @@ const selectLessonsPage = (
   };
 };
 
+interface ResolvedChecklistLink {
+  readonly scope: TeamScratchpadScope;
+  readonly checklistItemId: string;
+  readonly explicit: boolean;
+}
+
+const resolveLessonChecklistLink = Effect.fn("LessonHandlers.resolveLessonChecklistLink")(
+  function* (rawChecklistItemId: string | undefined) {
+    const invocation = yield* McpInvocationContext.McpInvocationContext;
+    const callerThreadId = invocation.thread?.threadId;
+
+    if (rawChecklistItemId !== undefined) {
+      const explicitId = rawChecklistItemId.trim();
+      if (explicitId.length === 0) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Pass a non-empty 'checklistItemId' or omit it.",
+        });
+      }
+      if (callerThreadId === undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "A thread-scoped caller is required to link a lesson to a checklist item.",
+        });
+      }
+      const teamThreadId = yield* resolveTeamThreadId(callerThreadId);
+      if (teamThreadId === null) {
+        return yield* new OrchestratorMcpFailure({
+          code: "thread_not_found",
+          message: "The calling thread was not found.",
+        });
+      }
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const checklist = yield* readTeamChecklist(scope);
+      if (!checklist.items.some((item) => item.id === explicitId)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `No checklist item matched '${explicitId}'. Call ec_checklist with action 'read' to inspect item ids.`,
+        });
+      }
+      return { scope, checklistItemId: explicitId, explicit: true } satisfies ResolvedChecklistLink;
+    }
+
+    if (callerThreadId === undefined) return undefined;
+    const teamThreadId = yield* resolveTeamThreadId(callerThreadId).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (teamThreadId === null) return undefined;
+    const scope = yield* teamScratchpadScope(teamThreadId);
+    const delegated = yield* findTeamDelegatedTaskContextByChildThread(scope, callerThreadId).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (delegated === undefined || delegated.checklistSettledKey !== undefined) {
+      return undefined;
+    }
+    const inferredId = delegated.checklistItemId?.trim();
+    if (inferredId === undefined || inferredId.length === 0) return undefined;
+    const checklist = yield* readTeamChecklist(scope).pipe(Effect.orElseSucceed(() => undefined));
+    if (checklist === undefined || !checklist.items.some((item) => item.id === inferredId)) {
+      return undefined;
+    }
+    return { scope, checklistItemId: inferredId, explicit: false } satisfies ResolvedChecklistLink;
+  },
+);
+
+const linkLessonToChecklistItem = Effect.fn("LessonHandlers.linkLessonToChecklistItem")(function* (
+  link: ResolvedChecklistLink,
+  lessonId: string,
+) {
+  let linked = true;
+  yield* mutateTeamChecklist(link.scope, {
+    action: "update_item",
+    id: link.checklistItemId,
+    lessonDistillationStatus: "distilled",
+    distilledLessonId: lessonId,
+  }).pipe(
+    Effect.catchTags({
+      ScratchpadValidationError: (error) => {
+        if (link.explicit) {
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: error.message,
+            }),
+          );
+        }
+        linked = false;
+        return Effect.void;
+      },
+    }),
+  );
+  return linked ? link.checklistItemId : undefined;
+});
+
 const requireActiveCaller = loadCaller().pipe(Effect.tap(assertLiveCaller), Effect.asVoid);
 
 const releaseRootLock = (rootKey: string) =>
@@ -790,6 +1013,16 @@ const handlers = {
           rootKey,
           Effect.gen(function* () {
             yield* requireActiveCaller;
+            const checklistLink = yield* resolveLessonChecklistLink(input.checklistItemId);
+            if (checklistLink !== undefined) {
+              const sentenceCount = countLessonSentences(normalized);
+              if (sentenceCount < 1 || sentenceCount > MAX_DISTILLED_LESSON_SENTENCES) {
+                return yield* new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: `Checklist-linked lessons must be concise 1-2 sentence rules (got ${sentenceCount} sentences).`,
+                });
+              }
+            }
             if (yield* agentsContainsLesson(root, normalized)) {
               return yield* new OrchestratorMcpFailure({
                 code: "invalid_request",
@@ -826,7 +1059,18 @@ const handlers = {
               };
               const nextContent = applyLessonUpdate(snapshot.document.lines, existing, updated);
               yield* writeLessonsDocument(root, nextContent);
-              return { root, lesson: updated, deduplicated: true };
+              const linkedChecklistItemId =
+                checklistLink !== undefined
+                  ? yield* linkLessonToChecklistItem(checklistLink, updated.id)
+                  : undefined;
+              return {
+                root,
+                lesson: updated,
+                deduplicated: true,
+                ...(linkedChecklistItemId !== undefined
+                  ? { checklistItemId: linkedChecklistItemId }
+                  : {}),
+              };
             }
 
             const id = allocateLessonId(normalized, snapshot.document.lessons);
@@ -842,7 +1086,18 @@ const handlers = {
             };
             const nextContent = applyLessonInsert(snapshot.document.lines, lesson);
             yield* writeLessonsDocument(root, nextContent);
-            return { root, lesson, deduplicated: false };
+            const linkedChecklistItemId =
+              checklistLink !== undefined
+                ? yield* linkLessonToChecklistItem(checklistLink, lesson.id)
+                : undefined;
+            return {
+              root,
+              lesson,
+              deduplicated: false,
+              ...(linkedChecklistItemId !== undefined
+                ? { checklistItemId: linkedChecklistItemId }
+                : {}),
+            };
           }),
         );
       }),
