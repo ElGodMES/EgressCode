@@ -19,6 +19,13 @@ export const Architecture = Context.Reference<NodeJS.Architecture>(
   },
 );
 
+export const KernelRelease = Context.Reference<string>(
+  "@egresscode/shared/HostProcess/KernelRelease",
+  {
+    defaultValue: () => NodeOS.release(),
+  },
+);
+
 export const LinuxLibc = Context.Reference<"gnu" | "musl">(
   "@egresscode/shared/HostProcess/LinuxLibc",
   {

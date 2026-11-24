@@ -1,6 +1,7 @@
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import type { Certificate, Session, WebContents } from "electron";
 import { BrowserWindow, session } from "electron";
+import { msg } from "gt-i18n";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Digest from "effect/crypto/Digest";
@@ -17,6 +18,7 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
+import { m } from "../i18n/messages.ts";
 
 const PREVIEW_PARTITION_PREFIX = "persist:eccode-preview-";
 /** Ephemeral partitions omit persist: but retain a product prefix so the webview gate recognizes them. */
@@ -28,7 +30,6 @@ export type BrowserSessionPartitionNamespace = "profile";
 // Electron's clipboard API uses clipboard-sanitized-write and checks both permission handlers.
 const ALLOWED_PREVIEW_PERMISSIONS: ReadonlySet<string> = new Set([
   "clipboard-sanitized-write",
-  "geolocation",
   // DesktopWindow confines HTML fullscreen to the guest's webview.
   "fullscreen",
   "pointerLock",
@@ -299,7 +300,7 @@ export const make = Effect.gen(function* BrowserSessionMake() {
             message: prompt.message,
             ...(prompt.detail === undefined ? {} : { detail: prompt.detail }),
           },
-          previewHostWindow(requester),
+          platform === "win32" ? undefined : previewHostWindow(requester),
         )
         .pipe(
           Effect.map(({ response }): boolean | undefined => response === 0),
@@ -585,19 +586,25 @@ export const make = Effect.gen(function* BrowserSessionMake() {
       return Effect.try({
         try: () => {
           const browserSession = session.fromPartition(partition);
-          // Like Chrome, clipboard reads ask once per origin; both answers last for the session.
-          const clipboardReadDecisions = new Map<string, boolean>();
-          const confirmClipboardRead = (
+          // Location and clipboard decisions are remembered separately for each origin.
+          const permissionDecisions = {
+            "clipboard-read": new Map<string, boolean>(),
+            geolocation: new Map<string, boolean>(),
+          };
+          const confirmOriginPermission = (
             requester: WebContents,
+            permission: keyof typeof permissionDecisions,
             rawUrl: string | undefined,
             callback: (granted: boolean) => void,
           ): void => {
             const origin = permissionOrigin(rawUrl);
             if (origin === null) {
+              // A frame URL such as about:srcdoc cannot establish whether its origin is inherited or opaque.
               callback(false);
               return;
             }
-            const remembered = clipboardReadDecisions.get(origin);
+            const decisions = permissionDecisions[permission];
+            const remembered = decisions.get(origin);
             if (remembered !== undefined) {
               callback(remembered);
               return;
@@ -606,10 +613,15 @@ export const make = Effect.gen(function* BrowserSessionMake() {
               requester,
               {
                 buttons: ["Allow", "Block"],
-                message: `${truncateForPrompt(origin)} wants to see text and images copied to the clipboard`,
+                message:
+                  permission === "geolocation"
+                    ? m(msg("{origin} wants to know your location"), {
+                        origin: truncateForPrompt(origin),
+                      })
+                    : `${truncateForPrompt(origin)} wants to see text and images copied to the clipboard`,
               },
               (answer) => {
-                if (answer !== undefined) clipboardReadDecisions.set(origin, answer);
+                if (answer !== undefined) decisions.set(origin, answer);
                 callback(answer === true);
               },
             );
@@ -625,9 +637,10 @@ export const make = Effect.gen(function* BrowserSessionMake() {
                 );
                 return;
               }
-              if (permission === "clipboard-read") {
-                confirmClipboardRead(
+              if (permission === "clipboard-read" || permission === "geolocation") {
+                confirmOriginPermission(
                   webContents,
+                  permission,
                   "requestingUrl" in details ? details.requestingUrl : undefined,
                   callback,
                 );
@@ -637,8 +650,9 @@ export const make = Effect.gen(function* BrowserSessionMake() {
             },
           );
           browserSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) =>
-            permission === "clipboard-read"
-              ? clipboardReadDecisions.get(permissionOrigin(requestingOrigin) ?? "") === true
+            permission === "clipboard-read" || permission === "geolocation"
+              ? permissionDecisions[permission].get(permissionOrigin(requestingOrigin) ?? "") ===
+                true
               : ALLOWED_PREVIEW_PERMISSIONS.has(permission),
           );
           browserSession.webRequest.onBeforeSendHeaders(
