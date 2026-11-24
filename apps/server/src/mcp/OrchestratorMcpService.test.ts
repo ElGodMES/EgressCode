@@ -7391,6 +7391,492 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   it.effect(
+    "accepts explicit ACP native-default sentinels without overwriting them with stale role preset models",
+    () =>
+      Effect.gen(function* () {
+        const devinInstanceId = ProviderInstanceId.make("acpRegistry_devin");
+        const devinAdvertisedInstanceId = ProviderInstanceId.make("acpRegistry_devin_advertised");
+        const inherited = { instanceId: codexInstanceId, model: "gpt-5.4" } as const;
+        const commands: Array<{
+          readonly modelSelection: {
+            readonly instanceId: ProviderInstanceId;
+            readonly model: string;
+            readonly options?: ReadonlyArray<{ readonly id: string; readonly value: unknown }>;
+          };
+        }> = [];
+        let latestSubagent: unknown = null;
+        let latestChildSelection: unknown = inherited;
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(latestSubagent === null ? [] : [latestSubagent], inherited)
+                  : ({
+                      ...childProjection,
+                      thread: {
+                        ...childProjection.thread,
+                        modelSelection: latestChildSelection,
+                      },
+                    } as unknown as OrchestrationV2ThreadProjection),
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                const selection = (
+                  command as {
+                    readonly modelSelection: {
+                      readonly instanceId: ProviderInstanceId;
+                      readonly model: string;
+                      readonly options?: ReadonlyArray<{
+                        readonly id: string;
+                        readonly value: unknown;
+                      }>;
+                    };
+                  }
+                ).modelSelection;
+                commands.push({ modelSelection: selection });
+                latestChildSelection = selection;
+                const nextTask = {
+                  id: NodeId.make(`node:acp-sentinel-${commands.length}`),
+                  threadId: parentThreadId,
+                  origin: "app_owned",
+                  childThreadId,
+                  providerInstanceId: selection.instanceId,
+                  model: selection.model,
+                  modelSelection: selection,
+                  status: "running",
+                  result: null,
+                };
+                latestSubagent = nextTask;
+                return {
+                  sequence: commands.length,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: nextTask } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            agentRoleAssignments: {
+              reviewer: {
+                instanceId: devinInstanceId,
+                model: "claude-fable-5-2-medium",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "thought_level", value: "high" },
+                ],
+              },
+              coder: {
+                instanceId: devinAdvertisedInstanceId,
+                model: "claude-fable-5-2-medium",
+                options: [{ id: "mode", value: "smart" }],
+              },
+            },
+          }),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: inherited.model,
+            }),
+            {
+              ...providerSnapshot({
+                instanceId: devinInstanceId,
+                driver: ProviderDriverKind.make("acpRegistry"),
+                model: "claude-opus-4-6",
+              }),
+              models: [
+                {
+                  slug: "claude-opus-4-6",
+                  name: "Claude Opus 4.6",
+                  isCustom: false,
+                  capabilities: { optionDescriptors: [] },
+                },
+              ],
+            },
+            {
+              ...providerSnapshot({
+                instanceId: devinAdvertisedInstanceId,
+                driver: ProviderDriverKind.make("acpRegistry"),
+                model: "devin-default",
+              }),
+              models: [
+                {
+                  slug: "devin-default",
+                  name: "Devin Default",
+                  isCustom: false,
+                  capabilities: { optionDescriptors: [] },
+                },
+              ],
+            },
+          ]),
+          adapterRegistryLayer([codexInstanceId, devinInstanceId, devinAdvertisedInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Review with explicit default sentinel.",
+            role: "review",
+            target: { providerInstanceId: devinInstanceId, model: "default" },
+            mode: "async",
+            clientRequestId: "acp-sentinel-default",
+          });
+          yield* service.delegateTask(scope, {
+            task: "Review with explicit auto sentinel.",
+            role: "review",
+            target: { providerInstanceId: devinInstanceId, model: "auto" },
+            mode: "async",
+            clientRequestId: "acp-sentinel-auto",
+          });
+          yield* service.delegateTask(scope, {
+            task: "Review with unadvertised devin-default sentinel.",
+            role: "review",
+            target: { providerInstanceId: devinInstanceId, model: "devin-default" },
+            mode: "async",
+            clientRequestId: "acp-sentinel-devin-default-unadvertised",
+          });
+          yield* service.delegateTask(scope, {
+            task: "Implement with advertised devin-default sentinel.",
+            role: "implementation",
+            target: { providerInstanceId: devinAdvertisedInstanceId, model: "devin-default" },
+            mode: "async",
+            clientRequestId: "acp-sentinel-devin-default-advertised",
+          });
+          const rejected = yield* service
+            .delegateTask(scope, {
+              task: "Review with explicit unadvertised non-sentinel.",
+              role: "review",
+              target: { providerInstanceId: devinInstanceId, model: "claude-fable-5-2-medium" },
+              mode: "async",
+              clientRequestId: "acp-sentinel-non-sentinel-rejected",
+            })
+            .pipe(Effect.flip);
+          assert.equal(rejected.code, "model_unavailable");
+
+          assert.deepEqual(
+            commands.map((entry) => entry.modelSelection),
+            [
+              {
+                instanceId: devinInstanceId,
+                model: "default",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "thought_level", value: "high" },
+                ],
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "auto",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "thought_level", value: "high" },
+                ],
+              },
+              {
+                instanceId: devinInstanceId,
+                model: "default",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "thought_level", value: "high" },
+                ],
+              },
+              {
+                instanceId: devinAdvertisedInstanceId,
+                model: "devin-default",
+                options: [{ id: "mode", value: "smart" }],
+              },
+            ],
+          );
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect(
+    "falls back unadvertised or unprobed ACP preset models to default or auto on omitted target.model and usage-limit failover",
+    () =>
+      Effect.gen(function* () {
+        const startNow = DateTime.makeUnsafe("2026-11-24T14:00:00.000Z");
+        const resetAtIso = "2026-11-24T14:30:00.000Z";
+        yield* TestClock.setTime(DateTime.toEpochMillis(startNow));
+
+        const devinUnprobedInstanceId = ProviderInstanceId.make("acpRegistry_devin");
+        const devinProbedInstanceId = ProviderInstanceId.make("acpRegistry_devin_probed");
+        const acpProbedInstanceId = ProviderInstanceId.make("acp_custom");
+        const inherited = { instanceId: codexInstanceId, model: "gpt-5.4" } as const;
+        const commands: Array<{
+          readonly modelSelection: {
+            readonly instanceId: ProviderInstanceId;
+            readonly model: string;
+            readonly options?: ReadonlyArray<{ readonly id: string; readonly value: unknown }>;
+          };
+        }> = [];
+        let latestSubagent: unknown = null;
+        let latestChildSelection: unknown = inherited;
+
+        const rolesWithAcpFallbacks = DEFAULT_AGENT_ROLES.map((role) => {
+          if (role.id === "coder") {
+            return {
+              ...role,
+              fallbackModelSelection: {
+                instanceId: devinProbedInstanceId,
+                model: "claude-fable-5-2-medium",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "thought_level", value: "high" },
+                ],
+              },
+            };
+          }
+          if (role.id === "planner") {
+            return {
+              ...role,
+              fallbackModelSelection: {
+                instanceId: devinUnprobedInstanceId,
+                model: "auto",
+                options: [{ id: "mode", value: "smart" }],
+              },
+            };
+          }
+          return role;
+        });
+
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(latestSubagent === null ? [] : [latestSubagent], inherited)
+                  : ({
+                      ...childProjection,
+                      thread: {
+                        ...childProjection.thread,
+                        modelSelection: latestChildSelection,
+                      },
+                    } as unknown as OrchestrationV2ThreadProjection),
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                const selection = (
+                  command as {
+                    readonly modelSelection: {
+                      readonly instanceId: ProviderInstanceId;
+                      readonly model: string;
+                      readonly options?: ReadonlyArray<{
+                        readonly id: string;
+                        readonly value: unknown;
+                      }>;
+                    };
+                  }
+                ).modelSelection;
+                commands.push({ modelSelection: selection });
+                latestChildSelection = selection;
+                const nextTask = {
+                  id: NodeId.make(`node:acp-fallback-${commands.length}`),
+                  threadId: parentThreadId,
+                  origin: "app_owned",
+                  childThreadId,
+                  providerInstanceId: selection.instanceId,
+                  model: selection.model,
+                  modelSelection: selection,
+                  status: "running",
+                  result: null,
+                };
+                latestSubagent = nextTask;
+                return {
+                  sequence: commands.length,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: nextTask } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            providerInstances: {
+              [devinUnprobedInstanceId]: {
+                driver: ProviderDriverKind.make("acpRegistry"),
+                enabled: true,
+              },
+              [devinProbedInstanceId]: {
+                driver: ProviderDriverKind.make("acpRegistry"),
+                enabled: true,
+              },
+              [acpProbedInstanceId]: {
+                driver: ProviderDriverKind.make("acp"),
+                enabled: true,
+              },
+            },
+            agentRoles: rolesWithAcpFallbacks,
+            agentRoleAssignments: {
+              reviewer: {
+                instanceId: devinUnprobedInstanceId,
+                model: "claude-fable-5-2-medium",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "thought_level", value: "high" },
+                ],
+              },
+              designer: {
+                instanceId: acpProbedInstanceId,
+                model: "auto",
+                options: [{ id: "mode", value: "deep" }],
+              },
+              coder: {
+                instanceId: codexInstanceId,
+                model: "gpt-5.4",
+              },
+              planner: {
+                instanceId: codexInstanceId,
+                model: "gpt-5.4",
+              },
+            },
+          }),
+          providerRegistryLayer([
+            {
+              ...providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                model: inherited.model,
+              }),
+              usageLimits: {
+                checkedAt: DateTime.formatIso(startNow),
+                windows: [
+                  {
+                    id: "primary",
+                    label: "5h window",
+                    kind: "session",
+                    usedPercent: 100,
+                    resetsAt: resetAtIso,
+                  },
+                ],
+              },
+            },
+            providerSnapshot({
+              instanceId: devinUnprobedInstanceId,
+              driver: ProviderDriverKind.make("acpRegistry"),
+            }),
+            {
+              ...providerSnapshot({
+                instanceId: devinProbedInstanceId,
+                driver: ProviderDriverKind.make("acpRegistry"),
+                model: "claude-opus-4-6",
+              }),
+              models: [
+                {
+                  slug: "claude-opus-4-6",
+                  name: "Claude Opus 4.6",
+                  isCustom: false,
+                  capabilities: { optionDescriptors: [] },
+                },
+              ],
+            },
+            {
+              ...providerSnapshot({
+                instanceId: acpProbedInstanceId,
+                driver: ProviderDriverKind.make("acp"),
+                model: "acp-live",
+              }),
+              models: [
+                {
+                  slug: "acp-live",
+                  name: "ACP Live",
+                  isCustom: false,
+                  capabilities: { optionDescriptors: [] },
+                },
+              ],
+            },
+          ]),
+          adapterRegistryLayer([
+            codexInstanceId,
+            devinUnprobedInstanceId,
+            devinProbedInstanceId,
+            acpProbedInstanceId,
+          ]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          // 1. Omitted target.model on unprobed acpRegistry preset falls back stale model to "default".
+          yield* service.delegateTask(scope, {
+            task: "Review with omitted model on unprobed acpRegistry.",
+            role: "review",
+            target: { providerInstanceId: devinUnprobedInstanceId },
+            mode: "async",
+            clientRequestId: "acp-omitted-unprobed",
+          });
+          // 2. Omitted target.model on probed acp preset configured as "auto" keeps "auto".
+          yield* service.delegateTask(scope, {
+            task: "Design with omitted model on probed acp auto preset.",
+            role: "design",
+            target: { providerInstanceId: acpProbedInstanceId },
+            mode: "async",
+            clientRequestId: "acp-omitted-probed-auto",
+          });
+          // 3. Usage-limit failover onto probed acpRegistry with unadvertised preset falls back to "default".
+          yield* service.delegateTask(scope, {
+            task: "Implement while codex is exhausted.",
+            role: "implementation",
+            mode: "async",
+            clientRequestId: "acp-failover-probed-default",
+          });
+          // 4. Usage-limit failover onto unprobed acpRegistry configured as "auto" keeps "auto".
+          yield* service.delegateTask(scope, {
+            task: "Team Planner: plan while codex is exhausted.",
+            target: { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
+            mode: "async",
+            clientRequestId: "acp-failover-unprobed-auto",
+          });
+
+          assert.deepEqual(
+            commands.map((entry) => entry.modelSelection),
+            [
+              {
+                instanceId: devinUnprobedInstanceId,
+                model: "default",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "thought_level", value: "high" },
+                ],
+              },
+              {
+                instanceId: acpProbedInstanceId,
+                model: "auto",
+                options: [{ id: "mode", value: "deep" }],
+              },
+              {
+                instanceId: devinProbedInstanceId,
+                model: "default",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "thought_level", value: "high" },
+                ],
+              },
+              {
+                instanceId: devinUnprobedInstanceId,
+                model: "auto",
+                options: [{ id: "mode", value: "smart" }],
+              },
+            ],
+          );
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect(
     "normalizes legacy mode options and case-insensitive mode choices to _ec/session-mode before validation",
     () =>
       Effect.gen(function* () {
@@ -14525,6 +15011,276 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.isTrue(telemetry.mcpToolCallCount >= 4);
             assert.isTrue(telemetry.agentCommunicationBytes > 0);
             assert.equal(telemetry.recoveryCount, 1);
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "excludes failed and cancelled review startup runs from Maximum review rounds cap while still enforcing completed and active rounds",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-review-rounds-ws-",
+          });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-review-rounds-state-" }),
+            ),
+          );
+          const telemetryLayer = Layer.succeedContext(
+            yield* Layer.build(ExecutionTelemetryMonitor.ExecutionTelemetryMonitorLive),
+          );
+          const parentThreadId = ThreadId.make("thread:review-rounds-parent");
+          const projectId = ProjectId.make("project:review-rounds");
+          const scope = makeResumeScope(parentThreadId, "review-rounds");
+
+          const tasksRef = yield* Ref.make<
+            Array<{
+              readonly id: NodeId;
+              readonly childThreadId: ThreadId;
+              readonly prompt: string;
+              readonly title: string | null;
+              status: "running" | "completed" | "failed" | "cancelled";
+            }>
+          >([]);
+          let nextOrdinal = 0;
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId,
+            worktreePath: workspaceRoot,
+            ...(threadId !== parentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: parentThreadId,
+                    parentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const threadManagementLayer = Layer.mock(
+            ThreadManagementService.ThreadManagementService,
+            {
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              listAppOwnedChildThreadIds: () => Effect.succeed([]),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.gen(function* () {
+                  const all = yield* Ref.get(tasksRef);
+                  if (threadId === parentThreadId) {
+                    return {
+                      ...idleThreadProjection(makeShell(parentThreadId)),
+                      runs: [
+                        {
+                          id: RunId.make("run:review-rounds-parent"),
+                          ordinal: 1,
+                          status: "running",
+                          rootNodeId: NodeId.make("node:review-rounds-parent-root"),
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        },
+                      ],
+                      subagents: all.map((entry) => ({
+                        id: entry.id,
+                        threadId: parentThreadId,
+                        origin: "app_owned",
+                        childThreadId: entry.childThreadId,
+                        providerInstanceId: codexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: entry.prompt,
+                        title: entry.title,
+                        status: entry.status,
+                        result: entry.status === "completed" ? "done" : null,
+                      })),
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }
+                  const match = all.find((entry) => entry.childThreadId === threadId);
+                  return {
+                    ...idleThreadProjection(makeShell(threadId)),
+                    runs: [
+                      {
+                        id: RunId.make(`run:${threadId}`),
+                        ordinal: 1,
+                        status: match?.status ?? "running",
+                        delegatedTaskId: match?.id,
+                        providerInstanceId: codexInstanceId,
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                      },
+                    ],
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    nextOrdinal += 1;
+                    const id = NodeId.make(`node:review-rounds-task-${nextOrdinal}`);
+                    const childThreadId = ThreadId.make(
+                      `thread:review-rounds-child-${nextOrdinal}`,
+                    );
+                    yield* Ref.update(tasksRef, (list) => [
+                      ...list,
+                      {
+                        id,
+                        childThreadId,
+                        prompt: command.task,
+                        title: command.title ?? null,
+                        status: "running" as const,
+                      },
+                    ]);
+                    return {
+                      sequence: nextOrdinal,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id,
+                              threadId: parentThreadId,
+                              origin: "app_owned",
+                              childThreadId,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              title: command.title ?? null,
+                              status: "running",
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            },
+          );
+
+          const adapterLayer = Layer.succeed(
+            ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+            ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+              list: () => Effect.succeed([codexInstanceId]),
+              get: () =>
+                Effect.succeed({
+                  instanceId: codexInstanceId,
+                  driver: ProviderDriverKind.make("codex"),
+                  capabilities: CodexProviderCapabilitiesV2,
+                } as never),
+            }),
+          );
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            telemetryLayer,
+            threadManagementLayer,
+            ServerSettings.layerTest({
+              adaptiveExecution: {
+                ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+                orchestrationPolicy: {
+                  ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+                  maxParallelAgents: 4,
+                  maxReviewRounds: 2,
+                },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            adapterLayer,
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: projectId,
+                  title: "Review Rounds Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () =>
+                Effect.succeed({ commitSha: "1111111111111111111111111111111111111111" }),
+              execute: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            // Failed startup attempt does not consume a review round.
+            const failedAttempt = yield* service.delegateTask(scope, {
+              role: "review",
+              task: "Review startup failure attempt",
+              mode: "async",
+              clientRequestId: "rr-failed-1",
+            });
+            yield* Ref.update(tasksRef, (list) =>
+              list.map((entry) =>
+                entry.id === failedAttempt.taskId ? { ...entry, status: "failed" as const } : entry,
+              ),
+            );
+
+            // Cancelled startup attempt does not consume a review round.
+            const cancelledAttempt = yield* service.delegateTask(scope, {
+              role: "review",
+              task: "Review cancelled attempt",
+              mode: "async",
+              clientRequestId: "rr-cancelled-1",
+            });
+            yield* Ref.update(tasksRef, (list) =>
+              list.map((entry) =>
+                entry.id === cancelledAttempt.taskId
+                  ? { ...entry, status: "cancelled" as const }
+                  : entry,
+              ),
+            );
+
+            // Round 1 (completed) succeeds despite prior failed + cancelled attempts.
+            const round1 = yield* service.delegateTask(scope, {
+              role: "review",
+              task: "Review round 1",
+              mode: "async",
+              clientRequestId: "rr-completed-1",
+            });
+            yield* Ref.update(tasksRef, (list) =>
+              list.map((entry) =>
+                entry.id === round1.taskId ? { ...entry, status: "completed" as const } : entry,
+              ),
+            );
+
+            // Round 2 (still active/running) succeeds.
+            yield* service.delegateTask(scope, {
+              role: "review",
+              task: "Review round 2 active",
+              mode: "async",
+              clientRequestId: "rr-active-2",
+            });
+
+            // Round 3 hits Maximum review rounds (2) due to 1 completed + 1 active round.
+            const round3 = yield* service
+              .delegateTask(scope, {
+                role: "review",
+                task: "Review round 3 should escalate",
+                mode: "async",
+                clientRequestId: "rr-escalate-3",
+              })
+              .pipe(Effect.flip);
+            assert.equal(round3.code, "invalid_request");
+            assert.include(round3.message, "Maximum review rounds (2)");
           }).pipe(
             Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
           );

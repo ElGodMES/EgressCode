@@ -135,6 +135,20 @@ Any agent that supports remote MCP servers over HTTP with OAuth can connect. Giv
 it the MCP URL and choose OAuth, and the agent finds the sign-in settings itself.
 Agents without OAuth support cannot connect.
 
+A bot that supports MCP Events (`io.modelcontextprotocol/events`) can learn
+when something happens without reading threads over and over: a turn ended, an
+agent waits on a person, a guest asked something, a watched pull request woke
+its thread. A bot can poll, stream, or receive each event type by webhook,
+narrowed to projects or threads; subagent threads are left out unless asked for.
+The environment keeps its latest 1,000 milestones in memory, so a bot that was
+away longer, or reconnects after a restart, is told some may be missing and
+should reread the threads it cares about. Webhooks go only to public `https`
+addresses, a subscription lasts at most an hour before the bot must renew it,
+and signing the bot out ends its subscriptions. To test with a receiver on your
+own machine or network, start the environment with
+`ECCODE_MCP_WEBHOOK_ALLOWED_HOSTS` set to its host names, for example
+`localhost,127.0.0.1`; those hosts may also use plain `http`.
+
 ## Scripts on the host
 
 On the machine that runs the environment, `ec thread` uses the same tools

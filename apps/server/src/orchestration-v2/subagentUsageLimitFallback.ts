@@ -161,6 +161,21 @@ export function resolveDelegationFallbackRole(
   return inferDelegatedSubagentRoleFromHint(roles, taskPrompt);
 }
 
+function resolveAcpFallbackModel(
+  provider: ServerProvider,
+  advertised: ServerProvider["models"][number] | undefined,
+  model: string,
+): string {
+  if (
+    advertised === undefined &&
+    (provider.driver === "acp" || provider.driver === "acpRegistry") &&
+    (provider.models.length > 0 || provider.driver === "acpRegistry")
+  ) {
+    return model === "auto" ? "auto" : "default";
+  }
+  return model;
+}
+
 export function resolveEligibleRoleFallbackSelection(input: {
   readonly role: AgentRole | undefined;
   readonly limitedSelection: Pick<ModelSelection, "instanceId" | "model">;
@@ -177,39 +192,10 @@ export function resolveEligibleRoleFallbackSelection(input: {
 } | null {
   const fallback = input.role?.fallbackModelSelection ?? null;
   if (input.role === undefined || fallback === null) return null;
-  if (
-    fallback.instanceId === input.limitedSelection.instanceId &&
-    fallback.model === input.limitedSelection.model
-  ) {
-    return null;
-  }
-  if (
-    input.attemptedSelections?.some(
-      (selection) =>
-        selection.instanceId === fallback.instanceId && selection.model === fallback.model,
-    )
-  ) {
-    return null;
-  }
   const targetProvider = input.providers.find(
     (provider) => provider.instanceId === fallback.instanceId,
   );
-  if (
-    targetProvider === undefined ||
-    !isUsageLimitAlternateEligible(
-      targetProvider,
-      fallback.model,
-      input.nowMs,
-      input.settings,
-      input.projectId,
-    ) ||
-    input.breaker?.getActiveFailure({
-      instanceId: fallback.instanceId,
-      model: fallback.model,
-      provider: targetProvider,
-      nowMs: input.nowMs,
-    }) !== undefined
-  ) {
+  if (targetProvider === undefined) {
     return null;
   }
   const targetModel =
@@ -217,12 +203,56 @@ export function resolveEligibleRoleFallbackSelection(input: {
     targetProvider.models.find((model) =>
       model.aliases?.some((alias) => alias.toLowerCase() === fallback.model.toLowerCase()),
     );
+  const resolvedModel = resolveAcpFallbackModel(targetProvider, targetModel, fallback.model);
+  if (
+    fallback.instanceId === input.limitedSelection.instanceId &&
+    (fallback.model === input.limitedSelection.model ||
+      resolvedModel === input.limitedSelection.model)
+  ) {
+    return null;
+  }
+  if (
+    input.attemptedSelections?.some(
+      (selection) =>
+        selection.instanceId === fallback.instanceId &&
+        (selection.model === fallback.model || selection.model === resolvedModel),
+    )
+  ) {
+    return null;
+  }
+  if (
+    !isUsageLimitAlternateEligible(
+      targetProvider,
+      resolvedModel,
+      input.nowMs,
+      input.settings,
+      input.projectId,
+    ) ||
+    input.breaker?.getActiveFailure({
+      instanceId: fallback.instanceId,
+      model: resolvedModel,
+      provider: targetProvider,
+      nowMs: input.nowMs,
+    }) !== undefined
+  ) {
+    return null;
+  }
+  const resolvedTargetModel =
+    targetModel ??
+    (resolvedModel === fallback.model
+      ? undefined
+      : (targetProvider.models.find((model) => model.slug === resolvedModel) ??
+        targetProvider.models.find((model) =>
+          model.aliases?.some((alias) => alias.toLowerCase() === resolvedModel.toLowerCase()),
+        )));
+  const resolvedSelection: ModelSelection =
+    resolvedModel === fallback.model ? fallback : { ...fallback, model: resolvedModel };
   return {
     role: input.role,
     provider: targetProvider,
     selection: sanitizeModelSelectionOptions(
-      fallback,
-      targetModel?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id),
+      resolvedSelection,
+      resolvedTargetModel?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id),
     ),
   };
 }

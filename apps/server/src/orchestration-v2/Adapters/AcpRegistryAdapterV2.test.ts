@@ -16,6 +16,7 @@ import {
 import { pendingBackgroundTurnItems } from "@egresscode/shared/orchestrationV2PendingBackgroundWork";
 import { resolveSelfInvocation, selfInvocationArgs } from "@egresscode/shared/nodeRuntime";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as DateTime from "effect/DateTime";
@@ -27,6 +28,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -2683,6 +2685,10 @@ describe("AcpRegistryAdapterV2", () => {
                 result: { outcome: { outcome: "selected", optionId: "<any>" } },
               },
             },
+            claudeFrames.update(CLAUDE_ROOT_SESSION, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Done." },
+            }),
             {
               type: "emit_inbound",
               frame: {
@@ -4718,6 +4724,468 @@ describe("AcpRegistryAdapterV2", () => {
           assert.include(failure.message, "claude-fable-5-2-medium");
         }
         yield* makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "waits past 2 seconds up to 5 seconds for late Devin config_option_update before accepting an explicit model",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const replayDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "ec-devin-late-grace-5s-",
+        });
+        const statusPath = path.join(replayDir, "status.json");
+        const sessionId = "devin-late-grace-5s-session";
+        const gate = makeProviderReplayGate(["late-config-options"]);
+        const lateWaitStarted = yield* Deferred.make<void>();
+        const transcript = yield* decodeAcpReplayTranscript(
+          {
+            provider: ACP_REGISTRY_PROVIDER,
+            protocol: "acp.ndjson-jsonrpc",
+            version: "1",
+            scenario: "devin-late-grace-5s",
+            entries: [
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "initialize", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "initialize",
+                  result: {
+                    protocolVersion: 1,
+                    agentInfo: { name: "Devin", version: "1.0.0" },
+                    agentCapabilities: { loadSession: true },
+                    authMethods: [],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/new", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/new",
+                  result: {
+                    sessionId,
+                    modes: {
+                      currentModeId: "code",
+                      availableModes: [{ id: "code", name: "Code" }],
+                    },
+                  },
+                },
+              },
+              {
+                ...claudeFrames.update(sessionId, {
+                  sessionUpdate: "config_option_update",
+                  configOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "swe-2-high",
+                      options: [
+                        { value: "swe-2-high", name: "SWE 2 High" },
+                        { value: "adaptive", name: "Adaptive" },
+                      ],
+                    },
+                  ],
+                }),
+                label: "late-config-options",
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId,
+                    configId: "model",
+                    value: "adaptive",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      {
+                        id: "model",
+                        name: "Model",
+                        category: "model",
+                        type: "select",
+                        currentValue: "adaptive",
+                        options: [
+                          { value: "swe-2-high", name: "SWE 2 High" },
+                          { value: "adaptive", name: "Adaptive" },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+            ] as never,
+          },
+          ACP_REGISTRY_PROVIDER,
+        );
+        const instanceId = ProviderInstanceId.make("acpRegistry_devin");
+        const replayRuntime = makeAcpReplayRuntime({
+          transcript,
+          statusPath,
+          scriptPath: yield* path.fromFileUrl(
+            new URL("../../../scripts/acp-replay-agent.ts", import.meta.url),
+          ),
+          childProcessSpawner,
+          fileSystem,
+          replayGate: gate,
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => gate.releaseAll()));
+        const adapter = yield* makeAcpRegistryAdapterV2({
+          selfInvocation: yield* resolveSelfInvocation(),
+          instanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({ agentId: "devin" }),
+          environment: {},
+          makeRuntime: (runtimeInput) =>
+            replayRuntime(runtimeInput).pipe(
+              Effect.map((runtime) => ({
+                ...runtime,
+                configOptionChanges: Stream.unwrap(
+                  Deferred.succeed(lateWaitStarted, undefined).pipe(
+                    Effect.as(runtime.configOptionChanges),
+                  ),
+                ),
+              })),
+            ),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+        const openFiber = yield* Effect.scoped(
+          adapter.openSession({
+            threadId: ThreadId.make("thread-devin-late-grace-5s"),
+            providerSessionId: ProviderSessionId.make("provider-session-devin-late-grace-5s"),
+            modelSelection: {
+              instanceId,
+              model: "adaptive",
+            },
+            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: replayDir,
+            }),
+          }),
+        ).pipe(Effect.exit, Effect.forkScoped);
+        yield* Deferred.await(lateWaitStarted);
+        yield* TestClock.adjust("1 seconds");
+        yield* TestClock.adjust("2 seconds");
+        gate.release("late-config-options");
+        const exit = yield* Fiber.join(openFiber);
+        assert.isTrue(
+          Exit.isSuccess(exit),
+          Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined,
+        );
+        yield* makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "treats Devin devin-default sentinel as default when absent from configOptions while still rejecting unadvertised claude-fable-5-2-medium",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const replayDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "ec-devin-default-sentinel-",
+        });
+        const scriptPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-replay-agent.ts", import.meta.url),
+        );
+        const instanceId = ProviderInstanceId.make("acpRegistry_devin");
+        const devinModeOption = (currentValue: string) => ({
+          id: "mode",
+          name: "Mode",
+          category: "mode",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "code", name: "Code" },
+            { value: "smart", name: "Smart" },
+          ],
+        });
+        const devinModelOption = (currentValue: string) => ({
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "swe-2-high", name: "SWE 2 High" },
+            { value: "swe-2-medium", name: "SWE 2 Medium" },
+          ],
+        });
+        const devinThoughtOption = (currentValue: string) => ({
+          id: "thought_level",
+          name: "Thought Level",
+          category: "thought_level",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ],
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: replayDir,
+        });
+
+        const sentinelStatusPath = path.join(replayDir, "sentinel-status.json");
+        const sentinelSessionId = "devin-default-sentinel-session";
+        const sentinelTranscript = yield* decodeAcpReplayTranscript(
+          {
+            provider: ACP_REGISTRY_PROVIDER,
+            protocol: "acp.ndjson-jsonrpc",
+            version: "1",
+            scenario: "devin-default-sentinel",
+            entries: [
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "initialize", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "initialize",
+                  result: {
+                    protocolVersion: 1,
+                    agentInfo: { name: "Devin", version: "1.0.0" },
+                    agentCapabilities: { loadSession: true },
+                    authMethods: [],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/new", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/new",
+                  result: {
+                    sessionId: sentinelSessionId,
+                    configOptions: [
+                      devinModeOption("code"),
+                      devinModelOption("swe-2-high"),
+                      devinThoughtOption("medium"),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId: sentinelSessionId,
+                    configId: "mode",
+                    value: "smart",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("smart"),
+                      devinModelOption("swe-2-high"),
+                      devinThoughtOption("medium"),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId: sentinelSessionId,
+                    configId: "thought_level",
+                    value: "high",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("smart"),
+                      devinModelOption("swe-2-high"),
+                      devinThoughtOption("high"),
+                    ],
+                  },
+                },
+              },
+            ] as never,
+          },
+          ACP_REGISTRY_PROVIDER,
+        );
+        const sentinelAdapter = yield* makeAcpRegistryAdapterV2({
+          selfInvocation: yield* resolveSelfInvocation(),
+          instanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({ agentId: "devin" }),
+          environment: {},
+          makeRuntime: makeAcpReplayRuntime({
+            transcript: sentinelTranscript,
+            statusPath: sentinelStatusPath,
+            scriptPath,
+            childProcessSpawner,
+            fileSystem,
+          }),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+        yield* Effect.scoped(
+          sentinelAdapter.openSession({
+            threadId: ThreadId.make("thread-devin-default-sentinel"),
+            providerSessionId: ProviderSessionId.make("provider-session-devin-default-sentinel"),
+            modelSelection: {
+              instanceId,
+              model: "devin-default",
+              options: [
+                { id: "mode", value: "smart" },
+                { id: "thought_level", value: "high" },
+              ],
+            },
+            runtimePolicy,
+          }),
+        );
+        yield* makeAcpReplayCompletenessAssertion(
+          fileSystem,
+          sentinelStatusPath,
+          sentinelTranscript,
+        );
+
+        const rejectedStatusPath = path.join(replayDir, "rejected-status.json");
+        const rejectedSessionId = "devin-unadvertised-model-session";
+        const rejectedTranscript = yield* decodeAcpReplayTranscript(
+          {
+            provider: ACP_REGISTRY_PROVIDER,
+            protocol: "acp.ndjson-jsonrpc",
+            version: "1",
+            scenario: "devin-unadvertised-explicit-model",
+            entries: [
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "initialize", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "initialize",
+                  result: {
+                    protocolVersion: 1,
+                    agentInfo: { name: "Devin", version: "1.0.0" },
+                    agentCapabilities: { loadSession: true },
+                    authMethods: [],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/new", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/new",
+                  result: {
+                    sessionId: rejectedSessionId,
+                    configOptions: [
+                      devinModeOption("code"),
+                      devinModelOption("swe-2-high"),
+                      devinThoughtOption("medium"),
+                    ],
+                  },
+                },
+              },
+            ] as never,
+          },
+          ACP_REGISTRY_PROVIDER,
+        );
+        const rejectedAdapter = yield* makeAcpRegistryAdapterV2({
+          selfInvocation: yield* resolveSelfInvocation(),
+          instanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({ agentId: "devin" }),
+          environment: {},
+          makeRuntime: makeAcpReplayRuntime({
+            transcript: rejectedTranscript,
+            statusPath: rejectedStatusPath,
+            scriptPath,
+            childProcessSpawner,
+            fileSystem,
+          }),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+        const rejectedExit = yield* Effect.exit(
+          Effect.scoped(
+            rejectedAdapter.openSession({
+              threadId: ThreadId.make("thread-devin-unadvertised-model"),
+              providerSessionId: ProviderSessionId.make(
+                "provider-session-devin-unadvertised-model",
+              ),
+              modelSelection: {
+                instanceId,
+                model: "claude-fable-5-2-medium",
+                options: [
+                  { id: "mode", value: "smart" },
+                  { id: "thought_level", value: "high" },
+                ],
+              },
+              runtimePolicy,
+            }),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(rejectedExit));
+        if (Exit.isFailure(rejectedExit)) {
+          const squashed = Cause.squash(rejectedExit.cause);
+          const inner =
+            typeof squashed === "object" && squashed !== null && "cause" in squashed
+              ? squashed.cause
+              : squashed;
+          assert.strictEqual(
+            typeof inner === "object" && inner !== null && "_tag" in inner ? inner._tag : undefined,
+            "AcpModelSelectionError",
+          );
+          const failure = makeProviderFailure({ cause: squashed });
+          assert.include(failure.message, "claude-fable-5-2-medium");
+        }
+        yield* makeAcpReplayCompletenessAssertion(
+          fileSystem,
+          rejectedStatusPath,
+          rejectedTranscript,
+        );
       }).pipe(Effect.provide(layerTest)),
   );
 

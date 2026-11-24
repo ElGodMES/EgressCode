@@ -1196,9 +1196,44 @@ const advertisedModel = (provider: ServerProvider, model: string) =>
 
 const withV = (version: string) => (version.startsWith("v") ? version : `v${version}`);
 
+const isAcpDriver = (driver: ServerProvider["driver"]): boolean =>
+  driver === "acp" || driver === "acpRegistry";
+
+const isAcpNativeDefaultSentinel = (
+  provider: Pick<ServerProvider, "driver">,
+  model: string,
+): boolean =>
+  isAcpDriver(provider.driver) &&
+  (model === "default" ||
+    model === "auto" ||
+    (provider.driver === "acpRegistry" && model === "devin-default"));
+
+const normalizeAcpRequestedModel = (provider: ServerProvider, model: string): string =>
+  provider.driver === "acpRegistry" &&
+  model === "devin-default" &&
+  advertisedModel(provider, model) === undefined
+    ? "default"
+    : model;
+
+const resolveAcpPresetModel = (provider: ServerProvider | undefined, model: string): string => {
+  if (
+    provider !== undefined &&
+    isAcpDriver(provider.driver) &&
+    advertisedModel(provider, model) === undefined &&
+    (provider.models.length > 0 || provider.driver === "acpRegistry")
+  ) {
+    return model === "auto" ? "auto" : "default";
+  }
+  return model;
+};
+
 /** A provider that lists no models accepts any slug. */
 export const requireAdvertisedModel = (provider: ServerProvider, model: string) => {
-  if (provider.models.length === 0 || advertisedModel(provider, model) !== undefined) {
+  if (
+    provider.models.length === 0 ||
+    advertisedModel(provider, model) !== undefined ||
+    isAcpNativeDefaultSentinel(provider, model)
+  ) {
     return Effect.void;
   }
   const updateRequired = provider.updateRequiredModels?.find(
@@ -3951,19 +3986,21 @@ const make = Effect.gen(function* () {
         ? input.priorSelection
         : undefined;
     const requestedModel = input.target?.model;
-    const model =
+    const rawModel =
       requestedModel ??
       matchingPriorSelection?.model ??
       (instanceId === inheritedSelection.instanceId
         ? inheritedSelection.model
         : provider.models[0]?.slug);
-    if (model === undefined) {
+    if (rawModel === undefined) {
       return yield* failure(
         "model_unavailable",
         `Provider ${instanceId} has no model available for inheritance.`,
       );
     }
     if (requestedModel !== undefined) yield* requireAdvertisedModel(provider, requestedModel);
+    const model =
+      requestedModel !== undefined ? normalizeAcpRequestedModel(provider, rawModel) : rawModel;
     const advertised = advertisedModel(provider, model);
     const rawDescriptors = advertised?.capabilities?.optionDescriptors;
     const descriptors =
@@ -7083,7 +7120,9 @@ const make = Effect.gen(function* () {
               (input.target?.model === undefined ||
                 input.target.model === candidate.model ||
                 canonicalModelSlug(candidateProvider, input.target.model) ===
-                  canonicalModelSlug(candidateProvider, candidate.model))
+                  canonicalModelSlug(candidateProvider, candidate.model) ||
+                (candidateProvider !== undefined &&
+                  isAcpNativeDefaultSentinel(candidateProvider, input.target.model)))
             );
           };
           if (
@@ -7113,13 +7152,23 @@ const make = Effect.gen(function* () {
           }
           if (selectedRoleTarget !== undefined) {
             defaultRoleSelection = selectedRoleTarget;
+            const selectedRoleProvider = providers.find(
+              (provider) => provider.instanceId === selectedRoleTarget.instanceId,
+            );
+            const resolvedRoleModel =
+              input.target?.model === undefined
+                ? resolveAcpPresetModel(selectedRoleProvider, selectedRoleTarget.model)
+                : selectedRoleProvider !== undefined &&
+                    isAcpNativeDefaultSentinel(selectedRoleProvider, input.target.model)
+                  ? normalizeAcpRequestedModel(selectedRoleProvider, input.target.model)
+                  : selectedRoleTarget.model;
             delegateInput = {
               ...delegateInput,
               ...(role === "inspector" ? leafInspectorDelegationModes() : {}),
               target: {
                 ...input.target,
                 providerInstanceId: selectedRoleTarget.instanceId,
-                model: selectedRoleTarget.model,
+                model: resolvedRoleModel,
               },
             };
           }
@@ -7331,6 +7380,12 @@ const make = Effect.gen(function* () {
             if (isReviewRoundRole(delegateInput.role, delegateInput.task, delegateInput.title)) {
               let priorReviewRounds = 0;
               for (const candidate of peerAppOwnedSubagents) {
+                if (
+                  candidate.status !== "completed" &&
+                  !isOrchestrationV2WorkActive(candidate.status)
+                ) {
+                  continue;
+                }
                 const candidateContext = yield* readDelegatedTaskContextUnlocked(candidate.id);
                 const candidateIsReview = isReviewRoundRole(
                   candidateContext?.ownerRole,

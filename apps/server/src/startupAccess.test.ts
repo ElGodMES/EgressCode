@@ -12,6 +12,7 @@ import * as TestClock from "effect/testing/TestClock";
 import {
   acceptsPrivateNetworkConnection,
   closeNonPrivateNetworkConnections,
+  formatHeadlessServeOutput,
   loopbackUrlHostForAddress,
   resolveHeadlessConnectionString,
 } from "./startupAccess.ts";
@@ -158,4 +159,26 @@ describe("closeNonPrivateNetworkConnections", () => {
       expect(Logger.formatLogFmt.log(warnings[1]!)).toMatch(/closedSinceLastLog\W+999/);
     }),
   );
+});
+
+describe("formatHeadlessServeOutput", () => {
+  const sample = (connectionString: string) =>
+    formatHeadlessServeOutput({
+      connectionString,
+      token: "tok-secret",
+      pairingUrl: `${connectionString}/pair#token=tok-secret`,
+    });
+
+  it("warns when advertising a plain-HTTP non-loopback network address", () => {
+    const output = sample("http://192.168.1.42:3773");
+
+    expect(output).toContain("Warning: this address uses plain HTTP.");
+    expect(output).toContain("Use it over a VPN or tailnet you trust.");
+  });
+
+  it("omits the plain-HTTP warning for loopback addresses", () => {
+    expect(sample("http://127.0.0.1:3773")).not.toContain("Warning: this address uses plain HTTP.");
+    expect(sample("http://localhost:3773")).not.toContain("Warning: this address uses plain HTTP.");
+    expect(sample("http://[::1]:3773")).not.toContain("Warning: this address uses plain HTTP.");
+  });
 });
