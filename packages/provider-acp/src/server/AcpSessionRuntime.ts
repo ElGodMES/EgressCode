@@ -2134,10 +2134,13 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     return nextState;
   });
 
-  const runLoadSessionWithReplayIdle = (
+  const runLoadSessionWithReplayIdle = <A = EffectAcpSchema.LoadSessionResponse>(
     loadPayload: EffectAcpSchema.LoadSessionRequest,
     initializeResult: EffectAcpSchema.InitializeResponse,
-  ): Effect.Effect<EffectAcpSchema.LoadSessionResponse, EffectAcpErrors.AcpError> =>
+    onLoaded?: (
+      response: EffectAcpSchema.LoadSessionResponse,
+    ) => Effect.Effect<A, EffectAcpErrors.AcpError>,
+  ): Effect.Effect<A, EffectAcpErrors.AcpError> =>
     sessionLoadSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const sessionLoadTimeout = Duration.fromInputUnsafe(
@@ -2209,13 +2212,22 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             ),
           );
 
-          const gate = yield* Ref.get(sessionLoadGateRef);
-          const candidateConfigOptions = Option.isSome(gate)
-            ? gate.value.candidateConfigOptions
-            : undefined;
-          return loaded.configOptions == null && candidateConfigOptions !== undefined
-            ? { ...loaded, configOptions: candidateConfigOptions }
-            : loaded;
+          return yield* notificationSemaphore.withPermit(
+            Effect.gen(function* () {
+              const gate = yield* Ref.get(sessionLoadGateRef);
+              const candidateConfigOptions = Option.isSome(gate)
+                ? gate.value.candidateConfigOptions
+                : undefined;
+              const merged =
+                loaded.configOptions == null && candidateConfigOptions !== undefined
+                  ? { ...loaded, configOptions: candidateConfigOptions }
+                  : loaded;
+              const adopted =
+                onLoaded !== undefined ? yield* onLoaded(merged) : (merged as unknown as A);
+              yield* Ref.set(sessionLoadGateRef, Option.none());
+              return adopted;
+            }),
+          );
         }).pipe(Effect.ensuring(Ref.set(sessionLoadGateRef, Option.none())));
       }),
     );
@@ -2667,9 +2679,12 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             ...sessionSetupFields(started.initializeResult),
             mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
           } satisfies EffectAcpSchema.LoadSessionRequest;
-          return runLoadSessionWithReplayIdle(requestPayload, started.initializeResult);
+          return runLoadSessionWithReplayIdle(
+            requestPayload,
+            started.initializeResult,
+            (response) => adoptSession(sessionId, response),
+          );
         }),
-        Effect.flatMap((response) => adoptSession(sessionId, response)),
       ),
     resumeSession: (sessionId, activationOptions) =>
       start.pipe(
@@ -2686,7 +2701,9 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             acp.agent.resumeSession(requestPayload),
           );
         }),
-        Effect.flatMap((response) => adoptSession(sessionId, response)),
+        Effect.flatMap((response) =>
+          notificationSemaphore.withPermit(adoptSession(sessionId, response)),
+        ),
       ),
     forkSession: (sessionId, activationOptions, meta) =>
       start.pipe(
@@ -2704,7 +2721,9 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             acp.agent.forkSession(requestPayload),
           );
         }),
-        Effect.flatMap((response) => adoptSession(response.sessionId, response)),
+        Effect.flatMap((response) =>
+          notificationSemaphore.withPermit(adoptSession(response.sessionId, response)),
+        ),
       ),
     listSessions: (cursor) => {
       const requestPayload = {

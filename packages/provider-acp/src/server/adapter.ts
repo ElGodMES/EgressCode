@@ -107,6 +107,13 @@ import {
 } from "./clientPolicy.ts";
 import { parseElicitationForm } from "./elicitationForm.ts";
 import {
+  acpUsageStepIdFromNotification,
+  isAcpUsageStepBoundaryUpdate,
+  markAcpTurnUsageStepBoundary,
+  recordAcpTurnUsageUpdate,
+  type AcpTurnUsageAccumulator,
+} from "./turnUsage.ts";
+import {
   makeAcpClientTerminals,
   resolveEmbeddedTerminalContent,
   type AcpClientTerminals,
@@ -412,6 +419,30 @@ function normalizeGeminiPromptUsage(usage: EffectAcpSchema.Usage): {
   return { inputTokens, outputTokens };
 }
 
+function normalizeAcpStepUsage(
+  usage: EffectAcpSchema.Usage,
+  geminiUsage = false,
+): EffectAcpSchema.Usage {
+  if (!geminiUsage) return usage;
+  const { inputTokens, outputTokens } = normalizeGeminiPromptUsage(usage);
+  const cachedReadTokens =
+    usage.cachedReadTokens == null ? undefined : Math.min(usage.cachedReadTokens, inputTokens);
+  const cachedWriteTokens =
+    usage.cachedWriteTokens == null
+      ? undefined
+      : Math.min(usage.cachedWriteTokens, inputTokens - (cachedReadTokens ?? 0));
+  const thoughtTokens =
+    usage.thoughtTokens == null ? undefined : Math.min(usage.thoughtTokens, outputTokens);
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    ...(cachedReadTokens === undefined ? {} : { cachedReadTokens }),
+    ...(cachedWriteTokens === undefined ? {} : { cachedWriteTokens }),
+    ...(thoughtTokens === undefined ? {} : { thoughtTokens }),
+  };
+}
+
 /**
  * Maps one per-turn usage sample (flavors with reportsPerTurnPromptUsage)
  * directly onto TurnTokenUsage: the response's counters already cover exactly
@@ -695,6 +726,8 @@ export interface AcpAdapterV2Flavor {
    * is not inferred from the setup result.
    */
   readonly modelOptionArrivesLate?: boolean;
+  /** Maximum grace window to wait for late `config_option_update` metadata after session setup. */
+  readonly lateSessionConfigGrace?: Duration.Input;
   readonly getModelContextWindow?: (
     selection: ModelSelection,
     session: AcpSessionRuntime.AcpSessionRuntimeStartResult,
@@ -966,6 +999,7 @@ export interface AcpAdapterV2Options {
     ) => Effect.Effect<void>;
   };
   readonly testHooks?: {
+    readonly lateSessionConfigGrace?: Duration.Input;
     readonly onDeferredFinalizeScheduled?: (debounce: Duration.Input) => Effect.Effect<void>;
     /** `cancelAfterPromptStarts`: Stop is holding `session/cancel` until the prompt starts. */
     readonly onCancelHeld?: () => Effect.Effect<void>;
@@ -1891,6 +1925,7 @@ interface ActiveAcpTurn {
   pendingPromptDelivery: AcpPromptDelivery | undefined;
   promptUsage: EffectAcpSchema.Usage | undefined;
   readonly usageBySessionId: Map<string, EffectAcpSchema.Usage>;
+  readonly usageAccumulatorBySessionId: Map<string, AcpTurnUsageAccumulator>;
   tokenUsage: OrchestrationV2ProviderTurnTokenUsage | undefined;
   backgroundFinalizeGeneration: number;
   /** The agent's own id for this turn's prompt, from `forkFromTurn.nativeTurnId`. */
@@ -5752,6 +5787,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             (yield* Ref.get(stoppedRunQuarantine))
           )
             return;
+          if (
+            context !== null &&
+            !context.finalized &&
+            isAcpUsageStepBoundaryUpdate(update.sessionUpdate)
+          ) {
+            markAcpTurnUsageStepBoundary(
+              context.usageAccumulatorBySessionId,
+              notification.sessionId,
+            );
+          }
           if (yield* projectAgentTerminalUpdate(notification, context)) return;
           if (yield* projectDetachedBackgroundCommand(notification, context)) return;
           if (
@@ -5768,33 +5813,34 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 update.sessionUpdate === "usage_update"
                   ? acpUsageFromUsageUpdate(update)
                   : undefined;
-              const liveTurnUsage =
+              const updatedAtIso = DateTime.formatIso(now);
+              const latestStepUsage =
                 extractedUsage === undefined || update.sessionUpdate !== "usage_update"
                   ? undefined
                   : acpProviderTurnTokenUsage(
                       update,
                       extractedUsage,
-                      DateTime.formatIso(now),
+                      updatedAtIso,
                       flavor.geminiPromptUsage,
                     );
               const snapshotUsage: ThreadTokenUsageSnapshot =
-                liveTurnUsage === undefined
+                latestStepUsage === undefined
                   ? stateEvent.usage
                   : {
                       ...stateEvent.usage,
-                      usedTokens: liveTurnUsage.usedTokens,
-                      ...(liveTurnUsage.inputTokens === undefined
+                      usedTokens: latestStepUsage.usedTokens,
+                      ...(latestStepUsage.inputTokens === undefined
                         ? {}
-                        : { inputTokens: liveTurnUsage.inputTokens }),
-                      ...(liveTurnUsage.cachedInputTokens === undefined
+                        : { inputTokens: latestStepUsage.inputTokens }),
+                      ...(latestStepUsage.cachedInputTokens === undefined
                         ? {}
-                        : { cachedInputTokens: liveTurnUsage.cachedInputTokens }),
-                      ...(liveTurnUsage.outputTokens === undefined
+                        : { cachedInputTokens: latestStepUsage.cachedInputTokens }),
+                      ...(latestStepUsage.outputTokens === undefined
                         ? {}
-                        : { outputTokens: liveTurnUsage.outputTokens }),
-                      ...(liveTurnUsage.reasoningOutputTokens === undefined
+                        : { outputTokens: latestStepUsage.outputTokens }),
+                      ...(latestStepUsage.reasoningOutputTokens === undefined
                         ? {}
-                        : { reasoningOutputTokens: liveTurnUsage.reasoningOutputTokens }),
+                        : { reasoningOutputTokens: latestStepUsage.reasoningOutputTokens }),
                     };
               yield* Ref.update(contextUsageBySessionId, (current) =>
                 new Map(current).set(notification.sessionId, snapshotUsage),
@@ -5802,13 +5848,31 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (context?.nativeThreadId === notification.sessionId) {
                 context.contextUsage = snapshotUsage;
               }
-              if (context !== null && !context.finalized && extractedUsage !== undefined) {
-                context.usageBySessionId.set(notification.sessionId, extractedUsage);
-                if (
-                  context.nativeThreadId === notification.sessionId &&
-                  liveTurnUsage !== undefined
-                ) {
-                  context.tokenUsage = liveTurnUsage;
+              if (
+                context !== null &&
+                !context.finalized &&
+                extractedUsage !== undefined &&
+                update.sessionUpdate === "usage_update"
+              ) {
+                const normalizedStepUsage = normalizeAcpStepUsage(
+                  extractedUsage,
+                  flavor.geminiPromptUsage,
+                );
+                const cumulativeUsage = recordAcpTurnUsageUpdate({
+                  accumulators: context.usageAccumulatorBySessionId,
+                  sessionId: notification.sessionId,
+                  rawUsage: extractedUsage,
+                  normalizedUsage: normalizedStepUsage,
+                  stepId: acpUsageStepIdFromNotification(notification),
+                });
+                context.usageBySessionId.set(notification.sessionId, cumulativeUsage);
+                if (context.nativeThreadId === notification.sessionId) {
+                  context.tokenUsage = acpProviderTurnTokenUsage(
+                    update,
+                    cumulativeUsage,
+                    updatedAtIso,
+                    false,
+                  );
                   const runningTurn = providerTurnPayload(context, "running", null);
                   yield* Ref.update(providerTurns, (current) =>
                     new Map(current).set(String(runningTurn.id), runningTurn),
@@ -8232,6 +8296,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return activated;
         });
 
+        const DEFAULT_LATE_SESSION_CONFIG_GRACE: Duration.Input = "2 seconds";
+        const lateSessionConfigGrace =
+          options.testHooks?.lateSessionConfigGrace ??
+          flavor.lateSessionConfigGrace ??
+          (flavor.modelOptionArrivesLate === true ? DEFAULT_LATE_SESSION_CONFIG_GRACE : undefined);
+        const isModeCategory = (category: string | null | undefined) =>
+          category === "mode" || category === "collaboration_mode";
+        const waitForLateSessionConfigOptions = (
+          predicate: (configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>) => boolean,
+        ) =>
+          lateSessionConfigGrace === undefined
+            ? Effect.succeed(Option.none<ReadonlyArray<EffectAcpSchema.SessionConfigOption>>())
+            : runtime.configOptionChanges.pipe(
+                Stream.filter(predicate),
+                Stream.runHead,
+                Effect.timeoutOption(lateSessionConfigGrace),
+                Effect.map(Option.flatten),
+              );
+
         const validateModelSelection = Effect.fn("AcpAdapterV2.validateModelSelection")(function* (
           modelSelection: ModelSelection,
         ) {
@@ -8250,11 +8333,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             option?.type === "select"
               ? flattenSelectChoices(option.options).some((choice) => choice.value === model)
               : models?.availableModels.some((choice) => choice.modelId === model);
-          if (available === false) {
+          if (
+            available === false ||
+            (available === undefined && flavor.modelOptionArrivesLate === true)
+          ) {
             return yield* new AcpModelSelectionError({
               model: modelSelection.model,
               cause: EffectAcpErrors.AcpRequestError.invalidParams(
-                "The requested model is not available in this session.",
+                available === false
+                  ? "The requested model is not available in this session."
+                  : "This session did not advertise a model catalog for the requested model.",
               ),
             });
           }
@@ -8267,8 +8355,53 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           unsetOptionDefaults: NonNullable<ModelSelection["options"]> = [],
         ) {
           yield* Ref.set(activeSelection, null);
-          yield* validateModelSelection(modelSelection);
           const requestedModel = flavor.resolveModelId?.(modelSelection) ?? modelSelection.model;
+          const hasExplicitModelRequest =
+            flavor.applyModelSelection === undefined &&
+            requestedModel.length > 0 &&
+            requestedModel !== "default" &&
+            requestedModel !== "auto";
+          const explicitOptionIds = (modelSelection.options ?? [])
+            .map((selection) => selection.id)
+            .filter(
+              (id) =>
+                id !== ACP_SESSION_MODE_OPTION_ID &&
+                id !== "mode" &&
+                flavor.ownedModelOptionIds?.includes(id) !== true,
+            );
+          const nonModeExplicitOptionIds = (
+            currentConfigOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+          ) =>
+            explicitOptionIds.filter((id) => {
+              const existing = currentConfigOptions.find((option) => option.id === id);
+              return existing === undefined || !isModeCategory(existing.category);
+            });
+          if (flavor.modelOptionArrivesLate === true && flavor.applyModelSelection === undefined) {
+            const initialConfigOptions = yield* runtime.getConfigOptions;
+            const initialModelState = (yield* Ref.get(activeSessionSetup))?.sessionSetupResult
+              .models;
+            const initialNonModeOptionIds = nonModeExplicitOptionIds(initialConfigOptions);
+            if (
+              hasExplicitModelRequest &&
+              findModelConfigOption(initialConfigOptions) === undefined &&
+              initialModelState == null
+            ) {
+              yield* waitForLateSessionConfigOptions(
+                (candidate) => findModelConfigOption(candidate) !== undefined,
+              );
+            } else if (
+              initialNonModeOptionIds.length > 0 &&
+              initialConfigOptions.every((option) => isModeCategory(option.category))
+            ) {
+              yield* waitForLateSessionConfigOptions(
+                (candidate) =>
+                  initialNonModeOptionIds.some((id) =>
+                    candidate.some((option) => option.id === id),
+                  ) || candidate.some((option) => !isModeCategory(option.category)),
+              );
+            }
+          }
+          yield* validateModelSelection(modelSelection);
           // Invalid params is the agent refusing the value, and the runtime
           // raises the same code when the session's model option does not offer
           // it. Other failures, such as sign-in or a lost connection, keep their
@@ -8335,6 +8468,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 },
               };
             });
+            if (
+              flavor.modelOptionArrivesLate === true &&
+              flavor.applyModelSelection === undefined
+            ) {
+              const postModelConfigOptions = yield* runtime.getConfigOptions;
+              const postModelNonModeIds = nonModeExplicitOptionIds(postModelConfigOptions);
+              if (
+                postModelNonModeIds.length > 0 &&
+                !postModelNonModeIds.some((id) =>
+                  postModelConfigOptions.some((option) => option.id === id),
+                )
+              ) {
+                yield* waitForLateSessionConfigOptions((candidate) =>
+                  postModelNonModeIds.some((id) => candidate.some((option) => option.id === id)),
+                );
+              }
+            }
           }
           const configOptions = yield* runtime.getConfigOptions;
           // Under a policy ceiling, a mode the user picks applies only when the flavor can place
@@ -8453,13 +8603,36 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ) {
               if (option.category === "mode") {
                 const matchedChoice = matchAcpSelectChoiceValue(option.options, selection.value);
-                if (matchedChoice === undefined) continue;
+                if (matchedChoice === undefined) {
+                  yield* Effect.logWarning(
+                    "ACP session does not advertise requested mode configuration option value",
+                    {
+                      driver,
+                      sessionId: startResult.sessionId,
+                      optionId: selection.id,
+                      value: selection.value,
+                    },
+                  );
+                  continue;
+                }
                 valueToApply = matchedChoice;
               } else {
                 const advertisedValues = option.options.flatMap((entry) =>
                   "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
                 );
-                if (!advertisedValues.includes(selection.value)) continue;
+                if (!advertisedValues.includes(selection.value)) {
+                  yield* Effect.logWarning(
+                    "ACP session does not advertise requested configuration option value",
+                    {
+                      driver,
+                      sessionId: startResult.sessionId,
+                      optionId: selection.id,
+                      value: selection.value,
+                      advertisedValues,
+                    },
+                  );
+                  continue;
+                }
               }
             }
             yield* runtime.setConfigOption(selection.id, valueToApply).pipe(
@@ -9503,6 +9676,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               promptStarted,
               promptUsage: undefined,
               usageBySessionId: new Map(),
+              usageAccumulatorBySessionId: new Map(),
               tokenUsage: undefined,
               backgroundFinalizeGeneration: 0,
               nativePromptId: undefined,

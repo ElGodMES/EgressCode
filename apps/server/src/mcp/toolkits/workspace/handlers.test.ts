@@ -48,7 +48,7 @@ import * as KnownWorkspaces from "../../../workspace/KnownWorkspaces.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "../../../workspace/WorkspacePaths.ts";
-import { ACP_INLINE_CAP_BYTES } from "../../acpCallers.ts";
+import { ACP_INLINE_CAP_BYTES, ACP_REGISTRY_INLINE_CAP_BYTES } from "../../acpCallers.ts";
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import {
   LEAF_INSPECTOR_PROMPT_MARKER,
@@ -4514,29 +4514,41 @@ it.effect(
           ),
         );
 
-        // 2. Custom acpRegistry caller (devin-acp) caps batched reads inline with partial + omitted slice hints.
+        // 2. Custom acpRegistry caller (devin-acp) caps batched reads inline at ACP_REGISTRY_INLINE_CAP_BYTES (7.5 KiB) with fair-share prefixes across all slices.
         yield* Effect.gen(function* () {
           const batch = expectText(
             yield* call("ec_ws_read", {
               reads: [{ path: "src/part1.ts" }, { path: "src/part2.ts" }, { path: "src/part3.ts" }],
             }),
           );
-          expect(Buffer.byteLength(batch, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
-          expect(batch).toContain("src/part1.ts L1-60/60 (typescript, ");
-          expect(batch).toMatch(
-            /src\/part2\.ts L1-\d+\/60 \(typescript, \d+B, truncated, next_start_line=\d+\)/,
+          expect(Buffer.byteLength(batch, "utf8")).toBeLessThanOrEqual(
+            ACP_REGISTRY_INLINE_CAP_BYTES,
           );
-          expect(batch).toMatch(
-            /src\/part3\.ts L1-0\/60 \(typescript, \d+B, truncated, next_start_line=1\)/,
-          );
+          const batchBlocks = batch.split("\n\n");
+          expect(batchBlocks).toHaveLength(3);
+          for (const [idx, partName] of [
+            "src/part1.ts",
+            "src/part2.ts",
+            "src/part3.ts",
+          ].entries()) {
+            const rows = batchBlocks[idx]!.split("\n");
+            expect(rows[0]).toMatch(
+              new RegExp(
+                `^${partName.replaceAll(".", "\\.")} L1-\\d+\\/60 \\(typescript, \\d+B, truncated, next_start_line=\\d+\\)$`,
+              ),
+            );
+            expect(rows.length).toBeGreaterThan(2);
+          }
 
-          // >64 KiB uncapped batch slice still caps inline to <=10 KiB for ACP callers instead of erroring.
+          // >64 KiB uncapped batch slice still caps inline to <=7.5 KiB for acpRegistry callers instead of erroring.
           const wideBatch = expectText(
             yield* call("ec_ws_read", {
               reads: [{ path: "src/wide.ts", start_line: 1, max_lines: 80 }],
             }),
           );
-          expect(Buffer.byteLength(wideBatch, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
+          expect(Buffer.byteLength(wideBatch, "utf8")).toBeLessThanOrEqual(
+            ACP_REGISTRY_INLINE_CAP_BYTES,
+          );
           expect(wideBatch).toContain("truncated, next_start_line=");
 
           // Path escape in a later batch entry is still rejected before returning partial data.
@@ -5993,7 +6005,8 @@ it.effect(
           });
           expect(AiError.isAiError(overSlices)).toBe(true);
 
-          // Combined 600-line ceiling across 5 slices: 200 + 200 + 150 + clamped(50) + omitted(0).
+          // Combined 600-line ceiling water-fills across 5 slices [200, 200, 150, 100, 40]:
+          // small slices (40, 100, 150) lock in full and donate unused lines so the two 200-line slices split 310 -> 155 + 155.
           const cappedBatch = expectText(
             yield* call("ec_ws_read", {
               reads: [
@@ -6007,25 +6020,32 @@ it.effect(
           );
           const blocks = cappedBatch.split("\n\n");
           expect(blocks).toHaveLength(5);
-          expect(blocks[0]!.split("\n")[0]).toMatch(/^f1\.txt L1-200\/260 /);
-          expect(blocks[1]!.split("\n")[0]).toMatch(/^f2\.txt L1-200\/260 /);
-          expect(blocks[2]!.split("\n")[0]).toMatch(/^f3\.txt L1-150\/260 /);
-          // 4th slice clamped to remaining 50 lines (L10-59) with batch_line_cap + next_start_line=60.
-          const block4Lines = blocks[3]!.split("\n");
-          expect(block4Lines[0]).toMatch(
-            /^f4\.txt L10-59\/260 \(text, \d+B, truncated, batch_line_cap, next_start_line=60\)$/,
+          const block1Lines = blocks[0]!.split("\n");
+          expect(block1Lines[0]).toMatch(
+            /^f1\.txt L1-155\/260 \(text, \d+B, truncated, batch_line_cap, next_start_line=156\)$/,
           );
-          expect(block4Lines).toHaveLength(51);
-          // 5th slice omitted with 0 lines, batch_line_cap, next_start_line=25.
-          expect(blocks[4]).toMatch(
-            /^f5\.txt L25-24\/260 \(text, \d+B, truncated, batch_line_cap, next_start_line=25\)$/,
+          expect(block1Lines).toHaveLength(156);
+          const block2Lines = blocks[1]!.split("\n");
+          expect(block2Lines[0]).toMatch(
+            /^f2\.txt L1-155\/260 \(text, \d+B, truncated, batch_line_cap, next_start_line=156\)$/,
           );
-          // Omitted slice f5.txt was NOT falsely marked as read in run state.
+          expect(block2Lines).toHaveLength(156);
+          expect(blocks[2]!.split("\n")[0]).toMatch(
+            /^f3\.txt L1-150\/260 \(text, \d+B, truncated\)$/,
+          );
+          expect(blocks[3]!.split("\n")[0]).toMatch(
+            /^f4\.txt L10-109\/260 \(text, \d+B, truncated\)$/,
+          );
+          expect(blocks[4]!.split("\n")[0]).toMatch(
+            /^f5\.txt L25-64\/260 \(text, \d+B, truncated\)$/,
+          );
+          expect(blocks[4]).not.toContain("batch_line_cap");
+          // Truncated continuation f1.txt L156+ was NOT falsely marked as read in run state.
           const followUp = expectText(
-            yield* call("ec_ws_read", { path: "f5.txt", start_line: 25, max_lines: 5 }),
+            yield* call("ec_ws_read", { path: "f1.txt", start_line: 156, max_lines: 5 }),
           );
           expect(followUp).not.toContain("already read earlier");
-          expect(followUp).toContain("25| f5.txt:line 25");
+          expect(followUp).toContain("156| f1.txt:line 156");
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -6515,6 +6535,230 @@ it.effect(
             makeLayer({
               callerId: ThreadId.make("thread-error-probe-inspector"),
               delegatedRole: "inspector",
+              workspaceRoot,
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_read water-fills 6-slice ACP batches, donates dedup/small-slice budget, and emits clean deferred notices without false runState marks",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-ws-read-fair-share-",
+        });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+
+        for (let i = 1; i <= 6; i += 1) {
+          const content =
+            Array.from(
+              { length: 60 },
+              (_, lineIdx) => `export const SLICE_${i}_LINE_${lineIdx + 1} = "${"q".repeat(80)}";`,
+            ).join("\n") + "\n";
+          yield* fs.writeFileString(path.join(workspaceRoot, "src", `s${i}.ts`), content);
+        }
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "seen.ts"),
+          Array.from(
+            { length: 40 },
+            (_, idx) => `export const SEEN_${idx + 1} = "${"s".repeat(80)}";`,
+          ).join("\n") + "\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "tiny.ts"),
+          ["export const A = 1;", "export const B = 2;", "export const C = 3;"].join("\n") + "\n",
+        );
+        yield* fs.writeFileString(path.join(workspaceRoot, "src", "empty.txt"), "");
+        for (let i = 1; i <= 4; i += 1) {
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, "src", `wide${i}.ts`),
+            [
+              `export function wideFn${i}() { /* ${"w".repeat(3_200)} */`,
+              `  return "${"w".repeat(3_200)}";`,
+              "}",
+            ].join("\n") + "\n",
+          );
+        }
+
+        const devinInstanceId = ProviderInstanceId.make("devin-acp");
+        const customSettings: ServerSettingsModel = {
+          ...DEFAULT_SERVER_SETTINGS,
+          additionalWorkspaceRoots: [],
+          providerInstances: {
+            [devinInstanceId]: {
+              driver: ProviderDriverKind.make("acpRegistry"),
+            },
+          },
+        };
+
+        // 1. 6-slice batch under antigravity (10_240) and acpRegistry (7_680): all 6 slices get non-empty fair-share prefixes.
+        for (const scenario of [
+          {
+            label: "antigravity",
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+            capBytes: ACP_INLINE_CAP_BYTES,
+            serverSettings: undefined,
+          },
+          {
+            label: "acpRegistry",
+            providerInstanceId: devinInstanceId,
+            capBytes: ACP_REGISTRY_INLINE_CAP_BYTES,
+            serverSettings: customSettings,
+          },
+        ]) {
+          yield* Effect.gen(function* () {
+            const batch = expectText(
+              yield* call("ec_ws_read", {
+                reads: [
+                  { path: "src/s1.ts" },
+                  { path: "src/s2.ts" },
+                  { path: "src/s3.ts" },
+                  { path: "src/s4.ts" },
+                  { path: "src/s5.ts" },
+                  { path: "src/s6.ts" },
+                ],
+              }),
+            );
+            expect(Buffer.byteLength(batch, "utf8")).toBeLessThanOrEqual(scenario.capBytes);
+            const blocks = batch.split("\n\n");
+            expect(blocks).toHaveLength(6);
+            for (let i = 0; i < 6; i += 1) {
+              const rows = blocks[i]!.split("\n");
+              const match = new RegExp(
+                `^src/s${i + 1}\\.ts L1-(\\d+)/60 \\(typescript, \\d+B, truncated, next_start_line=(\\d+)\\)$`,
+              ).exec(rows[0]!);
+              expect(match, `${scenario.label} slice ${i + 1} header: ${rows[0]}`).not.toBeNull();
+              const endLine = Number(match![1]);
+              const nextStartLine = Number(match![2]);
+              expect(endLine).toBeGreaterThanOrEqual(5);
+              expect(nextStartLine).toBe(endLine + 1);
+              expect(rows.length).toBe(endLine + 1);
+            }
+          }).pipe(
+            Effect.provide(
+              makeLayer({
+                callerId: parentThreadId,
+                providerInstanceId: scenario.providerInstanceId,
+                ...(scenario.serverSettings === undefined
+                  ? {}
+                  : { serverSettings: scenario.serverSettings }),
+                workspaceRoot,
+              }),
+            ),
+          );
+        }
+
+        // 2. Mixed batch with run-deduped + intra-batch deduped + small + large slices under acpRegistry (7_680):
+        // deduped and small slices donate their unused budget to the two large unread slices.
+        yield* Effect.gen(function* () {
+          expectText(
+            yield* call("ec_ws_read", { path: "src/seen.ts", start_line: 1, end_line: 40 }),
+          );
+          const mixed = expectText(
+            yield* call("ec_ws_read", {
+              reads: [
+                { path: "src/seen.ts", start_line: 1, end_line: 20 },
+                { path: "src/tiny.ts" },
+                { path: "src/tiny.ts", start_line: 1, end_line: 2 },
+                { path: "src/empty.txt" },
+                { path: "src/s1.ts" },
+                { path: "src/s2.ts" },
+              ],
+            }),
+          );
+          expect(Buffer.byteLength(mixed, "utf8")).toBeLessThanOrEqual(
+            ACP_REGISTRY_INLINE_CAP_BYTES,
+          );
+          const blocks = mixed.split("\n\n");
+          expect(blocks).toHaveLength(6);
+          expect(blocks[0]).toBe(
+            "src/seen.ts: already read earlier in this run at L1-L40; pass force: true to re-read",
+          );
+          expect(blocks[1]).toContain("src/tiny.ts L1-3/3 (typescript, ");
+          expect(blocks[2]).toBe(
+            "src/tiny.ts: already read earlier in this run at L1-L3; pass force: true to re-read",
+          );
+          expect(blocks[3]).toBe("src/empty.txt L1-0/0 (text, 0B)");
+          // With dedup + tiny + empty taking ~400B total, s1 and s2 split ~7,200B (~3,600B each -> >25 lines each).
+          expect(blocks[4]!.split("\n").length).toBeGreaterThan(25);
+          expect(blocks[5]!.split("\n").length).toBeGreaterThan(25);
+
+          // If an earlier slice in the same batch is byte-truncated short of a later sub-slice,
+          // the later sub-slice is NOT falsely intra-batch deduplicated.
+          const truncatedOverlap = expectText(
+            yield* call("ec_ws_read", {
+              reads: [
+                { path: "src/s3.ts", start_line: 1, end_line: 60 },
+                { path: "src/s3.ts", start_line: 45, end_line: 55 },
+                { path: "src/s4.ts" },
+                { path: "src/s5.ts" },
+              ],
+            }),
+          );
+          expect(Buffer.byteLength(truncatedOverlap, "utf8")).toBeLessThanOrEqual(
+            ACP_REGISTRY_INLINE_CAP_BYTES,
+          );
+          const overlapBlocks = truncatedOverlap.split("\n\n");
+          expect(overlapBlocks).toHaveLength(4);
+          expect(overlapBlocks[1]).not.toContain("already read earlier");
+          expect(overlapBlocks[1]).toContain("45| export const SLICE_3_LINE_45");
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              providerInstanceId: devinInstanceId,
+              serverSettings: customSettings,
+              workspaceRoot,
+            }),
+          ),
+        );
+
+        // 3. Deferred 0-line slice under acpRegistry cap emits clean notice (preserving symbol header, no inverted ranges),
+        // is NOT marked read in runState on immediate follow-up, and preserves L1-0/0 for empty files.
+        yield* Effect.gen(function* () {
+          const deferredBatch = expectText(
+            yield* call("ec_ws_read", {
+              reads: [
+                { path: "src/empty.txt" },
+                { path: "src/wide1.ts", start_line: 2, end_line: 3 },
+                { path: "src/wide2.ts", start_line: 2, end_line: 3 },
+                { path: "src/wide3.ts", start_line: 2, end_line: 3 },
+                { path: "src/wide4.ts", symbol: "wideFn4" },
+              ],
+            }),
+          );
+          expect(Buffer.byteLength(deferredBatch, "utf8")).toBeLessThanOrEqual(
+            ACP_REGISTRY_INLINE_CAP_BYTES,
+          );
+          const blocks = deferredBatch.split("\n\n");
+          expect(blocks).toHaveLength(5);
+          expect(blocks[0]).toBe("src/empty.txt L1-0/0 (text, 0B)");
+          expect(deferredBatch).not.toMatch(/L2-1\/3|L1-0\/3/);
+          expect(blocks[3]).toBe(
+            "src/wide3.ts [omitted: batch output cap reached; re-read with start_line=2]",
+          );
+          expect(blocks[4]).toBe(
+            "src/wide4.ts [fn wideFn4 L1-L3] [omitted: batch output cap reached; re-read with start_line=1]",
+          );
+
+          // Immediate follow-up on deferred slice is NOT falsely deduplicated in runState.
+          const followUp = expectText(
+            yield* call("ec_ws_read", { path: "src/wide3.ts", start_line: 2, end_line: 3 }),
+          );
+          expect(followUp).not.toContain("already read earlier");
+          expect(followUp).toContain("2|   return ");
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              providerInstanceId: devinInstanceId,
+              serverSettings: customSettings,
               workspaceRoot,
             }),
           ),

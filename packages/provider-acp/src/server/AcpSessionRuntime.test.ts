@@ -13,6 +13,13 @@ import {
   recordDeliveredRuntimeInstructions,
 } from "./adapter.ts";
 import { acpSessionMcpServers, summarizeAcpInvalidParams } from "./AcpSessionRuntime.ts";
+import {
+  acpUsageStepIdFromNotification,
+  isAcpUsageStepBoundaryUpdate,
+  markAcpTurnUsageStepBoundary,
+  recordAcpTurnUsageUpdate,
+  type AcpTurnUsageAccumulator,
+} from "./turnUsage.ts";
 
 describe("summarizeAcpInvalidParams", () => {
   it("keeps actionable union issues and drops unrelated schema branches", () => {
@@ -314,5 +321,169 @@ describe("ACP turn token usage and prompt instruction delivery", () => {
     ]) {
       expect(trimmed).not.toContain(prose);
     }
+  });
+});
+
+describe("turnUsage", () => {
+  it("extracts per-step identifiers from update _meta, nested usage _meta, and notification _meta", () => {
+    expect(
+      acpUsageStepIdFromNotification({
+        sessionId: "s1",
+        update: {
+          sessionUpdate: "usage_update",
+          used: 100,
+          size: 1000,
+          _meta: { "cognition.ai/request_id": "req-1", request_id: "fallback" },
+        },
+      }),
+    ).toBe("req-1");
+    expect(
+      acpUsageStepIdFromNotification({
+        sessionId: "s1",
+        update: {
+          sessionUpdate: "usage_update",
+          used: 100,
+          size: 1000,
+          _meta: { usage: { stepId: "step-2" } },
+        },
+      }),
+    ).toBe("step-2");
+    expect(
+      acpUsageStepIdFromNotification({
+        sessionId: "s1",
+        _meta: { requestId: 42 },
+        update: {
+          sessionUpdate: "usage_update",
+          used: 100,
+          size: 1000,
+        },
+      }),
+    ).toBe("42");
+    expect(
+      acpUsageStepIdFromNotification({
+        sessionId: "s1",
+        update: { sessionUpdate: "usage_update", used: 100, size: 1000 },
+      }),
+    ).toBeUndefined();
+  });
+
+  it("accumulates keyed steps while deduplicating re-emissions of the same stepId", () => {
+    const accumulators = new Map<string, AcpTurnUsageAccumulator>();
+    const step1Initial = {
+      inputTokens: 1_000,
+      outputTokens: 100,
+      totalTokens: 1_100,
+      cachedReadTokens: 600,
+      thoughtTokens: 40,
+    };
+    const step1Updated = {
+      inputTokens: 1_000,
+      outputTokens: 150,
+      totalTokens: 1_150,
+      cachedReadTokens: 600,
+      thoughtTokens: 60,
+    };
+    const step2 = {
+      inputTokens: 2_200,
+      outputTokens: 250,
+      totalTokens: 2_450,
+      cachedReadTokens: 1_400,
+      thoughtTokens: 90,
+    };
+
+    expect(
+      recordAcpTurnUsageUpdate({
+        accumulators,
+        sessionId: "s1",
+        rawUsage: step1Initial,
+        normalizedUsage: step1Initial,
+        stepId: "req-1",
+      }),
+    ).toEqual(step1Initial);
+    // Same stepId replaces step 1 instead of double-counting.
+    expect(
+      recordAcpTurnUsageUpdate({
+        accumulators,
+        sessionId: "s1",
+        rawUsage: step1Updated,
+        normalizedUsage: step1Updated,
+        stepId: "req-1",
+      }),
+    ).toEqual(step1Updated);
+    // Distinct stepId sums across steps.
+    expect(
+      recordAcpTurnUsageUpdate({
+        accumulators,
+        sessionId: "s1",
+        rawUsage: step2,
+        normalizedUsage: step2,
+        stepId: "req-2",
+      }),
+    ).toEqual({
+      inputTokens: 3_200,
+      outputTokens: 400,
+      totalTokens: 3_600,
+      cachedReadTokens: 2_000,
+      thoughtTokens: 150,
+    });
+  });
+
+  it("handles unkeyed streaming updates, duplicate re-emissions, step boundaries, and non-monotonic steps", () => {
+    const accumulators = new Map<string, AcpTurnUsageAccumulator>();
+    expect(isAcpUsageStepBoundaryUpdate("tool_call")).toBe(true);
+    expect(isAcpUsageStepBoundaryUpdate("agent_message_chunk")).toBe(true);
+    expect(isAcpUsageStepBoundaryUpdate("session_info_update")).toBe(false);
+
+    const step1Partial = { inputTokens: 1_000, outputTokens: 80, totalTokens: 1_080 };
+    const step1Final = { inputTokens: 1_000, outputTokens: 120, totalTokens: 1_120 };
+    const step2 = { inputTokens: 1_500, outputTokens: 200, totalTokens: 1_700 };
+    const step3NonMonotonic = { inputTokens: 900, outputTokens: 100, totalTokens: 1_000 };
+
+    // Monotonic update within same unkeyed step replaces.
+    recordAcpTurnUsageUpdate({
+      accumulators,
+      sessionId: "s1",
+      rawUsage: step1Partial,
+      normalizedUsage: step1Partial,
+    });
+    expect(
+      recordAcpTurnUsageUpdate({
+        accumulators,
+        sessionId: "s1",
+        rawUsage: step1Final,
+        normalizedUsage: step1Final,
+      }),
+    ).toEqual(step1Final);
+
+    // Identical re-emission even after a boundary still deduplicates.
+    markAcpTurnUsageStepBoundary(accumulators, "s1");
+    expect(
+      recordAcpTurnUsageUpdate({
+        accumulators,
+        sessionId: "s1",
+        rawUsage: step1Final,
+        normalizedUsage: step1Final,
+      }),
+    ).toEqual(step1Final);
+
+    // New snapshot after a boundary advances the epoch and sums.
+    expect(
+      recordAcpTurnUsageUpdate({
+        accumulators,
+        sessionId: "s1",
+        rawUsage: step2,
+        normalizedUsage: step2,
+      }),
+    ).toEqual({ inputTokens: 2_500, outputTokens: 320, totalTokens: 2_820 });
+
+    // Non-monotonic snapshot without an explicit boundary also starts a new epoch.
+    expect(
+      recordAcpTurnUsageUpdate({
+        accumulators,
+        sessionId: "s1",
+        rawUsage: step3NonMonotonic,
+        normalizedUsage: step3NonMonotonic,
+      }),
+    ).toEqual({ inputTokens: 3_400, outputTokens: 420, totalTokens: 3_820 });
   });
 });

@@ -222,6 +222,74 @@ describe("parseEcWsReadSlicesFromToolCall", () => {
     expect(slices).toHaveLength(2);
     expect(slices?.[0]?.key).not.toBe(slices?.[1]?.key);
   });
+
+  it("guards against inverted end_line < start_line ranges so chip suffixes never render start > end", () => {
+    const slices = parseEcWsReadSlicesFromToolCall({
+      toolName: "ec_ws_read",
+      args: {
+        reads: [
+          { path: "src/big.ts", start_line: 2232, end_line: 2231 },
+          { path: "src/first.ts", start_line: 1, end_line: 0 },
+        ],
+      },
+    });
+    expect(slices).toHaveLength(2);
+    expect(slices?.[0]).toMatchObject({
+      chipLabel: "src/big.ts:2232",
+      chipSuffix: ":2232",
+      startLine: 2232,
+    });
+    expect(slices?.[0]?.endLine).toBeUndefined();
+    expect(slices?.[1]).toMatchObject({
+      chipLabel: "src/first.ts:1",
+      chipSuffix: ":1",
+      startLine: 1,
+    });
+    expect(slices?.[1]?.endLine).toBeUndefined();
+  });
+
+  it("parses ec_ws_read block headers from output/detail when args are missing while still rejecting summarized args", () => {
+    const outputText = [
+      "src/live.ts L1-20/100 (typescript, 2048B, truncated, next_start_line=21)\n1| const a = 1;",
+      "src/worker.ts [fn process_batch L118-L175] [omitted: batch output cap reached; re-read with start_line=118]",
+      "src/extra.ts [omitted: batch output cap reached; re-read with start_line=50]",
+      "empty.txt L1-0/0 (text, 0B)",
+      "src/eof.ts [past_eof]",
+      "src/legacy.ts L2232-2231/2484 (typescript, 8000B, truncated, next_start_line=2232)",
+      "src/seen.ts: already read earlier in this run at L10-L40; pass force: true to re-read",
+    ].join("\n\n");
+
+    const fromOutput = parseEcWsReadSlicesFromToolCall(
+      {
+        toolName: "eccode.ec_ws_read",
+        detail: outputText,
+      },
+      { workspaceRoot: "/repo" },
+    );
+    expect(fromOutput?.map((slice) => slice.chipLabel)).toEqual([
+      "src/live.ts:1-20",
+      "src/worker.ts#process_batch",
+      "src/extra.ts:50",
+      "empty.txt",
+      "src/eof.ts",
+      "src/legacy.ts:2232",
+      "src/seen.ts:10-40",
+    ]);
+    expect(fromOutput?.[1]).toMatchObject({ symbol: "process_batch", startLine: 118 });
+    expect(fromOutput?.[2]).toMatchObject({ startLine: 50 });
+    expect(fromOutput?.[2]?.endLine).toBeUndefined();
+    expect(fromOutput?.[3]?.chipSuffix).toBe("");
+    expect(fromOutput?.[5]?.endLine).toBeUndefined();
+
+    // Summarized args must still return null even when fallback detail/output is present.
+    expect(
+      parseEcWsReadSlicesFromToolCall({
+        toolName: "ec_ws_read",
+        args: { truncated: true, summary: "2000 bytes omitted" },
+        detail: outputText,
+      }),
+    ).toBeNull();
+  });
 });
 
 describe("parseEcWsReadSlicesFromWorkEntry", () => {
@@ -319,6 +387,53 @@ describe("parseEcWsReadSlicesFromWorkEntry", () => {
       },
     };
     expect(parseEcWsReadSlicesFromWorkEntry(summarizedEntry)).toBeNull();
+  });
+
+  it("falls back to work-entry output headers when args are missing while preserving deferred symbol and startLine", () => {
+    const entryWithOutput: Pick<
+      WorkLogPresentationEntry,
+      "label" | "toolTitle" | "toolData" | "detail" | "structuredPayload"
+    > = {
+      label: "Read workspace files",
+      toolTitle: "eccode.ec_ws_read",
+      structuredPayload: {
+        id: TurnItemId.make("item-2"),
+        threadId: ThreadId.make("thread-1"),
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        type: "dynamic_tool",
+        toolName: "eccode.ec_ws_read",
+        title: "Read workspace files",
+        status: "completed",
+        input: null,
+        output: [
+          "src/worker.ts [fn run L10-L40] [omitted: batch output cap reached; re-read with start_line=10]",
+          "src/tail.ts [omitted: batch output cap reached; re-read with start_line=75]",
+        ].join("\n\n"),
+        startedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+        completedAt: DateTime.makeUnsafe("2026-01-01T00:00:01.000Z"),
+        updatedAt: DateTime.makeUnsafe("2026-01-01T00:00:01.000Z"),
+      },
+    };
+    const slices = parseEcWsReadSlicesFromWorkEntry(entryWithOutput, {
+      workspaceRoot: "/workspace",
+    });
+    expect(slices).toHaveLength(2);
+    expect(slices?.[0]).toMatchObject({
+      chipLabel: "src/worker.ts#run",
+      symbol: "run",
+      startLine: 10,
+    });
+    expect(slices?.[1]).toMatchObject({
+      chipLabel: "src/tail.ts:75",
+      startLine: 75,
+    });
+    expect(slices?.[1]?.endLine).toBeUndefined();
   });
 });
 

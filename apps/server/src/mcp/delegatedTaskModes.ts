@@ -178,7 +178,7 @@ const REVIEWER_TOOL_MAP = [
   "- `ec_diff` (paths, cursor: string), `ec_verify`/`ec_verify_diff`.",
   "- `ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend].",
   "- `ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true.",
-  '- `ec_scratchpad` ("read"/"append").',
+  '- `ec_scratchpad` ("read" only).',
 ].join("\n");
 
 const LEAF_INSPECTOR_HANDOFF = `Finish with a synthesized evidence brief for the parent (not raw search dumps): up to 5 findings, each with absolute path:line, a one-line evidence quote, and what was checked; then unresolved questions and coverage limits (roots/paths searched, truncation, index fallback). Keep verbose tool output in this child context only.`;

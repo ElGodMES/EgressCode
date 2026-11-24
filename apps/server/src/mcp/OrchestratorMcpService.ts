@@ -15,6 +15,7 @@ import {
   ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   TurnItemId,
+  type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -42,9 +43,11 @@ import {
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
   type OrchestratorMcpTaskTier,
+  type OrchestratorMcpTokenUsage,
   type OrchestratorMcpUpdateScheduledTaskInput,
   type OrchestratorMcpListScheduledTasksInput,
   type ProjectId,
+  type RunAttemptId,
   type OrchestratorMcpThreadDetail,
   type OrchestratorMcpThreadInterruptInput,
   type OrchestratorMcpThreadInterruptResult,
@@ -1655,9 +1658,217 @@ function listItemFromShell(
   };
 }
 
+interface TelemetrySummary {
+  readonly durationMs: number | null;
+  readonly activeDurationMs: number | null;
+  readonly usage: OrchestratorMcpTokenUsage | null;
+}
+
+function epochMillisOrNull(value: DateTime.DateTime | string | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return DateTime.toEpochMillis(value);
+}
+
+function elapsedMs(
+  start: DateTime.DateTime | string | null | undefined,
+  end: DateTime.DateTime | string | null | undefined,
+  isActive: boolean,
+  nowMs: number,
+): number | null {
+  const startMs = epochMillisOrNull(start);
+  if (startMs === null) return null;
+  const endMs = epochMillisOrNull(end) ?? (isActive ? nowMs : null);
+  if (endMs === null) return null;
+  return Math.max(0, Math.round(endMs - startMs));
+}
+
+function sumNullableMs(values: ReadonlyArray<number | null | undefined>): number | null {
+  let hasAny = false;
+  let total = 0;
+  for (const value of values) {
+    if (value === null || value === undefined) continue;
+    hasAny = true;
+    total += value;
+  }
+  return hasAny ? total : null;
+}
+
+function extractProviderTurnUsage(
+  turn: Pick<OrchestrationV2ProviderTurn, "tokenUsage" | "turnTokenUsage">,
+): OrchestratorMcpTokenUsage | null {
+  const turnUsage = turn.turnTokenUsage;
+  if (
+    turnUsage !== undefined &&
+    (turnUsage.inputTokens !== undefined ||
+      turnUsage.cachedInputTokens !== undefined ||
+      turnUsage.outputTokens !== undefined ||
+      turnUsage.reasoningTokens !== undefined)
+  ) {
+    return {
+      inputTokens: Math.max(0, turnUsage.inputTokens ?? 0),
+      cachedInputTokens: Math.max(0, turnUsage.cachedInputTokens ?? 0),
+      outputTokens: Math.max(0, turnUsage.outputTokens ?? 0),
+      reasoningTokens: Math.max(0, turnUsage.reasoningTokens ?? 0),
+    };
+  }
+  const liveUsage = turn.tokenUsage;
+  if (
+    liveUsage !== undefined &&
+    (liveUsage.inputTokens !== undefined ||
+      liveUsage.cachedInputTokens !== undefined ||
+      liveUsage.outputTokens !== undefined ||
+      liveUsage.reasoningOutputTokens !== undefined)
+  ) {
+    return {
+      inputTokens: Math.max(0, liveUsage.inputTokens ?? 0),
+      cachedInputTokens: Math.max(0, liveUsage.cachedInputTokens ?? 0),
+      outputTokens: Math.max(0, liveUsage.outputTokens ?? 0),
+      reasoningTokens: Math.max(0, liveUsage.reasoningOutputTokens ?? 0),
+    };
+  }
+  return null;
+}
+
+function sumTokenUsage(
+  usages: ReadonlyArray<OrchestratorMcpTokenUsage | null | undefined>,
+): OrchestratorMcpTokenUsage | null {
+  let hasAny = false;
+  let inputTokens = 0;
+  let cachedInputTokens = 0;
+  let outputTokens = 0;
+  let reasoningTokens = 0;
+  for (const usage of usages) {
+    if (usage === null || usage === undefined) continue;
+    hasAny = true;
+    inputTokens += usage.inputTokens;
+    cachedInputTokens += usage.cachedInputTokens;
+    outputTokens += usage.outputTokens;
+    reasoningTokens += usage.reasoningTokens;
+  }
+  return hasAny ? { inputTokens, cachedInputTokens, outputTokens, reasoningTokens } : null;
+}
+
+function runDurationMs(
+  run: Pick<OrchestrationV2Run, "status" | "requestedAt" | "startedAt" | "completedAt">,
+  nowMs: number,
+): number | null {
+  return elapsedMs(
+    run.startedAt ?? run.requestedAt,
+    run.completedAt,
+    ThreadManagementService.isActiveRun(run as OrchestrationV2Run),
+    nowMs,
+  );
+}
+
+function providerTurnDurationMs(
+  turn: Pick<OrchestrationV2ProviderTurn, "status" | "startedAt" | "completedAt">,
+  nowMs: number,
+): number | null {
+  return elapsedMs(turn.startedAt, turn.completedAt, turn.status === "running", nowMs);
+}
+
+function providerTurnsForRun(
+  providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>,
+  run: Pick<OrchestrationV2Run, "activeAttemptId" | "rootNodeId">,
+): ReadonlyArray<OrchestrationV2ProviderTurn> {
+  return providerTurns.filter(
+    (turn) =>
+      (run.activeAttemptId != null && turn.runAttemptId === run.activeAttemptId) ||
+      (run.rootNodeId != null && turn.nodeId != null && turn.nodeId === run.rootNodeId),
+  );
+}
+
+function runTelemetry(
+  providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>,
+  run: Pick<
+    OrchestrationV2Run,
+    "status" | "requestedAt" | "startedAt" | "completedAt" | "activeAttemptId" | "rootNodeId"
+  >,
+  nowMs: number,
+): TelemetrySummary {
+  const turns = providerTurnsForRun(providerTurns, run);
+  return {
+    durationMs: runDurationMs(run, nowMs),
+    activeDurationMs: sumNullableMs(turns.map((turn) => providerTurnDurationMs(turn, nowMs))),
+    usage: sumTokenUsage(turns.map(extractProviderTurnUsage)),
+  };
+}
+
+function aggregateTelemetry(
+  providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>,
+  runs: ReadonlyArray<
+    Pick<
+      OrchestrationV2Run,
+      "status" | "requestedAt" | "startedAt" | "completedAt" | "activeAttemptId" | "rootNodeId"
+    >
+  >,
+  nowMs: number,
+  allTurnsBelongToRuns = false,
+): TelemetrySummary {
+  const durationMs = sumNullableMs(runs.map((run) => runDurationMs(run, nowMs)));
+  let turns: ReadonlyArray<OrchestrationV2ProviderTurn>;
+  if (runs.length === 0 || providerTurns.length === 0) {
+    turns = [];
+  } else if (allTurnsBelongToRuns) {
+    turns = providerTurns;
+  } else {
+    const attemptIds = new Set<RunAttemptId>();
+    const rootNodeIds = new Set<NodeId>();
+    for (const run of runs) {
+      if (run.activeAttemptId != null) attemptIds.add(run.activeAttemptId);
+      if (run.rootNodeId != null) rootNodeIds.add(run.rootNodeId);
+    }
+    turns =
+      attemptIds.size === 0 && rootNodeIds.size === 0
+        ? []
+        : providerTurns.filter(
+            (turn) =>
+              (turn.runAttemptId != null && attemptIds.has(turn.runAttemptId)) ||
+              (turn.nodeId != null && rootNodeIds.has(turn.nodeId)),
+          );
+  }
+  return {
+    durationMs,
+    activeDurationMs: sumNullableMs(turns.map((turn) => providerTurnDurationMs(turn, nowMs))),
+    usage: sumTokenUsage(turns.map(extractProviderTurnUsage)),
+  };
+}
+
+function delegatedTaskTelemetryRuns(
+  childControls: Pick<OrchestrationV2ThreadProjection, "runs">,
+  taskId: NodeId,
+  followupRuns: ReadonlyArray<OrchestrationV2Run> | undefined,
+  fallbackRuns: ReadonlyArray<OrchestrationV2Run | undefined>,
+): ReadonlyArray<OrchestrationV2Run> {
+  if (followupRuns !== undefined && followupRuns.length > 0) {
+    return followupRuns;
+  }
+  const untaggedOrOwned = childControls.runs.filter(
+    (run) => run.delegatedTaskId === undefined || run.delegatedTaskId === taskId,
+  );
+  if (untaggedOrOwned.length > 0) {
+    return untaggedOrOwned;
+  }
+  const seen = new Set<RunId>();
+  const resolved: Array<OrchestrationV2Run> = [];
+  for (const run of fallbackRuns) {
+    if (run === undefined || seen.has(run.id)) continue;
+    seen.add(run.id);
+    resolved.push(run);
+  }
+  return resolved;
+}
+
 function threadDetail(
   scope: McpInvocationScope,
-  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "runtimeRequests">,
+  projection: Pick<
+    OrchestrationV2ThreadProjection,
+    "thread" | "runs" | "providerTurns" | "runtimeRequests"
+  >,
   runCount: number,
   itemCount: number,
   shell: OrchestrationV2ThreadShell,
@@ -1666,6 +1877,7 @@ function threadDetail(
 ): OrchestratorMcpThreadDetail {
   const latest = ThreadManagementService.latestRun(projection);
   const active = ThreadManagementService.latestActiveRun(projection);
+  const telemetry = aggregateTelemetry(projection.providerTurns, projection.runs, nowMs);
   return {
     threadId: projection.thread.id,
     projectId: projection.thread.projectId,
@@ -1716,6 +1928,7 @@ function threadDetail(
     ...threadBackgroundWork(shell),
     createdAt: DateTime.formatIso(projection.thread.createdAt),
     updatedAt: DateTime.formatIso(projection.thread.updatedAt),
+    ...telemetry,
   };
 }
 
@@ -1731,6 +1944,7 @@ function runExecutedModel(
 function threadRun(
   projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
   run: OrchestrationV2Run,
+  nowMs: number,
 ): OrchestratorMcpThreadRun {
   return {
     runId: run.id,
@@ -1742,6 +1956,7 @@ function threadRun(
     requestedAt: DateTime.formatIso(run.requestedAt),
     startedAt: run.startedAt === null ? null : DateTime.formatIso(run.startedAt),
     completedAt: run.completedAt === null ? null : DateTime.formatIso(run.completedAt),
+    ...runTelemetry(projection.providerTurns, run, nowMs),
   };
 }
 
@@ -3309,6 +3524,24 @@ const make = Effect.gen(function* () {
           taskContext,
         })
       : undefined;
+    const nowMs = yield* Clock.currentTimeMillis;
+    const telemetryRuns = delegatedTaskTelemetryRuns(childControls, task.id, followupRuns, [
+      childRun,
+      taskResultRun,
+      terminalRun,
+      executionRun,
+    ]);
+    const allRunsOwnedByTask =
+      telemetryRuns.length > 0 && telemetryRuns.length === childControls.runs.length;
+    const taskTelemetry = aggregateTelemetry(
+      childControls.providerTurns,
+      telemetryRuns,
+      nowMs,
+      allRunsOwnedByTask,
+    );
+    const taskDurationMs =
+      taskTelemetry.durationMs ??
+      elapsedMs(task.startedAt, task.completedAt, !isTerminalTaskStatus(status), nowMs);
     const result = {
       taskId: task.id,
       childThreadId: task.childThreadId,
@@ -3361,6 +3594,9 @@ const make = Effect.gen(function* () {
         : {}),
       ...(task.tokenBudget === undefined ? {} : { tokenBudget: task.tokenBudget }),
       ...(task.tokenBudgetState === undefined ? {} : { tokenBudgetState: task.tokenBudgetState }),
+      durationMs: taskDurationMs,
+      activeDurationMs: taskTelemetry.activeDurationMs,
+      usage: taskTelemetry.usage,
     } satisfies OrchestratorMcpDelegateTaskResult;
     const response: OrchestratorMcpDelegateTaskResult =
       endsTaskWait(result) || task.completionDelivery?.state === "disposed"
@@ -3413,7 +3649,8 @@ const make = Effect.gen(function* () {
     wakePolicyRequestKey: string,
     requestedTimeoutMs: number | undefined,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
-    const acpWaitCapMs = acpCallerWaitCapMs(yield* loadProviders, scope.thread.providerInstanceId);
+    const providers = yield* loadProviders;
+    const acpWaitCapMs = acpCallerWaitCapMs(providers, scope.thread.providerInstanceId);
     const timeoutMs = Math.min(
       maxWaitTimeoutMs,
       acpWaitCapMs ?? maxWaitTimeoutMs,
@@ -3492,7 +3729,12 @@ const make = Effect.gen(function* () {
     if (isTerminalTaskStatus(result.status) && !result.waitTimedOut) {
       waitDeliveredTaskRunByTaskId.set(taskId, result.latestTerminalRunId ?? result.childRunId);
     }
-    return result;
+    const inlineCapBytes = acpCallerInlineCapBytes({
+      providerInstanceId: scope.thread.providerInstanceId,
+      providers,
+    });
+    if (inlineCapBytes === undefined) return result;
+    return capTaskStatusForInline(result, inlineCapBytes);
   });
 
   const loadHandoffContext = Effect.fn("OrchestratorMcpService.loadHandoffContext")(function* (
@@ -4129,6 +4371,7 @@ const make = Effect.gen(function* () {
           ),
         );
     }
+    const nowMs = yield* Clock.currentTimeMillis;
     return {
       taskId: task.id,
       childThreadId: null,
@@ -4158,6 +4401,9 @@ const make = Effect.gen(function* () {
       hasPendingQuestion: false,
       pendingApproval: null,
       waitTimedOut,
+      durationMs: elapsedMs(task.startedAt, task.completedAt, !terminal, nowMs),
+      activeDurationMs: null,
+      usage: null,
     } satisfies OrchestratorMcpDelegateTaskResult;
   });
 
@@ -6767,13 +7013,14 @@ const make = Effect.gen(function* () {
         { concurrency: 1 },
       );
       const messagesByThreadId = new Map(sourceMessages);
+      const nowMs = yield* Clock.currentTimeMillis;
       const thread = threadDetail(
         scope,
         target,
         runCount,
         timeline.totalItems,
         shell,
-        yield* Clock.currentTimeMillis,
+        nowMs,
         input.afterPosition === undefined &&
           input.beforePosition === undefined &&
           input.itemId === undefined,
@@ -6781,7 +7028,7 @@ const make = Effect.gen(function* () {
       const recentRuns = target.runs
         .toSorted((left, right) => right.ordinal - left.ordinal)
         .slice(0, runLimit)
-        .map((run) => threadRun(target, run));
+        .map((run) => threadRun(target, run, nowMs));
       const { items, start } = timelineItemsWithinBudget(
         { thread, recentRuns, nextPosition: null, hasMore: false, earlierPosition: null },
         timeline.items.map((row) => ({

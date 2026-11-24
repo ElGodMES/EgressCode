@@ -2444,7 +2444,15 @@ describe("AcpAdapterV2", () => {
           return yield* Effect.die("Expected mid-turn provider_turn.updated with tokenUsage");
         }
         assert.equal(liveTurn.providerTurn.status, "running");
-        assert.isUndefined(liveTurn.providerTurn.turnTokenUsage);
+        assert.deepEqual(liveTurn.providerTurn.turnTokenUsage, {
+          usageScope: "main_agent",
+          usageStatus: "partial",
+          hasSubagents: false,
+          inputTokens: 66,
+          outputTokens: 12,
+          cachedInputTokens: 24,
+          reasoningTokens: 9,
+        });
         const { updatedAt: _midUpdatedAt, ...liveUsage } = liveTurn.providerTurn.tokenUsage!;
         assert.deepEqual(liveUsage, {
           usedTokens: 78,
@@ -2498,6 +2506,355 @@ describe("AcpAdapterV2", () => {
             : null,
           { usageScope: "main_agent", usageStatus: "unavailable", hasSubagents: false },
         );
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "accumulates multi-step ACP usage_update tokens across tool calls with duplicate and request_id dedup while keeping context occupancy separate",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "acp-multi-step-usage-",
+        });
+        const sessionId = "acp-multi-step-session-1";
+        const transcript = yield* decodeAcpReplayTranscript(
+          {
+            provider: ACP_TEST_DRIVER,
+            protocol: "acp.ndjson-jsonrpc",
+            version: "1",
+            scenario: "multi-step-usage",
+            entries: [
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "initialize", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "initialize",
+                  result: {
+                    protocolVersion: 1,
+                    agentCapabilities: { loadSession: true },
+                    authMethods: [],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/new", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: { kind: "response", method: "session/new", result: { sessionId } },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/prompt", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "notification",
+                  method: "session/update",
+                  params: {
+                    sessionId,
+                    update: {
+                      sessionUpdate: "usage_update",
+                      used: 1_050,
+                      size: 128_000,
+                      _meta: {
+                        request_id: "req-1",
+                        inputTokens: 1_000,
+                        outputTokens: 50,
+                        cachedReadTokens: 400,
+                        thoughtTokens: 15,
+                      },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "notification",
+                  method: "session/update",
+                  params: {
+                    sessionId,
+                    update: {
+                      sessionUpdate: "usage_update",
+                      used: 1_120,
+                      size: 128_000,
+                      _meta: {
+                        request_id: "req-1",
+                        inputTokens: 1_000,
+                        outputTokens: 120,
+                        cachedReadTokens: 400,
+                        thoughtTokens: 35,
+                      },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "notification",
+                  method: "session/update",
+                  params: {
+                    sessionId,
+                    update: {
+                      sessionUpdate: "tool_call",
+                      toolCallId: "tool-step-1",
+                      title: "Read file",
+                      kind: "read",
+                      status: "completed",
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "notification",
+                  method: "session/update",
+                  params: {
+                    sessionId,
+                    update: {
+                      sessionUpdate: "usage_update",
+                      used: 2_300,
+                      size: 128_000,
+                      _meta: {
+                        request_id: "req-2",
+                        inputTokens: 2_100,
+                        outputTokens: 200,
+                        cachedReadTokens: 1_200,
+                        thoughtTokens: 60,
+                      },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "notification",
+                  method: "session/update",
+                  params: {
+                    sessionId,
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "Done." },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "notification",
+                  method: "session/update",
+                  params: {
+                    sessionId,
+                    update: {
+                      sessionUpdate: "usage_update",
+                      used: 2_650,
+                      size: 128_000,
+                      _meta: {
+                        inputTokens: 2_500,
+                        outputTokens: 150,
+                        cachedReadTokens: 1_800,
+                        thoughtTokens: 40,
+                      },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "notification",
+                  method: "session/update",
+                  params: {
+                    sessionId,
+                    update: {
+                      sessionUpdate: "usage_update",
+                      used: 2_650,
+                      size: 128_000,
+                      _meta: {
+                        inputTokens: 2_500,
+                        outputTokens: 150,
+                        cachedReadTokens: 1_800,
+                        thoughtTokens: 40,
+                      },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/prompt",
+                  result: { stopReason: "end_turn" },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/prompt", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "notification",
+                  method: "session/update",
+                  params: {
+                    sessionId,
+                    update: {
+                      sessionUpdate: "usage_update",
+                      used: 540,
+                      size: 128_000,
+                      _meta: {
+                        request_id: "req-turn-2",
+                        inputTokens: 500,
+                        outputTokens: 40,
+                        cachedReadTokens: 100,
+                        thoughtTokens: 10,
+                      },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/prompt",
+                  result: { stopReason: "end_turn" },
+                },
+              },
+            ],
+          },
+          ACP_TEST_DRIVER,
+        );
+        const instanceId = ProviderInstanceId.make("acp-multi-step-usage");
+        const threadId = ThreadId.make("thread-acp-multi-step-usage");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeAcpReplayRuntime({
+              transcript,
+              statusPath: path.join(directory, "status.json"),
+              fileSystem,
+              scriptPath: yield* bundledReplayAgentPath,
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: directory,
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-multi-step-usage"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events, event)),
+          Effect.forkScoped,
+        );
+        const takeUntil = (predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean) =>
+          Effect.gen(function* () {
+            const seen: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+            while (true) {
+              const next = yield* Queue.take(events);
+              seen.push(next);
+              if (predicate(next)) return seen;
+            }
+          });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        yield* runtime.startTurn(
+          makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal: 1 }),
+        );
+        const turnOneEvents = yield* takeUntil((event) => event.type === "turn.terminal");
+        const completedOne = turnOneEvents.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        if (completedOne?.type !== "provider_turn.updated") {
+          return yield* Effect.die("Expected completed provider_turn.updated for turn 1");
+        }
+        const { updatedAt: _oneUpdatedAt, ...turnOneLive } = completedOne.providerTurn.tokenUsage!;
+        assert.deepEqual(turnOneLive, {
+          usedTokens: 2_650,
+          maxTokens: 128_000,
+          inputTokens: 5_600,
+          cachedInputTokens: 3_400,
+          outputTokens: 470,
+          reasoningOutputTokens: 135,
+        });
+        assert.deepEqual(completedOne.providerTurn.turnTokenUsage, {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          inputTokens: 5_600,
+          outputTokens: 470,
+          cachedInputTokens: 3_400,
+          reasoningTokens: 135,
+        });
+        const threadOne = turnOneEvents.findLast(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            event.providerThread.id === providerThread.id,
+        );
+        assert.equal(
+          threadOne?.type === "provider_thread.updated"
+            ? threadOne.providerThread.contextUsage?.usedTokens
+            : null,
+          2_650,
+        );
+        assert.equal(
+          threadOne?.type === "provider_thread.updated"
+            ? threadOne.providerThread.contextUsage?.maxTokens
+            : null,
+          128_000,
+        );
+
+        yield* runtime.startTurn(
+          makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal: 2 }),
+        );
+        const turnTwoEvents = yield* takeUntil((event) => event.type === "turn.terminal");
+        const completedTwo = turnTwoEvents.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        if (completedTwo?.type !== "provider_turn.updated") {
+          return yield* Effect.die("Expected completed provider_turn.updated for turn 2");
+        }
+        assert.deepEqual(completedTwo.providerTurn.turnTokenUsage, {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          inputTokens: 500,
+          outputTokens: 40,
+          cachedInputTokens: 100,
+          reasoningTokens: 10,
+        });
       }).pipe(Effect.provide(layerTest)),
   );
 

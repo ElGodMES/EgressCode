@@ -539,7 +539,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
       "`ec_diff` (paths, cursor: string), `ec_verify`/`ec_verify_diff`",
       "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]",
       "`ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true",
-      '`ec_scratchpad` ("read"/"append")',
+      '`ec_scratchpad` ("read" only)',
     ]) {
       expect(prompt).toContain(snippet);
     }

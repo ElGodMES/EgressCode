@@ -131,6 +131,7 @@ function formatChipSuffix(slice: {
 }): string {
   if (slice.symbol !== undefined) return `#${slice.symbol}`;
   if (slice.startLine !== undefined && slice.endLine !== undefined) {
+    if (slice.endLine < slice.startLine) return `:${slice.startLine}`;
     return `:${slice.startLine}-${slice.endLine}`;
   }
   if (slice.startLine !== undefined && slice.maxLines !== undefined) {
@@ -140,6 +141,55 @@ function formatChipSuffix(slice: {
   if (slice.maxLines !== undefined) return `:1-${slice.maxLines}`;
   if (slice.endLine !== undefined) return `:1-${slice.endLine}`;
   return "";
+}
+
+function buildParsedSlice(input: {
+  readonly index: number;
+  readonly rawPath: string;
+  readonly cwd: string | null;
+  readonly startLine?: number | undefined;
+  readonly endLine?: number | undefined;
+  readonly maxLines?: number | undefined;
+  readonly symbol?: string | undefined;
+  readonly contextLines?: number | undefined;
+}): ParsedEcWsReadSlice {
+  const normalizedEndLine =
+    input.endLine !== undefined &&
+    (input.startLine === undefined || input.endLine >= input.startLine)
+      ? input.endLine
+      : undefined;
+  const displayPath = formatDisplayPath(input.rawPath, input.cwd);
+  const chipSuffix = formatChipSuffix({
+    startLine: input.startLine,
+    endLine: normalizedEndLine,
+    maxLines: input.maxLines,
+    symbol: input.symbol,
+  });
+  const chipLabel = `${displayPath}${chipSuffix}`;
+  const key = JSON.stringify([
+    input.index,
+    input.cwd,
+    input.rawPath,
+    input.startLine ?? null,
+    normalizedEndLine ?? null,
+    input.maxLines ?? null,
+    input.symbol ?? null,
+    input.contextLines ?? null,
+  ]);
+
+  return {
+    key,
+    rawPath: input.rawPath,
+    displayPath,
+    chipLabel,
+    chipSuffix,
+    cwd: input.cwd,
+    ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
+    ...(normalizedEndLine !== undefined ? { endLine: normalizedEndLine } : {}),
+    ...(input.maxLines !== undefined ? { maxLines: input.maxLines } : {}),
+    ...(input.symbol !== undefined ? { symbol: input.symbol } : {}),
+    ...(input.contextLines !== undefined ? { contextLines: input.contextLines } : {}),
+  };
 }
 
 function parseSliceRecord(
@@ -168,33 +218,122 @@ function parseSliceRecord(
   const contextLines =
     parsedContextLines !== undefined ? Math.min(parsedContextLines, MAX_CONTEXT_LINES) : undefined;
 
-  const displayPath = formatDisplayPath(rawPath, cwd);
-  const chipSuffix = formatChipSuffix({ startLine, endLine, maxLines, symbol });
-  const chipLabel = `${displayPath}${chipSuffix}`;
-  const key = JSON.stringify([
+  return buildParsedSlice({
     index,
-    cwd,
     rawPath,
-    startLine ?? null,
-    endLine ?? null,
-    maxLines ?? null,
-    symbol ?? null,
-    contextLines ?? null,
-  ]);
+    cwd,
+    startLine,
+    endLine,
+    maxLines,
+    symbol,
+    contextLines,
+  });
+}
 
-  return {
-    key,
-    rawPath,
-    displayPath,
-    chipLabel,
-    chipSuffix,
-    cwd,
-    ...(startLine !== undefined ? { startLine } : {}),
-    ...(endLine !== undefined ? { endLine } : {}),
-    ...(maxLines !== undefined ? { maxLines } : {}),
-    ...(symbol !== undefined ? { symbol } : {}),
-    ...(contextLines !== undefined ? { contextLines } : {}),
-  };
+const DEFERRED_OMITTED_HEADER_PATTERN =
+  /^(.+?)(?: \[(\S+) (.+?) L\d+-L\d+\])? \[omitted: batch output cap reached; re-read with start_line=(\d+)\](?: \(.*\))?$/;
+const STANDARD_READ_HEADER_PATTERN =
+  /^(.+?)(?: \[(\S+) (.+?) L\d+-L\d+\])? L(\d+)-(\d+)\/(\d+) \(.*\)$/;
+const PAST_EOF_HEADER_PATTERN =
+  /^(.+?)(?: \[(\S+) (.+?) L\d+-L\d+\])? \[past_eof(?::[^\]]*)?\](?: \(.*\))?$/;
+const DEDUP_COLON_STUB_PATTERN = /^(.+?): already read earlier in this run at L(\d+)-L?(\d+)\b.*$/;
+const DEDUP_BRACKET_STUB_PATTERN =
+  /^(.+?) L(\d+)-L?(\d+) \[already read earlier in this run[^\]]*\]$/;
+
+function extractTextFromOutput(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    return value.trim().length > 0 ? value : undefined;
+  }
+  if (!isPlainRecord(value)) return undefined;
+  for (const key of ["text", "result", "output", "content"] as const) {
+    const candidate = value[key];
+    if (typeof candidate === "string" && candidate.trim().length > 0) {
+      return candidate;
+    }
+  }
+  if (Array.isArray(value.content)) {
+    const parts: string[] = [];
+    for (const part of value.content) {
+      if (isPlainRecord(part) && typeof part.text === "string" && part.text.trim().length > 0) {
+        parts.push(part.text);
+      }
+    }
+    if (parts.length > 0) return parts.join("\n\n");
+  }
+  return undefined;
+}
+
+function parseOutputHeaderLine(
+  headerLine: string,
+  index: number,
+  cwd: string | null,
+): ParsedEcWsReadSlice | null {
+  const line = headerLine.trim();
+  if (line.length === 0 || /^\d+\| /.test(line)) return null;
+
+  const omittedMatch = DEFERRED_OMITTED_HEADER_PATTERN.exec(line);
+  if (omittedMatch !== null) {
+    const rawPath = readTrimmedString(omittedMatch[1]);
+    if (!rawPath) return null;
+    const symbol = readTrimmedString(omittedMatch[3]);
+    const startLine = readPositiveInt(Number(omittedMatch[4]));
+    return buildParsedSlice({ index, rawPath, cwd, startLine, symbol });
+  }
+
+  const standardMatch = STANDARD_READ_HEADER_PATTERN.exec(line);
+  if (standardMatch !== null) {
+    const rawPath = readTrimmedString(standardMatch[1]);
+    if (!rawPath) return null;
+    const symbol = readTrimmedString(standardMatch[3]);
+    const start = Number(standardMatch[4]);
+    const end = Number(standardMatch[5]);
+    const total = Number(standardMatch[6]);
+    if (total === 0) {
+      return buildParsedSlice({ index, rawPath, cwd, symbol });
+    }
+    if (Number.isSafeInteger(start) && start >= 1 && Number.isSafeInteger(end) && end >= start) {
+      return buildParsedSlice({ index, rawPath, cwd, startLine: start, endLine: end, symbol });
+    }
+    if (Number.isSafeInteger(start) && start >= 1 && start <= total) {
+      return buildParsedSlice({ index, rawPath, cwd, startLine: start, symbol });
+    }
+    return buildParsedSlice({ index, rawPath, cwd, symbol });
+  }
+
+  const pastEofMatch = PAST_EOF_HEADER_PATTERN.exec(line);
+  if (pastEofMatch !== null) {
+    const rawPath = readTrimmedString(pastEofMatch[1]);
+    if (!rawPath) return null;
+    const symbol = readTrimmedString(pastEofMatch[3]);
+    return buildParsedSlice({ index, rawPath, cwd, symbol });
+  }
+
+  const dedupMatch = DEDUP_COLON_STUB_PATTERN.exec(line) ?? DEDUP_BRACKET_STUB_PATTERN.exec(line);
+  if (dedupMatch !== null) {
+    const rawPath = readTrimmedString(dedupMatch[1]);
+    if (!rawPath) return null;
+    const startLine = readPositiveInt(Number(dedupMatch[2]));
+    const endLine = readPositiveInt(Number(dedupMatch[3]));
+    return buildParsedSlice({ index, rawPath, cwd, startLine, endLine });
+  }
+
+  return null;
+}
+
+function parseSlicesFromOutputText(
+  text: string,
+  options?: ParseEcWsReadSlicesOptions,
+): ReadonlyArray<ParsedEcWsReadSlice> | null {
+  const cwd = readTrimmedString(options?.workspaceRoot) ?? null;
+  const blocks = text.split(/\r?\n\r?\n/);
+  const slices: Array<ParsedEcWsReadSlice> = [];
+  for (const block of blocks) {
+    const firstLine = block.split(/\r?\n/, 1)[0];
+    if (firstLine === undefined) continue;
+    const parsed = parseOutputHeaderLine(firstLine, slices.length, cwd);
+    if (parsed !== null) slices.push(parsed);
+  }
+  return slices.length > 0 ? slices : null;
 }
 
 function parseSlicesFromArgsRecord(
@@ -223,11 +362,26 @@ export function parseEcWsReadSlicesFromToolCall(
     readonly label?: string | null | undefined;
     readonly args?: unknown;
     readonly detail?: string | null | undefined;
+    readonly output?: unknown;
   },
   options?: ParseEcWsReadSlicesOptions,
 ): ReadonlyArray<ParsedEcWsReadSlice> | null {
   const parsedArgs = asArgsRecord(input.args);
   if (isSummarizedValue(parsedArgs)) return null;
+
+  const parseFallbackOutput = (
+    detailWasJson: boolean,
+  ): ReadonlyArray<ParsedEcWsReadSlice> | null => {
+    const outputText = extractTextFromOutput(input.output);
+    if (outputText !== undefined) {
+      const fromOutput = parseSlicesFromOutputText(outputText, options);
+      if (fromOutput !== null) return fromOutput;
+    }
+    if (!detailWasJson && typeof input.detail === "string") {
+      return parseSlicesFromOutputText(input.detail, options);
+    }
+    return null;
+  };
 
   const title = input.title ?? input.label;
   const wrapper =
@@ -240,14 +394,19 @@ export function parseEcWsReadSlicesFromToolCall(
     ) {
       return null;
     }
-    return parseSlicesFromArgsRecord(wrapper.argumentsRecord, options);
+    if (isSummarizedValue(wrapper.argumentsRecord)) return null;
+    return parseSlicesFromArgsRecord(wrapper.argumentsRecord, options) ?? parseFallbackOutput(true);
   }
 
   if (!isEcWsReadToolIdentity(input)) return null;
-  const argsRecord =
-    parsedArgs ?? (typeof input.detail === "string" ? parseJsonRecord(input.detail) : undefined);
-  if (!argsRecord) return null;
-  return parseSlicesFromArgsRecord(argsRecord, options);
+  const detailJson = typeof input.detail === "string" ? parseJsonRecord(input.detail) : undefined;
+  const argsRecord = parsedArgs ?? detailJson;
+  if (argsRecord) {
+    if (isSummarizedValue(argsRecord)) return null;
+    const fromArgs = parseSlicesFromArgsRecord(argsRecord, options);
+    if (fromArgs !== null) return fromArgs;
+  }
+  return parseFallbackOutput(detailJson !== undefined);
 }
 
 export function parseEcWsReadSlicesFromWorkEntry(
@@ -257,6 +416,13 @@ export function parseEcWsReadSlicesFromWorkEntry(
   >,
   options?: ParseEcWsReadSlicesOptions,
 ): ReadonlyArray<ParsedEcWsReadSlice> | null {
+  const item = entry.structuredPayload;
+  const data = isPlainRecord(entry.toolData) ? entry.toolData : undefined;
+  const output =
+    item?.type === "dynamic_tool"
+      ? item.output
+      : (data?.output ?? data?.result ?? data?.rawOutput ?? data?.content);
+
   const wrapper = workEntryMcpWrapper(entry);
   if (wrapper) {
     if (
@@ -265,11 +431,13 @@ export function parseEcWsReadSlicesFromWorkEntry(
     ) {
       return null;
     }
-    return parseSlicesFromArgsRecord(wrapper.argumentsRecord, options);
+    if (isSummarizedValue(wrapper.argumentsRecord)) return null;
+    const fromArgs = parseSlicesFromArgsRecord(wrapper.argumentsRecord, options);
+    if (fromArgs !== null) return fromArgs;
+    const outputText = extractTextFromOutput(output);
+    return outputText !== undefined ? parseSlicesFromOutputText(outputText, options) : null;
   }
 
-  const item = entry.structuredPayload;
-  const data = isPlainRecord(entry.toolData) ? entry.toolData : undefined;
   const toolName =
     item?.type === "dynamic_tool"
       ? item.toolName
@@ -288,6 +456,7 @@ export function parseEcWsReadSlicesFromWorkEntry(
       label: entry.label,
       args,
       detail: entry.detail,
+      output,
     },
     options,
   );

@@ -208,6 +208,14 @@ const OrchestratorMcpExecutedModel = Schema.NullOr(Schema.String).annotate({
     "Model the provider reported running, or null when unavailable. Can differ from the requested `model`.",
 });
 
+export const OrchestratorMcpTokenUsage = Schema.Struct({
+  inputTokens: NonNegativeInt,
+  cachedInputTokens: NonNegativeInt,
+  outputTokens: NonNegativeInt,
+  reasoningTokens: NonNegativeInt,
+});
+export type OrchestratorMcpTokenUsage = typeof OrchestratorMcpTokenUsage.Type;
+
 export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   taskId: NodeId,
   /** Null for a task that runs in a linked environment; see `remoteChild`. */
@@ -254,6 +262,9 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   resumedFromTaskId: Schema.optionalKey(NodeId),
   tokenBudget: Schema.optionalKey(SubagentTokenBudget),
   tokenBudgetState: Schema.optionalKey(OrchestrationV2SubagentTokenBudgetState),
+  durationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  activeDurationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  usage: Schema.optionalKey(Schema.NullOr(OrchestratorMcpTokenUsage)),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;
 
@@ -501,6 +512,9 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   pendingBackgroundTasks: Schema.optional(Schema.Array(OrchestratorMcpThreadBackgroundTask)),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
+  durationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  activeDurationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  usage: Schema.optionalKey(Schema.NullOr(OrchestratorMcpTokenUsage)),
 });
 export type OrchestratorMcpThreadDetail = typeof OrchestratorMcpThreadDetail.Type;
 
@@ -514,6 +528,9 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   requestedAt: IsoDateTime,
   startedAt: Schema.NullOr(IsoDateTime),
   completedAt: Schema.NullOr(IsoDateTime),
+  durationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  activeDurationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  usage: Schema.optionalKey(Schema.NullOr(OrchestratorMcpTokenUsage)),
 });
 export type OrchestratorMcpThreadRun = typeof OrchestratorMcpThreadRun.Type;
 
