@@ -1006,4 +1006,125 @@ describe("delegatedRootContext", () => {
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "inherits missing AGENTS.md, skills, and deduped uncommitted lessons from fallbackRoot while emitting root as the worktree path",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const baseRepo = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-root-ctx-fallback-base-",
+          });
+          const worktree = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-root-ctx-fallback-wt-",
+          });
+          const emptyWorktree = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-root-ctx-fallback-empty-wt-",
+          });
+          const emptyBase = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-root-ctx-fallback-empty-base-",
+          });
+
+          // Base repo has AGENTS.md, two skills, and committed + uncommitted lessons.
+          yield* fs.writeFileString(
+            path.join(baseRepo, "AGENTS.md"),
+            "# Base Repo Rules\nAlways run ec_verify.\n",
+          );
+          yield* fs.makeDirectory(path.join(baseRepo, ".agents", "skills", "committed-skill"), {
+            recursive: true,
+          });
+          yield* fs.writeFileString(
+            path.join(baseRepo, ".agents", "skills", "committed-skill", "SKILL.md"),
+            "---\nname: committed-skill\ndescription: Base version of committed skill.\n---\nBase instructions.\n",
+          );
+          yield* fs.makeDirectory(path.join(baseRepo, ".agents", "skills", "untracked-skill"), {
+            recursive: true,
+          });
+          yield* fs.writeFileString(
+            path.join(baseRepo, ".agents", "skills", "untracked-skill", "SKILL.md"),
+            "---\nname: untracked-skill\ndescription: Uncommitted base skill for worktree verification.\n---\nRun untracked check.\n",
+          );
+          yield* fs.writeFileString(
+            path.join(baseRepo, ".agents", "lessons.md"),
+            [
+              "## 2026-11-23",
+              "- [c0000001] Base version of committed lesson.",
+              '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+              "- Shared un-id lesson text.",
+              '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+              "- [b0000002] Uncommitted base coder lesson.",
+              '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+              "- [r0000003] Uncommitted reviewer-only lesson.",
+              '  <!-- ec_lesson: {"roles":["reviewer"],"severity":"high"} -->',
+            ].join("\n"),
+          );
+
+          // Worktree lacks AGENTS.md and untracked-skill, overrides committed-skill and [c0000001].
+          yield* fs.makeDirectory(path.join(worktree, ".agents", "skills", "committed-skill"), {
+            recursive: true,
+          });
+          yield* fs.writeFileString(
+            path.join(worktree, ".agents", "skills", "committed-skill", "SKILL.md"),
+            "---\nname: committed-skill\ndescription: Worktree override of committed skill.\n---\nWorktree instructions.\n",
+          );
+          yield* fs.writeFileString(
+            path.join(worktree, ".agents", "lessons.md"),
+            [
+              "## 2026-11-23",
+              "- [c0000001] Worktree override of committed lesson.",
+              '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+              "- Shared un-id lesson text.",
+              '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+            ].join("\n"),
+          );
+
+          const loader = createDelegatedRootContextLoader();
+          const inherited = yield* loader.load({
+            root: worktree,
+            fallbackRoot: baseRepo,
+            task: "Apply untracked-skill and committed-skill.",
+            role: "coder",
+          });
+          expect(inherited).toBeDefined();
+          expect(
+            inherited!.startsWith(`<preinjected_workspace_context root="${worktree}">\n`),
+          ).toBe(true);
+          expect(inherited).toContain("# Base Repo Rules");
+          expect(inherited).toContain("Worktree override of committed skill.");
+          expect(inherited).not.toContain("Base version of committed skill.");
+          expect(inherited).toContain("untracked-skill");
+          expect(inherited).toContain("Uncommitted base skill for worktree verification.");
+          expect(inherited).toContain("Worktree override of committed lesson.");
+          expect(inherited).not.toContain("Base version of committed lesson.");
+          expect(inherited).toContain("Uncommitted base coder lesson.");
+          expect(inherited).not.toContain("Uncommitted reviewer-only lesson.");
+          expect(inherited!.split("Shared un-id lesson text.").length - 1).toBe(1);
+
+          // Worktree's own AGENTS.md wins over fallbackRoot's AGENTS.md when present.
+          yield* fs.writeFileString(
+            path.join(worktree, "AGENTS.md"),
+            "# Worktree Specific Rules\nPrefer worktree instructions.\n",
+          );
+          const overriddenAgents = yield* loader.load({
+            root: worktree,
+            fallbackRoot: baseRepo,
+            task: "Implement feature.",
+            role: "coder",
+          });
+          expect(overriddenAgents).toContain("# Worktree Specific Rules");
+          expect(overriddenAgents).not.toContain("# Base Repo Rules");
+
+          // Both roots empty still yields undefined.
+          const bothEmpty = yield* loader.load({
+            root: emptyWorktree,
+            fallbackRoot: emptyBase,
+            task: "Implement feature.",
+            role: "coder",
+          });
+          expect(bothEmpty).toBeUndefined();
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

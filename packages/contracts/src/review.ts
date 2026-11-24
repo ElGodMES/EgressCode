@@ -204,6 +204,8 @@ export const ScopedVerifyCounts = Schema.Struct({
   skipped: Schema.Int,
   errors: Schema.Int,
   warnings: Schema.Int,
+  targetFileErrors: Schema.optionalKey(Schema.Int),
+  unrelatedErrors: Schema.optionalKey(Schema.Int),
 });
 export type ScopedVerifyCounts = typeof ScopedVerifyCounts.Type;
 

@@ -11,6 +11,7 @@ import {
   normalizeDiagnosticFilePath,
   parseOxlintVerifyDiagnostics,
   parseTypeScriptVerifyDiagnostics,
+  toWorkspaceRelativePosixPath,
   type VerifyDiagnostic,
 } from "./verificationDiagnostics.ts";
 
@@ -208,6 +209,28 @@ const diagnosticsToFailuresAndCounts = (input: {
   };
 };
 
+const buildNormalizedTargetSet = (
+  workspaceRoot: string,
+  scopedFiles: ReadonlyArray<string>,
+): ReadonlySet<string> =>
+  new Set(
+    scopedFiles.flatMap((file) => {
+      const relative = toWorkspaceRelativePosixPath(workspaceRoot, file);
+      if (relative !== undefined && relative !== "") return [relative];
+      const normalized = normalizeDiagnosticFilePath(workspaceRoot, file);
+      return normalized !== "" ? [normalized] : [];
+    }),
+  );
+
+const matchesNormalizedTargets = (file: string, targets: ReadonlySet<string>): boolean => {
+  if (file === "") return true;
+  if (targets.has(file)) return true;
+  for (const target of targets) {
+    if (file.startsWith(`${target}/`)) return true;
+  }
+  return false;
+};
+
 export function parseScopedTypecheckOutput(input: {
   readonly output: string;
   readonly stdout: string;
@@ -215,13 +238,14 @@ export function parseScopedTypecheckOutput(input: {
   readonly exitCode: number;
   readonly workspaceRoot: string;
   readonly fallbackFile: string;
+  readonly scopedFiles?: ReadonlyArray<string> | undefined;
 }): ParsedScopedVerifyOutput {
   const parsed = parseTypeScriptVerifyDiagnostics({
     output: input.output,
     workspaceRoot: input.workspaceRoot,
     maxDiagnostics: Number.POSITIVE_INFINITY,
   });
-  return diagnosticsToFailuresAndCounts({
+  const base = diagnosticsToFailuresAndCounts({
     diagnostics: parsed.diagnostics,
     errorCount: parsed.errorCount,
     warningCount: parsed.warningCount,
@@ -231,6 +255,30 @@ export function parseScopedTypecheckOutput(input: {
     fallbackFile: input.fallbackFile,
     modeLabel: "typecheck",
   });
+
+  if (input.scopedFiles === undefined || input.scopedFiles.length === 0) {
+    return base;
+  }
+
+  const targetSet = buildNormalizedTargetSet(input.workspaceRoot, input.scopedFiles);
+  const targetFailures: Array<ScopedVerifyFailure> = [];
+  const unrelatedFailures: Array<ScopedVerifyFailure> = [];
+  for (const failure of base.failures) {
+    if (matchesNormalizedTargets(failure.file, targetSet)) {
+      targetFailures.push(failure);
+    } else {
+      unrelatedFailures.push(failure);
+    }
+  }
+
+  return {
+    counts: {
+      ...base.counts,
+      targetFileErrors: targetFailures.length,
+      unrelatedErrors: unrelatedFailures.length,
+    },
+    failures: [...targetFailures, ...unrelatedFailures],
+  };
 }
 
 export function parseScopedLintOutput(input: {
@@ -727,9 +775,31 @@ export function paginateAndCapScopedVerifyResult(params: {
   readonly allFailures: ReadonlyArray<ScopedVerifyFailure>;
   readonly offset: number;
   readonly maxBytes: number;
+  readonly rawOutputTruncated?: boolean | undefined;
 }): ScopedVerifyResult {
   const maxBytes = Math.max(512, params.maxBytes);
   const totalFailures = params.allFailures.length;
+  const rawTruncated = params.rawOutputTruncated === true;
+  const scopeSummary =
+    params.counts.targetFileErrors !== undefined && params.counts.unrelatedErrors !== undefined
+      ? `Target files: ${params.counts.targetFileErrors} error(s); unrelated package files: ${params.counts.unrelatedErrors} error(s).`
+      : undefined;
+  const rawTruncationNote = rawTruncated
+    ? "Raw command output exceeded capture limit; counts may be incomplete."
+    : undefined;
+  const formatHint = (detail: string | undefined, isTruncated: boolean): string | undefined => {
+    const parts: Array<string> = [];
+    if (scopeSummary !== undefined && (isTruncated || (params.counts.unrelatedErrors ?? 0) > 0)) {
+      parts.push(scopeSummary);
+    }
+    if (rawTruncationNote !== undefined) {
+      parts.push(rawTruncationNote);
+    }
+    if (detail !== undefined && detail.length > 0) {
+      parts.push(detail);
+    }
+    return parts.length > 0 ? parts.join(" ") : undefined;
+  };
   const baseCommand =
     utf8ByteLength(params.command) > Math.floor(maxBytes / 3)
       ? `${sliceUtf8Prefix(params.command, Math.max(32, Math.floor(maxBytes / 3) - 3))}...`
@@ -744,23 +814,26 @@ export function paginateAndCapScopedVerifyResult(params: {
   };
 
   if (params.offset >= totalFailures) {
+    const cursorDetail =
+      params.offset > 0 && totalFailures > 0
+        ? `Cursor offset ${params.offset} is past the end of ${totalFailures} failure(s).`
+        : undefined;
+    const hint = formatHint(cursorDetail, rawTruncated);
     return {
       ...baseEnvelope,
       failures: [],
-      truncated: false,
-      ...(params.offset > 0 && totalFailures > 0
-        ? {
-            continuationHint: `Cursor offset ${params.offset} is past the end of ${totalFailures} failure(s).`,
-          }
-        : {}),
+      truncated: rawTruncated,
+      ...(hint !== undefined ? { continuationHint: hint } : {}),
     };
   }
 
   const remaining = params.allFailures.slice(params.offset);
+  const fullHint = formatHint(undefined, rawTruncated);
   const fullCandidate: ScopedVerifyResult = {
     ...baseEnvelope,
     failures: remaining,
-    truncated: false,
+    truncated: rawTruncated,
+    ...(fullHint !== undefined ? { continuationHint: fullHint } : {}),
   };
   if (jsonUtf8Bytes(fullCandidate) <= maxBytes) {
     return fullCandidate;
@@ -768,10 +841,11 @@ export function paginateAndCapScopedVerifyResult(params: {
 
   const makeHint = (includedCount: number): string => {
     const nextOffset = params.offset + includedCount;
-    if (nextOffset < totalFailures) {
-      return `Showing failures ${params.offset + 1}-${nextOffset} of ${totalFailures} (cap ${maxBytes}B). Re-run with cursor="${nextOffset}" for remaining failures.`;
-    }
-    return `Failure details truncated to fit ${maxBytes}B response cap.`;
+    const detail =
+      nextOffset < totalFailures
+        ? `Showing failures ${params.offset + 1}-${nextOffset} of ${totalFailures} (cap ${maxBytes}B). Re-run with cursor="${nextOffset}" for remaining failures.`
+        : `Failure details truncated to fit ${maxBytes}B response cap.`;
+    return formatHint(detail, true) ?? detail;
   };
 
   const packed: Array<ScopedVerifyFailure> = [];

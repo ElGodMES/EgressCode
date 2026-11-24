@@ -60,6 +60,7 @@ import {
   parseTypeScriptVerifyDiagnostics,
   parseVitestVerifyDiagnostics,
   resolveAffectedVerificationPlan,
+  resolveDirectTypecheckDirs,
   toWorkspaceRelativePosixPath,
   type VerifyDiagnostic,
   type VerifyDiagnosticsResult,
@@ -307,6 +308,7 @@ interface SpawnedStepOutput {
   readonly stderrBytes: Uint8Array;
   readonly stdoutText: string;
   readonly stderrText: string;
+  readonly outputTruncated: boolean;
 }
 
 interface ActiveVerificationRun {
@@ -417,16 +419,29 @@ export const make = Effect.gen(function* () {
   ) {
     const chunks: Array<Uint8Array> = [];
     let captured = 0;
+    let truncated = false;
     yield* Stream.runForEach(stream, (chunk) =>
       Effect.sync(() => {
-        if (captured >= MAX_STEP_OUTPUT_BYTES) return;
+        if (chunk.byteLength === 0) return;
+        if (captured >= MAX_STEP_OUTPUT_BYTES) {
+          truncated = true;
+          return;
+        }
         const remaining = MAX_STEP_OUTPUT_BYTES - captured;
-        const slice = chunk.byteLength <= remaining ? chunk : chunk.subarray(0, remaining);
-        chunks.push(slice);
-        captured += slice.byteLength;
+        if (chunk.byteLength > remaining) {
+          chunks.push(chunk.subarray(0, remaining));
+          captured += remaining;
+          truncated = true;
+          return;
+        }
+        chunks.push(chunk);
+        captured += chunk.byteLength;
       }),
     );
-    return concatUint8Arrays(chunks, captured);
+    return {
+      bytes: concatUint8Arrays(chunks, captured),
+      truncated,
+    };
   });
 
   const runSpawnedStep = Effect.fn("ReviewVerificationService.runSpawnedStep")(function* (input: {
@@ -462,16 +477,17 @@ export const make = Effect.gen(function* () {
           Effect.mapError(toStepError),
           Effect.catchDefect((cause) => Effect.fail(toStepError(cause))),
         );
-        const [stdoutBytes, stderrBytes, exitCode] = yield* Effect.all(
+        const [stdout, stderr, exitCode] = yield* Effect.all(
           [collectBoundedBytes(handle.stdout), collectBoundedBytes(handle.stderr), handle.exitCode],
           { concurrency: 3 },
         ).pipe(Effect.mapError(toStepError));
         return {
           exitCode: Number(exitCode),
-          stdoutBytes,
-          stderrBytes,
-          stdoutText: normalizeUtf8ProcessOutput(stdoutBytes),
-          stderrText: normalizeUtf8ProcessOutput(stderrBytes),
+          stdoutBytes: stdout.bytes,
+          stderrBytes: stderr.bytes,
+          stdoutText: normalizeUtf8ProcessOutput(stdout.bytes),
+          stderrText: normalizeUtf8ProcessOutput(stderr.bytes),
+          outputTruncated: stdout.truncated || stderr.truncated,
         } satisfies SpawnedStepOutput;
       }),
     );
@@ -1068,13 +1084,11 @@ export const make = Effect.gen(function* () {
     files: ReadonlyArray<string> | undefined,
   ): Effect.fn.Return<ReadonlyArray<ScopedVerifyCommandSpec>> {
     if (files !== undefined && files.length > 0) {
-      const plan = resolveAffectedVerificationPlan(candidateCwd, files);
-      const planned = yield* resolveTypecheckCommands(
-        candidateCwd,
-        plan.typecheckDirs,
-        plan.lintFiles,
-      );
-      if (planned.length > 0) return planned;
+      const directDirs = resolveDirectTypecheckDirs(candidateCwd, files);
+      if (directDirs.length === 0) {
+        return [];
+      }
+      return yield* resolveTypecheckCommands(candidateCwd, directDirs, []);
     }
     const manifestText = yield* fileSystem
       .readFileString(path.join(candidateCwd, "package.json"))
@@ -1174,10 +1188,31 @@ export const make = Effect.gen(function* () {
 
     if (input.mode === "typecheck") {
       const commands = yield* resolveScopedTypecheckCommands(candidateCwd, files);
+      if (commands.length === 0) {
+        const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
+        return {
+          passed: true,
+          exitCode: 0,
+          durationMs,
+          command: "",
+          counts: {
+            total: 0,
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            errors: 0,
+            warnings: 0,
+            ...(files !== undefined ? { targetFileErrors: 0, unrelatedErrors: 0 } : {}),
+          },
+          failures: [],
+          truncated: false,
+        };
+      }
       const rewrittenChunks: Array<string> = [];
       const stdoutLogs: Array<string> = [];
       const stderrLogs: Array<string> = [];
       let worstExitCode = 0;
+      let rawOutputTruncated = false;
 
       for (const spec of commands) {
         const step = yield* runSpawnedStep({
@@ -1189,6 +1224,9 @@ export const make = Effect.gen(function* () {
         });
         if (step.exitCode !== 0 && worstExitCode === 0) {
           worstExitCode = step.exitCode;
+        }
+        if (step.outputTruncated) {
+          rawOutputTruncated = true;
         }
         stdoutLogs.push(step.stdoutText);
         stderrLogs.push(step.stderrText);
@@ -1208,6 +1246,7 @@ export const make = Effect.gen(function* () {
         exitCode: worstExitCode,
         workspaceRoot: candidateCwd,
         fallbackFile,
+        scopedFiles: files,
       });
       const passed =
         worstExitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
@@ -1220,6 +1259,7 @@ export const make = Effect.gen(function* () {
         allFailures: parsed.failures,
         offset: parsedCursor.offset,
         maxBytes,
+        rawOutputTruncated,
       });
     }
 

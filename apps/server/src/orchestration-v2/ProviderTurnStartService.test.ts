@@ -4319,6 +4319,337 @@ effectIt.effect(
 );
 
 effectIt.effect(
+  "inherits missing AGENTS.md, skills, and uncommitted lessons from project.workspaceRoot for a worktree child while emitting root=<worktreePath> and suppressing cold-start preamble",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseRepo = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-provider-turn-wt-fallback-base-",
+      });
+      const worktree = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-provider-turn-wt-fallback-wt-",
+      });
+      yield* fileSystem.writeFileString(
+        path.join(baseRepo, "AGENTS.md"),
+        "# Base Repo Rules\nRun scoped verification.\n",
+      );
+      yield* fileSystem.makeDirectory(path.join(baseRepo, ".agents", "skills", "base-skill"), {
+        recursive: true,
+      });
+      yield* fileSystem.writeFileString(
+        path.join(baseRepo, ".agents", "skills", "base-skill", "SKILL.md"),
+        "---\nname: base-skill\ndescription: Uncommitted base skill for verification.\n---\nUse base-skill.\n",
+      );
+      yield* fileSystem.writeFileString(
+        path.join(baseRepo, ".agents", "lessons.md"),
+        [
+          "## 2026-11-23",
+          "- [ba5e0001] Uncommitted coder lesson in base repo.",
+          '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+          "- [ba5e0002] Uncommitted reviewer lesson excluded for coder.",
+          '  <!-- ec_lesson: {"roles":["reviewer"],"severity":"high"} -->',
+        ].join("\n"),
+      );
+      // Worktree has no AGENTS.md or skills, only a committed lesson.
+      yield* fileSystem.makeDirectory(path.join(worktree, ".agents"), { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(worktree, ".agents", "lessons.md"),
+        [
+          "## 2026-11-23",
+          "- [c0de0009] Committed worktree coder lesson.",
+          '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+        ].join("\n"),
+      );
+
+      const text = taskPrompt(
+        {
+          role: "implementation",
+          isolation: "worktree",
+          task: "Implement slice 2 using base-skill.",
+        },
+        {
+          handoffContext: "### Handoff (planner)\nUse base-skill and verify.",
+        },
+      );
+      expect(text).toContain(STANDING_CHILD_PREAMBLE);
+      expect(text).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+
+      const harness = makeLocalCommandHarness({
+        text,
+        fileSystem,
+        worktreePath: worktree,
+        workspaceRoot: baseRepo,
+        stateDir: worktree,
+      });
+      const projection = harness.projection();
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+      });
+
+      yield* harness.start;
+
+      const sentText = harness.startTurn.mock.calls[0]?.[0]?.message.text;
+      expect(sentText).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      expect(sentText).toContain(`<preinjected_workspace_context root="${worktree}">`);
+      expect(sentText).toContain("# Base Repo Rules");
+      expect(sentText).toContain("base-skill");
+      expect(sentText).toContain("Committed worktree coder lesson.");
+      expect(sentText).toContain("Uncommitted coder lesson in base repo.");
+      expect(sentText).not.toContain("Uncommitted reviewer lesson excluded for coder.");
+      expect(sentText).toContain("<handoff_context");
+      expect(sentText).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(sentText).not.toContain(STANDING_CHILD_PREAMBLE);
+      expect(sentText).not.toContain("Before editing, call ec_lesson_read");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "injects workspace context for remote/non-worktree delegated app threads with anchored role inference and ignores unanchored role mentions",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseRepo = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-provider-turn-delegated-role-infer-",
+      });
+      yield* fileSystem.writeFileString(
+        path.join(baseRepo, "AGENTS.md"),
+        "# Delegated Repo Rules\nFollow strict scope.\n",
+      );
+      yield* fileSystem.makeDirectory(path.join(baseRepo, ".agents"), { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(baseRepo, ".agents", "lessons.md"),
+        [
+          "## 2026-11-23",
+          "- [c0de1001] Coder-only lesson for anchored header.",
+          '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+          "- [rev01002] Reviewer-only lesson for audit.",
+          '  <!-- ec_lesson: {"roles":["reviewer"],"severity":"high"} -->',
+        ].join("\n"),
+      );
+
+      // 1) Remote delegated thread (parentThreadId: null, delegatedFrom != null, worktreePath: null)
+      // with role omitted in delegate_task but anchored "Team Coder." header.
+      const anchoredPrompt = taskPrompt({
+        isolation: "worktree",
+        task: "Team Coder. Fix the parser edge case.",
+      });
+      const anchoredHarness = makeLocalCommandHarness({
+        text: anchoredPrompt,
+        fileSystem,
+        workspaceRoot: baseRepo,
+        stateDir: baseRepo,
+      });
+      const anchoredInitial = anchoredHarness.projection();
+      anchoredHarness.setProjection({
+        ...anchoredInitial,
+        thread: {
+          ...anchoredInitial.thread,
+          delegatedFrom: {
+            environmentId: "env-remote-1",
+            threadId: "thread-remote-parent",
+            taskId: "task-remote-1",
+          } as never,
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: anchoredInitial.thread.id,
+          },
+        },
+      });
+
+      yield* anchoredHarness.start;
+
+      const anchoredSent = anchoredHarness.startTurn.mock.calls[0]?.[0]?.message.text;
+      expect(anchoredSent).toContain(`<preinjected_workspace_context root="${baseRepo}">`);
+      expect(anchoredSent).toContain("# Delegated Repo Rules");
+      expect(anchoredSent).toContain("Coder-only lesson for anchored header.");
+      expect(anchoredSent).not.toContain("Reviewer-only lesson for audit.");
+      expect(anchoredSent).not.toContain("<preinjected_team_state");
+      expect(anchoredSent).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(anchoredSent).not.toContain(STANDING_CHILD_PREAMBLE);
+
+      // 2) Unanchored prose mention of "Reviewer" must NOT falsely infer reviewer role (lesson 8ebdd6a5).
+      const unanchoredPrompt = taskPrompt({
+        isolation: "worktree",
+        task: "Fix what Reviewer reported in the parser.",
+      });
+      const unanchoredHarness = makeLocalCommandHarness({
+        text: unanchoredPrompt,
+        fileSystem,
+        workspaceRoot: baseRepo,
+        stateDir: baseRepo,
+      });
+      const unanchoredInitial = unanchoredHarness.projection();
+      unanchoredHarness.setProjection({
+        ...unanchoredInitial,
+        thread: {
+          ...unanchoredInitial.thread,
+          title: "Fix what Reviewer reported",
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+      });
+
+      yield* unanchoredHarness.start;
+
+      const unanchoredSent = unanchoredHarness.startTurn.mock.calls[0]?.[0]?.message.text;
+      expect(unanchoredSent).toContain(`<preinjected_workspace_context root="${baseRepo}">`);
+      // If role had been falsely inferred as "reviewer", coder-only lessons would be excluded.
+      expect(unanchoredSent).toContain("Coder-only lesson for anchored header.");
+      expect(unanchoredSent).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(unanchoredSent).not.toContain(STANDING_CHILD_PREAMBLE);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "handles completely empty worktree with base fallback, bound run root fallback, and genuinely empty worktree+base truthfully",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseRepo = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-provider-turn-wt-empty-base-",
+      });
+      const emptyWorktree = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-provider-turn-wt-empty-only-",
+      });
+      const emptyBoundRoot = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-provider-turn-bound-empty-",
+      });
+      const emptyBaseRepo = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-provider-turn-both-empty-base-",
+      });
+      yield* fileSystem.writeFileString(
+        path.join(baseRepo, "AGENTS.md"),
+        "# Base Only Guide\nInherited when worktree has no files.\n",
+      );
+
+      // 1) Completely empty worktree + populated baseRepo, with extra prompt wrappers present.
+      const wrappedPrompt = [
+        "<ec_code_instructions>\nMode: default\n</ec_code_instructions>",
+        "",
+        '<preinjected_team_state checklist="empty" scratchpad="empty" />',
+        "",
+        taskPrompt(
+          { role: "implementation", isolation: "worktree", task: "Implement slice." },
+          { handoffContext: "### Handoff (planner)\nReady to implement." },
+        ),
+      ].join("\n");
+      const emptyWtHarness = makeLocalCommandHarness({
+        text: wrappedPrompt,
+        fileSystem,
+        worktreePath: emptyWorktree,
+        workspaceRoot: baseRepo,
+        stateDir: emptyWorktree,
+      });
+      const emptyWtInitial = emptyWtHarness.projection();
+      emptyWtHarness.setProjection({
+        ...emptyWtInitial,
+        thread: {
+          ...emptyWtInitial.thread,
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+      });
+
+      yield* emptyWtHarness.start;
+
+      const emptyWtSent = emptyWtHarness.startTurn.mock.calls[0]?.[0]?.message.text;
+      expect(emptyWtSent).toContain(`<preinjected_workspace_context root="${emptyWorktree}">`);
+      expect(emptyWtSent).toContain("# Base Only Guide");
+      expect(emptyWtSent).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(emptyWtSent).not.toContain(STANDING_CHILD_PREAMBLE);
+
+      // 2) Bound run root (worktreePath: null) falls back to project.workspaceRoot while emitting boundRoot.
+      const boundPrompt = taskPrompt({
+        role: "implementation",
+        isolation: "worktree",
+        task: "Implement in bound root.",
+      });
+      const boundHarness = makeLocalCommandHarness({
+        text: boundPrompt,
+        fileSystem,
+        workspaceRoot: baseRepo,
+        stateDir: emptyBoundRoot,
+      });
+      const boundInitial = boundHarness.projection();
+      boundHarness.setProjection({
+        ...boundInitial,
+        thread: {
+          ...boundInitial.thread,
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+        runs: boundInitial.runs.map((candidate) => ({
+          ...candidate,
+          workspacePreparation: { type: "root" as const, root: emptyBoundRoot },
+        })),
+      });
+
+      yield* boundHarness.start;
+
+      const boundSent = boundHarness.startTurn.mock.calls[0]?.[0]?.message.text;
+      expect(boundSent).toContain(`<preinjected_workspace_context root="${emptyBoundRoot}">`);
+      expect(boundSent).toContain("# Base Only Guide");
+      expect(boundSent).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(boundSent).not.toContain(STANDING_CHILD_PREAMBLE);
+
+      // 3) Both worktreePath and project.workspaceRoot genuinely empty -> truthful fallback keeps STANDING_CHILD_PREAMBLE.
+      const bothEmptyPrompt = taskPrompt({
+        role: "implementation",
+        isolation: "worktree",
+        task: "Implement with no context anywhere.",
+      });
+      const bothEmptyHarness = makeLocalCommandHarness({
+        text: bothEmptyPrompt,
+        fileSystem,
+        worktreePath: emptyWorktree,
+        workspaceRoot: emptyBaseRepo,
+        stateDir: emptyWorktree,
+      });
+      const bothEmptyInitial = bothEmptyHarness.projection();
+      bothEmptyHarness.setProjection({
+        ...bothEmptyInitial,
+        thread: {
+          ...bothEmptyInitial.thread,
+          lineage: {
+            parentThreadId: ThreadId.make("thread-delegated-parent"),
+            relationshipToParent: "subagent" as const,
+            rootThreadId: ThreadId.make("thread-delegated-parent"),
+          },
+        },
+      });
+
+      yield* bothEmptyHarness.start;
+
+      const bothEmptySent = bothEmptyHarness.startTurn.mock.calls[0]?.[0]?.message.text;
+      expect(bothEmptySent).not.toContain("<preinjected_workspace_context");
+      expect(bothEmptySent).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      expect(bothEmptySent).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(bothEmptySent).toContain(STANDING_CHILD_PREAMBLE);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
   "replaces a stale pre-request startedAt with now on ordinal >= 2 continuation runs",
   () =>
     Effect.gen(function* () {
