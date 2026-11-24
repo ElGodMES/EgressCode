@@ -2878,6 +2878,42 @@ const resolveSlicePlan = (input: {
   };
 };
 
+const allocateBatchLineBudgets = (
+  lineCounts: ReadonlyArray<number>,
+  maxTotalLines: number,
+): ReadonlyArray<number> => {
+  const allocations = lineCounts.slice();
+  let unlocked: number[] = [];
+  for (let idx = 0; idx < lineCounts.length; idx += 1) {
+    if (lineCounts[idx]! > 0) unlocked.push(idx);
+  }
+  let remainingLines = maxTotalLines;
+  while (unlocked.length > 0) {
+    const fairShare = Math.floor(remainingLines / unlocked.length);
+    const nextUnlocked: number[] = [];
+    let lockedAny = false;
+    for (const idx of unlocked) {
+      if (lineCounts[idx]! <= fairShare) {
+        allocations[idx] = lineCounts[idx]!;
+        remainingLines -= lineCounts[idx]!;
+        lockedAny = true;
+      } else {
+        nextUnlocked.push(idx);
+      }
+    }
+    if (!lockedAny) break;
+    unlocked = nextUnlocked;
+  }
+  if (unlocked.length > 0) {
+    const base = Math.floor(remainingLines / unlocked.length);
+    const remainder = remainingLines % unlocked.length;
+    for (let pos = 0; pos < unlocked.length; pos += 1) {
+      allocations[unlocked[pos]!] = base + (pos < remainder ? 1 : 0);
+    }
+  }
+  return allocations;
+};
+
 const parseGitRecentOutput = (
   stdout: string,
   stdoutTruncated: boolean,
@@ -3484,17 +3520,24 @@ const handlers = {
 
           const slices = input.reads;
           const loadedFiles = new Map<string, LoadedReadFile>();
-          const batchIntervalsByFile = new Map<
-            string,
-            Array<{ readonly startLine: number; readonly endLine: number }>
-          >();
           let aggregateSourceBytes = 0;
-          let aggregateOutputBytes = 0;
-          let remainingBatchLines = MAX_BATCH_READ_LINES;
-          const blockInputs: FormatReadBlockInput[] = [];
-          const blocks: string[] = [];
-          const pendingRecords: PendingReadRecord[] = [];
 
+          interface PreparedBatchSlice {
+            readonly index: number;
+            readonly sliceLabel: string;
+            readonly scope: {
+              readonly root: string;
+              readonly target: string;
+              readonly relative: string;
+            };
+            readonly fileKey: string;
+            readonly loaded: LoadedReadFile;
+            readonly plan: ResolvedSlicePlan;
+            readonly effectiveForce: boolean;
+            readonly runDedupStub: string | undefined;
+          }
+
+          const prepared: PreparedBatchSlice[] = [];
           for (let index = 0; index < slices.length; index += 1) {
             const slice = slices[index]!;
             const sliceLabel = `reads[${index}] ('${slice.path}')`;
@@ -3560,7 +3603,7 @@ const handlers = {
             const plan = resolvedPlan.plan;
             const effectiveForce = slice.force ?? input.force ?? false;
 
-            let dedupStub: string | undefined;
+            let runDedupStub: string | undefined;
             if (!effectiveForce && plan.lines.length > 0) {
               const runDedup = runState.checkReadSlice({
                 runKey: caller.runKey,
@@ -3574,138 +3617,252 @@ const handlers = {
                 force: false,
               });
               if (runDedup.deduplicated) {
-                dedupStub = runDedup.stub;
-              } else if (effectiveInlineCapBytes === undefined) {
-                const priorIntervals = batchIntervalsByFile.get(fileKey);
-                const covered = priorIntervals?.find(
-                  (interval) =>
-                    interval.startLine <= plan.startLine && interval.endLine >= plan.endLine,
-                );
-                if (covered !== undefined) {
-                  dedupStub = `${scope.relative}: already read earlier in this run at L${covered.startLine}-L${covered.endLine}; pass force: true to re-read`;
-                }
+                runDedupStub = runDedup.stub;
               }
             }
 
-            let blockInput: FormatReadBlockInput;
-            if (dedupStub !== undefined) {
-              blockInput = {
-                path: scope.relative,
-                language: languageOf(scope.relative),
-                sizeBytes: loaded.sizeBytes,
-                startLine: plan.startLine,
-                endLine: plan.endLine,
-                totalLines: loaded.lines.length,
-                truncated: false,
-                lines: [],
-                dedupStub,
-              };
-            } else if (plan.lines.length === 0) {
-              blockInput = {
-                path: scope.relative,
-                language: languageOf(scope.relative),
-                sizeBytes: loaded.sizeBytes,
-                startLine: plan.startLine,
-                endLine: plan.endLine,
-                totalLines: loaded.lines.length,
-                truncated: plan.truncated,
-                ...(plan.symbolHeader === undefined ? {} : { symbolHeader: plan.symbolHeader }),
-                lines: [],
-              };
-            } else if (remainingBatchLines === 0) {
-              blockInput = {
-                path: scope.relative,
-                language: languageOf(scope.relative),
-                sizeBytes: loaded.sizeBytes,
-                startLine: plan.startLine,
-                endLine: plan.startLine - 1,
-                totalLines: loaded.lines.length,
-                truncated: true,
-                omittedForCap: true,
-                ...(plan.symbolHeader === undefined
-                  ? {}
-                  : { symbolHeader: plan.symbolHeader, symbolTruncated: true }),
-                batchLineCap: true,
-                nextStartLine: plan.startLine,
-                lines: [],
-              };
-            } else if (plan.lines.length > remainingBatchLines) {
-              const clampedLines = plan.lines.slice(0, remainingBatchLines);
-              const clampedEndLine = plan.startLine + clampedLines.length - 1;
-              remainingBatchLines = 0;
-              blockInput = {
-                path: scope.relative,
-                language: languageOf(scope.relative),
-                sizeBytes: loaded.sizeBytes,
-                startLine: plan.startLine,
-                endLine: clampedEndLine,
-                totalLines: loaded.lines.length,
-                truncated: true,
-                ...(plan.symbolHeader === undefined
-                  ? {}
-                  : { symbolHeader: plan.symbolHeader, symbolTruncated: true }),
-                batchLineCap: true,
-                nextStartLine: clampedEndLine + 1,
-                lines: clampedLines,
-              };
-            } else {
-              remainingBatchLines -= plan.lines.length;
-              blockInput = {
-                path: scope.relative,
-                language: languageOf(scope.relative),
-                sizeBytes: loaded.sizeBytes,
-                startLine: plan.startLine,
-                endLine: plan.endLine,
-                totalLines: loaded.lines.length,
-                truncated: plan.truncated,
-                ...(plan.symbolHeader === undefined ? {} : { symbolHeader: plan.symbolHeader }),
-                ...(plan.symbolTruncated === true ? { symbolTruncated: true } : {}),
-                ...(plan.nextStartLine === undefined ? {} : { nextStartLine: plan.nextStartLine }),
-                lines: plan.lines,
-              };
-            }
-
-            if (dedupStub === undefined && blockInput.lines.length > 0) {
-              pendingRecords.push({
-                canonicalRoot: scope.root,
-                relPath: scope.relative,
-                displayPath: scope.relative,
-                fileSignature: loaded.fileSignature,
-                blockIndex: index,
-                requestedStartLine: blockInput.startLine,
-                symbolLabel: plan.symbolLabel,
-              });
-              if (effectiveInlineCapBytes === undefined) {
-                const existing = batchIntervalsByFile.get(fileKey);
-                const entry = {
-                  startLine: blockInput.startLine,
-                  endLine: blockInput.startLine + blockInput.lines.length - 1,
-                };
-                if (existing === undefined) batchIntervalsByFile.set(fileKey, [entry]);
-                else existing.push(entry);
-              }
-            }
-
-            if (effectiveInlineCapBytes !== undefined) {
-              blockInputs.push(blockInput);
-              continue;
-            }
-            const block = formatReadBlock(blockInput);
-            const addedBytes = Buffer.byteLength(block, "utf8") + (blocks.length > 0 ? 2 : 0);
-            if (aggregateOutputBytes + addedBytes > MAX_BATCH_READ_OUTPUT_BYTES) {
-              return yield* invalidRequest(
-                `${sliceLabel}: batch output exceeds the ${MAX_BATCH_READ_OUTPUT_BYTES}-byte limit (${aggregateOutputBytes + addedBytes} bytes). Narrow line ranges (start_line/end_line/max_lines) or split into smaller batches.`,
-              );
-            }
-            aggregateOutputBytes += addedBytes;
-            blocks.push(block);
+            prepared.push({
+              index,
+              sliceLabel,
+              scope,
+              fileKey,
+              loaded,
+              plan,
+              effectiveForce,
+              runDedupStub,
+            });
           }
 
-          const formatted =
-            effectiveInlineCapBytes === undefined
-              ? blocks.join("\n\n")
-              : formatCappedReadBlocks(blockInputs, effectiveInlineCapBytes);
-          return finalizeReadOutput(formatted, true, pendingRecords);
+          const intraDedupDisabled = new Set<number>();
+          let finalBlockInputs: FormatReadBlockInput[] = [];
+          let finalFormatted = "";
+
+          for (let attempt = 0; attempt <= prepared.length; attempt += 1) {
+            const plannedIntervalsByFile = new Map<
+              string,
+              Array<{
+                readonly index: number;
+                readonly startLine: number;
+                readonly endLine: number;
+              }>
+            >();
+            const intraCoveredBy = new Array<
+              | { readonly byIndex: number; readonly startLine: number; readonly endLine: number }
+              | undefined
+            >(prepared.length);
+
+            for (const entry of prepared) {
+              if (entry.runDedupStub !== undefined || entry.plan.lines.length === 0) continue;
+              if (!entry.effectiveForce && !intraDedupDisabled.has(entry.index)) {
+                const prior = plannedIntervalsByFile.get(entry.fileKey);
+                const covered = prior?.find(
+                  (interval) =>
+                    interval.startLine <= entry.plan.startLine &&
+                    interval.endLine >= entry.plan.endLine,
+                );
+                if (covered !== undefined) {
+                  intraCoveredBy[entry.index] = {
+                    byIndex: covered.index,
+                    startLine: covered.startLine,
+                    endLine: covered.endLine,
+                  };
+                  continue;
+                }
+              }
+              const existing = plannedIntervalsByFile.get(entry.fileKey);
+              const interval = {
+                index: entry.index,
+                startLine: entry.plan.startLine,
+                endLine: entry.plan.endLine,
+              };
+              if (existing === undefined) plannedIntervalsByFile.set(entry.fileKey, [interval]);
+              else existing.push(interval);
+            }
+
+            const lineCounts = prepared.map((entry) =>
+              entry.runDedupStub !== undefined || intraCoveredBy[entry.index] !== undefined
+                ? 0
+                : entry.plan.lines.length,
+            );
+            const allocatedLines = allocateBatchLineBudgets(lineCounts, MAX_BATCH_READ_LINES);
+
+            let needsRetry = false;
+            const resolvedIntraEnd = new Array<number | undefined>(prepared.length);
+            for (const entry of prepared) {
+              const covered = intraCoveredBy[entry.index];
+              if (covered === undefined) continue;
+              const ownerAllocated = allocatedLines[covered.byIndex]!;
+              const ownerAllocatedEnd = covered.startLine + ownerAllocated - 1;
+              if (ownerAllocated === 0 || ownerAllocatedEnd < entry.plan.endLine) {
+                intraDedupDisabled.add(entry.index);
+                needsRetry = true;
+              } else {
+                resolvedIntraEnd[entry.index] = ownerAllocatedEnd;
+              }
+            }
+            if (needsRetry) continue;
+
+            const blockInputs: FormatReadBlockInput[] = prepared.map((entry) => {
+              const covered = intraCoveredBy[entry.index];
+              const dedupStub =
+                entry.runDedupStub ??
+                (covered !== undefined
+                  ? `${entry.scope.relative}: already read earlier in this run at L${covered.startLine}-L${resolvedIntraEnd[entry.index] ?? covered.endLine}; pass force: true to re-read`
+                  : undefined);
+              if (dedupStub !== undefined) {
+                return {
+                  path: entry.scope.relative,
+                  language: languageOf(entry.scope.relative),
+                  sizeBytes: entry.loaded.sizeBytes,
+                  startLine: entry.plan.startLine,
+                  endLine: entry.plan.endLine,
+                  totalLines: entry.loaded.lines.length,
+                  truncated: false,
+                  lines: [],
+                  dedupStub,
+                };
+              }
+              if (entry.plan.lines.length === 0) {
+                return {
+                  path: entry.scope.relative,
+                  language: languageOf(entry.scope.relative),
+                  sizeBytes: entry.loaded.sizeBytes,
+                  startLine: entry.plan.startLine,
+                  endLine: entry.plan.endLine,
+                  totalLines: entry.loaded.lines.length,
+                  truncated: entry.plan.truncated,
+                  ...(entry.plan.symbolHeader === undefined
+                    ? {}
+                    : { symbolHeader: entry.plan.symbolHeader }),
+                  lines: [],
+                };
+              }
+              const allocated = allocatedLines[entry.index]!;
+              if (allocated === 0) {
+                return {
+                  path: entry.scope.relative,
+                  language: languageOf(entry.scope.relative),
+                  sizeBytes: entry.loaded.sizeBytes,
+                  startLine: entry.plan.startLine,
+                  endLine: entry.plan.startLine - 1,
+                  totalLines: entry.loaded.lines.length,
+                  truncated: true,
+                  ...(entry.plan.symbolHeader === undefined
+                    ? {}
+                    : { symbolHeader: entry.plan.symbolHeader, symbolTruncated: true }),
+                  batchLineCap: true,
+                  nextStartLine: entry.plan.startLine,
+                  lines: [],
+                };
+              }
+              if (allocated < entry.plan.lines.length) {
+                const clampedLines = entry.plan.lines.slice(0, allocated);
+                const clampedEndLine = entry.plan.startLine + clampedLines.length - 1;
+                return {
+                  path: entry.scope.relative,
+                  language: languageOf(entry.scope.relative),
+                  sizeBytes: entry.loaded.sizeBytes,
+                  startLine: entry.plan.startLine,
+                  endLine: clampedEndLine,
+                  totalLines: entry.loaded.lines.length,
+                  truncated: true,
+                  ...(entry.plan.symbolHeader === undefined
+                    ? {}
+                    : { symbolHeader: entry.plan.symbolHeader, symbolTruncated: true }),
+                  batchLineCap: true,
+                  nextStartLine: clampedEndLine + 1,
+                  lines: clampedLines,
+                };
+              }
+              return {
+                path: entry.scope.relative,
+                language: languageOf(entry.scope.relative),
+                sizeBytes: entry.loaded.sizeBytes,
+                startLine: entry.plan.startLine,
+                endLine: entry.plan.endLine,
+                totalLines: entry.loaded.lines.length,
+                truncated: entry.plan.truncated,
+                ...(entry.plan.symbolHeader === undefined
+                  ? {}
+                  : { symbolHeader: entry.plan.symbolHeader }),
+                ...(entry.plan.symbolTruncated === true ? { symbolTruncated: true } : {}),
+                ...(entry.plan.nextStartLine === undefined
+                  ? {}
+                  : { nextStartLine: entry.plan.nextStartLine }),
+                lines: entry.plan.lines,
+              };
+            });
+
+            if (effectiveInlineCapBytes !== undefined) {
+              let formatted = formatCappedReadBlocks(blockInputs, effectiveInlineCapBytes);
+              const renderedBlocks = formatted.split("\n\n");
+              let stubEndAdjusted = false;
+              for (const entry of prepared) {
+                const covered = intraCoveredBy[entry.index];
+                if (covered === undefined) continue;
+                const ownerRendered = renderedBlocks[covered.byIndex];
+                const ownerRows = ownerRendered === undefined ? [] : ownerRendered.split("\n");
+                const ownerContentLines =
+                  ownerRows.length > 1 && !ownerRows[0]!.includes("line_truncated")
+                    ? ownerRows.length - 1
+                    : 0;
+                const ownerActualEnd = covered.startLine + ownerContentLines - 1;
+                if (ownerContentLines === 0 || ownerActualEnd < entry.plan.endLine) {
+                  intraDedupDisabled.add(entry.index);
+                  needsRetry = true;
+                } else if (ownerActualEnd !== (resolvedIntraEnd[entry.index] ?? covered.endLine)) {
+                  blockInputs[entry.index] = {
+                    ...blockInputs[entry.index]!,
+                    dedupStub: `${entry.scope.relative}: already read earlier in this run at L${covered.startLine}-L${ownerActualEnd}; pass force: true to re-read`,
+                  };
+                  stubEndAdjusted = true;
+                }
+              }
+              if (needsRetry) continue;
+              if (stubEndAdjusted) {
+                formatted = formatCappedReadBlocks(blockInputs, effectiveInlineCapBytes);
+              }
+              finalBlockInputs = blockInputs;
+              finalFormatted = formatted;
+              break;
+            }
+
+            let aggregateOutputBytes = 0;
+            const blocks: string[] = [];
+            for (let index = 0; index < blockInputs.length; index += 1) {
+              const block = formatReadBlock(blockInputs[index]!);
+              const addedBytes = Buffer.byteLength(block, "utf8") + (blocks.length > 0 ? 2 : 0);
+              if (aggregateOutputBytes + addedBytes > MAX_BATCH_READ_OUTPUT_BYTES) {
+                return yield* invalidRequest(
+                  `${prepared[index]!.sliceLabel}: batch output exceeds the ${MAX_BATCH_READ_OUTPUT_BYTES}-byte limit (${aggregateOutputBytes + addedBytes} bytes). Narrow line ranges (start_line/end_line/max_lines) or split into smaller batches.`,
+                );
+              }
+              aggregateOutputBytes += addedBytes;
+              blocks.push(block);
+            }
+            finalBlockInputs = blockInputs;
+            finalFormatted = blocks.join("\n\n");
+            break;
+          }
+
+          const pendingRecords: PendingReadRecord[] = [];
+          for (let index = 0; index < prepared.length; index += 1) {
+            const entry = prepared[index]!;
+            const blockInput = finalBlockInputs[index]!;
+            if (blockInput.dedupStub === undefined && blockInput.lines.length > 0) {
+              pendingRecords.push({
+                canonicalRoot: entry.scope.root,
+                relPath: entry.scope.relative,
+                displayPath: entry.scope.relative,
+                fileSignature: entry.loaded.fileSignature,
+                blockIndex: index,
+                requestedStartLine: blockInput.startLine,
+                symbolLabel: entry.plan.symbolLabel,
+              });
+            }
+          }
+
+          return finalizeReadOutput(finalFormatted, true, pendingRecords);
         }),
       ),
   ),

@@ -26,7 +26,7 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ReviewVerificationService from "../../../review/ReviewVerificationService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
-import { ACP_INLINE_CAP_BYTES } from "../../acpCallers.ts";
+import { ACP_INLINE_CAP_BYTES, ACP_REGISTRY_INLINE_CAP_BYTES } from "../../acpCallers.ts";
 import { taskPrompt } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -578,7 +578,7 @@ it.effect("ec_verify applies ACP_INLINE_CAP_BYTES for ACP callers and maps error
     expect(Result.isSuccess(acpConfigured)).toBe(true);
     expect(seen).toHaveLength(2);
     expect(seen[0]?.maxBytes).toBe(ACP_INLINE_CAP_BYTES);
-    expect(seen[1]?.maxBytes).toBe(ACP_INLINE_CAP_BYTES);
+    expect(seen[1]?.maxBytes).toBe(ACP_REGISTRY_INLINE_CAP_BYTES);
     expect(Result.isFailure(invalid)).toBe(true);
     if (Result.isFailure(invalid)) {
       expect(invalid.failure).toMatchObject({

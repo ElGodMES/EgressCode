@@ -622,6 +622,10 @@ const requireHere = NodeModule.createRequire(import.meta.url);
 const CI_CHANGES_PATH = NodePath.join(".github", "scripts", "ci-changes.cjs");
 
 const CODE = /\.(?:[cm]?[jt]sx?|astro)$/;
+const TYPECHECK_RELEVANT_FILE =
+  /(?:\.[cm]?[jt]sx?|\.astro|(?:^|\/)(?:tsconfig(?:\.[^/]+)?\.json|package\.json))$/i;
+const DIRECT_TYPECHECK_INERT_DIR =
+  /^(?:docs|\.(?:agents|cursor|vscode|devcontainer|macroscope|repos))(?:\/|$)/;
 const TEST = /\.test\.[cm]?[jt]sx?$/;
 const NODE_TEST = /^\.github\/scripts\//;
 
@@ -773,6 +777,70 @@ const isFile = (absolute: string): boolean => {
   } catch {
     return false;
   }
+};
+
+const isDirectory = (absolute: string): boolean => {
+  try {
+    return NodeFS.statSync(absolute).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+const readWorkspacePackages = (workspaceRoot: string): ReadonlyArray<WorkspacePackageEntry> => {
+  const ci = loadCiChanges(workspaceRoot);
+  if (ci !== undefined) {
+    try {
+      return ci.readWorkspace();
+    } catch {
+      return readWorkspaceFallback(workspaceRoot);
+    }
+  }
+  return readWorkspaceFallback(workspaceRoot);
+};
+
+/**
+ * Resolves only the direct owning workspace package directories for scoped
+ * typecheck (no reverse-dependent fan-out); returns `[]` for inert files.
+ */
+export const resolveDirectTypecheckDirs = (
+  workspaceRoot: string,
+  files: ReadonlyArray<string>,
+): ReadonlyArray<string> => {
+  const normalized = [
+    ...new Set(
+      files.flatMap((file) => {
+        const relative = toWorkspaceRelativePosixPath(workspaceRoot, file);
+        return relative === undefined || relative === "" ? [] : [relative];
+      }),
+    ),
+  ].sort();
+
+  if (normalized.length === 0) return [];
+
+  const packages = readWorkspacePackages(workspaceRoot).map((pkg) => ({
+    ...pkg,
+    dir: normalizePosixPath(toPosix(pkg.dir)),
+  }));
+
+  const dirs = new Set<string>();
+  for (const file of normalized) {
+    const absolute = NodePath.join(workspaceRoot, ...file.split("/"));
+    const directoryTarget = isDirectory(absolute);
+    if (!directoryTarget && !TYPECHECK_RELEVANT_FILE.test(file)) {
+      continue;
+    }
+    const owner = packages
+      .filter((pkg) => pkg.dir !== "" && (file === pkg.dir || file.startsWith(`${pkg.dir}/`)))
+      .sort((left, right) => right.dir.length - left.dir.length)[0];
+    if (owner !== undefined) {
+      dirs.add(owner.dir);
+    } else if (!DIRECT_TYPECHECK_INERT_DIR.test(file)) {
+      dirs.add(".");
+    }
+  }
+
+  return [...dirs].sort();
 };
 
 /**

@@ -123,16 +123,6 @@ function formatDisplayPath(rawPath: string, cwd: string | null): string {
   return rawPath.replaceAll("\\", "/");
 }
 
-const OMITTED_READ_HEADER_RE =
-  /^(.+?)(?: \[[^\s\]]+ ([^\s\]]+) L\d+-L\d+\])? \[omitted: batch output cap reached; re-read with start_line=(\d+)\] \([^)]*\)$/;
-const PAST_EOF_READ_HEADER_RE =
-  /^(.+?)(?: \[[^\s\]]+ ([^\s\]]+) L\d+-L\d+\])? \[past_eof\] \([^)]*\)$/;
-const RANGE_READ_HEADER_RE =
-  /^(.+?)(?: \[[^\s\]]+ ([^\s\]]+) L\d+-L\d+\])? L(\d+)-(\d+)\/(\d+) \(([^)]*)\)$/;
-const NEXT_START_LINE_META_RE = /\bnext_start_line=(\d+)\b/;
-const DEDUP_STUB_HEADER_RE =
-  /^(.+?): already read earlier in this run at L(\d+)-L(\d+); pass force: true to re-read$/;
-
 function formatChipSuffix(slice: {
   readonly startLine?: number | undefined;
   readonly endLine?: number | undefined;
@@ -140,11 +130,8 @@ function formatChipSuffix(slice: {
   readonly symbol?: string | undefined;
 }): string {
   if (slice.symbol !== undefined) return `#${slice.symbol}`;
-  if (
-    slice.startLine !== undefined &&
-    slice.endLine !== undefined &&
-    slice.endLine >= slice.startLine
-  ) {
+  if (slice.startLine !== undefined && slice.endLine !== undefined) {
+    if (slice.endLine < slice.startLine) return `:${slice.startLine}`;
     return `:${slice.startLine}-${slice.endLine}`;
   }
   if (slice.startLine !== undefined && slice.maxLines !== undefined) {
@@ -166,37 +153,42 @@ function buildParsedSlice(input: {
   readonly symbol?: string | undefined;
   readonly contextLines?: number | undefined;
 }): ParsedEcWsReadSlice {
-  const { index, rawPath, cwd, startLine, maxLines, symbol, contextLines } = input;
-  const endLine =
-    input.endLine !== undefined && (startLine === undefined || input.endLine >= startLine)
+  const normalizedEndLine =
+    input.endLine !== undefined &&
+    (input.startLine === undefined || input.endLine >= input.startLine)
       ? input.endLine
       : undefined;
-  const displayPath = formatDisplayPath(rawPath, cwd);
-  const chipSuffix = formatChipSuffix({ startLine, endLine, maxLines, symbol });
+  const displayPath = formatDisplayPath(input.rawPath, input.cwd);
+  const chipSuffix = formatChipSuffix({
+    startLine: input.startLine,
+    endLine: normalizedEndLine,
+    maxLines: input.maxLines,
+    symbol: input.symbol,
+  });
   const chipLabel = `${displayPath}${chipSuffix}`;
   const key = JSON.stringify([
-    index,
-    cwd,
-    rawPath,
-    startLine ?? null,
-    endLine ?? null,
-    maxLines ?? null,
-    symbol ?? null,
-    contextLines ?? null,
+    input.index,
+    input.cwd,
+    input.rawPath,
+    input.startLine ?? null,
+    normalizedEndLine ?? null,
+    input.maxLines ?? null,
+    input.symbol ?? null,
+    input.contextLines ?? null,
   ]);
 
   return {
     key,
-    rawPath,
+    rawPath: input.rawPath,
     displayPath,
     chipLabel,
     chipSuffix,
-    cwd,
-    ...(startLine !== undefined ? { startLine } : {}),
-    ...(endLine !== undefined ? { endLine } : {}),
-    ...(maxLines !== undefined ? { maxLines } : {}),
-    ...(symbol !== undefined ? { symbol } : {}),
-    ...(contextLines !== undefined ? { contextLines } : {}),
+    cwd: input.cwd,
+    ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
+    ...(normalizedEndLine !== undefined ? { endLine: normalizedEndLine } : {}),
+    ...(input.maxLines !== undefined ? { maxLines: input.maxLines } : {}),
+    ...(input.symbol !== undefined ? { symbol: input.symbol } : {}),
+    ...(input.contextLines !== undefined ? { contextLines: input.contextLines } : {}),
   };
 }
 
@@ -238,21 +230,32 @@ function parseSliceRecord(
   });
 }
 
-function extractOutputText(value: unknown): string | undefined {
+const DEFERRED_OMITTED_HEADER_PATTERN =
+  /^(.+?)(?: \[(\S+) (.+?) L\d+-L\d+\])? \[omitted: batch output cap reached; re-read with start_line=(\d+)\](?: \(.*\))?$/;
+const STANDARD_READ_HEADER_PATTERN =
+  /^(.+?)(?: \[(\S+) (.+?) L\d+-L\d+\])? L(\d+)-(\d+)\/(\d+) \(.*\)$/;
+const PAST_EOF_HEADER_PATTERN =
+  /^(.+?)(?: \[(\S+) (.+?) L\d+-L\d+\])? \[past_eof(?::[^\]]*)?\](?: \(.*\))?$/;
+const DEDUP_COLON_STUB_PATTERN = /^(.+?): already read earlier in this run at L(\d+)-L?(\d+)\b.*$/;
+const DEDUP_BRACKET_STUB_PATTERN =
+  /^(.+?) L(\d+)-L?(\d+) \[already read earlier in this run[^\]]*\]$/;
+
+function extractTextFromOutput(value: unknown): string | undefined {
   if (typeof value === "string") {
     return value.trim().length > 0 ? value : undefined;
   }
-  if (!isPlainRecord(value) || isSummarizedValue(value)) return undefined;
-  for (const candidate of [value.text, value.output, value.result]) {
+  if (!isPlainRecord(value)) return undefined;
+  for (const key of ["text", "result", "output", "content"] as const) {
+    const candidate = value[key];
     if (typeof candidate === "string" && candidate.trim().length > 0) {
       return candidate;
     }
   }
   if (Array.isArray(value.content)) {
     const parts: string[] = [];
-    for (const item of value.content) {
-      if (isPlainRecord(item) && typeof item.text === "string" && item.text.trim().length > 0) {
-        parts.push(item.text);
+    for (const part of value.content) {
+      if (isPlainRecord(part) && typeof part.text === "string" && part.text.trim().length > 0) {
+        parts.push(part.text);
       }
     }
     if (parts.length > 0) return parts.join("\n\n");
@@ -260,65 +263,52 @@ function extractOutputText(value: unknown): string | undefined {
   return undefined;
 }
 
-function parseReadOutputHeader(
-  rawHeaderLine: string,
+function parseOutputHeaderLine(
+  headerLine: string,
   index: number,
-  fallbackWorkspaceRoot: string | undefined,
+  cwd: string | null,
 ): ParsedEcWsReadSlice | null {
-  const headerLine = rawHeaderLine.endsWith("\r") ? rawHeaderLine.slice(0, -1) : rawHeaderLine;
-  if (headerLine.trim().length === 0) return null;
-  const cwd = fallbackWorkspaceRoot ?? null;
+  const line = headerLine.trim();
+  if (line.length === 0 || /^\d+\| /.test(line)) return null;
 
-  const omittedMatch = OMITTED_READ_HEADER_RE.exec(headerLine);
+  const omittedMatch = DEFERRED_OMITTED_HEADER_PATTERN.exec(line);
   if (omittedMatch !== null) {
     const rawPath = readTrimmedString(omittedMatch[1]);
     if (!rawPath) return null;
-    const symbol = readTrimmedString(omittedMatch[2]);
-    const startLine = readPositiveInt(Number(omittedMatch[3]));
+    const symbol = readTrimmedString(omittedMatch[3]);
+    const startLine = readPositiveInt(Number(omittedMatch[4]));
     return buildParsedSlice({ index, rawPath, cwd, startLine, symbol });
   }
 
-  const pastEofMatch = PAST_EOF_READ_HEADER_RE.exec(headerLine);
-  if (pastEofMatch !== null) {
-    const rawPath = readTrimmedString(pastEofMatch[1]);
+  const standardMatch = STANDARD_READ_HEADER_PATTERN.exec(line);
+  if (standardMatch !== null) {
+    const rawPath = readTrimmedString(standardMatch[1]);
     if (!rawPath) return null;
-    const symbol = readTrimmedString(pastEofMatch[2]);
+    const symbol = readTrimmedString(standardMatch[3]);
+    const start = Number(standardMatch[4]);
+    const end = Number(standardMatch[5]);
+    const total = Number(standardMatch[6]);
+    if (total === 0) {
+      return buildParsedSlice({ index, rawPath, cwd, symbol });
+    }
+    if (Number.isSafeInteger(start) && start >= 1 && Number.isSafeInteger(end) && end >= start) {
+      return buildParsedSlice({ index, rawPath, cwd, startLine: start, endLine: end, symbol });
+    }
+    if (Number.isSafeInteger(start) && start >= 1 && start <= total) {
+      return buildParsedSlice({ index, rawPath, cwd, startLine: start, symbol });
+    }
     return buildParsedSlice({ index, rawPath, cwd, symbol });
   }
 
-  const rangeMatch = RANGE_READ_HEADER_RE.exec(headerLine);
-  if (rangeMatch !== null) {
-    const rawPath = readTrimmedString(rangeMatch[1]);
+  const pastEofMatch = PAST_EOF_HEADER_PATTERN.exec(line);
+  if (pastEofMatch !== null) {
+    const rawPath = readTrimmedString(pastEofMatch[1]);
     if (!rawPath) return null;
-    const symbol = readTrimmedString(rangeMatch[2]);
-    const parsedStart = Number(rangeMatch[3]);
-    const parsedEnd = Number(rangeMatch[4]);
-    const totalLines = Number(rangeMatch[5]);
-    const meta = rangeMatch[6] ?? "";
-    if (totalLines === 0) {
-      return buildParsedSlice({ index, rawPath, cwd, symbol });
-    }
-    if (parsedEnd >= parsedStart && parsedEnd > 0) {
-      return buildParsedSlice({
-        index,
-        rawPath,
-        cwd,
-        startLine: readPositiveInt(parsedStart),
-        endLine: readPositiveInt(parsedEnd),
-        symbol,
-      });
-    }
-    const nextStartMatch = NEXT_START_LINE_META_RE.exec(meta);
-    const resumeLine =
-      nextStartMatch !== null
-        ? readPositiveInt(Number(nextStartMatch[1]))
-        : parsedStart <= totalLines
-          ? readPositiveInt(parsedStart)
-          : undefined;
-    return buildParsedSlice({ index, rawPath, cwd, startLine: resumeLine, symbol });
+    const symbol = readTrimmedString(pastEofMatch[3]);
+    return buildParsedSlice({ index, rawPath, cwd, symbol });
   }
 
-  const dedupMatch = DEDUP_STUB_HEADER_RE.exec(headerLine);
+  const dedupMatch = DEDUP_COLON_STUB_PATTERN.exec(line) ?? DEDUP_BRACKET_STUB_PATTERN.exec(line);
   if (dedupMatch !== null) {
     const rawPath = readTrimmedString(dedupMatch[1]);
     if (!rawPath) return null;
@@ -331,15 +321,16 @@ function parseReadOutputHeader(
 }
 
 function parseSlicesFromOutputText(
-  outputText: string,
+  text: string,
   options?: ParseEcWsReadSlicesOptions,
 ): ReadonlyArray<ParsedEcWsReadSlice> | null {
-  const fallbackWorkspaceRoot = readTrimmedString(options?.workspaceRoot);
+  const cwd = readTrimmedString(options?.workspaceRoot) ?? null;
+  const blocks = text.split(/\r?\n\r?\n/);
   const slices: Array<ParsedEcWsReadSlice> = [];
-  for (const block of outputText.split(/\r?\n\r?\n/)) {
-    const newlineIndex = block.indexOf("\n");
-    const firstLine = newlineIndex >= 0 ? block.slice(0, newlineIndex) : block;
-    const parsed = parseReadOutputHeader(firstLine, slices.length, fallbackWorkspaceRoot);
+  for (const block of blocks) {
+    const firstLine = block.split(/\r?\n/, 1)[0];
+    if (firstLine === undefined) continue;
+    const parsed = parseOutputHeaderLine(firstLine, slices.length, cwd);
     if (parsed !== null) slices.push(parsed);
   }
   return slices.length > 0 ? slices : null;
@@ -378,6 +369,20 @@ export function parseEcWsReadSlicesFromToolCall(
   const parsedArgs = asArgsRecord(input.args);
   if (isSummarizedValue(parsedArgs)) return null;
 
+  const parseFallbackOutput = (
+    detailWasJson: boolean,
+  ): ReadonlyArray<ParsedEcWsReadSlice> | null => {
+    const outputText = extractTextFromOutput(input.output);
+    if (outputText !== undefined) {
+      const fromOutput = parseSlicesFromOutputText(outputText, options);
+      if (fromOutput !== null) return fromOutput;
+    }
+    if (!detailWasJson && typeof input.detail === "string") {
+      return parseSlicesFromOutputText(input.detail, options);
+    }
+    return null;
+  };
+
   const title = input.title ?? input.label;
   const wrapper =
     unwrapMcpWrapperToolCall({ toolName: input.toolName, title, args: parsedArgs }) ??
@@ -390,22 +395,18 @@ export function parseEcWsReadSlicesFromToolCall(
       return null;
     }
     if (isSummarizedValue(wrapper.argumentsRecord)) return null;
-    const fromArgs = parseSlicesFromArgsRecord(wrapper.argumentsRecord, options);
-    if (fromArgs !== null) return fromArgs;
-    const outputText = extractOutputText(input.output);
-    return outputText !== undefined ? parseSlicesFromOutputText(outputText, options) : null;
+    return parseSlicesFromArgsRecord(wrapper.argumentsRecord, options) ?? parseFallbackOutput(true);
   }
 
   if (!isEcWsReadToolIdentity(input)) return null;
-  const argsRecord =
-    parsedArgs ?? (typeof input.detail === "string" ? parseJsonRecord(input.detail) : undefined);
+  const detailJson = typeof input.detail === "string" ? parseJsonRecord(input.detail) : undefined;
+  const argsRecord = parsedArgs ?? detailJson;
   if (argsRecord) {
-    return parseSlicesFromArgsRecord(argsRecord, options);
+    if (isSummarizedValue(argsRecord)) return null;
+    const fromArgs = parseSlicesFromArgsRecord(argsRecord, options);
+    if (fromArgs !== null) return fromArgs;
   }
-  const outputText =
-    extractOutputText(input.output) ??
-    (typeof input.detail === "string" && input.detail.trim().length > 0 ? input.detail : undefined);
-  return outputText !== undefined ? parseSlicesFromOutputText(outputText, options) : null;
+  return parseFallbackOutput(detailJson !== undefined);
 }
 
 export function parseEcWsReadSlicesFromWorkEntry(
@@ -417,7 +418,11 @@ export function parseEcWsReadSlicesFromWorkEntry(
 ): ReadonlyArray<ParsedEcWsReadSlice> | null {
   const item = entry.structuredPayload;
   const data = isPlainRecord(entry.toolData) ? entry.toolData : undefined;
-  const output = item?.type === "dynamic_tool" ? item.output : (data?.output ?? data?.result);
+  const output =
+    item?.type === "dynamic_tool"
+      ? item.output
+      : (data?.output ?? data?.result ?? data?.rawOutput ?? data?.content);
+
   const wrapper = workEntryMcpWrapper(entry);
   if (wrapper) {
     if (
@@ -429,7 +434,7 @@ export function parseEcWsReadSlicesFromWorkEntry(
     if (isSummarizedValue(wrapper.argumentsRecord)) return null;
     const fromArgs = parseSlicesFromArgsRecord(wrapper.argumentsRecord, options);
     if (fromArgs !== null) return fromArgs;
-    const outputText = extractOutputText(output);
+    const outputText = extractTextFromOutput(output);
     return outputText !== undefined ? parseSlicesFromOutputText(outputText, options) : null;
   }
 

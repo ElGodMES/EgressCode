@@ -869,10 +869,10 @@ it("exposes compact telemetry fields on delegate_task, task_status, and ec_threa
     const fields = Object.keys(tool.successSchema.fields);
     expect(fields).toEqual(expect.arrayContaining(["durationMs", "activeDurationMs", "usage"]));
   }
-  const threadReadFields = Object.keys(
-    OrchestratorToolkit.tools.ec_thread_read.successSchema.fields,
+  const threadDetailFields = Object.keys(
+    OrchestratorToolkit.tools.ec_thread_read.successSchema.fields.thread.fields,
   );
-  expect(threadReadFields).toEqual(
+  expect(threadDetailFields).toEqual(
     expect.arrayContaining(["durationMs", "activeDurationMs", "usage"]),
   );
 });

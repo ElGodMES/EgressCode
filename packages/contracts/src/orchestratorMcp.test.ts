@@ -6,12 +6,16 @@ import {
   ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
   OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpDelegateTaskResult,
+  OrchestratorMcpThreadDetail,
+  OrchestratorMcpThreadRun,
   OrchestratorMcpThreadWaitResult,
 } from "./index.ts";
 
 const decodeDelegateTaskInput = Schema.decodeSync(OrchestratorMcpDelegateTaskInput);
 const decodeUnknownDelegateTaskInput = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskInput);
 const decodeDelegateTaskResult = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
+const decodeThreadDetail = Schema.decodeUnknownSync(OrchestratorMcpThreadDetail);
+const decodeThreadRun = Schema.decodeUnknownSync(OrchestratorMcpThreadRun);
 const decodeThreadWaitResult = Schema.decodeUnknownSync(OrchestratorMcpThreadWaitResult);
 
 describe("orchestrator MCP contracts", () => {
@@ -193,5 +197,128 @@ describe("orchestrator MCP contracts", () => {
         next,
       }).next,
     ).toBe(next);
+  });
+
+  it("decodes optional nullable telemetry fields on delegate task results, thread details, and runs", () => {
+    const usage = {
+      inputTokens: 1200,
+      cachedInputTokens: 300,
+      outputTokens: 450,
+      reasoningTokens: 80,
+    };
+    const baseTaskResult = {
+      taskId: "node-task-telemetry",
+      childThreadId: "thread-child-telemetry",
+      childRunId: "run-child-telemetry",
+      childNodeId: "node-task-telemetry",
+      status: "completed",
+      workState: "result_available",
+      hasPendingChildRuns: false,
+      providerInstanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+      summary: "Done.",
+      resultContextTransferId: null,
+      latestTerminalRunId: "run-child-telemetry",
+      latestTerminalStatus: "completed",
+      latestTerminalSummary: null,
+      latestTerminalResultContextTransferId: null,
+      hasPendingQuestion: false,
+      pendingApproval: null,
+      waitTimedOut: false,
+    };
+    const decodedTask = decodeDelegateTaskResult({
+      ...baseTaskResult,
+      durationMs: 4200,
+      activeDurationMs: 3100,
+      usage,
+    });
+    expect(decodedTask.durationMs).toBe(4200);
+    expect(decodedTask.activeDurationMs).toBe(3100);
+    expect(decodedTask.usage).toEqual(usage);
+
+    const decodedTaskNulls = decodeDelegateTaskResult({
+      ...baseTaskResult,
+      durationMs: null,
+      activeDurationMs: null,
+      usage: null,
+    });
+    expect(decodedTaskNulls.durationMs).toBeNull();
+    expect(decodedTaskNulls.activeDurationMs).toBeNull();
+    expect(decodedTaskNulls.usage).toBeNull();
+
+    const decodedTaskLegacy = decodeDelegateTaskResult(baseTaskResult);
+    expect(decodedTaskLegacy.durationMs).toBeUndefined();
+    expect(decodedTaskLegacy.activeDurationMs).toBeUndefined();
+    expect(decodedTaskLegacy.usage).toBeUndefined();
+
+    expect(() => decodeDelegateTaskResult({ ...baseTaskResult, durationMs: -1 })).toThrow();
+    expect(() =>
+      decodeDelegateTaskResult({
+        ...baseTaskResult,
+        usage: { ...usage, reasoningTokens: -5 },
+      }),
+    ).toThrow();
+
+    const baseThreadDetail = {
+      threadId: "thread-telemetry-1",
+      projectId: "project-1",
+      title: "Telemetry Thread",
+      createdBy: "user",
+      creationSource: "web",
+      status: "completed",
+      latestRunId: "run-1",
+      activeRunId: null,
+      providerInstanceId: "codex",
+      model: "gpt-5.4",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      linkedPullRequest: null,
+      titleRegeneration: null,
+      branch: null,
+      worktreePath: null,
+      parentThreadId: null,
+      relationshipToParent: null,
+      runCount: 1,
+      itemCount: 2,
+      pendingRequestCount: 0,
+      archived: false,
+      settled: false,
+      settledAt: null,
+      snoozed: false,
+      snoozedUntil: null,
+      createdAt: "2026-11-23T00:00:00.000Z",
+      updatedAt: "2026-11-23T00:00:05.000Z",
+    };
+    const decodedDetail = decodeThreadDetail({
+      ...baseThreadDetail,
+      durationMs: 5000,
+      activeDurationMs: 4000,
+      usage,
+    });
+    expect(decodedDetail.durationMs).toBe(5000);
+    expect(decodedDetail.activeDurationMs).toBe(4000);
+    expect(decodedDetail.usage).toEqual(usage);
+    expect(decodeThreadDetail(baseThreadDetail).usage).toBeUndefined();
+
+    const baseRun = {
+      runId: "run-1",
+      ordinal: 1,
+      status: "completed",
+      providerInstanceId: "codex",
+      model: "gpt-5.4",
+      requestedAt: "2026-11-23T00:00:00.000Z",
+      startedAt: "2026-11-23T00:00:01.000Z",
+      completedAt: "2026-11-23T00:00:05.000Z",
+    };
+    const decodedRun = decodeThreadRun({
+      ...baseRun,
+      durationMs: 4000,
+      activeDurationMs: 3200,
+      usage,
+    });
+    expect(decodedRun.durationMs).toBe(4000);
+    expect(decodedRun.activeDurationMs).toBe(3200);
+    expect(decodedRun.usage).toEqual(usage);
+    expect(decodeThreadRun(baseRun).durationMs).toBeUndefined();
   });
 });

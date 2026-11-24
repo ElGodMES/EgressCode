@@ -41,10 +41,6 @@ import { McpSchema, McpServer } from "effect/ai";
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
-import * as ThreadMetadataMcpService from "../mcp/ThreadMetadataMcpService.ts";
-import * as OrchestratorHandlers from "../mcp/toolkits/orchestrator/handlers.ts";
-import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import { taskPrompt } from "../mcp/delegatedTaskModes.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -115,20 +111,6 @@ interface BoxThread {
   readonly restart: Ref.Ref<{ readonly of: RunId; readonly reply: string } | null>;
   /** The model the provider there reported running the task's run. */
   readonly executedModel: Ref.Ref<string | null>;
-  /** Optional timestamps for the task's run on the box. */
-  readonly runTiming: Ref.Ref<{
-    readonly startedAt: DateTime.Utc | null;
-    readonly completedAt: DateTime.Utc | null;
-  } | null>;
-  /** Optional token usage for the task's provider turn on the box. */
-  readonly turnUsage: Ref.Ref<{
-    readonly inputTokens: number;
-    readonly cachedInputTokens: number;
-    readonly outputTokens: number;
-    readonly reasoningTokens: number;
-  } | null>;
-  /** Simulates an older linked environment that omits optional telemetry fields on ec_thread_read. */
-  readonly stripTelemetry: Ref.Ref<boolean>;
   /** The run each wait asked for, in order. */
   readonly waitedFor: Ref.Ref<ReadonlyArray<RunId | undefined>>;
   /** The thread's run ends with a task of its own still running, whose result wakes it again. */
@@ -179,17 +161,6 @@ const makeBoxThread = Effect.gen(function* () {
     queuedReply: yield* Ref.make<string | null>(null),
     restart: yield* Ref.make<{ readonly of: RunId; readonly reply: string } | null>(null),
     executedModel: yield* Ref.make<string | null>(null),
-    runTiming: yield* Ref.make<{
-      readonly startedAt: DateTime.Utc | null;
-      readonly completedAt: DateTime.Utc | null;
-    } | null>(null),
-    turnUsage: yield* Ref.make<{
-      readonly inputTokens: number;
-      readonly cachedInputTokens: number;
-      readonly outputTokens: number;
-      readonly reasoningTokens: number;
-    } | null>(null),
-    stripTelemetry: yield* Ref.make(false),
     waitedFor: yield* Ref.make<ReadonlyArray<RunId | undefined>>([]),
     nested: yield* Ref.make(false),
     nestedWaiting: yield* Deferred.make<void>(),
@@ -267,13 +238,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
         ...(linkOrigin === null ? {} : { linkOrigin }),
       };
     });
-  const runOf = (
-    status: OrchestrationV2Run["status"],
-    timing: {
-      readonly startedAt: DateTime.Utc | null;
-      readonly completedAt: DateTime.Utc | null;
-    } | null = null,
-  ) =>
+  const runOf = (status: OrchestrationV2Run["status"]) =>
     ({
       id: runId,
       threadId: ThreadId.make("thread:box"),
@@ -282,8 +247,8 @@ const boxToolkitLayer = (thread: BoxThread) => {
       modelSelection,
       activeAttemptId: "attempt:box",
       requestedAt: DateTime.makeUnsafe(0),
-      startedAt: timing === null ? DateTime.makeUnsafe(0) : timing.startedAt,
-      completedAt: timing === null ? null : timing.completedAt,
+      startedAt: DateTime.makeUnsafe(0),
+      completedAt: null,
     }) as unknown as OrchestrationV2Run;
   const projectionOf = (threadId: ThreadId) =>
     Effect.gen(function* () {
@@ -291,33 +256,14 @@ const boxToolkitLayer = (thread: BoxThread) => {
       const status = yield* Ref.get(thread.status);
       const runless = yield* Ref.get(thread.runless);
       const model = yield* Ref.get(thread.executedModel);
-      const timing = yield* Ref.get(thread.runTiming);
-      const usage = yield* Ref.get(thread.turnUsage);
       return shell === null
         ? (null as never)
         : {
             ...idleThreadProjection(shell),
-            runs: runless ? [] : [runOf(status, timing)],
-            providerTurns: (model === null && usage === null
+            runs: runless ? [] : [runOf(status)],
+            providerTurns: (model === null
               ? []
-              : [
-                  {
-                    id: "pt:box:1",
-                    runAttemptId: "attempt:box",
-                    ordinal: 1,
-                    ...(model === null ? {} : { model }),
-                    ...(usage === null
-                      ? {}
-                      : {
-                          turnTokenUsage: {
-                            usageScope: "main_agent",
-                            usageStatus: "complete",
-                            hasSubagents: false,
-                            ...usage,
-                          },
-                        }),
-                  },
-                ]) as never,
+              : [{ runAttemptId: "attempt:box", ordinal: 1, model }]) as never,
           };
     });
   // One record per command id, as its receipt replays a repeat.
@@ -599,32 +545,10 @@ const boxToolkitLayer = (thread: BoxThread) => {
         ),
       ),
   });
-  const layerBoxOrchestratorService = Layer.effect(
-    OrchestratorMcpService.OrchestratorMcpService,
-    Effect.gen(function* () {
-      const base = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return {
-        ...base,
-        readThread: (scope, input) =>
-          Effect.gen(function* () {
-            const result = yield* base.readThread(scope, input);
-            if (!(yield* Ref.get(thread.stripTelemetry))) return result;
-            const { durationMs: _d, activeDurationMs: _a, usage: _u, ...rest } = result;
-            return {
-              ...rest,
-              recentRuns: result.recentRuns.map(
-                ({ durationMs: _rd, usage: _ru, ...runRest }) => runRest,
-              ),
-            };
-          }),
-      };
-    }),
-  ).pipe(Layer.provide(OrchestratorMcpService.layer));
-  const layerBoxOrchestratorToolkit = McpHttpServer.toolkitRegistration(
-    OrchestratorToolkit,
-    OrchestratorHandlers.layer,
-  ).pipe(Layer.provide(layerBoxOrchestratorService), Layer.provide(ThreadMetadataMcpService.layer));
-  return Layer.merge(layerBoxOrchestratorToolkit, McpHttpServer.layerProjectRegistration).pipe(
+  return Layer.merge(
+    McpHttpServer.layerOrchestratorToolkit,
+    McpHttpServer.layerProjectRegistration,
+  ).pipe(
     Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
     Layer.provide(NodeCrypto.layer),
     Layer.provide(layerBoxThreads),
@@ -795,7 +719,9 @@ const makeLaptop = (
       Layer.provide(NodeCrypto.layer),
       Layer.provideMerge(layerThreads),
       Layer.provide(
-        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+        }),
       ),
       Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
@@ -2609,109 +2535,4 @@ it.effect("a local task runs in this thread's project", () =>
       expect(JSON.stringify(result.content)).toContain("invalid_request");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
-it.effect("forwards remote durationMs, activeDurationMs, and usage on task_status", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const start = DateTime.makeUnsafe("2026-08-04T12:00:00.000Z");
-      const end = DateTime.makeUnsafe("2026-08-04T12:00:09.000Z");
-      yield* Ref.set(thread.runTiming, { startedAt: start, completedAt: null });
-      yield* Ref.set(thread.turnUsage, {
-        inputTokens: 800,
-        cachedInputTokens: 200,
-        outputTokens: 160,
-        reasoningTokens: 40,
-      });
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
-
-      const delegated = yield* delegateToBox(a);
-
-      // Running remote task exposes remote usage and non-null durationMs.
-      const running = yield* a.call("task_status", { taskId: delegated.taskId });
-      expect(running.structuredContent).toMatchObject({
-        status: "running",
-        usage: {
-          inputTokens: 800,
-          cachedInputTokens: 200,
-          outputTokens: 160,
-          reasoningTokens: 40,
-        },
-      });
-
-      // Completed remote task forwards final durationMs, activeDurationMs, and usage.
-      yield* Ref.set(thread.runTiming, { startedAt: start, completedAt: end });
-      yield* Ref.set(thread.turnUsage, {
-        inputTokens: 1_500,
-        cachedInputTokens: 500,
-        outputTokens: 320,
-        reasoningTokens: 80,
-      });
-      yield* Ref.set(thread.reply, "All remote checks green.");
-      yield* Ref.set(thread.status, "completed");
-      yield* Deferred.succeed(thread.finished, undefined);
-      const task = yield* taskResult(a, delegated.taskId);
-      expect(task?.status).toBe("completed");
-
-      const completed = yield* a.call("task_status", { taskId: delegated.taskId });
-      expect(completed.structuredContent).toMatchObject({
-        status: "completed",
-        durationMs: 9_000,
-        activeDurationMs: 9_000,
-        usage: {
-          inputTokens: 1_500,
-          cachedInputTokens: 500,
-          outputTokens: 320,
-          reasoningTokens: 80,
-        },
-      });
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
-it.effect(
-  "defaults remote telemetry cleanly when a legacy peer omits optional telemetry fields",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const thread = yield* makeBoxThread;
-        const start = DateTime.makeUnsafe("2026-08-04T12:00:00.000Z");
-        const end = DateTime.makeUnsafe("2026-08-04T12:00:07.000Z");
-        yield* Ref.set(thread.stripTelemetry, true);
-        yield* Ref.set(thread.runTiming, { startedAt: start, completedAt: end });
-        const b = yield* serveBox(thread);
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* linkTo(a.links, b, "full-access");
-        yield* seedParent(a);
-
-        const delegated = yield* delegateToBox(a);
-        yield* Ref.set(thread.reply, "Legacy box completed cleanly.");
-        yield* Ref.set(thread.status, "completed");
-        yield* Deferred.succeed(thread.finished, undefined);
-        const task = yield* taskResult(a, delegated.taskId);
-        expect(task?.status).toBe("completed");
-
-        const completed = yield* a.call("task_status", { taskId: delegated.taskId });
-        expect(completed.isError).toBe(false);
-        expect(completed.structuredContent).toMatchObject({
-          status: "completed",
-          summary: "Legacy box completed cleanly.",
-          durationMs: 7_000,
-          activeDurationMs: null,
-          usage: null,
-        });
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

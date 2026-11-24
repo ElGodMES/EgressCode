@@ -15,6 +15,7 @@ import {
 } from "@egresscode/contracts";
 import { pendingBackgroundTurnItems } from "@egresscode/shared/orchestrationV2PendingBackgroundWork";
 import { resolveSelfInvocation, selfInvocationArgs } from "@egresscode/shared/nodeRuntime";
+import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as DateTime from "effect/DateTime";
@@ -3765,7 +3766,14 @@ describe("AcpRegistryAdapterV2", () => {
           throw new Error("Missing live Devin provider_turn.updated");
         }
         assert.equal(liveRunning.providerTurn.status, "running");
-        assert.isUndefined(liveRunning.providerTurn.turnTokenUsage);
+        assert.deepEqual(liveRunning.providerTurn.turnTokenUsage, {
+          usageScope: "main_agent",
+          usageStatus: "partial",
+          hasSubagents: false,
+          inputTokens: 1_200,
+          outputTokens: 80,
+          cachedInputTokens: 900,
+        });
         const { updatedAt: _midUpdatedAt, ...midLiveUsage } = liveRunning.providerTurn.tokenUsage!;
         assert.deepEqual(midLiveUsage, {
           usedTokens: 1_280,
@@ -3806,17 +3814,17 @@ describe("AcpRegistryAdapterV2", () => {
         assert.deepEqual(finalLiveUsage, {
           usedTokens: 2_710,
           maxTokens: 200_000,
-          inputTokens: 2_500,
-          cachedInputTokens: 1_800,
-          outputTokens: 210,
+          inputTokens: 3_700,
+          cachedInputTokens: 2_700,
+          outputTokens: 290,
         });
         assert.deepEqual(completedTurn.providerTurn.turnTokenUsage, {
           usageScope: "main_agent",
           usageStatus: "complete",
           hasSubagents: true,
-          inputTokens: 2_500,
-          outputTokens: 210,
-          cachedInputTokens: 1_800,
+          inputTokens: 3_700,
+          outputTokens: 290,
+          cachedInputTokens: 2_700,
         });
 
         yield* session.runtime.startTurn(session.turnInput(2));
@@ -3930,5 +3938,945 @@ describe("AcpRegistryAdapterV2", () => {
           [[USAGE_LIMIT_INSTANCE_SCOPE, terminal.failure?.resetAt]],
         );
       }).pipe(Effect.provide(Layer.merge(layerTest, AcpRegistryRuntimeCoordinator.layer))),
+  );
+
+  it.live(
+    "applies Devin model and model-scoped thought_level when config_option_update arrives after session/new",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const replayDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "ec-devin-late-new-",
+        });
+        const statusPath = path.join(replayDir, "status.json");
+        const sessionId = "devin-late-new-session";
+        const devinModeOption = (currentValue: string) => ({
+          id: "mode",
+          name: "Mode",
+          category: "mode",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "code", name: "Code" },
+            { value: "smart", name: "Smart" },
+          ],
+        });
+        const devinModelOption = (currentValue: string) => ({
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "swe-2-high", name: "SWE 2 High" },
+            { value: "claude-fable-5-2-medium", name: "Claude Fable 5.2 Medium" },
+          ],
+        });
+        const devinThoughtOption = (currentValue: string, values: ReadonlyArray<string>) => ({
+          id: "thought_level",
+          name: "Thought Level",
+          category: "thought_level",
+          type: "select",
+          currentValue,
+          options: values.map((value) => ({ value, name: value })),
+        });
+        const transcript = yield* decodeAcpReplayTranscript(
+          {
+            provider: ACP_REGISTRY_PROVIDER,
+            protocol: "acp.ndjson-jsonrpc",
+            version: "1",
+            scenario: "devin-late-new-config",
+            entries: [
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "initialize", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "initialize",
+                  result: {
+                    protocolVersion: 1,
+                    agentInfo: { name: "Devin", version: "1.0.0" },
+                    agentCapabilities: { loadSession: true },
+                    authMethods: [],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/new", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/new",
+                  result: {
+                    sessionId,
+                    modes: {
+                      currentModeId: "code",
+                      availableModes: [
+                        { id: "code", name: "Code" },
+                        { id: "smart", name: "Smart" },
+                      ],
+                    },
+                  },
+                },
+              },
+              claudeFrames.update(sessionId, {
+                sessionUpdate: "config_option_update",
+                configOptions: [
+                  devinModeOption("code"),
+                  devinModelOption("swe-2-high"),
+                  devinThoughtOption("low", ["low", "medium"]),
+                ],
+              }),
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId,
+                    configId: "model",
+                    value: "claude-fable-5-2-medium",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("code"),
+                      devinModelOption("claude-fable-5-2-medium"),
+                      devinThoughtOption("medium", ["low", "medium", "high"]),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId,
+                    configId: "mode",
+                    value: "smart",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("smart"),
+                      devinModelOption("claude-fable-5-2-medium"),
+                      devinThoughtOption("medium", ["low", "medium", "high"]),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId,
+                    configId: "thought_level",
+                    value: "high",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("smart"),
+                      devinModelOption("claude-fable-5-2-medium"),
+                      devinThoughtOption("high", ["low", "medium", "high"]),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/prompt", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/prompt",
+                  result: { stopReason: "end_turn" },
+                },
+              },
+            ] as never,
+          },
+          ACP_REGISTRY_PROVIDER,
+        );
+        const instanceId = ProviderInstanceId.make("acpRegistry_devin");
+        const adapter = yield* makeAcpRegistryAdapterV2({
+          selfInvocation: yield* resolveSelfInvocation(),
+          instanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({ agentId: "devin" }),
+          environment: {},
+          makeRuntime: makeAcpReplayRuntime({
+            transcript,
+            statusPath,
+            scriptPath: yield* path.fromFileUrl(
+              new URL("../../../scripts/acp-replay-agent.ts", import.meta.url),
+            ),
+            childProcessSpawner,
+            fileSystem,
+          }),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+        const threadId = ThreadId.make("thread-devin-late-new");
+        const modelSelection: ModelSelection = {
+          instanceId,
+          model: "claude-fable-5-2-medium",
+          options: [
+            { id: "mode", value: "smart" },
+            { id: "thought_level", value: "high" },
+          ],
+        };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: replayDir,
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const runtime = yield* adapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("provider-session-devin-late-new"),
+              modelSelection,
+              runtimePolicy,
+            });
+            assert.isTrue(
+              runtime.providerSession.capabilities.sessions.supportsModelSwitchInSession,
+            );
+            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+            yield* runtime.events.pipe(
+              Stream.runForEach((event) => Queue.offer(events, event)),
+              Effect.forkScoped,
+            );
+            const providerThread = yield* runtime.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy,
+            });
+            const now = yield* DateTime.now;
+            yield* runtime.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now,
+                ordinal: 1,
+                modelSelection,
+              }),
+            );
+            let terminal = false;
+            while (!terminal) {
+              const event = yield* Queue.take(events);
+              if (event.type === "turn.terminal") {
+                terminal = true;
+              }
+            }
+          }),
+        );
+        yield* makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "applies Devin model and non-mode options when config_option_update arrives after session/load",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const replayDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "ec-devin-late-load-",
+        });
+        const statusPath = path.join(replayDir, "status.json");
+        const initialSessionId = "devin-initial-session";
+        const loadedSessionId = "devin-loaded-session";
+        const devinModeOption = (currentValue: string) => ({
+          id: "mode",
+          name: "Mode",
+          category: "mode",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "code", name: "Code" },
+            { value: "smart", name: "Smart" },
+          ],
+        });
+        const devinModelOption = (currentValue: string) => ({
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "swe-2-high", name: "SWE 2 High" },
+            { value: "claude-fable-5-2-medium", name: "Claude Fable 5.2 Medium" },
+          ],
+        });
+        const devinThoughtOption = (currentValue: string) => ({
+          id: "thought_level",
+          name: "Thought Level",
+          category: "thought_level",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ],
+        });
+        const transcript = yield* decodeAcpReplayTranscript(
+          {
+            provider: ACP_REGISTRY_PROVIDER,
+            protocol: "acp.ndjson-jsonrpc",
+            version: "1",
+            scenario: "devin-late-load-config",
+            entries: [
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "initialize", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "initialize",
+                  result: {
+                    protocolVersion: 1,
+                    agentInfo: { name: "Devin", version: "1.0.0" },
+                    agentCapabilities: { loadSession: true },
+                    authMethods: [],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/new", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/new",
+                  result: {
+                    sessionId: initialSessionId,
+                    modes: {
+                      currentModeId: "code",
+                      availableModes: [
+                        { id: "code", name: "Code" },
+                        { id: "smart", name: "Smart" },
+                      ],
+                    },
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/load", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/load",
+                  result: {
+                    modes: {
+                      currentModeId: "code",
+                      availableModes: [
+                        { id: "code", name: "Code" },
+                        { id: "smart", name: "Smart" },
+                      ],
+                    },
+                  },
+                },
+              },
+              claudeFrames.update(loadedSessionId, {
+                sessionUpdate: "config_option_update",
+                configOptions: [devinModeOption("code"), devinModelOption("swe-2-high")],
+              }),
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId: loadedSessionId,
+                    configId: "model",
+                    value: "claude-fable-5-2-medium",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("code"),
+                      devinModelOption("claude-fable-5-2-medium"),
+                      devinThoughtOption("medium"),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId: loadedSessionId,
+                    configId: "mode",
+                    value: "smart",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("smart"),
+                      devinModelOption("claude-fable-5-2-medium"),
+                      devinThoughtOption("medium"),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId: loadedSessionId,
+                    configId: "thought_level",
+                    value: "high",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("smart"),
+                      devinModelOption("claude-fable-5-2-medium"),
+                      devinThoughtOption("high"),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/prompt", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/prompt",
+                  result: { stopReason: "end_turn" },
+                },
+              },
+            ] as never,
+          },
+          ACP_REGISTRY_PROVIDER,
+        );
+        const instanceId = ProviderInstanceId.make("acpRegistry_devin");
+        const adapter = yield* makeAcpRegistryAdapterV2({
+          selfInvocation: yield* resolveSelfInvocation(),
+          instanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({ agentId: "devin" }),
+          environment: {},
+          makeRuntime: makeAcpReplayRuntime({
+            transcript,
+            statusPath,
+            scriptPath: yield* path.fromFileUrl(
+              new URL("../../../scripts/acp-replay-agent.ts", import.meta.url),
+            ),
+            childProcessSpawner,
+            fileSystem,
+          }),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+        const threadId = ThreadId.make("thread-devin-late-load");
+        const defaultSelection: ModelSelection = { instanceId, model: "default" };
+        const explicitSelection: ModelSelection = {
+          instanceId,
+          model: "claude-fable-5-2-medium",
+          options: [
+            { id: "mode", value: "smart" },
+            { id: "thought_level", value: "high" },
+          ],
+        };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: replayDir,
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const runtime = yield* adapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("provider-session-devin-late-load"),
+              modelSelection: defaultSelection,
+              runtimePolicy,
+            });
+            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+            yield* runtime.events.pipe(
+              Stream.runForEach((event) => Queue.offer(events, event)),
+              Effect.forkScoped,
+            );
+            const initialThread = yield* runtime.ensureThread({
+              threadId,
+              modelSelection: defaultSelection,
+              runtimePolicy,
+            });
+            const loadedThread = {
+              ...initialThread,
+              nativeThreadRef: {
+                driver: ACP_REGISTRY_PROVIDER,
+                nativeId: loadedSessionId,
+                strength: "strong" as const,
+              },
+            };
+            const now = yield* DateTime.now;
+            yield* runtime.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread: loadedThread,
+                instanceId,
+                runtimePolicy,
+                now,
+                ordinal: 1,
+                modelSelection: explicitSelection,
+              }),
+            );
+            let terminal = false;
+            while (!terminal) {
+              const event = yield* Queue.take(events);
+              if (event.type === "turn.terminal") {
+                terminal = true;
+              }
+            }
+          }),
+        );
+        yield* makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "rejects an unsupported explicit Devin model after late config_option_update before session/prompt",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const replayDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "ec-devin-late-unsupported-",
+        });
+        const statusPath = path.join(replayDir, "status.json");
+        const sessionId = "devin-late-unsupported-session";
+        const transcript = yield* decodeAcpReplayTranscript(
+          {
+            provider: ACP_REGISTRY_PROVIDER,
+            protocol: "acp.ndjson-jsonrpc",
+            version: "1",
+            scenario: "devin-late-unsupported-model",
+            entries: [
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "initialize", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "initialize",
+                  result: {
+                    protocolVersion: 1,
+                    agentInfo: { name: "Devin", version: "1.0.0" },
+                    agentCapabilities: { loadSession: true },
+                    authMethods: [],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/new", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/new",
+                  result: {
+                    sessionId,
+                    modes: {
+                      currentModeId: "code",
+                      availableModes: [{ id: "code", name: "Code" }],
+                    },
+                  },
+                },
+              },
+              claudeFrames.update(sessionId, {
+                sessionUpdate: "config_option_update",
+                configOptions: [
+                  {
+                    id: "model",
+                    name: "Model",
+                    category: "model",
+                    type: "select",
+                    currentValue: "swe-2-high",
+                    options: [
+                      { value: "swe-2-high", name: "SWE 2 High" },
+                      { value: "swe-2-medium", name: "SWE 2 Medium" },
+                    ],
+                  },
+                ],
+              }),
+            ] as never,
+          },
+          ACP_REGISTRY_PROVIDER,
+        );
+        const instanceId = ProviderInstanceId.make("acpRegistry_devin");
+        const adapter = yield* makeAcpRegistryAdapterV2({
+          selfInvocation: yield* resolveSelfInvocation(),
+          instanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({ agentId: "devin" }),
+          environment: {},
+          makeRuntime: makeAcpReplayRuntime({
+            transcript,
+            statusPath,
+            scriptPath: yield* path.fromFileUrl(
+              new URL("../../../scripts/acp-replay-agent.ts", import.meta.url),
+            ),
+            childProcessSpawner,
+            fileSystem,
+          }),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+        const exit = yield* Effect.exit(
+          Effect.scoped(
+            adapter.openSession({
+              threadId: ThreadId.make("thread-devin-late-unsupported"),
+              providerSessionId: ProviderSessionId.make("provider-session-devin-late-unsupported"),
+              modelSelection: {
+                instanceId,
+                model: "claude-fable-5-2-medium",
+                options: [{ id: "thought_level", value: "high" }],
+              },
+              runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                cwd: replayDir,
+              }),
+            }),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(exit));
+        if (Exit.isFailure(exit)) {
+          const failure = makeProviderFailure({ cause: Cause.squash(exit.cause) });
+          assert.include(failure.message, "claude-fable-5-2-medium");
+        }
+        yield* makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "rejects an explicit Devin model when no model catalog arrives within lateSessionConfigGrace",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const replayDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "ec-devin-late-missing-catalog-",
+        });
+        const statusPath = path.join(replayDir, "status.json");
+        const sessionId = "devin-missing-catalog-session";
+        const transcript = yield* decodeAcpReplayTranscript(
+          {
+            provider: ACP_REGISTRY_PROVIDER,
+            protocol: "acp.ndjson-jsonrpc",
+            version: "1",
+            scenario: "devin-late-missing-catalog",
+            entries: [
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "initialize", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "initialize",
+                  result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/new", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/new",
+                  result: {
+                    sessionId,
+                    configOptions: [
+                      {
+                        id: "mode",
+                        name: "Mode",
+                        category: "mode",
+                        type: "select",
+                        currentValue: "code",
+                        options: [
+                          { value: "code", name: "Code" },
+                          { value: "smart", name: "Smart" },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+            ] as never,
+          },
+          ACP_REGISTRY_PROVIDER,
+        );
+        const instanceId = ProviderInstanceId.make("acpRegistry_devin");
+        const adapter = yield* makeAcpRegistryAdapterV2({
+          selfInvocation: yield* resolveSelfInvocation(),
+          instanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({ agentId: "devin" }),
+          environment: {},
+          testHooks: { lateSessionConfigGrace: "50 millis" },
+          makeRuntime: makeAcpReplayRuntime({
+            transcript,
+            statusPath,
+            scriptPath: yield* path.fromFileUrl(
+              new URL("../../../scripts/acp-replay-agent.ts", import.meta.url),
+            ),
+            childProcessSpawner,
+            fileSystem,
+          }),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+        const exit = yield* Effect.exit(
+          Effect.scoped(
+            adapter.openSession({
+              threadId: ThreadId.make("thread-devin-late-missing-catalog"),
+              providerSessionId: ProviderSessionId.make(
+                "provider-session-devin-late-missing-catalog",
+              ),
+              modelSelection: {
+                instanceId,
+                model: "claude-fable-5-2-medium",
+              },
+              runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                cwd: replayDir,
+              }),
+            }),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(exit));
+        if (Exit.isFailure(exit)) {
+          const failure = makeProviderFailure({ cause: Cause.squash(exit.cause) });
+          assert.include(failure.message, "claude-fable-5-2-medium");
+        }
+        yield* makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "accumulates Devin multi-step usage_update tokens with request_id dedup while keeping context occupancy separate",
+    () =>
+      Effect.gen(function* () {
+        const sessionId = "devin-multi-step-usage-session";
+        const update = (sessionUpdate: Record<string, unknown>) =>
+          claudeFrames.update(sessionId, sessionUpdate);
+        const session = yield* openClaudeReplaySession(
+          [
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "initialize", params: "<any>" },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "initialize",
+                result: {
+                  protocolVersion: 1,
+                  agentInfo: { name: "Devin", version: "1.0.0" },
+                  agentCapabilities: { loadSession: true },
+                  authMethods: [],
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/new", params: "<any>" },
+            },
+            {
+              type: "emit_inbound",
+              frame: { kind: "response", method: "session/new", result: { sessionId } },
+            },
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/prompt", params: "<any>" },
+            },
+            update({
+              sessionUpdate: "usage_update",
+              used: 1_040,
+              size: 200_000,
+              _meta: {
+                "cognition.ai/request_id": "req-1",
+                "cognition.ai/inputTokens": 1_000,
+                "cognition.ai/outputTokens": 40,
+                "cognition.ai/cachedReadTokens": 600,
+                "cognition.ai/thoughtTokens": 10,
+              },
+            }),
+            update({
+              sessionUpdate: "usage_update",
+              used: 1_120,
+              size: 200_000,
+              _meta: {
+                "cognition.ai/request_id": "req-1",
+                "cognition.ai/inputTokens": 1_000,
+                "cognition.ai/outputTokens": 120,
+                "cognition.ai/cachedReadTokens": 600,
+                "cognition.ai/thoughtTokens": 30,
+              },
+            }),
+            update({
+              sessionUpdate: "usage_update",
+              used: 2_580,
+              size: 200_000,
+              _meta: {
+                "cognition.ai/request_id": "req-2",
+                "cognition.ai/inputTokens": 2_400,
+                "cognition.ai/outputTokens": 180,
+                "cognition.ai/cachedReadTokens": 1_900,
+                "cognition.ai/thoughtTokens": 50,
+              },
+            }),
+            update({
+              sessionUpdate: "usage_update",
+              used: 3_190,
+              size: 200_000,
+              _meta: {
+                "cognition.ai/request_id": "req-3",
+                "cognition.ai/inputTokens": 3_100,
+                "cognition.ai/outputTokens": 90,
+                "cognition.ai/cachedReadTokens": 2_500,
+                "cognition.ai/thoughtTokens": 20,
+              },
+            }),
+            update({
+              sessionUpdate: "usage_update",
+              used: 3_190,
+              size: 200_000,
+              _meta: {
+                "cognition.ai/request_id": "req-3",
+                "cognition.ai/inputTokens": 3_100,
+                "cognition.ai/outputTokens": 90,
+                "cognition.ai/cachedReadTokens": 2_500,
+                "cognition.ai/thoughtTokens": 20,
+              },
+            }),
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "session/prompt",
+                result: { stopReason: "end_turn" },
+              },
+            },
+          ],
+          undefined,
+          false,
+          "devin",
+        );
+
+        yield* session.runtime.startTurn(session.turnInput(1));
+        const completedEvents = yield* session.until((event) => event.type === "turn.terminal");
+        const completedTurn = completedEvents.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        if (completedTurn?.type !== "provider_turn.updated") {
+          throw new Error("Missing completed Devin provider_turn.updated");
+        }
+        const { updatedAt: _updatedAt, ...finalLiveUsage } = completedTurn.providerTurn.tokenUsage!;
+        assert.deepEqual(finalLiveUsage, {
+          usedTokens: 3_190,
+          maxTokens: 200_000,
+          inputTokens: 6_500,
+          cachedInputTokens: 5_000,
+          outputTokens: 390,
+          reasoningOutputTokens: 100,
+        });
+        assert.deepEqual(completedTurn.providerTurn.turnTokenUsage, {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          inputTokens: 6_500,
+          outputTokens: 390,
+          cachedInputTokens: 5_000,
+          reasoningTokens: 100,
+        });
+        const finalThreadUpdate = completedEvents.findLast(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            event.providerThread.id === session.providerThread.id,
+        );
+        assert.equal(
+          finalThreadUpdate?.type === "provider_thread.updated"
+            ? finalThreadUpdate.providerThread.contextUsage?.usedTokens
+            : null,
+          3_190,
+        );
+        assert.equal(
+          finalThreadUpdate?.type === "provider_thread.updated"
+            ? finalThreadUpdate.providerThread.contextUsage?.maxTokens
+            : null,
+          200_000,
+        );
+      }).pipe(Effect.provide(layerTest)),
   );
 });

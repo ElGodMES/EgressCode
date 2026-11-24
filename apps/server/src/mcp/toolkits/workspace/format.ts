@@ -85,7 +85,7 @@ export interface FormatReadBlockInput {
   readonly symbolHeader?: string | undefined;
   readonly symbolTruncated?: boolean | undefined;
   readonly batchLineCap?: boolean | undefined;
-  readonly omittedForCap?: boolean | undefined;
+  readonly byteTruncated?: boolean | undefined;
   readonly dedupStub?: string | undefined;
 }
 
@@ -175,20 +175,15 @@ export const formatReadBlock = (input: FormatReadBlockInput): string => {
     input.symbolHeader !== undefined && input.symbolHeader.length > 0
       ? ` ${input.symbolHeader}`
       : "";
-  if (input.lines.length === 0 && input.totalLines > 0) {
-    if (input.startLine > input.totalLines) {
-      return `${formatPathLabel(input.path)}${symbolPart} [past_eof] (${input.language}, ${input.sizeBytes}B, ${input.totalLines} lines)`;
-    }
-    if (input.omittedForCap === true || input.endLine < input.startLine) {
-      const resumeLine = input.nextStartLine ?? input.startLine;
-      if (resumeLine >= 1 && resumeLine <= input.totalLines) {
-        const metaFlags: string[] = [];
-        if (input.symbolTruncated === true) metaFlags.push("symbol_truncated");
-        if (input.batchLineCap === true) metaFlags.push("batch_line_cap");
-        const metaSuffix = metaFlags.length > 0 ? `, ${metaFlags.join(", ")}` : "";
-        return `${formatPathLabel(input.path)}${symbolPart} [omitted: batch output cap reached; re-read with start_line=${resumeLine}] (${input.language}, ${input.sizeBytes}B, ${input.totalLines} lines${metaSuffix})`;
-      }
-    }
+  const isDeferredOmittedBlock =
+    input.lines.length === 0 &&
+    input.totalLines > 0 &&
+    input.startLine <= input.totalLines &&
+    input.lineClipped !== true &&
+    (input.truncated || input.batchLineCap === true || input.byteTruncated === true);
+  if (isDeferredOmittedBlock) {
+    const resumeLine = input.nextStartLine ?? input.startLine;
+    return `${formatPathLabel(input.path)}${symbolPart} [omitted: batch output cap reached; re-read with start_line=${resumeLine}]`;
   }
   const flags: string[] = [];
   if (input.truncated) flags.push("truncated");
@@ -206,18 +201,29 @@ export const formatReadBlock = (input: FormatReadBlockInput): string => {
   return rows.join("\n");
 };
 
+const formatTruncatedReadCandidate = (input: FormatReadBlockInput, count: number): string => {
+  const endLine = input.startLine + count - 1;
+  return formatReadBlock({
+    ...input,
+    endLine,
+    truncated: true,
+    ...(input.symbolHeader !== undefined ? { symbolTruncated: true } : {}),
+    nextStartLine: endLine < input.totalLines ? endLine + 1 : undefined,
+    lines: input.lines.slice(0, count),
+  });
+};
+
 const formatOmittedReadStub = (input: FormatReadBlockInput): string => {
   if (input.dedupStub !== undefined) return formatReadBlock(input);
   return formatReadBlock({
     ...input,
     endLine: input.startLine - 1,
     truncated: true,
-    omittedForCap: true,
+    byteTruncated: true,
     ...(input.symbolHeader !== undefined ? { symbolTruncated: true } : {}),
     nextStartLine:
-      input.totalLines > 0 && input.startLine >= 1 && input.startLine <= input.totalLines
-        ? input.startLine
-        : undefined,
+      input.nextStartLine ??
+      (input.totalLines > 0 && input.startLine <= input.totalLines ? input.startLine : undefined),
     lines: [],
   });
 };
@@ -233,17 +239,7 @@ export const fitReadBlockToByteCap = (
     return sliceUtf8Prefix(uncapped, maxBytes);
   }
 
-  const candidateForCount = (count: number): string => {
-    const endLine = input.startLine + count - 1;
-    return formatReadBlock({
-      ...input,
-      endLine,
-      truncated: true,
-      ...(input.symbolHeader !== undefined ? { symbolTruncated: true } : {}),
-      nextStartLine: endLine < input.totalLines ? endLine + 1 : undefined,
-      lines: input.lines.slice(0, count),
-    });
-  };
+  const candidateForCount = (count: number): string => formatTruncatedReadCandidate(input, count);
 
   if (utf8ByteLength(candidateForCount(1)) <= maxBytes) {
     let low = 1;
@@ -285,35 +281,81 @@ export const formatCappedReadBlocks = (
   inputs: ReadonlyArray<FormatReadBlockInput>,
   maxBytes: number,
 ): string => {
+  if (inputs.length === 0) return "";
   const uncappedBlocks = inputs.map((item) => formatReadBlock(item));
   const uncappedJoined = uncappedBlocks.join("\n\n");
   if (utf8ByteLength(uncappedJoined) <= maxBytes) return uncappedJoined;
 
-  const stubs = inputs.map((item) =>
-    item.dedupStub !== undefined || item.lines.length === 0
-      ? formatReadBlock(item)
-      : formatOmittedReadStub(item),
-  );
-  const trailingBytes = new Array<number>(inputs.length).fill(0);
-  for (let index = inputs.length - 2; index >= 0; index -= 1) {
-    trailingBytes[index] = trailingBytes[index + 1]! + 2 + utf8ByteLength(stubs[index + 1]!);
-  }
+  const uncappedBytes = uncappedBlocks.map(utf8ByteLength);
+  const sepTotalBytes = Math.max(0, inputs.length - 1) * 2;
+  const rendered = new Array<string>(inputs.length);
+  let remainingBytes = maxBytes - sepTotalBytes;
+  let unlocked: number[] = [];
 
-  const out: string[] = [];
-  let usedBytes = 0;
   for (let index = 0; index < inputs.length; index += 1) {
-    const sepBytes = index > 0 ? 2 : 0;
-    const budget = maxBytes - usedBytes - sepBytes - trailingBytes[index]!;
-    const uncappedBlock = uncappedBlocks[index]!;
-    const rendered =
-      utf8ByteLength(uncappedBlock) <= budget
-        ? uncappedBlock
-        : fitReadBlockToByteCap(inputs[index]!, budget, index > 0);
-    out.push(rendered);
-    usedBytes += sepBytes + utf8ByteLength(rendered);
+    const item = inputs[index]!;
+    if (item.dedupStub !== undefined || item.lines.length === 0) {
+      rendered[index] = uncappedBlocks[index]!;
+      remainingBytes -= uncappedBytes[index]!;
+    } else {
+      unlocked.push(index);
+    }
   }
 
-  const joined = out.join("\n\n");
+  // Iterative water-filling: lock content blocks that fit in the current fair share and donate slack.
+  while (unlocked.length > 0) {
+    const fairShare = Math.floor(Math.max(0, remainingBytes) / unlocked.length);
+    const nextUnlocked: number[] = [];
+    let lockedAny = false;
+    for (const index of unlocked) {
+      if (uncappedBytes[index]! <= fairShare) {
+        rendered[index] = uncappedBlocks[index]!;
+        remainingBytes -= uncappedBytes[index]!;
+        lockedAny = true;
+      } else {
+        nextUnlocked.push(index);
+      }
+    }
+    if (!lockedAny) break;
+    unlocked = nextUnlocked;
+  }
+
+  const oversizedCount = unlocked.length;
+  if (oversizedCount > 0) {
+    const positiveRemaining = Math.max(0, remainingBytes);
+    const baseShare = Math.floor(positiveRemaining / oversizedCount);
+    const remainder = positiveRemaining % oversizedCount;
+    const shares = unlocked.map((_, pos) => baseShare + (pos < remainder ? 1 : 0));
+    const stubBytes = unlocked.map((idx) => utf8ByteLength(formatOmittedReadStub(inputs[idx]!)));
+    const minOneLineBytes = unlocked.map((idx) =>
+      Math.min(uncappedBytes[idx]!, utf8ByteLength(formatTruncatedReadCandidate(inputs[idx]!, 1))),
+    );
+    const reserves = unlocked.map((_, pos) =>
+      shares[pos]! >= minOneLineBytes[pos]! ? shares[pos]! : stubBytes[pos]!,
+    );
+    const trailingReserves = new Array<number>(oversizedCount).fill(0);
+    for (let pos = oversizedCount - 2; pos >= 0; pos -= 1) {
+      trailingReserves[pos] = trailingReserves[pos + 1]! + reserves[pos + 1]!;
+    }
+
+    let leftoverBytes = positiveRemaining;
+    const allowZeroLines = oversizedCount > 1;
+    for (let pos = 0; pos < oversizedCount; pos += 1) {
+      const idx = unlocked[pos]!;
+      const maxAvailable = Math.max(0, leftoverBytes - trailingReserves[pos]!);
+      const budget =
+        shares[pos]! < minOneLineBytes[pos]! &&
+        pos < oversizedCount - 1 &&
+        maxAvailable >= minOneLineBytes[pos]!
+          ? minOneLineBytes[pos]!
+          : maxAvailable;
+      const block = fitReadBlockToByteCap(inputs[idx]!, budget, allowZeroLines);
+      rendered[idx] = block;
+      leftoverBytes = Math.max(0, leftoverBytes - utf8ByteLength(block));
+    }
+  }
+
+  const joined = rendered.join("\n\n");
   return utf8ByteLength(joined) <= maxBytes ? joined : sliceUtf8Prefix(joined, maxBytes);
 };
 

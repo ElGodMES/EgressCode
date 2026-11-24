@@ -1505,7 +1505,7 @@ const ORCHESTRATOR_TOOL_MAP_SECTION = [
 function renderPreinjectedContext(
   root: string,
   snapshot: CachedRootSnapshot,
-  { task, role }: DelegatedRootContextLoadInput,
+  { task, role, fallbackRoot }: DelegatedRootContextLoadInput,
 ): string | undefined {
   const openTag = `<preinjected_workspace_context root="${escapeXmlAttribute(root)}">\n`;
   const closeTag = "\n</preinjected_workspace_context>";
@@ -1515,14 +1515,20 @@ function renderPreinjectedContext(
 
   const taskSignals = extractTextSignals(task);
   const normalizedRoot = normalizeCandidatePath(root);
+  const normalizedFallbackRoot =
+    fallbackRoot !== undefined && fallbackRoot.trim().length > 0
+      ? normalizeCandidatePath(fallbackRoot.trim())
+      : null;
   const taskPaths = new Set(taskSignals.filenames);
   for (const path of taskSignals.paths) {
-    if (path === normalizedRoot) continue;
-    taskPaths.add(
-      normalizedRoot !== null && path.startsWith(`${normalizedRoot}/`)
-        ? path.slice(normalizedRoot.length + 1)
-        : path,
-    );
+    if (path === normalizedRoot || path === normalizedFallbackRoot) continue;
+    if (normalizedRoot !== null && path.startsWith(`${normalizedRoot}/`)) {
+      taskPaths.add(path.slice(normalizedRoot.length + 1));
+    } else if (normalizedFallbackRoot !== null && path.startsWith(`${normalizedFallbackRoot}/`)) {
+      taskPaths.add(path.slice(normalizedFallbackRoot.length + 1));
+    } else {
+      taskPaths.add(path);
+    }
   }
   const delegatedRole = delegatedRoleFromPrompt(task);
   const inferredRole =
@@ -1599,6 +1605,7 @@ const readOptionalFileString = (fileSystem: FileSystem.FileSystem, targetPath: s
 
 interface DelegatedRootContextLoadInput {
   readonly root: string;
+  readonly fallbackRoot?: string | undefined;
   readonly task: string;
   readonly role?: LessonRole | undefined;
 }
@@ -1896,6 +1903,65 @@ export const loadPreinjectedRootContext = Effect.fn(
   return rendered;
 });
 
+function normalizeLessonDedupKey(lesson: ParsedRootLesson): {
+  readonly idKey: string | undefined;
+  readonly textKey: string;
+} {
+  const trimmedId = lesson.id?.trim().toLowerCase();
+  return {
+    idKey: trimmedId !== undefined && trimmedId.length > 0 ? trimmedId : undefined,
+    textKey: lesson.text.trim().toLowerCase(),
+  };
+}
+
+function mergeRootSnapshots(
+  primary: CachedRootSnapshot,
+  fallback: CachedRootSnapshot,
+): CachedRootSnapshot {
+  const hasPrimaryAgents = primary.agents !== null && primary.agents.text.trim().length > 0;
+  const agents = hasPrimaryAgents ? primary.agents : fallback.agents;
+  const agentsStamp = hasPrimaryAgents ? primary.agentsStamp : fallback.agentsStamp;
+
+  const seenSkillDirs = new Set(primary.skills.map((skill) => skill.dirName.toLowerCase()));
+  const skills: Array<CachedSkillDoc> = [...primary.skills];
+  for (const skill of fallback.skills) {
+    if (seenSkillDirs.has(skill.dirName.toLowerCase())) continue;
+    seenSkillDirs.add(skill.dirName.toLowerCase());
+    skills.push(skill);
+  }
+  skills.sort((left, right) => left.dirName.localeCompare(right.dirName));
+
+  const seenLessonIds = new Set<string>();
+  const seenLessonTexts = new Set<string>();
+  const mergedLessons: Array<ParsedRootLesson> = [];
+  const pushUniqueLesson = (lesson: ParsedRootLesson) => {
+    const { idKey, textKey } = normalizeLessonDedupKey(lesson);
+    if ((idKey !== undefined && seenLessonIds.has(idKey)) || seenLessonTexts.has(textKey)) {
+      return;
+    }
+    if (idKey !== undefined) seenLessonIds.add(idKey);
+    seenLessonTexts.add(textKey);
+    mergedLessons.push({
+      ...lesson,
+      index: mergedLessons.length,
+    });
+  };
+  for (const lesson of primary.lessons) {
+    pushUniqueLesson(lesson);
+  }
+  for (const lesson of fallback.lessons) {
+    pushUniqueLesson(lesson);
+  }
+
+  return {
+    agentsStamp,
+    agents,
+    lessonsStamp: primary.lessonsStamp ?? fallback.lessonsStamp,
+    lessons: mergedLessons,
+    skills,
+  };
+}
+
 export function createDelegatedRootContextLoader(options?: {
   readonly maxCachedRoots?: number | undefined;
 }): DelegatedRootContextLoader {
@@ -1988,10 +2054,19 @@ export function createDelegatedRootContextLoader(options?: {
   ) {
     const trimmedRoot = input.root.trim();
     if (trimmedRoot.length === 0) return undefined;
-    return yield* loadSnapshot(trimmedRoot).pipe(
-      Effect.map((snapshot) => renderPreinjectedContext(trimmedRoot, snapshot, input)),
-      Effect.catchCause(() => Effect.undefined),
-    );
+    const trimmedFallbackRoot = input.fallbackRoot?.trim();
+    const shouldMergeFallback =
+      trimmedFallbackRoot !== undefined &&
+      trimmedFallbackRoot.length > 0 &&
+      normalizeProjectPathForComparison(trimmedFallbackRoot) !==
+        normalizeProjectPathForComparison(trimmedRoot);
+    return yield* Effect.gen(function* () {
+      const primary = yield* loadSnapshot(trimmedRoot);
+      const snapshot = shouldMergeFallback
+        ? mergeRootSnapshots(primary, yield* loadSnapshot(trimmedFallbackRoot))
+        : primary;
+      return renderPreinjectedContext(trimmedRoot, snapshot, input);
+    }).pipe(Effect.catchCause(() => Effect.undefined));
   });
 
   return { load };

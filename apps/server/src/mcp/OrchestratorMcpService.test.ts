@@ -108,6 +108,7 @@ import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import {
   ACP_CALLER_DRIVERS,
   ACP_INLINE_CAP_BYTES,
+  ACP_REGISTRY_INLINE_CAP_BYTES,
   ACP_WAIT_CAP_MS,
   acpCallerWaitCapMs,
   resolveCallerDriver,
@@ -2762,6 +2763,496 @@ describe("OrchestratorMcpService provider resolution", () => {
     assert.isNull(terminalOnly.summary);
     assert.include(terminalOnly.latestTerminalSummary!, "[task_status truncated");
   });
+
+  it.effect(
+    "exposes durationMs, activeDurationMs, and summed multi-turn usage on delegate_task (mode: wait) and task_status, with usage: null when absent",
+    () =>
+      Effect.gen(function* () {
+        const childRunId = RunId.make("run:mcp-telemetry-child");
+        const attemptId = "attempt:mcp-telemetry-child";
+        const rootNodeId = NodeId.make("node:mcp-telemetry-root");
+        let withUsage = true;
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          runId: parentRunId,
+          parentNodeId,
+          origin: "app_owned",
+          providerInstanceId: codexInstanceId,
+          driver: "codex",
+          childThreadId,
+          model: "gpt-5.4",
+          status: "completed",
+          result: "Telemetry work finished.",
+          startedAt: DateTime.makeUnsafe(1_000),
+          completedAt: DateTime.makeUnsafe(11_000),
+        };
+        const child = () =>
+          ({
+            ...childProjection,
+            runs: [
+              {
+                id: childRunId,
+                ordinal: 1,
+                status: "completed",
+                delegatedTaskId: taskId,
+                activeAttemptId: attemptId,
+                rootNodeId,
+                modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                requestedAt: DateTime.makeUnsafe(500),
+                startedAt: DateTime.makeUnsafe(1_000),
+                completedAt: DateTime.makeUnsafe(11_000),
+              },
+            ],
+            providerTurns: withUsage
+              ? [
+                  {
+                    id: ProviderTurnId.make("provider-turn:telemetry-1"),
+                    nodeId: rootNodeId,
+                    runAttemptId: attemptId,
+                    ordinal: 1,
+                    status: "completed",
+                    startedAt: DateTime.makeUnsafe(1_200),
+                    completedAt: DateTime.makeUnsafe(4_200),
+                    turnTokenUsage: {
+                      usageScope: "main_agent",
+                      usageStatus: "complete",
+                      hasSubagents: false,
+                      inputTokens: 1_000,
+                      cachedInputTokens: 250,
+                      outputTokens: 300,
+                      reasoningTokens: 40,
+                    },
+                  },
+                  {
+                    id: ProviderTurnId.make("provider-turn:telemetry-2"),
+                    nodeId: rootNodeId,
+                    runAttemptId: attemptId,
+                    ordinal: 2,
+                    status: "completed",
+                    startedAt: DateTime.makeUnsafe(5_000),
+                    completedAt: DateTime.makeUnsafe(9_500),
+                    tokenUsage: {
+                      usedTokens: 1_800,
+                      inputTokens: 800,
+                      cachedInputTokens: 150,
+                      outputTokens: 200,
+                      reasoningOutputTokens: 60,
+                      updatedAt: "2026-11-23T00:00:09.500Z",
+                    },
+                  },
+                ]
+              : [
+                  {
+                    id: ProviderTurnId.make("provider-turn:telemetry-no-usage"),
+                    nodeId: rootNodeId,
+                    runAttemptId: attemptId,
+                    ordinal: 1,
+                    status: "completed",
+                    startedAt: DateTime.makeUnsafe(2_000),
+                    completedAt: DateTime.makeUnsafe(5_000),
+                  },
+                ],
+          }) as unknown as OrchestrationV2ThreadProjection;
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.sync(() => (threadId === parentThreadId ? parentProjection([task]) : child())),
+            getThreadEventSequence: () => Effect.succeed(0),
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            streamStoredEventsFrom: () => Stream.never,
+            dispatch: () =>
+              Effect.succeed({
+                sequence: 1,
+                storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+              } as never),
+          }),
+          ServerSettings.layerTest(),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+              model: "gpt-5.4",
+            }),
+          ]),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const waited = yield* service.delegateTask(scope, {
+            task: "Compute telemetry.",
+            mode: "wait",
+          });
+          assert.equal(waited.durationMs, 10_000);
+          assert.equal(waited.activeDurationMs, 7_500);
+          assert.deepEqual(waited.usage, {
+            inputTokens: 1_800,
+            cachedInputTokens: 400,
+            outputTokens: 500,
+            reasoningTokens: 100,
+          });
+
+          const polled = yield* service.taskStatus(scope, taskId);
+          assert.equal(polled.durationMs, 10_000);
+          assert.equal(polled.activeDurationMs, 7_500);
+          assert.deepEqual(polled.usage, {
+            inputTokens: 1_800,
+            cachedInputTokens: 400,
+            outputTokens: 500,
+            reasoningTokens: 100,
+          });
+
+          withUsage = false;
+          const withoutUsage = yield* service.taskStatus(scope, taskId);
+          assert.equal(withoutUsage.durationMs, 10_000);
+          assert.equal(withoutUsage.activeDurationMs, 3_000);
+          assert.isNull(withoutUsage.usage);
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect(
+    "exposes durationMs, activeDurationMs, and usage on ec_thread_read top-level and per recentRuns item",
+    () =>
+      Effect.gen(function* () {
+        const readThreadId = ThreadId.make("thread:mcp-read-telemetry");
+        const run1Id = RunId.make("run:mcp-read-telemetry-1");
+        const run2Id = RunId.make("run:mcp-read-telemetry-2");
+        const attempt1 = "attempt:mcp-read-telemetry-1";
+        const attempt2 = "attempt:mcp-read-telemetry-2";
+        const root1 = NodeId.make("node:mcp-read-telemetry-1");
+        const root2 = NodeId.make("node:mcp-read-telemetry-2");
+        yield* TestClock.setTime(20_000);
+        const shell = {
+          id: readThreadId,
+          projectId,
+          title: "Telemetry Thread",
+          lineage: { rootThreadId: readThreadId, parentThreadId: null, relationshipToParent: null },
+          createdBy: "user",
+          creationSource: "web",
+          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          linkedPullRequest: null,
+          titleRegeneration: null,
+          branch: null,
+          worktreePath: null,
+          archivedAt: null,
+          deletedAt: null,
+          settled: false,
+          settledAt: null,
+          snoozedUntil: null,
+          pinnedAt: null,
+          pendingBackgroundTasks: [],
+          createdAt: DateTime.makeUnsafe(0),
+          updatedAt: DateTime.makeUnsafe(20_000),
+        } as unknown as OrchestrationV2ThreadShell;
+        const targetRecords = {
+          thread: shell,
+          runs: [
+            {
+              id: run1Id,
+              ordinal: 1,
+              status: "completed",
+              activeAttemptId: attempt1,
+              rootNodeId: root1,
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              requestedAt: DateTime.makeUnsafe(1_000),
+              startedAt: DateTime.makeUnsafe(1_000),
+              completedAt: DateTime.makeUnsafe(6_000),
+            },
+            {
+              id: run2Id,
+              ordinal: 2,
+              status: "running",
+              activeAttemptId: attempt2,
+              rootNodeId: root2,
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              requestedAt: DateTime.makeUnsafe(10_000),
+              startedAt: DateTime.makeUnsafe(12_000),
+              completedAt: null,
+            },
+          ],
+          runtimeRequests: [],
+          providerTurns: [
+            {
+              id: ProviderTurnId.make("provider-turn:read-1"),
+              nodeId: root1,
+              runAttemptId: attempt1,
+              ordinal: 1,
+              status: "completed",
+              startedAt: DateTime.makeUnsafe(1_500),
+              completedAt: DateTime.makeUnsafe(5_000),
+              turnTokenUsage: {
+                usageScope: "main_agent",
+                usageStatus: "complete",
+                hasSubagents: false,
+                inputTokens: 500,
+                cachedInputTokens: 100,
+                outputTokens: 120,
+                reasoningTokens: 20,
+              },
+            },
+            {
+              id: ProviderTurnId.make("provider-turn:read-2"),
+              nodeId: root2,
+              runAttemptId: attempt2,
+              ordinal: 1,
+              status: "running",
+              startedAt: DateTime.makeUnsafe(15_000),
+              completedAt: null,
+              tokenUsage: {
+                usedTokens: 450,
+                inputTokens: 300,
+                cachedInputTokens: 50,
+                outputTokens: 80,
+                reasoningOutputTokens: 10,
+                updatedAt: "2026-11-23T00:00:18.000Z",
+              },
+            },
+          ],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadRecords: () => Effect.succeed(parentProjection([])),
+            getThreadShell: () => Effect.succeed(shell),
+            getProjectThreadRecords: (_input, fields) =>
+              Effect.succeed(
+                (fields as ReadonlyArray<string>).includes("providerTurns")
+                  ? ({ providerTurns: targetRecords.providerTurns } as never)
+                  : (targetRecords as never),
+              ),
+            getRunCount: () => Effect.succeed(2),
+            getTimelinePage: () =>
+              Effect.succeed({
+                items: [],
+                totalItems: 0,
+                nextPosition: null,
+                earlierPosition: null,
+                hasMore: false,
+                hasEarlier: false,
+              }),
+          }),
+          ServerSettings.layerTest(),
+          providerRegistryLayer([]),
+          adapterRegistryLayer([]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const read = yield* service.readThread(scope, { threadId: readThreadId });
+          assert.equal(read.recentRuns.length, 2);
+          assert.equal(read.recentRuns[0]!.runId, run2Id);
+          assert.equal(read.recentRuns[0]!.durationMs, 8_000);
+          assert.equal(read.recentRuns[0]!.activeDurationMs, 5_000);
+          assert.deepEqual(read.recentRuns[0]!.usage, {
+            inputTokens: 300,
+            cachedInputTokens: 50,
+            outputTokens: 80,
+            reasoningTokens: 10,
+          });
+
+          assert.equal(read.recentRuns[1]!.runId, run1Id);
+          assert.equal(read.recentRuns[1]!.durationMs, 5_000);
+          assert.equal(read.recentRuns[1]!.activeDurationMs, 3_500);
+          assert.deepEqual(read.recentRuns[1]!.usage, {
+            inputTokens: 500,
+            cachedInputTokens: 100,
+            outputTokens: 120,
+            reasoningTokens: 20,
+          });
+
+          assert.equal(read.thread.durationMs, 13_000);
+          assert.equal(read.thread.activeDurationMs, 8_500);
+          assert.deepEqual(read.thread.usage, {
+            inputTokens: 800,
+            cachedInputTokens: 150,
+            outputTokens: 200,
+            reasoningTokens: 30,
+          });
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect.each([
+    {
+      name: "antigravity",
+      instanceId: antigravityInstanceId,
+      driver: ProviderDriverKind.make("antigravity"),
+      expectedCapBytes: ACP_INLINE_CAP_BYTES,
+    },
+    {
+      name: "acpRegistry",
+      instanceId: acpRegistryInstanceId,
+      driver: ProviderDriverKind.make("acpRegistry"),
+      expectedCapBytes: ACP_REGISTRY_INLINE_CAP_BYTES,
+    },
+    {
+      name: "codex (uncapped)",
+      instanceId: codexInstanceId,
+      driver: ProviderDriverKind.make("codex"),
+      expectedCapBytes: undefined,
+    },
+  ] as const)(
+    "applies acpCallerInlineCapBytes via capTaskStatusForInline on synchronous delegate_task (mode: wait) for $name while preserving telemetry",
+    ({ instanceId, driver, expectedCapBytes }) =>
+      Effect.gen(function* () {
+        const childRunId = RunId.make("run:mcp-wait-inline-cap");
+        const attemptId = "attempt:mcp-wait-inline-cap";
+        const rootNodeId = NodeId.make("node:mcp-wait-inline-cap-root");
+        const oversizedSummary = "S".repeat(18_500);
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          runId: parentRunId,
+          parentNodeId,
+          origin: "app_owned",
+          providerInstanceId: codexInstanceId,
+          driver: "codex",
+          childThreadId,
+          model: "gpt-5.4",
+          status: "completed",
+          result: oversizedSummary,
+        };
+        const child = {
+          ...childProjection,
+          runs: [
+            {
+              id: childRunId,
+              ordinal: 1,
+              status: "completed",
+              delegatedTaskId: taskId,
+              activeAttemptId: attemptId,
+              rootNodeId,
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              requestedAt: DateTime.makeUnsafe(0),
+              startedAt: DateTime.makeUnsafe(1_000),
+              completedAt: DateTime.makeUnsafe(7_000),
+            },
+          ],
+          providerTurns: [
+            {
+              id: ProviderTurnId.make("provider-turn:wait-cap-1"),
+              nodeId: rootNodeId,
+              runAttemptId: attemptId,
+              ordinal: 1,
+              status: "completed",
+              startedAt: DateTime.makeUnsafe(1_500),
+              completedAt: DateTime.makeUnsafe(6_000),
+              turnTokenUsage: {
+                usageScope: "main_agent",
+                usageStatus: "complete",
+                hasSubagents: false,
+                inputTokens: 2_000,
+                cachedInputTokens: 600,
+                outputTokens: 700,
+                reasoningTokens: 120,
+              },
+            },
+          ],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const callerScope: McpInvocationScope = {
+          ...scope,
+          thread: {
+            ...scope.thread!,
+            providerInstanceId: instanceId,
+          },
+        };
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? (() => {
+                      const baseParent = parentProjection([task], {
+                        instanceId,
+                        model: "gpt-5.4",
+                      });
+                      return {
+                        ...baseParent,
+                        runs: baseParent.runs.map((run) => ({
+                          ...run,
+                          providerInstanceId: instanceId,
+                        })),
+                      } as unknown as OrchestrationV2ThreadProjection;
+                    })()
+                  : child,
+              ),
+            getThreadEventSequence: () => Effect.succeed(0),
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            streamStoredEventsFrom: () => Stream.never,
+            dispatch: () =>
+              Effect.succeed({
+                sequence: 1,
+                storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+              } as never),
+          }),
+          ServerSettings.layerTest(),
+          providerRegistryLayer([
+            providerSnapshot({ instanceId, driver, model: "gpt-5.4" }),
+            ...(instanceId === codexInstanceId
+              ? []
+              : [
+                  providerSnapshot({
+                    instanceId: codexInstanceId,
+                    driver: ProviderDriverKind.make("codex"),
+                    model: "gpt-5.4",
+                  }),
+                ]),
+          ]),
+          adapterRegistryLayer([instanceId, codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const result = yield* service.delegateTask(callerScope, {
+            task: "Produce large summary.",
+            mode: "wait",
+            target: { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
+          });
+          const bytes = Buffer.byteLength(JSON.stringify(result), "utf8");
+          if (expectedCapBytes !== undefined) {
+            assert.isAtMost(bytes, expectedCapBytes);
+            if (expectedCapBytes === ACP_INLINE_CAP_BYTES) {
+              assert.isAbove(bytes, ACP_REGISTRY_INLINE_CAP_BYTES);
+            }
+            assert.include(result.summary ?? "", "[task_status truncated");
+          } else {
+            assert.equal(result.summary, oversizedSummary);
+          }
+          assert.equal(result.durationMs, 6_000);
+          assert.equal(result.activeDurationMs, 4_500);
+          assert.deepEqual(result.usage, {
+            inputTokens: 2_000,
+            cachedInputTokens: 600,
+            outputTokens: 700,
+            reasoningTokens: 120,
+          });
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
 
   it.effect(
     "pre-injects AGENTS.md, skills index, and path-filtered lessons into worker and leaf Inspector delegate_task prompts",

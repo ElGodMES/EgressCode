@@ -208,13 +208,13 @@ const OrchestratorMcpExecutedModel = Schema.NullOr(Schema.String).annotate({
     "Model the provider reported running, or null when unavailable. Can differ from the requested `model`.",
 });
 
-// Optional: linked environments on older versions omit telemetry fields.
-const OrchestratorMcpUsage = Schema.Struct({
+export const OrchestratorMcpTokenUsage = Schema.Struct({
   inputTokens: NonNegativeInt,
   cachedInputTokens: NonNegativeInt,
   outputTokens: NonNegativeInt,
   reasoningTokens: NonNegativeInt,
 });
+export type OrchestratorMcpTokenUsage = typeof OrchestratorMcpTokenUsage.Type;
 
 export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   taskId: NodeId,
@@ -262,9 +262,9 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   resumedFromTaskId: Schema.optionalKey(NodeId),
   tokenBudget: Schema.optionalKey(SubagentTokenBudget),
   tokenBudgetState: Schema.optionalKey(OrchestrationV2SubagentTokenBudgetState),
-  durationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
-  activeDurationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
-  usage: Schema.optional(Schema.NullOr(OrchestratorMcpUsage)),
+  durationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  activeDurationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  usage: Schema.optionalKey(Schema.NullOr(OrchestratorMcpTokenUsage)),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;
 
@@ -512,6 +512,9 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   pendingBackgroundTasks: Schema.optional(Schema.Array(OrchestratorMcpThreadBackgroundTask)),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
+  durationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  activeDurationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  usage: Schema.optionalKey(Schema.NullOr(OrchestratorMcpTokenUsage)),
 });
 export type OrchestratorMcpThreadDetail = typeof OrchestratorMcpThreadDetail.Type;
 
@@ -525,8 +528,9 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   requestedAt: IsoDateTime,
   startedAt: Schema.NullOr(IsoDateTime),
   completedAt: Schema.NullOr(IsoDateTime),
-  durationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
-  usage: Schema.optional(Schema.NullOr(OrchestratorMcpUsage)),
+  durationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  activeDurationMs: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  usage: Schema.optionalKey(Schema.NullOr(OrchestratorMcpTokenUsage)),
 });
 export type OrchestratorMcpThreadRun = typeof OrchestratorMcpThreadRun.Type;
 
@@ -554,9 +558,6 @@ export type OrchestratorMcpThreadTimelineItem = typeof OrchestratorMcpThreadTime
 export const OrchestratorMcpThreadReadResult = Schema.Struct({
   thread: OrchestratorMcpThreadDetail,
   recentRuns: Schema.Array(OrchestratorMcpThreadRun),
-  durationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
-  activeDurationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
-  usage: Schema.optional(Schema.NullOr(OrchestratorMcpUsage)),
   items: Schema.Array(OrchestratorMcpThreadTimelineItem),
   nextPosition: Schema.NullOr(NonNegativeInt),
   hasMore: Schema.Boolean,

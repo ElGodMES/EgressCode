@@ -18,6 +18,7 @@ import {
   ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   TurnItemId,
+  type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -45,9 +46,11 @@ import {
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
   type OrchestratorMcpTaskTier,
+  type OrchestratorMcpTokenUsage,
   type OrchestratorMcpUpdateScheduledTaskInput,
   type OrchestratorMcpListScheduledTasksInput,
   type ProjectId,
+  type RunAttemptId,
   type OrchestratorMcpThreadDetail,
   type OrchestratorMcpThreadInterruptInput,
   type OrchestratorMcpThreadInterruptResult,
@@ -203,6 +206,14 @@ import { resolveUsageSaverProfile } from "@egresscode/provider-core/adaptiveRout
 import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
 import { resolveEffectiveSubagentBudget } from "../orchestration-v2/SubagentTokenBudgetGuard.ts";
 import { resolveCallerDelegatedRole } from "./delegatedRoleLineage.ts";
+import {
+  MAX_CONSECUTIVE_FAILED_REVIEW_DELEGATIONS,
+  evaluateReviewDelegationRetryStreak,
+  formatReviewDelegationRetryCapMessage,
+  isReviewOrAuditDelegation,
+  type ReviewDelegationAttemptRecord,
+  type ReviewDelegationClassificationSubagent,
+} from "./reviewDelegationRetryCap.ts";
 import {
   parseCargoVerifyDiagnostics,
   parseOxlintVerifyDiagnostics,
@@ -1721,9 +1732,217 @@ function listItemFromShell(
   };
 }
 
+interface TelemetrySummary {
+  readonly durationMs: number | null;
+  readonly activeDurationMs: number | null;
+  readonly usage: OrchestratorMcpTokenUsage | null;
+}
+
+function epochMillisOrNull(value: DateTime.DateTime | string | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return DateTime.toEpochMillis(value);
+}
+
+function elapsedMs(
+  start: DateTime.DateTime | string | null | undefined,
+  end: DateTime.DateTime | string | null | undefined,
+  isActive: boolean,
+  nowMs: number,
+): number | null {
+  const startMs = epochMillisOrNull(start);
+  if (startMs === null) return null;
+  const endMs = epochMillisOrNull(end) ?? (isActive ? nowMs : null);
+  if (endMs === null) return null;
+  return Math.max(0, Math.round(endMs - startMs));
+}
+
+function sumNullableMs(values: ReadonlyArray<number | null | undefined>): number | null {
+  let hasAny = false;
+  let total = 0;
+  for (const value of values) {
+    if (value === null || value === undefined) continue;
+    hasAny = true;
+    total += value;
+  }
+  return hasAny ? total : null;
+}
+
+function extractProviderTurnUsage(
+  turn: Pick<OrchestrationV2ProviderTurn, "tokenUsage" | "turnTokenUsage">,
+): OrchestratorMcpTokenUsage | null {
+  const turnUsage = turn.turnTokenUsage;
+  if (
+    turnUsage !== undefined &&
+    (turnUsage.inputTokens !== undefined ||
+      turnUsage.cachedInputTokens !== undefined ||
+      turnUsage.outputTokens !== undefined ||
+      turnUsage.reasoningTokens !== undefined)
+  ) {
+    return {
+      inputTokens: Math.max(0, turnUsage.inputTokens ?? 0),
+      cachedInputTokens: Math.max(0, turnUsage.cachedInputTokens ?? 0),
+      outputTokens: Math.max(0, turnUsage.outputTokens ?? 0),
+      reasoningTokens: Math.max(0, turnUsage.reasoningTokens ?? 0),
+    };
+  }
+  const liveUsage = turn.tokenUsage;
+  if (
+    liveUsage !== undefined &&
+    (liveUsage.inputTokens !== undefined ||
+      liveUsage.cachedInputTokens !== undefined ||
+      liveUsage.outputTokens !== undefined ||
+      liveUsage.reasoningOutputTokens !== undefined)
+  ) {
+    return {
+      inputTokens: Math.max(0, liveUsage.inputTokens ?? 0),
+      cachedInputTokens: Math.max(0, liveUsage.cachedInputTokens ?? 0),
+      outputTokens: Math.max(0, liveUsage.outputTokens ?? 0),
+      reasoningTokens: Math.max(0, liveUsage.reasoningOutputTokens ?? 0),
+    };
+  }
+  return null;
+}
+
+function sumTokenUsage(
+  usages: ReadonlyArray<OrchestratorMcpTokenUsage | null | undefined>,
+): OrchestratorMcpTokenUsage | null {
+  let hasAny = false;
+  let inputTokens = 0;
+  let cachedInputTokens = 0;
+  let outputTokens = 0;
+  let reasoningTokens = 0;
+  for (const usage of usages) {
+    if (usage === null || usage === undefined) continue;
+    hasAny = true;
+    inputTokens += usage.inputTokens;
+    cachedInputTokens += usage.cachedInputTokens;
+    outputTokens += usage.outputTokens;
+    reasoningTokens += usage.reasoningTokens;
+  }
+  return hasAny ? { inputTokens, cachedInputTokens, outputTokens, reasoningTokens } : null;
+}
+
+function runDurationMs(
+  run: Pick<OrchestrationV2Run, "status" | "requestedAt" | "startedAt" | "completedAt">,
+  nowMs: number,
+): number | null {
+  return elapsedMs(
+    run.startedAt ?? run.requestedAt,
+    run.completedAt,
+    ThreadManagementService.isActiveRun(run as OrchestrationV2Run),
+    nowMs,
+  );
+}
+
+function providerTurnDurationMs(
+  turn: Pick<OrchestrationV2ProviderTurn, "status" | "startedAt" | "completedAt">,
+  nowMs: number,
+): number | null {
+  return elapsedMs(turn.startedAt, turn.completedAt, turn.status === "running", nowMs);
+}
+
+function providerTurnsForRun(
+  providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>,
+  run: Pick<OrchestrationV2Run, "activeAttemptId" | "rootNodeId">,
+): ReadonlyArray<OrchestrationV2ProviderTurn> {
+  return providerTurns.filter(
+    (turn) =>
+      (run.activeAttemptId != null && turn.runAttemptId === run.activeAttemptId) ||
+      (run.rootNodeId != null && turn.nodeId != null && turn.nodeId === run.rootNodeId),
+  );
+}
+
+function runTelemetry(
+  providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>,
+  run: Pick<
+    OrchestrationV2Run,
+    "status" | "requestedAt" | "startedAt" | "completedAt" | "activeAttemptId" | "rootNodeId"
+  >,
+  nowMs: number,
+): TelemetrySummary {
+  const turns = providerTurnsForRun(providerTurns, run);
+  return {
+    durationMs: runDurationMs(run, nowMs),
+    activeDurationMs: sumNullableMs(turns.map((turn) => providerTurnDurationMs(turn, nowMs))),
+    usage: sumTokenUsage(turns.map(extractProviderTurnUsage)),
+  };
+}
+
+function aggregateTelemetry(
+  providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>,
+  runs: ReadonlyArray<
+    Pick<
+      OrchestrationV2Run,
+      "status" | "requestedAt" | "startedAt" | "completedAt" | "activeAttemptId" | "rootNodeId"
+    >
+  >,
+  nowMs: number,
+  allTurnsBelongToRuns = false,
+): TelemetrySummary {
+  const durationMs = sumNullableMs(runs.map((run) => runDurationMs(run, nowMs)));
+  let turns: ReadonlyArray<OrchestrationV2ProviderTurn>;
+  if (runs.length === 0 || providerTurns.length === 0) {
+    turns = [];
+  } else if (allTurnsBelongToRuns) {
+    turns = providerTurns;
+  } else {
+    const attemptIds = new Set<RunAttemptId>();
+    const rootNodeIds = new Set<NodeId>();
+    for (const run of runs) {
+      if (run.activeAttemptId != null) attemptIds.add(run.activeAttemptId);
+      if (run.rootNodeId != null) rootNodeIds.add(run.rootNodeId);
+    }
+    turns =
+      attemptIds.size === 0 && rootNodeIds.size === 0
+        ? []
+        : providerTurns.filter(
+            (turn) =>
+              (turn.runAttemptId != null && attemptIds.has(turn.runAttemptId)) ||
+              (turn.nodeId != null && rootNodeIds.has(turn.nodeId)),
+          );
+  }
+  return {
+    durationMs,
+    activeDurationMs: sumNullableMs(turns.map((turn) => providerTurnDurationMs(turn, nowMs))),
+    usage: sumTokenUsage(turns.map(extractProviderTurnUsage)),
+  };
+}
+
+function delegatedTaskTelemetryRuns(
+  childControls: Pick<OrchestrationV2ThreadProjection, "runs">,
+  taskId: NodeId,
+  followupRuns: ReadonlyArray<OrchestrationV2Run> | undefined,
+  fallbackRuns: ReadonlyArray<OrchestrationV2Run | undefined>,
+): ReadonlyArray<OrchestrationV2Run> {
+  if (followupRuns !== undefined && followupRuns.length > 0) {
+    return followupRuns;
+  }
+  const untaggedOrOwned = childControls.runs.filter(
+    (run) => run.delegatedTaskId === undefined || run.delegatedTaskId === taskId,
+  );
+  if (untaggedOrOwned.length > 0) {
+    return untaggedOrOwned;
+  }
+  const seen = new Set<RunId>();
+  const resolved: Array<OrchestrationV2Run> = [];
+  for (const run of fallbackRuns) {
+    if (run === undefined || seen.has(run.id)) continue;
+    seen.add(run.id);
+    resolved.push(run);
+  }
+  return resolved;
+}
+
 function threadDetail(
   scope: McpInvocationScope,
-  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "runtimeRequests">,
+  projection: Pick<
+    OrchestrationV2ThreadProjection,
+    "thread" | "runs" | "providerTurns" | "runtimeRequests"
+  >,
   runCount: number,
   itemCount: number,
   shell: OrchestrationV2ThreadShell,
@@ -1732,6 +1951,7 @@ function threadDetail(
 ): OrchestratorMcpThreadDetail {
   const latest = ThreadManagementService.latestRun(projection);
   const active = ThreadManagementService.latestActiveRun(projection);
+  const telemetry = aggregateTelemetry(projection.providerTurns, projection.runs, nowMs);
   return {
     threadId: projection.thread.id,
     projectId: projection.thread.projectId,
@@ -1782,243 +2002,8 @@ function threadDetail(
     ...threadBackgroundWork(shell),
     createdAt: DateTime.formatIso(projection.thread.createdAt),
     updatedAt: DateTime.formatIso(projection.thread.updatedAt),
+    ...telemetry,
   };
-}
-
-type CompactTelemetryUsage = NonNullable<OrchestratorMcpDelegateTaskResult["usage"]>;
-
-type TelemetryProviderTurn = OrchestrationV2ThreadProjection["providerTurns"][number];
-
-function providerTurnUsage(
-  turn: Pick<TelemetryProviderTurn, "tokenUsage" | "turnTokenUsage">,
-): CompactTelemetryUsage | null {
-  const billed = turn.turnTokenUsage;
-  if (
-    billed !== undefined &&
-    billed.usageStatus !== "unavailable" &&
-    (billed.inputTokens !== undefined ||
-      billed.cachedInputTokens !== undefined ||
-      billed.outputTokens !== undefined ||
-      billed.reasoningTokens !== undefined)
-  ) {
-    return {
-      inputTokens: billed.inputTokens ?? 0,
-      cachedInputTokens: billed.cachedInputTokens ?? 0,
-      outputTokens: billed.outputTokens ?? 0,
-      reasoningTokens: billed.reasoningTokens ?? 0,
-    };
-  }
-  const live = turn.tokenUsage;
-  if (
-    live !== undefined &&
-    (live.inputTokens !== undefined ||
-      live.cachedInputTokens !== undefined ||
-      live.outputTokens !== undefined ||
-      live.reasoningOutputTokens !== undefined)
-  ) {
-    return {
-      inputTokens: live.inputTokens ?? 0,
-      cachedInputTokens: live.cachedInputTokens ?? 0,
-      outputTokens: live.outputTokens ?? 0,
-      reasoningTokens: live.reasoningOutputTokens ?? 0,
-    };
-  }
-  return null;
-}
-
-function toEpochMillisOrNull(value: DateTime.Utc | null | undefined): number | null {
-  return DateTime.isDateTime(value) ? DateTime.toEpochMillis(value) : null;
-}
-
-function providerTurnsForRuns(
-  providerTurns: ReadonlyArray<TelemetryProviderTurn> | undefined,
-  runs: ReadonlyArray<Pick<OrchestrationV2Run, "activeAttemptId" | "rootNodeId">>,
-): ReadonlyArray<TelemetryProviderTurn> {
-  if (providerTurns === undefined || providerTurns.length === 0 || runs.length === 0) return [];
-  const attemptIds = new Set<string>();
-  const rootNodeIds = new Set<string>();
-  for (const run of runs) {
-    if (run.activeAttemptId != null) attemptIds.add(run.activeAttemptId);
-    if (run.rootNodeId != null) rootNodeIds.add(run.rootNodeId);
-  }
-  if (attemptIds.size === 0 && rootNodeIds.size === 0) return [];
-  const matched: Array<TelemetryProviderTurn> = [];
-  const seen = new Set<unknown>();
-  for (const turn of providerTurns) {
-    const belongs =
-      (turn.runAttemptId != null && attemptIds.has(turn.runAttemptId)) ||
-      (turn.nodeId != null && rootNodeIds.has(turn.nodeId));
-    if (!belongs) continue;
-    const key = turn.id ?? turn;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    matched.push(turn);
-  }
-  return matched;
-}
-
-function sumTelemetryUsage(
-  turns: ReadonlyArray<Pick<TelemetryProviderTurn, "tokenUsage" | "turnTokenUsage">>,
-): CompactTelemetryUsage | null {
-  let total: {
-    inputTokens: number;
-    cachedInputTokens: number;
-    outputTokens: number;
-    reasoningTokens: number;
-  } | null = null;
-  for (const turn of turns) {
-    const usage = providerTurnUsage(turn);
-    if (usage === null) continue;
-    if (total === null) {
-      total = {
-        inputTokens: usage.inputTokens,
-        cachedInputTokens: usage.cachedInputTokens,
-        outputTokens: usage.outputTokens,
-        reasoningTokens: usage.reasoningTokens,
-      };
-    } else {
-      total.inputTokens += usage.inputTokens;
-      total.cachedInputTokens += usage.cachedInputTokens;
-      total.outputTokens += usage.outputTokens;
-      total.reasoningTokens += usage.reasoningTokens;
-    }
-  }
-  return total;
-}
-
-function runDurationMs(
-  run: Pick<OrchestrationV2Run, "status" | "startedAt" | "completedAt">,
-  nowMs: number,
-): number | null {
-  const startMs = toEpochMillisOrNull(run.startedAt);
-  if (startMs === null) return null;
-  const completedMs = toEpochMillisOrNull(run.completedAt);
-  const endMs =
-    completedMs !== null
-      ? completedMs
-      : ThreadManagementService.isTerminalRunStatus(run.status)
-        ? null
-        : nowMs;
-  if (endMs === null) return null;
-  return Math.max(0, Math.round(endMs - startMs));
-}
-
-function computeRunsTelemetry(
-  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
-  runs: ReadonlyArray<OrchestrationV2Run>,
-  nowMs: number,
-  options?: {
-    readonly isTerminal?: boolean;
-    readonly terminalCompletedAt?: DateTime.Utc | null;
-  },
-): {
-  readonly durationMs: number | null;
-  readonly activeDurationMs: number | null;
-  readonly usage: CompactTelemetryUsage | null;
-} {
-  let minStartMs: number | null = null;
-  let maxCompletedMs: number | null = null;
-  let hasActiveRun = false;
-  const intervals: Array<{ readonly start: number; readonly end: number }> = [];
-
-  for (const run of runs) {
-    const isActive = !ThreadManagementService.isTerminalRunStatus(run.status);
-    const startMs = toEpochMillisOrNull(run.startedAt);
-    if (isActive && startMs !== null) {
-      hasActiveRun = true;
-    }
-    if (startMs === null) continue;
-    if (minStartMs === null || startMs < minStartMs) minStartMs = startMs;
-    const completedMs = toEpochMillisOrNull(run.completedAt);
-    const endMs = completedMs !== null ? completedMs : isActive ? nowMs : null;
-    if (endMs !== null) {
-      if (completedMs !== null && (maxCompletedMs === null || endMs > maxCompletedMs)) {
-        maxCompletedMs = endMs;
-      }
-      intervals.push({ start: startMs, end: Math.max(startMs, endMs) });
-    }
-  }
-
-  let activeDurationMs: number | null = null;
-  if (intervals.length > 0) {
-    intervals.sort((a, b) => a.start - b.start || a.end - b.end);
-    let totalActive = 0;
-    let current = intervals[0]!;
-    for (let i = 1; i < intervals.length; i++) {
-      const next = intervals[i]!;
-      if (next.start <= current.end) {
-        current = { start: current.start, end: Math.max(current.end, next.end) };
-      } else {
-        totalActive += current.end - current.start;
-        current = next;
-      }
-    }
-    totalActive += current.end - current.start;
-    activeDurationMs = Math.max(0, Math.round(totalActive));
-  }
-
-  const isTerminal = options?.isTerminal ?? !hasActiveRun;
-  let wallEndMs: number | null = null;
-  if (minStartMs !== null) {
-    if (!isTerminal) {
-      wallEndMs = nowMs;
-    } else {
-      const taskCompletedMs = toEpochMillisOrNull(options?.terminalCompletedAt);
-      if (maxCompletedMs !== null && taskCompletedMs !== null) {
-        wallEndMs = Math.max(maxCompletedMs, taskCompletedMs);
-      } else {
-        wallEndMs = maxCompletedMs ?? taskCompletedMs;
-      }
-    }
-  }
-
-  const durationMs =
-    minStartMs !== null && wallEndMs !== null
-      ? Math.max(0, Math.round(wallEndMs - minStartMs))
-      : null;
-
-  return {
-    durationMs,
-    activeDurationMs,
-    usage: sumTelemetryUsage(providerTurnsForRuns(projection.providerTurns, runs)),
-  };
-}
-
-function runsForDelegatedTask(
-  child: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
-  taskId: NodeId,
-  followupRuns: ReadonlyArray<OrchestrationV2Run> | undefined,
-  fallbackRuns: ReadonlyArray<OrchestrationV2Run | undefined>,
-): ReadonlyArray<OrchestrationV2Run> {
-  const extra = fallbackRuns.filter((run): run is OrchestrationV2Run => run !== undefined);
-  if (followupRuns !== undefined) {
-    const byId = new Map<RunId, OrchestrationV2Run>();
-    for (const run of followupRuns) byId.set(run.id, run);
-    for (const run of extra) byId.set(run.id, run);
-    return [...byId.values()];
-  }
-  const otherTaskIds = new Set<NodeId>();
-  for (const run of child.runs) {
-    if (run.delegatedTaskId !== undefined && run.delegatedTaskId !== taskId) {
-      otherTaskIds.add(run.delegatedTaskId);
-    }
-  }
-  const baseRuns =
-    otherTaskIds.size === 0
-      ? child.runs
-      : (() => {
-          const excludedRunIds = new Set<RunId>();
-          for (const otherTaskId of otherTaskIds) {
-            for (const run of delegatedTaskRuns(child, otherTaskId)) {
-              excludedRunIds.add(run.id);
-            }
-          }
-          return child.runs.filter((run) => !excludedRunIds.has(run.id));
-        })();
-  if (baseRuns.length > 0) return baseRuns;
-  const byId = new Map<RunId, OrchestrationV2Run>();
-  for (const run of extra) byId.set(run.id, run);
-  return [...byId.values()];
 }
 
 function runExecutedModel(
@@ -2045,8 +2030,7 @@ function threadRun(
     requestedAt: DateTime.formatIso(run.requestedAt),
     startedAt: run.startedAt === null ? null : DateTime.formatIso(run.startedAt),
     completedAt: run.completedAt === null ? null : DateTime.formatIso(run.completedAt),
-    durationMs: runDurationMs(run, nowMs),
-    usage: sumTelemetryUsage(providerTurnsForRuns(projection.providerTurns, [run])),
+    ...runTelemetry(projection.providerTurns, run, nowMs),
   };
 }
 
@@ -2353,6 +2337,76 @@ const make = Effect.gen(function* () {
     NodeId,
     { readonly taskId: NodeId; readonly commandId: string }
   >();
+  const reviewRetryAdmissionLock = yield* KeyedLock.make<string>();
+  let reviewAttemptSequence = 0;
+  const preDispatchReviewFailuresByThread = new Map<
+    ThreadId,
+    {
+      readonly runId: RunId;
+      readonly failures: Array<{
+        readonly timestampMs: number;
+        readonly sequence: number;
+        readonly title?: string | undefined;
+        readonly detail: string;
+      }>;
+    }
+  >();
+  const dispatchedReviewSequenceByThread = new Map<
+    ThreadId,
+    { readonly runId: RunId; readonly sequences: Map<NodeId, number> }
+  >();
+
+  const pruneStaleReviewRetryState = (parentThreadId: ThreadId, activeRunId: RunId) => {
+    const preDispatch = preDispatchReviewFailuresByThread.get(parentThreadId);
+    if (preDispatch !== undefined && preDispatch.runId !== activeRunId) {
+      preDispatchReviewFailuresByThread.delete(parentThreadId);
+    }
+    const dispatched = dispatchedReviewSequenceByThread.get(parentThreadId);
+    if (dispatched !== undefined && dispatched.runId !== activeRunId) {
+      dispatchedReviewSequenceByThread.delete(parentThreadId);
+    }
+  };
+
+  const recordDispatchedReviewTask = (
+    parentThreadId: ThreadId,
+    parentRunId: RunId,
+    taskId: NodeId,
+  ) => {
+    pruneStaleReviewRetryState(parentThreadId, parentRunId);
+    let entry = dispatchedReviewSequenceByThread.get(parentThreadId);
+    if (entry === undefined) {
+      entry = { runId: parentRunId, sequences: new Map<NodeId, number>() };
+      dispatchedReviewSequenceByThread.set(parentThreadId, entry);
+    }
+    reviewAttemptSequence += 1;
+    entry.sequences.set(taskId, reviewAttemptSequence);
+  };
+
+  const recordPreDispatchReviewFailure = Effect.fn(
+    "OrchestratorMcpService.recordPreDispatchReviewFailure",
+  )(function* (
+    parentThreadId: ThreadId,
+    parentRunId: RunId,
+    title: string | undefined,
+    detail: string,
+    latestObservedTimestampMs: number,
+  ) {
+    pruneStaleReviewRetryState(parentThreadId, parentRunId);
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const timestampMs = Math.max(nowMs, latestObservedTimestampMs);
+    let entry = preDispatchReviewFailuresByThread.get(parentThreadId);
+    if (entry === undefined) {
+      entry = { runId: parentRunId, failures: [] };
+      preDispatchReviewFailuresByThread.set(parentThreadId, entry);
+    }
+    reviewAttemptSequence += 1;
+    entry.failures.push({
+      timestampMs,
+      sequence: reviewAttemptSequence,
+      ...(title === undefined ? {} : { title }),
+      detail: detail.trim() || "Review/audit delegation rejected before dispatch.",
+    });
+  });
 
   const resolveTeamScopeOption = Effect.fn("OrchestratorMcpService.resolveTeamScopeOption")(
     function* (threadId: ThreadId) {
@@ -3077,6 +3131,422 @@ const make = Effect.gen(function* () {
     return { scope: threadScope, parent } as const;
   });
 
+  const safeDateTimeMillis = (value: DateTime.Utc | null | undefined): number | undefined => {
+    if (value === null || value === undefined) return undefined;
+    try {
+      return DateTime.toEpochMillis(value);
+    } catch {
+      return undefined;
+    }
+  };
+
+  const extractChildReviewFailureDetail = Effect.fn(
+    "OrchestratorMcpService.extractChildReviewFailureDetail",
+  )(function* (
+    subagent: OrchestrationV2Subagent,
+    childControls: Pick<
+      OrchestrationV2ThreadProjection,
+      | "thread"
+      | "runs"
+      | "messages"
+      | "contextTransfers"
+      | "subagents"
+      | "providerThreads"
+      | "providerTurns"
+      | "runtimeRequests"
+      | "nodes"
+    >,
+    status: "failed" | "interrupted",
+  ) {
+    const childThreadId = subagent.childThreadId;
+    if (childThreadId === null) {
+      return (
+        subagent.result?.trim() ||
+        `Delegated review task ${subagent.id} ended with status "${status}".`
+      );
+    }
+    const childRun = delegatedTaskRun(childControls, subagent);
+    const progress = delegatedTaskProgress(childControls);
+    const followupRuns =
+      childRun?.delegatedTaskId === subagent.id
+        ? delegatedTaskRuns(childControls, subagent.id)
+        : undefined;
+    const taskResultRun =
+      followupRuns === undefined ? progress.resultRun : delegatedTaskResultRun(followupRuns);
+    const terminalRun = latestTerminalResultRun(childControls, childRun, undefined);
+    const reportRuns =
+      taskResultRun !== undefined ? delegatedTaskReportRuns(childControls, taskResultRun) : [];
+    const failedChildRuns = childControls.runs.filter((run) => run.status === "failed");
+    const resultRunIds = [
+      ...new Set(
+        [
+          taskResultRun?.id,
+          terminalRun?.id,
+          childRun?.id,
+          ...reportRuns.map((run) => run.id),
+        ].filter((id): id is RunId => id !== undefined),
+      ),
+    ];
+    const turnItemRunIds =
+      failedChildRuns.length === 0
+        ? resultRunIds
+        : [...new Set([...resultRunIds, ...failedChildRuns.map((run) => run.id)])];
+    const resultRecords = yield* threadManagement
+      .getThreadRecords(childThreadId, ["messages", "turnItems"], {
+        messageRoles: ["assistant"],
+        ...(resultRunIds.length > 0 ? { messageRunIds: resultRunIds } : {}),
+        ...(turnItemRunIds.length > 0 ? { turnItemRunIds } : {}),
+        turnItemTypes: ["assistant_message", "error", "system_notice"],
+      })
+      .pipe(
+        Effect.catchCause(() =>
+          Effect.succeed({
+            messages: [] as ReadonlyArray<OrchestrationV2ThreadProjection["messages"][number]>,
+            turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem>,
+          }),
+        ),
+      );
+    const targetRun = taskResultRun ?? terminalRun ?? childRun;
+    const rootFailureMessage =
+      targetRun !== undefined
+        ? latestRootProviderFailure(targetRun, resultRecords.turnItems)?.message.trim()
+        : undefined;
+    const fallbackErrorItem = resultRecords.turnItems.findLast(
+      (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "error" }> =>
+        item.type === "error" && item.failure.message.trim().length > 0,
+    );
+    const childProjection = {
+      ...childControls,
+      messages: [...childControls.messages, ...resultRecords.messages],
+      turnItems: resultRecords.turnItems,
+    };
+    const derivedText =
+      targetRun !== undefined
+        ? subagentResultForRun(
+            { ...childProjection, runs: targetRun.id === taskResultRun?.id ? reportRuns : [] },
+            targetRun,
+          ).text?.trim()
+        : undefined;
+    const fallbackAssistantItem = resultRecords.turnItems.findLast(
+      (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
+        item.type === "assistant_message" && item.text.trim().length > 0,
+    );
+    return (
+      subagent.result?.trim() ||
+      rootFailureMessage ||
+      fallbackErrorItem?.failure.message.trim() ||
+      derivedText ||
+      fallbackAssistantItem?.text.trim() ||
+      `Delegated review task ${subagent.id} ended with status "${status}".`
+    );
+  });
+
+  const resolveProjectedSubagentRetryOutcome = Effect.fn(
+    "OrchestratorMcpService.resolveProjectedSubagentRetryOutcome",
+  )(function* (subagent: OrchestrationV2Subagent): Effect.fn.Return<{
+    readonly outcome: ReviewDelegationAttemptRecord["outcome"];
+    readonly timestampMs: number;
+    readonly failureDetail?: string | undefined;
+  }> {
+    const baseTimestampMs =
+      safeDateTimeMillis(subagent.completedAt) ??
+      safeDateTimeMillis(subagent.startedAt) ??
+      safeDateTimeMillis(subagent.updatedAt) ??
+      0;
+    if (subagent.status === "cancelled" || subagent.cancelledRunId !== undefined) {
+      return { outcome: "cancelled", timestampMs: baseTimestampMs };
+    }
+    if (subagent.status === "completed") {
+      return { outcome: "completed", timestampMs: baseTimestampMs };
+    }
+    if (subagent.status === "failed" || subagent.status === "interrupted") {
+      const directResult = subagent.result?.trim();
+      if (directResult !== undefined && directResult.length > 0) {
+        return {
+          outcome: "failed",
+          timestampMs: baseTimestampMs,
+          failureDetail: directResult,
+        };
+      }
+      if (subagent.childThreadId === null) {
+        return {
+          outcome: "failed",
+          timestampMs: baseTimestampMs,
+          failureDetail: `Delegated review task ${subagent.id} ended with status "${subagent.status}".`,
+        };
+      }
+      const childControls = yield* threadManagement
+        .getThreadRecords(
+          subagent.childThreadId,
+          [
+            "runs",
+            "messages",
+            "contextTransfers",
+            "subagents",
+            "providerThreads",
+            "providerTurns",
+            "runtimeRequests",
+            "nodes",
+          ],
+          { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
+        )
+        .pipe(Effect.catchCause(() => Effect.succeed(null)));
+      const detail =
+        childControls === null
+          ? `Delegated review task ${subagent.id} ended with status "${subagent.status}".`
+          : yield* extractChildReviewFailureDetail(subagent, childControls, subagent.status);
+      return {
+        outcome: "failed",
+        timestampMs: baseTimestampMs,
+        failureDetail: detail,
+      };
+    }
+    if (subagent.childThreadId === null) {
+      return { outcome: "active", timestampMs: baseTimestampMs };
+    }
+    const childControls = yield* threadManagement
+      .getThreadRecords(
+        subagent.childThreadId,
+        [
+          "runs",
+          "messages",
+          "contextTransfers",
+          "subagents",
+          "providerThreads",
+          "providerTurns",
+          "runtimeRequests",
+          "nodes",
+        ],
+        { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
+      )
+      .pipe(Effect.catchCause(() => Effect.succeed(null)));
+    if (childControls === null || !Array.isArray(childControls.runs)) {
+      return { outcome: "active", timestampMs: baseTimestampMs };
+    }
+    const childRun = delegatedTaskRun(childControls, subagent);
+    const progress = delegatedTaskProgress(childControls);
+    const followupRuns =
+      childRun?.delegatedTaskId === subagent.id
+        ? delegatedTaskRuns(childControls, subagent.id)
+        : undefined;
+    const taskResultRun =
+      followupRuns === undefined ? progress.resultRun : delegatedTaskResultRun(followupRuns);
+    const taskWorkState =
+      followupRuns === undefined
+        ? progress.state
+        : !isTerminalTaskStatus(taskStatusForRun(taskResultRun))
+          ? "working"
+          : delegatedTaskAwaitsWork(followupRuns, childControls)
+            ? "waiting_for_children"
+            : "result_available";
+    const hasActiveChildRun = childControls.runs.some(ThreadManagementService.isActiveRun);
+    const hasQueuedChildRun = childControls.runs.some(
+      (run) => run.status === "queued" && run.queueHeld !== true,
+    );
+    const heldForRestart =
+      taskWorkState === "result_available" &&
+      (yield* Effect.suspend(() =>
+        threadManagement.delegatedTaskResultPending(
+          subagent.childThreadId!,
+          childRun?.delegatedTaskId,
+        ),
+      ).pipe(Effect.catchCause(() => Effect.succeed(false))));
+    if (hasActiveChildRun || hasQueuedChildRun || heldForRestart) {
+      return { outcome: "active", timestampMs: baseTimestampMs };
+    }
+    const runStatus = taskStatusForRun(taskResultRun ?? childRun);
+    const terminalRun = latestTerminalResultRun(childControls, childRun, undefined);
+    const terminalTimestampMs =
+      safeDateTimeMillis(terminalRun?.completedAt) ??
+      safeDateTimeMillis(taskResultRun?.completedAt) ??
+      baseTimestampMs;
+    if (runStatus === "completed") {
+      return { outcome: "completed", timestampMs: terminalTimestampMs };
+    }
+    if (runStatus === "cancelled") {
+      return { outcome: "cancelled", timestampMs: terminalTimestampMs };
+    }
+    if (runStatus === "failed" || runStatus === "interrupted") {
+      const detail = yield* extractChildReviewFailureDetail(subagent, childControls, runStatus);
+      return {
+        outcome: "failed",
+        timestampMs: terminalTimestampMs,
+        failureDetail: detail,
+      };
+    }
+    return { outcome: "active", timestampMs: baseTimestampMs };
+  });
+
+  const withReviewRetryAdmissionGuard = <A>(
+    parentThreadId: ThreadId,
+    parentRunId: RunId,
+    input: OrchestratorMcpDelegateTaskInput,
+    options: {
+      readonly isAccepted: () => Effect.Effect<boolean, OrchestratorMcpFailure>;
+      readonly extractTaskId: (value: A) => NodeId;
+    },
+    runAdmission: Effect.Effect<A, OrchestratorMcpFailure>,
+  ): Effect.Effect<A, OrchestratorMcpFailure> =>
+    reviewRetryAdmissionLock.withLock(
+      `${parentThreadId}:${parentRunId}`,
+      Effect.gen(function* () {
+        pruneStaleReviewRetryState(parentThreadId, parentRunId);
+        const accepted = yield* options.isAccepted();
+        const parentRecords = yield* loadThreadRecords(parentThreadId, ["subagents"]);
+        const parentSubagents = Array.isArray(parentRecords.subagents)
+          ? parentRecords.subagents
+          : [];
+        const subagentsById = new Map<NodeId, OrchestrationV2Subagent>();
+        for (const candidate of parentSubagents) {
+          subagentsById.set(candidate.id, candidate);
+        }
+        const relevantTaskIds = new Set<NodeId>();
+        for (const candidate of parentSubagents) {
+          if (
+            candidate.origin === "app_owned" &&
+            candidate.threadId === parentThreadId &&
+            candidate.runId === parentRunId
+          ) {
+            relevantTaskIds.add(candidate.id);
+            let ancestorId: NodeId | undefined = candidate.resumedFromTaskId;
+            while (ancestorId !== undefined && !relevantTaskIds.has(ancestorId)) {
+              relevantTaskIds.add(ancestorId);
+              ancestorId = subagentsById.get(ancestorId)?.resumedFromTaskId;
+            }
+          }
+        }
+        if (input.resumeFromTaskId !== undefined) {
+          let ancestorId: NodeId | undefined = input.resumeFromTaskId;
+          while (ancestorId !== undefined && !relevantTaskIds.has(ancestorId)) {
+            relevantTaskIds.add(ancestorId);
+            ancestorId = subagentsById.get(ancestorId)?.resumedFromTaskId;
+          }
+        }
+        const ownerRoleById = new Map<NodeId, string | undefined>();
+        for (const taskId of relevantTaskIds) {
+          const context = yield* loadDelegatedTaskContext(parentThreadId, taskId);
+          ownerRoleById.set(taskId, context?.ownerRole);
+        }
+        const classificationSubagents: ReadonlyArray<ReviewDelegationClassificationSubagent> =
+          parentSubagents.map((candidate) => ({
+            id: candidate.id,
+            prompt: candidate.prompt,
+            title: candidate.title,
+            resumedFromTaskId: candidate.resumedFromTaskId,
+            ownerRole: ownerRoleById.get(candidate.id),
+          }));
+        const isReview = isReviewOrAuditDelegation({
+          role: input.role,
+          task: input.task,
+          title: input.title,
+          resumeFromTaskId: input.resumeFromTaskId,
+          subagents: classificationSubagents,
+        });
+        if (!isReview) {
+          return yield* runAdmission;
+        }
+        let latestObservedTimestampMs = 0;
+        if (!accepted) {
+          const attempts: Array<ReviewDelegationAttemptRecord> = [];
+          const dispatchedSequences = dispatchedReviewSequenceByThread.get(parentThreadId);
+          for (let index = 0; index < parentSubagents.length; index += 1) {
+            const candidate = parentSubagents[index]!;
+            if (
+              candidate.origin !== "app_owned" ||
+              candidate.threadId !== parentThreadId ||
+              candidate.runId !== parentRunId
+            ) {
+              continue;
+            }
+            if (
+              !isReviewOrAuditDelegation({
+                ownerRole: ownerRoleById.get(candidate.id),
+                task: candidate.prompt,
+                title: candidate.title,
+                resumeFromTaskId: candidate.resumedFromTaskId,
+                subagents: classificationSubagents,
+              })
+            ) {
+              continue;
+            }
+            const resolved = yield* resolveProjectedSubagentRetryOutcome(candidate);
+            if (resolved.timestampMs > latestObservedTimestampMs) {
+              latestObservedTimestampMs = resolved.timestampMs;
+            }
+            const seq =
+              dispatchedSequences?.runId === parentRunId
+                ? dispatchedSequences.sequences.get(candidate.id)
+                : undefined;
+            attempts.push({
+              kind: "projected",
+              outcome: resolved.outcome,
+              timestampMs: resolved.timestampMs,
+              ...(seq === undefined ? {} : { sequence: seq }),
+              projectionIndex: index,
+              taskId: candidate.id,
+              title: candidate.title,
+              ...(resolved.failureDetail === undefined
+                ? {}
+                : { failureDetail: resolved.failureDetail }),
+            });
+          }
+          const preDispatch = preDispatchReviewFailuresByThread.get(parentThreadId);
+          if (preDispatch !== undefined && preDispatch.runId === parentRunId) {
+            for (const entry of preDispatch.failures) {
+              if (entry.timestampMs > latestObservedTimestampMs) {
+                latestObservedTimestampMs = entry.timestampMs;
+              }
+              attempts.push({
+                kind: "pre_dispatch",
+                outcome: "failed",
+                timestampMs: entry.timestampMs,
+                sequence: entry.sequence,
+                ...(entry.title === undefined ? {} : { title: entry.title }),
+                failureDetail: entry.detail,
+              });
+            }
+          }
+          const streak = evaluateReviewDelegationRetryStreak(attempts);
+          if (streak.consecutiveFailures >= MAX_CONSECUTIVE_FAILED_REVIEW_DELEGATIONS) {
+            return yield* failure(
+              "invalid_request",
+              formatReviewDelegationRetryCapMessage(
+                streak,
+                MAX_CONSECUTIVE_FAILED_REVIEW_DELEGATIONS,
+              ),
+            );
+          }
+        }
+        const admitted = yield* runAdmission.pipe(
+          Effect.tapError((error) =>
+            Effect.gen(function* () {
+              if (
+                accepted ||
+                error._tag !== "OrchestratorMcpFailure" ||
+                error.code === "parent_not_active"
+              ) {
+                return;
+              }
+              const committed = yield* options.isAccepted().pipe(Effect.orElseSucceed(() => false));
+              if (!committed) {
+                yield* recordPreDispatchReviewFailure(
+                  parentThreadId,
+                  parentRunId,
+                  input.title,
+                  error.message,
+                  latestObservedTimestampMs,
+                );
+              }
+            }),
+          ),
+        );
+        if (!accepted) {
+          recordDispatchedReviewTask(parentThreadId, parentRunId, options.extractTaskId(admitted));
+        }
+        return admitted;
+      }),
+    );
+
   const resolveProjectTarget = (
     parent: Pick<OrchestrationV2ThreadProjection, "thread"> | undefined,
     projectId: ProjectId | undefined,
@@ -3793,16 +4263,23 @@ const make = Effect.gen(function* () {
         })
       : undefined;
     const nowMs = yield* Clock.currentTimeMillis;
-    const telemetryRuns = runsForDelegatedTask(childControls, task.id, followupRuns, [
+    const telemetryRuns = delegatedTaskTelemetryRuns(childControls, task.id, followupRuns, [
       childRun,
       taskResultRun,
       terminalRun,
-      activeOrQueuedRecoveryRun,
+      executionRun,
     ]);
-    const telemetry = computeRunsTelemetry(childControls, telemetryRuns, nowMs, {
-      isTerminal: isTerminalTaskStatus(status),
-      terminalCompletedAt: task.completedAt,
-    });
+    const allRunsOwnedByTask =
+      telemetryRuns.length > 0 && telemetryRuns.length === childControls.runs.length;
+    const taskTelemetry = aggregateTelemetry(
+      childControls.providerTurns,
+      telemetryRuns,
+      nowMs,
+      allRunsOwnedByTask,
+    );
+    const taskDurationMs =
+      taskTelemetry.durationMs ??
+      elapsedMs(task.startedAt, task.completedAt, !isTerminalTaskStatus(status), nowMs);
     const result = {
       taskId: task.id,
       childThreadId: task.childThreadId,
@@ -3855,9 +4332,9 @@ const make = Effect.gen(function* () {
         : {}),
       ...(task.tokenBudget === undefined ? {} : { tokenBudget: task.tokenBudget }),
       ...(task.tokenBudgetState === undefined ? {} : { tokenBudgetState: task.tokenBudgetState }),
-      durationMs: telemetry.durationMs,
-      activeDurationMs: telemetry.activeDurationMs,
-      usage: telemetry.usage,
+      durationMs: taskDurationMs,
+      activeDurationMs: taskTelemetry.activeDurationMs,
+      usage: taskTelemetry.usage,
     } satisfies OrchestratorMcpDelegateTaskResult;
     const response: OrchestratorMcpDelegateTaskResult =
       endsTaskWait(result) || task.completionDelivery?.state === "disposed"
@@ -3910,7 +4387,8 @@ const make = Effect.gen(function* () {
     wakePolicyRequestKey: string,
     requestedTimeoutMs: number | undefined,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
-    const acpWaitCapMs = acpCallerWaitCapMs(yield* loadProviders, scope.thread.providerInstanceId);
+    const providers = yield* loadProviders;
+    const acpWaitCapMs = acpCallerWaitCapMs(providers, scope.thread.providerInstanceId);
     const timeoutMs = Math.min(
       maxWaitTimeoutMs,
       acpWaitCapMs ?? maxWaitTimeoutMs,
@@ -3989,7 +4467,12 @@ const make = Effect.gen(function* () {
     if (isTerminalTaskStatus(result.status) && !result.waitTimedOut) {
       waitDeliveredTaskRunByTaskId.set(taskId, result.latestTerminalRunId ?? result.childRunId);
     }
-    return result;
+    const inlineCapBytes = acpCallerInlineCapBytes({
+      providerInstanceId: scope.thread.providerInstanceId,
+      providers,
+    });
+    if (inlineCapBytes === undefined) return result;
+    return capTaskStatusForInline(result, inlineCapBytes);
   });
 
   const loadHandoffContext = Effect.fn("OrchestratorMcpService.loadHandoffContext")(function* (
@@ -4655,21 +5138,6 @@ const make = Effect.gen(function* () {
         );
     }
     const nowMs = yield* Clock.currentTimeMillis;
-    const remoteTelemetry = yield* Effect.suspend(() =>
-      remoteDelegation.taskTelemetry === undefined
-        ? Effect.succeed(null)
-        : remoteDelegation.taskTelemetry(task.id),
-    ).pipe(Effect.catchDefect(() => Effect.succeed(null)));
-    const taskStartedMs = toEpochMillisOrNull(task.startedAt);
-    const taskCompletedMs = toEpochMillisOrNull(task.completedAt);
-    const fallbackDurationMs =
-      status === "starting" || taskStartedMs === null
-        ? null
-        : terminal
-          ? taskCompletedMs === null
-            ? null
-            : Math.max(0, Math.round(taskCompletedMs - taskStartedMs))
-          : Math.max(0, Math.round(nowMs - taskStartedMs));
     return {
       taskId: task.id,
       childThreadId: null,
@@ -4699,12 +5167,9 @@ const make = Effect.gen(function* () {
       hasPendingQuestion: false,
       pendingApproval: null,
       waitTimedOut,
-      durationMs:
-        remoteTelemetry?.durationMs !== undefined && remoteTelemetry.durationMs !== null
-          ? remoteTelemetry.durationMs
-          : fallbackDurationMs,
-      activeDurationMs: remoteTelemetry?.activeDurationMs ?? null,
-      usage: remoteTelemetry?.usage ?? null,
+      durationMs: elapsedMs(task.startedAt, task.completedAt, !terminal, nowMs),
+      activeDurationMs: null,
+      usage: null,
     } satisfies OrchestratorMcpDelegateTaskResult;
   });
 
@@ -5509,10 +5974,27 @@ const make = Effect.gen(function* () {
       const callerRole = yield* resolveCallerDelegatedRole(scope, threadManagement, parent.thread);
       const denial = restrictedDelegateTaskDenial(callerRole, input);
       if (denial !== undefined) return yield* denial;
+      const latestActiveParentRun = parent.runs
+        .filter(ThreadManagementService.isActiveRun)
+        .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+      const activeOwnedParentRun =
+        latestActiveParentRun !== undefined &&
+        latestActiveParentRun.rootNodeId !== null &&
+        latestActiveParentRun.providerInstanceId === scope.thread.providerInstanceId
+          ? latestActiveParentRun
+          : undefined;
+      if (activeOwnedParentRun !== undefined) {
+        pruneStaleReviewRetryState(scope.thread.threadId, activeOwnedParentRun.id);
+      }
+      const mayBeReviewDelegation =
+        activeOwnedParentRun !== undefined &&
+        (isReviewOrAuditDelegation({
+          role: input.role,
+          task: input.task,
+          title: input.title,
+        }) ||
+          input.resumeFromTaskId !== undefined);
       const explicitTokenBudgetOverride = input.tokenBudget !== undefined;
-      const validatedTokenBudgetOverride = yield* validateAndNormalizeTokenBudget(
-        input.tokenBudget,
-      );
       const resumeFromTaskId = input.resumeFromTaskId;
       const requestedChecklistItemId = input.checklistItemId?.trim() || undefined;
       const requestedOwnerRole = normalizeDelegatedOwnerRole(input.role, input.task, input.title);
@@ -5966,7 +6448,7 @@ const make = Effect.gen(function* () {
             });
         const remoteTokenBudget =
           input.tokenBudget !== undefined
-            ? validatedTokenBudgetOverride
+            ? yield* validateAndNormalizeTokenBudget(input.tokenBudget)
             : yield* serverSettings.getSettings.pipe(
                 Effect.map((settings) =>
                   resolveRoleTokenBudget(settings, requestedOwnerRole, {
@@ -6058,505 +6540,592 @@ const make = Effect.gen(function* () {
           }
           return taskId;
         });
-        const taskId = yield* Option.isSome(store)
+        const remoteAdmission = Option.isSome(store)
           ? withTeamDelegatedTaskRegistration(store.value.scope, dispatch)
           : dispatch;
+        const taskId =
+          activeOwnedParentRun !== undefined && mayBeReviewDelegation
+            ? yield* withReviewRetryAdmissionGuard(
+                scope.thread.threadId,
+                activeOwnedParentRun.id,
+                input,
+                {
+                  isAccepted: () =>
+                    input.clientRequestId === undefined
+                      ? Effect.succeed(false)
+                      : threadManagement.hasReceipt(remoteCommandId),
+                  extractTaskId: (id) => id,
+                },
+                remoteAdmission,
+              )
+            : yield* remoteAdmission;
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
           : readTask(scope, taskId, false, true);
       }
-      const leafInspectorRefusal = leafInspectorDelegationRefused(input);
-      if (leafInspectorRefusal !== undefined) {
-        return yield* failure("invalid_request", leafInspectorRefusal);
-      }
-      if (
-        input.target?.projectId !== undefined &&
-        input.target.projectId !== parent.thread.projectId
-      ) {
-        return yield* failure(
-          "invalid_request",
-          "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
-        );
-      }
-      const providers = yield* loadProviders;
-      const specialistRole = resolveSpecialistRoleId(input.role, input.task, input.title);
-      const reviewerModes =
-        input.role === "review" ||
-        specialistRole === "reviewer" ||
-        specialistRole === "security-reviewer"
-          ? reviewerDelegationModes(input)
-          : undefined;
-      const readOnlySpecialistModes =
-        reviewerModes === undefined &&
-        (specialistRole === "architect" || specialistRole === "researcher")
-          ? readOnlySpecialistDelegationModes(input)
-          : undefined;
-      const readOnlyClampedModes = reviewerModes ?? readOnlySpecialistModes;
-      let delegateInput =
-        input.role === "planner"
-          ? { ...input, ...plannerDelegationModes(input) }
-          : readOnlyClampedModes !== undefined
-            ? {
-                ...input,
-                runtimeMode: readOnlyClampedModes.runtimeMode,
-                interactionMode: readOnlyClampedModes.interactionMode,
-              }
-            : input;
-      let defaultRoleSelection: ModelSelection | undefined;
-      let loadedSettings: ServerSettingsData | undefined;
-      let effectiveRoles: ReadonlyArray<AgentRole> | undefined;
-      const ensureEffectiveRoles = Effect.gen(function* () {
-        if (loadedSettings === undefined) {
-          loadedSettings = yield* serverSettings.getSettings.pipe(
-            Effect.mapError(() =>
-              failure("orchestration_error", "Unable to read server settings."),
-            ),
-          );
-        }
-        if (effectiveRoles === undefined) {
-          const resolvedProjectSettings = resolveProjectSettings(
-            loadedSettings,
-            parent.thread.projectId,
-          ).settings;
-          effectiveRoles = normalizeAgentRoles(
-            parent.thread.agentRoles ?? resolvedProjectSettings.agentRoles ?? DEFAULT_AGENT_ROLES,
-          );
-        }
-        return { settings: loadedSettings, roles: effectiveRoles } as const;
-      });
-      if ((input.role !== undefined && input.role !== "general") || specialistRole !== undefined) {
-        const { settings, roles } = yield* ensureEffectiveRoles;
-        const resolvedProjectSettings = resolveProjectSettings(
-          settings,
-          parent.thread.projectId,
-        ).settings;
-        const assignments =
-          parent.thread.agentRoleAssignments ?? resolvedProjectSettings.agentRoleAssignments;
-        const roleAliases = { implementation: "coder", design: "designer", review: "reviewer" };
-        const role = input.role;
-        const alias =
-          role === "implementation" || role === "design" || role === "review"
-            ? roleAliases[role]
-            : role;
-        const roleDefinition =
-          findDelegatedRole(roles, role) ?? findDelegatedRole(roles, specialistRole);
-        const assignedSelection =
-          (specialistRole !== undefined ? assignments?.[specialistRole] : undefined) ??
-          (role !== undefined ? assignments?.[role] : undefined) ??
-          (alias !== undefined ? assignments?.[alias] : undefined);
-        const routineSelection = roleDefinition?.routineModelSelection ?? undefined;
-        const fallbackSelection = roleDefinition?.fallbackModelSelection ?? undefined;
-        const requestedTier: OrchestratorMcpTaskTier | undefined = input.tier;
-        const tierSelection =
-          requestedTier === "routine" ? (routineSelection ?? assignedSelection) : assignedSelection;
-        const canonicalModelSlug = (
-          provider: ServerProvider | undefined,
-          modelSlug: string,
-        ): string =>
-          provider === undefined
-            ? modelSlug
-            : (advertisedModel(provider, modelSlug)?.slug ?? modelSlug);
-        const matchesSelection = (
-          candidate: ModelSelection | undefined,
-        ): candidate is ModelSelection => {
-          if (candidate === undefined) return false;
-          const candidateProvider = providers.find(
-            (provider) => provider.instanceId === candidate.instanceId,
-          );
-          return (
-            (input.target?.providerInstanceId === undefined ||
-              input.target.providerInstanceId === candidate.instanceId) &&
-            (input.target?.driverKind === undefined ||
-              input.target.driverKind === candidateProvider?.driver) &&
-            (input.target?.model === undefined ||
-              input.target.model === candidate.model ||
-              canonicalModelSlug(candidateProvider, input.target.model) ===
-                canonicalModelSlug(candidateProvider, candidate.model))
-          );
-        };
-        if (
-          role === "inspector" &&
-          assignedSelection === undefined &&
-          routineSelection === undefined
-        ) {
-          return yield* failure(
-            "invalid_request",
-            "No Inspector teammate is configured. Assign Inspector in agent team settings or pass target with the Inspector provider and model.",
-          );
-        }
-        const hasTargetSelector =
-          input.target?.providerInstanceId !== undefined ||
-          input.target?.driverKind !== undefined ||
-          input.target?.model !== undefined;
-        const roleCandidateSelections =
-          hasTargetSelector || role === "inspector"
-            ? [tierSelection, assignedSelection, routineSelection, fallbackSelection]
-            : [tierSelection];
-        const selectedRoleTarget = roleCandidateSelections.find(matchesSelection);
-        if (role === "inspector" && selectedRoleTarget === undefined) {
-          return yield* failure(
-            "invalid_request",
-            'role "inspector" must target the configured Inspector teammate. Omit target or pass its providerInstanceId and model.',
-          );
-        }
-        if (selectedRoleTarget !== undefined) {
-          defaultRoleSelection = selectedRoleTarget;
-          delegateInput = {
-            ...delegateInput,
-            ...(role === "inspector" ? leafInspectorDelegationModes() : {}),
-            target: {
-              ...input.target,
-              providerInstanceId: selectedRoleTarget.instanceId,
-              model: selectedRoleTarget.model,
-            },
-          };
-        }
-      }
-      const parentRun = parent.runs
-        .filter(ThreadManagementService.isActiveRun)
-        .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-      if (
-        parentRun === undefined ||
-        parentRun.rootNodeId === null ||
-        parentRun.providerInstanceId !== scope.thread.providerInstanceId
-      ) {
-        return yield* failure(
-          "parent_not_active",
-          "Delegated tasks require an active run owned by this MCP provider session.",
-        );
-      }
-      const parentNodeId = parentRun.rootNodeId;
       const key = yield* requestKey(input.clientRequestId);
       const commandId = stableCommandId({
         scope,
         requestKey: key,
         operation: "delegate-task",
       });
-      const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
-      const store = yield* resolveTeamScopeOption(scope.thread.threadId);
-      const independentReviewer = isIndependentReviewerRole(
-        delegateInput.role,
-        delegateInput.task,
-        delegateInput.title,
-      );
-      const handoffContext = isRetryOfAcceptedDelegation
-        ? undefined
-        : yield* loadHandoffContext(scope, delegateInput.handoffTaskIds, {
-            independentReviewer,
-          });
-      const dispatchDelegatedTask = Effect.gen(function* () {
-        const plannedTaskId = IdAllocator.derive.delegatedTaskNode({ commandId });
-        const plannedChildThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
-        const accepted =
-          isRetryOfAcceptedDelegation || (yield* threadManagement.hasReceipt(commandId));
-        const existingContext =
-          accepted && Option.isSome(store)
-            ? yield* store.value.provide(
-                readTeamDelegatedTaskContext(store.value.scope, plannedTaskId, commandId),
-              )
-            : undefined;
-        const resumeSource =
-          resumeFromTaskId === undefined || accepted
-            ? undefined
-            : yield* resolveResumableSourceTask(
-                scope,
-                parent.thread,
-                callerRole,
-                resumeFromTaskId,
-                store,
-              );
+      const admitLocalDelegation = Effect.gen(function* () {
+        const validatedTokenBudgetOverride = yield* validateAndNormalizeTokenBudget(
+          input.tokenBudget,
+        );
+        const leafInspectorRefusal = leafInspectorDelegationRefused(input);
+        if (leafInspectorRefusal !== undefined) {
+          return yield* failure("invalid_request", leafInspectorRefusal);
+        }
         if (
-          resumeSource !== undefined &&
-          requestedChecklistItemId !== undefined &&
-          resumeSource.priorContext?.checklistItemId !== undefined &&
-          requestedChecklistItemId !== resumeSource.priorContext.checklistItemId
+          input.target?.projectId !== undefined &&
+          input.target.projectId !== parent.thread.projectId
         ) {
           return yield* failure(
             "invalid_request",
-            `Cannot change checklistItemId when resuming task ${resumeSource.sourceTask.id} (expected ${resumeSource.priorContext.checklistItemId}).`,
+            "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
           );
         }
-        const effectiveChecklistItemId =
-          requestedChecklistItemId ??
-          existingContext?.checklistItemId ??
-          resumeSource?.priorContext?.checklistItemId;
-        const effectiveRecordToScratchpad =
-          input.recordToScratchpad ??
-          existingContext?.recordToScratchpad ??
-          resumeSource?.priorContext?.recordToScratchpad;
-        const effectiveOwnerRole =
-          requestedOwnerRole ?? existingContext?.ownerRole ?? resumeSource?.priorContext?.ownerRole;
-        const mergedHandoffIds = [
-          ...new Set([
-            ...(existingContext?.handoffTaskIds ?? []),
-            ...(resumeSource?.priorContext?.handoffTaskIds ?? []),
-            ...(requestedHandoffTaskIds ?? []),
-          ]),
-        ];
-        const effectiveHandoffTaskIds =
-          mergedHandoffIds.length === 0 ? undefined : (mergedHandoffIds as ReadonlyArray<NodeId>);
-        const needsTeamLifecycle =
-          effectiveChecklistItemId !== undefined || effectiveRecordToScratchpad !== undefined;
-        if (needsTeamLifecycle && Option.isNone(store)) {
-          return yield* failure(
-            "invalid_request",
-            "checklistItemId and recordToScratchpad require a configured team scratchpad store.",
-          );
-        }
-        if (resumeSource !== undefined && !accepted) {
-          const inMemoryDuplicate = resumedBySourceTaskId.get(resumeSource.sourceTask.id);
-          if (inMemoryDuplicate !== undefined && inMemoryDuplicate.commandId !== commandId) {
-            return yield* failure(
-              "invalid_request",
-              `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${inMemoryDuplicate.taskId}.`,
-            );
-          }
-          const projectedDuplicate = resumeSource.parentSubagents.find(
-            (candidate) =>
-              candidate.resumedFromTaskId === resumeSource.sourceTask.id &&
-              candidate.id !== plannedTaskId,
-          );
-          if (projectedDuplicate !== undefined) {
-            return yield* failure(
-              "invalid_request",
-              `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${projectedDuplicate.id}.`,
-            );
-          }
-          if (Option.isSome(store)) {
-            const persistedDuplicate = yield* store.value.provide(
-              findTeamDelegatedTaskContextByResumedFrom(
-                store.value.scope,
-                resumeSource.sourceTask.id,
-                { taskId: plannedTaskId, commandId },
+        const providers = yield* loadProviders;
+        const specialistRole = resolveSpecialistRoleId(input.role, input.task, input.title);
+        const reviewerModes =
+          input.role === "review" ||
+          specialistRole === "reviewer" ||
+          specialistRole === "security-reviewer"
+            ? reviewerDelegationModes(input)
+            : undefined;
+        const readOnlySpecialistModes =
+          reviewerModes === undefined &&
+          (specialistRole === "architect" || specialistRole === "researcher")
+            ? readOnlySpecialistDelegationModes(input)
+            : undefined;
+        const readOnlyClampedModes = reviewerModes ?? readOnlySpecialistModes;
+        let delegateInput =
+          input.role === "planner"
+            ? { ...input, ...plannerDelegationModes(input) }
+            : readOnlyClampedModes !== undefined
+              ? {
+                  ...input,
+                  runtimeMode: readOnlyClampedModes.runtimeMode,
+                  interactionMode: readOnlyClampedModes.interactionMode,
+                }
+              : input;
+        let defaultRoleSelection: ModelSelection | undefined;
+        let loadedSettings: ServerSettingsData | undefined;
+        let effectiveRoles: ReadonlyArray<AgentRole> | undefined;
+        const ensureEffectiveRoles = Effect.gen(function* () {
+          if (loadedSettings === undefined) {
+            loadedSettings = yield* serverSettings.getSettings.pipe(
+              Effect.mapError(() =>
+                failure("orchestration_error", "Unable to read server settings."),
               ),
             );
-            if (persistedDuplicate !== undefined) {
-              return yield* failure(
-                "invalid_request",
-                `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${persistedDuplicate.taskId}.`,
-              );
-            }
           }
-        }
-        const priorClaimToken = resumeSource?.priorContext?.claimToken;
-        const priorChildThreadId = resumeSource?.sourceChildThreadId ?? null;
-        let effectiveUsageSaver: UsageSaverSettings | undefined;
-        let validatedContextWindowTokens: number | null | undefined;
-        if (!accepted) {
-          const { settings } = yield* ensureEffectiveRoles;
+          if (effectiveRoles === undefined) {
+            const resolvedProjectSettings = resolveProjectSettings(
+              loadedSettings,
+              parent.thread.projectId,
+            ).settings;
+            effectiveRoles = normalizeAgentRoles(
+              parent.thread.agentRoles ?? resolvedProjectSettings.agentRoles ?? DEFAULT_AGENT_ROLES,
+            );
+          }
+          return { settings: loadedSettings, roles: effectiveRoles } as const;
+        });
+        if (
+          (input.role !== undefined && input.role !== "general") ||
+          specialistRole !== undefined
+        ) {
+          const { settings, roles } = yield* ensureEffectiveRoles;
           const resolvedProjectSettings = resolveProjectSettings(
             settings,
             parent.thread.projectId,
           ).settings;
-          const orchestrationPolicy =
-            settings.adaptiveExecution?.orchestrationPolicy ??
-            DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY;
-          effectiveUsageSaver =
-            resolvedProjectSettings.usageSaver ??
-            settings.usageSaver ??
-            settings.adaptiveExecution?.usageSaver ??
-            DEFAULT_USAGE_SAVER_SETTINGS;
-          const usageSaverProfile = resolveUsageSaverProfile(effectiveUsageSaver);
-          const effectiveMaxParallelAgents = Math.max(
-            1,
-            Math.min(orchestrationPolicy.maxParallelAgents, usageSaverProfile.maxParallelAgentsCap),
-          );
-          const { subagents: parentSubagents } = yield* loadThreadRecords(scope.thread.threadId, [
-            "subagents",
-          ]);
-          const peerAppOwnedSubagents = parentSubagents.filter(
-            (candidate) =>
-              candidate.origin === "app_owned" &&
-              candidate.id !== plannedTaskId &&
-              candidate.id !== resumeSource?.sourceTask.id,
-          );
-          const activePeerSubagents = peerAppOwnedSubagents.filter((candidate) =>
-            isOrchestrationV2WorkActive(candidate.status),
-          );
-          const readDelegatedTaskContextUnlocked = Effect.fn(
-            "OrchestratorMcpService.readDelegatedTaskContextUnlocked",
-          )(function* (candidateTaskId: NodeId) {
-            const cached = delegatedTaskContextByTaskId.get(candidateTaskId);
-            if (cached !== undefined) return cached;
-            if (Option.isNone(store)) return undefined;
-            const persisted = yield* store.value
-              .provide(readTeamDelegatedTaskContext(store.value.scope, candidateTaskId))
-              .pipe(Effect.catchCause(() => Effect.undefined));
-            if (persisted !== undefined) {
-              delegatedTaskContextByTaskId.set(candidateTaskId, persisted);
-            }
-            return persisted;
-          });
-          if (effectiveChecklistItemId !== undefined) {
-            const checklistSnapshot = Option.isSome(store)
-              ? yield* store.value
-                  .provide(readTeamChecklist(store.value.scope))
-                  .pipe(Effect.catchCause(() => Effect.undefined))
-              : undefined;
-            const currentChecklistItem = checklistSnapshot?.items.find(
-              (candidate) => candidate.id === effectiveChecklistItemId,
+          const assignments =
+            parent.thread.agentRoleAssignments ?? resolvedProjectSettings.agentRoleAssignments;
+          const roleAliases = { implementation: "coder", design: "designer", review: "reviewer" };
+          const role = input.role;
+          const alias =
+            role === "implementation" || role === "design" || role === "review"
+              ? roleAliases[role]
+              : role;
+          const roleDefinition =
+            findDelegatedRole(roles, role) ?? findDelegatedRole(roles, specialistRole);
+          const assignedSelection =
+            (specialistRole !== undefined ? assignments?.[specialistRole] : undefined) ??
+            (role !== undefined ? assignments?.[role] : undefined) ??
+            (alias !== undefined ? assignments?.[alias] : undefined);
+          const routineSelection = roleDefinition?.routineModelSelection ?? undefined;
+          const fallbackSelection = roleDefinition?.fallbackModelSelection ?? undefined;
+          const requestedTier: OrchestratorMcpTaskTier | undefined = input.tier;
+          const tierSelection =
+            requestedTier === "routine"
+              ? (routineSelection ?? assignedSelection)
+              : assignedSelection;
+          const canonicalModelSlug = (
+            provider: ServerProvider | undefined,
+            modelSlug: string,
+          ): string =>
+            provider === undefined
+              ? modelSlug
+              : (advertisedModel(provider, modelSlug)?.slug ?? modelSlug);
+          const matchesSelection = (
+            candidate: ModelSelection | undefined,
+          ): candidate is ModelSelection => {
+            if (candidate === undefined) return false;
+            const candidateProvider = providers.find(
+              (provider) => provider.instanceId === candidate.instanceId,
             );
-            const itemClaimedOrUnknown =
-              currentChecklistItem === undefined || currentChecklistItem.status === "in_progress";
-            if (itemClaimedOrUnknown) {
-              for (const activeCandidate of activePeerSubagents) {
-                const activeContext = yield* readDelegatedTaskContextUnlocked(activeCandidate.id);
-                if (activeContext?.checklistItemId === effectiveChecklistItemId) {
-                  return yield* failure(
-                    "invalid_request",
-                    `Checklist item ${effectiveChecklistItemId} is already assigned to active task ${activeCandidate.id}. Wait for it to finish or cancel it before reassigning.`,
-                  );
+            return (
+              (input.target?.providerInstanceId === undefined ||
+                input.target.providerInstanceId === candidate.instanceId) &&
+              (input.target?.driverKind === undefined ||
+                input.target.driverKind === candidateProvider?.driver) &&
+              (input.target?.model === undefined ||
+                input.target.model === candidate.model ||
+                canonicalModelSlug(candidateProvider, input.target.model) ===
+                  canonicalModelSlug(candidateProvider, candidate.model))
+            );
+          };
+          if (
+            role === "inspector" &&
+            assignedSelection === undefined &&
+            routineSelection === undefined
+          ) {
+            return yield* failure(
+              "invalid_request",
+              "No Inspector teammate is configured. Assign Inspector in agent team settings or pass target with the Inspector provider and model.",
+            );
+          }
+          const hasTargetSelector =
+            input.target?.providerInstanceId !== undefined ||
+            input.target?.driverKind !== undefined ||
+            input.target?.model !== undefined;
+          const roleCandidateSelections =
+            hasTargetSelector || role === "inspector"
+              ? [tierSelection, assignedSelection, routineSelection, fallbackSelection]
+              : [tierSelection];
+          const selectedRoleTarget = roleCandidateSelections.find(matchesSelection);
+          if (role === "inspector" && selectedRoleTarget === undefined) {
+            return yield* failure(
+              "invalid_request",
+              'role "inspector" must target the configured Inspector teammate. Omit target or pass its providerInstanceId and model.',
+            );
+          }
+          if (selectedRoleTarget !== undefined) {
+            defaultRoleSelection = selectedRoleTarget;
+            delegateInput = {
+              ...delegateInput,
+              ...(role === "inspector" ? leafInspectorDelegationModes() : {}),
+              target: {
+                ...input.target,
+                providerInstanceId: selectedRoleTarget.instanceId,
+                model: selectedRoleTarget.model,
+              },
+            };
+          }
+        }
+        const parentRun = parent.runs
+          .filter(ThreadManagementService.isActiveRun)
+          .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+        if (
+          parentRun === undefined ||
+          parentRun.rootNodeId === null ||
+          parentRun.providerInstanceId !== scope.thread.providerInstanceId
+        ) {
+          return yield* failure(
+            "parent_not_active",
+            "Delegated tasks require an active run owned by this MCP provider session.",
+          );
+        }
+        const parentNodeId = parentRun.rootNodeId;
+        const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+        const store = yield* resolveTeamScopeOption(scope.thread.threadId);
+        const independentReviewer = isIndependentReviewerRole(
+          delegateInput.role,
+          delegateInput.task,
+          delegateInput.title,
+        );
+        const handoffContext = isRetryOfAcceptedDelegation
+          ? undefined
+          : yield* loadHandoffContext(scope, delegateInput.handoffTaskIds, {
+              independentReviewer,
+            });
+        const dispatchDelegatedTask = Effect.gen(function* () {
+          const plannedTaskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+          const plannedChildThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
+          const accepted =
+            isRetryOfAcceptedDelegation || (yield* threadManagement.hasReceipt(commandId));
+          const existingContext =
+            accepted && Option.isSome(store)
+              ? yield* store.value.provide(
+                  readTeamDelegatedTaskContext(store.value.scope, plannedTaskId, commandId),
+                )
+              : undefined;
+          const resumeSource =
+            resumeFromTaskId === undefined || accepted
+              ? undefined
+              : yield* resolveResumableSourceTask(
+                  scope,
+                  parent.thread,
+                  callerRole,
+                  resumeFromTaskId,
+                  store,
+                );
+          if (
+            resumeSource !== undefined &&
+            requestedChecklistItemId !== undefined &&
+            resumeSource.priorContext?.checklistItemId !== undefined &&
+            requestedChecklistItemId !== resumeSource.priorContext.checklistItemId
+          ) {
+            return yield* failure(
+              "invalid_request",
+              `Cannot change checklistItemId when resuming task ${resumeSource.sourceTask.id} (expected ${resumeSource.priorContext.checklistItemId}).`,
+            );
+          }
+          const effectiveChecklistItemId =
+            requestedChecklistItemId ??
+            existingContext?.checklistItemId ??
+            resumeSource?.priorContext?.checklistItemId;
+          const effectiveRecordToScratchpad =
+            input.recordToScratchpad ??
+            existingContext?.recordToScratchpad ??
+            resumeSource?.priorContext?.recordToScratchpad;
+          const effectiveOwnerRole =
+            requestedOwnerRole ??
+            existingContext?.ownerRole ??
+            resumeSource?.priorContext?.ownerRole;
+          const mergedHandoffIds = [
+            ...new Set([
+              ...(existingContext?.handoffTaskIds ?? []),
+              ...(resumeSource?.priorContext?.handoffTaskIds ?? []),
+              ...(requestedHandoffTaskIds ?? []),
+            ]),
+          ];
+          const effectiveHandoffTaskIds =
+            mergedHandoffIds.length === 0 ? undefined : (mergedHandoffIds as ReadonlyArray<NodeId>);
+          const needsTeamLifecycle =
+            effectiveChecklistItemId !== undefined || effectiveRecordToScratchpad !== undefined;
+          if (needsTeamLifecycle && Option.isNone(store)) {
+            return yield* failure(
+              "invalid_request",
+              "checklistItemId and recordToScratchpad require a configured team scratchpad store.",
+            );
+          }
+          if (resumeSource !== undefined && !accepted) {
+            const inMemoryDuplicate = resumedBySourceTaskId.get(resumeSource.sourceTask.id);
+            if (inMemoryDuplicate !== undefined && inMemoryDuplicate.commandId !== commandId) {
+              return yield* failure(
+                "invalid_request",
+                `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${inMemoryDuplicate.taskId}.`,
+              );
+            }
+            const projectedDuplicate = resumeSource.parentSubagents.find(
+              (candidate) =>
+                candidate.resumedFromTaskId === resumeSource.sourceTask.id &&
+                candidate.id !== plannedTaskId,
+            );
+            if (projectedDuplicate !== undefined) {
+              return yield* failure(
+                "invalid_request",
+                `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${projectedDuplicate.id}.`,
+              );
+            }
+            if (Option.isSome(store)) {
+              const persistedDuplicate = yield* store.value.provide(
+                findTeamDelegatedTaskContextByResumedFrom(
+                  store.value.scope,
+                  resumeSource.sourceTask.id,
+                  { taskId: plannedTaskId, commandId },
+                ),
+              );
+              if (persistedDuplicate !== undefined) {
+                return yield* failure(
+                  "invalid_request",
+                  `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${persistedDuplicate.taskId}.`,
+                );
+              }
+            }
+          }
+          const priorClaimToken = resumeSource?.priorContext?.claimToken;
+          const priorChildThreadId = resumeSource?.sourceChildThreadId ?? null;
+          let effectiveUsageSaver: UsageSaverSettings | undefined;
+          let validatedContextWindowTokens: number | null | undefined;
+          if (!accepted) {
+            const { settings } = yield* ensureEffectiveRoles;
+            const resolvedProjectSettings = resolveProjectSettings(
+              settings,
+              parent.thread.projectId,
+            ).settings;
+            const orchestrationPolicy =
+              settings.adaptiveExecution?.orchestrationPolicy ??
+              DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY;
+            effectiveUsageSaver =
+              resolvedProjectSettings.usageSaver ??
+              settings.usageSaver ??
+              settings.adaptiveExecution?.usageSaver ??
+              DEFAULT_USAGE_SAVER_SETTINGS;
+            const usageSaverProfile = resolveUsageSaverProfile(effectiveUsageSaver);
+            const effectiveMaxParallelAgents = Math.max(
+              1,
+              Math.min(
+                orchestrationPolicy.maxParallelAgents,
+                usageSaverProfile.maxParallelAgentsCap,
+              ),
+            );
+            const { subagents: parentSubagents } = yield* loadThreadRecords(scope.thread.threadId, [
+              "subagents",
+            ]);
+            const peerAppOwnedSubagents = parentSubagents.filter(
+              (candidate) =>
+                candidate.origin === "app_owned" &&
+                candidate.id !== plannedTaskId &&
+                candidate.id !== resumeSource?.sourceTask.id,
+            );
+            const activePeerSubagents = peerAppOwnedSubagents.filter((candidate) =>
+              isOrchestrationV2WorkActive(candidate.status),
+            );
+            const readDelegatedTaskContextUnlocked = Effect.fn(
+              "OrchestratorMcpService.readDelegatedTaskContextUnlocked",
+            )(function* (candidateTaskId: NodeId) {
+              const cached = delegatedTaskContextByTaskId.get(candidateTaskId);
+              if (cached !== undefined) return cached;
+              if (Option.isNone(store)) return undefined;
+              const persisted = yield* store.value
+                .provide(readTeamDelegatedTaskContext(store.value.scope, candidateTaskId))
+                .pipe(Effect.catchCause(() => Effect.undefined));
+              if (persisted !== undefined) {
+                delegatedTaskContextByTaskId.set(candidateTaskId, persisted);
+              }
+              return persisted;
+            });
+            if (effectiveChecklistItemId !== undefined) {
+              const checklistSnapshot = Option.isSome(store)
+                ? yield* store.value
+                    .provide(readTeamChecklist(store.value.scope))
+                    .pipe(Effect.catchCause(() => Effect.undefined))
+                : undefined;
+              const currentChecklistItem = checklistSnapshot?.items.find(
+                (candidate) => candidate.id === effectiveChecklistItemId,
+              );
+              const itemClaimedOrUnknown =
+                currentChecklistItem === undefined || currentChecklistItem.status === "in_progress";
+              if (itemClaimedOrUnknown) {
+                for (const activeCandidate of activePeerSubagents) {
+                  const activeContext = yield* readDelegatedTaskContextUnlocked(activeCandidate.id);
+                  if (activeContext?.checklistItemId === effectiveChecklistItemId) {
+                    return yield* failure(
+                      "invalid_request",
+                      `Checklist item ${effectiveChecklistItemId} is already assigned to active task ${activeCandidate.id}. Wait for it to finish or cancel it before reassigning.`,
+                    );
+                  }
                 }
               }
             }
-          }
-          if (activePeerSubagents.length >= effectiveMaxParallelAgents) {
-            return yield* failure(
-              "invalid_request",
-              `Maximum parallel delegated agents (${effectiveMaxParallelAgents}) are already active on this thread. Wait for an active task to finish or cancel one before delegating another.`,
-            );
-          }
-          if (isReviewRoundRole(delegateInput.role, delegateInput.task, delegateInput.title)) {
-            let priorReviewRounds = 0;
-            for (const candidate of peerAppOwnedSubagents) {
-              const candidateContext = yield* readDelegatedTaskContextUnlocked(candidate.id);
-              const candidateIsReview = isReviewRoundRole(
-                candidateContext?.ownerRole,
-                candidate.prompt,
-                candidate.title ?? undefined,
-              );
-              if (!candidateIsReview) continue;
-              if (
-                effectiveChecklistItemId !== undefined &&
-                candidateContext?.checklistItemId !== effectiveChecklistItemId
-              ) {
-                continue;
-              }
-              priorReviewRounds += 1;
-            }
-            if (priorReviewRounds >= orchestrationPolicy.maxReviewRounds) {
+            if (activePeerSubagents.length >= effectiveMaxParallelAgents) {
               return yield* failure(
                 "invalid_request",
-                `Maximum review rounds (${orchestrationPolicy.maxReviewRounds}) reached${effectiveChecklistItemId === undefined ? "" : ` for checklist item ${effectiveChecklistItemId}`}. Escalate remaining issues to the orchestrator or user instead of starting another review loop.`,
+                `Maximum parallel delegated agents (${effectiveMaxParallelAgents}) are already active on this thread. Wait for an active task to finish or cancel one before delegating another.`,
               );
             }
-          }
-          yield* validateChecklistItem(store, {
-            checklistItemId: effectiveChecklistItemId,
-            claimToken: commandId,
-            expectedPreviousClaimToken: priorClaimToken,
-            allowFailedReassign: resumeSource !== undefined,
-          });
-        }
-        let target = yield* resolveTargetRechecking({
-          parent,
-          target: delegateInput.target,
-          providers,
-          defaultRoleSelection,
-          priorSelection: resumeSource?.priorModelSelection,
-          skipProjectEnablementFilter: accepted,
-        });
-        if (!accepted) {
-          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-          const resolvedProvider = providers.find(
-            (provider) => provider.instanceId === target.modelSelection.instanceId,
-          );
-          const exhaustedWindow = exhaustedUsageWindow(
-            resolvedProvider,
-            nowMs,
-            target.modelSelection.model,
-          );
-          const activeFailure = usageLimitBreaker.getActiveFailure({
-            instanceId: target.modelSelection.instanceId,
-            model: target.modelSelection.model,
-            quotaBucket: exhaustedWindow?.id,
-            provider: resolvedProvider,
-            nowMs,
-          });
-          if (exhaustedWindow !== undefined || activeFailure !== undefined) {
-            const { settings, roles } = yield* ensureEffectiveRoles;
-            const delegationRole = resolveDelegationFallbackRole(roles, input.role, input.task);
-            const fallbackCandidate = resolveEligibleRoleFallbackSelection({
-              role: delegationRole,
-              limitedSelection: target.modelSelection,
-              providers,
-              settings,
-              projectId: parent.thread.projectId,
-              nowMs,
-              breaker: usageLimitBreaker,
-            });
-            if (fallbackCandidate !== null) {
-              const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
-              if (
-                orchestrationCapableInstanceIds.has(fallbackCandidate.provider.instanceId) &&
-                providerConstraints(fallbackCandidate.provider, true).length === 0
-              ) {
-                const advertisedFallback = advertisedModel(
-                  fallbackCandidate.provider,
-                  fallbackCandidate.selection.model,
+            if (isReviewRoundRole(delegateInput.role, delegateInput.task, delegateInput.title)) {
+              let priorReviewRounds = 0;
+              for (const candidate of peerAppOwnedSubagents) {
+                const candidateContext = yield* readDelegatedTaskContextUnlocked(candidate.id);
+                const candidateIsReview = isReviewRoundRole(
+                  candidateContext?.ownerRole,
+                  candidate.prompt,
+                  candidate.title ?? undefined,
                 );
-                const fallbackDescriptors = advertisedFallback?.capabilities?.optionDescriptors;
-                const fallbackOptions = normalizeProviderOptionSelections(
-                  fallbackDescriptors,
-                  fallbackCandidate.selection.options,
-                );
-                target = {
-                  modelSelection: {
-                    instanceId: fallbackCandidate.selection.instanceId,
-                    model: fallbackCandidate.selection.model,
-                    ...(fallbackOptions === undefined ? {} : { options: fallbackOptions }),
-                  },
-                  supportedRuntimeModes: fallbackCandidate.provider.supportedRuntimeModes,
-                };
+                if (!candidateIsReview) continue;
+                if (
+                  effectiveChecklistItemId !== undefined &&
+                  candidateContext?.checklistItemId !== effectiveChecklistItemId
+                ) {
+                  continue;
+                }
+                priorReviewRounds += 1;
               }
-            }
-          }
-          if (providerAdapters.getValidatedCapabilities !== undefined) {
-            const validated = yield* providerAdapters
-              .getValidatedCapabilities(target.modelSelection.instanceId, {
-                modelSlug: target.modelSelection.model,
-                ...(parent.thread.worktreePath !== null ? { cwd: parent.thread.worktreePath } : {}),
-              })
-              .pipe(Effect.orElseSucceed(() => undefined));
-            if (validated !== undefined) {
-              if (validated.validatedAtRuntime && !validated.isSessionReady) {
-                const reasons = validated.degradationReasons.filter((reason) => reason.length > 0);
+              if (priorReviewRounds >= orchestrationPolicy.maxReviewRounds) {
                 return yield* failure(
-                  "provider_unavailable",
-                  reasons.length > 0
-                    ? `Provider ${target.modelSelection.instanceId} is not ready for delegated execution: ${reasons.join("; ")}`
-                    : `Provider ${target.modelSelection.instanceId} is not ready for delegated execution.`,
+                  "invalid_request",
+                  `Maximum review rounds (${orchestrationPolicy.maxReviewRounds}) reached${effectiveChecklistItemId === undefined ? "" : ` for checklist item ${effectiveChecklistItemId}`}. Escalate remaining issues to the orchestrator or user instead of starting another review loop.`,
                 );
               }
-              validatedContextWindowTokens =
-                validated.effectiveContextWindowTokens ??
-                validated.capabilities.adaptiveExecution.defaultContextWindowTokens;
+            }
+            yield* validateChecklistItem(store, {
+              checklistItemId: effectiveChecklistItemId,
+              claimToken: commandId,
+              expectedPreviousClaimToken: priorClaimToken,
+              allowFailedReassign: resumeSource !== undefined,
+            });
+          }
+          let target = yield* resolveTargetRechecking({
+            parent,
+            target: delegateInput.target,
+            providers,
+            defaultRoleSelection,
+            priorSelection: resumeSource?.priorModelSelection,
+            skipProjectEnablementFilter: accepted,
+          });
+          if (!accepted) {
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            const resolvedProvider = providers.find(
+              (provider) => provider.instanceId === target.modelSelection.instanceId,
+            );
+            const exhaustedWindow = exhaustedUsageWindow(
+              resolvedProvider,
+              nowMs,
+              target.modelSelection.model,
+            );
+            const activeFailure = usageLimitBreaker.getActiveFailure({
+              instanceId: target.modelSelection.instanceId,
+              model: target.modelSelection.model,
+              quotaBucket: exhaustedWindow?.id,
+              provider: resolvedProvider,
+              nowMs,
+            });
+            if (exhaustedWindow !== undefined || activeFailure !== undefined) {
+              const { settings, roles } = yield* ensureEffectiveRoles;
+              const delegationRole = resolveDelegationFallbackRole(roles, input.role, input.task);
+              const fallbackCandidate = resolveEligibleRoleFallbackSelection({
+                role: delegationRole,
+                limitedSelection: target.modelSelection,
+                providers,
+                settings,
+                projectId: parent.thread.projectId,
+                nowMs,
+                breaker: usageLimitBreaker,
+              });
+              if (fallbackCandidate !== null) {
+                const orchestrationCapableInstanceIds =
+                  yield* loadOrchestrationCapableInstanceIds();
+                if (
+                  orchestrationCapableInstanceIds.has(fallbackCandidate.provider.instanceId) &&
+                  providerConstraints(fallbackCandidate.provider, true).length === 0
+                ) {
+                  const advertisedFallback = advertisedModel(
+                    fallbackCandidate.provider,
+                    fallbackCandidate.selection.model,
+                  );
+                  const fallbackDescriptors = advertisedFallback?.capabilities?.optionDescriptors;
+                  const fallbackOptions = normalizeProviderOptionSelections(
+                    fallbackDescriptors,
+                    fallbackCandidate.selection.options,
+                  );
+                  target = {
+                    modelSelection: {
+                      instanceId: fallbackCandidate.selection.instanceId,
+                      model: fallbackCandidate.selection.model,
+                      ...(fallbackOptions === undefined ? {} : { options: fallbackOptions }),
+                    },
+                    supportedRuntimeModes: fallbackCandidate.provider.supportedRuntimeModes,
+                  };
+                }
+              }
+            }
+            if (providerAdapters.getValidatedCapabilities !== undefined) {
+              const validated = yield* providerAdapters
+                .getValidatedCapabilities(target.modelSelection.instanceId, {
+                  modelSlug: target.modelSelection.model,
+                  ...(parent.thread.worktreePath !== null
+                    ? { cwd: parent.thread.worktreePath }
+                    : {}),
+                })
+                .pipe(Effect.orElseSucceed(() => undefined));
+              if (validated !== undefined) {
+                if (validated.validatedAtRuntime && !validated.isSessionReady) {
+                  const reasons = validated.degradationReasons.filter(
+                    (reason) => reason.length > 0,
+                  );
+                  return yield* failure(
+                    "provider_unavailable",
+                    reasons.length > 0
+                      ? `Provider ${target.modelSelection.instanceId} is not ready for delegated execution: ${reasons.join("; ")}`
+                      : `Provider ${target.modelSelection.instanceId} is not ready for delegated execution.`,
+                  );
+                }
+                validatedContextWindowTokens =
+                  validated.effectiveContextWindowTokens ??
+                  validated.capabilities.adaptiveExecution.defaultContextWindowTokens;
+              }
             }
           }
-        }
-        const runtimeMode = yield* resolveRuntimeMode(
-          parent.thread.runtimeMode,
-          delegateInput.runtimeMode,
-          target,
-          reviewerModes?.clampRuntimeMode ? { clampToCeiling: true } : undefined,
-        );
-        const interactionMode = yield* resolveInteractionMode(
-          parent.thread.interactionMode,
-          delegateInput.interactionMode,
-          reviewerModes?.clampInteractionMode ? { clampToCeiling: true } : undefined,
-        );
-        let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-        let capturedRoot: string | undefined;
-        let capturedBaseSha: string | null = null;
-        if (resumeSource !== undefined && !accepted) {
-          if (resumeSource.hasPriorIsolatedWorktree && resumeSource.priorWorktreePath !== null) {
-            workspaceStrategy = {
-              type: "existing_worktree",
-              worktreePath: resumeSource.priorWorktreePath,
-              ...(resumeSource.priorBranch !== null ? { branch: resumeSource.priorBranch } : {}),
-            };
-            capturedRoot = resumeSource.priorWorktreePath;
-          } else if (delegateInput.isolation === "worktree") {
+          const runtimeMode = yield* resolveRuntimeMode(
+            parent.thread.runtimeMode,
+            delegateInput.runtimeMode,
+            target,
+            reviewerModes?.clampRuntimeMode ? { clampToCeiling: true } : undefined,
+          );
+          const interactionMode = yield* resolveInteractionMode(
+            parent.thread.interactionMode,
+            delegateInput.interactionMode,
+            reviewerModes?.clampInteractionMode ? { clampToCeiling: true } : undefined,
+          );
+          let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+          let capturedRoot: string | undefined;
+          let capturedBaseSha: string | null = null;
+          if (resumeSource !== undefined && !accepted) {
+            if (resumeSource.hasPriorIsolatedWorktree && resumeSource.priorWorktreePath !== null) {
+              workspaceStrategy = {
+                type: "existing_worktree",
+                worktreePath: resumeSource.priorWorktreePath,
+                ...(resumeSource.priorBranch !== null ? { branch: resumeSource.priorBranch } : {}),
+              };
+              capturedRoot = resumeSource.priorWorktreePath;
+            } else if (delegateInput.isolation === "worktree") {
+              const project = yield* requireProject(parent.thread.projectId);
+              const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
+              capturedRoot = worktreeBaseCwd;
+              const base = yield* gitDriver
+                .resolveCommit({
+                  cwd: worktreeBaseCwd,
+                  revision: "HEAD",
+                })
+                .pipe(
+                  Effect.mapError(() =>
+                    failure("invalid_request", "Unable to resolve the parent checkout commit."),
+                  ),
+                );
+              if (parent.thread.worktreePath !== null) {
+                yield* gitDriver
+                  .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
+                  .pipe(
+                    Effect.mapError(() =>
+                      failure(
+                        "invalid_request",
+                        `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+                      ),
+                    ),
+                  );
+              }
+              capturedBaseSha = resumeSource.originalBaseSha ?? (base.commitSha.trim() || null);
+              workspaceStrategy = {
+                type: "worktree",
+                baseRef: base.commitSha,
+                startFromOrigin: false,
+              };
+            } else {
+              capturedRoot =
+                resumeSource.priorRoot ??
+                (yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task));
+            }
+            if (capturedBaseSha === null) {
+              if (resumeSource.originalBaseSha !== null) {
+                capturedBaseSha = resumeSource.originalBaseSha;
+              } else if (capturedRoot !== undefined) {
+                capturedBaseSha = yield* gitDriver
+                  .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
+                  .pipe(
+                    Effect.map((resolved) => {
+                      const trimmed = resolved.commitSha.trim();
+                      return trimmed.length > 0 ? trimmed : null;
+                    }),
+                    Effect.catchCause(() => Effect.succeed(null)),
+                  );
+              }
+            }
+          } else if (delegateInput.isolation === "worktree" && !accepted) {
             const project = yield* requireProject(parent.thread.projectId);
             const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
             capturedRoot = worktreeBaseCwd;
@@ -6570,6 +7139,10 @@ const make = Effect.gen(function* () {
                   failure("invalid_request", "Unable to resolve the parent checkout commit."),
                 ),
               );
+            capturedBaseSha = base.commitSha.trim() || null;
+            // Launch preparation creates the worktree from the project root, so a
+            // parent checkout in another repository (such as a Git folder inside
+            // Scratch) would hand it a commit it cannot find.
             if (parent.thread.worktreePath !== null) {
               yield* gitDriver
                 .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
@@ -6582,21 +7155,22 @@ const make = Effect.gen(function* () {
                   ),
                 );
             }
-            capturedBaseSha = resumeSource.originalBaseSha ?? (base.commitSha.trim() || null);
             workspaceStrategy = {
               type: "worktree",
               baseRef: base.commitSha,
               startFromOrigin: false,
             };
-          } else {
+          } else if (!accepted || existingContext === undefined) {
             capturedRoot =
-              resumeSource.priorRoot ??
-              (yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task));
-          }
-          if (capturedBaseSha === null) {
-            if (resumeSource.originalBaseSha !== null) {
-              capturedBaseSha = resumeSource.originalBaseSha;
-            } else if (capturedRoot !== undefined) {
+              delegateInput.isolation === "worktree"
+                ? (parent.thread.worktreePath ??
+                  Option.getOrUndefined(
+                    yield* projects
+                      .getById(parent.thread.projectId)
+                      .pipe(Effect.catchCause(() => Effect.succeedNone)),
+                  )?.workspaceRoot)
+                : yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task);
+            if (capturedRoot !== undefined) {
               capturedBaseSha = yield* gitDriver
                 .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
                 .pipe(
@@ -6608,143 +7182,192 @@ const make = Effect.gen(function* () {
                 );
             }
           }
-        } else if (delegateInput.isolation === "worktree" && !accepted) {
-          const project = yield* requireProject(parent.thread.projectId);
-          const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
-          capturedRoot = worktreeBaseCwd;
-          const base = yield* gitDriver
-            .resolveCommit({
-              cwd: worktreeBaseCwd,
-              revision: "HEAD",
-            })
-            .pipe(
-              Effect.mapError(() =>
-                failure("invalid_request", "Unable to resolve the parent checkout commit."),
-              ),
-            );
-          capturedBaseSha = base.commitSha.trim() || null;
-          // Launch preparation creates the worktree from the project root, so a
-          // parent checkout in another repository (such as a Git folder inside
-          // Scratch) would hand it a commit it cannot find.
-          if (parent.thread.worktreePath !== null) {
-            yield* gitDriver
-              .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
-              .pipe(
+          const recoveryContext =
+            resumeSource === undefined || accepted
+              ? undefined
+              : yield* loadRecoveryContext({
+                  scope,
+                  resumeSource,
+                  effectiveChecklistItemId,
+                  recoveryRoot: capturedRoot,
+                  originalBaseSha: capturedBaseSha,
+                  effectiveHandoffTaskIds,
+                  explicitHandoffTaskIds: delegateInput.handoffTaskIds,
+                  store,
+                });
+          const preinjectedRootContext =
+            accepted || workspaceStrategy?.type === "worktree"
+              ? undefined
+              : yield* loadChildRootContext(parent.thread, delegateInput.task, {
+                  pinnedRoot:
+                    workspaceStrategy?.type === "existing_worktree"
+                      ? workspaceStrategy.worktreePath
+                      : undefined,
+                  role: delegateInput.role ?? effectiveOwnerRole,
+                  delegatedRole: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
+                  teamScope: Option.isSome(store) ? store.value.scope : undefined,
+                  usageSaver: effectiveUsageSaver,
+                  contextWindowTokens: validatedContextWindowTokens,
+                });
+          // Share one Turn-1 context budget across the recovery, workspace, and
+          // handoff blocks so a resumed task cannot stack all three at full size.
+          const {
+            formattedRecoveryContext,
+            preinjectedRootContext: boundedPreinjectedRootContext,
+            handoffContext: boundedHandoffContext,
+          } = boundTurn1ContextBlocks({
+            recoveryContext,
+            preinjectedRootContext,
+            handoffContext,
+          });
+          const promptDelegateInput =
+            formattedRecoveryContext === undefined
+              ? delegateInput
+              : {
+                  ...delegateInput,
+                  task: `${formattedRecoveryContext}\n\n${delegateInput.task}`,
+                };
+          let resolvedTokenBudget: SubagentTokenBudget | undefined;
+          if (explicitTokenBudgetOverride) {
+            resolvedTokenBudget = validatedTokenBudgetOverride;
+          } else if (resumeSource?.sourceTask.tokenBudget !== undefined) {
+            resolvedTokenBudget = resumeSource.sourceTask.tokenBudget;
+          } else {
+            if (loadedSettings === undefined) {
+              loadedSettings = yield* serverSettings.getSettings.pipe(
                 Effect.mapError(() =>
-                  failure(
-                    "invalid_request",
-                    `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
-                  ),
+                  failure("orchestration_error", "Unable to read server settings."),
                 ),
               );
-          }
-          workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
-        } else if (!accepted || existingContext === undefined) {
-          capturedRoot =
-            delegateInput.isolation === "worktree"
-              ? (parent.thread.worktreePath ??
-                Option.getOrUndefined(
-                  yield* projects
-                    .getById(parent.thread.projectId)
-                    .pipe(Effect.catchCause(() => Effect.succeedNone)),
-                )?.workspaceRoot)
-              : yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task);
-          if (capturedRoot !== undefined) {
-            capturedBaseSha = yield* gitDriver
-              .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
-              .pipe(
-                Effect.map((resolved) => {
-                  const trimmed = resolved.commitSha.trim();
-                  return trimmed.length > 0 ? trimmed : null;
-                }),
-                Effect.catchCause(() => Effect.succeed(null)),
-              );
-          }
-        }
-        const recoveryContext =
-          resumeSource === undefined || accepted
-            ? undefined
-            : yield* loadRecoveryContext({
-                scope,
-                resumeSource,
-                effectiveChecklistItemId,
-                recoveryRoot: capturedRoot,
-                originalBaseSha: capturedBaseSha,
-                effectiveHandoffTaskIds,
-                explicitHandoffTaskIds: delegateInput.handoffTaskIds,
-                store,
-              });
-        const preinjectedRootContext =
-          accepted || workspaceStrategy?.type === "worktree"
-            ? undefined
-            : yield* loadChildRootContext(parent.thread, delegateInput.task, {
-                pinnedRoot:
-                  workspaceStrategy?.type === "existing_worktree"
-                    ? workspaceStrategy.worktreePath
-                    : undefined,
-                role: delegateInput.role ?? effectiveOwnerRole,
-                delegatedRole: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
-                teamScope: Option.isSome(store) ? store.value.scope : undefined,
-                usageSaver: effectiveUsageSaver,
-                contextWindowTokens: validatedContextWindowTokens,
-              });
-        // Share one Turn-1 context budget across the recovery, workspace, and
-        // handoff blocks so a resumed task cannot stack all three at full size.
-        const {
-          formattedRecoveryContext,
-          preinjectedRootContext: boundedPreinjectedRootContext,
-          handoffContext: boundedHandoffContext,
-        } = boundTurn1ContextBlocks({
-          recoveryContext,
-          preinjectedRootContext,
-          handoffContext,
-        });
-        const promptDelegateInput =
-          formattedRecoveryContext === undefined
-            ? delegateInput
-            : {
-                ...delegateInput,
-                task: `${formattedRecoveryContext}\n\n${delegateInput.task}`,
-              };
-        let resolvedTokenBudget: SubagentTokenBudget | undefined;
-        if (explicitTokenBudgetOverride) {
-          resolvedTokenBudget = validatedTokenBudgetOverride;
-        } else if (resumeSource?.sourceTask.tokenBudget !== undefined) {
-          resolvedTokenBudget = resumeSource.sourceTask.tokenBudget;
-        } else {
-          if (loadedSettings === undefined) {
-            loadedSettings = yield* serverSettings.getSettings.pipe(
-              Effect.mapError(() =>
-                failure("orchestration_error", "Unable to read server settings."),
-              ),
+            }
+            resolvedTokenBudget = resolveRoleTokenBudget(
+              loadedSettings,
+              specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
+              {
+                projectId: parent.thread.projectId,
+                prompt: delegateInput.task,
+                title: delegateInput.title,
+              },
             );
           }
-          resolvedTokenBudget = resolveRoleTokenBudget(
-            loadedSettings,
-            specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
-            {
-              projectId: parent.thread.projectId,
-              prompt: delegateInput.task,
-              title: delegateInput.title,
-            },
-          );
-        }
-        const dispatchedPrompt = taskPrompt(promptDelegateInput, {
-          preinjectedRootContext: boundedPreinjectedRootContext,
-          handoffContext: boundedHandoffContext,
-          roles: effectiveRoles,
-        });
-        return yield* Effect.uninterruptible(
-          Effect.gen(function* () {
-            if (!accepted) {
-              if (resumeFromTaskId !== undefined) {
-                resumedBySourceTaskId.set(resumeFromTaskId, {
-                  taskId: plannedTaskId,
+          const dispatchedPrompt = taskPrompt(promptDelegateInput, {
+            preinjectedRootContext: boundedPreinjectedRootContext,
+            handoffContext: boundedHandoffContext,
+            roles: effectiveRoles,
+          });
+          return yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              if (!accepted) {
+                if (resumeFromTaskId !== undefined) {
+                  resumedBySourceTaskId.set(resumeFromTaskId, {
+                    taskId: plannedTaskId,
+                    commandId,
+                  });
+                }
+                yield* preparePreDispatchTeamRegistration(store, {
+                  plannedTaskId,
+                  plannedChildThreadId,
                   commandId,
-                });
+                  claimToken: commandId,
+                  checklistItemId: effectiveChecklistItemId,
+                  ownerRole: effectiveOwnerRole,
+                  recordToScratchpad: effectiveRecordToScratchpad,
+                  handoffTaskIds: effectiveHandoffTaskIds,
+                  resumedFromTaskId: resumeFromTaskId,
+                  expectedPreviousClaimToken: priorClaimToken,
+                  allowFailedReassign: resumeSource !== undefined,
+                  priorChildThreadId,
+                  root: capturedRoot,
+                  baseSha: capturedBaseSha,
+                }).pipe(
+                  Effect.tapCause(() =>
+                    Effect.sync(() => {
+                      if (resumeFromTaskId !== undefined) {
+                        const tracked = resumedBySourceTaskId.get(resumeFromTaskId);
+                        if (tracked?.commandId === commandId) {
+                          resumedBySourceTaskId.delete(resumeFromTaskId);
+                        }
+                      }
+                    }),
+                  ),
+                );
               }
-              yield* preparePreDispatchTeamRegistration(store, {
-                plannedTaskId,
+              // ThreadManagementService.dispatch is the chokepoint for this command
+              // type's own enablement check, using the same command id and its
+              // receipt-replay exemption, so no separate assert runs here.
+              const dispatched = yield* threadManagement
+                .dispatch({
+                  type: "delegated_task.request",
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  commandId,
+                  parentThreadId: scope.thread.threadId,
+                  parentRunId: parentRun.id,
+                  parentNodeId,
+                  task: dispatchedPrompt,
+                  ...(delegateInput.title === undefined ? {} : { title: delegateInput.title }),
+                  modelSelection: target.modelSelection,
+                  runtimeMode,
+                  interactionMode,
+                  ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+                  // Async delegations wake the parent on every child terminal; wait
+                  // delegations deliver through the blocking tool call until `awaitTask`
+                  // gives up the wait (timeout, cancelled call) and upgrades the wake.
+                  completionWake: delegateInput.mode === "wait" ? "settled_only" : "always",
+                  ...(resumeFromTaskId === undefined
+                    ? {}
+                    : { resumedFromTaskId: resumeFromTaskId }),
+                  ...(resolvedTokenBudget === undefined
+                    ? {}
+                    : { tokenBudget: resolvedTokenBudget }),
+                })
+                .pipe(
+                  Effect.tapCause(() =>
+                    Effect.uninterruptible(
+                      Effect.gen(function* () {
+                        if (accepted) return;
+                        const committed = yield* threadManagement
+                          .hasReceipt(commandId)
+                          .pipe(Effect.orElseSucceed(() => false));
+                        if (!committed) {
+                          yield* rollbackUncommittedTeamRegistration(store, {
+                            plannedTaskId,
+                            plannedChildThreadId,
+                            commandId,
+                            claimToken: commandId,
+                            checklistItemId: effectiveChecklistItemId,
+                            resumedFromTaskId: resumeFromTaskId,
+                          });
+                        }
+                      }),
+                    ),
+                  ),
+                  Effect.mapError((error) =>
+                    error._tag === "ThreadManagementProviderInstanceDisabledError"
+                      ? threadManagementFailure(error)
+                      : failure(
+                          "orchestration_error",
+                          `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                        ),
+                  ),
+                );
+              const taskEvent = dispatched.storedEvents.find(
+                (stored) =>
+                  stored.event.type === "subagent.updated" &&
+                  stored.event.payload.origin === "app_owned",
+              );
+              if (taskEvent?.event.type !== "subagent.updated") {
+                return yield* failure(
+                  "orchestration_error",
+                  "Delegated task command did not produce a task projection.",
+                );
+              }
+              const taskId = taskEvent.event.payload.id;
+              const childThreadId = taskEvent.event.payload.childThreadId;
+              yield* finalizePostDispatchTeamRegistration(store, {
+                accepted,
+                taskId,
+                childThreadId,
                 plannedChildThreadId,
                 commandId,
                 claimToken: commandId,
@@ -6753,163 +7376,90 @@ const make = Effect.gen(function* () {
                 recordToScratchpad: effectiveRecordToScratchpad,
                 handoffTaskIds: effectiveHandoffTaskIds,
                 resumedFromTaskId: resumeFromTaskId,
-                expectedPreviousClaimToken: priorClaimToken,
-                allowFailedReassign: resumeSource !== undefined,
                 priorChildThreadId,
                 root: capturedRoot,
                 baseSha: capturedBaseSha,
-              }).pipe(
-                Effect.tapCause(() =>
-                  Effect.sync(() => {
-                    if (resumeFromTaskId !== undefined) {
-                      const tracked = resumedBySourceTaskId.get(resumeFromTaskId);
-                      if (tracked?.commandId === commandId) {
-                        resumedBySourceTaskId.delete(resumeFromTaskId);
-                      }
-                    }
-                  }),
-                ),
-              );
-            }
-            // ThreadManagementService.dispatch is the chokepoint for this command
-            // type's own enablement check, using the same command id and its
-            // receipt-replay exemption, so no separate assert runs here.
-            const dispatched = yield* threadManagement
-              .dispatch({
-                type: "delegated_task.request",
-                createdBy: "agent",
-                creationSource: "mcp",
-                commandId,
-                parentThreadId: scope.thread.threadId,
-                parentRunId: parentRun.id,
-                parentNodeId,
-                task: dispatchedPrompt,
-                ...(delegateInput.title === undefined ? {} : { title: delegateInput.title }),
-                modelSelection: target.modelSelection,
-                runtimeMode,
-                interactionMode,
-                ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-                // Async delegations wake the parent on every child terminal; wait
-                // delegations deliver through the blocking tool call until `awaitTask`
-                // gives up the wait (timeout, cancelled call) and upgrades the wake.
-                completionWake: delegateInput.mode === "wait" ? "settled_only" : "always",
-                ...(resumeFromTaskId === undefined ? {} : { resumedFromTaskId: resumeFromTaskId }),
-                ...(resolvedTokenBudget === undefined ? {} : { tokenBudget: resolvedTokenBudget }),
-              })
-              .pipe(
-                Effect.tapCause(() =>
-                  Effect.uninterruptible(
-                    Effect.gen(function* () {
-                      if (accepted) return;
-                      const committed = yield* threadManagement
-                        .hasReceipt(commandId)
-                        .pipe(Effect.orElseSucceed(() => false));
-                      if (!committed) {
-                        yield* rollbackUncommittedTeamRegistration(store, {
-                          plannedTaskId,
-                          plannedChildThreadId,
-                          commandId,
-                          claimToken: commandId,
-                          checklistItemId: effectiveChecklistItemId,
-                          resumedFromTaskId: resumeFromTaskId,
-                        });
-                      }
-                    }),
-                  ),
-                ),
-                Effect.mapError((error) =>
-                  error._tag === "ThreadManagementProviderInstanceDisabledError"
-                    ? threadManagementFailure(error)
-                    : failure(
-                        "orchestration_error",
-                        `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                      ),
-                ),
-              );
-            const taskEvent = dispatched.storedEvents.find(
-              (stored) =>
-                stored.event.type === "subagent.updated" &&
-                stored.event.payload.origin === "app_owned",
-            );
-            if (taskEvent?.event.type !== "subagent.updated") {
-              return yield* failure(
-                "orchestration_error",
-                "Delegated task command did not produce a task projection.",
-              );
-            }
-            const taskId = taskEvent.event.payload.id;
-            const childThreadId = taskEvent.event.payload.childThreadId;
-            yield* finalizePostDispatchTeamRegistration(store, {
-              accepted,
-              taskId,
-              childThreadId,
-              plannedChildThreadId,
-              commandId,
-              claimToken: commandId,
-              checklistItemId: effectiveChecklistItemId,
-              ownerRole: effectiveOwnerRole,
-              recordToScratchpad: effectiveRecordToScratchpad,
-              handoffTaskIds: effectiveHandoffTaskIds,
-              resumedFromTaskId: resumeFromTaskId,
-              priorChildThreadId,
-              root: capturedRoot,
-              baseSha: capturedBaseSha,
-            });
-            if (!accepted) {
-              const agentId = childThreadId ?? undefined;
-              yield* recordMcpToolTelemetry(scope.thread.threadId, "delegate_task", agentId);
-              const preinjectedHasTeamState =
-                boundedPreinjectedRootContext?.includes("<preinjected_team_state") === true;
-              yield* recordDelegationCommTelemetry(
-                scope.thread.threadId,
-                Buffer.byteLength(dispatchedPrompt, "utf8"),
-                {
-                  agentId,
-                  contextInjectionBytes:
-                    boundedPreinjectedRootContext !== undefined && !preinjectedHasTeamState
-                      ? Buffer.byteLength(boundedPreinjectedRootContext, "utf8")
-                      : undefined,
-                },
-              );
-              if (resumeFromTaskId !== undefined) {
-                yield* recordRecoveryTelemetry(
+              });
+              if (!accepted) {
+                const agentId = childThreadId ?? undefined;
+                yield* recordMcpToolTelemetry(scope.thread.threadId, "delegate_task", agentId);
+                const preinjectedHasTeamState =
+                  boundedPreinjectedRootContext?.includes("<preinjected_team_state") === true;
+                yield* recordDelegationCommTelemetry(
                   scope.thread.threadId,
-                  `resumed_from:${resumeFromTaskId}`,
-                  agentId,
+                  Buffer.byteLength(dispatchedPrompt, "utf8"),
+                  {
+                    agentId,
+                    contextInjectionBytes:
+                      boundedPreinjectedRootContext !== undefined && !preinjectedHasTeamState
+                        ? Buffer.byteLength(boundedPreinjectedRootContext, "utf8")
+                        : undefined,
+                  },
                 );
+                if (resumeFromTaskId !== undefined) {
+                  yield* recordRecoveryTelemetry(
+                    scope.thread.threadId,
+                    `resumed_from:${resumeFromTaskId}`,
+                    agentId,
+                  );
+                }
               }
-            }
-            return { dispatched, taskId, childThreadId };
-          }),
-        );
+              return { dispatched, taskId, childThreadId };
+            }),
+          );
+        });
+        const teamRegisteredDispatch = Option.isSome(store)
+          ? withTeamDelegatedTaskRegistration(store.value.scope, dispatchDelegatedTask)
+          : dispatchDelegatedTask;
+        const registeredDispatch =
+          resumeFromTaskId === undefined
+            ? teamRegisteredDispatch
+            : resumeAdmissionLock.withLock(
+                `${scope.thread.threadId}:${resumeFromTaskId}`,
+                teamRegisteredDispatch,
+              );
+        const admitted =
+          delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation
+            ? yield* Effect.acquireUseRelease(
+                acquireLeafInspectorDispatchSlot(scope.thread.threadId),
+                (acquired) =>
+                  acquired
+                    ? registeredDispatch
+                    : Effect.fail(
+                        failure(
+                          "invalid_request",
+                          leafInspectorLimitMessage(maxActiveLeafInspectors),
+                        ),
+                      ),
+                (acquired) =>
+                  acquired ? releaseLeafInspectorDispatchSlot(scope.thread.threadId) : Effect.void,
+              )
+            : yield* registeredDispatch;
+        return {
+          ...admitted,
+          delegateInput,
+        };
       });
-      const teamRegisteredDispatch = Option.isSome(store)
-        ? withTeamDelegatedTaskRegistration(store.value.scope, dispatchDelegatedTask)
-        : dispatchDelegatedTask;
-      const registeredDispatch =
-        resumeFromTaskId === undefined
-          ? teamRegisteredDispatch
-          : resumeAdmissionLock.withLock(
-              `${scope.thread.threadId}:${resumeFromTaskId}`,
-              teamRegisteredDispatch,
-            );
       const {
         dispatched: result,
         taskId,
         childThreadId,
-      } = delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation
-        ? yield* Effect.acquireUseRelease(
-            acquireLeafInspectorDispatchSlot(scope.thread.threadId),
-            (acquired) =>
-              acquired
-                ? registeredDispatch
-                : Effect.fail(
-                    failure("invalid_request", leafInspectorLimitMessage(maxActiveLeafInspectors)),
-                  ),
-            (acquired) =>
-              acquired ? releaseLeafInspectorDispatchSlot(scope.thread.threadId) : Effect.void,
+        delegateInput,
+      } = activeOwnedParentRun !== undefined && mayBeReviewDelegation
+        ? yield* withReviewRetryAdmissionGuard(
+            scope.thread.threadId,
+            activeOwnedParentRun.id,
+            input,
+            {
+              isAccepted: () =>
+                input.clientRequestId === undefined
+                  ? Effect.succeed(false)
+                  : threadManagement.hasReceipt(commandId),
+              extractTaskId: (admitted) => admitted.taskId,
+            },
+            admitLocalDelegation,
           )
-        : yield* registeredDispatch;
+        : yield* admitLocalDelegation;
       const childRunEvent = result.storedEvents.find(
         (stored) => stored.event.type === "run.created" && stored.event.threadId === childThreadId,
       );
@@ -7569,22 +8119,8 @@ const make = Effect.gen(function* () {
         .toSorted((left, right) => right.ordinal - left.ordinal)
         .slice(0, runLimit)
         .map((run) => threadRun(target, run, nowMs));
-      const { durationMs, activeDurationMs, usage } = computeRunsTelemetry(
-        target,
-        target.runs,
-        nowMs,
-      );
       const { items, start } = timelineItemsWithinBudget(
-        {
-          thread,
-          recentRuns,
-          durationMs,
-          activeDurationMs,
-          usage,
-          nextPosition: null,
-          hasMore: false,
-          earlierPosition: null,
-        },
+        { thread, recentRuns, nextPosition: null, hasMore: false, earlierPosition: null },
         timeline.items.map((row) => ({
           row,
           maxChars,
@@ -7647,9 +8183,6 @@ const make = Effect.gen(function* () {
       return {
         thread,
         recentRuns,
-        durationMs,
-        activeDurationMs,
-        usage,
         items,
         nextPosition: items.at(-1)?.position ?? null,
         hasMore: timeline.hasMore || (!newestFirst && items.length < timeline.items.length),

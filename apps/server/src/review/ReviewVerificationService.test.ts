@@ -23,7 +23,12 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
 import * as ReviewVerificationService from "./ReviewVerificationService.ts";
-import { parseScopedCheckChangedOutput, parseScopedVitestOutput } from "./scopedVerify.ts";
+import {
+  paginateAndCapScopedVerifyResult,
+  parseScopedCheckChangedOutput,
+  parseScopedTypecheckOutput,
+  parseScopedVitestOutput,
+} from "./scopedVerify.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -1310,5 +1315,276 @@ describe("ReviewVerificationService", () => {
           },
         ]);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verify typecheck with files runs only the owning package without reverse-dependent fan-out",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-tc-direct-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-tc-direct-base-" });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          'packages:\n  - "apps/*"\n  - "evals"\n  - "scripts"\n',
+        );
+        yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server", "src"), {
+          recursive: true,
+        });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "evals"), { recursive: true });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "scripts"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "server", "package.json"),
+          encodeJson({ name: "ec", scripts: { typecheck: "effect-tsgo tsrs --noEmit" } }),
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "evals", "package.json"),
+          encodeJson({
+            name: "@egresscode/evals",
+            scripts: { typecheck: "effect-tsgo tsrs --noEmit" },
+            devDependencies: { ec: "workspace:*" },
+          }),
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "scripts", "package.json"),
+          encodeJson({
+            name: "@egresscode/scripts",
+            scripts: { typecheck: "effect-tsgo tsrs --noEmit" },
+            devDependencies: { ec: "workspace:*" },
+          }),
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "server", "src", "foo.test.ts"),
+          "export const ok = true;\n",
+        );
+
+        const spawns: Array<RecordedSpawn> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            spawns.push(inspectChildCommand(command));
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+        });
+
+        const layer = makeTestLayer({ workspaceRoot, baseDir, spawner });
+        const result = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify({
+            mode: "typecheck",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("apps\\server\\src\\foo.test.ts")],
+          });
+        }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+        assert.strictEqual(result.passed, true);
+        assert.strictEqual(spawns.length, 1);
+        assert.strictEqual(spawns[0]!.cwd, path.join(workspaceRoot, "apps", "server"));
+        assert.strictEqual(result.counts.targetFileErrors, 0);
+        assert.strictEqual(result.counts.unrelatedErrors, 0);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verify typecheck returns clean/empty for inert non-TS files without falling back to repo-wide typecheck",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-tc-inert-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-tc-inert-base-" });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "docs"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "package.json"),
+          encodeJson({ name: "root", scripts: { typecheck: "vp run -r typecheck" } }),
+        );
+        yield* fs.writeFileString(path.join(workspaceRoot, "docs", "notes.md"), "# docs\n");
+
+        const spawns: Array<RecordedSpawn> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            spawns.push(inspectChildCommand(command));
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 1, stderr: "should not run" }));
+        });
+
+        const layer = makeTestLayer({ workspaceRoot, baseDir, spawner });
+        const result = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify({
+            mode: "typecheck",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("docs/notes.md")],
+          });
+        }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+        assert.strictEqual(spawns.length, 0);
+        assert.strictEqual(result.passed, true);
+        assert.strictEqual(result.exitCode, 0);
+        assert.deepStrictEqual(result.failures, []);
+        assert.strictEqual(result.counts.errors, 0);
+        assert.strictEqual(result.counts.targetFileErrors, 0);
+        assert.strictEqual(result.counts.unrelatedErrors, 0);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verify typecheck sorts target-file errors first under truncation and surfaces target vs unrelated error counts",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-tc-prioritize-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-tc-prioritize-base-" });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          'packages:\n  - "apps/*"\n',
+        );
+        yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "server", "src"), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "server", "package.json"),
+          encodeJson({ name: "ec", scripts: { typecheck: "effect-tsgo tsrs --noEmit" } }),
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "server", "src", "zzz.ts"),
+          "export const z: number = 'bad';\n",
+        );
+
+        const unrelatedLines = Array.from(
+          { length: 40 },
+          (_, index) =>
+            `src/aaa${String(index).padStart(2, "0")}.ts(1,1): error TS2322: Pre-existing unrelated error #${index} with extra context padding.`,
+        );
+        const withTargetErrors = [
+          ...unrelatedLines,
+          "src\\zzz.ts(10,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+          "src/zzz.ts(20,3): error TS2304: Cannot find name 'missingTargetSymbol'.",
+        ].join("\n");
+        const onlyUnrelatedMany = unrelatedLines.join("\n");
+        const onlyUnrelatedFew = unrelatedLines.slice(0, 2).join("\n");
+
+        let callIndex = 0;
+        const outputs = [withTargetErrors, onlyUnrelatedMany, onlyUnrelatedFew];
+        const spawner = ChildProcessSpawner.make(() => {
+          const stdout = outputs[callIndex] ?? "";
+          callIndex += 1;
+          return Effect.succeed(makeStaticHandle({ exitCode: 2, stdout }));
+        });
+
+        const layer = makeTestLayer({ workspaceRoot, baseDir, spawner });
+        const [withTargets, zeroTargetTruncated, zeroTargetUntruncated] = yield* Effect.gen(
+          function* () {
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            const first = yield* service.verify({
+              mode: "typecheck",
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              files: [TrimmedNonEmptyString.make("apps/server/src/zzz.ts")],
+              maxBytes: 1500,
+            });
+            const second = yield* service.verify({
+              mode: "typecheck",
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              files: [TrimmedNonEmptyString.make("apps/server/src/zzz.ts")],
+              maxBytes: 1200,
+            });
+            const third = yield* service.verify({
+              mode: "typecheck",
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              files: [TrimmedNonEmptyString.make("apps/server/src/zzz.ts")],
+            });
+            return [first, second, third] as const;
+          },
+        ).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+        assert.strictEqual(withTargets.passed, false);
+        assert.strictEqual(withTargets.truncated, true);
+        assert.strictEqual(withTargets.counts.errors, 42);
+        assert.strictEqual(withTargets.counts.targetFileErrors, 2);
+        assert.strictEqual(withTargets.counts.unrelatedErrors, 40);
+        assert.strictEqual(withTargets.failures[0]?.file, "apps/server/src/zzz.ts");
+        assert.strictEqual(withTargets.failures[0]?.line, 10);
+        assert.strictEqual(withTargets.failures[1]?.file, "apps/server/src/zzz.ts");
+        assert.strictEqual(withTargets.failures[1]?.line, 20);
+        assert.include(
+          withTargets.continuationHint ?? "",
+          "Target files: 2 error(s); unrelated package files: 40 error(s).",
+        );
+        assert.include(withTargets.continuationHint ?? "", 'cursor="');
+
+        assert.strictEqual(zeroTargetTruncated.passed, false);
+        assert.strictEqual(zeroTargetTruncated.truncated, true);
+        assert.strictEqual(zeroTargetTruncated.counts.errors, 40);
+        assert.strictEqual(zeroTargetTruncated.counts.targetFileErrors, 0);
+        assert.strictEqual(zeroTargetTruncated.counts.unrelatedErrors, 40);
+        assert.include(
+          zeroTargetTruncated.continuationHint ?? "",
+          "Target files: 0 error(s); unrelated package files: 40 error(s).",
+        );
+
+        assert.strictEqual(zeroTargetUntruncated.passed, false);
+        assert.strictEqual(zeroTargetUntruncated.truncated, false);
+        assert.strictEqual(zeroTargetUntruncated.counts.errors, 2);
+        assert.strictEqual(zeroTargetUntruncated.counts.targetFileErrors, 0);
+        assert.strictEqual(zeroTargetUntruncated.counts.unrelatedErrors, 2);
+        assert.include(
+          zeroTargetUntruncated.continuationHint ?? "",
+          "Target files: 0 error(s); unrelated package files: 2 error(s).",
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "parseScopedTypecheckOutput normalizes relative, absolute, and Windows backslash paths when partitioning",
+    () =>
+      Effect.sync(() => {
+        const parsed = parseScopedTypecheckOutput({
+          output: [
+            "apps/server/src/aaa.ts(1,1): error TS2322: Unrelated error.",
+            "error TS5023: Unknown compiler option '--bogus'.",
+            String.raw`C:\work\repo\apps\server\src\zzz.ts(5,2): error TS2304: Target absolute error.`,
+            String.raw`apps\server\src\yyy.ts(3,1): error TS2345: Target backslash error.`,
+          ].join("\n"),
+          stdout: "",
+          stderr: "",
+          exitCode: 2,
+          workspaceRoot: String.raw`C:\work\repo`,
+          fallbackFile: "apps/server/src/zzz.ts",
+          scopedFiles: [
+            String.raw`C:\work\repo\apps\server\src\zzz.ts`,
+            String.raw`apps\server\src\yyy.ts`,
+          ],
+        });
+
+        assert.strictEqual(parsed.counts.errors, 4);
+        assert.strictEqual(parsed.counts.targetFileErrors, 3);
+        assert.strictEqual(parsed.counts.unrelatedErrors, 1);
+        assert.deepStrictEqual(
+          parsed.failures.map((item) => item.file),
+          ["", "apps/server/src/yyy.ts", "apps/server/src/zzz.ts", "apps/server/src/aaa.ts"],
+        );
+
+        const rawCapped = paginateAndCapScopedVerifyResult({
+          passed: false,
+          exitCode: 2,
+          durationMs: 10,
+          command: "[apps/server] vp run typecheck",
+          counts: parsed.counts,
+          allFailures: parsed.failures,
+          offset: 0,
+          maxBytes: 32_768,
+          rawOutputTruncated: true,
+        });
+        assert.strictEqual(rawCapped.truncated, true);
+        assert.include(
+          rawCapped.continuationHint ?? "",
+          "Target files: 3 error(s); unrelated package files: 1 error(s).",
+        );
+        assert.include(
+          rawCapped.continuationHint ?? "",
+          "Raw command output exceeded capture limit; counts may be incomplete.",
+        );
+      }),
   );
 });

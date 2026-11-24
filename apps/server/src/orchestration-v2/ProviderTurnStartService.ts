@@ -65,6 +65,7 @@ import {
   resolveWorkspaceTargetRoot,
 } from "../mcp/delegatedRootContext.ts";
 import {
+  findDelegatedRole,
   hasPreinjectedWorkspaceContextTag,
   isLeafInspectorPrompt,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
@@ -129,6 +130,7 @@ import {
   restartCancelledBackgroundWorkNote,
 } from "./RestartBackgroundNote.ts";
 import { deliveredModelSwitchNote } from "./modelSwitch.ts";
+import { resolveDelegationFallbackRole } from "./subagentUsageLimitFallback.ts";
 
 export class ProviderTurnStartError extends Schema.TaggedError<ProviderTurnStartError>()(
   "ProviderTurnStartError",
@@ -1895,7 +1897,7 @@ export const layer: Layer.Layer<
       const telemetryMonitor = yield* resolveTelemetryMonitor;
       if (
         projection.thread.lineage.parentThreadId === null &&
-        projection.thread.lineage.relationshipToParent !== "subagent" &&
+        !isDelegatedAppThread(projection.thread) &&
         !goalCommand &&
         !isCompactionCommandMessage(providerMessage) &&
         !isSlashCommand &&
@@ -1921,26 +1923,52 @@ export const layer: Layer.Layer<
         !goalCommand &&
         !isCompactionCommandMessage(providerMessage) &&
         !isSlashCommand &&
-        projection.thread.worktreePath !== null &&
         !hasPreinjectedWorkspaceContextTag(providerMessage.text) &&
         isDelegatedAppThread(projection.thread);
+      let delegatedContextAttempted = false;
       const loadDelegatedWorktreeContext = Effect.fn(
         "ProviderTurnStartService.loadDelegatedWorktreeContext",
       )(function* () {
-        if (!canInjectDelegatedWorktreeContext || projection.thread.worktreePath === null) {
+        if (!canInjectDelegatedWorktreeContext || delegatedContextAttempted) {
           return undefined;
         }
-        // Worktree-isolated delegates dispatch before their checkout binds, so the
-        // worktree root context lands here on Turn 1 and on fresh failover provider
-        // sessions instead of baking the parent's root into the stored task prompt.
+        delegatedContextAttempted = true;
+        // Worktree-isolated and remote delegates dispatch before their checkout binds,
+        // so the workspace root context lands here on Turn 1 and on fresh failover
+        // provider sessions instead of baking the parent's root into the stored prompt.
+        const project = yield* projects.getById(projection.thread.projectId).pipe(
+          Effect.map(Option.getOrUndefined),
+          Effect.orElseSucceed(() => undefined),
+        );
+        const primaryRoot =
+          projection.thread.worktreePath ??
+          boundRunWorkspaceRoot(projection.runs) ??
+          project?.workspaceRoot;
+        if (primaryRoot === undefined) {
+          return undefined;
+        }
         const contextTask = firstUserMessage?.text ?? providerMessage.text;
-        const normalizedDelegatedRole = normalizeDelegatedRole(
-          delegatedRoleFromPrompt(contextTask),
-        )?.toLowerCase();
+        const effectiveRoles = normalizeAgentRoles(
+          projection.thread.agentRoles ?? DEFAULT_AGENT_ROLES,
+        );
+        const nonOrchestratorRoles = effectiveRoles.filter((role) => role.id !== "orchestrator");
+        const threadTitle = projection.thread.title?.trim() ?? "";
+        const inferredDelegatedRole =
+          normalizeDelegatedRole(delegatedRoleFromPrompt(contextTask))?.toLowerCase() ??
+          resolveDelegationFallbackRole(effectiveRoles, undefined, contextTask)?.id.toLowerCase() ??
+          (threadTitle.length > 0
+            ? (resolveDelegationFallbackRole(
+                effectiveRoles,
+                undefined,
+                threadTitle,
+              )?.id.toLowerCase() ??
+              findDelegatedRole(nonOrchestratorRoles, threadTitle.toLowerCase())?.id.toLowerCase())
+            : undefined);
         const context = yield* loadPreinjectedRootContext(rootContextLoader, {
-          root: projection.thread.worktreePath,
+          root: primaryRoot,
+          fallbackRoot: project?.workspaceRoot,
           task: contextTask,
-          role: isLessonRole(normalizedDelegatedRole) ? normalizedDelegatedRole : undefined,
+          role: isLessonRole(inferredDelegatedRole) ? inferredDelegatedRole : undefined,
         }).pipe(Effect.catchCause(() => Effect.undefined));
         if (context !== undefined && hasPreinjectedWorkspaceContextTag(context)) {
           const rendered = `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`;
@@ -3145,15 +3173,16 @@ export const layer: Layer.Layer<
         ),
       );
       const promptNote = buildPromptNote();
+      const hasPreinjectedInDirectPrompt =
+        hasPreinjectedWorkspaceContextTag(promptNote) ||
+        hasPreinjectedWorkspaceContextTag(userText);
       const needsDelegatedPreambleReconcile =
         !goalCommand &&
         !isCompactionCommandMessage(providerMessage) &&
         isDelegatedAppThread(projection.thread) &&
-        !nativeThreadHasTurns &&
+        (!nativeThreadHasTurns || hasPreinjectedInDirectPrompt) &&
         reconcilePreinjectedStandingPreamble(userText, {
-          hasPreinjectedContext:
-            hasPreinjectedWorkspaceContextTag(promptNote) ||
-            hasPreinjectedWorkspaceContextTag(userText),
+          hasPreinjectedContext: hasPreinjectedInDirectPrompt,
         }) !== userText;
       const deliverySession =
         effectiveHandoffs.length === 0 &&

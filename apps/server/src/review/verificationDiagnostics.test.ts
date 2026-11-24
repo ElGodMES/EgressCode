@@ -15,6 +15,7 @@ import {
   parseTypeScriptVerifyDiagnostics,
   parseVitestVerifyDiagnostics,
   resolveAffectedVerificationPlan,
+  resolveDirectTypecheckDirs,
   toWorkspaceRelativePosixPath,
 } from "./verificationDiagnostics.ts";
 
@@ -580,4 +581,64 @@ describe("resolveAffectedVerificationPlan", () => {
       expect(plan.engine).toBe("fallback");
       expect(plan.affectedPackages.length).toBe(4);
     }));
+});
+
+describe("resolveDirectTypecheckDirs", () => {
+  it("resolves only the direct owning package without reverse-dependent fan-out", () => {
+    for (const includeCiChanges of [true, false]) {
+      withTempWorkspace(workspaceFixture(includeCiChanges), (dir) => {
+        expect(resolveDirectTypecheckDirs(dir, ["apps/server/src/foo.test.ts"])).toEqual([
+          "apps/server",
+        ]);
+        expect(resolveDirectTypecheckDirs(dir, ["packages/contracts/src/a.ts"])).toEqual([
+          "packages/contracts",
+        ]);
+        // resolveAffectedVerificationPlan remains intact with reverse-dependent fan-out for verifyDiff.
+        const diffPlan = resolveAffectedVerificationPlan(dir, ["apps/server/src/foo.test.ts"]);
+        expect(diffPlan.affectedPackages.map((pkg) => pkg.name)).toEqual(
+          expect.arrayContaining(["ec", "@egresscode/scripts"]),
+        );
+      });
+    }
+  });
+
+  it("normalizes relative, absolute, and Windows backslash paths across multiple packages", () =>
+    withTempWorkspace(workspaceFixture(false), (dir) => {
+      const absContracts = NodePath.join(dir, "packages", "contracts", "src", "a.ts");
+      expect(
+        resolveDirectTypecheckDirs(dir, [
+          "apps\\server\\src\\foo.test.ts",
+          absContracts,
+          "./apps/server/src/bar.ts",
+        ]),
+      ).toEqual(["apps/server", "packages/contracts"]);
+    }));
+
+  it("returns empty for inert non-TS files and root '.' for single-package TS files", () => {
+    withTempWorkspace(workspaceFixture(true), (dir) => {
+      expect(
+        resolveDirectTypecheckDirs(dir, [
+          "docs/notes.md",
+          "README.md",
+          "apps/server/README.md",
+          ".agents/lessons.md",
+        ]),
+      ).toEqual([]);
+      expect(resolveDirectTypecheckDirs(dir, ["docs/notes.md", "apps/server/src/foo.ts"])).toEqual([
+        "apps/server",
+      ]);
+    });
+
+    withTempWorkspace(
+      {
+        "package.json": packageManifest("single-pkg", { scripts: { typecheck: "tsc --noEmit" } }),
+        "src/index.ts": "export const x = 1;\n",
+        "README.md": "# single\n",
+      },
+      (dir) => {
+        expect(resolveDirectTypecheckDirs(dir, ["src/index.ts"])).toEqual(["."]);
+        expect(resolveDirectTypecheckDirs(dir, ["README.md"])).toEqual([]);
+      },
+    );
+  });
 });
