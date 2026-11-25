@@ -312,9 +312,9 @@ const INSPECTOR_STANDING_PREAMBLE = `Call ec_lesson_read for the root named in t
 
 const INSPECTOR_PREINJECTED_STANDING_PREAMBLE = `You may call ec_scratchpad or ec_checklist with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_scratchpad (append/write/clear), or ec_checklist (add_item/update_item/remove_item/set/add/update/clear). Do not edit files or start builds.`;
 
-const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only); your MCP tool list is trimmed to your core read surface: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, ec_lesson_read, ec_lesson_search, ec_scratchpad (action: "read" only), and ec_checklist (action: "read" only). Run at most one bounded shell command when ec_ws_* cannot answer. PR, issue, CI, preview, theme, and workbench MCP tools are omitted. Never call delegate_task, thread/task control, or write tools. Server read cap: soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines. Do not delegate further.`;
+const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only); your MCP tool list is trimmed to your core read surface: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, ec_lesson_read, ec_lesson_search, ec_scratchpad (action: "read" only), and ec_checklist (action: "read" only). Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*). PR, issue, CI, preview, theme, and workbench MCP tools are omitted. Never call delegate_task, thread/task control, or write tools. Server read cap: soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines. Do not delegate further.`;
 
-const PLANNER_TOOL_SURFACE_GUARDRAIL = `Initial MCP tools: ec_ws_*, ec_lesson_*, ec_scratchpad, ec_checklist, ec_build_hint, delegate_task, task_status. PR, issue, CI, preview, theme, and workbench tools are omitted up front; use tool_search when deferred.`;
+const PLANNER_TOOL_SURFACE_GUARDRAIL = `Initial MCP tools: ec_ws_*, ec_lesson_*, ec_scratchpad, ec_checklist, ec_build_hint, delegate_task, task_status. PR, issue, CI, preview, theme, and workbench tools are omitted up front; use tool_search when deferred. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*).`;
 
 const INSPECTOR_TOOL_MAP = [
   "Native -> eccode tools (`eccode.*`):",
@@ -351,10 +351,10 @@ const REVIEWER_TOOL_MAP = [
 ].join("\n");
 
 const REVIEWER_FALLBACK_BRIEF =
-  "Adversarial read-only review: operate with zero chat/scratchpad context. Audit ONLY the Planner Spec (ec_checklist), raw git diff (ec_diff), and Verification Gate output (ec_verify/ec_verify_diff); reject stubbed logic, hardcoded mocks, skipped assertions, out-of-scope churn, or missing spec edge cases.";
+  "Adversarial read-only review: operate with zero chat/scratchpad context. Audit ONLY the Planner Spec (ec_checklist), raw git diff (ec_diff), and Verification Gate output (ec_verify/ec_verify_diff); reject stubbed logic, hardcoded mocks, skipped assertions, out-of-scope churn, or missing spec edge cases. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*, ec_diff, ec_verify_diff).";
 
 const READ_ONLY_SPECIALIST_TOOL_GUARDRAIL =
-  "Read-only specialist role: inspect the workspace with bounded ec_ws_* reads/searches only. Do not edit files, call ec_ws_replace, or mutate repository state.";
+  "Read-only specialist role: inspect the workspace with bounded ec_ws_* reads/searches only. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*). Do not edit files, call ec_ws_replace, or mutate repository state.";
 
 const LEAF_INSPECTOR_HANDOFF = `Finish with a synthesized evidence brief for the parent (not raw search dumps): up to 5 findings, each with absolute path:line, a one-line evidence quote, and what was checked; then unresolved questions and coverage limits (roots/paths searched, truncation, index fallback). Keep verbose tool output in this child context only.`;
 

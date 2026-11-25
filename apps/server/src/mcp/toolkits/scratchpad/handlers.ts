@@ -227,26 +227,141 @@ const resolveCallerInlineCapBytes = Effect.fn("ScratchpadHandlers.resolveCallerI
 const scratchpadInlineHint = (capBytes: number) =>
   `[Older scratchpad text omitted to fit the ${capBytes}-byte ACP inline budget. Narrow the read with ec_scratchpad(action: "read", author, since, tail, maxBytes).]`;
 
-// Bounds the serialized response (JSON escapes included), keeping the newest
-// notes since reads return the scratchpad tail.
-function capScratchpadReadForInline<
-  T extends { readonly notes: string; readonly truncated: boolean },
->(response: T, capBytes: number): T {
-  const serializedBytes = (value: T) => Buffer.byteLength(JSON.stringify(value), "utf8");
+const utf8PrefixSlice = (value: string, maxBytes: number): string => {
+  if (maxBytes <= 0 || value.length === 0) return "";
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  let low = 0;
+  let high = Math.min(value.length, maxBytes);
+  while (low < high) {
+    const mid = (low + high + 1) >>> 1;
+    if (Buffer.byteLength(value.slice(0, mid), "utf8") <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  if (low > 0) {
+    const code = value.charCodeAt(low - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      low -= 1;
+    }
+  }
+  return value.slice(0, low);
+};
+
+interface ScratchpadReadInlineResponse<Entry extends { readonly text: string }> {
+  readonly byteLength: number;
+  readonly revision: string;
+  readonly exists: boolean;
+  readonly notes: string;
+  readonly truncated: boolean;
+  readonly entries?: ReadonlyArray<Entry> | undefined;
+}
+
+// Bounds the full serialized JSON response (escapes and structured entries included).
+function capScratchpadReadForInline<Entry extends { readonly text: string }>(
+  response: ScratchpadReadInlineResponse<Entry>,
+  capBytes: number,
+  keepMode: "head" | "tail" = "tail",
+): ScratchpadReadInlineResponse<Entry> {
+  const serializedBytes = (value: ScratchpadReadInlineResponse<Entry>) =>
+    Buffer.byteLength(JSON.stringify(value), "utf8");
   if (serializedBytes(response) <= capBytes) return response;
   const hint = scratchpadInlineHint(capBytes);
-  const withTail = (tail: string): T => ({
-    ...response,
+  const withNotes = (
+    base: ScratchpadReadInlineResponse<Entry>,
+    body: string,
+  ): ScratchpadReadInlineResponse<Entry> => ({
+    ...base,
     truncated: true,
-    notes: tail.length === 0 ? hint : `${hint}\n\n${tail}`,
+    notes: body.length === 0 ? hint : `${hint}\n\n${body}`,
   });
-  let best = withTail("");
-  if (serializedBytes(best) > capBytes) return best;
+
+  if (response.entries === undefined) {
+    let best = withNotes(response, "");
+    if (serializedBytes(best) > capBytes) {
+      return { ...response, truncated: true, notes: "" };
+    }
+    let low = 0;
+    let high = Buffer.byteLength(response.notes, "utf8");
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      const candidate = withNotes(response, utf8TailSlice(response.notes, mid));
+      if (serializedBytes(candidate) <= capBytes) {
+        low = mid;
+        best = candidate;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return best;
+  }
+
+  const entries = response.entries;
+  const takeEntries = (count: number) =>
+    keepMode === "head" ? entries.slice(0, count) : entries.slice(entries.length - count);
+  const candidateForCount = (count: number): ScratchpadReadInlineResponse<Entry> => {
+    const kept = takeEntries(count);
+    return withNotes({ ...response, entries: kept }, kept.map((entry) => entry.text).join("\n\n"));
+  };
+
+  if (entries.length > 0 && serializedBytes(candidateForCount(1)) <= capBytes) {
+    let low = 1;
+    let high = entries.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (serializedBytes(candidateForCount(mid)) <= capBytes) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return candidateForCount(low);
+  }
+
+  if (entries.length > 0) {
+    const single = keepMode === "head" ? entries[0]! : entries[entries.length - 1]!;
+    const emptySingleBase: ScratchpadReadInlineResponse<Entry> = {
+      ...response,
+      entries: [{ ...single, text: "" }],
+    };
+    if (serializedBytes(withNotes(emptySingleBase, "")) <= capBytes) {
+      let best = withNotes(emptySingleBase, "");
+      let low = 0;
+      let high = Buffer.byteLength(single.text, "utf8");
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        const sliced =
+          keepMode === "head" ? utf8PrefixSlice(single.text, mid) : utf8TailSlice(single.text, mid);
+        const candidate = withNotes(
+          { ...response, entries: [{ ...single, text: sliced }] },
+          sliced,
+        );
+        if (serializedBytes(candidate) <= capBytes) {
+          low = mid;
+          best = candidate;
+        } else {
+          high = mid - 1;
+        }
+      }
+      return best;
+    }
+  }
+
+  const emptyEntriesBase: ScratchpadReadInlineResponse<Entry> = { ...response, entries: [] };
+  let best = withNotes(emptyEntriesBase, "");
+  if (serializedBytes(best) > capBytes) {
+    return { ...emptyEntriesBase, truncated: true, notes: "" };
+  }
   let low = 0;
   let high = Buffer.byteLength(response.notes, "utf8");
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
-    const candidate = withTail(utf8TailSlice(response.notes, mid));
+    const sliced =
+      keepMode === "head"
+        ? utf8PrefixSlice(response.notes, mid)
+        : utf8TailSlice(response.notes, mid);
+    const candidate = withNotes(emptyEntriesBase, sliced);
     if (serializedBytes(candidate) <= capBytes) {
       low = mid;
       best = candidate;
@@ -275,6 +390,9 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       : undefined;
 
   if (input.action === "read") {
+    const hasRelevanceQuery =
+      (input.query !== undefined && input.query.trim().length > 0) ||
+      (input.files !== undefined && input.files.length > 0);
     const hasStructuredRead =
       input.query !== undefined ||
       (input.files !== undefined && input.files.length > 0) ||
@@ -284,12 +402,17 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       input.verifiedOnly !== undefined ||
       input.includeStale !== undefined ||
       input.excludeHypotheses !== undefined;
+    const inlineCapBytes = yield* resolveCallerInlineCapBytes();
+    const effectiveMaxBytes =
+      inlineCapBytes !== undefined && (input.maxBytes !== undefined || hasStructuredRead)
+        ? Math.min(input.maxBytes ?? inlineCapBytes, inlineCapBytes)
+        : input.maxBytes;
     const result = yield* readTeamScratchpadNotes(scope, {
       limit: input.limit,
       tail: input.tail,
       since: input.since,
       author: input.author,
-      maxBytes: input.maxBytes,
+      maxBytes: effectiveMaxBytes,
       query: input.query,
       files: input.files,
       root: canonicalRoot,
@@ -307,10 +430,9 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       truncated: result.truncated,
       ...(hasStructuredRead && result.entries !== undefined ? { entries: result.entries } : {}),
     };
-    const inlineCapBytes = yield* resolveCallerInlineCapBytes();
     return inlineCapBytes === undefined
       ? response
-      : capScratchpadReadForInline(response, inlineCapBytes);
+      : capScratchpadReadForInline(response, inlineCapBytes, hasRelevanceQuery ? "head" : "tail");
   }
 
   yield* requireMutatingScratchpadCaller();

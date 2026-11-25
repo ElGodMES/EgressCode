@@ -144,17 +144,176 @@ function acpWorkspaceWriteAllowsMutation(
   return true;
 }
 
+function normalizeDelegatedRole(role: string | undefined): string | undefined {
+  const normalized = role?.trim().toLowerCase().replace(/_/g, "-");
+  return normalized !== undefined && normalized.length > 0 ? normalized : undefined;
+}
+
 function isReadOnlyDelegatedRole(role: string | undefined): boolean {
-  switch (role?.trim().toLowerCase()) {
+  switch (normalizeDelegatedRole(role)) {
     case "planner":
     case "inspector":
     case "inspector leaf":
     case "reviewer":
     case "review":
+    case "design":
+    case "designer":
+    case "architect":
+    case "researcher":
+    case "research":
+    case "security-reviewer":
       return true;
     default:
       return false;
   }
+}
+
+const READ_ONLY_ECCODE_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "ec_ws_map",
+  "ec_ws_read",
+  "ec_ws_search",
+  "ec_ws_symbols",
+  "ec_ws_recent",
+  "ec_diff",
+  "ec_verify",
+  "ec_verify_diff",
+  "ec_lesson_read",
+  "ec_lesson_search",
+]);
+
+const ACP_SHELL_COMMAND_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
+  "command",
+  "cmd",
+  "commandline",
+  "command_line",
+  "cmdline",
+  "argv",
+  "args",
+  "script",
+  "executable",
+  "shell",
+  "bash",
+  "powershell",
+  "pwsh",
+]);
+
+const EC_VERIFY_PARAMETER_KEYS: ReadonlySet<string> = new Set([
+  "mode",
+  "cwd",
+  "files",
+  "testName",
+  "cursor",
+  "toolSummary",
+]);
+
+const EC_VERIFY_DIFF_PARAMETER_KEYS: ReadonlySet<string> = new Set([
+  "cwd",
+  "baseRef",
+  "paths",
+  "scopedOnly",
+  "verifyCmd",
+  "checklistItemId",
+  "toolSummary",
+]);
+
+const ACP_MCP_WRAPPER_KEYS: ReadonlySet<string> = new Set(["ServerName", "ToolName", "Arguments"]);
+
+function recordHasAcpShellCommandKey(record: Record<string, unknown> | undefined): boolean {
+  if (record === undefined) return false;
+  for (const [key, value] of Object.entries(record)) {
+    if (value !== undefined && ACP_SHELL_COMMAND_PAYLOAD_KEYS.has(key.trim().toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasAcpShellCommandPayload(
+  toolCall: { readonly command?: string | undefined },
+  rawInput: unknown,
+): boolean {
+  if (toolCall.command !== undefined) return true;
+  if (typeof rawInput === "string") return true;
+  const record = unknownRecord(rawInput);
+  if (record === undefined) return false;
+  return (
+    recordHasAcpShellCommandKey(record) ||
+    recordHasAcpShellCommandKey(unknownRecord(record.arguments)) ||
+    recordHasAcpShellCommandKey(unknownRecord(record.Arguments)) ||
+    recordHasAcpShellCommandKey(unknownRecord(record.input))
+  );
+}
+
+function isAllowedExecuteKindEccodeVerifyCall(
+  tool: string,
+  rawInput: unknown,
+  mcpInput: Record<string, unknown> | undefined,
+): boolean {
+  const allowedKeys =
+    tool === "ec_verify"
+      ? EC_VERIFY_PARAMETER_KEYS
+      : tool === "ec_verify_diff"
+        ? EC_VERIFY_DIFF_PARAMETER_KEYS
+        : undefined;
+  if (allowedKeys === undefined) return false;
+  const rawRecord = unknownRecord(rawInput);
+  if (rawRecord === undefined) return false;
+  const rawKeys = Object.keys(rawRecord);
+  if (rawKeys.length === 0) return false;
+  if (rawKeys.every((key) => allowedKeys.has(key))) {
+    return true;
+  }
+  if (
+    mcpInput !== undefined &&
+    mcpInput !== rawRecord &&
+    rawKeys.every((key) => ACP_MCP_WRAPPER_KEYS.has(key))
+  ) {
+    const inputKeys = Object.keys(mcpInput);
+    return inputKeys.length > 0 && inputKeys.every((key) => allowedKeys.has(key));
+  }
+  return false;
+}
+
+function extractAcpMcpToolInput(
+  request: EffectAcpSchema.RequestPermissionRequest,
+  mcp: { readonly input?: Record<string, unknown> },
+): Record<string, unknown> | undefined {
+  const rawInput = unknownRecord(request.toolCall.rawInput);
+  return (
+    mcp.input ??
+    unknownRecord(rawInput?.arguments) ??
+    unknownRecord(rawInput?.Arguments) ??
+    unknownRecord(rawInput?.input) ??
+    rawInput
+  );
+}
+
+function extractAcpMcpAction(toolInput: Record<string, unknown> | undefined): string | undefined {
+  return typeof toolInput?.action === "string" ? toolInput.action.trim().toLowerCase() : undefined;
+}
+
+function isReadOnlyEccodeMcpToolCall(
+  tool: string,
+  toolInput: Record<string, unknown> | undefined,
+): boolean {
+  if (READ_ONLY_ECCODE_MCP_TOOLS.has(tool)) return true;
+  if (tool === "ec_checklist" || tool === "ec_scratchpad") {
+    return extractAcpMcpAction(toolInput) === "read";
+  }
+  return false;
+}
+
+function isDisallowedWriteEccodeToolForDelegatedRole(
+  delegatedRole: string | undefined,
+  tool: string,
+  toolInput: Record<string, unknown> | undefined,
+): boolean {
+  if (tool === "ec_ws_replace") return true;
+  if (normalizeDelegatedRole(delegatedRole) === "planner") return false;
+  return (
+    (tool === "ec_checklist" || tool === "ec_scratchpad") &&
+    extractAcpMcpAction(toolInput) !== "read"
+  );
 }
 
 function isUnconditionallyReadOnlyAcpPolicy(runtimePolicy: AcpRuntimePolicy): boolean {
@@ -220,13 +379,39 @@ export function acpPermissionDisposition(
   request: EffectAcpSchema.RequestPermissionRequest,
 ): AcpPermissionDisposition {
   const toolKind = request.toolCall.kind ?? "other";
-  if (isReadOnlyDelegatedRole(runtimePolicy.delegatedRole) && toolKind === "other") {
+  if (toolKind === "other" || toolKind === "execute") {
     const parsed = parsePermissionRequest(request);
     const mcp =
       parsed.toolCall === undefined ? undefined : extractMcpToolCallIdentity(parsed.toolCall);
-    // EC's authenticated MCP server enforces per-role and per-mode boundaries.
-    if (mcp?.server === "eccode" && mcp.viaShellFallback !== true) {
-      return acpReadDisposition(runtimePolicy);
+    const mcpTool = mcp?.tool.trim().toLowerCase();
+    if (
+      mcp?.server === "eccode" &&
+      mcpTool !== undefined &&
+      mcp.viaShellFallback !== true &&
+      parsed.toolCall !== undefined &&
+      !hasAcpShellCommandPayload(parsed.toolCall, request.toolCall.rawInput) &&
+      (toolKind === "other" ||
+        isAllowedExecuteKindEccodeVerifyCall(mcpTool, request.toolCall.rawInput, mcp.input))
+    ) {
+      const mcpInput = extractAcpMcpToolInput(request, mcp);
+      // EC's authenticated MCP server enforces per-role and per-mode boundaries.
+      if (isReadOnlyDelegatedRole(runtimePolicy.delegatedRole)) {
+        if (
+          !isDisallowedWriteEccodeToolForDelegatedRole(
+            runtimePolicy.delegatedRole,
+            mcpTool,
+            mcpInput,
+          )
+        ) {
+          return acpReadDisposition(runtimePolicy);
+        }
+      } else if (
+        isReadOnlyEccodeMcpToolCall(mcpTool, mcpInput) &&
+        (!acpPolicyRequiresApproval(runtimePolicy) ||
+          isUnconditionallyReadOnlyAcpPolicy(runtimePolicy))
+      ) {
+        return acpReadDisposition(runtimePolicy);
+      }
     }
   }
   return acpOperationDisposition(runtimePolicy, {

@@ -87,6 +87,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   claimChecklistItemForDelegation,
+  listTeamCompletionReceipts,
   listTeamReservations,
   mutateTeamChecklist,
   mutateTeamScratchpad,
@@ -118,6 +119,7 @@ import {
   ACP_CALLER_DRIVERS,
   ACP_INLINE_CAP_BYTES,
   ACP_REGISTRY_INLINE_CAP_BYTES,
+  ACP_REGISTRY_WAIT_CAP_MS,
   ACP_WAIT_CAP_MS,
   acpCallerWaitCapMs,
   resolveCallerDriver,
@@ -2334,7 +2336,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       name: "acpRegistry caller capped",
       timeoutMs: 600_000,
       envMaxWaitTimeoutMs: undefined,
-      budgetMs: ACP_WAIT_CAP_MS,
+      budgetMs: ACP_REGISTRY_WAIT_CAP_MS,
       wakeFailures: 0,
       caller: {
         instanceId: ProviderInstanceId.make("devin-acp"),
@@ -2354,9 +2356,9 @@ describe("OrchestratorMcpService provider resolution", () => {
     },
     {
       name: "acpRegistry caller under cap",
-      timeoutMs: 140_000,
+      timeoutMs: 80_000,
       envMaxWaitTimeoutMs: undefined,
-      budgetMs: 140_000,
+      budgetMs: 80_000,
       wakeFailures: 0,
       caller: {
         instanceId: acpRegistryInstanceId,
@@ -2583,7 +2585,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     );
     assert.isUndefined(resolveCallerDriver(providers, ProviderInstanceId.make("missing")));
     assert.equal(acpCallerWaitCapMs(providers, antigravityInstanceId), ACP_WAIT_CAP_MS);
-    assert.equal(acpCallerWaitCapMs(providers, devinInstanceId), ACP_WAIT_CAP_MS);
+    assert.equal(acpCallerWaitCapMs(providers, devinInstanceId), ACP_REGISTRY_WAIT_CAP_MS);
     assert.isUndefined(acpCallerWaitCapMs(providers, codexInstanceId));
     assert.isUndefined(acpCallerWaitCapMs(providers, claudeInstanceId));
     assert.isUndefined(acpCallerWaitCapMs(providers, ProviderInstanceId.make("missing")));
@@ -6482,6 +6484,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     () =>
       Effect.gen(function* () {
         const peerId = ProviderInstanceId.make("codex-subscription-2");
+        const antigravityId = ProviderInstanceId.make("antigravity");
         const driver = ProviderDriverKind.make("codex");
         const inherited = {
           instanceId: codexInstanceId,
@@ -6528,6 +6531,33 @@ describe("OrchestratorMcpService provider resolution", () => {
             name: "change provider with override",
             target: { providerInstanceId: peerId, options: { reasoningEffort: "max" } },
             expected: { instanceId: peerId, model: inherited.model, options: override },
+          },
+          {
+            name: "Antigravity model with a thinking suffix",
+            target: { providerInstanceId: antigravityId, model: "gemini-4-neon-high" },
+            expected: {
+              instanceId: antigravityId,
+              model: "gemini-4-neon",
+              options: [{ id: "thought_level", value: "high" }],
+            },
+          },
+          {
+            name: "explicit Antigravity thinking overrides the suffix",
+            target: {
+              providerInstanceId: antigravityId,
+              model: "gemini-4-neon-high",
+              options: { thought_level: "medium" },
+            },
+            expected: {
+              instanceId: antigravityId,
+              model: "gemini-4-neon",
+              options: [{ id: "thought_level", value: "medium" }],
+            },
+          },
+          {
+            name: "clear Antigravity suffix options",
+            target: { providerInstanceId: antigravityId, model: "gemini-4-neon-high", options: {} },
+            expected: { instanceId: antigravityId, model: "gemini-4-neon", options: [] },
           },
           {
             name: "old Ultracode effort level",
@@ -6639,8 +6669,35 @@ describe("OrchestratorMcpService provider resolution", () => {
                 ],
               },
               providerSnapshot({ instanceId: peerId, driver, model: inherited.model }),
+              {
+                ...providerSnapshot({
+                  instanceId: antigravityId,
+                  driver: ProviderDriverKind.make("antigravity"),
+                }),
+                models: [
+                  {
+                    slug: "gemini-4-neon",
+                    name: "Gemini 4 Neon",
+                    isCustom: false,
+                    capabilities: {
+                      optionDescriptors: [
+                        {
+                          id: "thought_level",
+                          role: "reasoning",
+                          label: "Thinking",
+                          type: "select",
+                          options: [
+                            { id: "medium", label: "Medium" },
+                            { id: "high", label: "High" },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
             ]),
-            adapterRegistryLayer([codexInstanceId, peerId]),
+            adapterRegistryLayer([codexInstanceId, peerId, antigravityId]),
             Layer.mock(ProjectService.ProjectService)({}),
             Layer.mock(SecretRequests.SecretRequests)({}),
             Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -10191,12 +10248,22 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             settledItem?.status,
             outcome === "removed"
               ? undefined
-              : outcome === "completed" || outcome === "manually completed"
+              : outcome === "manually completed"
                 ? "completed"
-                : outcome === "failed" || outcome === "cancelled"
-                  ? "failed"
-                  : "pending",
+                : outcome === "completed"
+                  ? "in_progress"
+                  : outcome === "failed" || outcome === "cancelled"
+                    ? "failed"
+                    : "pending",
           );
+          if (outcome === "completed") {
+            assert.isUndefined(settledItem?.claim);
+            assert.isTrue(
+              settledItem?.verificationEvidence?.some(
+                (entry) => entry.kind === "completion_receipt" && entry.passed === true,
+              ) ?? false,
+            );
+          }
           if (outcome === "failed" || outcome === "cancelled") {
             assert.isDefined(settledItem?.failureReason);
           }
@@ -11061,12 +11128,19 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             );
             assert.equal(repairedCtx?.registrationState, "bound");
 
-            // (5) Settle to completed, then retry same clientRequestId -> does NOT reopen completed item.
+            // (5) Coder settles with no review yet -> stays in_progress (claim cleared); manually completed item stays completed on replay.
             yield* Ref.set(settledRef, true);
             const settled = yield* service.taskStatus(scope, retried.taskId);
             assert.equal(settled.status, "completed");
-            assert.equal((yield* readTeamChecklist(scratchpadScope)).items[0]?.status, "completed");
+            const settledCrashItem = (yield* readTeamChecklist(scratchpadScope)).items[0];
+            assert.equal(settledCrashItem?.status, "in_progress");
+            assert.isUndefined(settledCrashItem?.claim);
 
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "update_item",
+              id: "item-crash",
+              status: "completed",
+            });
             const retriedAfterSettle = yield* service.delegateTask(scope, {
               role: "implementation",
               checklistItemId: "item-crash",
@@ -11388,10 +11462,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             const slowSettled = yield* service.taskStatus(scope, slowTask.taskId);
             assert.equal(slowSettled.status, "completed");
             const checklistAfterSlow = yield* readTeamChecklist(scratchpadScope);
-            assert.equal(
-              checklistAfterSlow.items.find((item) => item.id === "item-slow")?.status,
-              "completed",
-            );
+            const slowItemAfter = checklistAfterSlow.items.find((item) => item.id === "item-slow");
+            assert.equal(slowItemAfter?.status, "in_progress");
+            assert.isUndefined(slowItemAfter?.claim);
             assert.include(
               (yield* readTeamScratchpadNotes(scratchpadScope)).notes,
               "Slow task finished after 205 settled siblings.",
@@ -11650,7 +11723,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             const touchedItem = (yield* readTeamChecklist(scratchpadScope)).items.find(
               (item) => item.id === "item-child-touch",
             );
-            assert.equal(touchedItem?.status, "completed");
+            assert.equal(touchedItem?.status, "in_progress");
             assert.isUndefined(touchedItem?.claim);
 
             // Same-ID remove_item + add recreation is NOT overwritten by stale delegate settlement.
@@ -11709,15 +11782,14 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               "in_progress",
             );
 
-            // Replacement Delegate B completes -> settles item-replace to completed!
+            // Replacement Delegate B completes -> settles item-replace to in_progress (claim released, review pending)!
             yield* finishTask(delegateB.taskId, "completed", "Delegate B succeeded.");
             yield* service.taskStatus(scope, delegateB.taskId);
-            assert.equal(
-              (yield* readTeamChecklist(scratchpadScope)).items.find(
-                (item) => item.id === "item-replace",
-              )?.status,
-              "completed",
+            const replacedItemAfterB = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (item) => item.id === "item-replace",
             );
+            assert.equal(replacedItemAfterB?.status, "in_progress");
+            assert.isUndefined(replacedItemAfterB?.claim);
           }).pipe(
             Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
           );
@@ -12369,7 +12441,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.equal(completed.receipt?.baseSha, originalBaseSha);
             assert.equal(completed.receipt?.headSha, finalHeadSha);
             assert.equal(completed.receipt?.checklistItemId, "item-recover");
-            assert.equal((yield* readTeamChecklist(scratchpadScope)).items[0]?.status, "completed");
+            const recoveredItem = (yield* readTeamChecklist(scratchpadScope)).items[0];
+            assert.equal(recoveredItem?.status, "in_progress");
+            assert.isUndefined(recoveredItem?.claim);
           }).pipe(
             Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
           );
@@ -14631,7 +14705,10 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               assert.equal(settled.receipt?.deletions, 0);
               settledTaskIds.push(delegated.taskId);
             }
-            assert.deepEqual(yield* Ref.get(gitDiffCallsRef), []);
+            const receiptDiffCalls = (yield* Ref.get(gitDiffCallsRef)).filter(
+              (op) => !op.startsWith("OrchestratorMcpService.reviewDiffFingerprint"),
+            );
+            assert.deepEqual(receiptDiffCalls, []);
 
             // Also seed a legacy persisted read-only receipt with phantom files to prove
             // loadHandoffContext strips them before emitting <handoff_context>.
@@ -16259,6 +16336,1208 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             });
             assert.equal(parentRead.thread.threadId, coderSiblingThreadId);
           }).pipe(Effect.provide(handlersLayer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("OrchestratorMcpService review attachment, receipt ordering, and TDD red-to-green checks", () => {
+  const parentThreadId = ThreadId.make("thread:rev-attach-parent");
+  const parentRunId = RunId.make("run:rev-attach-parent");
+  const parentNodeId = NodeId.make("node:rev-attach-root");
+  const projectId = ProjectId.make("project:rev-attach");
+  const codexInstanceId = ProviderInstanceId.make("codex");
+  const scope: McpInvocationScope = {
+    environmentId: EnvironmentId.make("environment:rev-attach"),
+    requestNamespace: "provider-session:rev-attach",
+    thread: {
+      threadId: parentThreadId,
+      providerSessionId: "provider-session:rev-attach",
+      providerInstanceId: codexInstanceId,
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  };
+
+  const readyCodexProvider = (): ServerProvider => ({
+    instanceId: codexInstanceId,
+    driver: ProviderDriverKind.make("codex"),
+    enabled: true,
+    installed: true,
+    version: "test",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-10-15T12:00:00.000Z",
+    models: [{ slug: "gpt-5.4", name: "gpt-5.4", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+    supportedRuntimeModes: ["approval-required", "auto", "full-access"],
+  });
+
+  const setupHarness = (
+    workspaceRoot: string,
+    configLayer: Layer.Layer<ServerConfig.ServerConfig>,
+  ) =>
+    Effect.gen(function* () {
+      const parentShell = {
+        ...liveThreadShell(parentThreadId),
+        projectId,
+        worktreePath: workspaceRoot,
+      };
+      interface MockTask {
+        readonly id: NodeId;
+        readonly childThreadId: ThreadId;
+        readonly prompt: string;
+        readonly title: string | null;
+        readonly status: "running" | "completed" | "failed";
+        readonly result: string | null;
+        readonly runs?: ReadonlyArray<{
+          readonly id: RunId;
+          readonly status: "running" | "completed" | "failed";
+        }>;
+        readonly turnItems: ReadonlyArray<Record<string, unknown>>;
+      }
+      const tasksRef = yield* Ref.make<ReadonlyMap<NodeId, MockTask>>(new Map());
+      const domainEventsQueue = yield* Queue.unbounded<OrchestrationV2StoredEvent["event"]>();
+      const settledBarrierGate = yield* Ref.make<Deferred.Deferred<void> | null>(null);
+      let seq = 0;
+      let diffTag = "v1";
+
+      const deps = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        configLayer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          hasReceipt: () => Effect.succeed(false),
+          assertProviderInstanceEnabled: () => Effect.void,
+          isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          cancelDelegatedTask: () => Effect.void,
+          listAppOwnedChildThreadIds: () => Effect.succeed([]),
+          streamDomainEvents: Stream.fromQueue(domainEventsQueue).pipe(
+            Stream.tap((event) =>
+              event.type === "run.updated"
+                ? Ref.get(settledBarrierGate).pipe(
+                    Effect.flatMap((gate) =>
+                      gate === null
+                        ? Effect.void
+                        : Deferred.succeed(gate, void 0).pipe(Effect.asVoid),
+                    ),
+                  )
+                : Effect.void,
+            ),
+          ),
+          getThreadShell: (id) =>
+            Effect.succeed({
+              ...liveThreadShell(id),
+              projectId,
+              worktreePath: workspaceRoot,
+              ...(id === parentThreadId
+                ? {}
+                : {
+                    lineage: {
+                      rootThreadId: parentThreadId,
+                      parentThreadId,
+                      relationshipToParent: "subagent" as const,
+                    },
+                  }),
+            }),
+          getThreadRecords: (threadId) =>
+            Ref.get(tasksRef).pipe(
+              Effect.map((tasks) => {
+                if (threadId === parentThreadId) {
+                  return {
+                    ...idleThreadProjection(parentShell),
+                    thread: parentShell,
+                    runs: [
+                      {
+                        id: parentRunId,
+                        ordinal: 1,
+                        status: "running",
+                        rootNodeId: parentNodeId,
+                        providerInstanceId: codexInstanceId,
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                      },
+                    ],
+                    subagents: [...tasks.values()].map((entry) => ({
+                      id: entry.id,
+                      threadId: parentThreadId,
+                      runId: parentRunId,
+                      parentNodeId,
+                      origin: "app_owned" as const,
+                      childThreadId: entry.childThreadId,
+                      providerInstanceId: codexInstanceId,
+                      driver: "codex",
+                      model: "gpt-5.4",
+                      prompt: entry.prompt,
+                      title: entry.title,
+                      status: entry.status,
+                      result: entry.result,
+                      startedAt: DateTime.makeUnsafe(100),
+                      completedAt: entry.status === "running" ? null : DateTime.makeUnsafe(250),
+                      updatedAt: DateTime.makeUnsafe(250),
+                    })),
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }
+                const matching = [...tasks.values()].find((t) => t.childThreadId === threadId);
+                return {
+                  ...idleThreadProjection(liveThreadShell(threadId)),
+                  thread: {
+                    ...liveThreadShell(threadId),
+                    projectId,
+                    worktreePath: workspaceRoot,
+                    lineage: {
+                      rootThreadId: parentThreadId,
+                      parentThreadId,
+                      relationshipToParent: "subagent" as const,
+                    },
+                  },
+                  runs:
+                    matching === undefined
+                      ? []
+                      : matching.runs !== undefined
+                        ? matching.runs.map((run, index) => ({
+                            id: run.id,
+                            ordinal: index + 1,
+                            delegatedTaskId: matching.id,
+                            status: run.status,
+                            providerInstanceId: codexInstanceId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                            requestedAt: DateTime.makeUnsafe(100 + index * 100),
+                            startedAt: DateTime.makeUnsafe(100 + index * 100),
+                            completedAt:
+                              run.status === "running"
+                                ? null
+                                : DateTime.makeUnsafe(250 + index * 100),
+                          }))
+                        : [
+                            {
+                              id: RunId.make(`run:${matching.id}`),
+                              ordinal: 1,
+                              delegatedTaskId: matching.id,
+                              status: matching.status,
+                              providerInstanceId: codexInstanceId,
+                              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                              requestedAt: DateTime.makeUnsafe(100),
+                              startedAt: DateTime.makeUnsafe(100),
+                              completedAt:
+                                matching.status === "running" ? null : DateTime.makeUnsafe(250),
+                            },
+                          ],
+                  turnItems: matching?.turnItems ?? [],
+                } as unknown as OrchestrationV2ThreadProjection;
+              }),
+            ),
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type !== "delegated_task.request") {
+                return { sequence: 1, storedEvents: [] } as never;
+              }
+              seq += 1;
+              const id = IdAllocator.derive.delegatedTaskNode({ commandId: command.commandId });
+              const childThreadId = IdAllocator.derive.delegatedTaskThread({
+                commandId: command.commandId,
+              });
+              const created = {
+                id,
+                childThreadId,
+                prompt: command.task,
+                title: command.title ?? null,
+                status: "running" as const,
+                result: null,
+                turnItems: [],
+              };
+              yield* Ref.update(tasksRef, (map) => {
+                const next = new Map(map);
+                next.set(id, created);
+                return next;
+              });
+              return {
+                sequence: seq,
+                storedEvents: [
+                  {
+                    event: {
+                      type: "subagent.updated",
+                      payload: {
+                        id,
+                        threadId: parentThreadId,
+                        origin: "app_owned",
+                        childThreadId,
+                        providerInstanceId: codexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: command.task,
+                        title: command.title ?? null,
+                        status: "running",
+                        result: null,
+                      },
+                    },
+                  },
+                ],
+              } as never;
+            }),
+        }),
+        ServerSettings.layerTest({
+          agentRoleAssignments: {
+            coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            reviewer: { instanceId: codexInstanceId, model: "gpt-5.4" },
+          },
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([readyCodexProvider()]),
+          refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+        }),
+        Layer.succeed(
+          ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+          ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+            list: () => Effect.succeed([codexInstanceId]),
+            get: () =>
+              Effect.succeed({
+                instanceId: codexInstanceId,
+              } as unknown as ProviderAdapter.ProviderAdapterV2["Service"]),
+          }),
+        ),
+        Layer.mock(ProjectService.ProjectService)({
+          getById: () =>
+            Effect.succeedSome({
+              id: projectId,
+              title: "Review Attach Project",
+              workspaceRoot,
+            } as Project),
+        }),
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+        Layer.mock(GitVcsDriver.GitVcsDriver)({
+          resolveCommit: () =>
+            Effect.succeed({ commitSha: "1111111111111111111111111111111111111111" }),
+          execute: (req) =>
+            Effect.sync(() => {
+              if (req.args.includes("status")) {
+                return { exitCode: 0, stdout: ` M src/${diffTag}.ts\0`, stderr: "" } as never;
+              }
+              return {
+                exitCode: 0,
+                stdout: `diff --git a/${diffTag}\n+${diffTag}\n`,
+                stderr: "",
+              } as never;
+            }),
+        }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+
+      return {
+        layer: OrchestratorMcpService.layer.pipe(Layer.provideMerge(deps)),
+        setDiffTag: (next: string) => {
+          diffTag = next;
+        },
+        settleTask: (
+          taskId: NodeId,
+          update: {
+            readonly status: "completed" | "failed";
+            readonly result: string | null;
+            readonly runs?: ReadonlyArray<{
+              readonly id: RunId;
+              readonly status: "running" | "completed" | "failed";
+            }>;
+            readonly turnItems?: ReadonlyArray<Record<string, unknown>>;
+          },
+        ) =>
+          Ref.update(tasksRef, (map) => {
+            const current = map.get(taskId);
+            if (current === undefined) return map;
+            const next = new Map(map);
+            next.set(taskId, {
+              ...current,
+              status: update.status,
+              result: update.result,
+              ...(update.runs === undefined ? {} : { runs: update.runs }),
+              turnItems: update.turnItems ?? [],
+            });
+            return next;
+          }),
+        emitCompletedSubagentEventAndDrain: (taskId: NodeId) =>
+          Effect.gen(function* () {
+            const task = (yield* Ref.get(tasksRef)).get(taskId);
+            assert.isDefined(task);
+            const gate = yield* Deferred.make<void>();
+            yield* Ref.set(settledBarrierGate, gate);
+            yield* Queue.offer(domainEventsQueue, {
+              type: "subagent.updated",
+              threadId: parentThreadId,
+              payload: {
+                id: task!.id,
+                threadId: parentThreadId,
+                runId: parentRunId,
+                parentNodeId,
+                origin: "app_owned",
+                childThreadId: task!.childThreadId,
+                providerInstanceId: codexInstanceId,
+                driver: "codex",
+                model: "gpt-5.4",
+                prompt: task!.prompt,
+                title: task!.title,
+                status: task!.status,
+                result: task!.result,
+                startedAt: DateTime.makeUnsafe(100),
+                completedAt: DateTime.makeUnsafe(250),
+                updatedAt: DateTime.makeUnsafe(250),
+              },
+            } as unknown as OrchestrationV2StoredEvent["event"]);
+            yield* Queue.offer(domainEventsQueue, {
+              type: "run.updated",
+              threadId: parentThreadId,
+              payload: {
+                id: parentRunId,
+                modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              },
+            } as unknown as OrchestrationV2StoredEvent["event"]);
+            yield* Deferred.await(gate);
+            yield* Ref.set(settledBarrierGate, null);
+          }),
+      };
+    });
+
+  it.effect(
+    "allows review attachment on pending, in_progress, and completed items without overwriting owner/claim and guards crashed reviewer",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-rev-attach-ws-" });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-rev-attach-state-" }),
+            ),
+          );
+          const harness = yield* setupHarness(workspaceRoot, configLayer);
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [
+                {
+                  id: "item-pending",
+                  text: "Pending review target",
+                  status: "pending",
+                  owner: "implementation",
+                },
+                {
+                  id: "item-active",
+                  text: "In progress item",
+                  status: "pending",
+                  owner: "implementation",
+                },
+                { id: "item-done", text: "Completed item", status: "completed", owner: "Coder" },
+                { id: "item-blocked", text: "Blocked item", status: "blocked" },
+                { id: "item-failed", text: "Failed item", status: "failed" },
+                { id: "item-tripped", text: "Tripped item", status: "pending" },
+              ],
+            });
+            yield* claimChecklistItemForDelegation(scratchpadScope, {
+              id: "item-active",
+              claimToken: "coder-claim-1",
+            });
+            for (let i = 0; i < 3; i += 1) {
+              yield* recordChecklistVerificationAttempt(scratchpadScope, {
+                id: "item-tripped",
+                passed: false,
+                rootErrorSignature: "fatal error",
+              });
+            }
+
+            const blockedErr = yield* service
+              .delegateTask(scope, {
+                role: "review",
+                checklistItemId: "item-blocked",
+                task: "Review blocked",
+              })
+              .pipe(Effect.flip);
+            assert.equal(blockedErr.code, "invalid_request");
+
+            const failedErr = yield* service
+              .delegateTask(scope, {
+                role: "review",
+                checklistItemId: "item-failed",
+                task: "Review failed",
+              })
+              .pipe(Effect.flip);
+            assert.equal(failedErr.code, "invalid_request");
+
+            const trippedErr = yield* service
+              .delegateTask(scope, {
+                role: "review",
+                checklistItemId: "item-tripped",
+                task: "Review tripped",
+              })
+              .pipe(Effect.flip);
+            assert.equal(trippedErr.code, "invalid_request");
+
+            const revPending = yield* service.delegateTask(scope, {
+              role: "review",
+              checklistItemId: "item-pending",
+              task: "Review pending item",
+              mode: "async",
+              clientRequestId: "rev-pending",
+            });
+            const revActive = yield* service.delegateTask(scope, {
+              role: "review",
+              checklistItemId: "item-active",
+              task: "Review active item",
+              mode: "async",
+              clientRequestId: "rev-active",
+            });
+            const revDone = yield* service.delegateTask(scope, {
+              role: "review",
+              checklistItemId: "item-done",
+              task: "Review completed item",
+              mode: "async",
+              clientRequestId: "rev-done",
+            });
+
+            const checklistAfterAttach = (yield* readTeamChecklist(scratchpadScope)).items;
+            const pendingAfter = checklistAfterAttach.find((i) => i.id === "item-pending");
+            const activeAfter = checklistAfterAttach.find((i) => i.id === "item-active");
+            const doneAfter = checklistAfterAttach.find((i) => i.id === "item-done");
+            assert.equal(pendingAfter?.status, "pending");
+            assert.equal(pendingAfter?.owner, "implementation");
+            assert.isUndefined(pendingAfter?.claim);
+
+            assert.equal(activeAfter?.status, "in_progress");
+            assert.equal(activeAfter?.owner, "implementation");
+            assert.equal(activeAfter?.claim, "coder-claim-1");
+
+            assert.equal(doneAfter?.status, "completed");
+            assert.equal(doneAfter?.owner, "Coder");
+            assert.isUndefined(doneAfter?.claim);
+
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "update_item",
+              id: "item-active",
+              claim: null,
+            });
+            yield* harness.settleTask(revActive.taskId, {
+              status: "failed",
+              result: "Reviewer crashed",
+            });
+            yield* service.taskStatus(scope, revActive.taskId);
+            const activeAfterCrash = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (i) => i.id === "item-active",
+            );
+            assert.equal(activeAfterCrash?.status, "in_progress");
+            assert.isString(revPending.taskId);
+            assert.isString(revDone.taskId);
+          }).pipe(Effect.provide(harness.layer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "finalizes receipt before settlement, gates completion on review PASS and passing receipt, and requires independent_review for Coder completion",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-rev-order-ws-" });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-rev-order-state-" }),
+            ),
+          );
+          const harness = yield* setupHarness(workspaceRoot, configLayer);
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [{ id: "item-order", text: "Implement and review", status: "pending" }],
+            });
+
+            const coderTask = yield* service.delegateTask(scope, {
+              role: "implementation",
+              checklistItemId: "item-order",
+              task: "Implement feature",
+              mode: "async",
+              clientRequestId: "order-coder",
+            });
+            yield* harness.settleTask(coderTask.taskId, {
+              status: "completed",
+              result: "Implemented item.",
+              turnItems: [
+                {
+                  id: "ti:coder-test",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/a.test.ts",
+                  output: "Tests  1 passed (1)\n",
+                  exitCode: 0,
+                  startedAt: DateTime.makeUnsafe(110),
+                  completedAt: DateTime.makeUnsafe(200),
+                },
+              ],
+            });
+            yield* service.taskStatus(scope, coderTask.taskId);
+            const afterCoder = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (i) => i.id === "item-order",
+            );
+            assert.equal(afterCoder?.status, "in_progress");
+            assert.isUndefined(afterCoder?.claim);
+
+            const revBadReceipt = yield* service.delegateTask(scope, {
+              role: "review",
+              checklistItemId: "item-order",
+              task: "Review pass 1",
+              mode: "async",
+              clientRequestId: "order-rev-bad-rcpt",
+            });
+            yield* harness.settleTask(revBadReceipt.taskId, {
+              status: "completed",
+              result: "PASS\nAll good.",
+              turnItems: [
+                {
+                  id: "ti:rev-bad-test",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/a.test.ts",
+                  output: "Tests  1 failed (1)\n",
+                  exitCode: 1,
+                  startedAt: DateTime.makeUnsafe(110),
+                  completedAt: DateTime.makeUnsafe(200),
+                },
+              ],
+            });
+            yield* service.taskStatus(scope, revBadReceipt.taskId);
+            assert.equal(
+              (yield* readTeamChecklist(scratchpadScope)).items.find((i) => i.id === "item-order")
+                ?.status,
+              "in_progress",
+            );
+
+            const revFail = yield* service.delegateTask(scope, {
+              role: "review",
+              checklistItemId: "item-order",
+              task: "Review pass 2",
+              mode: "async",
+              clientRequestId: "order-rev-fail",
+            });
+            yield* harness.settleTask(revFail.taskId, {
+              status: "completed",
+              result: "Verdict: FAIL\n- Missing edge test.",
+            });
+            yield* service.taskStatus(scope, revFail.taskId);
+            assert.equal(
+              (yield* readTeamChecklist(scratchpadScope)).items.find((i) => i.id === "item-order")
+                ?.status,
+              "in_progress",
+            );
+
+            harness.setDiffTag("v2");
+            const revPass = yield* service.delegateTask(scope, {
+              role: "review",
+              checklistItemId: "item-order",
+              task: "Review pass 3",
+              mode: "async",
+              clientRequestId: "order-rev-pass",
+            });
+            yield* harness.settleTask(revPass.taskId, {
+              status: "completed",
+              result: "PASS\nVerified diff and tests.",
+              turnItems: [
+                {
+                  id: "ti:rev-pass-test",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/a.test.ts",
+                  output: "Tests  1 passed (1)\n",
+                  exitCode: 0,
+                  startedAt: DateTime.makeUnsafe(110),
+                  completedAt: DateTime.makeUnsafe(200),
+                },
+              ],
+            });
+            yield* service.taskStatus(scope, revPass.taskId);
+            const afterPass = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (i) => i.id === "item-order",
+            );
+            assert.equal(afterPass?.status, "completed");
+            assert.isTrue(
+              afterPass?.verificationEvidence?.some(
+                (e) => e.kind === "independent_review" && e.passed === true,
+              ) ?? false,
+            );
+          }).pipe(Effect.provide(harness.layer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "aggregates TDD red-to-green receipt checks by latest execution and post-edit epoch",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-tdd-rcpt-ws-" });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-tdd-rcpt-state-" }),
+            ),
+          );
+          const harness = yield* setupHarness(workspaceRoot, configLayer);
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+            const t1 = yield* service.delegateTask(scope, {
+              role: "implementation",
+              task: "TDD red-to-green",
+              mode: "async",
+              clientRequestId: "tdd-1",
+            });
+            yield* harness.settleTask(t1.taskId, {
+              status: "completed",
+              result: "Fixed via TDD.",
+              turnItems: [
+                {
+                  id: "ti:1-red",
+                  type: "command_execution",
+                  status: "completed",
+                  input: 'vp test run src/foo.test.ts -t "red case"',
+                  output: "Tests  1 failed (1)\n",
+                  exitCode: 1,
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(120),
+                },
+                {
+                  id: "ti:1-edit",
+                  type: "dynamic_tool",
+                  status: "completed",
+                  toolName: "ec_ws_replace",
+                  input: { path: "src/foo.ts" },
+                },
+                {
+                  id: "ti:1-green",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/foo.test.ts",
+                  output: "Tests  2 passed (2)\n",
+                  exitCode: 0,
+                  startedAt: DateTime.makeUnsafe(150),
+                  completedAt: DateTime.makeUnsafe(180),
+                },
+              ],
+            });
+            const s1 = yield* service.taskStatus(scope, t1.taskId);
+            assert.equal(s1.receipt?.status, "passed");
+            assert.equal(s1.receipt?.checks.length, 1);
+            assert.equal(s1.receipt?.checks[0]?.exitCode, 0);
+
+            const t2 = yield* service.delegateTask(scope, {
+              role: "implementation",
+              task: "Green to red regression",
+              mode: "async",
+              clientRequestId: "tdd-2",
+            });
+            yield* harness.settleTask(t2.taskId, {
+              status: "completed",
+              result: "Regressed.",
+              turnItems: [
+                {
+                  id: "ti:2-green",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/foo.test.ts",
+                  output: "Tests  2 passed (2)\n",
+                  exitCode: 0,
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(120),
+                },
+                {
+                  id: "ti:2-edit",
+                  type: "file_change",
+                  fileName: "src/foo.ts",
+                },
+                {
+                  id: "ti:2-red",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/foo.test.ts",
+                  output: "Tests  1 failed (1)\n",
+                  exitCode: 1,
+                  startedAt: DateTime.makeUnsafe(150),
+                  completedAt: DateTime.makeUnsafe(180),
+                },
+              ],
+            });
+            assert.equal((yield* service.taskStatus(scope, t2.taskId)).receipt?.status, "failed");
+
+            const t3 = yield* service.delegateTask(scope, {
+              role: "implementation",
+              task: "Stale lint failure",
+              mode: "async",
+              clientRequestId: "tdd-3",
+            });
+            yield* harness.settleTask(t3.taskId, {
+              status: "completed",
+              result: "Tests pass.",
+              turnItems: [
+                {
+                  id: "ti:3-lint-fail",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp run lint",
+                  output: "Found 1 error.\n",
+                  exitCode: 1,
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(120),
+                },
+                {
+                  id: "ti:3-edit",
+                  type: "file_change",
+                  fileName: "src/foo.ts",
+                },
+                {
+                  id: "ti:3-test-pass",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/foo.test.ts",
+                  output: "Tests  2 passed (2)\n",
+                  exitCode: 0,
+                  startedAt: DateTime.makeUnsafe(150),
+                  completedAt: DateTime.makeUnsafe(180),
+                },
+              ],
+            });
+            assert.equal((yield* service.taskStatus(scope, t3.taskId)).receipt?.status, "failed");
+
+            const t4 = yield* service.delegateTask(scope, {
+              role: "implementation",
+              task: "Same epoch unrelated passing test",
+              mode: "async",
+              clientRequestId: "tdd-4",
+            });
+            yield* harness.settleTask(t4.taskId, {
+              status: "completed",
+              result: "Partial.",
+              turnItems: [
+                {
+                  id: "ti:4-a-fail",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/a.test.ts",
+                  output: "Tests  1 failed (1)\n",
+                  exitCode: 1,
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(120),
+                },
+                {
+                  id: "ti:4-b-pass",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/b.test.ts",
+                  output: "Tests  1 passed (1)\n",
+                  exitCode: 0,
+                  startedAt: DateTime.makeUnsafe(130),
+                  completedAt: DateTime.makeUnsafe(150),
+                },
+              ],
+            });
+            assert.equal((yield* service.taskStatus(scope, t4.taskId)).receipt?.status, "failed");
+
+            // Finding #6: Single-underscore MCP edit tools (e.g. mcp_eccode_ec_ws_replace,
+            // mcp_filesystem_edit_file, mcp_filesystem_write_file) advance editEpoch so post-edit
+            // passing tests supersede prior red checks, while read tools do not.
+            for (const [idx, editToolName] of [
+              "mcp_eccode_ec_ws_replace",
+              "mcp_filesystem_edit_file",
+              "mcp_filesystem_write_file",
+            ].entries()) {
+              const editTask = yield* service.delegateTask(scope, {
+                role: "implementation",
+                task: `TDD with ${editToolName}`,
+                mode: "async",
+                clientRequestId: `tdd-single-underscore-${idx}`,
+              });
+              yield* harness.settleTask(editTask.taskId, {
+                status: "completed",
+                result: `Fixed using ${editToolName}.`,
+                turnItems: [
+                  {
+                    id: `ti:su-red-${idx}`,
+                    type: "command_execution",
+                    status: "completed",
+                    input: 'vp test run src/foo.test.ts -t "red"',
+                    output: "Tests  1 failed (1)\n",
+                    exitCode: 1,
+                    startedAt: DateTime.makeUnsafe(100),
+                    completedAt: DateTime.makeUnsafe(120),
+                  },
+                  {
+                    id: `ti:su-edit-${idx}`,
+                    type: "dynamic_tool",
+                    status: "completed",
+                    toolName: editToolName,
+                    input: { path: "src/foo.ts" },
+                  },
+                  {
+                    id: `ti:su-green-${idx}`,
+                    type: "command_execution",
+                    status: "completed",
+                    input: "vp test run src/foo.test.ts",
+                    output: "Tests  2 passed (2)\n",
+                    exitCode: 0,
+                    startedAt: DateTime.makeUnsafe(150),
+                    completedAt: DateTime.makeUnsafe(180),
+                  },
+                ],
+              });
+              const status = yield* service.taskStatus(scope, editTask.taskId);
+              assert.equal(status.receipt?.status, "passed");
+              assert.equal(status.receipt?.checks.length, 1);
+              assert.equal(status.receipt?.checks[0]?.exitCode, 0);
+            }
+
+            const readOnlyToolTask = yield* service.delegateTask(scope, {
+              role: "implementation",
+              task: "Read tool does not advance editEpoch",
+              mode: "async",
+              clientRequestId: "tdd-single-underscore-read-negative",
+            });
+            yield* harness.settleTask(readOnlyToolTask.taskId, {
+              status: "completed",
+              result: "Only read files.",
+              turnItems: [
+                {
+                  id: "ti:su-read-red",
+                  type: "command_execution",
+                  status: "completed",
+                  input: 'vp test run src/foo.test.ts -t "red"',
+                  output: "Tests  1 failed (1)\n",
+                  exitCode: 1,
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(120),
+                },
+                {
+                  id: "ti:su-read-tool",
+                  type: "dynamic_tool",
+                  status: "completed",
+                  toolName: "mcp_eccode_ec_ws_read",
+                  input: { path: "src/foo.ts" },
+                },
+                {
+                  id: "ti:su-read-green",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/foo.test.ts",
+                  output: "Tests  2 passed (2)\n",
+                  exitCode: 0,
+                  startedAt: DateTime.makeUnsafe(150),
+                  completedAt: DateTime.makeUnsafe(180),
+                },
+              ],
+            });
+            assert.equal(
+              (yield* service.taskStatus(scope, readOnlyToolTask.taskId)).receipt?.status,
+              "failed",
+            );
+
+            for (const badStatus of ["failed", "cancelled"] as const) {
+              const failedEditTask = yield* service.delegateTask(scope, {
+                role: "implementation",
+                task: `Failed file_change (${badStatus}) does not advance editEpoch`,
+                mode: "async",
+                clientRequestId: `tdd-failed-file-change-${badStatus}`,
+              });
+              yield* harness.settleTask(failedEditTask.taskId, {
+                status: "completed",
+                result: "No edit applied.",
+                turnItems: [
+                  {
+                    id: `ti:fc-red-${badStatus}`,
+                    type: "command_execution",
+                    status: "completed",
+                    input: "vp test run src/a.test.ts",
+                    output: "Tests  1 failed (1)\n",
+                    exitCode: 1,
+                    startedAt: DateTime.makeUnsafe(100),
+                    completedAt: DateTime.makeUnsafe(120),
+                  },
+                  {
+                    id: `ti:fc-edit-${badStatus}`,
+                    type: "file_change",
+                    status: badStatus,
+                    fileName: "src/a.ts",
+                  },
+                  {
+                    id: `ti:fc-green-${badStatus}`,
+                    type: "command_execution",
+                    status: "completed",
+                    input: "vp test run src/b.test.ts",
+                    output: "Tests  1 passed (1)\n",
+                    exitCode: 0,
+                    startedAt: DateTime.makeUnsafe(150),
+                    completedAt: DateTime.makeUnsafe(180),
+                  },
+                ],
+              });
+              assert.equal(
+                (yield* service.taskStatus(scope, failedEditTask.taskId)).receipt?.status,
+                "failed",
+              );
+            }
+          }).pipe(Effect.provide(harness.layer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "derives completed review assistant text on background subagent.updated when task.result is null without locking settlement",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-bg-settle-ws-" });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-bg-settle-state-" }),
+            ),
+          );
+          const harness = yield* setupHarness(workspaceRoot, configLayer);
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [
+                { id: "item-null-result", text: "Null subagent result", status: "in_progress" },
+              ],
+            });
+
+            const revTask = yield* service.delegateTask(scope, {
+              role: "review",
+              checklistItemId: "item-null-result",
+              task: "Review with assistant_message only",
+              mode: "async",
+              clientRequestId: "bg-rev-null-result",
+            });
+            yield* harness.settleTask(revTask.taskId, {
+              status: "completed",
+              result: null,
+              turnItems: [
+                {
+                  id: "ti:bg-rev-test",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/a.test.ts",
+                  output: "Tests  1 passed (1)\n",
+                  exitCode: 0,
+                  startedAt: DateTime.makeUnsafe(110),
+                  completedAt: DateTime.makeUnsafe(180),
+                },
+                {
+                  id: "ti:bg-rev-msg",
+                  runId: RunId.make(`run:${revTask.taskId}`),
+                  providerTurnId: null,
+                  ordinal: 2,
+                  type: "assistant_message",
+                  status: "completed",
+                  text: "PASS\nVerified via assistant message.",
+                  createdAt: DateTime.makeUnsafe(200),
+                  updatedAt: DateTime.makeUnsafe(200),
+                },
+              ],
+            });
+
+            yield* harness.emitCompletedSubagentEventAndDrain(revTask.taskId);
+
+            const afterEvent = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (item) => item.id === "item-null-result",
+            );
+            assert.equal(afterEvent?.status, "completed");
+            assert.isTrue(
+              afterEvent?.verificationEvidence?.some(
+                (entry) => entry.kind === "independent_review" && entry.passed === true,
+              ) ?? false,
+            );
+
+            yield* service.taskStatus(scope, revTask.taskId);
+            const afterReadTask = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (item) => item.id === "item-null-result",
+            );
+            assert.equal(afterReadTask?.status, "completed");
+          }).pipe(Effect.provide(harness.layer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "re-finalizes receipts on follow-up runs of the same taskId and defers settlement when receipt persistence fails",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-followup-rcpt-ws-",
+          });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-followup-rcpt-state-" }),
+            ),
+          );
+          const harness = yield* setupHarness(workspaceRoot, configLayer);
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [
+                {
+                  id: "item-followup",
+                  text: "Follow-up run on same taskId",
+                  status: "in_progress",
+                },
+                {
+                  id: "item-finalize-err",
+                  text: "Receipt persistence failure",
+                  status: "in_progress",
+                },
+              ],
+            });
+
+            // Part A: run-1 passes checks with FAIL verdict, then run-2 fails checks with PASS verdict.
+            const revTask = yield* service.delegateTask(scope, {
+              role: "review",
+              checklistItemId: "item-followup",
+              task: "Review with follow-up run",
+              mode: "async",
+              clientRequestId: "followup-rev",
+            });
+            const run1 = RunId.make("run:followup-1");
+            const run2 = RunId.make("run:followup-2");
+            const passCheckRun1 = {
+              id: "ti:fu-1-pass",
+              runId: run1,
+              type: "command_execution",
+              status: "completed",
+              input: "vp test run src/a.test.ts",
+              output: "Tests  1 passed (1)\n",
+              exitCode: 0,
+              startedAt: DateTime.makeUnsafe(110),
+              completedAt: DateTime.makeUnsafe(140),
+            };
+            yield* harness.settleTask(revTask.taskId, {
+              status: "completed",
+              result: "FAIL\n- Needs follow-up",
+              runs: [{ id: run1, status: "completed" }],
+              turnItems: [passCheckRun1],
+            });
+            yield* harness.emitCompletedSubagentEventAndDrain(revTask.taskId);
+
+            assert.equal(
+              (yield* readTeamChecklist(scratchpadScope)).items.find(
+                (i) => i.id === "item-followup",
+              )?.status,
+              "in_progress",
+            );
+            assert.equal(
+              (yield* listTeamCompletionReceipts(scratchpadScope)).find(
+                (r) => r.taskId === revTask.taskId,
+              )?.status,
+              "passed",
+            );
+
+            yield* harness.settleTask(revTask.taskId, {
+              status: "completed",
+              result: "PASS\nAll good.",
+              runs: [
+                { id: run1, status: "completed" },
+                { id: run2, status: "completed" },
+              ],
+              turnItems: [
+                passCheckRun1,
+                {
+                  id: "ti:fu-2-fail",
+                  runId: run2,
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/b.test.ts",
+                  output: "Tests  1 failed (1)\n",
+                  exitCode: 1,
+                  startedAt: DateTime.makeUnsafe(210),
+                  completedAt: DateTime.makeUnsafe(240),
+                },
+              ],
+            });
+            yield* harness.emitCompletedSubagentEventAndDrain(revTask.taskId);
+
+            assert.equal(
+              (yield* readTeamChecklist(scratchpadScope)).items.find(
+                (i) => i.id === "item-followup",
+              )?.status,
+              "in_progress",
+            );
+            assert.equal(
+              (yield* listTeamCompletionReceipts(scratchpadScope)).find(
+                (r) => r.taskId === revTask.taskId,
+              )?.status,
+              "failed",
+            );
+
+            // Part B: receipt persistence failure keeps receiptFinalized = false so settlement defers.
+            const revErrTask = yield* service.delegateTask(scope, {
+              role: "review",
+              checklistItemId: "item-finalize-err",
+              task: "Review when receipt persistence fails",
+              mode: "async",
+              clientRequestId: "finalize-err-rev",
+            });
+            yield* harness.settleTask(revErrTask.taskId, {
+              status: "completed",
+              result: "PASS\nAll checks ok.",
+              turnItems: [
+                {
+                  id: "ti:fe-fail",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/a.test.ts",
+                  output: "Tests  1 failed (1)\n",
+                  exitCode: 1,
+                  startedAt: DateTime.makeUnsafe(110),
+                  completedAt: DateTime.makeUnsafe(140),
+                },
+              ],
+            });
+            yield* fs.remove(scratchpadScope.receiptsPath, { force: true });
+            yield* fs.makeDirectory(scratchpadScope.receiptsPath, { recursive: true });
+            yield* harness.emitCompletedSubagentEventAndDrain(revErrTask.taskId);
+
+            assert.equal(
+              (yield* readTeamChecklist(scratchpadScope)).items.find(
+                (i) => i.id === "item-finalize-err",
+              )?.status,
+              "in_progress",
+            );
+
+            yield* fs.remove(scratchpadScope.receiptsPath, { recursive: true, force: true });
+            yield* harness.emitCompletedSubagentEventAndDrain(revErrTask.taskId);
+            assert.equal(
+              (yield* readTeamChecklist(scratchpadScope)).items.find(
+                (i) => i.id === "item-finalize-err",
+              )?.status,
+              "in_progress",
+            );
+            assert.equal(
+              (yield* listTeamCompletionReceipts(scratchpadScope)).find(
+                (r) => r.taskId === revErrTask.taskId,
+              )?.status,
+              "failed",
+            );
+          }).pipe(Effect.provide(harness.layer));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

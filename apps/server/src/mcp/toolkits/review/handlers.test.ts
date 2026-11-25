@@ -11,7 +11,9 @@ import {
   ProviderInstanceId,
   ReviewVerificationError,
   type ReviewVerifyDiffInput,
+  ReviewVerifyDiffResult,
   type ScopedVerifyInput,
+  ScopedVerifyResult,
   ThreadId,
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
@@ -19,12 +21,19 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 
 import * as ServerConfig from "../../../config.ts";
+import * as ProjectStore from "../../../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ReviewVerificationService from "../../../review/ReviewVerificationService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
@@ -34,6 +43,8 @@ import {
   recordTeamDelegatedTaskContext,
   teamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
+import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
+import * as KnownWorkspaces from "../../../workspace/KnownWorkspaces.ts";
 import { ACP_INLINE_CAP_BYTES, ACP_REGISTRY_INLINE_CAP_BYTES } from "../../acpCallers.ts";
 import { taskPrompt } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -51,6 +62,8 @@ const plannerThreadId = ThreadId.make("thread:planner");
 const inspectorThreadId = ThreadId.make("thread:inspector");
 const deletedWorkerThreadId = ThreadId.make("thread:deleted-worker");
 const projectId = ProjectId.make("project-verify");
+const decodeReviewVerifyDiffResult = Schema.decodeUnknownEffect(ReviewVerifyDiffResult);
+const decodeScopedVerifyResult = Schema.decodeUnknownEffect(ScopedVerifyResult);
 
 const delegatedRoles: ReadonlyArray<{
   readonly childThreadId: ThreadId;
@@ -1203,5 +1216,254 @@ it.effect(
       );
       const itemAfter = checklistAfter.items.find((entry) => entry.id === "item-verify-gate");
       expect(itemAfter?.verificationRetryCount ?? 0).toBe(0);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_verify_diff forwards pinned checklist verifyCmd when omitted and integrates with ReviewVerificationService on zero-dep Windows repos",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-int-base-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-int-ws-" });
+      const logoPath = path.join(workspaceRoot, "logo.svg");
+      yield* fs.writeFileString(logoPath, "<svg></svg>\n");
+
+      const chainedVerifyCmd = 'node -e "process.exit(0)" && node -e "process.exit(0)"';
+      const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir);
+
+      yield* Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(orchestratorThreadId);
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            {
+              id: "item-zerodep-win",
+              text: "Verify SVG asset with chained node verifyCmd",
+              status: "in_progress",
+              owner: "Coder",
+              files: [logoPath],
+              verifyCmd: chainedVerifyCmd,
+            },
+          ],
+        });
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make("task-reviewer-int"),
+          childThreadId: reviewerThreadId,
+          checklistItemId: "item-zerodep-win",
+          ownerRole: "review",
+          baseSha: null,
+        });
+      }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
+
+      const spawns: Array<{
+        readonly command: string;
+        readonly args: ReadonlyArray<string>;
+        readonly shell: unknown;
+      }> = [];
+      const mockSpawner = ChildProcessSpawner.make((command) => {
+        if (ChildProcess.isStandardCommand(command)) {
+          const raw = command as unknown as {
+            readonly command: string;
+            readonly args: ReadonlyArray<unknown>;
+            readonly options?: { readonly shell?: unknown };
+          };
+          spawns.push({
+            command: raw.command,
+            args: raw.args.map(String),
+            shell: raw.options?.shell,
+          });
+          if (raw.command === "vp" || raw.command.endsWith("vp.cmd")) {
+            return Effect.fail(
+              PlatformError.systemError({
+                _tag: "NotFound",
+                module: "ChildProcess",
+                method: "spawn",
+              }),
+            );
+          }
+        }
+        return Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(202),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.encodeText(Stream.make("ok\n")),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          }),
+        );
+      });
+
+      const diffText = [
+        "diff --git a/logo.svg b/logo.svg",
+        "--- a/logo.svg",
+        "+++ b/logo.svg",
+        "@@ -1,1 +1,2 @@",
+        " <svg></svg>",
+        "+<svg id='v2'></svg>",
+      ].join("\n");
+
+      const realVerifyLayer = ReviewVerificationService.layer.pipe(
+        Layer.provide(Layer.succeed(HostProcess.Environment, { PATH: "C:\\Windows\\System32" })),
+        Layer.provide(KnownWorkspaces.layer),
+        Layer.provide(SqlitePersistence.layerMemory),
+        Layer.provide(
+          Layer.mock(ProjectStore.ProjectStoreV2)({
+            listShells: () =>
+              Effect.succeed([
+                {
+                  id: projectId,
+                  title: "Verify Project",
+                  workspaceRoot,
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: "2026-10-23T00:00:00.000Z",
+                  updatedAt: "2026-10-23T00:00:00.000Z",
+                },
+              ]),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(GitVcsDriver.GitVcsDriver)({
+            listWorktreePaths: () => Effect.succeed([workspaceRoot]),
+            listReviewChangedPaths: () =>
+              Effect.succeed({
+                worktreeRoot: workspaceRoot,
+                files: ["logo.svg"],
+              }),
+            execute: (gitInput) =>
+              Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: gitInput.args[0] === "diff" ? diffText : "",
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              }),
+          }),
+        ),
+        Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, mockSpawner)),
+        Layer.provide(mockSettings),
+        Layer.provide(configLayer),
+        Layer.provide(NodeServices.layer),
+      );
+
+      const depsLayer = Layer.mergeAll(
+        mockThreadManagement,
+        Layer.mock(ProjectService.ProjectService)({
+          getById: (id) =>
+            id === projectId
+              ? Effect.succeedSome({
+                  id: projectId,
+                  title: "Verify Project",
+                  workspaceRoot,
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: "2026-10-23T00:00:00.000Z",
+                  updatedAt: "2026-10-23T00:00:00.000Z",
+                  deletedAt: null,
+                })
+              : Effect.succeedNone,
+        }),
+        mockSettings,
+        configLayer.pipe(Layer.provideMerge(NodeServices.layer)),
+        NodeCrypto.layer,
+        realVerifyLayer,
+      );
+      const layer = McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer).pipe(
+        Layer.provideMerge(depsLayer),
+      );
+
+      const omittedVerifyDiff = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify_diff", {
+            checklistItemId: TrimmedNonEmptyString.make("item-zerodep-win"),
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(reviewerThreadId),
+        ),
+      );
+
+      expect(Result.isSuccess(omittedVerifyDiff)).toBe(true);
+      if (Result.isSuccess(omittedVerifyDiff)) {
+        const value = yield* decodeReviewVerifyDiffResult(omittedVerifyDiff.success.result);
+        expect(value.status).toBe("passed");
+        expect(value.checks.some((c) => c.source === "verify_cmd" && c.status === "passed")).toBe(
+          true,
+        );
+        expect(value.checks.some((c) => c.source === "lint" && c.status === "skipped")).toBe(true);
+        expect(value.diagnostics.some((d) => d.code === "out_of_scope_file")).toBe(false);
+      }
+
+      const explicitVerifyDiff = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify_diff", {
+            checklistItemId: TrimmedNonEmptyString.make("item-zerodep-win"),
+            verifyCmd: TrimmedNonEmptyString.make(chainedVerifyCmd),
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(reviewerThreadId),
+        ),
+      );
+
+      expect(Result.isSuccess(explicitVerifyDiff)).toBe(true);
+      expect(spawns.some((s) => s.command === "vp")).toBe(false);
+      expect(spawns.filter((s) => s.command.includes(chainedVerifyCmd))).toHaveLength(2);
+
+      const lintOutcome = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify", { mode: "lint" })
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(reviewerThreadId),
+        ),
+      );
+
+      expect(Result.isSuccess(lintOutcome)).toBe(true);
+      if (Result.isSuccess(lintOutcome)) {
+        const value = yield* decodeScopedVerifyResult(lintOutcome.success.result);
+        expect(value.passed).toBe(true);
+        expect(value.exitCode).toBe(0);
+        expect(value.counts.skipped).toBe(1);
+        expect(value.failures).toEqual([]);
+      }
     }).pipe(Effect.provide(NodeServices.layer)),
 );

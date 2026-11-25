@@ -632,6 +632,38 @@ it("preserves leading role-header inference safety across updated Planner, Coder
   );
   expect(reviewerPrompt).toContain('`ec_checklist` ("read" only)');
   expect(reviewerPrompt).not.toContain('`ec_scratchpad` ("read" only)');
+
+  for (const role of ["inspector", "planner", "review"] as const) {
+    const prompt = taskPrompt({ role, task: "Inspect target." });
+    expect(prompt).toContain("run_command");
+    expect(prompt).toContain("mcp_filesystem_*");
+    expect(prompt).toContain("permission denials abort ACP turns");
+    if (role === "review") {
+      expect(prompt).toContain("use ec_ws_*, ec_diff, ec_verify_diff)");
+    } else {
+      expect(prompt).toContain("use ec_ws_*)");
+      expect(prompt).not.toContain("ec_verify_diff");
+      if (role === "inspector") {
+        expect(prompt).not.toContain("ec_diff");
+      }
+    }
+  }
+
+  for (const header of ["Reviewer", "Architect", "Researcher", "Security Reviewer"] as const) {
+    const prompt = taskPrompt({ task: `${header}: Inspect target.` });
+    expect(prompt).toContain("run_command");
+    expect(prompt).toContain("mcp_filesystem_*");
+    expect(prompt).toContain("permission denials abort ACP turns");
+    if (header === "Reviewer") {
+      expect(prompt).toContain("use ec_ws_*, ec_diff, ec_verify_diff)");
+    } else {
+      expect(prompt).toContain("use ec_ws_*)");
+      if (header !== "Security Reviewer") {
+        expect(prompt).not.toContain("ec_verify_diff");
+        expect(prompt).not.toContain("ec_diff");
+      }
+    }
+  }
 });
 
 describe("reconcilePreinjectedStandingPreamble", () => {

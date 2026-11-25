@@ -182,8 +182,8 @@ function validateChecklistMetadata({
 }: ChecklistItemMetadata): string | null {
   for (const [field, value, maxLength] of [
     ["root", root, 1_000],
-    ["verifyCmd", verifyCmd, 1_000],
-    ["acceptanceCriteria", acceptanceCriteria, 1_000],
+    ["verifyCmd", verifyCmd, 2_000],
+    ["acceptanceCriteria", acceptanceCriteria, 4_000],
     ["baseSha", baseSha, 128],
   ] as const) {
     if (value !== undefined && value.length > maxLength) {

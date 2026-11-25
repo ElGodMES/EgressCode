@@ -99,6 +99,7 @@ import { WorktreeToolkit } from "../../mcp/toolkits/worktree/tools.ts";
 import { ThreadToolkit } from "../../mcp/toolkits/thread/tools.ts";
 import { OrchestratorToolkit } from "../../mcp/toolkits/orchestrator/tools.ts";
 import { WorkspaceToolkit } from "../../mcp/toolkits/workspace/tools.ts";
+import { LessonToolkit } from "../../mcp/toolkits/lesson/tools.ts";
 import { ClaudeExecutableFileCheck } from "../../provider/Drivers/ClaudeExecutable.ts";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
@@ -734,10 +735,15 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
       allowedTools: [
         ...ClaudeAdapterV2.CLAUDE_READ_ONLY_ALLOWED_TOOLS,
         ...ClaudeAdapterV2.CLAUDE_READ_ONLY_EC_MCP_ALLOWED_TOOLS,
+        "mcp__eccode__ec_verify",
+        "mcp__eccode__ec_verify_diff",
       ],
       mcpServers: EC_MCP_SERVERS,
     });
     assert.isFalse(overrides.allowedTools?.includes(ClaudeAdapterV2.CLAUDE_EC_MCP_TOOL_WILDCARD));
+    assert.isFalse(overrides.allowedTools?.includes("mcp__eccode__ec_checklist"));
+    assert.isFalse(overrides.allowedTools?.includes("mcp__eccode__ec_scratchpad"));
+    assert.isFalse(overrides.allowedTools?.includes("mcp__eccode__ec_ws_replace"));
   });
 
   it("invalidates live-query reuse when MCP credentials rotate", () => {
@@ -777,6 +783,7 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
       ...Object.values(HtmlToolkit.tools),
       ...Object.values(MessageToolkit.tools),
       ...Object.values(WorkspaceToolkit.tools),
+      ...Object.values(LessonToolkit.tools),
     ]
       .filter((tool) => Context.get(tool.annotations, Tool.Readonly))
       .map((tool) => `mcp__eccode__${tool.name}`)
@@ -1283,6 +1290,170 @@ describe("ClaudeAdapterV2 Auto-accept edits", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "auto-allows read-only eccode MCP calls without asking while asking before write actions",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "ec-claude-accept-edits-mcp-",
+        });
+        let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
+        const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+          settings: DEFAULT_CLAUDE_SETTINGS,
+          environment: {},
+          attachmentsDir,
+          fileSystem,
+          path: yield* Path.Path,
+          random: yield* SecureRandom.SecureRandom,
+          idAllocator,
+          queryRunner: {
+            allocateSessionId: Effect.succeed("native-thread-claude-accept-edits-mcp"),
+            open: (input) =>
+              Effect.sync(() => {
+                openedOptions = input.options;
+                return {
+                  messages: Stream.never,
+                  offer: () => Effect.void,
+                  setModel: () => Effect.void,
+                  applyFlagSettings: () => Effect.void,
+                  setPermissionMode: () => Effect.void,
+                  renameSession: () => Effect.void,
+                  backgroundTasks: () => Effect.succeed(false),
+                  mcpServerStatus: Effect.succeed([]),
+                  readMcpResource: () => Effect.die("unexpected MCP resource read"),
+                  callMcpTool: () => Effect.die("unexpected MCP tool call"),
+                  listPermissionRules: Effect.die("unexpected permission rules read"),
+                  stopTask: () => Effect.void,
+                  interrupt: Effect.void,
+                  close: Effect.void,
+                };
+              }),
+            forkSession: () => Effect.die("unused"),
+            subagentLaunchToolUseId: () => Effect.succeed(null),
+            subagentModel: () => Effect.succeed(null),
+            assertComplete: Effect.void,
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "auto-accept-edits",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+        const threadId = ThreadId.make("thread-claude-accept-edits-mcp");
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-claude-accept-edits-mcp"),
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          runtimePolicy,
+        });
+        const runtimeRequestReceipts =
+          yield* Queue.unbounded<
+            Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "runtime_request.updated" }>
+          >();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) =>
+            event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
+              ? Queue.offer(runtimeRequestReceipts, event)
+              : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+        yield* Effect.yieldNow;
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        yield* runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId,
+            providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-accept-edits-mcp"),
+            text: "Inspect workspace.",
+            attachments: [],
+            runtimePolicy,
+          }),
+        );
+        const canUseTool = openedOptions?.canUseTool;
+        assert.isFunction(canUseTool);
+
+        const readOnlyCalls = [
+          ["mcp__eccode__ec_ws_read", { path: "README.md" }],
+          ["MCP__ECCODE__EC_WS_READ", { path: "README.md" }],
+          ["mcp__eccode__ec_diff", { statOnly: true }],
+          ["mcp__eccode__ec_verify", { mode: "test" }],
+          ["mcp__eccode__ec_verify_diff", { scopedOnly: true }],
+          ["mcp__eccode__ec_lesson_read", {}],
+          ["mcp__eccode__ec_lesson_search", { query: "test" }],
+          ["mcp__eccode__ec_checklist", { action: "read" }],
+          ["mcp__eccode__EC_CHECKLIST", { action: "read" }],
+          ["mcp__eccode__ec_scratchpad", { action: "read" }],
+        ] as const;
+
+        for (const [index, [toolName, toolInput]] of readOnlyCalls.entries()) {
+          const result = yield* Effect.promise(() =>
+            canUseTool!(toolName, toolInput, {
+              signal: new AbortController().signal,
+              toolUseID: `tool-ro-${index}`,
+              requestId: `req-ro-${index}`,
+            }),
+          );
+          assert.equal(result?.behavior, "allow", `${toolName} should auto-allow without asking`);
+          if (result != null && result.behavior === "allow") {
+            assert.deepEqual(result.updatedInput, toolInput);
+            assert.equal(result.toolUseID, `tool-ro-${index}`);
+          }
+        }
+        assert.equal(yield* Queue.size(runtimeRequestReceipts), 0);
+
+        const writeCalls = [
+          ["mcp__eccode__ec_checklist", { action: "set", items: [] }],
+          ["mcp__eccode__ec_checklist", {}],
+          ["mcp__eccode__ec_scratchpad", { action: "append", note: "note" }],
+          ["mcp__eccode__ec_scratchpad", {}],
+        ] as const;
+
+        for (const [index, [toolName, toolInput]] of writeCalls.entries()) {
+          const decision = yield* Effect.promise(() =>
+            canUseTool!(toolName, toolInput, {
+              signal: new AbortController().signal,
+              toolUseID: `tool-write-${index}`,
+              requestId: `req-write-${index}`,
+            }),
+          ).pipe(Effect.forkScoped);
+          const first = yield* Effect.raceFirst(
+            Queue.take(runtimeRequestReceipts).pipe(
+              Effect.map((event) => ({ type: "request", event }) as const),
+            ),
+            Fiber.join(decision).pipe(
+              Effect.map((result) => ({ type: "decision", result }) as const),
+            ),
+          );
+          assert.equal(first.type, "request", `${toolName} write action must still ask`);
+          if (first.type !== "request") return;
+          yield* runtime.respondToRuntimeRequest({
+            requestId: first.event.runtimeRequest.id,
+            decision: "accept",
+          });
+          assert.equal((yield* Fiber.join(decision))?.behavior, "allow");
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 });
 
@@ -5632,6 +5803,182 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+    );
+
+    it.effect(
+      "allows read-only eccode MCP calls in Plan mode while denying write actions when approvals are never allowed",
+      () =>
+        Effect.gen(function* () {
+          const turn = yield* openPlanTurn("full-access", "never");
+          for (const [toolName, toolInput] of [
+            ["mcp__eccode__ec_ws_read", { path: "README.md" }],
+            ["mcp__eccode__ec_verify_diff", { scopedOnly: true }],
+            ["mcp__eccode__ec_checklist", { action: "read" }],
+            ["mcp__eccode__ec_scratchpad", { action: "read" }],
+          ] as const) {
+            const permission = yield* requestWrite(turn, toolName, toolInput);
+            assert.equal(
+              permission.first.type,
+              "decision",
+              `${toolName} should auto-allow without raising an approval request`,
+            );
+            if (permission.first.type !== "decision") return;
+            assert.equal(permission.first.result?.behavior, "allow");
+          }
+
+          for (const [toolName, toolInput] of [
+            ["mcp__eccode__ec_checklist", { action: "set", items: [] }],
+            ["mcp__eccode__ec_checklist", {}],
+            ["mcp__eccode__ec_scratchpad", { action: "append", note: "note" }],
+            ["mcp__eccode__ec_scratchpad", {}],
+            ["mcp__eccode__ec_ws_replace", { path: "a.ts", old: "a", new: "b" }],
+          ] as const) {
+            const permission = yield* requestWrite(turn, toolName, toolInput);
+            assert.equal(permission.first.type, "decision");
+            if (permission.first.type !== "decision") return;
+            assert.equal(permission.first.result?.behavior, "deny");
+          }
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+    );
+
+    it.effect(
+      "allows read-only eccode MCP calls in readOnly sandbox subagents while denying writes without asking",
+      () =>
+        Effect.gen(function* () {
+          const noMcpHarness = yield* makeWakeHarness;
+          const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+          const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: "/workspace",
+            approvalPolicy: "never",
+            sandboxPolicy: {
+              type: "readOnly",
+              access: { type: "fullAccess" },
+              networkAccess: false,
+            },
+          });
+
+          // Without an EC MCP session, read-only sandbox keeps Claude dontAsk.
+          const noMcpInput = makeClaudeTestTurnInput({
+            threadId: noMcpHarness.threadId,
+            providerThread: noMcpHarness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-ro-no-mcp"),
+            text: "Read package.json.",
+            attachments: [],
+            runtimePolicy,
+          });
+          yield* noMcpHarness.runtime.startTurn({
+            ...noMcpInput,
+            appThread: { ...noMcpInput.appThread, runtimeMode: "full-access" },
+          });
+          assert.equal(noMcpHarness.getOpenedOptions()?.permissionMode, "dontAsk");
+
+          // With an EC MCP session, route through default + canUseTool so action-gated
+          // ec_checklist(read) and ec_scratchpad(read) are not pre-denied by dontAsk.
+          const harness = yield* makeWakeHarness;
+          yield* mcpSessions.set({
+            environmentId: EnvironmentId.make("environment-ro-sandbox"),
+            threadId: harness.threadId,
+            providerSessionId: "mcp-session-ro-sandbox",
+            providerInstanceId: ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER),
+            endpoint: "http://127.0.0.1:43123/mcp",
+            authorizationHeader: "Bearer secret-ro-token",
+            browserToolsAvailable: false,
+          });
+          const withMcpInput = makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-ro-with-mcp"),
+            text: "Inspect checklist and workspace.",
+            attachments: [],
+            runtimePolicy,
+          });
+          yield* harness.runtime.startTurn({
+            ...withMcpInput,
+            appThread: { ...withMcpInput.appThread, runtimeMode: "full-access" },
+          });
+          const openedOptions = harness.getOpenedOptions();
+          assert.equal(openedOptions?.permissionMode, "default");
+          assert.deepEqual(openedOptions?.tools, [
+            ...ClaudeAdapterV2.CLAUDE_READ_ONLY_ALLOWED_TOOLS,
+          ]);
+          assert.includeMembers(openedOptions?.allowedTools ?? [], [
+            "mcp__eccode__ec_lesson_read",
+            "mcp__eccode__ec_lesson_search",
+            "mcp__eccode__ec_verify",
+            "mcp__eccode__ec_verify_diff",
+          ]);
+          assert.notInclude(
+            openedOptions?.allowedTools ?? [],
+            ClaudeAdapterV2.CLAUDE_EC_MCP_TOOL_WILDCARD,
+          );
+          assert.notInclude(openedOptions?.allowedTools ?? [], "mcp__eccode__ec_checklist");
+          assert.notInclude(openedOptions?.allowedTools ?? [], "mcp__eccode__ec_scratchpad");
+          assert.notInclude(openedOptions?.allowedTools ?? [], "mcp__eccode__ec_ws_replace");
+          const canUseTool = openedOptions?.canUseTool;
+          assert.isFunction(canUseTool);
+
+          const turn = { ...harness, canUseTool: canUseTool! };
+          for (const [toolName, toolInput] of [
+            ["mcp__eccode__ec_checklist", { action: "read" }],
+            ["mcp__eccode__ec_scratchpad", { action: "read" }],
+            ["MCP__ECCODE__EC_DIFF", { statOnly: true }],
+          ] as const) {
+            const permission = yield* requestWrite(turn, toolName, toolInput);
+            assert.equal(
+              permission.first.type,
+              "decision",
+              `${toolName} should auto-allow in readOnly sandbox without asking`,
+            );
+            if (permission.first.type !== "decision") return;
+            assert.equal(permission.first.result?.behavior, "allow");
+          }
+
+          for (const [toolName, toolInput] of [
+            ["mcp__eccode__ec_checklist", {}],
+            ["mcp__eccode__ec_checklist", { action: "set", items: [] }],
+            ["mcp__eccode__ec_checklist", { action: "update_item", id: "item-1" }],
+            ["mcp__eccode__ec_scratchpad", {}],
+            ["mcp__eccode__ec_scratchpad", { action: "append", note: "note" }],
+            ["mcp__eccode__ec_scratchpad", { action: "write", note: "note" }],
+            ["mcp__eccode__ec_scratchpad", { action: "clear" }],
+            ["mcp__eccode__ec_ws_replace", { path: "a.ts", old: "a", new: "b" }],
+            ["Bash", { command: "echo hi" }],
+          ] as const) {
+            const permission = yield* requestWrite(turn, toolName, toolInput);
+            assert.equal(
+              permission.first.type,
+              "decision",
+              `${toolName} should deny without raising an approval request`,
+            );
+            if (permission.first.type !== "decision") return;
+            assert.equal(permission.first.result?.behavior, "deny");
+          }
+          assert.equal(yield* Queue.size(harness.runtimeRequestReceipts), 0);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
     );
 
     it.effect(

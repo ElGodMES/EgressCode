@@ -25,7 +25,7 @@ export const ReviewToolkit = Toolkit.make(
       baseRef: Schema.optionalKey(TrimmedNonEmptyString),
       paths: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(200))),
       scopedOnly: Schema.optionalKey(Schema.Boolean),
-      verifyCmd: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))),
+      verifyCmd: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(2_000))),
       checklistItemId: Schema.optionalKey(TrimmedNonEmptyString),
     }),
     success: ReviewVerifyDiffResult,

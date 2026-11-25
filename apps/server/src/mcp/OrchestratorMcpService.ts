@@ -172,11 +172,7 @@ import {
   resolveWorkspaceTargetRoot,
 } from "./delegatedRootContext.ts";
 import { isLessonRole } from "./toolkits/lesson/tools.ts";
-import {
-  delegatedTaskRun,
-  settleProjectedTeamDelegatedTask,
-  taskResultTransfer,
-} from "../teamTaskLifecycle.ts";
+import { delegatedTaskRun, taskResultTransfer } from "../teamTaskLifecycle.ts";
 import {
   delegatedRoleFromPrompt,
   filterReadOnlyDelegatedReceiptFiles,
@@ -207,10 +203,12 @@ import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemet
 import { resolveEffectiveSubagentBudget } from "../orchestration-v2/SubagentTokenBudgetGuard.ts";
 import { resolveCallerDelegatedRole } from "./delegatedRoleLineage.ts";
 import {
-  MAX_CONSECUTIVE_FAILED_REVIEW_DELEGATIONS,
+  MAX_ITEM_REVIEW_PASSES,
+  MAX_STALLED_REVIEW_ATTEMPTS,
   evaluateReviewDelegationRetryStreak,
   formatReviewDelegationRetryCapMessage,
   isReviewOrAuditDelegation,
+  parseReviewVerdict,
   type ReviewDelegationAttemptRecord,
   type ReviewDelegationClassificationSubagent,
 } from "./reviewDelegationRetryCap.ts";
@@ -255,6 +253,7 @@ import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 
 const FULL_HEX_SHA_RE = /^[0-9a-f]{40}$/i;
+const SAFE_GIT_BASE_REVISION_RE = /^[A-Za-z0-9][A-Za-z0-9._/@~^{}-]*$/;
 const REVIEWER_HANDOFF_DIFF_MAX_BYTES = 10_240;
 const MAX_REVIEWER_LINEAGE_DEPTH = 8;
 const INDEPENDENT_REVIEWER_THREAD_READ_DENIED =
@@ -262,6 +261,20 @@ const INDEPENDENT_REVIEWER_THREAD_READ_DENIED =
 
 function isFullHexSha(value: string | null | undefined): value is string {
   return value !== undefined && value !== null && FULL_HEX_SHA_RE.test(value.trim());
+}
+
+function sanitizeReviewBaseRevision(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  if (
+    trimmed === undefined ||
+    trimmed.length === 0 ||
+    trimmed.startsWith("-") ||
+    trimmed.includes("..") ||
+    !SAFE_GIT_BASE_REVISION_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
 }
 
 function extractDiffFilePaths(diffText: string): ReadonlyArray<string> {
@@ -853,14 +866,89 @@ function parseCheckCounts(
   };
 }
 
+const FILE_EDIT_TOOL_NAMES = [
+  "ec_ws_replace",
+  "write_file",
+  "edit_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "apply_patch",
+] as const;
+
+function isReadOnlyOrReviewHandoff(input: {
+  readonly ownerRole?: string | null | undefined;
+  readonly prompt?: string | null | undefined;
+  readonly title?: string | null | undefined;
+}): boolean {
+  return (
+    isReviewOrAuditDelegation({
+      ownerRole: input.ownerRole,
+      task: input.prompt,
+      title: input.title,
+    }) ||
+    isReviewRoundRole(input.ownerRole, input.prompt, input.title) ||
+    isReadOnlyDelegatedRole(input.ownerRole, input.prompt, input.title)
+  );
+}
+
+function resolveUniqueChecklistItemId(ids: ReadonlyArray<string | undefined>): string | undefined {
+  let resolved: string | undefined;
+  for (const raw of ids) {
+    const trimmed = raw?.trim();
+    if (trimmed === undefined || trimmed.length === 0) continue;
+    if (resolved === undefined) {
+      resolved = trimmed;
+    } else if (resolved !== trimmed) {
+      return undefined;
+    }
+  }
+  return resolved;
+}
+
+function isFileEditTurnItem(item: OrchestrationV2TurnItem): boolean {
+  if (item.type === "file_change") {
+    return item.status !== "failed" && item.status !== "cancelled" && item.status !== "interrupted";
+  }
+  if (item.type !== "dynamic_tool" || item.status !== "completed" || item.toolName === null) {
+    return false;
+  }
+  const normalized = item.toolName.trim().toLowerCase();
+  const tail = normalized.split(/__|[:/.]/).at(-1) ?? normalized;
+  return FILE_EDIT_TOOL_NAMES.some((name) => tail === name || tail.endsWith(`_${name}`));
+}
+
+async function sha256Hex(parts: ReadonlyArray<string | Uint8Array>): Promise<string> {
+  const chunks = parts.map((part) =>
+    typeof part === "string" ? new TextEncoder().encode(part) : part,
+  );
+  const totalLength = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const combined = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", combined);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 function extractChecksFromTurnItems(
   turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
   workspaceRoot: string,
   scopedFiles: ReadonlyArray<string>,
   checklistVerifyCmd?: string,
 ): ReadonlyArray<CompletionReceiptCheck> {
-  const checks: Array<CompletionReceiptCheck> = [];
+  const recorded: Array<{
+    readonly check: CompletionReceiptCheck;
+    readonly editEpoch: number;
+    readonly normalizedCommand: string;
+  }> = [];
+  let editEpoch = 0;
   for (const item of turnItems) {
+    if (isFileEditTurnItem(item)) {
+      editEpoch += 1;
+      continue;
+    }
     if (item.type !== "command_execution" || item.monitor === true) continue;
     if (
       item.status === "idle" ||
@@ -893,16 +981,39 @@ function extractChecksFromTurnItems(
       exitCode,
     );
     const summaryCommand = item.input.trim().replace(/\s+/g, " ").slice(0, 240);
-    checks.push({
-      source,
-      exitCode,
-      ...(durationMs !== undefined ? { durationMs } : {}),
-      errorCount,
-      warningCount,
-      ...(summaryCommand.length > 0 ? { summary: summaryCommand } : {}),
+    recorded.push({
+      check: {
+        source,
+        exitCode,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        errorCount,
+        warningCount,
+        ...(summaryCommand.length > 0 ? { summary: summaryCommand } : {}),
+      },
+      editEpoch,
+      normalizedCommand: summaryCommand.toLowerCase(),
     });
   }
-  return checks;
+  return recorded
+    .filter((entry, index) => {
+      for (let later = index + 1; later < recorded.length; later += 1) {
+        const candidate = recorded[later]!;
+        if (
+          entry.normalizedCommand.length > 0 &&
+          candidate.normalizedCommand === entry.normalizedCommand
+        ) {
+          return false;
+        }
+        if (
+          candidate.check.source === entry.check.source &&
+          candidate.editEpoch > entry.editEpoch
+        ) {
+          return false;
+        }
+      }
+      return true;
+    })
+    .map((entry) => entry.check);
 }
 
 const MIN_CONFIGURED_MAX_WAIT_TIMEOUT_MS = 1_000;
@@ -1193,6 +1304,23 @@ const advertisedModel = (provider: ServerProvider, model: string) =>
   provider.models.find((candidate) =>
     candidate.aliases?.some((alias) => alias.toLowerCase() === model.toLowerCase()),
   );
+
+/** Antigravity 1.3 IDs append the thinking level (`gemini-3.8-flash-high`); the agent still accepts them. */
+function antigravitySuffixedModel(provider: ServerProvider, model: string) {
+  if (provider.driver !== "antigravity" || advertisedModel(provider, model)) return;
+  const separator = model.lastIndexOf("-");
+  if (separator === -1) return;
+  const family = model.slice(0, separator);
+  const value = model.slice(separator + 1);
+  const thinking = provider.models
+    .find((candidate) => candidate.slug === family)
+    ?.capabilities?.optionDescriptors?.find(
+      (descriptor) => descriptor.type === "select" && descriptor.role === "reasoning",
+    );
+  if (thinking?.type === "select" && thinking.options.some((choice) => choice.id === value)) {
+    return { model: family, thinking: { id: thinking.id, value } };
+  }
+}
 
 const withV = (version: string) => (version.startsWith("v") ? version : `v${version}`);
 
@@ -2436,31 +2564,23 @@ const make = Effect.gen(function* () {
   >();
   const reviewRetryAdmissionLock = yield* KeyedLock.make<string>();
   let reviewAttemptSequence = 0;
-  const preDispatchReviewFailuresByThread = new Map<
-    ThreadId,
-    {
-      readonly runId: RunId;
-      readonly failures: Array<{
-        readonly timestampMs: number;
-        readonly sequence: number;
-        readonly title?: string | undefined;
-        readonly detail: string;
-      }>;
-    }
-  >();
   const dispatchedReviewSequenceByThread = new Map<
     ThreadId,
     { readonly runId: RunId; readonly sequences: Map<NodeId, number> }
   >();
+  const dispatchedReviewFingerprintByThread = new Map<
+    ThreadId,
+    { readonly runId: RunId; readonly fingerprints: Map<NodeId, string> }
+  >();
 
   const pruneStaleReviewRetryState = (parentThreadId: ThreadId, activeRunId: RunId) => {
-    const preDispatch = preDispatchReviewFailuresByThread.get(parentThreadId);
-    if (preDispatch !== undefined && preDispatch.runId !== activeRunId) {
-      preDispatchReviewFailuresByThread.delete(parentThreadId);
-    }
     const dispatched = dispatchedReviewSequenceByThread.get(parentThreadId);
     if (dispatched !== undefined && dispatched.runId !== activeRunId) {
       dispatchedReviewSequenceByThread.delete(parentThreadId);
+    }
+    const fingerprints = dispatchedReviewFingerprintByThread.get(parentThreadId);
+    if (fingerprints !== undefined && fingerprints.runId !== activeRunId) {
+      dispatchedReviewFingerprintByThread.delete(parentThreadId);
     }
   };
 
@@ -2468,6 +2588,7 @@ const make = Effect.gen(function* () {
     parentThreadId: ThreadId,
     parentRunId: RunId,
     taskId: NodeId,
+    diffFingerprint?: string,
   ) => {
     pruneStaleReviewRetryState(parentThreadId, parentRunId);
     let entry = dispatchedReviewSequenceByThread.get(parentThreadId);
@@ -2477,32 +2598,109 @@ const make = Effect.gen(function* () {
     }
     reviewAttemptSequence += 1;
     entry.sequences.set(taskId, reviewAttemptSequence);
+    if (diffFingerprint !== undefined) {
+      let fpEntry = dispatchedReviewFingerprintByThread.get(parentThreadId);
+      if (fpEntry === undefined) {
+        fpEntry = { runId: parentRunId, fingerprints: new Map<NodeId, string>() };
+        dispatchedReviewFingerprintByThread.set(parentThreadId, fpEntry);
+      }
+      fpEntry.fingerprints.set(taskId, diffFingerprint);
+    }
   };
 
-  const recordPreDispatchReviewFailure = Effect.fn(
-    "OrchestratorMcpService.recordPreDispatchReviewFailure",
+  const computeReviewDiffFingerprint = Effect.fn(
+    "OrchestratorMcpService.computeReviewDiffFingerprint",
   )(function* (
-    parentThreadId: ThreadId,
-    parentRunId: RunId,
-    title: string | undefined,
-    detail: string,
-    latestObservedTimestampMs: number,
-  ) {
-    pruneStaleReviewRetryState(parentThreadId, parentRunId);
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const timestampMs = Math.max(nowMs, latestObservedTimestampMs);
-    let entry = preDispatchReviewFailuresByThread.get(parentThreadId);
-    if (entry === undefined) {
-      entry = { runId: parentRunId, failures: [] };
-      preDispatchReviewFailuresByThread.set(parentThreadId, entry);
+    cwd: string | undefined,
+    baseSha: string | null | undefined,
+  ): Effect.fn.Return<string | undefined> {
+    const trimmedCwd = cwd?.trim();
+    if (trimmedCwd === undefined || trimmedCwd.length === 0) return undefined;
+    const statusOut = yield* Effect.suspend(() =>
+      gitDriver.execute({
+        operation: "OrchestratorMcpService.reviewDiffFingerprintStatus",
+        cwd: trimmedCwd,
+        args: [
+          "-c",
+          "core.quotePath=false",
+          "--no-optional-locks",
+          "status",
+          "--porcelain=v1",
+          "-z",
+          "--untracked-files=all",
+        ],
+        allowNonZeroExit: true,
+      }),
+    ).pipe(Effect.catchCause(() => Effect.succeed(null)));
+    if (statusOut === null || Number(statusOut.exitCode) !== 0) {
+      return undefined;
     }
-    reviewAttemptSequence += 1;
-    entry.failures.push({
-      timestampMs,
-      sequence: reviewAttemptSequence,
-      ...(title === undefined ? {} : { title }),
-      detail: detail.trim() || "Review/audit delegation rejected before dispatch.",
-    });
+    const sanitizedBaseSha = sanitizeReviewBaseRevision(baseSha);
+    const effectiveBaseSha =
+      sanitizedBaseSha !== null
+        ? sanitizedBaseSha
+        : yield* Effect.suspend(() =>
+            gitDriver.resolveCommit({ cwd: trimmedCwd, revision: "HEAD" }),
+          ).pipe(
+            Effect.map((resolved) => sanitizeReviewBaseRevision(resolved.commitSha)),
+            Effect.catchCause(() => Effect.succeed(null)),
+          );
+    const diffOut = yield* Effect.suspend(() =>
+      gitDriver.execute({
+        operation: "OrchestratorMcpService.reviewDiffFingerprintDiff",
+        cwd: trimmedCwd,
+        args: [
+          "-c",
+          "core.quotePath=false",
+          "--no-optional-locks",
+          "diff",
+          "--no-ext-diff",
+          ...(effectiveBaseSha !== null ? [effectiveBaseSha] : []),
+          "--",
+        ],
+        allowNonZeroExit: true,
+      }),
+    ).pipe(Effect.catchCause(() => Effect.succeed(null)));
+    const diffStdout = diffOut !== null && Number(diffOut.exitCode) === 0 ? diffOut.stdout : "";
+
+    const parts: Array<string | Uint8Array> = [
+      "base\0",
+      effectiveBaseSha ?? "",
+      "\0status\0",
+      statusOut.stdout,
+      "\0diff\0",
+      diffStdout,
+    ];
+    const untrackedPaths = statusOut.stdout
+      .split("\0")
+      .filter((entry) => entry.startsWith("?? "))
+      .map((entry) => entry.slice(3))
+      .filter((entry) => entry.length > 0)
+      .toSorted()
+      .slice(0, 200);
+    if (untrackedPaths.length > 0) {
+      const callFs = yield* Effect.serviceOption(FileSystem.FileSystem);
+      const callPath = yield* Effect.serviceOption(Path.Path);
+      const fsOpt = Option.orElse(callFs, () => layerFileSystem);
+      const pathOpt = Option.orElse(callPath, () => layerPath);
+      for (const relPath of untrackedPaths) {
+        parts.push("\0untracked\0", relPath, "\0");
+        if (Option.isSome(fsOpt) && Option.isSome(pathOpt)) {
+          const contentBytes = yield* fsOpt.value
+            .readFile(pathOpt.value.join(trimmedCwd, relPath))
+            .pipe(
+              Effect.map((bytes) => bytes.subarray(0, 262_144)),
+              Effect.catchCause(() => Effect.succeed(null)),
+            );
+          if (contentBytes !== null) {
+            parts.push(contentBytes);
+          }
+        }
+      }
+    }
+    return yield* Effect.promise(() => sha256Hex(parts)).pipe(
+      Effect.catchCause(() => Effect.undefined),
+    );
   });
 
   const resolveTeamScopeOption = Effect.fn("OrchestratorMcpService.resolveTeamScopeOption")(
@@ -2728,6 +2926,10 @@ const make = Effect.gen(function* () {
         ),
       )
       .pipe(Effect.catchCause(() => Effect.undefined));
+    const normalizedOwnerRole = context?.ownerRole?.trim().toLowerCase();
+    if (isReviewRoundRole(context?.ownerRole) || normalizedOwnerRole === "audit") {
+      return undefined;
+    }
     const checklistItemId = context?.checklistItemId;
     if (checklistItemId === undefined) return undefined;
     const checklist = yield* store.value
@@ -2772,29 +2974,171 @@ const make = Effect.gen(function* () {
 
   const settleProjectedTask = Effect.fn("OrchestratorMcpService.settleProjectedTask")(function* (
     task: OrchestrationV2Subagent,
-    child?: Pick<OrchestrationV2ThreadProjection, "runs" | "contextTransfers">,
+    child?: Pick<OrchestrationV2ThreadProjection, "runs" | "contextTransfers"> & {
+      readonly thread?: OrchestrationV2ThreadProjection["thread"] | undefined;
+    },
     fallbackSummary?: string | null,
-  ) {
+    receiptAlreadyFinalized = false,
+  ): Effect.fn.Return<void, OrchestratorMcpFailure> {
     const terminalStatus = delegatedTaskTerminalStatus(task.status);
-    if (terminalStatus === undefined) return;
+    if (task.origin !== "app_owned" || terminalStatus === undefined) return;
     const store = yield* resolveTeamScopeOption(task.threadId);
     if (Option.isNone(store)) return;
+    if (task.childThreadId !== null) {
+      yield* releaseChildThreadReservations(task.threadId, task.childThreadId);
+    }
+    const taskContext = yield* loadDelegatedTaskContext(task.threadId, task.id);
+    if (
+      taskContext?.checklistItemId === undefined &&
+      taskContext?.recordToScratchpad === undefined
+    ) {
+      return;
+    }
     const ownedChecklist =
       terminalStatus === "completed"
         ? undefined
         : yield* checkOwnedChecklistItemBeforeSettle(store, task.id);
+    let loadedChild:
+      | (Pick<OrchestrationV2ThreadProjection, "runs" | "contextTransfers"> & {
+          readonly thread?: OrchestrationV2ThreadProjection["thread"] | undefined;
+        })
+      | undefined = child;
+    let loadedFullChildControls:
+      | Pick<
+          OrchestrationV2ThreadProjection,
+          | "thread"
+          | "runs"
+          | "messages"
+          | "contextTransfers"
+          | "subagents"
+          | "providerThreads"
+          | "providerTurns"
+          | "runtimeRequests"
+          | "nodes"
+        >
+      | undefined;
+    let receiptFinalized = receiptAlreadyFinalized || task.childThreadId === null;
+    const needsChildAssistantSummary =
+      terminalStatus === "completed" &&
+      task.childThreadId !== null &&
+      !task.result?.trim() &&
+      !fallbackSummary?.trim();
+    if (loadedChild === undefined && task.childThreadId !== null) {
+      if (needsChildAssistantSummary) {
+        const fullChild = yield* threadManagement
+          .getThreadRecords(
+            task.childThreadId,
+            [
+              "runs",
+              "messages",
+              "contextTransfers",
+              "subagents",
+              "providerThreads",
+              "providerTurns",
+              "runtimeRequests",
+              "nodes",
+            ],
+            { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
+          )
+          .pipe(Effect.catchCause(() => Effect.undefined));
+        if (fullChild !== undefined) {
+          loadedChild = fullChild;
+          loadedFullChildControls = fullChild;
+        }
+      } else {
+        const childWithThread = yield* threadManagement
+          .getThreadRecords(task.childThreadId, ["runs", "contextTransfers"])
+          .pipe(Effect.catchCause(() => Effect.undefined));
+        if (childWithThread !== undefined) {
+          loadedChild = childWithThread;
+        }
+      }
+    }
+    const transfer = loadedChild?.contextTransfers.findLast(
+      (candidate) =>
+        candidate.type === "subagent_result" &&
+        candidate.targetThreadId === task.threadId &&
+        task.completedAt != null &&
+        DateTime.toEpochMillis(candidate.createdAt) === DateTime.toEpochMillis(task.completedAt),
+    );
+    const matchingRun = loadedChild?.runs.findLast(
+      (run) => run.delegatedTaskId === task.id && run.status === terminalStatus,
+    );
+    const childRun = loadedChild === undefined ? undefined : delegatedTaskRun(loadedChild, task);
+    const transferRun =
+      transfer?.sourcePoint.runId === undefined || loadedChild === undefined
+        ? undefined
+        : loadedChild.runs.find((run) => run.id === transfer.sourcePoint.runId);
+    const terminalRun = transferRun ?? matchingRun ?? childRun;
+    if (!receiptFinalized && task.childThreadId !== null && loadedChild?.thread !== undefined) {
+      const releaseKey = `${task.id}:${terminalRun?.id ?? childRun?.id ?? "none"}:${terminalStatus}`;
+      if (completionReceiptCacheByTaskId.get(task.id)?.key === releaseKey) {
+        receiptFinalized = true;
+      } else {
+        const taskRunIds = [
+          ...new Set(
+            [
+              childRun?.id,
+              terminalRun?.id,
+              ...loadedChild.runs
+                .filter((run) => run.delegatedTaskId === task.id)
+                .map((run) => run.id),
+            ].filter((id): id is RunId => id !== undefined),
+          ),
+        ];
+        const finalizedResult = yield* finalizeTerminalTaskReceipt({
+          parentThreadId: task.threadId,
+          task,
+          childThreadId: task.childThreadId,
+          childThread: loadedChild.thread,
+          status: terminalStatus,
+          terminalRun,
+          childRun,
+          taskRunIds,
+          taskContext,
+        }).pipe(
+          Effect.map((receipt) => ({ ok: true as const, receipt })),
+          Effect.catchCause(() => Effect.succeed({ ok: false as const, receipt: undefined })),
+        );
+        if (
+          finalizedResult.ok &&
+          (finalizedResult.receipt === undefined ||
+            completionReceiptCacheByTaskId.get(task.id)?.key === releaseKey)
+        ) {
+          receiptFinalized = true;
+        }
+      }
+    } else if (taskContext.checklistItemId === undefined) {
+      receiptFinalized = true;
+    }
+    let effectiveSummary = task.result ?? fallbackSummary;
+    if (needsChildAssistantSummary && task.childThreadId !== null) {
+      const derivedAssistantSummary = yield* deriveCompletedChildAssistantSummary(
+        task,
+        task.childThreadId,
+        loadedFullChildControls,
+      );
+      if (derivedAssistantSummary !== undefined) {
+        effectiveSummary = derivedAssistantSummary;
+      }
+    }
+    const terminalRunId =
+      transfer?.sourcePoint.runId ??
+      task.cancelledRunId ??
+      matchingRun?.id ??
+      (loadedChild === undefined
+        ? undefined
+        : (taskResultTransfer(task.threadId, loadedChild, task)?.sourcePoint.runId ??
+          childRun?.id));
     yield* store.value
       .provide(
-        settleProjectedTeamDelegatedTask(
-          store.value.scope,
-          task,
-          child !== undefined
-            ? Effect.succeed(child)
-            : task.childThreadId === null
-              ? undefined
-              : threadManagement.getThreadRecords(task.childThreadId, ["runs", "contextTransfers"]),
-          fallbackSummary,
-        ),
+        settleTeamDelegatedTask(store.value.scope, {
+          taskId: task.id,
+          terminalRunId,
+          terminalStatus,
+          verbatimSummary: effectiveSummary,
+          receiptFinalized,
+        }),
       )
       .pipe(
         Effect.mapError((error) =>
@@ -2806,7 +3150,7 @@ const make = Effect.gen(function* () {
       ownedChecklist,
       task.id,
       terminalStatus,
-      task.result ?? fallbackSummary,
+      effectiveSummary,
     );
   });
 
@@ -2856,7 +3200,7 @@ const make = Effect.gen(function* () {
     readonly childRun: OrchestrationV2Run | undefined;
     readonly taskRunIds: ReadonlyArray<RunId>;
     readonly taskContext: TeamDelegatedTaskContext | undefined;
-  }) {
+  }): Effect.fn.Return<CompletionReceiptSummary | undefined> {
     const releaseKey = `${input.task.id}:${input.terminalRun?.id ?? input.childRun?.id ?? "none"}:${input.status}`;
     if (!releasedReservationsTaskKeys.has(releaseKey)) {
       const released = yield* releaseChildThreadReservations(
@@ -3083,11 +3427,17 @@ const make = Effect.gen(function* () {
       checks: [...checks],
       completedAt,
     };
-    completionReceiptCacheByTaskId.set(input.task.id, { key: releaseKey, receipt });
+    let persisted = true;
     if (Option.isSome(store)) {
-      yield* store.value
+      persisted = yield* store.value
         .provide(recordTeamCompletionReceipt(store.value.scope, receipt))
-        .pipe(Effect.catchCause(() => Effect.void));
+        .pipe(
+          Effect.as(true),
+          Effect.catchCause(() => Effect.succeed(false)),
+        );
+    }
+    if (persisted) {
+      completionReceiptCacheByTaskId.set(input.task.id, { key: releaseKey, receipt });
     }
     return receipt;
   });
@@ -3237,6 +3587,150 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const loadChildReviewTurnContent = Effect.fn("OrchestratorMcpService.loadChildReviewTurnContent")(
+    function* (
+      subagent: OrchestrationV2Subagent,
+      childControls: Pick<
+        OrchestrationV2ThreadProjection,
+        | "thread"
+        | "runs"
+        | "messages"
+        | "contextTransfers"
+        | "subagents"
+        | "providerThreads"
+        | "providerTurns"
+        | "runtimeRequests"
+        | "nodes"
+      >,
+    ) {
+      const childThreadId = subagent.childThreadId;
+      if (childThreadId === null) {
+        return {
+          rootFailureMessage: undefined,
+          fallbackErrorItem: undefined,
+          derivedText: undefined,
+          fallbackAssistantItem: undefined,
+        };
+      }
+      const childRun = delegatedTaskRun(childControls, subagent);
+      const progress = delegatedTaskProgress(childControls);
+      const followupRuns =
+        childRun?.delegatedTaskId === subagent.id
+          ? delegatedTaskRuns(childControls, subagent.id)
+          : undefined;
+      const taskResultRun =
+        followupRuns === undefined ? progress.resultRun : delegatedTaskResultRun(followupRuns);
+      const terminalRun = latestTerminalResultRun(childControls, childRun, undefined);
+      const reportRuns =
+        taskResultRun !== undefined ? delegatedTaskReportRuns(childControls, taskResultRun) : [];
+      const failedChildRuns = childControls.runs.filter((run) => run.status === "failed");
+      const resultRunIds = [
+        ...new Set(
+          [
+            taskResultRun?.id,
+            terminalRun?.id,
+            childRun?.id,
+            ...reportRuns.map((run) => run.id),
+          ].filter((id): id is RunId => id !== undefined),
+        ),
+      ];
+      const turnItemRunIds =
+        failedChildRuns.length === 0
+          ? resultRunIds
+          : [...new Set([...resultRunIds, ...failedChildRuns.map((run) => run.id)])];
+      const resultRecords = yield* threadManagement
+        .getThreadRecords(childThreadId, ["messages", "turnItems"], {
+          messageRoles: ["assistant"],
+          ...(resultRunIds.length > 0 ? { messageRunIds: resultRunIds } : {}),
+          ...(turnItemRunIds.length > 0 ? { turnItemRunIds } : {}),
+          turnItemTypes: ["assistant_message", "error", "system_notice"],
+        })
+        .pipe(
+          Effect.catchCause(() =>
+            Effect.succeed({
+              messages: [] as ReadonlyArray<OrchestrationV2ThreadProjection["messages"][number]>,
+              turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem>,
+            }),
+          ),
+        );
+      const targetRun = taskResultRun ?? terminalRun ?? childRun;
+      const rootFailureMessage =
+        targetRun !== undefined
+          ? latestRootProviderFailure(targetRun, resultRecords.turnItems)?.message.trim()
+          : undefined;
+      const fallbackErrorItem = resultRecords.turnItems.findLast(
+        (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "error" }> =>
+          item.type === "error" && item.failure.message.trim().length > 0,
+      );
+      const childProjection = {
+        ...childControls,
+        messages: [...childControls.messages, ...resultRecords.messages],
+        turnItems: resultRecords.turnItems,
+      };
+      const derivedText =
+        targetRun !== undefined
+          ? subagentResultForRun(
+              { ...childProjection, runs: targetRun.id === taskResultRun?.id ? reportRuns : [] },
+              targetRun,
+            ).text?.trim()
+          : undefined;
+      const fallbackAssistantItem = resultRecords.turnItems.findLast(
+        (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
+          item.type === "assistant_message" && item.text.trim().length > 0,
+      );
+      return {
+        rootFailureMessage,
+        fallbackErrorItem,
+        derivedText,
+        fallbackAssistantItem,
+      };
+    },
+  );
+
+  const deriveCompletedChildAssistantSummary = Effect.fn(
+    "OrchestratorMcpService.deriveCompletedChildAssistantSummary",
+  )(function* (
+    subagent: OrchestrationV2Subagent,
+    childThreadId: ThreadId,
+    preloadedControls?: Pick<
+      OrchestrationV2ThreadProjection,
+      | "thread"
+      | "runs"
+      | "messages"
+      | "contextTransfers"
+      | "subagents"
+      | "providerThreads"
+      | "providerTurns"
+      | "runtimeRequests"
+      | "nodes"
+    >,
+  ) {
+    const childControls =
+      preloadedControls ??
+      (yield* threadManagement
+        .getThreadRecords(
+          childThreadId,
+          [
+            "runs",
+            "messages",
+            "contextTransfers",
+            "subagents",
+            "providerThreads",
+            "providerTurns",
+            "runtimeRequests",
+            "nodes",
+          ],
+          { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
+        )
+        .pipe(Effect.catchCause(() => Effect.undefined)));
+    if (childControls === undefined) return undefined;
+    const content = yield* loadChildReviewTurnContent(subagent, childControls);
+    const derived = content.derivedText?.trim();
+    if (derived !== undefined && derived.length > 0) return derived;
+    const fallback = content.fallbackAssistantItem?.text.trim();
+    return fallback !== undefined && fallback.length > 0 ? fallback : undefined;
+  });
+
   const extractChildReviewFailureDetail = Effect.fn(
     "OrchestratorMcpService.extractChildReviewFailureDetail",
   )(function* (
@@ -3253,81 +3747,26 @@ const make = Effect.gen(function* () {
       | "runtimeRequests"
       | "nodes"
     >,
-    status: "failed" | "interrupted",
+    status: "completed" | "failed" | "interrupted",
   ) {
-    const childThreadId = subagent.childThreadId;
-    if (childThreadId === null) {
+    if (subagent.childThreadId === null) {
       return (
         subagent.result?.trim() ||
         `Delegated review task ${subagent.id} ended with status "${status}".`
       );
     }
-    const childRun = delegatedTaskRun(childControls, subagent);
-    const progress = delegatedTaskProgress(childControls);
-    const followupRuns =
-      childRun?.delegatedTaskId === subagent.id
-        ? delegatedTaskRuns(childControls, subagent.id)
-        : undefined;
-    const taskResultRun =
-      followupRuns === undefined ? progress.resultRun : delegatedTaskResultRun(followupRuns);
-    const terminalRun = latestTerminalResultRun(childControls, childRun, undefined);
-    const reportRuns =
-      taskResultRun !== undefined ? delegatedTaskReportRuns(childControls, taskResultRun) : [];
-    const failedChildRuns = childControls.runs.filter((run) => run.status === "failed");
-    const resultRunIds = [
-      ...new Set(
-        [
-          taskResultRun?.id,
-          terminalRun?.id,
-          childRun?.id,
-          ...reportRuns.map((run) => run.id),
-        ].filter((id): id is RunId => id !== undefined),
-      ),
-    ];
-    const turnItemRunIds =
-      failedChildRuns.length === 0
-        ? resultRunIds
-        : [...new Set([...resultRunIds, ...failedChildRuns.map((run) => run.id)])];
-    const resultRecords = yield* threadManagement
-      .getThreadRecords(childThreadId, ["messages", "turnItems"], {
-        messageRoles: ["assistant"],
-        ...(resultRunIds.length > 0 ? { messageRunIds: resultRunIds } : {}),
-        ...(turnItemRunIds.length > 0 ? { turnItemRunIds } : {}),
-        turnItemTypes: ["assistant_message", "error", "system_notice"],
-      })
-      .pipe(
-        Effect.catchCause(() =>
-          Effect.succeed({
-            messages: [] as ReadonlyArray<OrchestrationV2ThreadProjection["messages"][number]>,
-            turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem>,
-          }),
-        ),
+    const { rootFailureMessage, fallbackErrorItem, derivedText, fallbackAssistantItem } =
+      yield* loadChildReviewTurnContent(subagent, childControls);
+    if (status === "completed") {
+      return (
+        subagent.result?.trim() ||
+        derivedText ||
+        fallbackAssistantItem?.text.trim() ||
+        rootFailureMessage ||
+        fallbackErrorItem?.failure.message.trim() ||
+        `Delegated review task ${subagent.id} ended with status "${status}".`
       );
-    const targetRun = taskResultRun ?? terminalRun ?? childRun;
-    const rootFailureMessage =
-      targetRun !== undefined
-        ? latestRootProviderFailure(targetRun, resultRecords.turnItems)?.message.trim()
-        : undefined;
-    const fallbackErrorItem = resultRecords.turnItems.findLast(
-      (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "error" }> =>
-        item.type === "error" && item.failure.message.trim().length > 0,
-    );
-    const childProjection = {
-      ...childControls,
-      messages: [...childControls.messages, ...resultRecords.messages],
-      turnItems: resultRecords.turnItems,
-    };
-    const derivedText =
-      targetRun !== undefined
-        ? subagentResultForRun(
-            { ...childProjection, runs: targetRun.id === taskResultRun?.id ? reportRuns : [] },
-            targetRun,
-          ).text?.trim()
-        : undefined;
-    const fallbackAssistantItem = resultRecords.turnItems.findLast(
-      (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
-        item.type === "assistant_message" && item.text.trim().length > 0,
-    );
+    }
     return (
       subagent.result?.trim() ||
       rootFailureMessage ||
@@ -3340,7 +3779,10 @@ const make = Effect.gen(function* () {
 
   const resolveProjectedSubagentRetryOutcome = Effect.fn(
     "OrchestratorMcpService.resolveProjectedSubagentRetryOutcome",
-  )(function* (subagent: OrchestrationV2Subagent): Effect.fn.Return<{
+  )(function* (
+    subagent: OrchestrationV2Subagent,
+    receipt?: CompletionReceiptSummary | undefined,
+  ): Effect.fn.Return<{
     readonly outcome: ReviewDelegationAttemptRecord["outcome"];
     readonly timestampMs: number;
     readonly failureDetail?: string | undefined;
@@ -3350,50 +3792,81 @@ const make = Effect.gen(function* () {
       safeDateTimeMillis(subagent.startedAt) ??
       safeDateTimeMillis(subagent.updatedAt) ??
       0;
+    const loadChildReviewControls = () =>
+      subagent.childThreadId === null
+        ? Effect.succeed(null)
+        : threadManagement
+            .getThreadRecords(
+              subagent.childThreadId,
+              [
+                "runs",
+                "messages",
+                "contextTransfers",
+                "subagents",
+                "providerThreads",
+                "providerTurns",
+                "runtimeRequests",
+                "nodes",
+              ],
+              { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
+            )
+            .pipe(Effect.catchCause(() => Effect.succeed(null)));
+    const classifyCompletedOutcome = (summary: string, timestampMs: number) => {
+      const verdict = parseReviewVerdict(summary);
+      if (verdict === "fail" || receipt?.status === "failed") {
+        return {
+          outcome: "completed_fail" as const,
+          timestampMs,
+          failureDetail:
+            summary.length > 0
+              ? summary
+              : receipt?.status === "failed"
+                ? `Review completion receipt ${receipt.id} failed.`
+                : `Delegated review task ${subagent.id} returned FAIL.`,
+        };
+      }
+      return { outcome: "completed_pass" as const, timestampMs };
+    };
     if (subagent.status === "cancelled" || subagent.cancelledRunId !== undefined) {
       return { outcome: "cancelled", timestampMs: baseTimestampMs };
     }
     if (subagent.status === "completed") {
-      return { outcome: "completed", timestampMs: baseTimestampMs };
+      const directResult = subagent.result?.trim() ?? "";
+      const summary =
+        directResult.length > 0
+          ? directResult
+          : yield* loadChildReviewControls().pipe(
+              Effect.flatMap((controls) =>
+                controls === null
+                  ? Effect.succeed("")
+                  : extractChildReviewFailureDetail(subagent, controls, "completed"),
+              ),
+            );
+      return classifyCompletedOutcome(summary, baseTimestampMs);
     }
     if (subagent.status === "failed" || subagent.status === "interrupted") {
       const directResult = subagent.result?.trim();
       if (directResult !== undefined && directResult.length > 0) {
         return {
-          outcome: "failed",
+          outcome: "crashed",
           timestampMs: baseTimestampMs,
           failureDetail: directResult,
         };
       }
       if (subagent.childThreadId === null) {
         return {
-          outcome: "failed",
+          outcome: "crashed",
           timestampMs: baseTimestampMs,
           failureDetail: `Delegated review task ${subagent.id} ended with status "${subagent.status}".`,
         };
       }
-      const childControls = yield* threadManagement
-        .getThreadRecords(
-          subagent.childThreadId,
-          [
-            "runs",
-            "messages",
-            "contextTransfers",
-            "subagents",
-            "providerThreads",
-            "providerTurns",
-            "runtimeRequests",
-            "nodes",
-          ],
-          { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
-        )
-        .pipe(Effect.catchCause(() => Effect.succeed(null)));
+      const childControls = yield* loadChildReviewControls();
       const detail =
         childControls === null
           ? `Delegated review task ${subagent.id} ended with status "${subagent.status}".`
           : yield* extractChildReviewFailureDetail(subagent, childControls, subagent.status);
       return {
-        outcome: "failed",
+        outcome: "crashed",
         timestampMs: baseTimestampMs,
         failureDetail: detail,
       };
@@ -3401,22 +3874,7 @@ const make = Effect.gen(function* () {
     if (subagent.childThreadId === null) {
       return { outcome: "active", timestampMs: baseTimestampMs };
     }
-    const childControls = yield* threadManagement
-      .getThreadRecords(
-        subagent.childThreadId,
-        [
-          "runs",
-          "messages",
-          "contextTransfers",
-          "subagents",
-          "providerThreads",
-          "providerTurns",
-          "runtimeRequests",
-          "nodes",
-        ],
-        { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
-      )
-      .pipe(Effect.catchCause(() => Effect.succeed(null)));
+    const childControls = yield* loadChildReviewControls();
     if (childControls === null || !Array.isArray(childControls.runs)) {
       return { outcome: "active", timestampMs: baseTimestampMs };
     }
@@ -3458,7 +3916,12 @@ const make = Effect.gen(function* () {
       safeDateTimeMillis(taskResultRun?.completedAt) ??
       baseTimestampMs;
     if (runStatus === "completed") {
-      return { outcome: "completed", timestampMs: terminalTimestampMs };
+      const directResult = subagent.result?.trim() ?? "";
+      const summary =
+        directResult.length > 0
+          ? directResult
+          : yield* extractChildReviewFailureDetail(subagent, childControls, "completed");
+      return classifyCompletedOutcome(summary, terminalTimestampMs);
     }
     if (runStatus === "cancelled") {
       return { outcome: "cancelled", timestampMs: terminalTimestampMs };
@@ -3466,12 +3929,57 @@ const make = Effect.gen(function* () {
     if (runStatus === "failed" || runStatus === "interrupted") {
       const detail = yield* extractChildReviewFailureDetail(subagent, childControls, runStatus);
       return {
-        outcome: "failed",
+        outcome: "crashed",
         timestampMs: terminalTimestampMs,
         failureDetail: detail,
       };
     }
     return { outcome: "active", timestampMs: baseTimestampMs };
+  });
+
+  const resolveChecklistItemIdFromHandoffs = Effect.fn(
+    "OrchestratorMcpService.resolveChecklistItemIdFromHandoffs",
+  )(function* (
+    handoffIds: ReadonlyArray<NodeId> | undefined,
+    options: {
+      readonly readContext: (taskId: NodeId) => Effect.Effect<TeamDelegatedTaskContext | undefined>;
+      readonly resolveSubagent: (
+        taskId: NodeId,
+      ) => Effect.Effect<OrchestrationV2Subagent | undefined>;
+      readonly receipts?: ReadonlyArray<CompletionReceiptSummary> | undefined;
+      readonly initialVisited?: ReadonlyArray<NodeId> | undefined;
+    },
+  ): Effect.fn.Return<string | undefined> {
+    if (handoffIds === undefined || handoffIds.length === 0) return undefined;
+    const visited = new Set<NodeId>(options.initialVisited ?? []);
+    const queue: Array<NodeId> = [...handoffIds];
+    const primaryIds: Array<string> = [];
+    const fallbackIds: Array<string> = [];
+    while (queue.length > 0) {
+      const handoffId = queue.shift()!;
+      if (visited.has(handoffId)) continue;
+      visited.add(handoffId);
+      const handoffCtx = yield* options.readContext(handoffId);
+      const handoffReceipt = options.receipts?.find((entry) => entry.taskId === handoffId);
+      const handoffSubagent = yield* options.resolveSubagent(handoffId);
+      const readOnlyOrReview = isReadOnlyOrReviewHandoff({
+        ownerRole: handoffCtx?.ownerRole ?? handoffReceipt?.ownerRole,
+        prompt: handoffSubagent?.prompt,
+        title: handoffSubagent?.title,
+      });
+      const itemId =
+        handoffCtx?.checklistItemId?.trim() || handoffReceipt?.checklistItemId?.trim() || undefined;
+      if (itemId !== undefined) {
+        (readOnlyOrReview ? fallbackIds : primaryIds).push(itemId);
+      } else if (readOnlyOrReview && handoffCtx?.handoffTaskIds !== undefined) {
+        for (const nestedId of handoffCtx.handoffTaskIds) {
+          if (!visited.has(nestedId)) queue.push(nestedId);
+        }
+      }
+    }
+    return primaryIds.length > 0
+      ? resolveUniqueChecklistItemId(primaryIds)
+      : resolveUniqueChecklistItemId(fallbackIds);
   });
 
   const withReviewRetryAdmissionGuard = <A>(
@@ -3481,8 +3989,20 @@ const make = Effect.gen(function* () {
     options: {
       readonly isAccepted: () => Effect.Effect<boolean, OrchestratorMcpFailure>;
       readonly extractTaskId: (value: A) => NodeId;
+      readonly resolveFingerprintContext?: () => Effect.Effect<
+        {
+          readonly cwd: string | undefined;
+          readonly baseSha: string | null | undefined;
+          readonly checklistItemId: string | undefined;
+        },
+        OrchestratorMcpFailure
+      >;
     },
-    runAdmission: Effect.Effect<A, OrchestratorMcpFailure>,
+    runAdmission: (
+      precomputedFingerprint:
+        | { readonly computed: true; readonly value: string | undefined }
+        | undefined,
+    ) => Effect.Effect<A, OrchestratorMcpFailure>,
   ): Effect.Effect<A, OrchestratorMcpFailure> =>
     reviewRetryAdmissionLock.withLock(
       `${parentThreadId}:${parentRunId}`,
@@ -3520,8 +4040,10 @@ const make = Effect.gen(function* () {
           }
         }
         const ownerRoleById = new Map<NodeId, string | undefined>();
+        const contextById = new Map<NodeId, TeamDelegatedTaskContext | undefined>();
         for (const taskId of relevantTaskIds) {
           const context = yield* loadDelegatedTaskContext(parentThreadId, taskId);
+          contextById.set(taskId, context);
           ownerRoleById.set(taskId, context?.ownerRole);
         }
         const classificationSubagents: ReadonlyArray<ReviewDelegationClassificationSubagent> =
@@ -3540,12 +4062,40 @@ const make = Effect.gen(function* () {
           subagents: classificationSubagents,
         });
         if (!isReview) {
-          return yield* runAdmission;
+          return yield* runAdmission(undefined);
         }
-        let latestObservedTimestampMs = 0;
+        let precomputedFingerprint:
+          | { readonly computed: true; readonly value: string | undefined }
+          | undefined;
         if (!accepted) {
+          const fingerprintCtx =
+            options.resolveFingerprintContext === undefined
+              ? { cwd: undefined, baseSha: null, checklistItemId: undefined }
+              : yield* options.resolveFingerprintContext();
+          const targetChecklistItemId =
+            fingerprintCtx.checklistItemId ??
+            (input.checklistItemId?.trim() || undefined) ??
+            (input.resumeFromTaskId !== undefined
+              ? contextById.get(input.resumeFromTaskId)?.checklistItemId
+              : undefined);
+          const currentDiffFingerprint = yield* computeReviewDiffFingerprint(
+            fingerprintCtx.cwd,
+            fingerprintCtx.baseSha,
+          );
+          precomputedFingerprint = { computed: true, value: currentDiffFingerprint };
+          const store = yield* resolveTeamScopeOption(parentThreadId);
+          const teamReceipts = Option.isSome(store)
+            ? yield* store.value
+                .provide(listTeamCompletionReceipts(store.value.scope))
+                .pipe(
+                  Effect.catchCause(() =>
+                    Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
+                  ),
+                )
+            : ([] as ReadonlyArray<CompletionReceiptSummary>);
           const attempts: Array<ReviewDelegationAttemptRecord> = [];
           const dispatchedSequences = dispatchedReviewSequenceByThread.get(parentThreadId);
+          const dispatchedFingerprints = dispatchedReviewFingerprintByThread.get(parentThreadId);
           for (let index = 0; index < parentSubagents.length; index += 1) {
             const candidate = parentSubagents[index]!;
             if (
@@ -3566,79 +4116,78 @@ const make = Effect.gen(function* () {
             ) {
               continue;
             }
-            const resolved = yield* resolveProjectedSubagentRetryOutcome(candidate);
-            if (resolved.timestampMs > latestObservedTimestampMs) {
-              latestObservedTimestampMs = resolved.timestampMs;
+            if (targetChecklistItemId !== undefined) {
+              const candidateContext = contextById.get(candidate.id);
+              const candidateChecklistItemId =
+                candidateContext?.checklistItemId?.trim() ||
+                (yield* resolveChecklistItemIdFromHandoffs(candidateContext?.handoffTaskIds, {
+                  readContext: (taskId) => {
+                    if (contextById.has(taskId)) {
+                      return Effect.succeed(contextById.get(taskId));
+                    }
+                    return loadDelegatedTaskContext(parentThreadId, taskId).pipe(
+                      Effect.tap((ctx) => Effect.sync(() => contextById.set(taskId, ctx))),
+                      Effect.catchCause(() => Effect.undefined),
+                    );
+                  },
+                  resolveSubagent: (taskId) => Effect.succeed(subagentsById.get(taskId)),
+                  receipts: teamReceipts,
+                  initialVisited: [candidate.id],
+                }));
+              if (candidateChecklistItemId !== targetChecklistItemId) {
+                continue;
+              }
             }
+            const receipt =
+              completionReceiptCacheByTaskId.get(candidate.id)?.receipt ??
+              teamReceipts.find((entry) => entry.taskId === candidate.id);
+            const resolved = yield* resolveProjectedSubagentRetryOutcome(candidate, receipt);
             const seq =
               dispatchedSequences?.runId === parentRunId
                 ? dispatchedSequences.sequences.get(candidate.id)
                 : undefined;
+            const diffFingerprint =
+              (dispatchedFingerprints?.runId === parentRunId
+                ? dispatchedFingerprints.fingerprints.get(candidate.id)
+                : undefined) ?? contextById.get(candidate.id)?.reviewDiffFingerprint;
             attempts.push({
-              kind: "projected",
               outcome: resolved.outcome,
               timestampMs: resolved.timestampMs,
               ...(seq === undefined ? {} : { sequence: seq }),
               projectionIndex: index,
               taskId: candidate.id,
               title: candidate.title,
+              ...(diffFingerprint === undefined ? {} : { diffFingerprint }),
               ...(resolved.failureDetail === undefined
                 ? {}
                 : { failureDetail: resolved.failureDetail }),
             });
           }
-          const preDispatch = preDispatchReviewFailuresByThread.get(parentThreadId);
-          if (preDispatch !== undefined && preDispatch.runId === parentRunId) {
-            for (const entry of preDispatch.failures) {
-              if (entry.timestampMs > latestObservedTimestampMs) {
-                latestObservedTimestampMs = entry.timestampMs;
-              }
-              attempts.push({
-                kind: "pre_dispatch",
-                outcome: "failed",
-                timestampMs: entry.timestampMs,
-                sequence: entry.sequence,
-                ...(entry.title === undefined ? {} : { title: entry.title }),
-                failureDetail: entry.detail,
-              });
-            }
-          }
-          const streak = evaluateReviewDelegationRetryStreak(attempts);
-          if (streak.consecutiveFailures >= MAX_CONSECUTIVE_FAILED_REVIEW_DELEGATIONS) {
+          const streak = evaluateReviewDelegationRetryStreak(attempts, {
+            currentDiffFingerprint,
+            checklistItemId: targetChecklistItemId,
+            stalledLimit: MAX_STALLED_REVIEW_ATTEMPTS,
+            maxPasses: MAX_ITEM_REVIEW_PASSES,
+          });
+          if (streak.trippedReason !== null) {
             return yield* failure(
               "invalid_request",
-              formatReviewDelegationRetryCapMessage(
-                streak,
-                MAX_CONSECUTIVE_FAILED_REVIEW_DELEGATIONS,
-              ),
+              formatReviewDelegationRetryCapMessage(streak, {
+                stalledLimit: MAX_STALLED_REVIEW_ATTEMPTS,
+                maxPasses: MAX_ITEM_REVIEW_PASSES,
+                checklistItemId: targetChecklistItemId,
+              }),
             );
           }
         }
-        const admitted = yield* runAdmission.pipe(
-          Effect.tapError((error) =>
-            Effect.gen(function* () {
-              if (
-                accepted ||
-                error._tag !== "OrchestratorMcpFailure" ||
-                error.code === "parent_not_active"
-              ) {
-                return;
-              }
-              const committed = yield* options.isAccepted().pipe(Effect.orElseSucceed(() => false));
-              if (!committed) {
-                yield* recordPreDispatchReviewFailure(
-                  parentThreadId,
-                  parentRunId,
-                  input.title,
-                  error.message,
-                  latestObservedTimestampMs,
-                );
-              }
-            }),
-          ),
-        );
+        const admitted = yield* runAdmission(precomputedFingerprint);
         if (!accepted) {
-          recordDispatchedReviewTask(parentThreadId, parentRunId, options.extractTaskId(admitted));
+          recordDispatchedReviewTask(
+            parentThreadId,
+            parentRunId,
+            options.extractTaskId(admitted),
+            precomputedFingerprint?.value,
+          );
         }
         return admitted;
       }),
@@ -3986,7 +4535,10 @@ const make = Effect.gen(function* () {
         ? input.priorSelection
         : undefined;
     const requestedModel = input.target?.model;
+    const antigravityTarget =
+      requestedModel === undefined ? undefined : antigravitySuffixedModel(provider, requestedModel);
     const rawModel =
+      antigravityTarget?.model ??
       requestedModel ??
       matchingPriorSelection?.model ??
       (instanceId === inheritedSelection.instanceId
@@ -3998,7 +4550,7 @@ const make = Effect.gen(function* () {
         `Provider ${instanceId} has no model available for inheritance.`,
       );
     }
-    if (requestedModel !== undefined) yield* requireAdvertisedModel(provider, requestedModel);
+    if (requestedModel !== undefined) yield* requireAdvertisedModel(provider, rawModel);
     const model =
       requestedModel !== undefined ? normalizeAcpRequestedModel(provider, rawModel) : rawModel;
     const advertised = advertisedModel(provider, model);
@@ -4051,7 +4603,8 @@ const make = Effect.gen(function* () {
     } else if (
       normalizedDefaultRoleOptions !== undefined ||
       normalizedPriorTaskOptions !== undefined ||
-      normalizedExplicitOptions !== undefined
+      normalizedExplicitOptions !== undefined ||
+      antigravityTarget !== undefined
     ) {
       const merged = new Map<string, ProviderOptionSelection>();
       for (const selection of normalizedDefaultRoleOptions ?? []) {
@@ -4059,6 +4612,9 @@ const make = Effect.gen(function* () {
       }
       for (const selection of normalizedPriorTaskOptions ?? []) {
         merged.set(selection.id, selection);
+      }
+      if (antigravityTarget !== undefined) {
+        merged.set(antigravityTarget.thinking.id, antigravityTarget.thinking);
       }
       for (const selection of normalizedExplicitOptions ?? []) {
         merged.set(selection.id, selection);
@@ -4388,12 +4944,29 @@ const make = Effect.gen(function* () {
       ),
     ];
     const taskContext = yield* loadDelegatedTaskContext(scope.thread.threadId, task.id);
+    const receipt = isTerminalTaskStatus(status)
+      ? yield* finalizeTerminalTaskReceipt({
+          parentThreadId: scope.thread.threadId,
+          task,
+          childThreadId: task.childThreadId,
+          childThread: childControls.thread,
+          status,
+          terminalRun,
+          childRun,
+          taskRunIds,
+          taskContext,
+        })
+      : undefined;
     if (
       isTerminalTaskStatus(status) &&
       (taskContext?.checklistItemId !== undefined || taskContext?.recordToScratchpad !== undefined)
     ) {
+      const readTaskReleaseKey = `${task.id}:${terminalRun?.id ?? childRun?.id ?? "none"}:${status}`;
+      const readTaskReceiptFinalized =
+        receipt === undefined ||
+        completionReceiptCacheByTaskId.get(task.id)?.key === readTaskReleaseKey;
       if (task.result !== null || task.status === status) {
-        yield* settleProjectedTask(task, childControls, derivedResult);
+        yield* settleProjectedTask(task, childControls, derivedResult, readTaskReceiptFinalized);
       } else {
         const store = yield* resolveTeamScopeOption(scope.thread.threadId);
         if (Option.isSome(store)) {
@@ -4408,6 +4981,7 @@ const make = Effect.gen(function* () {
               terminalRunId: task.cancelledRunId ?? resultRun?.id,
               terminalStatus: status,
               verbatimSummary: derivedResult,
+              receiptFinalized: readTaskReceiptFinalized,
             }),
           );
           yield* markOwnedChecklistItemFailedAfterSettle(
@@ -4420,19 +4994,6 @@ const make = Effect.gen(function* () {
         }
       }
     }
-    const receipt = isTerminalTaskStatus(status)
-      ? yield* finalizeTerminalTaskReceipt({
-          parentThreadId: scope.thread.threadId,
-          task,
-          childThreadId: task.childThreadId,
-          childThread: childControls.thread,
-          status,
-          terminalRun,
-          childRun,
-          taskRunIds,
-          taskContext,
-        })
-      : undefined;
     const nowMs = yield* Clock.currentTimeMillis;
     const telemetryRuns = delegatedTaskTelemetryRuns(childControls, task.id, followupRuns, [
       childRun,
@@ -6073,6 +6634,13 @@ const make = Effect.gen(function* () {
             yield* record("cancelled");
             return "cancelled" as const;
           }
+          // A steering restart replaced the run's root, so this request belonged to
+          // the superseded attempt: its card can never be answered into that attempt,
+          // and the call must stop blocking the agent's turn.
+          if (current.rootNodeId !== nodeId) {
+            yield* record("cancelled");
+            return "cancelled" as const;
+          }
           yield* Effect.sleep(Duration.millis(SECRET_REQUEST_POLL_INTERVAL_MS));
         }
       }).pipe(
@@ -6385,6 +6953,7 @@ const make = Effect.gen(function* () {
           readonly claimToken: string;
           readonly expectedPreviousClaimToken?: string | undefined;
           readonly allowFailedReassign?: boolean | undefined;
+          readonly isReviewAttachment?: boolean | undefined;
         },
       ) {
         if (options.checklistItemId === undefined || Option.isNone(store)) return;
@@ -6406,15 +6975,30 @@ const make = Effect.gen(function* () {
             `Checklist item ${options.checklistItemId} has its circuit breaker tripped. Escalate to Planner to revise text, acceptanceCriteria, verifyCmd, or files before retrying Coder.${summaryBlock}`,
           );
         }
+        if (options.allowFailedReassign === true && item.status === "failed") {
+          return;
+        }
+        if (options.isReviewAttachment === true) {
+          if (item.status === "blocked") {
+            return yield* failure(
+              "invalid_request",
+              `Checklist item ${options.checklistItemId} is blocked.`,
+            );
+          }
+          if (item.status === "failed") {
+            return yield* failure(
+              "invalid_request",
+              `Checklist item ${options.checklistItemId} is marked failed. Reassign it or resume the failed task via resumeFromTaskId.`,
+            );
+          }
+          return;
+        }
         if (item.status === "in_progress" && item.claim === options.claimToken) return;
         if (
           options.expectedPreviousClaimToken !== undefined &&
           item.status === "in_progress" &&
           item.claim === options.expectedPreviousClaimToken
         ) {
-          return;
-        }
-        if (options.allowFailedReassign === true && item.status === "failed") {
           return;
         }
         if (item.status !== "pending") {
@@ -6441,6 +7025,8 @@ const make = Effect.gen(function* () {
           readonly claimToken: string;
           readonly checklistItemId: string | undefined;
           readonly ownerRole: string | undefined;
+          readonly isReviewAttachment?: boolean | undefined;
+          readonly reviewDiffFingerprint?: string | undefined;
           readonly recordToScratchpad: OrchestratorMcpDelegateTaskInput["recordToScratchpad"];
           readonly handoffTaskIds: ReadonlyArray<NodeId> | undefined;
           readonly resumedFromTaskId?: NodeId | undefined;
@@ -6452,6 +7038,10 @@ const make = Effect.gen(function* () {
         },
       ) {
         if (Option.isNone(store)) return;
+        const isReviewAttach =
+          registration.isReviewAttachment === true ||
+          isReviewRoundRole(registration.ownerRole) ||
+          registration.ownerRole?.trim().toLowerCase() === "audit";
         const normalizedRoot =
           registration.root === undefined
             ? undefined
@@ -6462,7 +7052,7 @@ const make = Effect.gen(function* () {
           registration.resumedFromTaskId !== undefined ||
           (registration.handoffTaskIds !== undefined && registration.handoffTaskIds.length > 0);
         if (normalizedRoot === undefined && !hasLifecycle) return;
-        if (registration.checklistItemId !== undefined) {
+        if (registration.checklistItemId !== undefined && !isReviewAttach) {
           if (registration.allowFailedReassign === true) {
             const currentChecklist = yield* store.value.provide(
               readTeamChecklist(store.value.scope),
@@ -6518,7 +7108,7 @@ const make = Effect.gen(function* () {
               effectiveBaseSha = resolvedHead;
             }
           }
-          if (isFullHexSha(effectiveBaseSha)) {
+          if (!isReviewAttach && isFullHexSha(effectiveBaseSha)) {
             const pinnedChecklist = yield* store.value
               .provide(
                 mutateTeamChecklist(
@@ -6554,7 +7144,7 @@ const make = Effect.gen(function* () {
           taskId: registration.plannedTaskId,
           childThreadId: registration.plannedChildThreadId,
           commandId: registration.commandId,
-          claimToken: registration.claimToken,
+          ...(isReviewAttach ? {} : { claimToken: registration.claimToken }),
           registrationState: "intent",
           ...(registration.resumedFromTaskId === undefined
             ? {}
@@ -6562,6 +7152,9 @@ const make = Effect.gen(function* () {
           checklistItemId: registration.checklistItemId,
           ownerRole: registration.ownerRole,
           baseSha: effectiveBaseSha,
+          ...(registration.reviewDiffFingerprint === undefined
+            ? {}
+            : { reviewDiffFingerprint: registration.reviewDiffFingerprint }),
           recordToScratchpad: registration.recordToScratchpad,
           ...(registration.handoffTaskIds === undefined || registration.handoffTaskIds.length === 0
             ? {}
@@ -6593,7 +7186,7 @@ const make = Effect.gen(function* () {
                       }),
                     )
                     .pipe(Effect.ignore);
-                  if (registration.checklistItemId !== undefined) {
+                  if (!isReviewAttach && registration.checklistItemId !== undefined) {
                     yield* store.value
                       .provide(
                         releaseChecklistItemClaim(store.value.scope, {
@@ -6628,6 +7221,7 @@ const make = Effect.gen(function* () {
           readonly commandId: string;
           readonly claimToken: string;
           readonly checklistItemId: string | undefined;
+          readonly isReviewAttachment?: boolean | undefined;
           readonly resumedFromTaskId?: NodeId | undefined;
         },
       ) {
@@ -6648,7 +7242,7 @@ const make = Effect.gen(function* () {
                 }),
               )
               .pipe(Effect.ignore);
-            if (registration.checklistItemId !== undefined) {
+            if (!registration.isReviewAttachment && registration.checklistItemId !== undefined) {
               yield* store.value
                 .provide(
                   releaseChecklistItemClaim(store.value.scope, {
@@ -6684,6 +7278,8 @@ const make = Effect.gen(function* () {
           readonly claimToken: string;
           readonly checklistItemId: string | undefined;
           readonly ownerRole: string | undefined;
+          readonly isReviewAttachment?: boolean | undefined;
+          readonly reviewDiffFingerprint?: string | undefined;
           readonly recordToScratchpad: OrchestratorMcpDelegateTaskInput["recordToScratchpad"];
           readonly handoffTaskIds: ReadonlyArray<NodeId> | undefined;
           readonly resumedFromTaskId?: NodeId | undefined;
@@ -6707,13 +7303,17 @@ const make = Effect.gen(function* () {
           registration.recordToScratchpad !== undefined ||
           registration.resumedFromTaskId !== undefined ||
           (registration.handoffTaskIds !== undefined && registration.handoffTaskIds.length > 0);
+        const isReviewAttachInit =
+          registration.isReviewAttachment === true ||
+          isReviewRoundRole(registration.ownerRole) ||
+          registration.ownerRole?.trim().toLowerCase() === "audit";
         if (Option.isNone(store)) {
           if (normalizedRoot !== undefined || hasLifecycle) {
             delegatedTaskContextByTaskId.set(registration.taskId, {
               taskId: registration.taskId,
               childThreadId: registration.childThreadId,
               commandId: registration.commandId,
-              claimToken: registration.claimToken,
+              ...(isReviewAttachInit ? {} : { claimToken: registration.claimToken }),
               registrationState: "bound",
               ...(registration.resumedFromTaskId === undefined
                 ? {}
@@ -6725,6 +7325,9 @@ const make = Effect.gen(function* () {
                 ? {}
                 : { ownerRole: registration.ownerRole }),
               baseSha: registration.baseSha,
+              ...(registration.reviewDiffFingerprint === undefined
+                ? {}
+                : { reviewDiffFingerprint: registration.reviewDiffFingerprint }),
               ...(registration.handoffTaskIds === undefined ||
               registration.handoffTaskIds.length === 0
                 ? {}
@@ -6771,9 +7374,18 @@ const make = Effect.gen(function* () {
             registration.commandId,
           ),
         );
-        const effectiveClaimToken = existing?.claimToken ?? registration.claimToken;
+        const effectiveOwnerRole = existing?.ownerRole ?? registration.ownerRole;
+        const isReviewAttach =
+          isReviewAttachInit ||
+          isReviewRoundRole(effectiveOwnerRole) ||
+          effectiveOwnerRole?.trim().toLowerCase() === "audit";
+        const effectiveClaimToken = isReviewAttach
+          ? undefined
+          : (existing?.claimToken ?? registration.claimToken);
         const mergedChecklistItemId = existing?.checklistItemId ?? registration.checklistItemId;
         if (
+          !isReviewAttach &&
+          effectiveClaimToken !== undefined &&
           registration.accepted &&
           mergedChecklistItemId !== undefined &&
           existing?.checklistSettledKey === undefined
@@ -6799,6 +7411,8 @@ const make = Effect.gen(function* () {
         const mergedRoot = existing?.root ?? normalizedRoot;
         const mergedResumedFrom = existing?.resumedFromTaskId ?? registration.resumedFromTaskId;
         const mergedHandoffTaskIds = existing?.handoffTaskIds ?? registration.handoffTaskIds;
+        const mergedReviewDiffFingerprint =
+          existing?.reviewDiffFingerprint ?? registration.reviewDiffFingerprint;
         if (
           existing === undefined &&
           mergedRoot === undefined &&
@@ -6811,12 +7425,15 @@ const make = Effect.gen(function* () {
           taskId: registration.taskId,
           childThreadId: registration.childThreadId,
           commandId: registration.commandId,
-          claimToken: effectiveClaimToken,
+          ...(effectiveClaimToken === undefined ? {} : { claimToken: effectiveClaimToken }),
           registrationState: "bound",
           ...(mergedResumedFrom === undefined ? {} : { resumedFromTaskId: mergedResumedFrom }),
           checklistItemId: mergedChecklistItemId,
-          ownerRole: existing?.ownerRole ?? registration.ownerRole,
+          ownerRole: effectiveOwnerRole,
           baseSha: existing?.baseSha ?? registration.baseSha,
+          ...(mergedReviewDiffFingerprint === undefined
+            ? {}
+            : { reviewDiffFingerprint: mergedReviewDiffFingerprint }),
           recordToScratchpad: existing?.recordToScratchpad ?? registration.recordToScratchpad,
           ...(mergedHandoffTaskIds === undefined || mergedHandoffTaskIds.length === 0
             ? {}
@@ -6897,88 +7514,108 @@ const make = Effect.gen(function* () {
                   failure("orchestration_error", "Unable to read server settings."),
                 ),
               );
-        const dispatch = Effect.gen(function* () {
-          const acceptedRemote =
-            isRetryOfAcceptedRemote ||
-            (input.clientRequestId !== undefined &&
-              Option.isSome(store) &&
-              (yield* threadManagement.hasReceipt(remoteCommandId)));
-          if (!acceptedRemote) {
-            yield* validateChecklistItem(store, {
-              checklistItemId: requestedChecklistItemId,
-              claimToken: remoteCommandId,
-            });
-            yield* preparePreDispatchTeamRegistration(store, {
-              plannedTaskId: plannedRemoteTaskId,
-              plannedChildThreadId: null,
+        const remoteIsReviewAttachment =
+          isReviewRoundRole(input.role, input.task, input.title) ||
+          requestedOwnerRole?.trim().toLowerCase() === "audit";
+        const remoteAdmission = (
+          precomputedRemoteFingerprint:
+            | { readonly computed: true; readonly value: string | undefined }
+            | undefined,
+        ) => {
+          const remoteReviewDiffFingerprint = precomputedRemoteFingerprint?.value;
+          const dispatch = Effect.gen(function* () {
+            const acceptedRemote =
+              isRetryOfAcceptedRemote ||
+              (input.clientRequestId !== undefined &&
+                Option.isSome(store) &&
+                (yield* threadManagement.hasReceipt(remoteCommandId)));
+            if (!acceptedRemote) {
+              yield* validateChecklistItem(store, {
+                checklistItemId: requestedChecklistItemId,
+                claimToken: remoteCommandId,
+                isReviewAttachment: remoteIsReviewAttachment,
+              });
+              yield* preparePreDispatchTeamRegistration(store, {
+                plannedTaskId: plannedRemoteTaskId,
+                plannedChildThreadId: null,
+                commandId: remoteCommandId,
+                claimToken: remoteCommandId,
+                checklistItemId: requestedChecklistItemId,
+                ownerRole: requestedOwnerRole,
+                isReviewAttachment: remoteIsReviewAttachment,
+                ...(remoteReviewDiffFingerprint === undefined
+                  ? {}
+                  : { reviewDiffFingerprint: remoteReviewDiffFingerprint }),
+                recordToScratchpad: input.recordToScratchpad,
+                handoffTaskIds: requestedHandoffTaskIds,
+                baseSha: null,
+              });
+            }
+            const { taskId } = yield* remoteDelegation
+              .delegate(scope, {
+                ...input,
+                ...(remoteTokenBudget === undefined ? {} : { tokenBudget: remoteTokenBudget }),
+                ...(remoteNeedsTeamLifecycle && input.clientRequestId === undefined
+                  ? { clientRequestId: remoteKey }
+                  : {}),
+                task:
+                  handoffContext === undefined
+                    ? input.task
+                    : `${formatHandoffContext(handoffContext)}\n\n${input.task}`,
+                target,
+              })
+              .pipe(
+                Effect.tapError(() =>
+                  Effect.gen(function* () {
+                    if (acceptedRemote || Option.isNone(store)) return;
+                    const committed = yield* threadManagement
+                      .hasReceipt(remoteCommandId)
+                      .pipe(Effect.orElseSucceed(() => false));
+                    if (!committed) {
+                      yield* rollbackUncommittedTeamRegistration(store, {
+                        plannedTaskId: plannedRemoteTaskId,
+                        commandId: remoteCommandId,
+                        claimToken: remoteCommandId,
+                        checklistItemId: requestedChecklistItemId,
+                        isReviewAttachment: remoteIsReviewAttachment,
+                      });
+                    }
+                  }),
+                ),
+              );
+            yield* finalizePostDispatchTeamRegistration(store, {
+              accepted: acceptedRemote,
+              taskId,
+              childThreadId: null,
               commandId: remoteCommandId,
               claimToken: remoteCommandId,
               checklistItemId: requestedChecklistItemId,
               ownerRole: requestedOwnerRole,
+              isReviewAttachment: remoteIsReviewAttachment,
+              ...(remoteReviewDiffFingerprint === undefined
+                ? {}
+                : { reviewDiffFingerprint: remoteReviewDiffFingerprint }),
               recordToScratchpad: input.recordToScratchpad,
               handoffTaskIds: requestedHandoffTaskIds,
               baseSha: null,
             });
-          }
-          const { taskId } = yield* remoteDelegation
-            .delegate(scope, {
-              ...input,
-              ...(remoteTokenBudget === undefined ? {} : { tokenBudget: remoteTokenBudget }),
-              ...(remoteNeedsTeamLifecycle && input.clientRequestId === undefined
-                ? { clientRequestId: remoteKey }
-                : {}),
-              task:
+            if (!acceptedRemote) {
+              const remotePromptText =
                 handoffContext === undefined
                   ? input.task
-                  : `${formatHandoffContext(handoffContext)}\n\n${input.task}`,
-              target,
-            })
-            .pipe(
-              Effect.tapError(() =>
-                Effect.gen(function* () {
-                  if (acceptedRemote || Option.isNone(store)) return;
-                  const committed = yield* threadManagement
-                    .hasReceipt(remoteCommandId)
-                    .pipe(Effect.orElseSucceed(() => false));
-                  if (!committed) {
-                    yield* rollbackUncommittedTeamRegistration(store, {
-                      plannedTaskId: plannedRemoteTaskId,
-                      commandId: remoteCommandId,
-                      claimToken: remoteCommandId,
-                      checklistItemId: requestedChecklistItemId,
-                    });
-                  }
-                }),
-              ),
-            );
-          yield* finalizePostDispatchTeamRegistration(store, {
-            accepted: acceptedRemote,
-            taskId,
-            childThreadId: null,
-            commandId: remoteCommandId,
-            claimToken: remoteCommandId,
-            checklistItemId: requestedChecklistItemId,
-            ownerRole: requestedOwnerRole,
-            recordToScratchpad: input.recordToScratchpad,
-            handoffTaskIds: requestedHandoffTaskIds,
-            baseSha: null,
+                  : `${formatHandoffContext(handoffContext)}\n\n${input.task}`;
+              yield* recordMcpToolTelemetry(scope.thread.threadId, "delegate_task");
+              yield* recordDelegationCommTelemetry(
+                scope.thread.threadId,
+                Buffer.byteLength(remotePromptText, "utf8"),
+              );
+            }
+            return taskId;
           });
-          if (!acceptedRemote) {
-            const remotePromptText =
-              handoffContext === undefined
-                ? input.task
-                : `${formatHandoffContext(handoffContext)}\n\n${input.task}`;
-            yield* recordMcpToolTelemetry(scope.thread.threadId, "delegate_task");
-            yield* recordDelegationCommTelemetry(
-              scope.thread.threadId,
-              Buffer.byteLength(remotePromptText, "utf8"),
-            );
-          }
-          return taskId;
-        });
-        const remoteAdmission = Option.isSome(store)
-          ? withTeamDelegatedTaskRegistration(store.value.scope, dispatch)
-          : dispatch;
+          return Option.isSome(store)
+            ? withTeamDelegatedTaskRegistration(store.value.scope, dispatch)
+            : dispatch;
+        };
         const taskId =
           activeOwnedParentRun !== undefined && mayBeReviewDelegation
             ? yield* withReviewRetryAdmissionGuard(
@@ -6991,10 +7628,16 @@ const make = Effect.gen(function* () {
                       ? Effect.succeed(false)
                       : threadManagement.hasReceipt(remoteCommandId),
                   extractTaskId: (id) => id,
+                  resolveFingerprintContext: () =>
+                    Effect.succeed({
+                      cwd: undefined,
+                      baseSha: null,
+                      checklistItemId: requestedChecklistItemId,
+                    }),
                 },
                 remoteAdmission,
               )
-            : yield* remoteAdmission;
+            : yield* remoteAdmission(undefined);
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
           : readTask(scope, taskId, false, true);
@@ -7005,530 +7648,625 @@ const make = Effect.gen(function* () {
         requestKey: key,
         operation: "delegate-task",
       });
-      const admitLocalDelegation = Effect.gen(function* () {
-        const validatedTokenBudgetOverride = yield* validateAndNormalizeTokenBudget(
-          input.tokenBudget,
-        );
-        const leafInspectorRefusal = leafInspectorDelegationRefused(input);
-        if (leafInspectorRefusal !== undefined) {
-          return yield* failure("invalid_request", leafInspectorRefusal);
-        }
-        if (
-          input.target?.projectId !== undefined &&
-          input.target.projectId !== parent.thread.projectId
+      const admitLocalDelegation = Effect.fn("OrchestratorMcpService.admitLocalDelegation")(
+        function* (
+          precomputedReviewDiffFingerprint:
+            | { readonly computed: true; readonly value: string | undefined }
+            | undefined,
         ) {
-          return yield* failure(
-            "invalid_request",
-            "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
+          const validatedTokenBudgetOverride = yield* validateAndNormalizeTokenBudget(
+            input.tokenBudget,
           );
-        }
-        const providers = yield* loadProviders;
-        const specialistRole = resolveSpecialistRoleId(input.role, input.task, input.title);
-        const reviewerModes =
-          input.role === "review" ||
-          specialistRole === "reviewer" ||
-          specialistRole === "security-reviewer"
-            ? reviewerDelegationModes(input)
-            : undefined;
-        const readOnlySpecialistModes =
-          reviewerModes === undefined &&
-          (specialistRole === "architect" || specialistRole === "researcher")
-            ? readOnlySpecialistDelegationModes(input)
-            : undefined;
-        const readOnlyClampedModes = reviewerModes ?? readOnlySpecialistModes;
-        let delegateInput =
-          input.role === "planner"
-            ? { ...input, ...plannerDelegationModes(input) }
-            : readOnlyClampedModes !== undefined
-              ? {
-                  ...input,
-                  runtimeMode: readOnlyClampedModes.runtimeMode,
-                  interactionMode: readOnlyClampedModes.interactionMode,
-                }
-              : input;
-        let defaultRoleSelection: ModelSelection | undefined;
-        let loadedSettings: ServerSettingsData | undefined;
-        let effectiveRoles: ReadonlyArray<AgentRole> | undefined;
-        const ensureEffectiveRoles = Effect.gen(function* () {
-          if (loadedSettings === undefined) {
-            loadedSettings = yield* serverSettings.getSettings.pipe(
-              Effect.mapError(() =>
-                failure("orchestration_error", "Unable to read server settings."),
-              ),
-            );
+          const leafInspectorRefusal = leafInspectorDelegationRefused(input);
+          if (leafInspectorRefusal !== undefined) {
+            return yield* failure("invalid_request", leafInspectorRefusal);
           }
-          if (effectiveRoles === undefined) {
-            const resolvedProjectSettings = resolveProjectSettings(
-              loadedSettings,
-              parent.thread.projectId,
-            ).settings;
-            effectiveRoles = normalizeAgentRoles(
-              parent.thread.agentRoles ?? resolvedProjectSettings.agentRoles ?? DEFAULT_AGENT_ROLES,
-            );
-          }
-          return { settings: loadedSettings, roles: effectiveRoles } as const;
-        });
-        if (
-          (input.role !== undefined && input.role !== "general") ||
-          specialistRole !== undefined
-        ) {
-          const { settings, roles } = yield* ensureEffectiveRoles;
-          const resolvedProjectSettings = resolveProjectSettings(
-            settings,
-            parent.thread.projectId,
-          ).settings;
-          const assignments =
-            parent.thread.agentRoleAssignments ?? resolvedProjectSettings.agentRoleAssignments;
-          const roleAliases = { implementation: "coder", design: "designer", review: "reviewer" };
-          const role = input.role;
-          const alias =
-            role === "implementation" || role === "design" || role === "review"
-              ? roleAliases[role]
-              : role;
-          const roleDefinition =
-            findDelegatedRole(roles, role) ?? findDelegatedRole(roles, specialistRole);
-          const assignedSelection =
-            (specialistRole !== undefined ? assignments?.[specialistRole] : undefined) ??
-            (role !== undefined ? assignments?.[role] : undefined) ??
-            (alias !== undefined ? assignments?.[alias] : undefined);
-          const routineSelection = roleDefinition?.routineModelSelection ?? undefined;
-          const fallbackSelection = roleDefinition?.fallbackModelSelection ?? undefined;
-          const requestedTier: OrchestratorMcpTaskTier | undefined = input.tier;
-          const tierSelection =
-            requestedTier === "routine"
-              ? (routineSelection ?? assignedSelection)
-              : assignedSelection;
-          const canonicalModelSlug = (
-            provider: ServerProvider | undefined,
-            modelSlug: string,
-          ): string =>
-            provider === undefined
-              ? modelSlug
-              : (advertisedModel(provider, modelSlug)?.slug ?? modelSlug);
-          const matchesSelection = (
-            candidate: ModelSelection | undefined,
-          ): candidate is ModelSelection => {
-            if (candidate === undefined) return false;
-            const candidateProvider = providers.find(
-              (provider) => provider.instanceId === candidate.instanceId,
-            );
-            return (
-              (input.target?.providerInstanceId === undefined ||
-                input.target.providerInstanceId === candidate.instanceId) &&
-              (input.target?.driverKind === undefined ||
-                input.target.driverKind === candidateProvider?.driver) &&
-              (input.target?.model === undefined ||
-                input.target.model === candidate.model ||
-                canonicalModelSlug(candidateProvider, input.target.model) ===
-                  canonicalModelSlug(candidateProvider, candidate.model) ||
-                (candidateProvider !== undefined &&
-                  isAcpNativeDefaultSentinel(candidateProvider, input.target.model)))
-            );
-          };
           if (
-            role === "inspector" &&
-            assignedSelection === undefined &&
-            routineSelection === undefined
+            input.target?.projectId !== undefined &&
+            input.target.projectId !== parent.thread.projectId
           ) {
             return yield* failure(
               "invalid_request",
-              "No Inspector teammate is configured. Assign Inspector in agent team settings or pass target with the Inspector provider and model.",
+              "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
             );
           }
-          const hasTargetSelector =
-            input.target?.providerInstanceId !== undefined ||
-            input.target?.driverKind !== undefined ||
-            input.target?.model !== undefined;
-          const roleCandidateSelections =
-            hasTargetSelector || role === "inspector"
-              ? [tierSelection, assignedSelection, routineSelection, fallbackSelection]
-              : [tierSelection];
-          const selectedRoleTarget = roleCandidateSelections.find(matchesSelection);
-          if (role === "inspector" && selectedRoleTarget === undefined) {
-            return yield* failure(
-              "invalid_request",
-              'role "inspector" must target the configured Inspector teammate. Omit target or pass its providerInstanceId and model.',
-            );
-          }
-          if (selectedRoleTarget !== undefined) {
-            defaultRoleSelection = selectedRoleTarget;
-            const selectedRoleProvider = providers.find(
-              (provider) => provider.instanceId === selectedRoleTarget.instanceId,
-            );
-            const resolvedRoleModel =
-              input.target?.model === undefined
-                ? resolveAcpPresetModel(selectedRoleProvider, selectedRoleTarget.model)
-                : selectedRoleProvider !== undefined &&
-                    isAcpNativeDefaultSentinel(selectedRoleProvider, input.target.model)
-                  ? normalizeAcpRequestedModel(selectedRoleProvider, input.target.model)
-                  : selectedRoleTarget.model;
-            delegateInput = {
-              ...delegateInput,
-              ...(role === "inspector" ? leafInspectorDelegationModes() : {}),
-              target: {
-                ...input.target,
-                providerInstanceId: selectedRoleTarget.instanceId,
-                model: resolvedRoleModel,
-              },
-            };
-          }
-        }
-        const parentRun = parent.runs
-          .filter(ThreadManagementService.isActiveRun)
-          .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-        if (
-          parentRun === undefined ||
-          parentRun.rootNodeId === null ||
-          parentRun.providerInstanceId !== scope.thread.providerInstanceId
-        ) {
-          return yield* failure(
-            "parent_not_active",
-            "Delegated tasks require an active run owned by this MCP provider session.",
-          );
-        }
-        const parentNodeId = parentRun.rootNodeId;
-        const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
-        const store = yield* resolveTeamScopeOption(scope.thread.threadId);
-        const independentReviewer = isIndependentReviewerRole(
-          delegateInput.role,
-          delegateInput.task,
-          delegateInput.title,
-        );
-        const handoffContext = isRetryOfAcceptedDelegation
-          ? undefined
-          : yield* loadHandoffContext(scope, delegateInput.handoffTaskIds, {
-              independentReviewer,
-              parentThread: parent.thread,
-            });
-        const dispatchDelegatedTask = Effect.gen(function* () {
-          const plannedTaskId = IdAllocator.derive.delegatedTaskNode({ commandId });
-          const plannedChildThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
-          const accepted =
-            isRetryOfAcceptedDelegation || (yield* threadManagement.hasReceipt(commandId));
-          const existingContext =
-            accepted && Option.isSome(store)
-              ? yield* store.value.provide(
-                  readTeamDelegatedTaskContext(store.value.scope, plannedTaskId, commandId),
-                )
+          const providers = yield* loadProviders;
+          const specialistRole = resolveSpecialistRoleId(input.role, input.task, input.title);
+          const reviewerModes =
+            input.role === "review" ||
+            specialistRole === "reviewer" ||
+            specialistRole === "security-reviewer"
+              ? reviewerDelegationModes(input)
               : undefined;
-          const resumeSource =
-            resumeFromTaskId === undefined || accepted
-              ? undefined
-              : yield* resolveResumableSourceTask(
-                  scope,
-                  parent.thread,
-                  callerRole,
-                  resumeFromTaskId,
-                  store,
-                );
-          if (
-            resumeSource !== undefined &&
-            requestedChecklistItemId !== undefined &&
-            resumeSource.priorContext?.checklistItemId !== undefined &&
-            requestedChecklistItemId !== resumeSource.priorContext.checklistItemId
-          ) {
-            return yield* failure(
-              "invalid_request",
-              `Cannot change checklistItemId when resuming task ${resumeSource.sourceTask.id} (expected ${resumeSource.priorContext.checklistItemId}).`,
-            );
-          }
-          const effectiveChecklistItemId =
-            requestedChecklistItemId ??
-            existingContext?.checklistItemId ??
-            resumeSource?.priorContext?.checklistItemId;
-          const effectiveRecordToScratchpad =
-            input.recordToScratchpad ??
-            existingContext?.recordToScratchpad ??
-            resumeSource?.priorContext?.recordToScratchpad;
-          const effectiveOwnerRole =
-            requestedOwnerRole ??
-            existingContext?.ownerRole ??
-            resumeSource?.priorContext?.ownerRole;
-          const mergedHandoffIds = [
-            ...new Set([
-              ...(existingContext?.handoffTaskIds ?? []),
-              ...(resumeSource?.priorContext?.handoffTaskIds ?? []),
-              ...(requestedHandoffTaskIds ?? []),
-            ]),
-          ];
-          const effectiveHandoffTaskIds =
-            mergedHandoffIds.length === 0 ? undefined : (mergedHandoffIds as ReadonlyArray<NodeId>);
-          const needsTeamLifecycle =
-            effectiveChecklistItemId !== undefined || effectiveRecordToScratchpad !== undefined;
-          if (needsTeamLifecycle && Option.isNone(store)) {
-            return yield* failure(
-              "invalid_request",
-              "checklistItemId and recordToScratchpad require a configured team scratchpad store.",
-            );
-          }
-          if (resumeSource !== undefined && !accepted) {
-            const inMemoryDuplicate = resumedBySourceTaskId.get(resumeSource.sourceTask.id);
-            if (inMemoryDuplicate !== undefined && inMemoryDuplicate.commandId !== commandId) {
-              return yield* failure(
-                "invalid_request",
-                `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${inMemoryDuplicate.taskId}.`,
-              );
-            }
-            const projectedDuplicate = resumeSource.parentSubagents.find(
-              (candidate) =>
-                candidate.resumedFromTaskId === resumeSource.sourceTask.id &&
-                candidate.id !== plannedTaskId,
-            );
-            if (projectedDuplicate !== undefined) {
-              return yield* failure(
-                "invalid_request",
-                `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${projectedDuplicate.id}.`,
-              );
-            }
-            if (Option.isSome(store)) {
-              const persistedDuplicate = yield* store.value.provide(
-                findTeamDelegatedTaskContextByResumedFrom(
-                  store.value.scope,
-                  resumeSource.sourceTask.id,
-                  { taskId: plannedTaskId, commandId },
+          const readOnlySpecialistModes =
+            reviewerModes === undefined &&
+            (specialistRole === "architect" || specialistRole === "researcher")
+              ? readOnlySpecialistDelegationModes(input)
+              : undefined;
+          const readOnlyClampedModes = reviewerModes ?? readOnlySpecialistModes;
+          let delegateInput =
+            input.role === "planner"
+              ? { ...input, ...plannerDelegationModes(input) }
+              : readOnlyClampedModes !== undefined
+                ? {
+                    ...input,
+                    runtimeMode: readOnlyClampedModes.runtimeMode,
+                    interactionMode: readOnlyClampedModes.interactionMode,
+                  }
+                : input;
+          let defaultRoleSelection: ModelSelection | undefined;
+          let loadedSettings: ServerSettingsData | undefined;
+          let effectiveRoles: ReadonlyArray<AgentRole> | undefined;
+          const ensureEffectiveRoles = Effect.gen(function* () {
+            if (loadedSettings === undefined) {
+              loadedSettings = yield* serverSettings.getSettings.pipe(
+                Effect.mapError(() =>
+                  failure("orchestration_error", "Unable to read server settings."),
                 ),
               );
-              if (persistedDuplicate !== undefined) {
-                return yield* failure(
-                  "invalid_request",
-                  `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${persistedDuplicate.taskId}.`,
-                );
-              }
             }
-          }
-          const priorClaimToken = resumeSource?.priorContext?.claimToken;
-          const priorChildThreadId = resumeSource?.sourceChildThreadId ?? null;
-          let effectiveUsageSaver: UsageSaverSettings | undefined;
-          let validatedContextWindowTokens: number | null | undefined;
-          if (!accepted) {
-            const { settings } = yield* ensureEffectiveRoles;
+            if (effectiveRoles === undefined) {
+              const resolvedProjectSettings = resolveProjectSettings(
+                loadedSettings,
+                parent.thread.projectId,
+              ).settings;
+              effectiveRoles = normalizeAgentRoles(
+                parent.thread.agentRoles ??
+                  resolvedProjectSettings.agentRoles ??
+                  DEFAULT_AGENT_ROLES,
+              );
+            }
+            return { settings: loadedSettings, roles: effectiveRoles } as const;
+          });
+          if (
+            (input.role !== undefined && input.role !== "general") ||
+            specialistRole !== undefined
+          ) {
+            const { settings, roles } = yield* ensureEffectiveRoles;
             const resolvedProjectSettings = resolveProjectSettings(
               settings,
               parent.thread.projectId,
             ).settings;
-            const orchestrationPolicy =
-              settings.adaptiveExecution?.orchestrationPolicy ??
-              DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY;
-            effectiveUsageSaver =
-              resolvedProjectSettings.usageSaver ??
-              settings.usageSaver ??
-              settings.adaptiveExecution?.usageSaver ??
-              DEFAULT_USAGE_SAVER_SETTINGS;
-            const usageSaverProfile = resolveUsageSaverProfile(effectiveUsageSaver);
-            const effectiveMaxParallelAgents = Math.max(
-              1,
-              Math.min(
-                orchestrationPolicy.maxParallelAgents,
-                usageSaverProfile.maxParallelAgentsCap,
-              ),
-            );
-            const { subagents: parentSubagents } = yield* loadThreadRecords(scope.thread.threadId, [
-              "subagents",
-            ]);
-            const peerAppOwnedSubagents = parentSubagents.filter(
-              (candidate) =>
-                candidate.origin === "app_owned" &&
-                candidate.id !== plannedTaskId &&
-                candidate.id !== resumeSource?.sourceTask.id,
-            );
-            const activePeerSubagents = peerAppOwnedSubagents.filter((candidate) =>
-              isOrchestrationV2WorkActive(candidate.status),
-            );
-            const readDelegatedTaskContextUnlocked = Effect.fn(
-              "OrchestratorMcpService.readDelegatedTaskContextUnlocked",
-            )(function* (candidateTaskId: NodeId) {
-              const cached = delegatedTaskContextByTaskId.get(candidateTaskId);
-              if (cached !== undefined) return cached;
-              if (Option.isNone(store)) return undefined;
-              const persisted = yield* store.value
-                .provide(readTeamDelegatedTaskContext(store.value.scope, candidateTaskId))
-                .pipe(Effect.catchCause(() => Effect.undefined));
-              if (persisted !== undefined) {
-                delegatedTaskContextByTaskId.set(candidateTaskId, persisted);
-              }
-              return persisted;
-            });
-            if (effectiveChecklistItemId !== undefined) {
-              const checklistSnapshot = Option.isSome(store)
-                ? yield* store.value
-                    .provide(readTeamChecklist(store.value.scope))
-                    .pipe(Effect.catchCause(() => Effect.undefined))
-                : undefined;
-              const currentChecklistItem = checklistSnapshot?.items.find(
-                (candidate) => candidate.id === effectiveChecklistItemId,
+            const assignments =
+              parent.thread.agentRoleAssignments ?? resolvedProjectSettings.agentRoleAssignments;
+            const roleAliases = { implementation: "coder", design: "designer", review: "reviewer" };
+            const role = input.role;
+            const alias =
+              role === "implementation" || role === "design" || role === "review"
+                ? roleAliases[role]
+                : role;
+            const roleDefinition =
+              findDelegatedRole(roles, role) ?? findDelegatedRole(roles, specialistRole);
+            const assignedSelection =
+              (specialistRole !== undefined ? assignments?.[specialistRole] : undefined) ??
+              (role !== undefined ? assignments?.[role] : undefined) ??
+              (alias !== undefined ? assignments?.[alias] : undefined);
+            const routineSelection = roleDefinition?.routineModelSelection ?? undefined;
+            const fallbackSelection = roleDefinition?.fallbackModelSelection ?? undefined;
+            const requestedTier: OrchestratorMcpTaskTier | undefined = input.tier;
+            const tierSelection =
+              requestedTier === "routine"
+                ? (routineSelection ?? assignedSelection)
+                : assignedSelection;
+            const canonicalModelSlug = (
+              provider: ServerProvider | undefined,
+              modelSlug: string,
+            ): string =>
+              provider === undefined
+                ? modelSlug
+                : (advertisedModel(provider, modelSlug)?.slug ?? modelSlug);
+            const matchesSelection = (
+              candidate: ModelSelection | undefined,
+            ): candidate is ModelSelection => {
+              if (candidate === undefined) return false;
+              const candidateProvider = providers.find(
+                (provider) => provider.instanceId === candidate.instanceId,
               );
-              const itemClaimedOrUnknown =
-                currentChecklistItem === undefined || currentChecklistItem.status === "in_progress";
-              if (itemClaimedOrUnknown) {
-                for (const activeCandidate of activePeerSubagents) {
-                  const activeContext = yield* readDelegatedTaskContextUnlocked(activeCandidate.id);
-                  if (activeContext?.checklistItemId === effectiveChecklistItemId) {
-                    return yield* failure(
-                      "invalid_request",
-                      `Checklist item ${effectiveChecklistItemId} is already assigned to active task ${activeCandidate.id}. Wait for it to finish or cancel it before reassigning.`,
+              return (
+                (input.target?.providerInstanceId === undefined ||
+                  input.target.providerInstanceId === candidate.instanceId) &&
+                (input.target?.driverKind === undefined ||
+                  input.target.driverKind === candidateProvider?.driver) &&
+                (input.target?.model === undefined ||
+                  input.target.model === candidate.model ||
+                  canonicalModelSlug(candidateProvider, input.target.model) ===
+                    canonicalModelSlug(candidateProvider, candidate.model) ||
+                  (candidateProvider !== undefined &&
+                    isAcpNativeDefaultSentinel(candidateProvider, input.target.model)))
+              );
+            };
+            if (
+              role === "inspector" &&
+              assignedSelection === undefined &&
+              routineSelection === undefined
+            ) {
+              return yield* failure(
+                "invalid_request",
+                "No Inspector teammate is configured. Assign Inspector in agent team settings or pass target with the Inspector provider and model.",
+              );
+            }
+            const hasTargetSelector =
+              input.target?.providerInstanceId !== undefined ||
+              input.target?.driverKind !== undefined ||
+              input.target?.model !== undefined;
+            const roleCandidateSelections =
+              hasTargetSelector || role === "inspector"
+                ? [tierSelection, assignedSelection, routineSelection, fallbackSelection]
+                : [tierSelection];
+            const selectedRoleTarget = roleCandidateSelections.find(matchesSelection);
+            if (role === "inspector" && selectedRoleTarget === undefined) {
+              return yield* failure(
+                "invalid_request",
+                'role "inspector" must target the configured Inspector teammate. Omit target or pass its providerInstanceId and model.',
+              );
+            }
+            if (selectedRoleTarget !== undefined) {
+              defaultRoleSelection = selectedRoleTarget;
+              const selectedRoleProvider = providers.find(
+                (provider) => provider.instanceId === selectedRoleTarget.instanceId,
+              );
+              const resolvedRoleModel =
+                input.target?.model === undefined
+                  ? resolveAcpPresetModel(selectedRoleProvider, selectedRoleTarget.model)
+                  : selectedRoleProvider !== undefined &&
+                      isAcpNativeDefaultSentinel(selectedRoleProvider, input.target.model)
+                    ? normalizeAcpRequestedModel(selectedRoleProvider, input.target.model)
+                    : selectedRoleTarget.model;
+              delegateInput = {
+                ...delegateInput,
+                ...(role === "inspector" ? leafInspectorDelegationModes() : {}),
+                target: {
+                  ...input.target,
+                  providerInstanceId: selectedRoleTarget.instanceId,
+                  model: resolvedRoleModel,
+                },
+              };
+            }
+          }
+          const parentRun = parent.runs
+            .filter(ThreadManagementService.isActiveRun)
+            .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+          if (
+            parentRun === undefined ||
+            parentRun.rootNodeId === null ||
+            parentRun.providerInstanceId !== scope.thread.providerInstanceId
+          ) {
+            return yield* failure(
+              "parent_not_active",
+              "Delegated tasks require an active run owned by this MCP provider session.",
+            );
+          }
+          const parentNodeId = parentRun.rootNodeId;
+          const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+          const store = yield* resolveTeamScopeOption(scope.thread.threadId);
+          const independentReviewer = isIndependentReviewerRole(
+            delegateInput.role,
+            delegateInput.task,
+            delegateInput.title,
+          );
+          const handoffContext = isRetryOfAcceptedDelegation
+            ? undefined
+            : yield* loadHandoffContext(scope, delegateInput.handoffTaskIds, {
+                independentReviewer,
+                parentThread: parent.thread,
+              });
+          const dispatchDelegatedTask = Effect.gen(function* () {
+            const plannedTaskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+            const plannedChildThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
+            const accepted =
+              isRetryOfAcceptedDelegation || (yield* threadManagement.hasReceipt(commandId));
+            const existingContext =
+              accepted && Option.isSome(store)
+                ? yield* store.value.provide(
+                    readTeamDelegatedTaskContext(store.value.scope, plannedTaskId, commandId),
+                  )
+                : undefined;
+            const resumeSource =
+              resumeFromTaskId === undefined || accepted
+                ? undefined
+                : yield* resolveResumableSourceTask(
+                    scope,
+                    parent.thread,
+                    callerRole,
+                    resumeFromTaskId,
+                    store,
+                  );
+            if (
+              resumeSource !== undefined &&
+              requestedChecklistItemId !== undefined &&
+              resumeSource.priorContext?.checklistItemId !== undefined &&
+              requestedChecklistItemId !== resumeSource.priorContext.checklistItemId
+            ) {
+              return yield* failure(
+                "invalid_request",
+                `Cannot change checklistItemId when resuming task ${resumeSource.sourceTask.id} (expected ${resumeSource.priorContext.checklistItemId}).`,
+              );
+            }
+            const effectiveChecklistItemId =
+              requestedChecklistItemId ??
+              existingContext?.checklistItemId ??
+              resumeSource?.priorContext?.checklistItemId;
+            const effectiveRecordToScratchpad =
+              input.recordToScratchpad ??
+              existingContext?.recordToScratchpad ??
+              resumeSource?.priorContext?.recordToScratchpad;
+            const effectiveOwnerRole =
+              requestedOwnerRole ??
+              existingContext?.ownerRole ??
+              resumeSource?.priorContext?.ownerRole;
+            const isReviewAttachment =
+              isReviewRoundRole(delegateInput.role, delegateInput.task, delegateInput.title) ||
+              isReviewRoundRole(effectiveOwnerRole) ||
+              effectiveOwnerRole?.trim().toLowerCase() === "audit";
+            const mergedHandoffIds = [
+              ...new Set([
+                ...(existingContext?.handoffTaskIds ?? []),
+                ...(resumeSource?.priorContext?.handoffTaskIds ?? []),
+                ...(requestedHandoffTaskIds ?? []),
+              ]),
+            ];
+            const effectiveHandoffTaskIds =
+              mergedHandoffIds.length === 0
+                ? undefined
+                : (mergedHandoffIds as ReadonlyArray<NodeId>);
+            const needsTeamLifecycle =
+              effectiveChecklistItemId !== undefined || effectiveRecordToScratchpad !== undefined;
+            if (needsTeamLifecycle && Option.isNone(store)) {
+              return yield* failure(
+                "invalid_request",
+                "checklistItemId and recordToScratchpad require a configured team scratchpad store.",
+              );
+            }
+            if (resumeSource !== undefined && !accepted) {
+              const inMemoryDuplicate = resumedBySourceTaskId.get(resumeSource.sourceTask.id);
+              if (inMemoryDuplicate !== undefined && inMemoryDuplicate.commandId !== commandId) {
+                return yield* failure(
+                  "invalid_request",
+                  `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${inMemoryDuplicate.taskId}.`,
+                );
+              }
+              const projectedDuplicate = resumeSource.parentSubagents.find(
+                (candidate) =>
+                  candidate.resumedFromTaskId === resumeSource.sourceTask.id &&
+                  candidate.id !== plannedTaskId,
+              );
+              if (projectedDuplicate !== undefined) {
+                return yield* failure(
+                  "invalid_request",
+                  `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${projectedDuplicate.id}.`,
+                );
+              }
+              if (Option.isSome(store)) {
+                const persistedDuplicate = yield* store.value.provide(
+                  findTeamDelegatedTaskContextByResumedFrom(
+                    store.value.scope,
+                    resumeSource.sourceTask.id,
+                    { taskId: plannedTaskId, commandId },
+                  ),
+                );
+                if (persistedDuplicate !== undefined) {
+                  return yield* failure(
+                    "invalid_request",
+                    `Delegated task ${resumeSource.sourceTask.id} has already been resumed by task ${persistedDuplicate.taskId}.`,
+                  );
+                }
+              }
+            }
+            const priorClaimToken = resumeSource?.priorContext?.claimToken;
+            const priorChildThreadId = resumeSource?.sourceChildThreadId ?? null;
+            let effectiveUsageSaver: UsageSaverSettings | undefined;
+            let validatedContextWindowTokens: number | null | undefined;
+            if (!accepted) {
+              const { settings } = yield* ensureEffectiveRoles;
+              const resolvedProjectSettings = resolveProjectSettings(
+                settings,
+                parent.thread.projectId,
+              ).settings;
+              const orchestrationPolicy =
+                settings.adaptiveExecution?.orchestrationPolicy ??
+                DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY;
+              effectiveUsageSaver =
+                resolvedProjectSettings.usageSaver ??
+                settings.usageSaver ??
+                settings.adaptiveExecution?.usageSaver ??
+                DEFAULT_USAGE_SAVER_SETTINGS;
+              const usageSaverProfile = resolveUsageSaverProfile(effectiveUsageSaver);
+              const effectiveMaxParallelAgents = Math.max(
+                1,
+                Math.min(
+                  orchestrationPolicy.maxParallelAgents,
+                  usageSaverProfile.maxParallelAgentsCap,
+                ),
+              );
+              const { subagents: parentSubagents } = yield* loadThreadRecords(
+                scope.thread.threadId,
+                ["subagents"],
+              );
+              const peerAppOwnedSubagents = parentSubagents.filter(
+                (candidate) =>
+                  candidate.origin === "app_owned" &&
+                  candidate.id !== plannedTaskId &&
+                  candidate.id !== resumeSource?.sourceTask.id,
+              );
+              const activePeerSubagents = peerAppOwnedSubagents.filter((candidate) =>
+                isOrchestrationV2WorkActive(candidate.status),
+              );
+              const readDelegatedTaskContextUnlocked = Effect.fn(
+                "OrchestratorMcpService.readDelegatedTaskContextUnlocked",
+              )(function* (candidateTaskId: NodeId) {
+                const cached = delegatedTaskContextByTaskId.get(candidateTaskId);
+                if (cached !== undefined) return cached;
+                if (Option.isNone(store)) return undefined;
+                const persisted = yield* store.value
+                  .provide(readTeamDelegatedTaskContext(store.value.scope, candidateTaskId))
+                  .pipe(Effect.catchCause(() => Effect.undefined));
+                if (persisted !== undefined) {
+                  delegatedTaskContextByTaskId.set(candidateTaskId, persisted);
+                }
+                return persisted;
+              });
+              if (effectiveChecklistItemId !== undefined && !isReviewAttachment) {
+                const checklistSnapshot = Option.isSome(store)
+                  ? yield* store.value
+                      .provide(readTeamChecklist(store.value.scope))
+                      .pipe(Effect.catchCause(() => Effect.undefined))
+                  : undefined;
+                const currentChecklistItem = checklistSnapshot?.items.find(
+                  (candidate) => candidate.id === effectiveChecklistItemId,
+                );
+                const itemClaimedOrUnknown =
+                  currentChecklistItem === undefined ||
+                  currentChecklistItem.status === "in_progress";
+                if (itemClaimedOrUnknown) {
+                  for (const activeCandidate of activePeerSubagents) {
+                    const activeContext = yield* readDelegatedTaskContextUnlocked(
+                      activeCandidate.id,
                     );
+                    if (activeContext?.checklistItemId === effectiveChecklistItemId) {
+                      return yield* failure(
+                        "invalid_request",
+                        `Checklist item ${effectiveChecklistItemId} is already assigned to active task ${activeCandidate.id}. Wait for it to finish or cancel it before reassigning.`,
+                      );
+                    }
                   }
                 }
               }
-            }
-            if (activePeerSubagents.length >= effectiveMaxParallelAgents) {
-              return yield* failure(
-                "invalid_request",
-                `Maximum parallel delegated agents (${effectiveMaxParallelAgents}) are already active on this thread. Wait for an active task to finish or cancel one before delegating another.`,
-              );
-            }
-            if (isReviewRoundRole(delegateInput.role, delegateInput.task, delegateInput.title)) {
-              let priorReviewRounds = 0;
-              for (const candidate of peerAppOwnedSubagents) {
-                if (
-                  candidate.status !== "completed" &&
-                  !isOrchestrationV2WorkActive(candidate.status)
-                ) {
-                  continue;
-                }
-                const candidateContext = yield* readDelegatedTaskContextUnlocked(candidate.id);
-                const candidateIsReview = isReviewRoundRole(
-                  candidateContext?.ownerRole,
-                  candidate.prompt,
-                  candidate.title ?? undefined,
-                );
-                if (!candidateIsReview) continue;
-                if (
-                  effectiveChecklistItemId !== undefined &&
-                  candidateContext?.checklistItemId !== effectiveChecklistItemId
-                ) {
-                  continue;
-                }
-                priorReviewRounds += 1;
-              }
-              if (priorReviewRounds >= orchestrationPolicy.maxReviewRounds) {
+              if (activePeerSubagents.length >= effectiveMaxParallelAgents) {
                 return yield* failure(
                   "invalid_request",
-                  `Maximum review rounds (${orchestrationPolicy.maxReviewRounds}) reached${effectiveChecklistItemId === undefined ? "" : ` for checklist item ${effectiveChecklistItemId}`}. Escalate remaining issues to the orchestrator or user instead of starting another review loop.`,
+                  `Maximum parallel delegated agents (${effectiveMaxParallelAgents}) are already active on this thread. Wait for an active task to finish or cancel one before delegating another.`,
                 );
               }
-            }
-            yield* validateChecklistItem(store, {
-              checklistItemId: effectiveChecklistItemId,
-              claimToken: commandId,
-              expectedPreviousClaimToken: priorClaimToken,
-              allowFailedReassign: resumeSource !== undefined,
-            });
-          }
-          let target = yield* resolveTargetRechecking({
-            parent,
-            target: delegateInput.target,
-            providers,
-            defaultRoleSelection,
-            priorSelection: resumeSource?.priorModelSelection,
-            skipProjectEnablementFilter: accepted,
-          });
-          if (!accepted) {
-            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-            const resolvedProvider = providers.find(
-              (provider) => provider.instanceId === target.modelSelection.instanceId,
-            );
-            const exhaustedWindow = exhaustedUsageWindow(
-              resolvedProvider,
-              nowMs,
-              target.modelSelection.model,
-            );
-            const activeFailure = usageLimitBreaker.getActiveFailure({
-              instanceId: target.modelSelection.instanceId,
-              model: target.modelSelection.model,
-              quotaBucket: exhaustedWindow?.id,
-              provider: resolvedProvider,
-              nowMs,
-            });
-            if (exhaustedWindow !== undefined || activeFailure !== undefined) {
-              const { settings, roles } = yield* ensureEffectiveRoles;
-              const delegationRole = resolveDelegationFallbackRole(roles, input.role, input.task);
-              const fallbackCandidate = resolveEligibleRoleFallbackSelection({
-                role: delegationRole,
-                limitedSelection: target.modelSelection,
-                providers,
-                settings,
-                projectId: parent.thread.projectId,
-                nowMs,
-                breaker: usageLimitBreaker,
-              });
-              if (fallbackCandidate !== null) {
-                const orchestrationCapableInstanceIds =
-                  yield* loadOrchestrationCapableInstanceIds();
-                if (
-                  orchestrationCapableInstanceIds.has(fallbackCandidate.provider.instanceId) &&
-                  providerConstraints(fallbackCandidate.provider, true).length === 0
-                ) {
-                  const advertisedFallback = advertisedModel(
-                    fallbackCandidate.provider,
-                    fallbackCandidate.selection.model,
+              if (isReviewRoundRole(delegateInput.role, delegateInput.task, delegateInput.title)) {
+                const peerSubagentsById = new Map<NodeId, OrchestrationV2Subagent>(
+                  parentSubagents.map((entry) => [entry.id, entry]),
+                );
+                const reviewRoundChecklistItemId =
+                  effectiveChecklistItemId ??
+                  (yield* resolveChecklistItemIdFromHandoffs(effectiveHandoffTaskIds, {
+                    readContext: readDelegatedTaskContextUnlocked,
+                    resolveSubagent: (id) => Effect.succeed(peerSubagentsById.get(id)),
+                  }));
+                let priorReviewRounds = 0;
+                for (const candidate of peerAppOwnedSubagents) {
+                  if (
+                    candidate.status !== "completed" &&
+                    !isOrchestrationV2WorkActive(candidate.status)
+                  ) {
+                    continue;
+                  }
+                  const candidateContext = yield* readDelegatedTaskContextUnlocked(candidate.id);
+                  const candidateIsReview = isReviewRoundRole(
+                    candidateContext?.ownerRole,
+                    candidate.prompt,
+                    candidate.title ?? undefined,
                   );
-                  const fallbackDescriptors = advertisedFallback?.capabilities?.optionDescriptors;
-                  const fallbackOptions = normalizeProviderOptionSelections(
-                    fallbackDescriptors,
-                    fallbackCandidate.selection.options,
-                  );
-                  target = {
-                    modelSelection: {
-                      instanceId: fallbackCandidate.selection.instanceId,
-                      model: fallbackCandidate.selection.model,
-                      ...(fallbackOptions === undefined ? {} : { options: fallbackOptions }),
-                    },
-                    supportedRuntimeModes: fallbackCandidate.provider.supportedRuntimeModes,
-                  };
+                  if (!candidateIsReview) continue;
+                  const candidateChecklistItemId =
+                    candidateContext?.checklistItemId ??
+                    (yield* resolveChecklistItemIdFromHandoffs(candidateContext?.handoffTaskIds, {
+                      readContext: readDelegatedTaskContextUnlocked,
+                      resolveSubagent: (id) => Effect.succeed(peerSubagentsById.get(id)),
+                      initialVisited: [candidate.id],
+                    }));
+                  if (
+                    reviewRoundChecklistItemId !== undefined &&
+                    candidateChecklistItemId !== reviewRoundChecklistItemId
+                  ) {
+                    continue;
+                  }
+                  priorReviewRounds += 1;
                 }
-              }
-            }
-            if (providerAdapters.getValidatedCapabilities !== undefined) {
-              const validated = yield* providerAdapters
-                .getValidatedCapabilities(target.modelSelection.instanceId, {
-                  modelSlug: target.modelSelection.model,
-                  ...(parent.thread.worktreePath !== null
-                    ? { cwd: parent.thread.worktreePath }
-                    : {}),
-                })
-                .pipe(Effect.orElseSucceed(() => undefined));
-              if (validated !== undefined) {
-                if (validated.validatedAtRuntime && !validated.isSessionReady) {
-                  const reasons = validated.degradationReasons.filter(
-                    (reason) => reason.length > 0,
-                  );
+                const effectiveMaxReviewRounds =
+                  reviewRoundChecklistItemId !== undefined
+                    ? Math.max(orchestrationPolicy.maxReviewRounds, MAX_ITEM_REVIEW_PASSES)
+                    : orchestrationPolicy.maxReviewRounds;
+                if (priorReviewRounds >= effectiveMaxReviewRounds) {
                   return yield* failure(
-                    "provider_unavailable",
-                    reasons.length > 0
-                      ? `Provider ${target.modelSelection.instanceId} is not ready for delegated execution: ${reasons.join("; ")}`
-                      : `Provider ${target.modelSelection.instanceId} is not ready for delegated execution.`,
+                    "invalid_request",
+                    `Maximum review rounds (${effectiveMaxReviewRounds}) reached${reviewRoundChecklistItemId === undefined ? "" : ` for checklist item ${reviewRoundChecklistItemId}`}. Escalate remaining issues to the orchestrator or user instead of starting another review loop.`,
                   );
                 }
-                validatedContextWindowTokens =
-                  validated.effectiveContextWindowTokens ??
-                  validated.capabilities.adaptiveExecution.defaultContextWindowTokens;
+              }
+              yield* validateChecklistItem(store, {
+                checklistItemId: effectiveChecklistItemId,
+                claimToken: commandId,
+                expectedPreviousClaimToken: priorClaimToken,
+                allowFailedReassign: resumeSource !== undefined,
+                isReviewAttachment,
+              });
+            }
+            let target = yield* resolveTargetRechecking({
+              parent,
+              target: delegateInput.target,
+              providers,
+              defaultRoleSelection,
+              priorSelection: resumeSource?.priorModelSelection,
+              skipProjectEnablementFilter: accepted,
+            });
+            if (!accepted) {
+              const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+              const resolvedProvider = providers.find(
+                (provider) => provider.instanceId === target.modelSelection.instanceId,
+              );
+              const exhaustedWindow = exhaustedUsageWindow(
+                resolvedProvider,
+                nowMs,
+                target.modelSelection.model,
+              );
+              const activeFailure = usageLimitBreaker.getActiveFailure({
+                instanceId: target.modelSelection.instanceId,
+                model: target.modelSelection.model,
+                quotaBucket: exhaustedWindow?.id,
+                provider: resolvedProvider,
+                nowMs,
+              });
+              if (exhaustedWindow !== undefined || activeFailure !== undefined) {
+                const { settings, roles } = yield* ensureEffectiveRoles;
+                const delegationRole = resolveDelegationFallbackRole(roles, input.role, input.task);
+                const fallbackCandidate = resolveEligibleRoleFallbackSelection({
+                  role: delegationRole,
+                  limitedSelection: target.modelSelection,
+                  providers,
+                  settings,
+                  projectId: parent.thread.projectId,
+                  nowMs,
+                  breaker: usageLimitBreaker,
+                });
+                if (fallbackCandidate !== null) {
+                  const orchestrationCapableInstanceIds =
+                    yield* loadOrchestrationCapableInstanceIds();
+                  if (
+                    orchestrationCapableInstanceIds.has(fallbackCandidate.provider.instanceId) &&
+                    providerConstraints(fallbackCandidate.provider, true).length === 0
+                  ) {
+                    const advertisedFallback = advertisedModel(
+                      fallbackCandidate.provider,
+                      fallbackCandidate.selection.model,
+                    );
+                    const fallbackDescriptors = advertisedFallback?.capabilities?.optionDescriptors;
+                    const fallbackOptions = normalizeProviderOptionSelections(
+                      fallbackDescriptors,
+                      fallbackCandidate.selection.options,
+                    );
+                    target = {
+                      modelSelection: {
+                        instanceId: fallbackCandidate.selection.instanceId,
+                        model: fallbackCandidate.selection.model,
+                        ...(fallbackOptions === undefined ? {} : { options: fallbackOptions }),
+                      },
+                      supportedRuntimeModes: fallbackCandidate.provider.supportedRuntimeModes,
+                    };
+                  }
+                }
+              }
+              if (providerAdapters.getValidatedCapabilities !== undefined) {
+                const validated = yield* providerAdapters
+                  .getValidatedCapabilities(target.modelSelection.instanceId, {
+                    modelSlug: target.modelSelection.model,
+                    ...(parent.thread.worktreePath !== null
+                      ? { cwd: parent.thread.worktreePath }
+                      : {}),
+                  })
+                  .pipe(Effect.orElseSucceed(() => undefined));
+                if (validated !== undefined) {
+                  if (validated.validatedAtRuntime && !validated.isSessionReady) {
+                    const reasons = validated.degradationReasons.filter(
+                      (reason) => reason.length > 0,
+                    );
+                    return yield* failure(
+                      "provider_unavailable",
+                      reasons.length > 0
+                        ? `Provider ${target.modelSelection.instanceId} is not ready for delegated execution: ${reasons.join("; ")}`
+                        : `Provider ${target.modelSelection.instanceId} is not ready for delegated execution.`,
+                    );
+                  }
+                  validatedContextWindowTokens =
+                    validated.effectiveContextWindowTokens ??
+                    validated.capabilities.adaptiveExecution.defaultContextWindowTokens;
+                }
               }
             }
-          }
-          const runtimeMode = yield* resolveRuntimeMode(
-            parent.thread.runtimeMode,
-            delegateInput.runtimeMode,
-            target,
-            reviewerModes?.clampRuntimeMode ? { clampToCeiling: true } : undefined,
-          );
-          const interactionMode = yield* resolveInteractionMode(
-            parent.thread.interactionMode,
-            delegateInput.interactionMode,
-            reviewerModes?.clampInteractionMode ? { clampToCeiling: true } : undefined,
-          );
-          let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-          let capturedRoot: string | undefined;
-          let capturedBaseSha: string | null = null;
-          if (resumeSource !== undefined && !accepted) {
-            if (resumeSource.hasPriorIsolatedWorktree && resumeSource.priorWorktreePath !== null) {
-              workspaceStrategy = {
-                type: "existing_worktree",
-                worktreePath: resumeSource.priorWorktreePath,
-                ...(resumeSource.priorBranch !== null ? { branch: resumeSource.priorBranch } : {}),
-              };
-              capturedRoot = resumeSource.priorWorktreePath;
-            } else if (delegateInput.isolation === "worktree") {
+            const runtimeMode = yield* resolveRuntimeMode(
+              parent.thread.runtimeMode,
+              delegateInput.runtimeMode,
+              target,
+              reviewerModes?.clampRuntimeMode ? { clampToCeiling: true } : undefined,
+            );
+            const interactionMode = yield* resolveInteractionMode(
+              parent.thread.interactionMode,
+              delegateInput.interactionMode,
+              reviewerModes?.clampInteractionMode ? { clampToCeiling: true } : undefined,
+            );
+            let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+            let capturedRoot: string | undefined;
+            let capturedBaseSha: string | null = null;
+            if (resumeSource !== undefined && !accepted) {
+              if (
+                resumeSource.hasPriorIsolatedWorktree &&
+                resumeSource.priorWorktreePath !== null
+              ) {
+                workspaceStrategy = {
+                  type: "existing_worktree",
+                  worktreePath: resumeSource.priorWorktreePath,
+                  ...(resumeSource.priorBranch !== null
+                    ? { branch: resumeSource.priorBranch }
+                    : {}),
+                };
+                capturedRoot = resumeSource.priorWorktreePath;
+              } else if (delegateInput.isolation === "worktree") {
+                const project = yield* requireProject(parent.thread.projectId);
+                const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
+                capturedRoot = worktreeBaseCwd;
+                const base = yield* gitDriver
+                  .resolveCommit({
+                    cwd: worktreeBaseCwd,
+                    revision: "HEAD",
+                  })
+                  .pipe(
+                    Effect.mapError(() =>
+                      failure("invalid_request", "Unable to resolve the parent checkout commit."),
+                    ),
+                  );
+                if (parent.thread.worktreePath !== null) {
+                  yield* gitDriver
+                    .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
+                    .pipe(
+                      Effect.mapError(() =>
+                        failure(
+                          "invalid_request",
+                          `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+                        ),
+                      ),
+                    );
+                }
+                capturedBaseSha = resumeSource.originalBaseSha ?? (base.commitSha.trim() || null);
+                workspaceStrategy = {
+                  type: "worktree",
+                  baseRef: base.commitSha,
+                  startFromOrigin: false,
+                };
+              } else {
+                capturedRoot =
+                  resumeSource.priorRoot ??
+                  (yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task));
+              }
+              if (capturedBaseSha === null) {
+                if (resumeSource.originalBaseSha !== null) {
+                  capturedBaseSha = resumeSource.originalBaseSha;
+                } else if (capturedRoot !== undefined) {
+                  capturedBaseSha = yield* gitDriver
+                    .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
+                    .pipe(
+                      Effect.map((resolved) => {
+                        const trimmed = resolved.commitSha.trim();
+                        return trimmed.length > 0 ? trimmed : null;
+                      }),
+                      Effect.catchCause(() => Effect.succeed(null)),
+                    );
+                }
+              }
+            } else if (delegateInput.isolation === "worktree" && !accepted) {
               const project = yield* requireProject(parent.thread.projectId);
               const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
               capturedRoot = worktreeBaseCwd;
@@ -7542,6 +8280,10 @@ const make = Effect.gen(function* () {
                     failure("invalid_request", "Unable to resolve the parent checkout commit."),
                   ),
                 );
+              capturedBaseSha = base.commitSha.trim() || null;
+              // Launch preparation creates the worktree from the project root, so a
+              // parent checkout in another repository (such as a Git folder inside
+              // Scratch) would hand it a commit it cannot find.
               if (parent.thread.worktreePath !== null) {
                 yield* gitDriver
                   .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
@@ -7554,21 +8296,22 @@ const make = Effect.gen(function* () {
                     ),
                   );
               }
-              capturedBaseSha = resumeSource.originalBaseSha ?? (base.commitSha.trim() || null);
               workspaceStrategy = {
                 type: "worktree",
                 baseRef: base.commitSha,
                 startFromOrigin: false,
               };
-            } else {
+            } else if (!accepted || existingContext === undefined) {
               capturedRoot =
-                resumeSource.priorRoot ??
-                (yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task));
-            }
-            if (capturedBaseSha === null) {
-              if (resumeSource.originalBaseSha !== null) {
-                capturedBaseSha = resumeSource.originalBaseSha;
-              } else if (capturedRoot !== undefined) {
+                delegateInput.isolation === "worktree"
+                  ? (parent.thread.worktreePath ??
+                    Option.getOrUndefined(
+                      yield* projects
+                        .getById(parent.thread.projectId)
+                        .pipe(Effect.catchCause(() => Effect.succeedNone)),
+                    )?.workspaceRoot)
+                  : yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task);
+              if (capturedRoot !== undefined) {
                 capturedBaseSha = yield* gitDriver
                   .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
                   .pipe(
@@ -7580,321 +8323,282 @@ const make = Effect.gen(function* () {
                   );
               }
             }
-          } else if (delegateInput.isolation === "worktree" && !accepted) {
-            const project = yield* requireProject(parent.thread.projectId);
-            const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
-            capturedRoot = worktreeBaseCwd;
-            const base = yield* gitDriver
-              .resolveCommit({
-                cwd: worktreeBaseCwd,
-                revision: "HEAD",
-              })
-              .pipe(
-                Effect.mapError(() =>
-                  failure("invalid_request", "Unable to resolve the parent checkout commit."),
-                ),
-              );
-            capturedBaseSha = base.commitSha.trim() || null;
-            // Launch preparation creates the worktree from the project root, so a
-            // parent checkout in another repository (such as a Git folder inside
-            // Scratch) would hand it a commit it cannot find.
-            if (parent.thread.worktreePath !== null) {
-              yield* gitDriver
-                .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
-                .pipe(
+            const recoveryContext =
+              resumeSource === undefined || accepted
+                ? undefined
+                : yield* loadRecoveryContext({
+                    scope,
+                    resumeSource,
+                    effectiveChecklistItemId,
+                    recoveryRoot: capturedRoot,
+                    originalBaseSha: capturedBaseSha,
+                    effectiveHandoffTaskIds,
+                    explicitHandoffTaskIds: delegateInput.handoffTaskIds,
+                    store,
+                  });
+            const preinjectedRootContext =
+              accepted || workspaceStrategy?.type === "worktree"
+                ? undefined
+                : yield* loadChildRootContext(parent.thread, delegateInput.task, {
+                    pinnedRoot:
+                      workspaceStrategy?.type === "existing_worktree"
+                        ? workspaceStrategy.worktreePath
+                        : undefined,
+                    role: delegateInput.role ?? effectiveOwnerRole,
+                    delegatedRole: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
+                    teamScope: Option.isSome(store) ? store.value.scope : undefined,
+                    usageSaver: effectiveUsageSaver,
+                    contextWindowTokens: validatedContextWindowTokens,
+                  });
+            // Share one Turn-1 context budget across the recovery, workspace, and
+            // handoff blocks so a resumed task cannot stack all three at full size.
+            const {
+              formattedRecoveryContext,
+              preinjectedRootContext: boundedPreinjectedRootContext,
+              handoffContext: boundedHandoffContext,
+            } = boundTurn1ContextBlocks({
+              recoveryContext,
+              preinjectedRootContext,
+              handoffContext,
+            });
+            const promptDelegateInput =
+              formattedRecoveryContext === undefined
+                ? delegateInput
+                : {
+                    ...delegateInput,
+                    task: `${formattedRecoveryContext}\n\n${delegateInput.task}`,
+                  };
+            let resolvedTokenBudget: SubagentTokenBudget | undefined;
+            if (explicitTokenBudgetOverride) {
+              resolvedTokenBudget = validatedTokenBudgetOverride;
+            } else if (resumeSource?.sourceTask.tokenBudget !== undefined) {
+              resolvedTokenBudget = resumeSource.sourceTask.tokenBudget;
+            } else {
+              if (loadedSettings === undefined) {
+                loadedSettings = yield* serverSettings.getSettings.pipe(
                   Effect.mapError(() =>
-                    failure(
-                      "invalid_request",
-                      `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
-                    ),
+                    failure("orchestration_error", "Unable to read server settings."),
                   ),
                 );
-            }
-            workspaceStrategy = {
-              type: "worktree",
-              baseRef: base.commitSha,
-              startFromOrigin: false,
-            };
-          } else if (!accepted || existingContext === undefined) {
-            capturedRoot =
-              delegateInput.isolation === "worktree"
-                ? (parent.thread.worktreePath ??
-                  Option.getOrUndefined(
-                    yield* projects
-                      .getById(parent.thread.projectId)
-                      .pipe(Effect.catchCause(() => Effect.succeedNone)),
-                  )?.workspaceRoot)
-                : yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task);
-            if (capturedRoot !== undefined) {
-              capturedBaseSha = yield* gitDriver
-                .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
-                .pipe(
-                  Effect.map((resolved) => {
-                    const trimmed = resolved.commitSha.trim();
-                    return trimmed.length > 0 ? trimmed : null;
-                  }),
-                  Effect.catchCause(() => Effect.succeed(null)),
-                );
-            }
-          }
-          const recoveryContext =
-            resumeSource === undefined || accepted
-              ? undefined
-              : yield* loadRecoveryContext({
-                  scope,
-                  resumeSource,
-                  effectiveChecklistItemId,
-                  recoveryRoot: capturedRoot,
-                  originalBaseSha: capturedBaseSha,
-                  effectiveHandoffTaskIds,
-                  explicitHandoffTaskIds: delegateInput.handoffTaskIds,
-                  store,
-                });
-          const preinjectedRootContext =
-            accepted || workspaceStrategy?.type === "worktree"
-              ? undefined
-              : yield* loadChildRootContext(parent.thread, delegateInput.task, {
-                  pinnedRoot:
-                    workspaceStrategy?.type === "existing_worktree"
-                      ? workspaceStrategy.worktreePath
-                      : undefined,
-                  role: delegateInput.role ?? effectiveOwnerRole,
-                  delegatedRole: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
-                  teamScope: Option.isSome(store) ? store.value.scope : undefined,
-                  usageSaver: effectiveUsageSaver,
-                  contextWindowTokens: validatedContextWindowTokens,
-                });
-          // Share one Turn-1 context budget across the recovery, workspace, and
-          // handoff blocks so a resumed task cannot stack all three at full size.
-          const {
-            formattedRecoveryContext,
-            preinjectedRootContext: boundedPreinjectedRootContext,
-            handoffContext: boundedHandoffContext,
-          } = boundTurn1ContextBlocks({
-            recoveryContext,
-            preinjectedRootContext,
-            handoffContext,
-          });
-          const promptDelegateInput =
-            formattedRecoveryContext === undefined
-              ? delegateInput
-              : {
-                  ...delegateInput,
-                  task: `${formattedRecoveryContext}\n\n${delegateInput.task}`,
-                };
-          let resolvedTokenBudget: SubagentTokenBudget | undefined;
-          if (explicitTokenBudgetOverride) {
-            resolvedTokenBudget = validatedTokenBudgetOverride;
-          } else if (resumeSource?.sourceTask.tokenBudget !== undefined) {
-            resolvedTokenBudget = resumeSource.sourceTask.tokenBudget;
-          } else {
-            if (loadedSettings === undefined) {
-              loadedSettings = yield* serverSettings.getSettings.pipe(
-                Effect.mapError(() =>
-                  failure("orchestration_error", "Unable to read server settings."),
-                ),
+              }
+              resolvedTokenBudget = resolveRoleTokenBudget(
+                loadedSettings,
+                specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
+                {
+                  projectId: parent.thread.projectId,
+                  prompt: delegateInput.task,
+                  title: delegateInput.title,
+                },
               );
             }
-            resolvedTokenBudget = resolveRoleTokenBudget(
-              loadedSettings,
-              specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
-              {
-                projectId: parent.thread.projectId,
-                prompt: delegateInput.task,
-                title: delegateInput.title,
-              },
-            );
-          }
-          const dispatchedPrompt = taskPrompt(promptDelegateInput, {
-            preinjectedRootContext: boundedPreinjectedRootContext,
-            handoffContext: boundedHandoffContext,
-            roles: effectiveRoles,
-          });
-          return yield* Effect.uninterruptible(
-            Effect.gen(function* () {
-              if (!accepted) {
-                if (resumeFromTaskId !== undefined) {
-                  resumedBySourceTaskId.set(resumeFromTaskId, {
-                    taskId: plannedTaskId,
+            const dispatchedPrompt = taskPrompt(promptDelegateInput, {
+              preinjectedRootContext: boundedPreinjectedRootContext,
+              handoffContext: boundedHandoffContext,
+              roles: effectiveRoles,
+            });
+            const effectiveReviewDiffFingerprint =
+              isReviewAttachment && !accepted
+                ? precomputedReviewDiffFingerprint !== undefined
+                  ? precomputedReviewDiffFingerprint.value
+                  : yield* computeReviewDiffFingerprint(capturedRoot, capturedBaseSha)
+                : undefined;
+            return yield* Effect.uninterruptible(
+              Effect.gen(function* () {
+                if (!accepted) {
+                  if (resumeFromTaskId !== undefined) {
+                    resumedBySourceTaskId.set(resumeFromTaskId, {
+                      taskId: plannedTaskId,
+                      commandId,
+                    });
+                  }
+                  yield* preparePreDispatchTeamRegistration(store, {
+                    plannedTaskId,
+                    plannedChildThreadId,
                     commandId,
-                  });
+                    claimToken: commandId,
+                    checklistItemId: effectiveChecklistItemId,
+                    ownerRole: effectiveOwnerRole,
+                    isReviewAttachment,
+                    ...(effectiveReviewDiffFingerprint === undefined
+                      ? {}
+                      : { reviewDiffFingerprint: effectiveReviewDiffFingerprint }),
+                    recordToScratchpad: effectiveRecordToScratchpad,
+                    handoffTaskIds: effectiveHandoffTaskIds,
+                    resumedFromTaskId: resumeFromTaskId,
+                    expectedPreviousClaimToken: priorClaimToken,
+                    allowFailedReassign: resumeSource !== undefined,
+                    priorChildThreadId,
+                    root: capturedRoot,
+                    baseSha: capturedBaseSha,
+                  }).pipe(
+                    Effect.tapCause(() =>
+                      Effect.sync(() => {
+                        if (resumeFromTaskId !== undefined) {
+                          const tracked = resumedBySourceTaskId.get(resumeFromTaskId);
+                          if (tracked?.commandId === commandId) {
+                            resumedBySourceTaskId.delete(resumeFromTaskId);
+                          }
+                        }
+                      }),
+                    ),
+                  );
                 }
-                yield* preparePreDispatchTeamRegistration(store, {
-                  plannedTaskId,
+                // ThreadManagementService.dispatch is the chokepoint for this command
+                // type's own enablement check, using the same command id and its
+                // receipt-replay exemption, so no separate assert runs here.
+                const dispatched = yield* threadManagement
+                  .dispatch({
+                    type: "delegated_task.request",
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    commandId,
+                    parentThreadId: scope.thread.threadId,
+                    parentRunId: parentRun.id,
+                    parentNodeId,
+                    task: dispatchedPrompt,
+                    ...(delegateInput.title === undefined ? {} : { title: delegateInput.title }),
+                    modelSelection: target.modelSelection,
+                    runtimeMode,
+                    interactionMode,
+                    ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+                    // Async delegations wake the parent on every child terminal; wait
+                    // delegations deliver through the blocking tool call until `awaitTask`
+                    // gives up the wait (timeout, cancelled call) and upgrades the wake.
+                    completionWake: delegateInput.mode === "wait" ? "settled_only" : "always",
+                    ...(resumeFromTaskId === undefined
+                      ? {}
+                      : { resumedFromTaskId: resumeFromTaskId }),
+                    ...(resolvedTokenBudget === undefined
+                      ? {}
+                      : { tokenBudget: resolvedTokenBudget }),
+                  })
+                  .pipe(
+                    Effect.tapCause(() =>
+                      Effect.uninterruptible(
+                        Effect.gen(function* () {
+                          if (accepted) return;
+                          const committed = yield* threadManagement
+                            .hasReceipt(commandId)
+                            .pipe(Effect.orElseSucceed(() => false));
+                          if (!committed) {
+                            yield* rollbackUncommittedTeamRegistration(store, {
+                              plannedTaskId,
+                              plannedChildThreadId,
+                              commandId,
+                              claimToken: commandId,
+                              checklistItemId: effectiveChecklistItemId,
+                              isReviewAttachment,
+                              resumedFromTaskId: resumeFromTaskId,
+                            });
+                          }
+                        }),
+                      ),
+                    ),
+                    Effect.mapError((error) =>
+                      error._tag === "ThreadManagementProviderInstanceDisabledError"
+                        ? threadManagementFailure(error)
+                        : failure(
+                            "orchestration_error",
+                            `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                          ),
+                    ),
+                  );
+                const taskEvent = dispatched.storedEvents.find(
+                  (stored) =>
+                    stored.event.type === "subagent.updated" &&
+                    stored.event.payload.origin === "app_owned",
+                );
+                if (taskEvent?.event.type !== "subagent.updated") {
+                  return yield* failure(
+                    "orchestration_error",
+                    "Delegated task command did not produce a task projection.",
+                  );
+                }
+                const taskId = taskEvent.event.payload.id;
+                const childThreadId = taskEvent.event.payload.childThreadId;
+                yield* finalizePostDispatchTeamRegistration(store, {
+                  accepted,
+                  taskId,
+                  childThreadId,
                   plannedChildThreadId,
                   commandId,
                   claimToken: commandId,
                   checklistItemId: effectiveChecklistItemId,
                   ownerRole: effectiveOwnerRole,
+                  isReviewAttachment,
+                  ...(effectiveReviewDiffFingerprint === undefined
+                    ? {}
+                    : { reviewDiffFingerprint: effectiveReviewDiffFingerprint }),
                   recordToScratchpad: effectiveRecordToScratchpad,
                   handoffTaskIds: effectiveHandoffTaskIds,
                   resumedFromTaskId: resumeFromTaskId,
-                  expectedPreviousClaimToken: priorClaimToken,
-                  allowFailedReassign: resumeSource !== undefined,
                   priorChildThreadId,
                   root: capturedRoot,
                   baseSha: capturedBaseSha,
-                }).pipe(
-                  Effect.tapCause(() =>
-                    Effect.sync(() => {
-                      if (resumeFromTaskId !== undefined) {
-                        const tracked = resumedBySourceTaskId.get(resumeFromTaskId);
-                        if (tracked?.commandId === commandId) {
-                          resumedBySourceTaskId.delete(resumeFromTaskId);
-                        }
-                      }
-                    }),
-                  ),
-                );
-              }
-              // ThreadManagementService.dispatch is the chokepoint for this command
-              // type's own enablement check, using the same command id and its
-              // receipt-replay exemption, so no separate assert runs here.
-              const dispatched = yield* threadManagement
-                .dispatch({
-                  type: "delegated_task.request",
-                  createdBy: "agent",
-                  creationSource: "mcp",
-                  commandId,
-                  parentThreadId: scope.thread.threadId,
-                  parentRunId: parentRun.id,
-                  parentNodeId,
-                  task: dispatchedPrompt,
-                  ...(delegateInput.title === undefined ? {} : { title: delegateInput.title }),
-                  modelSelection: target.modelSelection,
-                  runtimeMode,
-                  interactionMode,
-                  ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-                  // Async delegations wake the parent on every child terminal; wait
-                  // delegations deliver through the blocking tool call until `awaitTask`
-                  // gives up the wait (timeout, cancelled call) and upgrades the wake.
-                  completionWake: delegateInput.mode === "wait" ? "settled_only" : "always",
-                  ...(resumeFromTaskId === undefined
-                    ? {}
-                    : { resumedFromTaskId: resumeFromTaskId }),
-                  ...(resolvedTokenBudget === undefined
-                    ? {}
-                    : { tokenBudget: resolvedTokenBudget }),
-                })
-                .pipe(
-                  Effect.tapCause(() =>
-                    Effect.uninterruptible(
-                      Effect.gen(function* () {
-                        if (accepted) return;
-                        const committed = yield* threadManagement
-                          .hasReceipt(commandId)
-                          .pipe(Effect.orElseSucceed(() => false));
-                        if (!committed) {
-                          yield* rollbackUncommittedTeamRegistration(store, {
-                            plannedTaskId,
-                            plannedChildThreadId,
-                            commandId,
-                            claimToken: commandId,
-                            checklistItemId: effectiveChecklistItemId,
-                            resumedFromTaskId: resumeFromTaskId,
-                          });
-                        }
-                      }),
-                    ),
-                  ),
-                  Effect.mapError((error) =>
-                    error._tag === "ThreadManagementProviderInstanceDisabledError"
-                      ? threadManagementFailure(error)
-                      : failure(
-                          "orchestration_error",
-                          `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                        ),
-                  ),
-                );
-              const taskEvent = dispatched.storedEvents.find(
-                (stored) =>
-                  stored.event.type === "subagent.updated" &&
-                  stored.event.payload.origin === "app_owned",
-              );
-              if (taskEvent?.event.type !== "subagent.updated") {
-                return yield* failure(
-                  "orchestration_error",
-                  "Delegated task command did not produce a task projection.",
-                );
-              }
-              const taskId = taskEvent.event.payload.id;
-              const childThreadId = taskEvent.event.payload.childThreadId;
-              yield* finalizePostDispatchTeamRegistration(store, {
-                accepted,
-                taskId,
-                childThreadId,
-                plannedChildThreadId,
-                commandId,
-                claimToken: commandId,
-                checklistItemId: effectiveChecklistItemId,
-                ownerRole: effectiveOwnerRole,
-                recordToScratchpad: effectiveRecordToScratchpad,
-                handoffTaskIds: effectiveHandoffTaskIds,
-                resumedFromTaskId: resumeFromTaskId,
-                priorChildThreadId,
-                root: capturedRoot,
-                baseSha: capturedBaseSha,
-              });
-              if (!accepted) {
-                const agentId = childThreadId ?? undefined;
-                yield* recordMcpToolTelemetry(scope.thread.threadId, "delegate_task", agentId);
-                const preinjectedHasTeamState =
-                  boundedPreinjectedRootContext?.includes("<preinjected_team_state") === true;
-                yield* recordDelegationCommTelemetry(
-                  scope.thread.threadId,
-                  Buffer.byteLength(dispatchedPrompt, "utf8"),
-                  {
-                    agentId,
-                    contextInjectionBytes:
-                      boundedPreinjectedRootContext !== undefined && !preinjectedHasTeamState
-                        ? Buffer.byteLength(boundedPreinjectedRootContext, "utf8")
-                        : undefined,
-                  },
-                );
-                if (resumeFromTaskId !== undefined) {
-                  yield* recordRecoveryTelemetry(
+                });
+                if (!accepted) {
+                  const agentId = childThreadId ?? undefined;
+                  yield* recordMcpToolTelemetry(scope.thread.threadId, "delegate_task", agentId);
+                  const preinjectedHasTeamState =
+                    boundedPreinjectedRootContext?.includes("<preinjected_team_state") === true;
+                  yield* recordDelegationCommTelemetry(
                     scope.thread.threadId,
-                    `resumed_from:${resumeFromTaskId}`,
-                    agentId,
+                    Buffer.byteLength(dispatchedPrompt, "utf8"),
+                    {
+                      agentId,
+                      contextInjectionBytes:
+                        boundedPreinjectedRootContext !== undefined && !preinjectedHasTeamState
+                          ? Buffer.byteLength(boundedPreinjectedRootContext, "utf8")
+                          : undefined,
+                    },
                   );
+                  if (resumeFromTaskId !== undefined) {
+                    yield* recordRecoveryTelemetry(
+                      scope.thread.threadId,
+                      `resumed_from:${resumeFromTaskId}`,
+                      agentId,
+                    );
+                  }
                 }
-              }
-              return { dispatched, taskId, childThreadId };
-            }),
-          );
-        });
-        const teamRegisteredDispatch = Option.isSome(store)
-          ? withTeamDelegatedTaskRegistration(store.value.scope, dispatchDelegatedTask)
-          : dispatchDelegatedTask;
-        const registeredDispatch =
-          resumeFromTaskId === undefined
-            ? teamRegisteredDispatch
-            : resumeAdmissionLock.withLock(
-                `${scope.thread.threadId}:${resumeFromTaskId}`,
-                teamRegisteredDispatch,
-              );
-        const admitted =
-          delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation
-            ? yield* Effect.acquireUseRelease(
-                acquireLeafInspectorDispatchSlot(scope.thread.threadId),
-                (acquired) =>
-                  acquired
-                    ? registeredDispatch
-                    : Effect.fail(
-                        failure(
-                          "invalid_request",
-                          leafInspectorLimitMessage(maxActiveLeafInspectors),
+                return { dispatched, taskId, childThreadId };
+              }),
+            );
+          });
+          const teamRegisteredDispatch = Option.isSome(store)
+            ? withTeamDelegatedTaskRegistration(store.value.scope, dispatchDelegatedTask)
+            : dispatchDelegatedTask;
+          const registeredDispatch =
+            resumeFromTaskId === undefined
+              ? teamRegisteredDispatch
+              : resumeAdmissionLock.withLock(
+                  `${scope.thread.threadId}:${resumeFromTaskId}`,
+                  teamRegisteredDispatch,
+                );
+          const admitted =
+            delegateInput.role === "inspector" && !isRetryOfAcceptedDelegation
+              ? yield* Effect.acquireUseRelease(
+                  acquireLeafInspectorDispatchSlot(scope.thread.threadId),
+                  (acquired) =>
+                    acquired
+                      ? registeredDispatch
+                      : Effect.fail(
+                          failure(
+                            "invalid_request",
+                            leafInspectorLimitMessage(maxActiveLeafInspectors),
+                          ),
                         ),
-                      ),
-                (acquired) =>
-                  acquired ? releaseLeafInspectorDispatchSlot(scope.thread.threadId) : Effect.void,
-              )
-            : yield* registeredDispatch;
-        return {
-          ...admitted,
-          delegateInput,
-        };
-      });
+                  (acquired) =>
+                    acquired
+                      ? releaseLeafInspectorDispatchSlot(scope.thread.threadId)
+                      : Effect.void,
+                )
+              : yield* registeredDispatch;
+          return {
+            ...admitted,
+            delegateInput,
+          };
+        },
+      );
       const {
         dispatched: result,
         taskId,
@@ -7911,10 +8615,202 @@ const make = Effect.gen(function* () {
                   ? Effect.succeed(false)
                   : threadManagement.hasReceipt(commandId),
               extractTaskId: (admitted) => admitted.taskId,
+              resolveFingerprintContext: Effect.fn(
+                "OrchestratorMcpService.resolveReviewDiffFingerprintContext",
+              )(function* () {
+                const priorContext =
+                  resumeFromTaskId === undefined
+                    ? undefined
+                    : yield* loadDelegatedTaskContext(scope.thread.threadId, resumeFromTaskId).pipe(
+                        Effect.catchCause(() => Effect.undefined),
+                      );
+                const targetChecklistItemId =
+                  requestedChecklistItemId ?? priorContext?.checklistItemId;
+                const priorChildShell =
+                  priorContext?.childThreadId == null
+                    ? null
+                    : yield* threadManagement
+                        .getThreadShell(priorContext.childThreadId)
+                        .pipe(Effect.catchCause(() => Effect.succeed(null)));
+                const effectiveHandoffIds = requestedHandoffTaskIds ?? priorContext?.handoffTaskIds;
+                const localStore =
+                  targetChecklistItemId !== undefined ||
+                  (effectiveHandoffIds !== undefined && effectiveHandoffIds.length > 0)
+                    ? yield* resolveTeamScopeOption(scope.thread.threadId)
+                    : undefined;
+                let primaryHandoffRoot: string | undefined;
+                let primaryHandoffBaseSha: string | undefined;
+                let fallbackHandoffRoot: string | undefined;
+                let fallbackHandoffBaseSha: string | undefined;
+                const primaryHandoffChecklistItemIds: Array<string> = [];
+                const fallbackHandoffChecklistItemIds: Array<string> = [];
+                let handoffTasks: ReadonlyArray<OrchestrationV2Subagent> = [];
+                let teamReceipts: ReadonlyArray<CompletionReceiptSummary> = [];
+                if (effectiveHandoffIds !== undefined && effectiveHandoffIds.length > 0) {
+                  handoffTasks = yield* loadTasks(scope.thread.threadId, effectiveHandoffIds).pipe(
+                    Effect.orElseSucceed(() => [] as ReadonlyArray<OrchestrationV2Subagent>),
+                  );
+                  teamReceipts =
+                    localStore !== undefined && Option.isSome(localStore)
+                      ? yield* localStore.value
+                          .provide(listTeamCompletionReceipts(localStore.value.scope))
+                          .pipe(
+                            Effect.catchCause(() =>
+                              Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
+                            ),
+                          )
+                      : ([] as ReadonlyArray<CompletionReceiptSummary>);
+                  const normalizedParentWorktree =
+                    parent.thread.worktreePath == null
+                      ? null
+                      : normalizeProjectPathForDispatch(parent.thread.worktreePath);
+                  for (let index = effectiveHandoffIds.length - 1; index >= 0; index -= 1) {
+                    const handoffId = effectiveHandoffIds[index]!;
+                    const handoffReceipt = teamReceipts.find((entry) => entry.taskId === handoffId);
+                    const handoffContext = yield* loadDelegatedTaskContext(
+                      scope.thread.threadId,
+                      handoffId,
+                    ).pipe(Effect.catchCause(() => Effect.undefined));
+                    const handoffSubagent = handoffTasks.find((entry) => entry.id === handoffId);
+                    const readOnlyOrReview = isReadOnlyOrReviewHandoff({
+                      ownerRole: handoffContext?.ownerRole ?? handoffReceipt?.ownerRole,
+                      prompt: handoffSubagent?.prompt,
+                      title: handoffSubagent?.title,
+                    });
+                    const candidateChecklistItemId =
+                      handoffContext?.checklistItemId?.trim() ||
+                      handoffReceipt?.checklistItemId?.trim() ||
+                      undefined;
+                    const candidateBaseSha =
+                      handoffContext?.baseSha?.trim() ||
+                      handoffReceipt?.baseSha?.trim() ||
+                      undefined;
+                    const needRoot = readOnlyOrReview
+                      ? fallbackHandoffRoot === undefined
+                      : primaryHandoffRoot === undefined;
+                    let candidateRoot: string | undefined;
+                    if (needRoot) {
+                      candidateRoot = handoffReceipt?.root?.trim() || undefined;
+                      if (candidateRoot === undefined) {
+                        const handoffChildThreadId =
+                          handoffSubagent?.childThreadId ?? handoffContext?.childThreadId ?? null;
+                        const handoffChildShell =
+                          handoffChildThreadId === null
+                            ? null
+                            : yield* threadManagement
+                                .getThreadShell(handoffChildThreadId)
+                                .pipe(Effect.catchCause(() => Effect.succeed(null)));
+                        const childWorktree = handoffChildShell?.worktreePath?.trim() || undefined;
+                        const contextRoot = handoffContext?.root?.trim() || undefined;
+                        const hasIsolatedChildWorktree =
+                          childWorktree !== undefined &&
+                          (normalizedParentWorktree === null ||
+                            normalizeProjectPathForDispatch(childWorktree) !==
+                              normalizedParentWorktree);
+                        candidateRoot = hasIsolatedChildWorktree
+                          ? childWorktree
+                          : (contextRoot ?? childWorktree);
+                      }
+                    }
+                    if (!readOnlyOrReview) {
+                      if (candidateChecklistItemId !== undefined) {
+                        primaryHandoffChecklistItemIds.push(candidateChecklistItemId);
+                      }
+                      primaryHandoffRoot ??= candidateRoot;
+                      primaryHandoffBaseSha ??= candidateBaseSha;
+                    } else {
+                      if (candidateChecklistItemId !== undefined) {
+                        fallbackHandoffChecklistItemIds.push(candidateChecklistItemId);
+                      }
+                      fallbackHandoffRoot ??= candidateRoot;
+                      fallbackHandoffBaseSha ??= candidateBaseSha;
+                    }
+                  }
+                }
+                let uniqueHandoffChecklistItemId =
+                  primaryHandoffChecklistItemIds.length > 0
+                    ? resolveUniqueChecklistItemId(primaryHandoffChecklistItemIds)
+                    : resolveUniqueChecklistItemId(fallbackHandoffChecklistItemIds);
+                if (
+                  targetChecklistItemId === undefined &&
+                  uniqueHandoffChecklistItemId === undefined &&
+                  primaryHandoffChecklistItemIds.length === 0 &&
+                  fallbackHandoffChecklistItemIds.length === 0 &&
+                  effectiveHandoffIds !== undefined &&
+                  effectiveHandoffIds.length > 0
+                ) {
+                  uniqueHandoffChecklistItemId = yield* resolveChecklistItemIdFromHandoffs(
+                    effectiveHandoffIds,
+                    {
+                      readContext: (id) =>
+                        loadDelegatedTaskContext(scope.thread.threadId, id).pipe(
+                          Effect.catchCause(() => Effect.undefined),
+                        ),
+                      resolveSubagent: (id) => {
+                        const found = handoffTasks.find((entry) => entry.id === id);
+                        return found !== undefined
+                          ? Effect.succeed(found)
+                          : loadTasks(scope.thread.threadId, [id]).pipe(
+                              Effect.map((list) => list[0]),
+                              Effect.orElseSucceed(() => undefined),
+                            );
+                      },
+                      receipts: teamReceipts,
+                    },
+                  );
+                }
+                const resolvedChecklistItemId =
+                  targetChecklistItemId ?? uniqueHandoffChecklistItemId;
+                let checklistItemRoot: string | undefined;
+                let checklistItemBaseSha: string | null | undefined;
+                if (resolvedChecklistItemId !== undefined) {
+                  const checklistStore =
+                    localStore ?? (yield* resolveTeamScopeOption(scope.thread.threadId));
+                  if (Option.isSome(checklistStore)) {
+                    const checklist = yield* checklistStore.value
+                      .provide(readTeamChecklist(checklistStore.value.scope))
+                      .pipe(Effect.catchCause(() => Effect.undefined));
+                    const foundItem = checklist?.items.find(
+                      (item) => item.id === resolvedChecklistItemId,
+                    );
+                    checklistItemRoot = foundItem?.root?.trim() || undefined;
+                    checklistItemBaseSha = foundItem?.baseSha;
+                  }
+                }
+                const worktreeProjectRoot =
+                  input.isolation === "worktree" && parent.thread.worktreePath === null
+                    ? Option.getOrUndefined(
+                        yield* projects
+                          .getById(parent.thread.projectId)
+                          .pipe(Effect.catchCause(() => Effect.succeedNone)),
+                      )?.workspaceRoot
+                    : undefined;
+                const resolvedCwd =
+                  priorChildShell?.worktreePath?.trim() ||
+                  primaryHandoffRoot ||
+                  checklistItemRoot ||
+                  fallbackHandoffRoot ||
+                  (input.isolation === "worktree"
+                    ? (parent.thread.worktreePath ?? worktreeProjectRoot)
+                    : priorContext?.root?.trim() ||
+                      (yield* resolveDelegatedTaskTargetRoot(parent.thread, input.task).pipe(
+                        Effect.catchCause(() => Effect.undefined),
+                      )));
+                return {
+                  cwd: resolvedCwd,
+                  baseSha:
+                    checklistItemBaseSha ??
+                    primaryHandoffBaseSha ??
+                    fallbackHandoffBaseSha ??
+                    priorContext?.baseSha ??
+                    null,
+                  checklistItemId: resolvedChecklistItemId,
+                };
+              }),
             },
             admitLocalDelegation,
           )
-        : yield* admitLocalDelegation;
+        : yield* admitLocalDelegation(undefined);
       const childRunEvent = result.storedEvents.find(
         (stored) => stored.event.type === "run.created" && stored.event.threadId === childThreadId,
       );

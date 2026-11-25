@@ -47,6 +47,7 @@ import {
   normalizeRootErrorSignature,
   queryScratchpadRelevant,
   readTeamChecklist,
+  readTeamDelegatedTaskContext,
   readTeamScratchpad,
   readTeamScratchpadNotes,
   reassignChecklistItem,
@@ -1321,7 +1322,7 @@ it.effect(
           "completed",
         );
 
-        // And settleTeamDelegatedTask succeeds when a valid persisted waiver reason is present
+        // And settleTeamDelegatedTask keeps coder in_progress until passing independent_review settles it completed
         yield* mutateTeamChecklist(scope, {
           action: "update_item",
           id: "item-two-step",
@@ -1339,6 +1340,26 @@ it.effect(
           taskId: taskValidWaiverId,
           terminalRunId: RunId.make("run:waiver-valid-1"),
           terminalStatus: "completed",
+        }).pipe(Effect.provide(configLayer));
+        const afterCoderSettle = yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer));
+        expect(afterCoderSettle.items.find((item) => item.id === "item-two-step")?.status).toBe(
+          "in_progress",
+        );
+
+        const taskValidWaiverReviewId = NodeId.make("node:delegated-valid-waiver-review");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: taskValidWaiverReviewId,
+          childThreadId: ownerA,
+          checklistItemId: "item-two-step",
+          ownerRole: "reviewer",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: taskValidWaiverReviewId,
+          terminalRunId: RunId.make("run:waiver-valid-review-1"),
+          terminalStatus: "completed",
+          verbatimSummary: "PASS\nTwo-step waiver verified.",
+          receiptFinalized: true,
         }).pipe(Effect.provide(configLayer));
         const afterValidSettle = yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer));
         expect(afterValidSettle.items.find((item) => item.id === "item-two-step")?.status).toBe(
@@ -1425,6 +1446,741 @@ it.effect(
         );
         // Two indexed entries reference targetFileAbs, yet disk read/hash runs only once per query.
         expect(targetReadCalls).toBe(1);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "gates implementation and review checklist settlement on independent_review, verdict, and persisted receipt, and preserves reviewDiffFingerprint",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-pad-review-gate-" });
+        const repoDir = path.join(tempDir, "repo");
+        const stateDir = path.join(tempDir, "state");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+
+        const configLayer = ServerConfig.ServerConfig.layerTest(repoDir, stateDir);
+        const scope = yield* teamScratchpadScope(ThreadId.make("thread:team-review-gate")).pipe(
+          Effect.provide(configLayer),
+        );
+
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            {
+              id: "item-gate-1",
+              text: "Implement and pass review",
+              status: "pending",
+              owner: "coder",
+            },
+            { id: "item-gate-done", text: "Already completed item", status: "completed" },
+          ],
+        }).pipe(Effect.provide(configLayer));
+
+        const coderTaskId = NodeId.make("node:gate-coder-1");
+        yield* claimChecklistItemForDelegation(scope, {
+          id: "item-gate-1",
+          claimToken: "claim-coder-1",
+        }).pipe(Effect.provide(configLayer));
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: coderTaskId,
+          childThreadId: ownerA,
+          claimToken: "claim-coder-1",
+          checklistItemId: "item-gate-1",
+          ownerRole: "coder",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* recordTeamCompletionReceipt(
+          scope,
+          decodeCompletionReceiptSummary({
+            id: `rcpt_${coderTaskId}`,
+            taskId: coderTaskId,
+            childThreadId: ownerA,
+            checklistItemId: "item-gate-1",
+            ownerRole: "coder",
+            baseSha: null,
+            headSha: null,
+            root: repoDir,
+            files: ["src/a.ts"],
+            additions: 1,
+            deletions: 0,
+            status: "passed",
+            checks: [{ source: "test", exitCode: 0, errorCount: 0, warningCount: 0 }],
+            completedAt: "2026-11-25T00:00:00.000Z",
+          }),
+        ).pipe(Effect.provide(configLayer));
+
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: coderTaskId,
+          terminalRunId: RunId.make("run:gate-coder-1"),
+          terminalStatus: "completed",
+          verbatimSummary: "Implemented feature and ran unit tests.",
+        }).pipe(Effect.provide(configLayer));
+
+        const afterCoder = (yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        )).items.find((item) => item.id === "item-gate-1");
+        expect(afterCoder?.status).toBe("in_progress");
+        expect(afterCoder?.claim).toBeUndefined();
+        expect(
+          afterCoder?.verificationEvidence?.some(
+            (e) => e.kind === "completion_receipt" && e.passed === true,
+          ),
+        ).toBe(true);
+
+        const reviewFailTaskId = NodeId.make("node:gate-rev-fail");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: reviewFailTaskId,
+          childThreadId: ownerB,
+          checklistItemId: "item-gate-1",
+          ownerRole: "reviewer",
+          baseSha: null,
+          reviewDiffFingerprint: "fp-sha-1",
+        } as Parameters<typeof recordTeamDelegatedTaskContext>[1]).pipe(
+          Effect.provide(configLayer),
+        );
+
+        const loadedContext = yield* readTeamDelegatedTaskContext(scope, reviewFailTaskId).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(
+          (loadedContext as { readonly reviewDiffFingerprint?: string })?.reviewDiffFingerprint,
+        ).toBe("fp-sha-1");
+
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: reviewFailTaskId,
+          terminalRunId: RunId.make("run:gate-rev-fail"),
+          terminalStatus: "completed",
+          verbatimSummary: "### **Verdict:** FAIL\n- Missing null check.",
+        }).pipe(Effect.provide(configLayer));
+
+        const afterFailReview = (yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        )).items.find((item) => item.id === "item-gate-1");
+        expect(afterFailReview?.status).toBe("in_progress");
+
+        const reviewBadReceiptTaskId = NodeId.make("node:gate-rev-bad-rcpt");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: reviewBadReceiptTaskId,
+          childThreadId: ownerB,
+          checklistItemId: "item-gate-1",
+          ownerRole: "reviewer",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* recordTeamCompletionReceipt(
+          scope,
+          decodeCompletionReceiptSummary({
+            id: `rcpt_${reviewBadReceiptTaskId}`,
+            taskId: reviewBadReceiptTaskId,
+            childThreadId: ownerB,
+            checklistItemId: "item-gate-1",
+            ownerRole: "reviewer",
+            baseSha: null,
+            headSha: null,
+            root: repoDir,
+            files: [],
+            additions: 0,
+            deletions: 0,
+            status: "failed",
+            checks: [{ source: "test", exitCode: 1, errorCount: 1, warningCount: 0 }],
+            completedAt: "2026-11-25T00:01:00.000Z",
+          }),
+        ).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: reviewBadReceiptTaskId,
+          terminalRunId: RunId.make("run:gate-rev-bad-rcpt"),
+          terminalStatus: "completed",
+          verbatimSummary: "PASS\nAll checks ran.",
+        }).pipe(Effect.provide(configLayer));
+        expect(
+          (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
+            (item) => item.id === "item-gate-1",
+          )?.status,
+        ).toBe("in_progress");
+
+        const reviewOnDoneId = NodeId.make("node:gate-rev-done");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: reviewOnDoneId,
+          childThreadId: ownerB,
+          checklistItemId: "item-gate-done",
+          ownerRole: "reviewer",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: reviewOnDoneId,
+          terminalRunId: RunId.make("run:gate-rev-done"),
+          terminalStatus: "completed",
+          verbatimSummary: "FAIL\nRegression spotted.",
+        }).pipe(Effect.provide(configLayer));
+        expect(
+          (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
+            (item) => item.id === "item-gate-done",
+          )?.status,
+        ).toBe("completed");
+
+        const reviewPassTaskId = NodeId.make("node:gate-rev-pass");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: reviewPassTaskId,
+          childThreadId: ownerB,
+          checklistItemId: "item-gate-1",
+          ownerRole: "reviewer",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* recordTeamCompletionReceipt(
+          scope,
+          decodeCompletionReceiptSummary({
+            id: `rcpt_${reviewPassTaskId}`,
+            taskId: reviewPassTaskId,
+            childThreadId: ownerB,
+            checklistItemId: "item-gate-1",
+            ownerRole: "reviewer",
+            baseSha: null,
+            headSha: null,
+            root: repoDir,
+            files: [],
+            additions: 0,
+            deletions: 0,
+            status: "passed",
+            checks: [{ source: "verify_cmd", exitCode: 0, errorCount: 0, warningCount: 0 }],
+            completedAt: "2026-11-25T00:02:00.000Z",
+          }),
+        ).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: reviewPassTaskId,
+          terminalRunId: RunId.make("run:gate-rev-pass"),
+          terminalStatus: "completed",
+          verbatimSummary: "**PASS**\n\nEverything matches the spec.",
+        }).pipe(Effect.provide(configLayer));
+
+        const afterPass = (yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        )).items.find((item) => item.id === "item-gate-1");
+        expect(afterPass?.status).toBe("completed");
+        expect(afterPass?.claim).toBeUndefined();
+        expect(
+          afterPass?.verificationEvidence?.some(
+            (e) => e.kind === "independent_review" && e.passed === true,
+          ),
+        ).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "defers review/coder settlement gating until verbatimSummary and finalized receipt are present",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-pad-settle-race-" });
+        const repoDir = path.join(tempDir, "repo");
+        const stateDir = path.join(tempDir, "state");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+
+        const configLayer = ServerConfig.ServerConfig.layerTest(repoDir, stateDir);
+        const scope = yield* teamScratchpadScope(ThreadId.make("thread:team-settle-race")).pipe(
+          Effect.provide(configLayer),
+        );
+
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            { id: "item-rev-empty", text: "Review missing summary", status: "in_progress" },
+            {
+              id: "item-rev-bad-race",
+              text: "Review PASS vs failed receipt race",
+              status: "in_progress",
+            },
+            {
+              id: "item-rev-ok-race",
+              text: "Review PASS vs passed receipt race",
+              status: "in_progress",
+            },
+            { id: "item-coder-race", text: "Coder receipt attachment race", status: "pending" },
+          ],
+        }).pipe(Effect.provide(configLayer));
+
+        // 5a. Completed review with missing verbatimSummary must NOT stamp checklistSettledKey.
+        const revEmptyTaskId = NodeId.make("node:race-rev-empty");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: revEmptyTaskId,
+          childThreadId: ownerB,
+          checklistItemId: "item-rev-empty",
+          ownerRole: "reviewer",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: revEmptyTaskId,
+          terminalRunId: RunId.make("run:race-rev-empty"),
+          terminalStatus: "completed",
+          receiptFinalized: true,
+        }).pipe(Effect.provide(configLayer));
+        const emptyCtx = yield* readTeamDelegatedTaskContext(scope, revEmptyTaskId).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(emptyCtx?.checklistSettledKey).toBeUndefined();
+        expect(
+          (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
+            (i) => i.id === "item-rev-empty",
+          )?.status,
+        ).toBe("in_progress");
+
+        // Subsequent settlement with derived PASS summary completes the item.
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: revEmptyTaskId,
+          terminalRunId: RunId.make("run:race-rev-empty"),
+          terminalStatus: "completed",
+          verbatimSummary: "PASS\nVerified.",
+          receiptFinalized: true,
+        }).pipe(Effect.provide(configLayer));
+        expect(
+          (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
+            (i) => i.id === "item-rev-empty",
+          )?.status,
+        ).toBe("completed");
+
+        // 5b. Review PASS arriving before failed receipt is finalized must NOT prematurely complete.
+        const revBadRaceId = NodeId.make("node:race-rev-bad");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: revBadRaceId,
+          childThreadId: ownerB,
+          checklistItemId: "item-rev-bad-race",
+          ownerRole: "reviewer",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: revBadRaceId,
+          terminalRunId: RunId.make("run:race-rev-bad"),
+          terminalStatus: "completed",
+          verbatimSummary: "PASS\nAll checks ok.",
+        }).pipe(Effect.provide(configLayer));
+        expect(
+          (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
+            (i) => i.id === "item-rev-bad-race",
+          )?.status,
+        ).toBe("in_progress");
+
+        yield* recordTeamCompletionReceipt(
+          scope,
+          decodeCompletionReceiptSummary({
+            id: `rcpt_${revBadRaceId}`,
+            taskId: revBadRaceId,
+            childThreadId: ownerB,
+            checklistItemId: "item-rev-bad-race",
+            ownerRole: "reviewer",
+            baseSha: null,
+            headSha: null,
+            root: repoDir,
+            files: [],
+            additions: 0,
+            deletions: 0,
+            status: "failed",
+            checks: [{ source: "test", exitCode: 1, errorCount: 1, warningCount: 0 }],
+            completedAt: "2026-11-25T00:05:00.000Z",
+          }),
+        ).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: revBadRaceId,
+          terminalRunId: RunId.make("run:race-rev-bad"),
+          terminalStatus: "completed",
+          verbatimSummary: "PASS\nAll checks ok.",
+          receiptFinalized: true,
+        }).pipe(Effect.provide(configLayer));
+        expect(
+          (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
+            (i) => i.id === "item-rev-bad-race",
+          )?.status,
+        ).toBe("in_progress");
+
+        // 5c. Review PASS deferred until passed receipt is finalized, then settles to completed.
+        const revOkRaceId = NodeId.make("node:race-rev-ok");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: revOkRaceId,
+          childThreadId: ownerB,
+          checklistItemId: "item-rev-ok-race",
+          ownerRole: "reviewer",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: revOkRaceId,
+          terminalRunId: RunId.make("run:race-rev-ok"),
+          terminalStatus: "completed",
+          verbatimSummary: "PASS\nLooks clean.",
+        }).pipe(Effect.provide(configLayer));
+        expect(
+          (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
+            (i) => i.id === "item-rev-ok-race",
+          )?.status,
+        ).toBe("in_progress");
+
+        yield* recordTeamCompletionReceipt(
+          scope,
+          decodeCompletionReceiptSummary({
+            id: `rcpt_${revOkRaceId}`,
+            taskId: revOkRaceId,
+            childThreadId: ownerB,
+            checklistItemId: "item-rev-ok-race",
+            ownerRole: "reviewer",
+            baseSha: null,
+            headSha: null,
+            root: repoDir,
+            files: [],
+            additions: 0,
+            deletions: 0,
+            status: "passed",
+            checks: [{ source: "test", exitCode: 0, errorCount: 0, warningCount: 0 }],
+            completedAt: "2026-11-25T00:06:00.000Z",
+          }),
+        ).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: revOkRaceId,
+          terminalRunId: RunId.make("run:race-rev-ok"),
+          terminalStatus: "completed",
+          verbatimSummary: "PASS\nLooks clean.",
+          receiptFinalized: true,
+        }).pipe(Effect.provide(configLayer));
+        const revOkItem = (yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        )).items.find((i) => i.id === "item-rev-ok-race");
+        expect(revOkItem?.status).toBe("completed");
+        expect(
+          revOkItem?.verificationEvidence?.some(
+            (e) =>
+              e.kind === "independent_review" &&
+              e.passed === true &&
+              e.receiptId === `rcpt_${revOkRaceId}`,
+          ),
+        ).toBe(true);
+
+        // 5d. Coder settling before receipt exists clears claim and attaches receipt evidence on re-settlement.
+        const coderRaceId = NodeId.make("node:race-coder");
+        yield* claimChecklistItemForDelegation(scope, {
+          id: "item-coder-race",
+          claimToken: "claim-race-coder",
+        }).pipe(Effect.provide(configLayer));
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: coderRaceId,
+          childThreadId: ownerA,
+          claimToken: "claim-race-coder",
+          checklistItemId: "item-coder-race",
+          ownerRole: "coder",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: coderRaceId,
+          terminalRunId: RunId.make("run:race-coder"),
+          terminalStatus: "completed",
+          verbatimSummary: "Implemented item.",
+        }).pipe(Effect.provide(configLayer));
+        const afterEarlyCoder = (yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        )).items.find((i) => i.id === "item-coder-race");
+        expect(afterEarlyCoder?.status).toBe("in_progress");
+        expect(afterEarlyCoder?.claim).toBeUndefined();
+        const coderCtxBeforeReceipt = yield* readTeamDelegatedTaskContext(scope, coderRaceId).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(coderCtxBeforeReceipt?.checklistSettledKey).toBe(
+          `${coderRaceId}:run:race-coder:completed:pending_receipt`,
+        );
+
+        yield* recordTeamCompletionReceipt(
+          scope,
+          decodeCompletionReceiptSummary({
+            id: `rcpt_${coderRaceId}`,
+            taskId: coderRaceId,
+            childThreadId: ownerA,
+            checklistItemId: "item-coder-race",
+            ownerRole: "coder",
+            baseSha: null,
+            headSha: null,
+            root: repoDir,
+            files: ["src/b.ts"],
+            additions: 2,
+            deletions: 0,
+            status: "passed",
+            checks: [{ source: "test", exitCode: 0, errorCount: 0, warningCount: 0 }],
+            completedAt: "2026-11-25T00:07:00.000Z",
+          }),
+        ).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: coderRaceId,
+          terminalRunId: RunId.make("run:race-coder"),
+          terminalStatus: "completed",
+          verbatimSummary: "Implemented item.",
+          receiptFinalized: true,
+        }).pipe(Effect.provide(configLayer));
+        const afterReceiptCoder = (yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        )).items.find((i) => i.id === "item-coder-race");
+        expect(afterReceiptCoder?.status).toBe("in_progress");
+        expect(
+          afterReceiptCoder?.verificationEvidence?.some(
+            (e) => e.kind === "completion_receipt" && e.receiptId === `rcpt_${coderRaceId}`,
+          ),
+        ).toBe(true);
+        const coderCtxAfterReceipt = yield* readTeamDelegatedTaskContext(scope, coderRaceId).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(coderCtxAfterReceipt?.checklistSettledKey).toBe(
+          `${coderRaceId}:run:race-coder:completed`,
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "keeps specialist implementation roles in_progress until passing independent_review",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-pad-specialists-" });
+        const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+        const scope = yield* teamScratchpadScope(ThreadId.make("thread:team-specialists")).pipe(
+          Effect.provide(configLayer),
+        );
+
+        const specialistRoles = [
+          "debugger",
+          "test-engineer",
+          "performance-specialist",
+          "integration-specialist",
+        ] as const;
+
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: specialistRoles.map((role) => ({
+            id: `item-${role}`,
+            text: `Specialist task for ${role}`,
+            status: "pending",
+          })),
+        }).pipe(Effect.provide(configLayer));
+
+        for (const role of specialistRoles) {
+          const itemId = `item-${role}`;
+          const claimToken = `claim-${role}`;
+          const taskId = NodeId.make(`node:spec-${role}`);
+          yield* claimChecklistItemForDelegation(scope, {
+            id: itemId,
+            claimToken,
+          }).pipe(Effect.provide(configLayer));
+          yield* recordTeamDelegatedTaskContext(scope, {
+            taskId,
+            childThreadId: ownerA,
+            claimToken,
+            checklistItemId: itemId,
+            ownerRole: role,
+            baseSha: null,
+          }).pipe(Effect.provide(configLayer));
+          yield* settleTeamDelegatedTask(scope, {
+            taskId,
+            terminalRunId: RunId.make(`run:spec-${role}`),
+            terminalStatus: "completed",
+            verbatimSummary: `Completed ${role} work.`,
+            receiptFinalized: true,
+          }).pipe(Effect.provide(configLayer));
+        }
+
+        const items = (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items;
+        for (const role of specialistRoles) {
+          const item = items.find((candidate) => candidate.id === `item-${role}`);
+          expect(item?.status).toBe("in_progress");
+          expect(item?.claim).toBeUndefined();
+        }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "does not auto-complete a reopened checklist item on Coder settlement using a stale historical independent_review",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-pad-reopen-" });
+        const repoDir = path.join(tempDir, "repo");
+        const stateDir = path.join(tempDir, "state");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+
+        const configLayer = ServerConfig.ServerConfig.layerTest(repoDir, stateDir);
+        const scope = yield* teamScratchpadScope(ThreadId.make("thread:team-reopen")).pipe(
+          Effect.provide(configLayer),
+        );
+
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            { id: "item-reopen", text: "Reopenable task", status: "pending", owner: "coder" },
+          ],
+        }).pipe(Effect.provide(configLayer));
+
+        const coder1Id = NodeId.make("node:reopen-coder-1");
+        yield* claimChecklistItemForDelegation(scope, {
+          id: "item-reopen",
+          claimToken: "claim-reopen-coder-1",
+        }).pipe(Effect.provide(configLayer));
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: coder1Id,
+          childThreadId: ownerA,
+          claimToken: "claim-reopen-coder-1",
+          checklistItemId: "item-reopen",
+          ownerRole: "coder",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: coder1Id,
+          terminalRunId: RunId.make("run:reopen-coder-1"),
+          terminalStatus: "completed",
+          verbatimSummary: "Initial implementation.",
+          receiptFinalized: true,
+        }).pipe(Effect.provide(configLayer));
+
+        const rev1Id = NodeId.make("node:reopen-rev-1");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: rev1Id,
+          childThreadId: ownerB,
+          checklistItemId: "item-reopen",
+          ownerRole: "reviewer",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* recordTeamCompletionReceipt(
+          scope,
+          decodeCompletionReceiptSummary({
+            id: `rcpt_${rev1Id}`,
+            taskId: rev1Id,
+            childThreadId: ownerB,
+            checklistItemId: "item-reopen",
+            ownerRole: "reviewer",
+            baseSha: null,
+            headSha: null,
+            root: repoDir,
+            files: [],
+            additions: 0,
+            deletions: 0,
+            status: "passed",
+            checks: [{ source: "test", exitCode: 0, errorCount: 0, warningCount: 0 }],
+            completedAt: "2026-11-25T00:10:00.000Z",
+          }),
+        ).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: rev1Id,
+          terminalRunId: RunId.make("run:reopen-rev-1"),
+          terminalStatus: "completed",
+          verbatimSummary: "PASS\nApproved.",
+          receiptFinalized: true,
+        }).pipe(Effect.provide(configLayer));
+        expect(
+          (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
+            (item) => item.id === "item-reopen",
+          )?.status,
+        ).toBe("completed");
+
+        // Reopen the completed item for follow-up work.
+        yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "item-reopen",
+          status: "pending",
+        }).pipe(Effect.provide(configLayer));
+
+        const coder2Id = NodeId.make("node:reopen-coder-2");
+        yield* claimChecklistItemForDelegation(scope, {
+          id: "item-reopen",
+          claimToken: "claim-reopen-coder-2",
+        }).pipe(Effect.provide(configLayer));
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: coder2Id,
+          childThreadId: ownerA,
+          claimToken: "claim-reopen-coder-2",
+          checklistItemId: "item-reopen",
+          ownerRole: "coder",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* recordTeamCompletionReceipt(
+          scope,
+          decodeCompletionReceiptSummary({
+            id: `rcpt_${coder2Id}`,
+            taskId: coder2Id,
+            childThreadId: ownerA,
+            checklistItemId: "item-reopen",
+            ownerRole: "coder",
+            baseSha: null,
+            headSha: null,
+            root: repoDir,
+            files: ["src/followup.ts"],
+            additions: 3,
+            deletions: 1,
+            status: "passed",
+            checks: [{ source: "test", exitCode: 0, errorCount: 0, warningCount: 0 }],
+            completedAt: "2026-11-25T00:11:00.000Z",
+          }),
+        ).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: coder2Id,
+          terminalRunId: RunId.make("run:reopen-coder-2"),
+          terminalStatus: "completed",
+          verbatimSummary: "Follow-up implementation.",
+          receiptFinalized: true,
+        }).pipe(Effect.provide(configLayer));
+
+        const afterCoder2 = (yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        )).items.find((item) => item.id === "item-reopen");
+        expect(afterCoder2?.status).toBe("in_progress");
+        expect(afterCoder2?.claim).toBeUndefined();
+        expect(
+          afterCoder2?.verificationEvidence?.some(
+            (e) => e.kind === "completion_receipt" && e.receiptId === `rcpt_${coder2Id}`,
+          ),
+        ).toBe(true);
+
+        const rev2Id = NodeId.make("node:reopen-rev-2");
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: rev2Id,
+          childThreadId: ownerB,
+          checklistItemId: "item-reopen",
+          ownerRole: "reviewer",
+          baseSha: null,
+        }).pipe(Effect.provide(configLayer));
+        yield* recordTeamCompletionReceipt(
+          scope,
+          decodeCompletionReceiptSummary({
+            id: `rcpt_${rev2Id}`,
+            taskId: rev2Id,
+            childThreadId: ownerB,
+            checklistItemId: "item-reopen",
+            ownerRole: "reviewer",
+            baseSha: null,
+            headSha: null,
+            root: repoDir,
+            files: [],
+            additions: 0,
+            deletions: 0,
+            status: "passed",
+            checks: [{ source: "test", exitCode: 0, errorCount: 0, warningCount: 0 }],
+            completedAt: "2026-11-25T00:12:00.000Z",
+          }),
+        ).pipe(Effect.provide(configLayer));
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: rev2Id,
+          terminalRunId: RunId.make("run:reopen-rev-2"),
+          terminalStatus: "completed",
+          verbatimSummary: "PASS\nRe-verified.",
+          receiptFinalized: true,
+        }).pipe(Effect.provide(configLayer));
+        expect(
+          (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
+            (item) => item.id === "item-reopen",
+          )?.status,
+        ).toBe("completed");
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

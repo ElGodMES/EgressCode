@@ -7,17 +7,20 @@ import {
   formatHandoffContext,
 } from "./delegatedTaskModes.ts";
 import {
-  MAX_CONSECUTIVE_FAILED_REVIEW_DELEGATIONS,
+  MAX_ITEM_REVIEW_PASSES,
+  MAX_STALLED_REVIEW_ATTEMPTS,
   evaluateReviewDelegationRetryStreak,
   formatReviewDelegationRetryCapMessage,
   isReviewOrAuditDelegation,
+  parseReviewVerdict,
   type ReviewDelegationAttemptRecord,
   type ReviewDelegationClassificationSubagent,
 } from "./reviewDelegationRetryCap.ts";
 
 describe("reviewDelegationRetryCap", () => {
-  it("exports the expected consecutive failure cap", () => {
-    assert.equal(MAX_CONSECUTIVE_FAILED_REVIEW_DELEGATIONS, 2);
+  it("exports MAX_STALLED_REVIEW_ATTEMPTS = 2 and MAX_ITEM_REVIEW_PASSES = 4", () => {
+    assert.equal(MAX_STALLED_REVIEW_ATTEMPTS, 2);
+    assert.equal(MAX_ITEM_REVIEW_PASSES, 4);
   });
 
   it("classifies explicit review/audit roles, owner roles, and prompt role markers", () => {
@@ -181,23 +184,20 @@ describe("reviewDelegationRetryCap", () => {
 
     const attempts: ReadonlyArray<ReviewDelegationAttemptRecord> = [
       {
-        kind: "projected",
-        outcome: "failed",
+        outcome: "crashed",
         timestampMs: 1_000,
         projectionIndex: 0,
         taskId: t1,
         failureDetail: "Old failure before completion",
       },
       {
-        kind: "projected",
-        outcome: "completed",
+        outcome: "completed_pass",
         timestampMs: 1_000,
         projectionIndex: 1,
         taskId: t2,
       },
       {
-        kind: "projected",
-        outcome: "failed",
+        outcome: "crashed",
         timestampMs: 1_000,
         sequence: 1,
         taskId: t3,
@@ -205,15 +205,13 @@ describe("reviewDelegationRetryCap", () => {
         failureDetail: "Child provider timed out after 30s",
       },
       {
-        kind: "projected",
         outcome: "cancelled",
         timestampMs: 1_000,
         sequence: 2,
         taskId: t4,
       },
       {
-        kind: "pre_dispatch",
-        outcome: "failed",
+        outcome: "crashed",
         timestampMs: 1_000,
         sequence: 3,
         title: "Reviewer pass 4",
@@ -225,13 +223,13 @@ describe("reviewDelegationRetryCap", () => {
     assert.equal(streak.consecutiveFailures, 2);
     assert.deepEqual(streak.failures, [
       {
-        kind: "projected",
+        outcome: "crashed",
         taskId: t3,
         title: "Reviewer pass 3",
         detail: "Child provider timed out after 30s",
       },
       {
-        kind: "pre_dispatch",
+        outcome: "crashed",
         title: "Reviewer pass 4",
         detail: "Model review-fast is unavailable",
       },
@@ -244,5 +242,245 @@ describe("reviewDelegationRetryCap", () => {
     assert.include(message, "Child provider timed out after 30s");
     assert.include(message, "Model review-fast is unavailable");
     assert.notInclude(message, "Old failure before completion");
+  });
+
+  it("parses review verdicts from decorated first lines and explicit verdict lines without false positives", () => {
+    assert.equal(parseReviewVerdict("FAIL"), "fail");
+    assert.equal(parseReviewVerdict("**FAIL** - missing null check"), "fail");
+    assert.equal(parseReviewVerdict("### FAIL\n- Issue in foo.ts"), "fail");
+    assert.equal(parseReviewVerdict("> `FAIL`\nDetails"), "fail");
+    assert.equal(parseReviewVerdict("- **Verdict:** FAIL\nDetails"), "fail");
+    assert.equal(parseReviewVerdict("## Review\n\nVerdict: FAIL\n- Bug"), "fail");
+    assert.equal(parseReviewVerdict("Verdict: REJECTED"), "fail");
+
+    assert.equal(parseReviewVerdict("PASS"), "pass");
+    assert.equal(parseReviewVerdict("**PASS**\nLooks good."), "pass");
+    assert.equal(parseReviewVerdict("Verdict: APPROVED"), "pass");
+    assert.equal(parseReviewVerdict("## Review\n\n**Verdict:** PASS"), "pass");
+
+    assert.equal(parseReviewVerdict("LGTM"), "unknown");
+    assert.equal(parseReviewVerdict("## Review\nFixed failure earlier."), "unknown");
+    assert.equal(parseReviewVerdict(null), "unknown");
+    assert.equal(parseReviewVerdict(""), "unknown");
+  });
+
+  it("trips stalled breaker after 2 crashes or 2 unchanged-diff FAILs, resets on diff change, and caps item fix loops at 4 passes", () => {
+    const t1 = NodeId.make("node:split-1");
+    const t2 = NodeId.make("node:split-2");
+    const t3 = NodeId.make("node:split-3");
+    const t4 = NodeId.make("node:split-4");
+
+    const crashAttempts: ReadonlyArray<ReviewDelegationAttemptRecord> = [
+      {
+        outcome: "crashed",
+        timestampMs: 1_000,
+        taskId: t1,
+        failureDetail: "Crash A",
+      },
+      {
+        outcome: "crashed",
+        timestampMs: 2_000,
+        taskId: t2,
+        failureDetail: "Crash B",
+      },
+    ];
+    const crashedStreak = evaluateReviewDelegationRetryStreak(crashAttempts);
+    assert.equal(crashedStreak.stalledAttempts, 2);
+    assert.equal(crashedStreak.trippedReason, "stalled");
+
+    const unchangedDiffAttempts: ReadonlyArray<ReviewDelegationAttemptRecord> = [
+      {
+        outcome: "completed_fail",
+        timestampMs: 1_000,
+        taskId: t1,
+        diffFingerprint: "diff-A",
+        failureDetail: "FAIL A1",
+      },
+      {
+        outcome: "completed_fail",
+        timestampMs: 2_000,
+        taskId: t2,
+        diffFingerprint: "diff-A",
+        failureDetail: "FAIL A2",
+      },
+    ];
+    const stalledSameDiff = evaluateReviewDelegationRetryStreak(unchangedDiffAttempts, {
+      currentDiffFingerprint: "diff-A",
+      checklistItemId: "item-1",
+    });
+    assert.equal(stalledSameDiff.stalledAttempts, 2);
+    assert.equal(stalledSameDiff.trippedReason, "stalled");
+
+    const resetNewDiff = evaluateReviewDelegationRetryStreak(unchangedDiffAttempts, {
+      currentDiffFingerprint: "diff-B",
+      checklistItemId: "item-1",
+    });
+    assert.equal(resetNewDiff.stalledAttempts, 0);
+    assert.equal(resetNewDiff.completedPasses, 2);
+    assert.isNull(resetNewDiff.trippedReason);
+
+    const fourPassesChangingDiffs: ReadonlyArray<ReviewDelegationAttemptRecord> = [
+      {
+        outcome: "completed_fail",
+        timestampMs: 1_000,
+        taskId: t1,
+        diffFingerprint: "diff-A",
+        failureDetail: "FAIL 1",
+      },
+      {
+        outcome: "completed_fail",
+        timestampMs: 2_000,
+        taskId: t2,
+        diffFingerprint: "diff-B",
+        failureDetail: "FAIL 2",
+      },
+      {
+        outcome: "cancelled",
+        timestampMs: 2_500,
+        taskId: t3,
+      },
+      {
+        outcome: "completed_fail",
+        timestampMs: 3_000,
+        taskId: t3,
+        diffFingerprint: "diff-C",
+        failureDetail: "FAIL 3",
+      },
+      {
+        outcome: "completed_fail",
+        timestampMs: 4_000,
+        taskId: t4,
+        diffFingerprint: "diff-D",
+        failureDetail: "FAIL 4",
+      },
+    ];
+    const fourPassStreak = evaluateReviewDelegationRetryStreak(fourPassesChangingDiffs, {
+      currentDiffFingerprint: "diff-E",
+      checklistItemId: "item-1",
+    });
+    assert.equal(fourPassStreak.stalledAttempts, 0);
+    assert.equal(fourPassStreak.completedPasses, 4);
+    assert.equal(fourPassStreak.trippedReason, "max_passes");
+    const fourPassMsg = formatReviewDelegationRetryCapMessage(fourPassStreak, {
+      checklistItemId: "item-1",
+    });
+    assert.include(fourPassMsg, "4");
+    assert.match(fourPassMsg, /escalate to the user/i);
+    assert.include(fourPassMsg, "FAIL 4");
+  });
+
+  it("keeps crashed streaks disjoint from unchangedDiffStalled and never trips stalled on undefined diffFingerprint", () => {
+    const t1 = NodeId.make("node:remote-1");
+    const t2 = NodeId.make("node:remote-2");
+    const t3 = NodeId.make("node:remote-3");
+    const t4 = NodeId.make("node:remote-4");
+
+    // Remote/non-git reviews have diffFingerprint: undefined; 2 and 3 FAILs must not trip stalled.
+    const remoteTwoFails: ReadonlyArray<ReviewDelegationAttemptRecord> = [
+      { outcome: "completed_fail", timestampMs: 1_000, taskId: t1, failureDetail: "Remote FAIL 1" },
+      { outcome: "completed_fail", timestampMs: 2_000, taskId: t2, failureDetail: "Remote FAIL 2" },
+    ];
+    const afterTwoRemote = evaluateReviewDelegationRetryStreak(remoteTwoFails, {
+      currentDiffFingerprint: undefined,
+      checklistItemId: "item-remote",
+    });
+    assert.equal(afterTwoRemote.stalledAttempts, 0);
+    assert.equal(afterTwoRemote.completedPasses, 2);
+    assert.isNull(afterTwoRemote.trippedReason);
+
+    const remoteThreeFails: ReadonlyArray<ReviewDelegationAttemptRecord> = [
+      ...remoteTwoFails,
+      { outcome: "completed_fail", timestampMs: 3_000, taskId: t3, failureDetail: "Remote FAIL 3" },
+    ];
+    const afterThreeRemote = evaluateReviewDelegationRetryStreak(remoteThreeFails, {
+      currentDiffFingerprint: undefined,
+      checklistItemId: "item-remote",
+    });
+    assert.equal(afterThreeRemote.stalledAttempts, 0);
+    assert.equal(afterThreeRemote.completedPasses, 3);
+    assert.isNull(afterThreeRemote.trippedReason);
+
+    const remoteFourFails: ReadonlyArray<ReviewDelegationAttemptRecord> = [
+      ...remoteThreeFails,
+      { outcome: "completed_fail", timestampMs: 4_000, taskId: t4, failureDetail: "Remote FAIL 4" },
+    ];
+    const afterFourRemote = evaluateReviewDelegationRetryStreak(remoteFourFails, {
+      currentDiffFingerprint: undefined,
+      checklistItemId: "item-remote",
+    });
+    assert.equal(afterFourRemote.stalledAttempts, 0);
+    assert.equal(afterFourRemote.completedPasses, 4);
+    assert.equal(afterFourRemote.trippedReason, "max_passes");
+
+    // A single crash followed by 1 completed_fail on the same diff must NOT sum to 2 stalled attempts.
+    const crashThenFailSameDiff: ReadonlyArray<ReviewDelegationAttemptRecord> = [
+      {
+        outcome: "crashed",
+        timestampMs: 1_000,
+        taskId: t1,
+        diffFingerprint: "diff-A",
+        failureDetail: "Transient provider crash",
+      },
+      {
+        outcome: "completed_fail",
+        timestampMs: 2_000,
+        taskId: t2,
+        diffFingerprint: "diff-A",
+        failureDetail: "FAIL A1",
+      },
+    ];
+    const crashThenFail = evaluateReviewDelegationRetryStreak(crashThenFailSameDiff, {
+      currentDiffFingerprint: "diff-A",
+      checklistItemId: "item-disjoint",
+    });
+    assert.equal(crashThenFail.stalledAttempts, 1);
+    assert.equal(crashThenFail.completedPasses, 1);
+    assert.isNull(crashThenFail.trippedReason);
+
+    // Crashes in between completed_fail attempts on the same diff do not reset unchanged-diff FAILs,
+    // and the stalled failures report the 2 completed_fail attempts without mixing crash entries.
+    const failCrashFailSameDiff: ReadonlyArray<ReviewDelegationAttemptRecord> = [
+      {
+        outcome: "completed_fail",
+        timestampMs: 1_000,
+        taskId: t1,
+        diffFingerprint: "diff-A",
+        failureDetail: "FAIL A1",
+      },
+      {
+        outcome: "crashed",
+        timestampMs: 2_000,
+        taskId: t2,
+        diffFingerprint: "diff-A",
+        failureDetail: "Transient crash",
+      },
+      {
+        outcome: "completed_fail",
+        timestampMs: 3_000,
+        taskId: t3,
+        diffFingerprint: "diff-A",
+        failureDetail: "FAIL A2",
+      },
+    ];
+    const failCrashFail = evaluateReviewDelegationRetryStreak(failCrashFailSameDiff, {
+      currentDiffFingerprint: "diff-A",
+      checklistItemId: "item-disjoint",
+    });
+    assert.equal(failCrashFail.stalledAttempts, 2);
+    assert.equal(failCrashFail.completedPasses, 2);
+    assert.equal(failCrashFail.trippedReason, "stalled");
+    assert.equal(failCrashFail.failures.length, 2);
+    assert.isTrue(failCrashFail.failures.every((entry) => entry.outcome === "completed_fail"));
+
+    // Two completed_fail attempts on diff-A followed by undefined currentDiffFingerprint must not trip stalled.
+    const undefinedCurrent = evaluateReviewDelegationRetryStreak(
+      [
+        { outcome: "completed_fail", timestampMs: 1_000, taskId: t1, diffFingerprint: "diff-A" },
+        { outcome: "completed_fail", timestampMs: 2_000, taskId: t2, diffFingerprint: "diff-A" },
+      ],
+      { currentDiffFingerprint: undefined, checklistItemId: "item-disjoint" },
+    );
+    assert.equal(undefinedCurrent.stalledAttempts, 0);
+    assert.isNull(undefinedCurrent.trippedReason);
   });
 });

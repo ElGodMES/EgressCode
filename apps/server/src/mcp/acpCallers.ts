@@ -18,9 +18,18 @@ export const ACP_CALLER_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set([
 ]);
 
 /**
- * Effective `mode: "wait"` cap for ACP-harnessed callers. Timing out only unblocks
+ * Effective `mode: "wait"` cap for Antigravity ACP callers. Timing out only unblocks
  * the caller early: the wake upgrade still delivers the result asynchronously.
  */
+export const ACP_ANTIGRAVITY_WAIT_CAP_MS = 150_000;
+
+/**
+ * Effective `mode: "wait"` cap for `acpRegistry` callers (e.g. Devin), keeping wait
+ * calls below harness timeouts while wake upgrades still deliver asynchronously.
+ */
+export const ACP_REGISTRY_WAIT_CAP_MS = 95_000;
+
+/** Default Antigravity wait cap alias preserved for existing callers and tests. */
 export const ACP_WAIT_CAP_MS = 150_000;
 
 /** Inline response byte budget for Antigravity ACP callers (consumed by ws-inline-caps). */
@@ -50,22 +59,13 @@ const resolveConfiguredCallerDriver = (
     : undefined;
 };
 
-export const acpCallerWaitCapMs = (
-  providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "driver">>,
-  providerInstanceId: ProviderInstanceId | undefined,
-): number | undefined => {
-  const driver =
-    providerInstanceId === undefined
-      ? undefined
-      : resolveCallerDriver(providers, providerInstanceId);
-  return driver !== undefined && ACP_CALLER_DRIVERS.has(driver) ? ACP_WAIT_CAP_MS : undefined;
-};
-
-export const acpCallerInlineCapBytes = (input: {
+interface AcpCallerLookupInput {
   readonly providerInstanceId: ProviderInstanceId | undefined;
   readonly providers?: ReadonlyArray<Pick<ServerProvider, "instanceId" | "driver">> | undefined;
   readonly providerInstances?: ProviderInstanceConfigMap | undefined;
-}): number | undefined => {
+}
+
+const resolveAcpCallerDriver = (input: AcpCallerLookupInput): ProviderDriverKind | undefined => {
   const { providerInstanceId } = input;
   if (providerInstanceId === undefined) return undefined;
   const driver =
@@ -80,6 +80,37 @@ export const acpCallerInlineCapBytes = (input: {
         : isProviderDriverKind(providerInstanceId)
           ? ProviderDriverKind.make(providerInstanceId)
           : undefined;
-  if (driver === undefined || !ACP_CALLER_DRIVERS.has(driver)) return undefined;
+  return driver !== undefined && ACP_CALLER_DRIVERS.has(driver) ? driver : undefined;
+};
+
+export function acpCallerWaitCapMs(input: AcpCallerLookupInput): number | undefined;
+export function acpCallerWaitCapMs(
+  providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "driver">>,
+  providerInstanceId: ProviderInstanceId | undefined,
+  providerInstances?: ProviderInstanceConfigMap | undefined,
+): number | undefined;
+export function acpCallerWaitCapMs(
+  inputOrProviders:
+    | AcpCallerLookupInput
+    | ReadonlyArray<Pick<ServerProvider, "instanceId" | "driver">>,
+  providerInstanceId?: ProviderInstanceId | undefined,
+  providerInstances?: ProviderInstanceConfigMap | undefined,
+): number | undefined {
+  const input: AcpCallerLookupInput =
+    "providerInstanceId" in inputOrProviders
+      ? inputOrProviders
+      : {
+          providerInstanceId,
+          providers: inputOrProviders,
+          providerInstances,
+        };
+  const driver = resolveAcpCallerDriver(input);
+  if (driver === undefined) return undefined;
+  return driver === ACP_REGISTRY_DRIVER ? ACP_REGISTRY_WAIT_CAP_MS : ACP_ANTIGRAVITY_WAIT_CAP_MS;
+}
+
+export const acpCallerInlineCapBytes = (input: AcpCallerLookupInput): number | undefined => {
+  const driver = resolveAcpCallerDriver(input);
+  if (driver === undefined) return undefined;
   return driver === ACP_REGISTRY_DRIVER ? ACP_REGISTRY_INLINE_CAP_BYTES : ACP_INLINE_CAP_BYTES;
 };

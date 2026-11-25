@@ -26,6 +26,8 @@ const dependencies = [
 ];
 
 const ChecklistMetadataText = Schema.String.check(Schema.isMaxLength(1_000));
+const ChecklistVerifyCmdText = Schema.String.check(Schema.isMaxLength(2_000));
+const ChecklistAcceptanceCriteriaText = Schema.String.check(Schema.isMaxLength(4_000));
 const ChecklistMetadataParams = {
   root: Schema.optional(ChecklistMetadataText),
   files: Schema.optional(Schema.Array(ChecklistMetadataText).check(Schema.isMaxLength(100))),
@@ -36,8 +38,8 @@ const ChecklistMetadataParams = {
   discoveredFromId: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
   blockedReason: Schema.optional(ChecklistMetadataText),
   failureReason: Schema.optional(ChecklistMetadataText),
-  verifyCmd: Schema.optional(ChecklistMetadataText),
-  acceptanceCriteria: Schema.optional(ChecklistMetadataText),
+  verifyCmd: Schema.optional(ChecklistVerifyCmdText),
+  acceptanceCriteria: Schema.optional(ChecklistAcceptanceCriteriaText),
   baseSha: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
   verificationEvidence: Schema.optional(
     Schema.Array(VerificationEvidence).check(Schema.isMaxLength(50)),

@@ -2,7 +2,14 @@ import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
-import { NodeId, RunAttemptId, TrimmedNonEmptyString } from "./index.ts";
+import {
+  EnvironmentId,
+  NodeId,
+  RunAttemptId,
+  ScheduledTaskId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./index.ts";
 import {
   latestProviderTurnForAttempt,
   CompletionReceiptSummary,
@@ -25,6 +32,7 @@ import {
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
   OrchestrationV2UsageLimitChoice,
+  withMessageSenderNote,
 } from "./orchestrationV2.ts";
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
@@ -46,9 +54,23 @@ it("round-trips legacy and typed scratchpad items through the wire schema", () =
   } as const;
   expect(encode(decode(legacy))).toEqual(legacy);
   expect(encode(decode({ ...typed, root: " /repo " }))).toEqual(typed);
+  expect(encode(decode({ ...typed, acceptanceCriteria: "a".repeat(3_000) }))).toEqual({
+    ...typed,
+    acceptanceCriteria: "a".repeat(3_000),
+  });
+  expect(encode(decode({ ...typed, acceptanceCriteria: "a".repeat(4_000) }))).toEqual({
+    ...typed,
+    acceptanceCriteria: "a".repeat(4_000),
+  });
+  expect(encode(decode({ ...typed, verifyCmd: "v".repeat(2_000) }))).toEqual({
+    ...typed,
+    verifyCmd: "v".repeat(2_000),
+  });
   expect(() => decode({ ...typed, dependsOn: ["legacy", " legacy "] })).toThrow();
   expect(() => decode({ ...typed, files: [""] })).toThrow();
   expect(() => decode({ ...typed, verifyCmd: "one\ntwo" })).toThrow();
+  expect(() => decode({ ...typed, verifyCmd: "v".repeat(2_001) })).toThrow();
+  expect(() => decode({ ...typed, acceptanceCriteria: "a".repeat(4_001) })).toThrow();
   expect(() => decode({ ...typed, baseSha: "a".repeat(129) })).toThrow();
 });
 
@@ -886,5 +908,55 @@ describe("latestProviderTurnForAttempt", () => {
     ];
     expect(latestProviderTurnForAttempt(turns, RunAttemptId.make("goal-attempt"))?.id).toBe("last");
     expect(latestProviderTurnForAttempt(turns, null)).toBeUndefined();
+  });
+});
+
+describe("withMessageSenderNote", () => {
+  const thread = {
+    createdBy: "agent",
+    creationSource: "mcp",
+    senderThreadId: ThreadId.make("t"),
+  } as const;
+  it.each([
+    [
+      thread,
+      "Hi",
+      '[Egress Code: the agent in EC thread "t" sent this message, not the user.]\n\nHi',
+    ],
+    [thread, "", '[Egress Code: the agent in EC thread "t" sent this message, not the user.]'],
+    [thread, " /git/review staged", " /git/review staged"],
+    [thread, "$deploy ship it", "$deploy ship it"],
+    [
+      thread,
+      "$25 left",
+      '[Egress Code: the agent in EC thread "t" sent this message, not the user.]\n\n$25 left',
+    ],
+    [
+      {
+        createdBy: "agent",
+        creationSource: "mcp",
+        linkedSender: {
+          environmentId: EnvironmentId.make("e"),
+          threadId: ThreadId.make("r"),
+          title: "x",
+        },
+      },
+      "Hi",
+      '[Egress Code: the agent in EC thread "r" on linked environment "e" sent this message, not the user.]\n\nHi',
+    ],
+    [
+      { createdBy: "user", creationSource: "web", scheduledTaskId: ScheduledTaskId.make("s") },
+      "Hi",
+      '[Egress Code: scheduled task "s" sent this prompt, not the user typing in this chat.]\n\nHi',
+    ],
+    [
+      { createdBy: "agent", creationSource: "mcp" },
+      "Hi",
+      "[Egress Code: this message came through Egress Code's tools, not from the user typing in this chat.]\n\nHi",
+    ],
+    [{ createdBy: "user", creationSource: "web" }, "Hi", "Hi"],
+    [{ createdBy: "agent", creationSource: "server" }, "Hi", "Hi"],
+  ] as const)("labels %j's message %j for the provider", (message, text, expected) => {
+    expect(withMessageSenderNote(message, text)).toBe(expected);
   });
 });

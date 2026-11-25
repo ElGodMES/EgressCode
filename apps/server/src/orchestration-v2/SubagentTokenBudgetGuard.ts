@@ -274,19 +274,62 @@ export function subagentTokenBudgetHardCommandId(
   return CommandId.make(`command:token-budget-hard:${parentThreadId}:${taskId}`);
 }
 
+function tokenUsageMatchesTurnTotals(
+  tokenUsage: NonNullable<OrchestrationV2ProviderTurn["tokenUsage"]>,
+  turnTokenUsage: NonNullable<OrchestrationV2ProviderTurn["turnTokenUsage"]>,
+): boolean {
+  const turnInput = turnTokenUsage.inputTokens;
+  const turnOutput = turnTokenUsage.outputTokens;
+  if (
+    tokenUsage.inputTokens !== undefined &&
+    turnInput !== undefined &&
+    tokenUsage.inputTokens === turnInput &&
+    (tokenUsage.outputTokens === undefined ||
+      turnOutput === undefined ||
+      tokenUsage.outputTokens === turnOutput)
+  ) {
+    return true;
+  }
+  return (
+    turnInput !== undefined &&
+    turnOutput !== undefined &&
+    tokenUsage.usedTokens > 0 &&
+    tokenUsage.usedTokens === turnInput + turnOutput
+  );
+}
+
 export function extractProviderTurnTokens(
   turn: Pick<OrchestrationV2ProviderTurn, "tokenUsage" | "turnTokenUsage">,
 ): number {
   let liveTokens = 0;
   if (turn.tokenUsage !== undefined) {
-    const inputPlusOutput =
-      (turn.tokenUsage.inputTokens ?? 0) + (turn.tokenUsage.outputTokens ?? 0);
-    liveTokens = Math.max(turn.tokenUsage.usedTokens, inputPlusOutput);
+    // Borrow turnTokenUsage.cachedInputTokens only for usedTokens-only/zeroed snapshots or matching
+    // totals; multi-step turns report single-step tokenUsage alongside cumulative turnTokenUsage.
+    const liveCached =
+      turn.tokenUsage.cachedInputTokens ??
+      (turn.turnTokenUsage?.cachedInputTokens !== undefined &&
+      (turn.tokenUsage.inputTokens === undefined ||
+        (turn.tokenUsage.inputTokens === 0 && (turn.tokenUsage.outputTokens ?? 0) === 0) ||
+        tokenUsageMatchesTurnTotals(turn.tokenUsage, turn.turnTokenUsage))
+        ? turn.turnTokenUsage.cachedInputTokens
+        : 0);
+    const uncachedInputPlusOutput =
+      Math.max(0, (turn.tokenUsage.inputTokens ?? 0) - liveCached) +
+      (turn.tokenUsage.outputTokens ?? 0);
+    const uncachedUsedTokens = Math.max(0, turn.tokenUsage.usedTokens - liveCached);
+    liveTokens = Math.max(uncachedUsedTokens, uncachedInputPlusOutput);
   }
   let turnTokens = 0;
   if (turn.turnTokenUsage !== undefined) {
+    const turnCached =
+      turn.turnTokenUsage.cachedInputTokens ??
+      (turn.tokenUsage?.cachedInputTokens !== undefined &&
+      tokenUsageMatchesTurnTotals(turn.tokenUsage, turn.turnTokenUsage)
+        ? turn.tokenUsage.cachedInputTokens
+        : 0);
+    const uncachedMainInput = Math.max(0, (turn.turnTokenUsage.inputTokens ?? 0) - turnCached);
     turnTokens =
-      (turn.turnTokenUsage.inputTokens ?? 0) +
+      uncachedMainInput +
       (turn.turnTokenUsage.outputTokens ?? 0) +
       (turn.turnTokenUsage.otherUsage?.inputTokens ?? 0) +
       (turn.turnTokenUsage.otherUsage?.outputTokens ?? 0);

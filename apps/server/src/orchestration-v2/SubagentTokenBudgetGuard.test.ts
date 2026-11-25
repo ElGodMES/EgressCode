@@ -283,6 +283,238 @@ describe("Subagent token budget guard", () => {
     );
   });
 
+  it("extractProviderTurnTokens excludes cachedInputTokens without mutating raw telemetry", () => {
+    const tokenUsage = {
+      usedTokens: 845_000,
+      inputTokens: 830_000,
+      cachedInputTokens: 800_000,
+      outputTokens: 15_000,
+      updatedAt: "2026-11-22T17:00:00.000Z",
+    };
+    const turnTokenUsage = {
+      usageScope: "main_agent" as const,
+      usageStatus: "complete" as const,
+      inputTokens: 830_000,
+      cachedInputTokens: 800_000,
+      outputTokens: 15_000,
+      hasSubagents: false,
+    };
+
+    assert.equal(extractProviderTurnTokens({ tokenUsage }), 45_000);
+    assert.equal(tokenUsage.usedTokens, 845_000);
+    assert.equal(tokenUsage.inputTokens, 830_000);
+    assert.equal(tokenUsage.cachedInputTokens, 800_000);
+
+    assert.equal(extractProviderTurnTokens({ turnTokenUsage }), 45_000);
+
+    // ACP usage_update can omit tokenUsage.cachedInputTokens while turnTokenUsage carries it.
+    assert.equal(
+      extractProviderTurnTokens({
+        tokenUsage: { usedTokens: 845_000, updatedAt: "2026-11-22T17:00:00.000Z" },
+        turnTokenUsage,
+      }),
+      45_000,
+    );
+
+    assert.equal(
+      extractProviderTurnTokens({
+        tokenUsage: {
+          usedTokens: 1_500,
+          inputTokens: 1_000,
+          cachedInputTokens: 2_000,
+          outputTokens: 500,
+          updatedAt: "2026-11-22T17:00:00.000Z",
+        },
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          inputTokens: 1_000,
+          cachedInputTokens: 2_000,
+          outputTokens: 500,
+          hasSubagents: false,
+        },
+      }),
+      500,
+    );
+
+    const taskId = NodeId.make("node:task-cached");
+    const run = makeRun({
+      id: RunId.make("run:cached"),
+      ordinal: 1,
+      delegatedTaskId: taskId,
+      rootNodeId: NodeId.make("node:run-cached"),
+      activeAttemptId: RunAttemptId.make("attempt:cached"),
+    });
+    const turn = makeProviderTurn({
+      id: ProviderTurnId.make("turn:cached"),
+      runAttemptId: RunAttemptId.make("attempt:cached"),
+      nodeId: NodeId.make("node:run-cached"),
+      tokenUsage,
+      turnTokenUsage,
+    });
+    const child: SubagentTokenBudgetChildRecords = {
+      thread: { forkedFrom: { type: "node", nodeId: taskId } },
+      runs: [run],
+      messages: [],
+      attempts: [
+        { id: RunAttemptId.make("attempt:cached"), runId: run.id, providerTurnId: turn.id },
+      ],
+      providerTurns: [turn],
+    };
+    const usedTokens = aggregateSubagentTokens(child, taskId, turn);
+    assert.equal(usedTokens, 45_000);
+
+    const evaluated = evaluateSubagentTokenBudget({
+      budget: { soft: 64_000, hard: 100_000 },
+      previousState: undefined,
+      usedTokens,
+      isActive: true,
+    });
+    assert.equal(evaluated.nextState.usedTokens, 45_000);
+    assert.equal(evaluated.nextState.softWarningIssued, false);
+    assert.equal(evaluated.nextState.hardLimitTriggered, false);
+    assert.equal(evaluated.shouldEmitSoftWarning, false);
+    assert.equal(evaluated.shouldTriggerHardLimit, false);
+
+    // Multi-step turn: single-step tokenUsage has 80_000 uncached tokens while cumulative
+    // turnTokenUsage has 795_000 cached tokens; must not subtract cumulative cache from step input.
+    assert.equal(
+      extractProviderTurnTokens({
+        tokenUsage: {
+          usedTokens: 100_000,
+          inputTokens: 95_000,
+          cachedInputTokens: 20_000,
+          outputTokens: 5_000,
+          updatedAt: "2026-11-22T17:00:00.000Z",
+        },
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "partial",
+          inputTokens: 800_000,
+          cachedInputTokens: 795_000,
+          outputTokens: 1_000,
+          hasSubagents: false,
+        },
+      }),
+      80_000,
+    );
+
+    // Same-turn totals where turnTokenUsage omits cachedInputTokens while tokenUsage includes it.
+    assert.equal(
+      extractProviderTurnTokens({
+        tokenUsage,
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          inputTokens: 830_000,
+          outputTokens: 15_000,
+          hasSubagents: false,
+        },
+      }),
+      45_000,
+    );
+
+    // Multi-step turn where turnTokenUsage omits cachedInputTokens on different totals must not
+    // borrow step-level tokenUsage.cachedInputTokens.
+    assert.equal(
+      extractProviderTurnTokens({
+        tokenUsage: {
+          usedTokens: 100_000,
+          inputTokens: 95_000,
+          cachedInputTokens: 80_000,
+          outputTokens: 5_000,
+          updatedAt: "2026-11-22T17:00:00.000Z",
+        },
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "partial",
+          inputTokens: 50_000,
+          outputTokens: 5_000,
+          hasSubagents: false,
+        },
+      }),
+      55_000,
+    );
+  });
+
+  it("extractProviderTurnTokens borrows turnTokenUsage.cachedInputTokens for matching ACP tokenUsage totals", () => {
+    const turnTokenUsage = {
+      usageScope: "main_agent" as const,
+      usageStatus: "complete" as const,
+      inputTokens: 830_000,
+      cachedInputTokens: 800_000,
+      outputTokens: 15_000,
+      hasSubagents: false,
+    };
+    const usedTokens = extractProviderTurnTokens({
+      tokenUsage: {
+        usedTokens: 845_000,
+        inputTokens: 830_000,
+        outputTokens: 15_000,
+        updatedAt: "2026-11-22T17:00:00.000Z",
+      },
+      turnTokenUsage,
+    });
+    assert.equal(usedTokens, 45_000);
+    const evaluated = evaluateSubagentTokenBudget({
+      budget: { soft: 64_000, hard: 100_000 },
+      previousState: undefined,
+      usedTokens,
+      isActive: true,
+    });
+    assert.equal(evaluated.nextState.hardLimitTriggered, false);
+  });
+
+  it("extractProviderTurnTokens borrows turnTokenUsage.cachedInputTokens for zeroed ACP tokenUsage breakdowns", () => {
+    const turnTokenUsage = {
+      usageScope: "main_agent" as const,
+      usageStatus: "complete" as const,
+      inputTokens: 830_000,
+      cachedInputTokens: 800_000,
+      outputTokens: 15_000,
+      hasSubagents: false,
+    };
+    const usedTokens = extractProviderTurnTokens({
+      tokenUsage: {
+        usedTokens: 845_000,
+        inputTokens: 0,
+        outputTokens: 0,
+        updatedAt: "2026-11-22T17:00:00.000Z",
+      },
+      turnTokenUsage,
+    });
+    assert.equal(usedTokens, 45_000);
+    const evaluated = evaluateSubagentTokenBudget({
+      budget: { soft: 64_000, hard: 100_000 },
+      previousState: undefined,
+      usedTokens,
+      isActive: true,
+    });
+    assert.equal(evaluated.nextState.hardLimitTriggered, false);
+  });
+
+  it("extractProviderTurnTokens does not subtract cumulative turnTokenUsage.cachedInputTokens from non-matching multi-step tokenUsage", () => {
+    assert.equal(
+      extractProviderTurnTokens({
+        tokenUsage: {
+          usedTokens: 100_000,
+          inputTokens: 95_000,
+          outputTokens: 5_000,
+          updatedAt: "2026-11-22T17:00:00.000Z",
+        },
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "partial",
+          inputTokens: 800_000,
+          cachedInputTokens: 795_000,
+          outputTokens: 1_000,
+          hasSubagents: false,
+        },
+      }),
+      100_000,
+    );
+  });
+
   it("aggregateSubagentTokens sums distinct providerTurn ids idempotently and isolates follow-up tasks", () => {
     const initialTaskId = NodeId.make("node:task-initial");
     const followUpTaskId = NodeId.make("node:task-followup");

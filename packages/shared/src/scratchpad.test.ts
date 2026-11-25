@@ -144,6 +144,42 @@ describe("scratchpad", () => {
       ok: false,
       error: expect.stringMatching(/verifyCmd/),
     });
+    const criteria3000 = "c".repeat(3_000);
+    const criteria4000 = "d".repeat(4_000);
+    const verify2000 = "v".repeat(2_000);
+    const longAdded = addChecklistItem([], {
+      text: "Long metadata",
+      verifyCmd: verify2000,
+      acceptanceCriteria: criteria3000,
+    });
+    expect(longAdded).toMatchObject({
+      ok: true,
+      item: {
+        verifyCmd: verify2000,
+        acceptanceCriteria: criteria3000,
+      },
+    });
+    if (!longAdded.ok) throw new Error(longAdded.error);
+    const longPatched = patchChecklistItem(longAdded.items, {
+      id: longAdded.item.id,
+      acceptanceCriteria: criteria4000,
+    });
+    expect(longPatched).toMatchObject({
+      ok: true,
+      item: {
+        verifyCmd: verify2000,
+        acceptanceCriteria: criteria4000,
+      },
+    });
+    if (!longPatched.ok) throw new Error(longPatched.error);
+    const serialized = serializeScratchpad({ checklist: longPatched.items, notes: "" });
+    expect(parseScratchpad(serialized).checklist).toEqual(longPatched.items);
+    expect(
+      addChecklistItem([], { text: "Too long verify", verifyCmd: "v".repeat(2_001) }),
+    ).toMatchObject({ ok: false, error: expect.stringMatching(/verifyCmd/) });
+    expect(
+      addChecklistItem([], { text: "Too long criteria", acceptanceCriteria: "a".repeat(4_001) }),
+    ).toMatchObject({ ok: false, error: expect.stringMatching(/acceptanceCriteria/) });
     expect(
       addChecklistItem([], {
         text: "Too many files",

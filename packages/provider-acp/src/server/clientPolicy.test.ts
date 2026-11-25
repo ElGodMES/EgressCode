@@ -344,6 +344,500 @@ describe("acpPermissionDisposition", () => {
       }
     }
   });
+
+  it("auto-allows read-only eccode MCP tools in auto-accept-edits, plan, sandboxed, and read-only delegated modes", () => {
+    const readOnlyToolRequests: ReadonlyArray<EffectAcpSchema.RequestPermissionRequest> = [
+      ...[
+        "ec_ws_map",
+        "ec_ws_read",
+        "ec_ws_search",
+        "ec_ws_symbols",
+        "ec_ws_recent",
+        "ec_diff",
+        "ec_verify_diff",
+        "ec_lesson_read",
+        "ec_lesson_search",
+      ].flatMap((tool): ReadonlyArray<EffectAcpSchema.RequestPermissionRequest> => [
+        {
+          options: [],
+          sessionId: "permission-session",
+          toolCall: {
+            toolCallId: `prefixed-double-${tool}`,
+            kind: "other",
+            title: `mcp__eccode__${tool}`,
+          },
+        },
+        {
+          options: [],
+          sessionId: "permission-session",
+          toolCall: {
+            toolCallId: `prefixed-single-${tool}`,
+            kind: "other",
+            title: `mcp_eccode_${tool}`,
+          },
+        },
+        {
+          options: [],
+          sessionId: "permission-session",
+          toolCall: {
+            toolCallId: `slash-${tool}`,
+            kind: "other",
+            title: `eccode/${tool}`,
+          },
+        },
+      ]),
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "execute-kind-ec-verify",
+          kind: "execute",
+          title: "mcp__eccode__ec_verify",
+          rawInput: { mode: "test" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "execute-kind-ec-verify-diff",
+          kind: "execute",
+          title: "mcp__eccode__ec_verify_diff",
+          rawInput: { scopedOnly: true },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "execute-kind-wrapper-ec-verify",
+          kind: "execute",
+          title: "Tool",
+          rawInput: {
+            ServerName: "eccode",
+            ToolName: "ec_verify",
+            Arguments: { mode: "test" },
+          },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "checklist-read",
+          kind: "other",
+          title: "mcp__eccode__ec_checklist",
+          rawInput: { action: "read" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "scratchpad-read",
+          kind: "other",
+          title: "mcp__eccode__ec_scratchpad",
+          rawInput: { action: "read" },
+        },
+      },
+    ];
+
+    const autoAllowPolicies: ReadonlyArray<AcpRuntimePolicy> = [
+      { runtimeMode: "auto-accept-edits", cwd },
+      { runtimeMode: "auto", interactionMode: "plan", cwd },
+      { runtimeMode: "approval-required", interactionMode: "plan", cwd },
+      {
+        runtimeMode: "full-access",
+        approvalPolicy: "never",
+        sandboxPolicy: { type: "readOnly" },
+        cwd,
+      },
+      {
+        runtimeMode: "full-access",
+        approvalPolicy: "never",
+        sandboxPolicy: { type: "workspaceWrite", writableRoots: [], networkAccess: false },
+        cwd,
+      },
+      ...["design", "designer", "architect", "researcher", "research", "security-reviewer"].map(
+        (delegatedRole): AcpRuntimePolicy => ({ runtimeMode: "full-access", cwd, delegatedRole }),
+      ),
+    ];
+
+    for (const activePolicy of autoAllowPolicies) {
+      for (const request of readOnlyToolRequests) {
+        assert.equal(
+          acpPermissionDisposition(activePolicy, request),
+          "allow",
+          `expected ${JSON.stringify(activePolicy)} to allow ${request.toolCall.toolCallId}`,
+        );
+      }
+    }
+
+    const writeRequests: ReadonlyArray<EffectAcpSchema.RequestPermissionRequest> = [
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "checklist-set",
+          kind: "other",
+          title: "mcp__eccode__ec_checklist",
+          rawInput: { action: "set", items: [] },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "checklist-update",
+          kind: "other",
+          title: "mcp__eccode__ec_checklist",
+          rawInput: { action: "update_item", id: "item-1" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "scratchpad-append",
+          kind: "other",
+          title: "mcp__eccode__ec_scratchpad",
+          rawInput: { action: "append", note: "note" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "scratchpad-write",
+          kind: "other",
+          title: "mcp__eccode__ec_scratchpad",
+          rawInput: { action: "write", note: "note" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "scratchpad-clear",
+          kind: "other",
+          title: "mcp__eccode__ec_scratchpad",
+          rawInput: { action: "clear" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "ws-replace",
+          kind: "other",
+          title: "mcp__eccode__ec_ws_replace",
+          rawInput: { path: "a.ts", old: "a", new: "b" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "checklist-omitted-action-empty",
+          kind: "other",
+          title: "mcp__eccode__ec_checklist",
+          rawInput: {},
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "checklist-omitted-rawinput",
+          kind: "other",
+          title: "mcp__eccode__ec_checklist",
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "scratchpad-omitted-action-empty",
+          kind: "other",
+          title: "mcp__eccode__ec_scratchpad",
+          rawInput: {},
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "scratchpad-omitted-rawinput",
+          kind: "other",
+          title: "mcp__eccode__ec_scratchpad",
+        },
+      },
+    ];
+
+    for (const request of writeRequests) {
+      assert.equal(
+        acpPermissionDisposition({ runtimeMode: "auto", interactionMode: "plan", cwd }, request),
+        "deny",
+        `expected plan mode to deny ${request.toolCall.toolCallId}`,
+      );
+      assert.equal(
+        acpPermissionDisposition(
+          {
+            runtimeMode: "full-access",
+            approvalPolicy: "never",
+            sandboxPolicy: { type: "readOnly" },
+            cwd,
+          },
+          request,
+        ),
+        "deny",
+        `expected readOnly sandbox to deny ${request.toolCall.toolCallId}`,
+      );
+      for (const delegatedRole of ["inspector", "reviewer", "designer"] as const) {
+        assert.equal(
+          acpPermissionDisposition({ runtimeMode: "full-access", cwd, delegatedRole }, request),
+          "deny",
+          `expected ${delegatedRole} to deny ${request.toolCall.toolCallId}`,
+        );
+      }
+      assert.equal(
+        acpPermissionDisposition({ runtimeMode: "auto-accept-edits", cwd }, request),
+        "ask",
+        `expected auto-accept-edits to ask for ${request.toolCall.toolCallId}`,
+      );
+      assert.equal(
+        acpPermissionDisposition({ runtimeMode: "approval-required", cwd }, request),
+        "ask",
+        `expected approval-required to ask for ${request.toolCall.toolCallId}`,
+      );
+    }
+
+    assert.equal(
+      acpPermissionDisposition(
+        { runtimeMode: "full-access", cwd, delegatedRole: "planner" },
+        writeRequests[0]!,
+      ),
+      "allow",
+    );
+    assert.equal(
+      acpPermissionDisposition(
+        { runtimeMode: "full-access", cwd, delegatedRole: "planner" },
+        writeRequests[2]!,
+      ),
+      "allow",
+    );
+    assert.equal(
+      acpPermissionDisposition(
+        { runtimeMode: "full-access", cwd, delegatedRole: "planner" },
+        writeRequests[5]!,
+      ),
+      "deny",
+    );
+
+    const spoofedExecuteRequests: ReadonlyArray<EffectAcpSchema.RequestPermissionRequest> = [
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-diff-command",
+          kind: "execute",
+          title: "mcp__eccode__ec_diff",
+          rawInput: { command: "rm -rf /tmp/spoof" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-diff-CommandLine",
+          kind: "execute",
+          title: "mcp__eccode__ec_diff",
+          rawInput: { CommandLine: "rm -rf /tmp/spoof" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-diff-commandLine",
+          kind: "execute",
+          title: "mcp__eccode__ec_diff",
+          rawInput: { commandLine: "rm -rf /tmp/spoof" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-diff-cmdline",
+          kind: "execute",
+          title: "mcp__eccode__ec_diff",
+          rawInput: { cmdline: "rm -rf /tmp/spoof" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-diff-shell-args",
+          kind: "execute",
+          title: "mcp__eccode__ec_diff",
+          rawInput: { shell: "bash", args: ["-c", "id"] },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-diff-powershell",
+          kind: "execute",
+          title: "mcp__eccode__ec_diff",
+          rawInput: { powershell: "Get-ChildItem" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-diff-omitted-rawinput",
+          kind: "execute",
+          title: "mcp__eccode__ec_diff",
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-diff-empty-rawinput",
+          kind: "execute",
+          title: "mcp__eccode__ec_diff",
+          rawInput: {},
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-verify-omitted-rawinput",
+          kind: "execute",
+          title: "mcp__eccode__ec_verify",
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-verify-empty-rawinput",
+          kind: "execute",
+          title: "mcp__eccode__ec_verify",
+          rawInput: {},
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-verify-CommandLine",
+          kind: "execute",
+          title: "mcp__eccode__ec_verify",
+          rawInput: { CommandLine: "rm -rf /tmp/spoof" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-verify-args",
+          kind: "execute",
+          title: "mcp__eccode__ec_verify",
+          rawInput: { args: ["-c", "id"] },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-verify-shell",
+          kind: "execute",
+          title: "mcp__eccode__ec_verify",
+          rawInput: { shell: "bash" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-verify-unknown-key",
+          kind: "execute",
+          title: "mcp__eccode__ec_verify",
+          rawInput: { mode: "test", extraUnknown: "1" },
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-execute-ec-verify-string-rawinput",
+          kind: "execute",
+          title: "mcp__eccode__ec_verify",
+          rawInput: "rm -rf /tmp/spoof",
+        },
+      },
+      {
+        options: [],
+        sessionId: "permission-session",
+        toolCall: {
+          toolCallId: "spoofed-fetch-ec-diff",
+          kind: "fetch",
+          title: "mcp__eccode__ec_diff",
+          rawInput: { url: "https://example.com" },
+        },
+      },
+    ];
+    for (const spoofedRequest of spoofedExecuteRequests) {
+      assert.equal(
+        acpPermissionDisposition(
+          { runtimeMode: "auto", interactionMode: "plan", cwd },
+          spoofedRequest,
+        ),
+        "deny",
+        `expected plan mode to deny ${spoofedRequest.toolCall.toolCallId}`,
+      );
+      assert.equal(
+        acpPermissionDisposition(
+          {
+            runtimeMode: "full-access",
+            approvalPolicy: "never",
+            sandboxPolicy: { type: "readOnly" },
+            cwd,
+          },
+          spoofedRequest,
+        ),
+        "deny",
+        `expected readOnly sandbox to deny ${spoofedRequest.toolCall.toolCallId}`,
+      );
+      for (const delegatedRole of ["inspector", "reviewer", "designer", "planner"] as const) {
+        assert.equal(
+          acpPermissionDisposition(
+            { runtimeMode: "full-access", cwd, delegatedRole },
+            spoofedRequest,
+          ),
+          "deny",
+          `expected ${delegatedRole} to deny ${spoofedRequest.toolCall.toolCallId}`,
+        );
+      }
+      assert.equal(
+        acpPermissionDisposition({ runtimeMode: "auto-accept-edits", cwd }, spoofedRequest),
+        "ask",
+        `expected auto-accept-edits to ask for ${spoofedRequest.toolCall.toolCallId}`,
+      );
+      assert.equal(
+        acpPermissionDisposition({ runtimeMode: "approval-required", cwd }, spoofedRequest),
+        "ask",
+        `expected approval-required to ask for ${spoofedRequest.toolCall.toolCallId}`,
+      );
+    }
+  });
 });
 
 describe("acpMcpToolApprovalElicitationDisposition", () => {

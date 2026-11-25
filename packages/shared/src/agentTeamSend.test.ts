@@ -164,6 +164,7 @@ describe("buildAgentTeamLeadPrompt", () => {
       "never duplicate or leak Coder prose to Reviewer",
       "zero-chat/zero-scratchpad Reviewer",
       "handoffTaskIds: [coderTaskId]",
+      'Route Reviewer FAIL findings back to Coder (`role: "implementation"`) instead of editing directly',
       "Orchestrator marks ec_checklist completed with verificationEvidence only after Reviewer PASS.",
       "ALL checklist items are completed and verified by Reviewer",
     ]) {

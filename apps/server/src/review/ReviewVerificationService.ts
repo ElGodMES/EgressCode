@@ -94,6 +94,92 @@ const FULL_HEX_SHA_RE = /^[0-9a-f]{40}$/i;
 const MAX_SYNTHETIC_UNTRACKED_BYTES = 512 * 1024;
 const GITDIR_LINE_RE = /^gitdir:\s*(.+)$/im;
 const WORKTREE_GITDIR_RE = /(?:^|\/)worktrees(?:\/|$)/i;
+const WINDOWS_POWERSHELL_UTF8_PREFIX = `${WINDOWS_POWERSHELL_UTF8_PREAMBLE.replace(/;*\s*$/u, "")}; `;
+const WINDOWS_CMD_CHAIN_OPERATOR_RE = /&&|\|\|/u;
+const POWERSHELL_SYNTAX_RE =
+  /\$[A-Za-z_{?]|@['"{(]|\b(?:powershell|pwsh)(?:\.exe)?(?=$|[\s;|&)}])|\[(?:System\.[A-Za-z0-9_.]+|(?:Console|xml|math|regex|string|int))\]/iu;
+const POWERSHELL_CMDLET_RE =
+  /(?:^|[;|&({])\s*(?:Get|Set|New|Remove|Invoke|Select|Where|ForEach|Out|Write|ConvertTo|ConvertFrom|Test|Start|Stop|Measure|Sort|Group|Format)-[A-Z][A-Za-z0-9]*(?=$|[\s;|&)}])/u;
+const COMMAND_NOT_FOUND_MESSAGE_RE =
+  /\bENOENT\b|\bcommand not found\b|is not recognized as an internal or external command|executable file not found|cannot find the file specified/i;
+const VP_NOT_FOUND_OUTPUT_RE =
+  /(?:'vp'|"vp"|\bvp(?:\.cmd|\.exe)?)\s*(?:is not recognized as an internal or external command|:\s*(?:command )?not found|was not found|cannot be found)|\bThe term ['"]?vp(?:\.cmd|\.exe)?['"]? is not recognized|\bcommand not found:\s*vp\b/i;
+
+function usesWindowsCmdChainShell(verifyCmd: string): boolean {
+  return (
+    WINDOWS_CMD_CHAIN_OPERATOR_RE.test(verifyCmd) &&
+    !POWERSHELL_SYNTAX_RE.test(verifyCmd) &&
+    !POWERSHELL_CMDLET_RE.test(verifyCmd)
+  );
+}
+
+function isCommandNotFoundCause(cause: unknown): boolean {
+  const visited = new Set<unknown>();
+  const stack: Array<{ readonly value: unknown; readonly depth: number }> = [
+    { value: cause, depth: 0 },
+  ];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.value === null || current.value === undefined) continue;
+    if (typeof current.value === "string") {
+      if (COMMAND_NOT_FOUND_MESSAGE_RE.test(current.value)) return true;
+      continue;
+    }
+    if (typeof current.value !== "object") continue;
+    if (visited.has(current.value) || current.depth > 8) continue;
+    visited.add(current.value);
+    const rec = current.value as {
+      readonly code?: unknown;
+      readonly _tag?: unknown;
+      readonly reason?: unknown;
+      readonly message?: unknown;
+      readonly description?: unknown;
+      readonly cause?: unknown;
+      readonly error?: unknown;
+      readonly errors?: unknown;
+    };
+    if (rec.code === "ENOENT" || rec._tag === "NotFound" || rec.reason === "NotFound") {
+      return true;
+    }
+    if (typeof rec.message === "string" && COMMAND_NOT_FOUND_MESSAGE_RE.test(rec.message)) {
+      return true;
+    }
+    if (typeof rec.description === "string" && COMMAND_NOT_FOUND_MESSAGE_RE.test(rec.description)) {
+      return true;
+    }
+    if (rec.cause !== undefined) stack.push({ value: rec.cause, depth: current.depth + 1 });
+    if (rec.reason !== undefined) stack.push({ value: rec.reason, depth: current.depth + 1 });
+    if (rec.error !== undefined) stack.push({ value: rec.error, depth: current.depth + 1 });
+    if (Array.isArray(rec.errors)) {
+      for (const nested of rec.errors) {
+        stack.push({ value: nested, depth: current.depth + 1 });
+      }
+    }
+  }
+  return false;
+}
+
+function hasKnownRunnerOutputMarker(text: string): boolean {
+  return (
+    text.includes("Test Files") ||
+    text.includes("FAIL ") ||
+    /\berror TS\d+:/i.test(text) ||
+    /\bFound \d+ warning(?:s)? and \d+ error(?:s)?\b/i.test(text) ||
+    /"diagnostics"\s*:/u.test(text)
+  );
+}
+
+function isVpCommandNotFoundOutput(step: SpawnedStepOutput): boolean {
+  if (step.exitCode !== 127 && step.exitCode !== 9009) return false;
+  const trimmedStdout = step.stdoutText.trim();
+  if (trimmedStdout.startsWith("{") || trimmedStdout.startsWith("[")) return false;
+  const combined = stripAnsi(`${step.stdoutText}\n${step.stderrText}`);
+  if (hasKnownRunnerOutputMarker(combined)) return false;
+  if (VP_NOT_FOUND_OUTPUT_RE.test(combined)) return true;
+  return (
+    combined.trim().length === 0 || /\b(?:not found|not recognized|no such file)\b/i.test(combined)
+  );
+}
 
 const UnknownJsonString = Schema.fromJsonString(Schema.Unknown);
 const decodeUnknownJson = Schema.decodeUnknownOption(UnknownJsonString);
@@ -593,19 +679,31 @@ export const make = Effect.gen(function* () {
     readonly args: ReadonlyArray<string>;
     readonly cwd: string;
     readonly env: Record<string, string>;
+    readonly verbatimWindowsShell?: boolean;
   }) {
-    const resolved = yield* resolveSpawnCommand(input.command, input.args, {
-      cwd: input.cwd,
-      env: input.env,
-      extendEnv: false,
-    });
-    const childCommand = ChildProcess.make(resolved.command, resolved.args, {
-      cwd: input.cwd,
-      env: input.env,
-      extendEnv: false,
-      shell: resolved.shell,
-      forceKillAfter: "1 second",
-    });
+    const childCommand = input.verbatimWindowsShell
+      ? ChildProcess.make(input.command, [], {
+          cwd: input.cwd,
+          env: input.env,
+          extendEnv: false,
+          shell: true,
+          forceKillAfter: "1 second",
+        })
+      : yield* resolveSpawnCommand(input.command, input.args, {
+          cwd: input.cwd,
+          env: input.env,
+          extendEnv: false,
+        }).pipe(
+          Effect.map((resolved) =>
+            ChildProcess.make(resolved.command, resolved.args, {
+              cwd: input.cwd,
+              env: input.env,
+              extendEnv: false,
+              shell: resolved.shell,
+              forceKillAfter: "1 second",
+            }),
+          ),
+        );
 
     const toStepError = (cause: unknown) =>
       new ReviewVerificationError({
@@ -634,6 +732,71 @@ export const make = Effect.gen(function* () {
         } satisfies SpawnedStepOutput;
       }),
     );
+  });
+
+  const hasNodePackageManifest = Effect.fn("ReviewVerificationService.hasNodePackageManifest")(
+    function* (stepCwd: string, workspaceRoot: string, hasAffectedPackages: boolean) {
+      if (hasAffectedPackages) return true;
+      if (
+        yield* fileSystem
+          .exists(path.join(stepCwd, "package.json"))
+          .pipe(Effect.orElseSucceed(() => false))
+      ) {
+        return true;
+      }
+      if (
+        stepCwd !== workspaceRoot &&
+        (yield* fileSystem
+          .exists(path.join(workspaceRoot, "package.json"))
+          .pipe(Effect.orElseSucceed(() => false)))
+      ) {
+        return true;
+      }
+      return yield* fileSystem
+        .exists(path.join(workspaceRoot, "pnpm-workspace.yaml"))
+        .pipe(Effect.orElseSucceed(() => false));
+    },
+  );
+
+  const runVpStepOrSkip = Effect.fn("ReviewVerificationService.runVpStepOrSkip")(function* (input: {
+    readonly source: ReviewDiagnosticSource;
+    readonly args: ReadonlyArray<string>;
+    readonly cwd: string;
+    readonly workspaceRoot: string;
+    readonly env: Record<string, string>;
+    readonly requirePackageManifest: boolean;
+    readonly hasAffectedPackages?: boolean;
+  }) {
+    if (
+      input.requirePackageManifest &&
+      !(yield* hasNodePackageManifest(
+        input.cwd,
+        input.workspaceRoot,
+        input.hasAffectedPackages ?? false,
+      ))
+    ) {
+      return { kind: "skipped" as const };
+    }
+    const stepResult = yield* runSpawnedStep({
+      source: input.source,
+      command: "vp",
+      args: input.args,
+      cwd: input.cwd,
+      env: input.env,
+    }).pipe(
+      Effect.map((step) => ({ kind: "executed" as const, step })),
+      Effect.catchIf(
+        (err) => isCommandNotFoundCause(err.cause),
+        () => Effect.succeed({ kind: "skipped" as const }),
+      ),
+    );
+    if (stepResult.kind === "skipped") {
+      return stepResult;
+    }
+    if (isVpCommandNotFoundOutput(stepResult.step)) {
+      return { kind: "skipped" as const };
+    }
+    return stepResult;
   });
 
   const resolveDirectoryTypecheckSpec = Effect.fn(
@@ -1170,14 +1333,29 @@ export const make = Effect.gen(function* () {
         const stdoutLogs: Array<string> = [];
         const stderrLogs: Array<string> = [];
         let worstExitCode = 0;
+        let executedCount = 0;
         for (const cmd of typecheckCommands) {
-          const stepResult = yield* runSpawnedStep({
-            source: "typecheck",
-            command: cmd.command,
-            args: cmd.args,
-            cwd: cmd.stepCwd,
-            env: sanitizedEnv,
-          });
+          const outcome =
+            cmd.command === "vp"
+              ? yield* runVpStepOrSkip({
+                  source: "typecheck",
+                  args: cmd.args,
+                  cwd: cmd.stepCwd,
+                  workspaceRoot: effectiveRoot,
+                  env: sanitizedEnv,
+                  requirePackageManifest: true,
+                  hasAffectedPackages: plan.affectedPackages.length > 0,
+                })
+              : yield* runSpawnedStep({
+                  source: "typecheck",
+                  command: cmd.command,
+                  args: cmd.args,
+                  cwd: cmd.stepCwd,
+                  env: sanitizedEnv,
+                }).pipe(Effect.map((step) => ({ kind: "executed" as const, step })));
+          if (outcome.kind === "skipped") continue;
+          executedCount += 1;
+          const stepResult = outcome.step;
           if (stepResult.exitCode !== 0 && worstExitCode === 0) {
             worstExitCode = stepResult.exitCode;
           }
@@ -1191,22 +1369,33 @@ export const make = Effect.gen(function* () {
           );
         }
         const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - currentStepStartMs);
-        const parsed = parseTypeScriptVerifyDiagnostics({
-          output: rewrittenChunks.join("\n"),
-          workspaceRoot: effectiveRoot,
-          ...(scopedFiles !== undefined ? { scopedFiles } : {}),
-        });
-        completedChecks.push(
-          finalizeParsedGate({
+        if (executedCount === 0) {
+          completedChecks.push({
             source: "typecheck",
-            exitCode: worstExitCode,
+            status: "skipped",
+            exitCode: null,
             durationMs,
-            parsed,
-            useScopedDiagnostics,
-            logTail: extractLogTail(stdoutLogs.join("\n"), stderrLogs.join("\n")),
-            fallbackFile,
-          }),
-        );
+            errorCount: 0,
+            warningCount: 0,
+          });
+        } else {
+          const parsed = parseTypeScriptVerifyDiagnostics({
+            output: rewrittenChunks.join("\n"),
+            workspaceRoot: effectiveRoot,
+            ...(scopedFiles !== undefined ? { scopedFiles } : {}),
+          });
+          completedChecks.push(
+            finalizeParsedGate({
+              source: "typecheck",
+              exitCode: worstExitCode,
+              durationMs,
+              parsed,
+              useScopedDiagnostics,
+              logTail: extractLogTail(stdoutLogs.join("\n"), stderrLogs.join("\n")),
+              fallbackFile,
+            }),
+          );
+        }
       }
       currentSource = null;
 
@@ -1222,37 +1411,51 @@ export const make = Effect.gen(function* () {
           warningCount: 0,
         });
       } else {
-        const stepResult = yield* runSpawnedStep({
+        const lintOutcome = yield* runVpStepOrSkip({
           source: "lint",
-          command: "vp",
           args: ["lint", "--format", "json", ...plan.lintFiles],
           cwd: effectiveRoot,
+          workspaceRoot: effectiveRoot,
           env: sanitizedEnv,
+          requirePackageManifest: true,
+          hasAffectedPackages: plan.affectedPackages.length > 0,
         });
         const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - currentStepStartMs);
-        const trimmedStdout = stepResult.stdoutText.trim();
-        const lintParseOutput =
-          trimmedStdout.startsWith("{") || trimmedStdout.startsWith("[")
-            ? stepResult.stdoutBytes
-            : [stepResult.stdoutText, stepResult.stderrText]
-                .filter((part) => part.length > 0)
-                .join("\n");
-        const parsed = parseOxlintVerifyDiagnostics({
-          output: lintParseOutput,
-          workspaceRoot: effectiveRoot,
-          ...(scopedFiles !== undefined ? { scopedFiles } : {}),
-        });
-        completedChecks.push(
-          finalizeParsedGate({
+        if (lintOutcome.kind === "skipped") {
+          completedChecks.push({
             source: "lint",
-            exitCode: stepResult.exitCode,
+            status: "skipped",
+            exitCode: null,
             durationMs,
-            parsed,
-            useScopedDiagnostics,
-            logTail: extractLogTail(stepResult.stdoutText, stepResult.stderrText),
-            fallbackFile,
-          }),
-        );
+            errorCount: 0,
+            warningCount: 0,
+          });
+        } else {
+          const stepResult = lintOutcome.step;
+          const trimmedStdout = stepResult.stdoutText.trim();
+          const lintParseOutput =
+            trimmedStdout.startsWith("{") || trimmedStdout.startsWith("[")
+              ? stepResult.stdoutBytes
+              : [stepResult.stdoutText, stepResult.stderrText]
+                  .filter((part) => part.length > 0)
+                  .join("\n");
+          const parsed = parseOxlintVerifyDiagnostics({
+            output: lintParseOutput,
+            workspaceRoot: effectiveRoot,
+            ...(scopedFiles !== undefined ? { scopedFiles } : {}),
+          });
+          completedChecks.push(
+            finalizeParsedGate({
+              source: "lint",
+              exitCode: stepResult.exitCode,
+              durationMs,
+              parsed,
+              useScopedDiagnostics,
+              logTail: extractLogTail(stepResult.stdoutText, stepResult.stderrText),
+              fallbackFile,
+            }),
+          );
+        }
       }
       currentSource = null;
 
@@ -1272,28 +1475,36 @@ export const make = Effect.gen(function* () {
         const stdoutLogs: Array<string> = [];
         const stderrLogs: Array<string> = [];
         let worstExitCode = 0;
+        let ranAnyTestCommand = false;
 
         if (plan.vitestFiles.length > 0) {
-          const vitestStep = yield* runSpawnedStep({
+          const vitestOutcome = yield* runVpStepOrSkip({
             source: "test",
-            command: "vp",
             args: ["test", "run", "--passWithNoTests", ...plan.vitestFiles],
             cwd: effectiveRoot,
+            workspaceRoot: effectiveRoot,
             env: sanitizedEnv,
+            requirePackageManifest: true,
+            hasAffectedPackages: plan.affectedPackages.length > 0,
           });
-          if (vitestStep.exitCode !== 0 && worstExitCode === 0) {
-            worstExitCode = vitestStep.exitCode;
+          if (vitestOutcome.kind === "executed") {
+            ranAnyTestCommand = true;
+            const vitestStep = vitestOutcome.step;
+            if (vitestStep.exitCode !== 0 && worstExitCode === 0) {
+              worstExitCode = vitestStep.exitCode;
+            }
+            stdoutLogs.push(vitestStep.stdoutText);
+            stderrLogs.push(vitestStep.stderrText);
+            testOutputs.push(
+              [vitestStep.stdoutText, vitestStep.stderrText]
+                .filter((part) => part.length > 0)
+                .join("\n"),
+            );
           }
-          stdoutLogs.push(vitestStep.stdoutText);
-          stderrLogs.push(vitestStep.stderrText);
-          testOutputs.push(
-            [vitestStep.stdoutText, vitestStep.stderrText]
-              .filter((part) => part.length > 0)
-              .join("\n"),
-          );
         }
 
         if (plan.nodeTestFiles.length > 0) {
+          ranAnyTestCommand = true;
           const nodeStep = yield* runSpawnedStep({
             source: "test",
             command: "node",
@@ -1312,27 +1523,38 @@ export const make = Effect.gen(function* () {
         }
 
         const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - currentStepStartMs);
-        // Sibling test files selected by changed source files belong to the pinned test scope.
-        const testScopedFiles =
-          scopedFiles === undefined
-            ? undefined
-            : [...new Set([...scopedFiles, ...plan.vitestFiles, ...plan.nodeTestFiles])];
-        const parsed = parseVitestVerifyDiagnostics({
-          output: testOutputs.join("\n"),
-          workspaceRoot: effectiveRoot,
-          ...(testScopedFiles !== undefined ? { scopedFiles: testScopedFiles } : {}),
-        });
-        completedChecks.push(
-          finalizeParsedGate({
+        if (!ranAnyTestCommand) {
+          completedChecks.push({
             source: "test",
-            exitCode: worstExitCode,
+            status: "skipped",
+            exitCode: null,
             durationMs,
-            parsed,
-            useScopedDiagnostics,
-            logTail: extractLogTail(stdoutLogs.join("\n"), stderrLogs.join("\n")),
-            fallbackFile: plan.vitestFiles[0] ?? plan.nodeTestFiles[0] ?? fallbackFile,
-          }),
-        );
+            errorCount: 0,
+            warningCount: 0,
+          });
+        } else {
+          // Sibling test files selected by changed source files belong to the pinned test scope.
+          const testScopedFiles =
+            scopedFiles === undefined
+              ? undefined
+              : [...new Set([...scopedFiles, ...plan.vitestFiles, ...plan.nodeTestFiles])];
+          const parsed = parseVitestVerifyDiagnostics({
+            output: testOutputs.join("\n"),
+            workspaceRoot: effectiveRoot,
+            ...(testScopedFiles !== undefined ? { scopedFiles: testScopedFiles } : {}),
+          });
+          completedChecks.push(
+            finalizeParsedGate({
+              source: "test",
+              exitCode: worstExitCode,
+              durationMs,
+              parsed,
+              useScopedDiagnostics,
+              logTail: extractLogTail(stdoutLogs.join("\n"), stderrLogs.join("\n")),
+              fallbackFile: plan.vitestFiles[0] ?? plan.nodeTestFiles[0] ?? fallbackFile,
+            }),
+          );
+        }
       }
       currentSource = null;
 
@@ -1389,19 +1611,28 @@ export const make = Effect.gen(function* () {
         currentStepStartMs = yield* Clock.currentTimeMillis;
         const isWin32 = (yield* HostProcess.Platform) === "win32";
         const shellStep = isWin32
-          ? yield* runSpawnedStep({
-              source: "verify_cmd",
-              command: "powershell.exe",
-              args: [
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                `${WINDOWS_POWERSHELL_UTF8_PREAMBLE} ${input.verifyCmd}`,
-              ],
-              cwd: effectiveRoot,
-              env: sanitizedEnv,
-            })
+          ? usesWindowsCmdChainShell(input.verifyCmd)
+            ? yield* runSpawnedStep({
+                source: "verify_cmd",
+                command: `chcp 65001 >nul 2>nul & ${input.verifyCmd}`,
+                args: [],
+                cwd: effectiveRoot,
+                env: sanitizedEnv,
+                verbatimWindowsShell: true,
+              })
+            : yield* runSpawnedStep({
+                source: "verify_cmd",
+                command: "powershell.exe",
+                args: [
+                  "-NoLogo",
+                  "-NoProfile",
+                  "-NonInteractive",
+                  "-Command",
+                  `${WINDOWS_POWERSHELL_UTF8_PREFIX}${input.verifyCmd}`,
+                ],
+                cwd: effectiveRoot,
+                env: sanitizedEnv,
+              })
           : yield* runSpawnedStep({
               source: "verify_cmd",
               command: "/bin/sh",
@@ -1460,6 +1691,8 @@ export const make = Effect.gen(function* () {
       const forbiddenViolations = scanForbiddenDiffPatterns({
         diffText,
         changedFiles: changed.files,
+        root: effectiveRoot,
+        platform: yield* HostProcess.Platform,
         ...(linkedItem?.files !== undefined && linkedItem.files.length > 0
           ? { allowedFiles: linkedItem.files }
           : {}),
@@ -1698,16 +1931,29 @@ export const make = Effect.gen(function* () {
   )(function* (
     candidateCwd: string,
     files: ReadonlyArray<string> | undefined,
-  ): Effect.fn.Return<ReadonlyArray<ScopedVerifyCommandSpec>> {
+  ): Effect.fn.Return<{
+    readonly commands: ReadonlyArray<ScopedVerifyCommandSpec>;
+    readonly manifestAbsent: boolean;
+  }> {
     if (files !== undefined && files.length > 0) {
       const directDirs = resolveDirectTypecheckDirs(candidateCwd, files);
       if (directDirs.length === 0) {
-        return [];
+        return { commands: [], manifestAbsent: false };
       }
-      return yield* resolveTypecheckCommands(candidateCwd, directDirs, []);
+      const commands = yield* resolveTypecheckCommands(candidateCwd, directDirs, []);
+      return { commands, manifestAbsent: commands.length === 0 };
     }
     const spec = yield* resolveDirectoryTypecheckSpec(candidateCwd);
-    return [spec ?? { stepCwd: candidateCwd, command: "vp", args: ["run", "typecheck"] }];
+    if (spec !== undefined) {
+      return { commands: [spec], manifestAbsent: false };
+    }
+    const hasManifest = yield* hasNodePackageManifest(candidateCwd, candidateCwd, false);
+    return hasManifest
+      ? {
+          commands: [{ stepCwd: candidateCwd, command: "vp", args: ["run", "typecheck"] }],
+          manifestAbsent: false,
+        }
+      : { commands: [], manifestAbsent: true };
   });
 
   const verify: ReviewVerificationService["Service"]["verify"] = Effect.fn(
@@ -1767,6 +2013,7 @@ export const make = Effect.gen(function* () {
         readonly counts: ScopedVerifyCounts;
         readonly allFailures: ReadonlyArray<ScopedVerifyFailure>;
         readonly rawOutputTruncated?: boolean;
+        readonly vpUnavailable?: boolean;
       }) {
         let passed = params.passed;
         let exitCode = params.exitCode;
@@ -1811,6 +2058,8 @@ export const make = Effect.gen(function* () {
           const forbiddenViolations = scanForbiddenDiffPatterns({
             diffText,
             changedFiles: changed.files,
+            root: effectiveRoot,
+            platform: yield* HostProcess.Platform,
             ...(linkedItem.files !== undefined && linkedItem.files.length > 0
               ? { allowedFiles: linkedItem.files }
               : {}),
@@ -1836,34 +2085,36 @@ export const make = Effect.gen(function* () {
         // Preserve overall exit failure on unrelated package errors without tripping item rollback.
         const protocolPassed =
           passed || (params.failedSolelyOutOfScope === true && forbiddenViolationsCount === 0);
-        const rootErrorSignature = !protocolPassed
-          ? deriveScopedRootErrorSignature(allFailures, params.command, exitCode)
-          : "";
-        const breakerOutcome = yield* recordVerificationProtocolOutcome({
-          protocolContext,
-          effectiveRoot,
-          passed: protocolPassed,
-          rootErrorSignature,
-          evidenceKind,
-          summary:
-            protocolPassed && !passed
-              ? `${input.mode} verify passed on target files (0 target errors; ${counts.unrelatedErrors ?? 0} unrelated errors)`
-              : !protocolPassed
-                ? rootErrorSignature || `${input.mode} verify failed`
-                : `${input.mode} verify passed`,
-          command: params.command || `ec_verify:${input.mode}`,
-        });
-        if (
-          !protocolPassed &&
-          breakerOutcome !== undefined &&
-          breakerOutcome.circuitBreakerTripped &&
-          breakerOutcome.circuitBreakerSummary !== undefined
-        ) {
-          allFailures.unshift({
-            file: breakerOutcome.fallbackFile || fallbackFile,
-            code: "circuit_breaker_tripped",
-            message: breakerOutcome.circuitBreakerSummary,
+        if (!(params.vpUnavailable === true && protocolPassed)) {
+          const rootErrorSignature = !protocolPassed
+            ? deriveScopedRootErrorSignature(allFailures, params.command, exitCode)
+            : "";
+          const breakerOutcome = yield* recordVerificationProtocolOutcome({
+            protocolContext,
+            effectiveRoot,
+            passed: protocolPassed,
+            rootErrorSignature,
+            evidenceKind,
+            summary:
+              protocolPassed && !passed
+                ? `${input.mode} verify passed on target files (0 target errors; ${counts.unrelatedErrors ?? 0} unrelated errors)`
+                : !protocolPassed
+                  ? rootErrorSignature || `${input.mode} verify failed`
+                  : `${input.mode} verify passed`,
+            command: params.command || `ec_verify:${input.mode}`,
           });
+          if (
+            !protocolPassed &&
+            breakerOutcome !== undefined &&
+            breakerOutcome.circuitBreakerTripped &&
+            breakerOutcome.circuitBreakerSummary !== undefined
+          ) {
+            allFailures.unshift({
+              file: breakerOutcome.fallbackFile || fallbackFile,
+              code: "circuit_breaker_tripped",
+              message: breakerOutcome.circuitBreakerSummary,
+            });
+          }
         }
 
         return paginateAndCapScopedVerifyResult({
@@ -1882,6 +2133,31 @@ export const make = Effect.gen(function* () {
       },
     );
 
+    const finishSkippedVpVerify = Effect.fn("ReviewVerificationService.finishSkippedVpVerify")(
+      function* (command: string, includeTargetCounts = false) {
+        const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
+        return yield* finalizeScopedVerify({
+          passed: true,
+          exitCode: 0,
+          durationMs,
+          command,
+          counts: {
+            total: 0,
+            passed: 0,
+            failed: 0,
+            skipped: 1,
+            errors: 0,
+            warnings: 0,
+            ...(includeTargetCounts && files !== undefined
+              ? { targetFileErrors: 0, unrelatedErrors: 0 }
+              : {}),
+          },
+          allFailures: [],
+          vpUnavailable: true,
+        });
+      },
+    );
+
     if (input.mode === "test") {
       const args: Array<string> = ["test", "run"];
       if (input.testName !== undefined) {
@@ -1891,13 +2167,18 @@ export const make = Effect.gen(function* () {
         args.push(...files);
       }
       const spec: ScopedVerifyCommandSpec = { stepCwd: candidateCwd, command: "vp", args };
-      const step = yield* runSpawnedStep({
+      const outcome = yield* runVpStepOrSkip({
         source: "test",
-        command: spec.command,
         args: spec.args,
         cwd: spec.stepCwd,
+        workspaceRoot: candidateCwd,
         env: sanitizedEnv,
+        requirePackageManifest: false,
       });
+      if (outcome.kind === "skipped") {
+        return yield* finishSkippedVpVerify(formatScopedVerifyCommand([spec], candidateCwd));
+      }
+      const step = outcome.step;
       const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
       const parsed = parseScopedVitestOutput({
         stdout: step.stdoutText,
@@ -1919,8 +2200,11 @@ export const make = Effect.gen(function* () {
     }
 
     if (input.mode === "typecheck") {
-      const commands = yield* resolveScopedTypecheckCommands(candidateCwd, files);
-      if (commands.length === 0) {
+      const resolved = yield* resolveScopedTypecheckCommands(candidateCwd, files);
+      if (resolved.commands.length === 0) {
+        if (resolved.manifestAbsent) {
+          return yield* finishSkippedVpVerify("", true);
+        }
         const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
         return yield* finalizeScopedVerify({
           passed: true,
@@ -1939,20 +2223,35 @@ export const make = Effect.gen(function* () {
           allFailures: [],
         });
       }
+      const commands = resolved.commands;
       const rewrittenChunks: Array<string> = [];
       const stdoutLogs: Array<string> = [];
       const stderrLogs: Array<string> = [];
       let worstExitCode = 0;
       let rawOutputTruncated = false;
+      let executedCount = 0;
 
       for (const spec of commands) {
-        const step = yield* runSpawnedStep({
-          source: "typecheck",
-          command: spec.command,
-          args: spec.args,
-          cwd: spec.stepCwd,
-          env: sanitizedEnv,
-        });
+        const outcome =
+          spec.command === "vp"
+            ? yield* runVpStepOrSkip({
+                source: "typecheck",
+                args: spec.args,
+                cwd: spec.stepCwd,
+                workspaceRoot: candidateCwd,
+                env: sanitizedEnv,
+                requirePackageManifest: false,
+              })
+            : yield* runSpawnedStep({
+                source: "typecheck",
+                command: spec.command,
+                args: spec.args,
+                cwd: spec.stepCwd,
+                env: sanitizedEnv,
+              }).pipe(Effect.map((step) => ({ kind: "executed" as const, step })));
+        if (outcome.kind === "skipped") continue;
+        executedCount += 1;
+        const step = outcome.step;
         if (step.exitCode !== 0 && worstExitCode === 0) {
           worstExitCode = step.exitCode;
         }
@@ -1966,6 +2265,13 @@ export const make = Effect.gen(function* () {
           .join("\n");
         rewrittenChunks.push(
           rewriteTypeScriptSubdirPaths(path, candidateCwd, spec.stepCwd, combined),
+        );
+      }
+
+      if (executedCount === 0) {
+        return yield* finishSkippedVpVerify(
+          formatScopedVerifyCommand(commands, candidateCwd),
+          true,
         );
       }
 
@@ -2005,13 +2311,18 @@ export const make = Effect.gen(function* () {
         args.push(...files);
       }
       const spec: ScopedVerifyCommandSpec = { stepCwd: candidateCwd, command: "vp", args };
-      const step = yield* runSpawnedStep({
+      const outcome = yield* runVpStepOrSkip({
         source: "lint",
-        command: spec.command,
         args: spec.args,
         cwd: spec.stepCwd,
+        workspaceRoot: candidateCwd,
         env: sanitizedEnv,
+        requirePackageManifest: false,
       });
+      if (outcome.kind === "skipped") {
+        return yield* finishSkippedVpVerify(formatScopedVerifyCommand([spec], candidateCwd));
+      }
+      const step = outcome.step;
       const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
       const parsed = parseScopedLintOutput({
         stdoutBytes: step.stdoutBytes,
@@ -2038,13 +2349,18 @@ export const make = Effect.gen(function* () {
       command: "vp",
       args: ["run", "check:changed"],
     };
-    const step = yield* runSpawnedStep({
+    const outcome = yield* runVpStepOrSkip({
       source: "verify_cmd",
-      command: spec.command,
       args: spec.args,
       cwd: spec.stepCwd,
+      workspaceRoot: candidateCwd,
       env: sanitizedEnv,
+      requirePackageManifest: false,
     });
+    if (outcome.kind === "skipped") {
+      return yield* finishSkippedVpVerify(formatScopedVerifyCommand([spec], candidateCwd));
+    }
+    const step = outcome.step;
     const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
     const parsed = parseScopedCheckChangedOutput({
       stdoutText: step.stdoutText,

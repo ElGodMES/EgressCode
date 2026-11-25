@@ -7,7 +7,8 @@ import {
   STANDING_CHILD_PREAMBLE,
 } from "./delegatedTaskModes.ts";
 
-export const MAX_CONSECUTIVE_FAILED_REVIEW_DELEGATIONS = 2;
+export const MAX_STALLED_REVIEW_ATTEMPTS = 2;
+export const MAX_ITEM_REVIEW_PASSES = 4;
 
 const TEAM_REVIEW_HEADER_PATTERN = /^(?:Brief\s*:\s*)?Team\s+(?:Reviewer|Review|Audit)\b/i;
 const BRACKET_REVIEW_HEADER_PATTERN = /^(?:Brief\s*:\s*)?\[(?:Reviewer|Review|Audit)\]/i;
@@ -32,26 +33,64 @@ export interface ReviewDelegationClassificationSubagent {
 }
 
 export interface ReviewDelegationAttemptRecord {
-  readonly kind: "projected" | "pre_dispatch";
-  readonly outcome: "completed" | "failed" | "cancelled" | "active";
+  readonly outcome: "crashed" | "completed_fail" | "completed_pass" | "cancelled" | "active";
   readonly timestampMs: number;
   readonly sequence?: number | undefined;
   readonly projectionIndex?: number | undefined;
   readonly taskId?: NodeId | undefined;
   readonly title?: string | null | undefined;
+  readonly diffFingerprint?: string | undefined;
   readonly failureDetail?: string | null | undefined;
 }
 
 interface ReviewDelegationFailureEntry {
-  readonly kind: "projected" | "pre_dispatch";
+  readonly outcome: "crashed" | "completed_fail";
   readonly taskId?: NodeId | undefined;
   readonly title?: string | null | undefined;
   readonly detail: string;
 }
 
 interface ReviewDelegationRetryStreak {
+  readonly stalledAttempts: number;
+  readonly completedPasses: number;
   readonly consecutiveFailures: number;
   readonly failures: ReadonlyArray<ReviewDelegationFailureEntry>;
+  readonly passFailures: ReadonlyArray<ReviewDelegationFailureEntry>;
+  readonly trippedReason: "stalled" | "max_passes" | null;
+  readonly lastDiffFingerprint?: string | undefined;
+}
+
+const MODEL_MISMATCH_PREFIX_RE =
+  /^Requested model [^\n]+; the provider reported running [^\n]+\.\r?\n\r?\n/;
+const LEADING_VERDICT_DECORATION_RE = /^[#*>_`\-\s]+/;
+const FIRST_LINE_FAIL_RE =
+  /^(?:[`*_]*verdict[`*_]*\s*[:=-][`*_]*\s*)?[`*_]*(?:FAIL(?:ED)?|REJECT(?:ED)?)\b/i;
+const FIRST_LINE_PASS_RE =
+  /^(?:[`*_]*verdict[`*_]*\s*[:=-][`*_]*\s*)?[`*_]*(?:PASS(?:ED)?|APPROVE(?:D)?)\b/i;
+const EXPLICIT_VERDICT_FAIL_RE =
+  /^[`*_]*verdict[`*_]*\s*[:=-][`*_]*\s*[`*_]*(?:FAIL(?:ED)?|REJECT(?:ED)?)\b/i;
+const EXPLICIT_VERDICT_PASS_RE =
+  /^[`*_]*verdict[`*_]*\s*[:=-][`*_]*\s*[`*_]*(?:PASS(?:ED)?|APPROVE(?:D)?)\b/i;
+
+export function parseReviewVerdict(
+  summary: string | null | undefined,
+): "pass" | "fail" | "unknown" {
+  if (!summary) return "unknown";
+  const body = summary.replace(MODEL_MISMATCH_PREFIX_RE, "");
+  const lines = body
+    .split(/\r?\n/)
+    .map((line) => line.replace(LEADING_VERDICT_DECORATION_RE, "").trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return "unknown";
+  const firstLine = lines[0]!;
+  if (FIRST_LINE_FAIL_RE.test(firstLine)) return "fail";
+  if (FIRST_LINE_PASS_RE.test(firstLine)) return "pass";
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (EXPLICIT_VERDICT_FAIL_RE.test(line)) return "fail";
+    if (EXPLICIT_VERDICT_PASS_RE.test(line)) return "pass";
+  }
+  return "unknown";
 }
 
 function normalizeRoleToken(role: string | null | undefined): string | undefined {
@@ -224,24 +263,40 @@ function compareReviewAttempts(
 
 export function evaluateReviewDelegationRetryStreak(
   attempts: ReadonlyArray<ReviewDelegationAttemptRecord>,
+  options?: {
+    readonly currentDiffFingerprint?: string | undefined;
+    readonly checklistItemId?: string | undefined;
+    readonly stalledLimit?: number | undefined;
+    readonly maxPasses?: number | undefined;
+    readonly enforcePassCap?: boolean | undefined;
+  },
 ): ReviewDelegationRetryStreak {
   const ordered = attempts.toSorted(compareReviewAttempts);
-  let consecutiveFailures = 0;
-  let failures: Array<ReviewDelegationFailureEntry> = [];
+  let consecutiveCrashes = 0;
+  let crashFailures: Array<ReviewDelegationFailureEntry> = [];
+  let unchangedDiffStalled = 0;
+  let diffStalledFailures: Array<ReviewDelegationFailureEntry> = [];
+  let completedPasses = 0;
+  const passFailures: Array<ReviewDelegationFailureEntry> = [];
+  let lastDiffFingerprint: string | undefined;
 
   for (const attempt of ordered) {
-    if (attempt.outcome === "completed") {
-      consecutiveFailures = 0;
-      failures = [];
+    if (attempt.outcome === "cancelled" || attempt.outcome === "active") {
       continue;
     }
-    if (attempt.outcome !== "failed") {
+    if (attempt.outcome === "completed_pass") {
+      consecutiveCrashes = 0;
+      crashFailures = [];
+      unchangedDiffStalled = 0;
+      diffStalledFailures = [];
+      completedPasses += 1;
+      lastDiffFingerprint = attempt.diffFingerprint;
       continue;
     }
-    consecutiveFailures += 1;
+
     const rawDetail = attempt.failureDetail?.trim();
-    failures.push({
-      kind: attempt.kind,
+    const entry: ReviewDelegationFailureEntry = {
+      outcome: attempt.outcome,
       ...(attempt.taskId === undefined ? {} : { taskId: attempt.taskId }),
       ...(attempt.title == null || attempt.title.trim().length === 0
         ? {}
@@ -250,34 +305,107 @@ export function evaluateReviewDelegationRetryStreak(
         rawDetail !== undefined && rawDetail.length > 0
           ? rawDetail
           : "Review/audit delegation failed without a recorded error message.",
-    });
+    };
+
+    if (attempt.outcome === "crashed") {
+      consecutiveCrashes += 1;
+      crashFailures.push(entry);
+      continue;
+    }
+
+    consecutiveCrashes = 0;
+    crashFailures = [];
+    completedPasses += 1;
+    passFailures.push(entry);
+
+    if (attempt.diffFingerprint === undefined) {
+      unchangedDiffStalled = 0;
+      diffStalledFailures = [];
+      lastDiffFingerprint = undefined;
+      continue;
+    }
+
+    if (lastDiffFingerprint !== undefined && attempt.diffFingerprint !== lastDiffFingerprint) {
+      unchangedDiffStalled = 0;
+      diffStalledFailures = [];
+    }
+    lastDiffFingerprint = attempt.diffFingerprint;
+    unchangedDiffStalled += 1;
+    diffStalledFailures.push(entry);
   }
 
+  if (
+    options?.currentDiffFingerprint === undefined ||
+    lastDiffFingerprint === undefined ||
+    options.currentDiffFingerprint !== lastDiffFingerprint
+  ) {
+    unchangedDiffStalled = 0;
+    diffStalledFailures = [];
+  }
+
+  const stalledAttempts = Math.max(consecutiveCrashes, unchangedDiffStalled);
+  const failures = consecutiveCrashes >= unchangedDiffStalled ? crashFailures : diffStalledFailures;
+  const stalledLimit = options?.stalledLimit ?? MAX_STALLED_REVIEW_ATTEMPTS;
+  const maxPasses = options?.maxPasses ?? MAX_ITEM_REVIEW_PASSES;
+  const enforcePassCap = options?.enforcePassCap ?? options?.checklistItemId !== undefined;
+  const trippedReason =
+    stalledAttempts >= stalledLimit
+      ? "stalled"
+      : enforcePassCap && completedPasses >= maxPasses
+        ? "max_passes"
+        : null;
+
   return {
-    consecutiveFailures,
+    stalledAttempts,
+    completedPasses,
+    consecutiveFailures: stalledAttempts,
     failures,
+    passFailures,
+    trippedReason,
+    ...(lastDiffFingerprint === undefined ? {} : { lastDiffFingerprint }),
   };
 }
 
-export function formatReviewDelegationRetryCapMessage(
-  streak: ReviewDelegationRetryStreak,
-  limit = MAX_CONSECUTIVE_FAILED_REVIEW_DELEGATIONS,
-): string {
-  const header = `Review/audit delegation retry cap reached: ${streak.consecutiveFailures} consecutive review/audit delegations failed or were rejected in this turn (limit: ${limit}). Stop retrying review/audit delegation in this turn and escalate to the user with the verbatim failure details below. A new user turn resets this cap.`;
-  if (streak.failures.length === 0) {
-    return header;
-  }
-  const formattedFailures = streak.failures.map((entry, index) => {
+function formatFailureEntries(entries: ReadonlyArray<ReviewDelegationFailureEntry>): string {
+  const formattedFailures = entries.map((entry, index) => {
     const labelParts = [`Attempt ${index + 1}`];
     if (entry.taskId !== undefined) {
       labelParts.push(entry.taskId);
-    } else if (entry.kind === "pre_dispatch") {
-      labelParts.push("pre-dispatch rejection");
+    } else {
+      labelParts.push(entry.outcome === "crashed" ? "crashed" : "completed FAIL");
     }
     if (entry.title !== undefined && entry.title !== null && entry.title.length > 0) {
       labelParts.push(`"${entry.title}"`);
     }
     return `${labelParts.join(" - ")}:\n${entry.detail}`;
   });
-  return `${header}\n\nPrior failure details:\n${formattedFailures.join("\n\n")}`;
+  return formattedFailures.join("\n\n");
+}
+
+export function formatReviewDelegationRetryCapMessage(
+  streak: ReviewDelegationRetryStreak,
+  options?: {
+    readonly stalledLimit?: number | undefined;
+    readonly maxPasses?: number | undefined;
+    readonly checklistItemId?: string | undefined;
+  },
+): string {
+  const stalledLimit = options?.stalledLimit ?? MAX_STALLED_REVIEW_ATTEMPTS;
+  const maxPasses = options?.maxPasses ?? MAX_ITEM_REVIEW_PASSES;
+  if (streak.trippedReason === "max_passes") {
+    const scopeLabel =
+      options?.checklistItemId === undefined
+        ? ""
+        : ` for checklist item ${options.checklistItemId}`;
+    const header = `Review/audit delegation pass ceiling reached${scopeLabel}: ${streak.completedPasses} completed review passes ran in this turn (limit: ${maxPasses}). Stop retrying review/audit delegation in this turn and escalate to the user with the verbatim findings below. A new user turn resets this cap.`;
+    return streak.passFailures.length === 0
+      ? header
+      : `${header}\n\nPrior failure details:\n${formatFailureEntries(streak.passFailures)}`;
+  }
+
+  const header = `Review/audit delegation retry cap reached: ${streak.stalledAttempts} stalled review/audit delegations (consecutively crashed or unchanged-diff FAIL) in this turn (limit: ${stalledLimit}). Stop retrying review/audit delegation in this turn and escalate to the user with the verbatim failure details below. A new user turn resets this cap.`;
+  if (streak.failures.length === 0) {
+    return header;
+  }
+  return `${header}\n\nPrior failure details:\n${formatFailureEntries(streak.failures)}`;
 }

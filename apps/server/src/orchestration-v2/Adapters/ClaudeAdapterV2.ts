@@ -232,6 +232,7 @@ import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
   PROVIDER_RETRY_BUDGET_MS,
+  providerProcessExitGuidance,
 } from "@egresscode/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@egresscode/provider-core/server/selectionTransition";
 import { providerMessageTextWithAttachmentPaths } from "@egresscode/provider-core/server/attachmentPrompt";
@@ -873,6 +874,19 @@ export class ClaudeConversationNotFoundError extends Schema.TaggedError<ClaudeCo
   }
 }
 
+export class ClaudeCodeStartupExitError extends Schema.TaggedError<ClaudeCodeStartupExitError>()(
+  "ClaudeCodeStartupExitError",
+  {
+    status: Schema.String,
+    guidance: Schema.String,
+    cause: Schema.Defect(),
+  },
+) {
+  override get message(): string {
+    return `${this.status} before it started. ${this.guidance}`;
+  }
+}
+
 class ClaudeMcpRegistrationTimeoutError extends Schema.TaggedError<ClaudeMcpRegistrationTimeoutError>()(
   "ClaudeMcpRegistrationTimeoutError",
   { phase: Schema.Literals(["initialize", "setMcpServers"]) },
@@ -997,18 +1011,24 @@ const CLAUDE_PROCESS_EXIT_ERROR_CLASSES: ReadonlySet<unknown> = new Set([
 ]);
 
 // The SDK's exit Error appends Claude's stderr tail to `message`; `telemetryMessage` omits it.
-function claudeProcessExitFailure(
-  cause: Cause.Cause<ClaudeAgentSdkQueryRunnerError>,
-): { readonly message: string; readonly code: string } | undefined {
-  const error = Cause.squash(cause);
-  const sdkError = isClaudeAgentSdkQueryRunnerError(error) ? error.cause : error;
+function claudeProcessExit(
+  sdkError: unknown,
+): { readonly status: string; readonly code: string } | undefined {
   if (typeof sdkError !== "object" || sdkError === null) return undefined;
   const { errorClass, telemetryMessage } = sdkError as Record<string, unknown>;
   return typeof errorClass === "string" &&
     CLAUDE_PROCESS_EXIT_ERROR_CLASSES.has(errorClass) &&
     typeof telemetryMessage === "string"
-    ? { message: `${telemetryMessage}.`, code: errorClass }
+    ? { status: telemetryMessage, code: errorClass }
     : undefined;
+}
+
+function claudeProcessExitFailure(
+  cause: Cause.Cause<ClaudeAgentSdkQueryRunnerError>,
+): { readonly message: string; readonly code: string } | undefined {
+  const error = Cause.squash(cause);
+  const exit = claudeProcessExit(isClaudeAgentSdkQueryRunnerError(error) ? error.cause : error);
+  return exit === undefined ? undefined : { message: `${exit.status}.`, code: exit.code };
 }
 
 function closeClaudeQuery(queryRuntime: ClaudeQuery) {
@@ -1827,13 +1847,28 @@ export const layerQueryRunner: Layer.Layer<
                   );
                 }
                 const refusedRoot = !answered && stderrTail.includes(CLAUDE_ROOT_REFUSAL);
+                const startupExit = answered ? undefined : claudeProcessExit(cause);
+                if (startupExit !== undefined) {
+                  // The turn failure omits this output, so the log is the only place it is kept.
+                  yield* Effect.logWarning("orchestration-v2.claude-startup-exit", {
+                    threadId: input.threadId,
+                    status: startupExit.status,
+                    stderr: stderrTail,
+                  });
+                }
                 return yield* queryRunnerError(
                   refusedRoot
                     ? new ClaudeCodeRootRefusalError({ cause })
                     : conversationMissing ||
                         (!answered && stderrTail.includes(CLAUDE_CONVERSATION_NOT_FOUND))
                       ? new ClaudeConversationNotFoundError({ cause })
-                      : cause,
+                      : startupExit !== undefined
+                        ? new ClaudeCodeStartupExitError({
+                            status: startupExit.status,
+                            guidance: providerProcessExitGuidance(stderrTail),
+                            cause,
+                          })
+                        : cause,
                   "fromAsyncIterable",
                 );
               }),
@@ -2612,8 +2647,49 @@ export const CLAUDE_READ_ONLY_EC_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__eccode__ec_ws_read",
   "mcp__eccode__ec_ws_recent",
   "mcp__eccode__ec_diff",
+  "mcp__eccode__ec_lesson_read",
+  "mcp__eccode__ec_lesson_search",
   "mcp__eccode__send_to_user",
 ];
+
+const CLAUDE_READ_ONLY_SANDBOX_EXTRA_EC_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
+  "mcp__eccode__ec_verify",
+  "mcp__eccode__ec_verify_diff",
+];
+
+const CLAUDE_READ_ONLY_ECCODE_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "ec_ws_map",
+  "ec_ws_read",
+  "ec_ws_search",
+  "ec_ws_symbols",
+  "ec_ws_recent",
+  "ec_diff",
+  "ec_verify",
+  "ec_verify_diff",
+  "ec_lesson_read",
+  "ec_lesson_search",
+]);
+
+function parseClaudeEccodeMcpToolName(toolName: string): string | undefined {
+  const match =
+    /^(?:mcp__eccode__|mcp_eccode_|eccode\/|eccode\.|mcp__eccode-direct__)(?<tool>[A-Za-z0-9_]+)$/i.exec(
+      toolName.trim(),
+    );
+  return match?.groups?.tool?.toLowerCase();
+}
+
+function isReadOnlyClaudeEccodeMcpToolCall(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+): boolean {
+  const tool = parseClaudeEccodeMcpToolName(toolName);
+  if (tool === undefined) return false;
+  if (CLAUDE_READ_ONLY_ECCODE_MCP_TOOLS.has(tool)) return true;
+  const action =
+    typeof toolInput.action === "string" ? toolInput.action.trim().toLowerCase() : undefined;
+  if (tool === "ec_checklist" || tool === "ec_scratchpad") return action === "read";
+  return false;
+}
 
 // request_secret can wait an hour; exceed Claude's default 60 s timeout.
 export const CLAUDE_EC_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
@@ -2637,7 +2713,10 @@ export function claudeMcpQueryOverrides(input: {
     return Object.keys(extra).length === 0 ? base : { ...base, mcpServers: extra };
   }
   const mcpAllowedTools = input.readOnlySandbox
-    ? CLAUDE_READ_ONLY_EC_MCP_ALLOWED_TOOLS
+    ? [
+        ...CLAUDE_READ_ONLY_EC_MCP_ALLOWED_TOOLS,
+        ...CLAUDE_READ_ONLY_SANDBOX_EXTRA_EC_MCP_ALLOWED_TOOLS,
+      ]
     : [CLAUDE_EC_MCP_TOOL_WILDCARD];
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
@@ -12420,8 +12499,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             });
           }
 
+          const autoAllowReadOnlyEccodeMcp =
+            isReadOnlyClaudeEccodeMcpToolCall(toolName, toolInput) &&
+            (context.input.runtimePolicy.interactionMode === "plan" ||
+              sandboxPolicyKindForClaudeRuntimePolicy(context.input.runtimePolicy) === "readOnly" ||
+              (context.input.runtimePolicy.runtimeMode !== "approval-required" &&
+                (context.input.runtimePolicy.approvalPolicy === undefined ||
+                  context.input.runtimePolicy.approvalPolicy === "never")));
+
           if (
             heldForEcho &&
+            !autoAllowReadOnlyEccodeMcp &&
             toolName !== "ExitPlanMode" &&
             (toolName === "AskUserQuestion" || requiresClaudeApproval(context))
           ) {
@@ -12528,6 +12616,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             } satisfies PermissionResult;
           }
 
+          if (autoAllowReadOnlyEccodeMcp) {
+            return {
+              behavior: "allow",
+              updatedInput: toolInput,
+              toolUseID: callbackOptions.toolUseID,
+            } satisfies PermissionResult;
+          }
+
           if (
             context.input.runtimePolicy.interactionMode === "plan" &&
             context.input.runtimePolicy.approvalPolicy === "never"
@@ -12536,6 +12632,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               behavior: "deny",
               message:
                 "This tool requires approval in Plan mode, but approvals are disabled for this thread.",
+              toolUseID: callbackOptions.toolUseID,
+            } satisfies PermissionResult;
+          }
+
+          if (
+            sandboxPolicyKindForClaudeRuntimePolicy(context.input.runtimePolicy) === "readOnly" &&
+            (context.input.runtimePolicy.approvalPolicy === undefined ||
+              context.input.runtimePolicy.approvalPolicy === "never")
+          ) {
+            return {
+              behavior: "deny",
+              message:
+                "This tool is not allowed in a read-only sandbox when approvals are disabled.",
               toolUseID: callbackOptions.toolUseID,
             } satisfies PermissionResult;
           }
@@ -12937,6 +13046,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           queryPolicy: Effect.Success<ReturnType<typeof queryPolicyForTurn>>,
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+          const readOnlySandbox =
+            sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly";
+          // Claude's dontAsk denies tools outside allowedTools before canUseTool runs, blocking
+          // action-gated ec_checklist/ec_scratchpad reads; route through default + canUseTool denial.
+          const effectiveQueryPolicy: ClaudeRuntimeQueryPolicy =
+            mcpSession !== undefined && readOnlySandbox && queryPolicy.permissionMode === "dontAsk"
+              ? { ...queryPolicy, permissionMode: "default" }
+              : queryPolicy;
           // Claude Code defers its goal Stop hook only for its own background tasks, so a goal
           // re-prompts in a loop while EC work that will wake this thread is still running.
           const onStop: HookCallback = () =>
@@ -12955,16 +13072,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           );
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
-            readOnlySandbox:
-              sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
+            readOnlySandbox,
             ...(Object.keys(marketplaceServers).length === 0
               ? {}
               : { extraMcpServers: marketplaceServers }),
-            ...(queryPolicy.allowedTools === undefined
+            ...(effectiveQueryPolicy.allowedTools === undefined
               ? {}
-              : { allowedTools: queryPolicy.allowedTools }),
+              : { allowedTools: effectiveQueryPolicy.allowedTools }),
           });
-          const queryPolicyKey = claudeEffectiveQueryPolicyKey(queryPolicy, mcpOverrides);
+          const queryPolicyKey = claudeEffectiveQueryPolicyKey(effectiveQueryPolicy, mcpOverrides);
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
           // Continuations drain existing output without prompting; retain the live process regardless of selection.
@@ -13005,7 +13121,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.selection.queryIdentity !== compiledSelection.queryIdentity &&
             canApplyClaudeSelectionLive(existing.selection, compiledSelection) &&
             (existing.selection.apiModelId === compiledSelection.apiModelId ||
-              existing.openedPermissionMode === queryPolicy.permissionMode)
+              existing.openedPermissionMode === effectiveQueryPolicy.permissionMode)
           ) {
             yield* applySelectionLive(existing, compiledSelection);
           }
@@ -13116,7 +13232,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : undefined,
               shouldResume,
             ),
-            tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
+            tools: effectiveQueryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
             ...(mcpOverrides.allowedTools === undefined
               ? {}
               : { allowedTools: mcpOverrides.allowedTools }),
@@ -13125,11 +13241,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : { mcpServers: mcpOverrides.mcpServers }),
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
             rosterResolved: mcpSession?.capabilities?.has("resolved-roster") === true,
-            permissionMode: queryPolicy.permissionMode,
-            ...(queryPolicy.allowDangerouslySkipPermissions === undefined
+            permissionMode: effectiveQueryPolicy.permissionMode,
+            ...(effectiveQueryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}
               : {
-                  allowDangerouslySkipPermissions: queryPolicy.allowDangerouslySkipPermissions,
+                  allowDangerouslySkipPermissions:
+                    effectiveQueryPolicy.allowDangerouslySkipPermissions,
                 }),
             canUseTool,
             onUserDialog,
@@ -13184,7 +13301,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           });
           const closed = yield* Deferred.make<void, never>();
           const context: ClaudeLiveQueryContext = {
-            queryPolicy,
+            queryPolicy: effectiveQueryPolicy,
             nativeThreadId,
             settingsCwd: turnInput.runtimePolicy.cwd,
             launchArgSettings,

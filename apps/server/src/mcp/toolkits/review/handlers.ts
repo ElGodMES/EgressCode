@@ -142,9 +142,9 @@ const handlers = {
           ? { explicitChecklistItemId: input.checklistItemId }
           : {}),
       });
+      const pinnedVerifyCmd = protocol.linkedChecklistItem?.verifyCmd?.trim();
       if (input.verifyCmd !== undefined) {
         const requestedVerifyCmd = input.verifyCmd.trim();
-        const pinnedVerifyCmd = protocol.linkedChecklistItem?.verifyCmd?.trim();
         if (protocol.isIndependentReviewer) {
           if (pinnedVerifyCmd === undefined || requestedVerifyCmd !== pinnedVerifyCmd) {
             return yield* new OrchestratorMcpFailure({
@@ -160,6 +160,11 @@ const handlers = {
           });
         }
       }
+      const effectiveVerifyCmd =
+        input.verifyCmd ??
+        (pinnedVerifyCmd !== undefined && pinnedVerifyCmd.length > 0
+          ? TrimmedNonEmptyString.make(pinnedVerifyCmd)
+          : undefined);
       const random = yield* SecureRandom.SecureRandom;
       const runId = TrimmedNonEmptyString.make(yield* random.uuidV4());
       const reviewVerification = yield* ReviewVerificationService.ReviewVerificationService;
@@ -172,7 +177,7 @@ const handlers = {
             ...(input.baseRef !== undefined ? { baseRef: input.baseRef } : {}),
             ...(input.paths !== undefined ? { paths: input.paths } : {}),
             ...(input.scopedOnly !== undefined ? { scopedOnly: input.scopedOnly } : {}),
-            ...(input.verifyCmd !== undefined ? { verifyCmd: input.verifyCmd } : {}),
+            ...(effectiveVerifyCmd !== undefined ? { verifyCmd: effectiveVerifyCmd } : {}),
             ...(input.checklistItemId !== undefined
               ? { checklistItemId: input.checklistItemId }
               : {}),

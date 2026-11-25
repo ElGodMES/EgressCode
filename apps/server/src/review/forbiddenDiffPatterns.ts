@@ -24,6 +24,7 @@ interface ScanForbiddenDiffInput {
   readonly changedFiles?: ReadonlyArray<string>;
   readonly allowedFiles?: ReadonlyArray<string>;
   readonly root?: string;
+  readonly platform?: NodeJS.Platform;
   readonly acceptanceCriteria?: string;
   readonly checklistItemId?: string;
 }
@@ -161,23 +162,96 @@ function unquoteGitPath(raw: string): string {
 }
 
 const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:\//;
+const WINDOWS_UNC_PREFIX_RE = /^\/\/[^/]+\/[^/]+/;
+
+function isWindowsPathStyle(normalized: string): boolean {
+  return WINDOWS_DRIVE_PREFIX_RE.test(normalized) || WINDOWS_UNC_PREFIX_RE.test(normalized);
+}
+
+function collapsePosixSegments(normalized: string): string {
+  let prefix = "";
+  let prefixNeedsSlash = false;
+  let rest = normalized;
+  if (WINDOWS_DRIVE_PREFIX_RE.test(normalized)) {
+    prefix = normalized.slice(0, 3);
+    rest = normalized.slice(3);
+  } else {
+    const uncMatch = WINDOWS_UNC_PREFIX_RE.exec(normalized);
+    if (uncMatch !== null) {
+      prefix = uncMatch[0];
+      prefixNeedsSlash = true;
+      rest = normalized.slice(prefix.length);
+    } else if (normalized.startsWith("//")) {
+      prefix = "//";
+      rest = normalized.slice(2);
+    } else if (normalized.startsWith("/")) {
+      prefix = "/";
+      rest = normalized.slice(1);
+    }
+  }
+  const parts: Array<string> = [];
+  for (const segment of rest.split("/")) {
+    if (segment.length === 0 || segment === ".") continue;
+    if (segment === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") {
+        parts.pop();
+      } else if (prefix.length === 0) {
+        parts.push("..");
+      }
+      continue;
+    }
+    parts.push(segment);
+  }
+  if (prefix.length === 0) {
+    return parts.length === 0 ? "." : parts.join("/");
+  }
+  if (parts.length === 0) return prefix;
+  return prefixNeedsSlash ? `${prefix}/${parts.join("/")}` : `${prefix}${parts.join("/")}`;
+}
+
+function shouldCompareCaseInsensitive(
+  root?: string | undefined,
+  rawPaths?: ReadonlyArray<string>,
+  platform?: NodeJS.Platform,
+): boolean {
+  if (root !== undefined && root.trim().length > 0) {
+    const normalizedRoot = collapsePosixSegments(unquoteGitPath(root).replace(/\\/g, "/").trim());
+    if (isWindowsPathStyle(normalizedRoot)) return true;
+    if (normalizedRoot.startsWith("/")) return false;
+  }
+  if (rawPaths !== undefined) {
+    for (const entry of rawPaths) {
+      const normalizedEntry = collapsePosixSegments(
+        unquoteGitPath(entry).replace(/\\/g, "/").trim(),
+      );
+      if (isWindowsPathStyle(normalizedEntry)) return true;
+    }
+  }
+  return platform === "win32";
+}
 
 function normalizeScopePath(raw: string, root?: string | undefined): string {
-  let normalized = unquoteGitPath(raw).replace(/\\/g, "/").trim();
-  if (normalized.length === 0) return "";
+  const cleaned = unquoteGitPath(raw).replace(/\\/g, "/").trim();
+  if (cleaned.length === 0) return "";
+  let normalized = collapsePosixSegments(cleaned);
   if (root !== undefined && root.trim().length > 0) {
-    const normalizedRoot = unquoteGitPath(root).replace(/\\/g, "/").trim().replace(/\/+$/, "");
-    if (normalizedRoot.length > 0) {
-      const isWinRoot = WINDOWS_DRIVE_PREFIX_RE.test(normalizedRoot);
+    const cleanedRoot = unquoteGitPath(root).replace(/\\/g, "/").trim();
+    if (cleanedRoot.length > 0) {
+      const normalizedRoot = collapsePosixSegments(cleanedRoot);
+      const isWinRoot = isWindowsPathStyle(normalizedRoot);
       const cmpPath = isWinRoot ? normalized.toLowerCase() : normalized;
       const cmpRoot = isWinRoot ? normalizedRoot.toLowerCase() : normalizedRoot;
       if (cmpPath === cmpRoot) {
         return ".";
       }
-      if (cmpPath.startsWith(`${cmpRoot}/`)) {
-        normalized = normalized.slice(normalizedRoot.length + 1);
+      const cmpPrefix = cmpRoot.endsWith("/") ? cmpRoot : `${cmpRoot}/`;
+      if (cmpPath.startsWith(cmpPrefix)) {
+        const prefixLength = normalizedRoot.endsWith("/")
+          ? normalizedRoot.length
+          : normalizedRoot.length + 1;
+        normalized = normalized.slice(prefixLength);
       } else if (normalized.startsWith("/") || WINDOWS_DRIVE_PREFIX_RE.test(normalized)) {
-        return normalized.replace(/\/+$/, "");
+        return normalized.length > 3 ? normalized.replace(/\/+$/, "") : normalized;
       }
     }
   }
@@ -499,25 +573,32 @@ function splitLineCodeAndComments(
 function isNormalizedFileInChecklistScope(
   filePath: string,
   allowedNormalized: ReadonlyArray<string>,
+  caseInsensitive: boolean,
 ): boolean {
   if (filePath.length === 0) return false;
-  const isOutsideAbsolute = filePath.startsWith("/") || WINDOWS_DRIVE_PREFIX_RE.test(filePath);
+  const isOutsideAbsolute =
+    filePath.startsWith("/") ||
+    WINDOWS_DRIVE_PREFIX_RE.test(filePath) ||
+    filePath === ".." ||
+    filePath.startsWith("../");
+  const cmpFile = caseInsensitive ? filePath.toLowerCase() : filePath;
   for (const allowed of allowedNormalized) {
-    if (filePath === allowed) return true;
-    if (allowed === "." || allowed === "**" || allowed === "/**") {
+    const cmpAllowed = caseInsensitive ? allowed.toLowerCase() : allowed;
+    if (cmpFile === cmpAllowed) return true;
+    if (cmpAllowed === "." || cmpAllowed === "**" || cmpAllowed === "/**") {
       if (!isOutsideAbsolute) return true;
       continue;
     }
-    if (allowed.endsWith("/**")) {
-      const prefix = allowed.slice(0, -3);
+    if (cmpAllowed.endsWith("/**")) {
+      const prefix = cmpAllowed.slice(0, -3);
       if (prefix.length === 0) {
         if (!isOutsideAbsolute) return true;
-      } else if (filePath === prefix || filePath.startsWith(`${prefix}/`)) {
+      } else if (cmpFile === prefix || cmpFile.startsWith(`${prefix}/`)) {
         return true;
       }
       continue;
     }
-    if (filePath.startsWith(`${allowed}/`)) {
+    if (cmpFile.startsWith(`${cmpAllowed}/`)) {
       return true;
     }
   }
@@ -528,32 +609,48 @@ export function isChangedFileInChecklistScope(
   changedFile: string,
   allowedFiles: ReadonlyArray<string>,
   root?: string,
+  platform?: NodeJS.Platform,
 ): boolean {
   const allowedNormalized = allowedFiles
     .map((entry) => normalizeScopePath(entry, root))
     .filter((entry) => entry.length > 0);
   if (allowedNormalized.length === 0) return true;
   const normalizedChanged = normalizeScopePath(changedFile, root);
-  return isNormalizedFileInChecklistScope(normalizedChanged, allowedNormalized);
+  const caseInsensitive = shouldCompareCaseInsensitive(
+    root,
+    [...allowedFiles, changedFile],
+    platform,
+  );
+  return isNormalizedFileInChecklistScope(normalizedChanged, allowedNormalized, caseInsensitive);
 }
 
 export function findOutOfScopeChangedFiles(
   changedFiles: ReadonlyArray<string>,
   allowedFiles: ReadonlyArray<string>,
   root?: string,
+  platform?: NodeJS.Platform,
 ): ReadonlyArray<string> {
   const allowedNormalized = allowedFiles
     .map((entry) => normalizeScopePath(entry, root))
     .filter((entry) => entry.length > 0);
   if (allowedNormalized.length === 0) return [];
-  const normalizedChanged = new Set<string>();
+  const caseInsensitive = shouldCompareCaseInsensitive(
+    root,
+    [...allowedFiles, ...changedFiles],
+    platform,
+  );
+  const normalizedChanged = new Map<string, string>();
   for (const file of changedFiles) {
     const normalized = normalizeScopePath(file, root);
-    if (normalized.length > 0) normalizedChanged.add(normalized);
+    if (normalized.length === 0) continue;
+    const key = caseInsensitive ? normalized.toLowerCase() : normalized;
+    if (!normalizedChanged.has(key)) {
+      normalizedChanged.set(key, normalized);
+    }
   }
   const outOfScope: Array<string> = [];
-  for (const filePath of [...normalizedChanged].sort()) {
-    if (!isNormalizedFileInChecklistScope(filePath, allowedNormalized)) {
+  for (const filePath of [...normalizedChanged.values()].sort()) {
+    if (!isNormalizedFileInChecklistScope(filePath, allowedNormalized, caseInsensitive)) {
       outOfScope.push(filePath);
     }
   }
@@ -686,6 +783,7 @@ export function scanForbiddenDiffPatterns(
       [...touchedFiles],
       allowedNormalized,
       input.root,
+      input.platform,
     )) {
       violations.push({
         file: filePath,

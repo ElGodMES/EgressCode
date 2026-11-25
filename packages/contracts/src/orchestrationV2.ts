@@ -638,6 +638,38 @@ export function isCompactionCommandMessage(message: CompactionMessageFields): bo
   );
 }
 
+const LEADING_COMMAND = /^\s*(?:\/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])/u;
+
+/**
+ * Who sent a message, in a line the model reads before its text, or the text unchanged when a
+ * person typed it. Providers parse slash commands and skill mentions such as `$deploy` from the
+ * start of a prompt, so those stay as sent.
+ */
+export function withMessageSenderNote(
+  message: {
+    readonly createdBy: OrchestrationV2Actor;
+    readonly creationSource: OrchestrationV2CreationSource;
+    readonly scheduledTaskId?: ScheduledTaskId | undefined;
+    readonly senderThreadId?: ThreadId | undefined;
+    readonly linkedSender?: OrchestrationV2LinkedSender | undefined;
+  },
+  text: string,
+): string {
+  const agent = message.createdBy === "agent";
+  const note =
+    agent && message.linkedSender !== undefined
+      ? `[Egress Code: the agent in EC thread ${JSON.stringify(message.linkedSender.threadId)} on linked environment ${JSON.stringify(message.linkedSender.environmentId)} sent this message, not the user.]`
+      : agent && message.senderThreadId !== undefined
+        ? `[Egress Code: the agent in EC thread ${JSON.stringify(message.senderThreadId)} sent this message, not the user.]`
+        : message.scheduledTaskId !== undefined
+          ? `[Egress Code: scheduled task ${JSON.stringify(message.scheduledTaskId)} sent this prompt, not the user typing in this chat.]`
+          : agent && message.creationSource === "mcp"
+            ? "[Egress Code: this message came through Egress Code's tools, not from the user typing in this chat.]"
+            : undefined;
+  if (note === undefined || LEADING_COMMAND.test(text)) return text;
+  return text === "" ? note : `${note}\n\n${text}`;
+}
+
 export type OrchestrationV2GoalCommand =
   | { readonly type: "show" }
   | { readonly type: "clear" }
@@ -4106,6 +4138,11 @@ export type OrchestrationV2GetThreadScratchpadInput =
   typeof OrchestrationV2GetThreadScratchpadInput.Type;
 
 const ScratchpadMetadataText = TrimmedNonEmptyString.check(Schema.isMaxLength(1_000));
+const ScratchpadVerifyCmdText = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(2_000),
+  Schema.isPattern(/^[^\r\n\u2028\u2029]+$/u),
+);
+const ScratchpadAcceptanceCriteriaText = TrimmedNonEmptyString.check(Schema.isMaxLength(4_000));
 const ChecklistItemIdRef = TrimmedNonEmptyString.check(
   Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u),
 );
@@ -4126,10 +4163,8 @@ export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
   discoveredFromId: Schema.optional(ChecklistItemIdRef),
   blockedReason: Schema.optional(ScratchpadMetadataText),
   failureReason: Schema.optional(ScratchpadMetadataText),
-  verifyCmd: Schema.optional(
-    ScratchpadMetadataText.check(Schema.isPattern(/^[^\r\n\u2028\u2029]+$/u)),
-  ),
-  acceptanceCriteria: Schema.optional(ScratchpadMetadataText),
+  verifyCmd: Schema.optional(ScratchpadVerifyCmdText),
+  acceptanceCriteria: Schema.optional(ScratchpadAcceptanceCriteriaText),
   baseSha: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
   verificationEvidence: Schema.optional(
     Schema.Array(VerificationEvidence).check(Schema.isMaxLength(50)),
@@ -4727,6 +4762,7 @@ export class OrchestrationGetWorkflowScriptError extends Schema.TaggedError<Orch
 
 export const OrchestrationV2SearchThreadInput = Schema.Struct({
   threadId: ThreadId,
+  theme: Schema.optionalKey(Schema.Literals(["dark", "light"])),
   skills: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({

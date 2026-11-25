@@ -5140,40 +5140,59 @@ it.effect(
             stderrTruncated: false,
           });
 
-        for (const diffLayer of [
-          makeLayer({
-            callerId: parentThreadId,
-            providerInstanceId: ProviderInstanceId.make("antigravity"),
-            workspaceRoot,
-            vcsRun: diffOnlyVcs(wideStdout),
-          }),
-          makeLayer({
-            callerId: parentThreadId,
-            providerInstanceId: devinInstanceId,
-            serverSettings: customSettings,
-            workspaceRoot,
-            vcsRun: diffOnlyVcs(wideStdout),
-          }),
-        ]) {
-          yield* Effect.gen(function* () {
-            const collected: string[] = [];
-            let cursor: string | undefined;
-            let pages = 0;
-            do {
-              pages += 1;
-              const page = expectText(
-                yield* call("ec_diff", cursor === undefined ? {} : { cursor }),
-              );
-              expect(Buffer.byteLength(page, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
-              const [header, ...body] = page.split("\n");
-              collected.push(...body);
-              const match = /next_cursor=(\d+)/.exec(header!);
-              cursor = match?.[1];
-            } while (cursor !== undefined);
+        const serializedBytes = (value: string) => Buffer.byteLength(JSON.stringify(value), "utf8");
+        const escapedLines = Array.from(
+          { length: 60 },
+          (_, index) =>
+            `+const escaped_${String(index + 1).padStart(2, "0")} = "${'\\"\\\\'.repeat(45)}";`,
+        );
+        const escapedStdout = `${escapedLines.join("\n")}\n`;
 
-            expect(pages).toBeGreaterThan(1);
-            expect(collected).toEqual(wideLines);
-          }).pipe(Effect.provide(diffLayer));
+        for (const [stdout, expectedLines] of [
+          [wideStdout, wideLines],
+          [escapedStdout, escapedLines],
+        ] as const) {
+          for (const { layer: diffLayer, cap } of [
+            {
+              cap: ACP_INLINE_CAP_BYTES,
+              layer: makeLayer({
+                callerId: parentThreadId,
+                providerInstanceId: ProviderInstanceId.make("antigravity"),
+                workspaceRoot,
+                vcsRun: diffOnlyVcs(stdout),
+              }),
+            },
+            {
+              cap: ACP_REGISTRY_INLINE_CAP_BYTES,
+              layer: makeLayer({
+                callerId: parentThreadId,
+                providerInstanceId: devinInstanceId,
+                serverSettings: customSettings,
+                workspaceRoot,
+                vcsRun: diffOnlyVcs(stdout),
+              }),
+            },
+          ]) {
+            yield* Effect.gen(function* () {
+              const collected: string[] = [];
+              let cursor: string | undefined;
+              let pages = 0;
+              do {
+                pages += 1;
+                const page = expectText(
+                  yield* call("ec_diff", cursor === undefined ? {} : { cursor }),
+                );
+                expect(serializedBytes(page)).toBeLessThanOrEqual(cap);
+                const [header, ...body] = page.split("\n");
+                collected.push(...body);
+                const match = /next_cursor=(\d+)/.exec(header!);
+                cursor = match?.[1];
+              } while (cursor !== undefined);
+
+              expect(pages).toBeGreaterThan(1);
+              expect(collected).toEqual(expectedLines);
+            }).pipe(Effect.provide(diffLayer));
+          }
         }
 
         // Non-ACP caller receives all 80 wide lines (>10 KiB) in one uncapped page.
@@ -5193,28 +5212,50 @@ it.effect(
           ),
         );
 
-        // Single oversized line (>10 KiB with multi-byte UTF-8) clips safely and advances cursor.
+        // Single oversized line (>cap with multi-byte UTF-8 or JSON escapes) clips safely and advances cursor.
         const hugeLine = `+${"😀".repeat(3_500)}`;
         const followLine = "+after_huge";
-        yield* Effect.gen(function* () {
-          const page1 = expectText(yield* call("ec_diff", {}));
-          expect(Buffer.byteLength(page1, "utf8")).toBeLessThanOrEqual(ACP_INLINE_CAP_BYTES);
-          const [header1, clippedBody] = page1.split("\n");
-          expect(header1).toBe("diff L1-1/2 (working, truncated, line_truncated, next_cursor=1)");
-          expect(clippedBody?.endsWith("…")).toBe(true);
+        const hugeEscapedLine = `+${'"\\'.repeat(4_000)}`;
+        const followEscapedLine = "+after_escaped";
+        for (const [line1, line2] of [
+          [hugeLine, followLine],
+          [hugeEscapedLine, followEscapedLine],
+        ] as const) {
+          for (const { layer: diffLayer, cap } of [
+            {
+              cap: ACP_INLINE_CAP_BYTES,
+              layer: makeLayer({
+                callerId: parentThreadId,
+                providerInstanceId: ProviderInstanceId.make("antigravity"),
+                workspaceRoot,
+                vcsRun: diffOnlyVcs(`${line1}\n${line2}\n`),
+              }),
+            },
+            {
+              cap: ACP_REGISTRY_INLINE_CAP_BYTES,
+              layer: makeLayer({
+                callerId: parentThreadId,
+                providerInstanceId: devinInstanceId,
+                serverSettings: customSettings,
+                workspaceRoot,
+                vcsRun: diffOnlyVcs(`${line1}\n${line2}\n`),
+              }),
+            },
+          ]) {
+            yield* Effect.gen(function* () {
+              const page1 = expectText(yield* call("ec_diff", {}));
+              expect(serializedBytes(page1)).toBeLessThanOrEqual(cap);
+              const [header1, clippedBody] = page1.split("\n");
+              expect(header1).toBe(
+                "diff L1-1/2 (working, truncated, line_truncated, next_cursor=1)",
+              );
+              expect(clippedBody?.endsWith("…")).toBe(true);
 
-          const page2 = expectText(yield* call("ec_diff", { cursor: "1" }));
-          expect(page2).toBe("diff L2-2/2 (working, offset=1)\n+after_huge");
-        }).pipe(
-          Effect.provide(
-            makeLayer({
-              callerId: parentThreadId,
-              providerInstanceId: ProviderInstanceId.make("antigravity"),
-              workspaceRoot,
-              vcsRun: diffOnlyVcs(`${hugeLine}\n${followLine}\n`),
-            }),
-          ),
-        );
+              const page2 = expectText(yield* call("ec_diff", { cursor: "1" }));
+              expect(page2).toBe(`diff L2-2/2 (working, offset=1)\n${line2}`);
+            }).pipe(Effect.provide(diffLayer));
+          }
+        }
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

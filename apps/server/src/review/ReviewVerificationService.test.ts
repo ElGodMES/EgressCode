@@ -7,6 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -19,7 +20,10 @@ import {
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
-import { SpawnExecutableResolution } from "@egresscode/shared/shell";
+import {
+  SpawnExecutableResolution,
+  WINDOWS_POWERSHELL_UTF8_PREAMBLE,
+} from "@egresscode/shared/shell";
 
 import { ACP_INLINE_CAP_BYTES } from "../mcp/acpCallers.ts";
 
@@ -67,6 +71,7 @@ interface RecordedSpawn {
   readonly cwd: string | undefined;
   readonly env: Record<string, string | undefined> | undefined;
   readonly extendEnv: boolean | undefined;
+  readonly shell: boolean | string | undefined;
 }
 
 function inspectChildCommand(command: ChildProcess.StandardCommand): RecordedSpawn {
@@ -77,6 +82,7 @@ function inspectChildCommand(command: ChildProcess.StandardCommand): RecordedSpa
     cwd: raw.options?.cwd,
     env: raw.options?.env,
     extendEnv: raw.options?.extendEnv,
+    shell: raw.options?.shell,
   };
 }
 
@@ -2640,6 +2646,895 @@ describe("ReviewVerificationService", () => {
         assert.strictEqual(combinedCounts.counts.passed, 3);
         assert.strictEqual(combinedCounts.counts.failed, 1);
         assert.strictEqual(combinedCounts.counts.total, 4);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verifyDiff skips unavailable vp checks without aborting verifyCmd when package.json is absent or vp fails with ENOENT/9009/127",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+
+        // (a) Zero-dependency repo without package.json: skip default vp typecheck/lint/test and execute verifyCmd
+        const zeroDepRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-zerodep-" });
+        const zeroDepBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-verify-zerodep-base-",
+        });
+        yield* fs.makeDirectory(path.join(zeroDepRoot, "src"), { recursive: true });
+        yield* fs.writeFileString(path.join(zeroDepRoot, "tsconfig.json"), "{}\n");
+        yield* fs.writeFileString(path.join(zeroDepRoot, "src", "app.ts"), "export const x = 1;\n");
+        yield* fs.writeFileString(
+          path.join(zeroDepRoot, "src", "app.test.ts"),
+          "export const ok = true;\n",
+        );
+        yield* fs.writeFileString(path.join(zeroDepRoot, "logo.svg"), "<svg></svg>\n");
+
+        const zeroDepSpawns: Array<RecordedSpawn> = [];
+        const zeroDepSpawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command)) {
+            return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+          }
+          const inspected = inspectChildCommand(command);
+          zeroDepSpawns.push(inspected);
+          if (inspected.command === "vp" || inspected.command.endsWith("vp.cmd")) {
+            return Effect.fail(
+              PlatformError.systemError({
+                _tag: "NotFound",
+                module: "ChildProcess",
+                method: "spawn",
+              }),
+            );
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "verify ok\n" }));
+        });
+
+        const zeroDepResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verifyDiff({
+            runId: TrimmedNonEmptyString.make("run-zerodep-nopkg"),
+            cwd: TrimmedNonEmptyString.make(zeroDepRoot),
+            verifyCmd: TrimmedNonEmptyString.make("echo ok"),
+          });
+        }).pipe(
+          Effect.provide(
+            makeTestLayer({
+              workspaceRoot: zeroDepRoot,
+              baseDir: zeroDepBase,
+              spawner: zeroDepSpawner,
+              changedFiles: ["src/app.ts", "src/app.test.ts", "logo.svg"],
+            }),
+          ),
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
+
+        assert.strictEqual(zeroDepResult.status, "passed");
+        assert.deepStrictEqual(
+          zeroDepResult.checks.map((c) => [c.source, c.status, c.exitCode]),
+          [
+            ["typecheck", "skipped", null],
+            ["lint", "skipped", null],
+            ["test", "skipped", null],
+            ["verify_cmd", "passed", 0],
+          ],
+        );
+        assert.strictEqual(
+          zeroDepSpawns.some((s) => s.command === "vp"),
+          false,
+        );
+
+        // (b) Workspace with package.json where spawning vp fails with ENOENT, while node --test and verifyCmd succeed
+        const enoentRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-enoent-" });
+        const enoentBase = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-enoent-base-" });
+        yield* fs.makeDirectory(path.join(enoentRoot, "src"), { recursive: true });
+        yield* fs.makeDirectory(path.join(enoentRoot, ".github", "scripts"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(enoentRoot, "package.json"),
+          encodeJson({ name: "pkg", scripts: { typecheck: "tsc --noEmit" } }),
+        );
+        yield* fs.writeFileString(path.join(enoentRoot, "src", "app.ts"), "export const x = 1;\n");
+        yield* fs.writeFileString(
+          path.join(enoentRoot, "src", "app.test.ts"),
+          "export const ok = true;\n",
+        );
+        yield* fs.writeFileString(
+          path.join(enoentRoot, ".github", "scripts", "check.test.mjs"),
+          "export const ok = true;\n",
+        );
+
+        const enoentSpawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command)) {
+            return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+          }
+          const inspected = inspectChildCommand(command);
+          if (inspected.command === "vp" || inspected.command.endsWith("vp.cmd")) {
+            return Effect.fail(
+              PlatformError.systemError({
+                _tag: "NotFound",
+                module: "ChildProcess",
+                method: "spawn",
+                cause: Object.assign(new Error("spawn vp ENOENT"), { code: "ENOENT" }),
+              }),
+            );
+          }
+          if (inspected.command === "node") {
+            return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "# pass 1\n" }));
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "custom ok\n" }));
+        });
+
+        const enoentResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verifyDiff({
+            runId: TrimmedNonEmptyString.make("run-enoent"),
+            cwd: TrimmedNonEmptyString.make(enoentRoot),
+            verifyCmd: TrimmedNonEmptyString.make("echo custom-ok"),
+          });
+        }).pipe(
+          Effect.provide(
+            makeTestLayer({
+              workspaceRoot: enoentRoot,
+              baseDir: enoentBase,
+              spawner: enoentSpawner,
+              changedFiles: ["src/app.ts", "src/app.test.ts", ".github/scripts/check.test.mjs"],
+            }),
+          ),
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
+
+        assert.strictEqual(enoentResult.status, "passed");
+        assert.deepStrictEqual(
+          enoentResult.checks.map((c) => [c.source, c.status]),
+          [
+            ["typecheck", "skipped"],
+            ["lint", "skipped"],
+            ["test", "passed"],
+            ["verify_cmd", "passed"],
+          ],
+        );
+
+        // (c) Shell command-not-found exit codes 9009 (Windows) and 127 (POSIX) skip vp checks and run verifyCmd
+        for (const [exitCode, stderr] of [
+          [9009, "'vp' is not recognized as an internal or external command.\n"],
+          [127, "sh: 1: vp: not found\n"],
+        ] as const) {
+          const notFoundSpawner = ChildProcessSpawner.make((command) => {
+            if (!ChildProcess.isStandardCommand(command)) {
+              return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+            }
+            const inspected = inspectChildCommand(command);
+            if (inspected.command === "vp" || inspected.command.endsWith("vp.cmd")) {
+              return Effect.succeed(makeStaticHandle({ exitCode, stderr }));
+            }
+            return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "custom ok\n" }));
+          });
+
+          const exitResult = yield* Effect.gen(function* () {
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            return yield* service.verifyDiff({
+              runId: TrimmedNonEmptyString.make(`run-vp-exit-${exitCode}`),
+              cwd: TrimmedNonEmptyString.make(enoentRoot),
+              paths: [
+                TrimmedNonEmptyString.make("src/app.ts"),
+                TrimmedNonEmptyString.make("src/app.test.ts"),
+              ],
+              verifyCmd: TrimmedNonEmptyString.make("echo custom-ok"),
+            });
+          }).pipe(
+            Effect.provide(
+              makeTestLayer({
+                workspaceRoot: enoentRoot,
+                baseDir: enoentBase,
+                spawner: notFoundSpawner,
+                changedFiles: ["src/app.ts", "src/app.test.ts"],
+              }),
+            ),
+            Effect.provideService(HostProcess.Platform, "linux"),
+          );
+
+          assert.strictEqual(exitResult.status, "passed");
+          assert.deepStrictEqual(
+            exitResult.checks.map((c) => [c.source, c.status]),
+            [
+              ["typecheck", "skipped"],
+              ["lint", "skipped"],
+              ["test", "skipped"],
+              ["verify_cmd", "passed"],
+            ],
+          );
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verify returns non-throwing skipped result when package.json is absent or vp fails with ENOENT/9009/127",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const emptyRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-empty-" });
+        const emptyBase = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-empty-base-" });
+        const spawns: Array<RecordedSpawn> = [];
+
+        const missingVpSpawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            spawns.push(inspectChildCommand(command));
+          }
+          return Effect.fail(
+            PlatformError.systemError({
+              _tag: "NotFound",
+              module: "ChildProcess",
+              method: "spawn",
+            }),
+          );
+        });
+
+        const emptyLayer = makeTestLayer({
+          workspaceRoot: emptyRoot,
+          baseDir: emptyBase,
+          spawner: missingVpSpawner,
+        });
+
+        // No package.json / tsconfig.json / vite.config.* skips typecheck without spawning vp
+        // and never records passing typecheck checklist evidence when skipped.
+        const checklistScope = yield* Effect.gen(function* () {
+          const teamScope = yield* teamScratchpadScope(ThreadId.make("thread:team-empty-tc"));
+          yield* mutateTeamChecklist(teamScope, {
+            action: "set",
+            items: [
+              {
+                id: "item-empty-tc",
+                text: "Verify empty root typecheck skip",
+                status: "in_progress",
+                owner: "Coder",
+                files: ["logo.svg"],
+              },
+            ],
+          });
+          yield* recordTeamDelegatedTaskContext(teamScope, {
+            taskId: NodeId.make("task-coder-empty-tc"),
+            childThreadId: ThreadId.make("thread:coder-empty-tc"),
+            checklistItemId: "item-empty-tc",
+            ownerRole: "implementation",
+            baseSha: null,
+          });
+          return teamScope;
+        }).pipe(
+          Effect.provide(
+            ServerConfig.layerTest(emptyRoot, emptyBase).pipe(
+              Layer.provideMerge(NodeServices.layer),
+            ),
+          ),
+        );
+
+        const emptyTypecheck = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify(
+            {
+              mode: "typecheck",
+              cwd: TrimmedNonEmptyString.make(emptyRoot),
+            },
+            {
+              teamScope: checklistScope,
+              checklistItemId: "item-empty-tc",
+              callerThreadId: ThreadId.make("thread:coder-empty-tc"),
+            },
+          );
+        }).pipe(Effect.provide(emptyLayer), Effect.provideService(HostProcess.Platform, "linux"));
+
+        assert.strictEqual(emptyTypecheck.passed, true);
+        assert.strictEqual(emptyTypecheck.exitCode, 0);
+        assert.strictEqual(emptyTypecheck.counts.skipped, 1);
+        assert.deepStrictEqual(emptyTypecheck.failures, []);
+        assert.strictEqual(spawns.length, 0);
+
+        const emptyWithTsFile = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify(
+            {
+              mode: "typecheck",
+              cwd: TrimmedNonEmptyString.make(emptyRoot),
+              files: [TrimmedNonEmptyString.make("src/app.ts")],
+            },
+            {
+              teamScope: checklistScope,
+              checklistItemId: "item-empty-tc",
+              callerThreadId: ThreadId.make("thread:coder-empty-tc"),
+            },
+          );
+        }).pipe(Effect.provide(emptyLayer), Effect.provideService(HostProcess.Platform, "linux"));
+
+        assert.strictEqual(emptyWithTsFile.passed, true);
+        assert.strictEqual(emptyWithTsFile.exitCode, 0);
+        assert.strictEqual(emptyWithTsFile.counts.skipped, 1);
+        assert.strictEqual(spawns.length, 0);
+
+        const checklistAfterEmpty = yield* readTeamChecklist(checklistScope).pipe(
+          Effect.provide(
+            ServerConfig.layerTest(emptyRoot, emptyBase).pipe(
+              Layer.provideMerge(NodeServices.layer),
+            ),
+          ),
+        );
+        const emptyTcItem = checklistAfterEmpty.items.find((entry) => entry.id === "item-empty-tc");
+        assert.strictEqual((emptyTcItem?.verificationEvidence ?? []).length, 0);
+
+        // With package.json, ENOENT / 9009 / 127 across test, typecheck, lint, check_changed return skipped
+        const pkgRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-pkg-missing-vp-" });
+        const pkgBase = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-verify-pkg-missing-vp-base-",
+        });
+        yield* fs.writeFileString(
+          path.join(pkgRoot, "package.json"),
+          encodeJson({ name: "pkg", scripts: { typecheck: "tsc --noEmit" } }),
+        );
+
+        const scenarios = [
+          () =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "NotFound",
+                module: "ChildProcess",
+                method: "spawn",
+                cause: Object.assign(new Error("spawn vp ENOENT"), { code: "ENOENT" }),
+              }),
+            ),
+          () =>
+            Effect.succeed(
+              makeStaticHandle({
+                exitCode: 9009,
+                stderr: "'vp' is not recognized as an internal or external command.\n",
+              }),
+            ),
+          () =>
+            Effect.succeed(
+              makeStaticHandle({
+                exitCode: 127,
+                stderr: "vp: command not found\n",
+              }),
+            ),
+        ] as const;
+
+        for (const respond of scenarios) {
+          const scenarioLayer = makeTestLayer({
+            workspaceRoot: pkgRoot,
+            baseDir: pkgBase,
+            spawner: ChildProcessSpawner.make(() => respond()),
+          });
+
+          for (const mode of ["test", "typecheck", "lint", "check_changed"] as const) {
+            const result = yield* Effect.gen(function* () {
+              const service = yield* ReviewVerificationService.ReviewVerificationService;
+              return yield* service.verify({
+                mode,
+                cwd: TrimmedNonEmptyString.make(pkgRoot),
+              });
+            }).pipe(
+              Effect.provide(scenarioLayer),
+              Effect.provideService(HostProcess.Platform, "linux"),
+            );
+
+            assert.strictEqual(result.passed, true);
+            assert.strictEqual(result.exitCode, 0);
+            assert.strictEqual(result.counts.skipped, 1);
+            assert.strictEqual(result.counts.errors, 0);
+            assert.deepStrictEqual(result.failures, []);
+          }
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "does not treat real non-zero vp failures quoting command-not-found strings as skipped",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-quoted-cnf-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-quoted-cnf-base-" });
+        yield* fs.makeDirectory(path.join(root, "src"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(root, "package.json"),
+          encodeJson({ name: "pkg", scripts: { typecheck: "tsc --noEmit", test: "vitest run" } }),
+        );
+        yield* fs.writeFileString(path.join(root, "src", "app.ts"), "export const x = 1;\n");
+        yield* fs.writeFileString(
+          path.join(root, "src", "app.test.ts"),
+          "export const ok = true;\n",
+        );
+
+        const vitestQuotedOutput = [
+          " FAIL  apps/server/src/review/ReviewVerificationService.test.ts > quoted string check",
+          'AssertionError: expected "\'vp\' is not recognized as an internal or external command." to equal "ok"',
+          " Test Files  1 failed (1)",
+          "      Tests  1 failed (1)",
+        ].join("\n");
+
+        const diffOutcome = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verifyDiff({
+            runId: TrimmedNonEmptyString.make("run-quoted-vitest"),
+            cwd: TrimmedNonEmptyString.make(root),
+          });
+        }).pipe(
+          Effect.provide(
+            makeTestLayer({
+              workspaceRoot: root,
+              baseDir,
+              changedFiles: ["src/app.ts", "src/app.test.ts"],
+              spawner: ChildProcessSpawner.make((command) => {
+                const inspected = ChildProcess.isStandardCommand(command)
+                  ? inspectChildCommand(command)
+                  : undefined;
+                if (inspected?.args.includes("test")) {
+                  return Effect.succeed(
+                    makeStaticHandle({
+                      exitCode: 1,
+                      stdout: vitestQuotedOutput,
+                      stderr: "vp: command not found in test fixture",
+                    }),
+                  );
+                }
+                return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" }));
+              }),
+            }),
+          ),
+          Effect.provideService(HostProcess.Platform, "win32"),
+        );
+
+        assert.strictEqual(diffOutcome.status, "failed");
+        const testGate = diffOutcome.checks.find((c) => c.source === "test");
+        assert.strictEqual(testGate?.status, "failed");
+        assert.strictEqual(testGate?.exitCode, 1);
+
+        const verifyTestExit1 = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify({
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(root),
+          });
+        }).pipe(
+          Effect.provide(
+            makeTestLayer({
+              workspaceRoot: root,
+              baseDir,
+              spawner: ChildProcessSpawner.make(() =>
+                Effect.succeed(
+                  makeStaticHandle({
+                    exitCode: 1,
+                    stdout: vitestQuotedOutput,
+                    stderr: "'vp' is not recognized as an internal or external command.",
+                  }),
+                ),
+              ),
+            }),
+          ),
+        );
+
+        assert.strictEqual(verifyTestExit1.passed, false);
+        assert.strictEqual(verifyTestExit1.exitCode, 1);
+        assert.strictEqual(verifyTestExit1.counts.skipped, 0);
+
+        const verifyTestExit1Quoted = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify({
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(root),
+          });
+        }).pipe(
+          Effect.provide(
+            makeTestLayer({
+              workspaceRoot: root,
+              baseDir,
+              spawner: ChildProcessSpawner.make(() =>
+                Effect.succeed(
+                  makeStaticHandle({
+                    exitCode: 1,
+                    stderr: "vp: command not found\n",
+                  }),
+                ),
+              ),
+            }),
+          ),
+        );
+
+        assert.strictEqual(verifyTestExit1Quoted.passed, false);
+        assert.strictEqual(verifyTestExit1Quoted.exitCode, 1);
+        assert.strictEqual(verifyTestExit1Quoted.counts.skipped, 0);
+
+        const verifyTypecheckExit2 = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify({
+            mode: "typecheck",
+            cwd: TrimmedNonEmptyString.make(root),
+          });
+        }).pipe(
+          Effect.provide(
+            makeTestLayer({
+              workspaceRoot: root,
+              baseDir,
+              spawner: ChildProcessSpawner.make(() =>
+                Effect.succeed(
+                  makeStaticHandle({
+                    exitCode: 2,
+                    stdout:
+                      "src/app.ts(1,1): error TS2322: \"'vp' is not recognized as an internal or external command.\"",
+                  }),
+                ),
+              ),
+            }),
+          ),
+        );
+
+        assert.strictEqual(verifyTypecheckExit2.passed, false);
+        assert.strictEqual(verifyTypecheckExit2.exitCode, 2);
+        assert.strictEqual(verifyTypecheckExit2.counts.skipped, 0);
+
+        const verifyTestExit127Runner = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify({
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(root),
+          });
+        }).pipe(
+          Effect.provide(
+            makeTestLayer({
+              workspaceRoot: root,
+              baseDir,
+              spawner: ChildProcessSpawner.make(() =>
+                Effect.succeed(
+                  makeStaticHandle({
+                    exitCode: 127,
+                    stdout: vitestQuotedOutput,
+                  }),
+                ),
+              ),
+            }),
+          ),
+        );
+
+        assert.strictEqual(verifyTestExit127Runner.passed, false);
+        assert.strictEqual(verifyTestExit127Runner.exitCode, 127);
+        assert.strictEqual(verifyTestExit127Runner.counts.skipped, 0);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "verifyDiff separates Windows PowerShell UTF-8 preamble with semicolon and routes shell chains through cmd.exe verbatim",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-win-shell-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-win-shell-base-" });
+        yield* fs.writeFileString(path.join(workspaceRoot, "logo.svg"), "<svg/>\n");
+
+        const runWithCmd = (verifyCmd: string) =>
+          Effect.gen(function* () {
+            const spawns: Array<RecordedSpawn> = [];
+            const spawner = ChildProcessSpawner.make((command) => {
+              if (ChildProcess.isStandardCommand(command)) {
+                spawns.push(inspectChildCommand(command));
+              }
+              return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "ok\n" }));
+            });
+            const layer = makeTestLayer({
+              workspaceRoot,
+              baseDir,
+              spawner,
+              changedFiles: ["logo.svg"],
+            });
+            const result = yield* Effect.gen(function* () {
+              const service = yield* ReviewVerificationService.ReviewVerificationService;
+              return yield* service.verifyDiff({
+                runId: TrimmedNonEmptyString.make("run-win-cmd"),
+                cwd: TrimmedNonEmptyString.make(workspaceRoot),
+                verifyCmd: TrimmedNonEmptyString.make(verifyCmd),
+              });
+            }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "win32"));
+            return { result, spawns };
+          });
+
+        for (const psCmd of [
+          'powershell -Command "Write-Output ok"',
+          '$env:FOO="bar" && node -e "process.exit(0)"',
+          'Get-Content logo.svg | Select-String "svg" && Write-Output done',
+          "Get-Content logo.svg | ForEach-Object { $_ } && echo done",
+          "[xml](Get-Content a.xml) && echo ok",
+          '[Console]::WriteLine("hi") && echo ok',
+          'pwsh -NoProfile -Command "Write-Output ok" && echo done',
+        ]) {
+          const psRun = yield* runWithCmd(psCmd);
+          assert.strictEqual(psRun.result.status, "passed");
+          assert.strictEqual(psRun.spawns.length, 1);
+          assert.isTrue(psRun.spawns[0]!.command.toLowerCase().endsWith("powershell.exe"));
+          assert.strictEqual(
+            psRun.spawns[0]!.args[4],
+            `${WINDOWS_POWERSHELL_UTF8_PREAMBLE}; ${psCmd}`,
+          );
+        }
+
+        for (const chainCmd of [
+          'node -e "process.exit(0)" && node -e "process.exit(0)"',
+          'node -e "process.exit(1)" || node -e "process.exit(0)"',
+          "node --test --test-name-pattern=foo && node --test bar.mjs",
+          "vp test run apps/web/src/test-utils.test.ts && vp lint",
+          "npm run test-unit && npm run format-check",
+          "tsc --out-dir dist && node scripts/get-version.mjs",
+          "node scripts/Get-Version.mjs && echo ok",
+        ]) {
+          const chainRun = yield* runWithCmd(chainCmd);
+          assert.strictEqual(chainRun.result.status, "passed");
+          assert.strictEqual(chainRun.spawns.length, 1);
+          assert.strictEqual(chainRun.spawns[0]!.shell, true);
+          assert.deepStrictEqual(chainRun.spawns[0]!.args, []);
+          assert.strictEqual(chainRun.spawns[0]!.command, `chcp 65001 >nul 2>nul & ${chainCmd}`);
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("executes chained node verifyCmd and PowerShell UTF-8 preamble live on Windows", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) !== "win32") return;
+
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-live-win-cmd-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-live-win-cmd-base-" });
+      yield* fs.writeFileString(path.join(workspaceRoot, "logo.svg"), "<svg></svg>\n");
+
+      const layer = makeTestLayer({
+        workspaceRoot,
+        baseDir,
+        spawner: realSpawner,
+        changedFiles: ["logo.svg"],
+        hostEnv: yield* HostProcess.Environment,
+      });
+
+      const runLive = (runId: string, verifyCmd: string) =>
+        Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verifyDiff({
+            runId: TrimmedNonEmptyString.make(runId),
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            verifyCmd: TrimmedNonEmptyString.make(verifyCmd),
+          });
+        }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "win32"));
+
+      const andPass = yield* runLive(
+        "live-and-pass",
+        'node -e "process.exit(0)" && node -e "process.exit(0)"',
+      );
+      assert.strictEqual(andPass.status, "passed");
+      assert.strictEqual(andPass.checks.find((c) => c.source === "lint")?.status, "skipped");
+      assert.strictEqual(andPass.checks.find((c) => c.source === "verify_cmd")?.exitCode, 0);
+
+      const andFail = yield* runLive(
+        "live-and-fail",
+        'node -e "process.exit(1)" && node -e "process.exit(0)"',
+      );
+      assert.strictEqual(andFail.status, "failed");
+      assert.strictEqual(andFail.checks.find((c) => c.source === "verify_cmd")?.exitCode, 1);
+
+      const orPass = yield* runLive(
+        "live-or-pass",
+        'node -e "process.exit(1)" || node -e "process.exit(0)"',
+      );
+      assert.strictEqual(orPass.status, "passed");
+      assert.strictEqual(orPass.checks.find((c) => c.source === "verify_cmd")?.exitCode, 0);
+
+      const psLive = yield* runLive(
+        "live-ps-preamble",
+        'powershell -NoLogo -NoProfile -NonInteractive -Command "Write-Output ok-ps"',
+      );
+      assert.strictEqual(psLive.status, "passed");
+      const psVerifyCheck = psLive.checks.find((c) => c.source === "verify_cmd");
+      assert.strictEqual(psVerifyCheck?.exitCode, 0);
+      assert.include(psVerifyCheck?.logTail ?? "", "ok-ps");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "relativizes and case-normalizes Windows checklist files vs diff paths in scope checks, verifyDiff, and verify",
+    () =>
+      Effect.gen(function* () {
+        const winRoot = String.raw`C:\Repo`;
+        assert.strictEqual(
+          isChangedFileInChecklistScope("file.svg", [String.raw`C:\Repo\file.svg`], winRoot),
+          true,
+        );
+        assert.strictEqual(
+          isChangedFileInChecklistScope(
+            "src/logo.svg",
+            [String.raw`c:\repo\Src\Logo.SVG`],
+            winRoot,
+          ),
+          true,
+        );
+        assert.deepStrictEqual(
+          findOutOfScopeChangedFiles(
+            [String.raw`.\src\a.ts`, "src/b.ts", "other.svg", String.raw`C:\OtherRepo\file.svg`],
+            [String.raw`C:\Repo\.\src\a.ts`, "./src/b.ts"],
+            winRoot,
+          ),
+          ["C:/OtherRepo/file.svg", "other.svg"],
+        );
+        assert.strictEqual(
+          isChangedFileInChecklistScope(
+            "src/a.ts",
+            [String.raw`\\SERVER\Share\repo\Src\a.ts`],
+            String.raw`\\server\share\repo`,
+          ),
+          true,
+        );
+        // Traversal segments (..) must be collapsed and outside-root escapes rejected even with "." / "**"
+        assert.strictEqual(
+          isChangedFileInChecklistScope(
+            String.raw`C:\Repo\..\OtherRepo\secret.ts`,
+            [".", "**"],
+            winRoot,
+          ),
+          false,
+        );
+        assert.deepStrictEqual(
+          findOutOfScopeChangedFiles(
+            [String.raw`C:\Repo\..\OtherRepo\secret.ts`],
+            [".", "**"],
+            winRoot,
+          ),
+          ["C:/OtherRepo/secret.ts"],
+        );
+        for (const relEscape of ["../OtherRepo/secret.ts", "..", "src/../../secret.ts"]) {
+          assert.strictEqual(isChangedFileInChecklistScope(relEscape, [".", "**"], winRoot), false);
+        }
+        assert.strictEqual(
+          isChangedFileInChecklistScope(
+            String.raw`\\server\share\repo\..\..\escape.ts`,
+            ["."],
+            String.raw`\\server\share\repo`,
+          ),
+          false,
+        );
+        assert.strictEqual(
+          isChangedFileInChecklistScope("logo.svg", [String.raw`C:\Repo\src\..\logo.svg`], winRoot),
+          true,
+        );
+        const traversalViolations = scanForbiddenDiffPatterns({
+          diffText: "",
+          changedFiles: [String.raw`C:\Repo\..\OtherRepo\secret.ts`],
+          allowedFiles: [".", "**"],
+          root: winRoot,
+          checklistItemId: "item-win-escape",
+        });
+        assert.strictEqual(traversalViolations.length, 1);
+        assert.strictEqual(traversalViolations[0]!.rule, "out_of_scope_file");
+        assert.deepStrictEqual(
+          scanForbiddenDiffPatterns({
+            diffText: "",
+            changedFiles: ["../OtherRepo/secret.ts"],
+            allowedFiles: [".", "**"],
+            root: winRoot,
+            checklistItemId: "item-win-rel-escape",
+          }).map((v) => v.rule),
+          ["out_of_scope_file"],
+        );
+        assert.deepStrictEqual(
+          scanForbiddenDiffPatterns({
+            diffText: "",
+            changedFiles: ["logo.svg"],
+            allowedFiles: [String.raw`C:\Repo\src\..\logo.svg`],
+            root: winRoot,
+            checklistItemId: "item-win-collapse",
+          }),
+          [],
+        );
+        assert.deepStrictEqual(
+          scanForbiddenDiffPatterns({
+            diffText: [
+              "diff --git a/src/logo.svg b/src/logo.svg",
+              "--- a/src/logo.svg",
+              "+++ b/src/logo.svg",
+              "@@ -1,1 +1,2 @@",
+              " <svg/>",
+              "+<svg id='ok'/>",
+            ].join("\n"),
+            changedFiles: ["src/logo.svg"],
+            allowedFiles: [String.raw`c:\repo\Src\Logo.SVG`],
+            root: winRoot,
+            checklistItemId: "item-win-scope",
+          }),
+          [],
+        );
+
+        // End-to-end verifyDiff and verify with absolute checklist files vs relative git paths
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-rel-scope-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-rel-scope-base-" });
+        const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
+        yield* fs.makeDirectory(appSrcDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "package.json"),
+          encodeJson({ name: "@acme/app", scripts: { typecheck: "tsc --noEmit" } }),
+        );
+        const inScopeFile = path.join(appSrcDir, "inScope.ts");
+        yield* fs.writeFileString(inScopeFile, "export const x = 1;\n");
+
+        const diffText = [
+          "diff --git a/apps/app/src/inScope.ts b/apps/app/src/inScope.ts",
+          "--- a/apps/app/src/inScope.ts",
+          "+++ b/apps/app/src/inScope.ts",
+          "@@ -1,1 +1,2 @@",
+          " export const x = 1;",
+          "+export const y = 2;",
+        ].join("\n");
+
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" })),
+        );
+        const layer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner,
+          changedFiles: ["apps/app/src/inScope.ts"],
+          gitExecute: (gitInput) =>
+            Effect.succeed({
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: gitInput.args[0] === "diff" ? diffText : "",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            }),
+        });
+
+        const checklistAbsFile =
+          (yield* HostProcess.Platform) === "win32"
+            ? inScopeFile.replace(/inScope\.ts$/, "InScope.TS")
+            : inScopeFile;
+
+        const diffResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verifyDiff(
+            {
+              runId: TrimmedNonEmptyString.make("run-rel-scope"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            },
+            {
+              checklistItem: {
+                id: "item-rel-scope",
+                files: [checklistAbsFile],
+              },
+            },
+          );
+        }).pipe(Effect.provide(layer));
+
+        assert.strictEqual(diffResult.status, "passed");
+        assert.isFalse(diffResult.diagnostics.some((d) => d.code === "out_of_scope_file"));
+
+        const scopedResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify(
+            {
+              mode: ScopedVerifyMode.make("lint"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              files: [TrimmedNonEmptyString.make("apps/app/src/inScope.ts")],
+            },
+            {
+              checklistItem: {
+                id: "item-rel-scope",
+                files: [checklistAbsFile],
+              },
+            },
+          );
+        }).pipe(Effect.provide(layer));
+
+        assert.strictEqual(scopedResult.passed, true);
+        assert.isFalse(scopedResult.failures.some((f) => f.code === "out_of_scope_file"));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

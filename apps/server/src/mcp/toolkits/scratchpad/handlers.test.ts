@@ -65,6 +65,7 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as BuildHintHandlers from "../buildHint/handlers.ts";
 import { BuildHintToolkit } from "../buildHint/tools.ts";
+import { ReviewToolkit } from "../review/tools.ts";
 import * as ScratchpadHandlers from "./handlers.ts";
 import { ScratchpadToolkit } from "./tools.ts";
 
@@ -1053,6 +1054,67 @@ it.effect("ec_checklist persists typed metadata and validates DAG mutations atom
           }),
         );
         expect(cleared?.items[0]).toEqual({ id, text: "Implement", status: "pending" });
+
+        const criteria3000 = "c".repeat(3_000);
+        const criteria4000 = "d".repeat(4_000);
+        const verify2000 = "v".repeat(2_000);
+        const longAdded = yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            action: "add_item",
+            text: "Long metadata item",
+            verifyCmd: verify2000,
+            acceptanceCriteria: criteria3000,
+          }),
+        );
+        const longId = longAdded?.items.at(-1)?.id;
+        expect(longId).toBeDefined();
+        expect(longAdded?.items.at(-1)?.verifyCmd).toBe(verify2000);
+        expect(longAdded?.items.at(-1)?.acceptanceCriteria).toBe(criteria3000);
+
+        const longUpdated = yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            action: "update_item",
+            id: longId!,
+            acceptanceCriteria: criteria4000,
+          }),
+        );
+        expect(longUpdated?.items.at(-1)?.acceptanceCriteria).toBe(criteria4000);
+        const longRead = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
+        expect(longRead?.items.at(-1)?.verifyCmd).toBe(verify2000);
+        expect(longRead?.items.at(-1)?.acceptanceCriteria).toBe(criteria4000);
+
+        const tooLongCriteria = yield* Effect.exit(
+          lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "add_item",
+              text: "Too long criteria",
+              acceptanceCriteria: "x".repeat(4_001),
+            }),
+          ),
+        );
+        expect(Exit.isFailure(tooLongCriteria)).toBe(true);
+
+        const tooLongVerify = yield* Effect.exit(
+          lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "add_item",
+              text: "Too long verify",
+              verifyCmd: "x".repeat(2_001),
+            }),
+          ),
+        );
+        expect(Exit.isFailure(tooLongVerify)).toBe(true);
+
+        const multilineVerify = yield* Effect.exit(
+          lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "add_item",
+              text: "Multiline verify",
+              verifyCmd: "one\ntwo",
+            }),
+          ),
+        );
+        expect(Exit.isFailure(multilineVerify)).toBe(true);
       }).pipe(Effect.provide(makeLayer(threadId, false)));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
@@ -2389,6 +2451,7 @@ it.effect(
         );
         const teamThreadId = ThreadId.make("thread-acp-cap-team");
         const acpChildId = ThreadId.make("thread-acp-cap-child");
+        const acpRegistryChildId = ThreadId.make("thread-acp-registry-cap-child");
         const codexChildId = ThreadId.make("thread-codex-cap-child");
         const subagentShell = (
           id: ThreadId,
@@ -2408,6 +2471,10 @@ it.effect(
           {
             [teamThreadId]: liveThreadShell(teamThreadId),
             [acpChildId]: subagentShell(acpChildId, ProviderInstanceId.make("antigravity")),
+            [acpRegistryChildId]: subagentShell(
+              acpRegistryChildId,
+              ProviderInstanceId.make("acpRegistry"),
+            ),
             [codexChildId]: subagentShell(codexChildId, ProviderInstanceId.make("codex")),
           },
           configLayer,
@@ -2468,6 +2535,236 @@ it.effect(
         expect(Buffer.byteLength(small.notes!, "utf8")).toBeLessThanOrEqual(2_000 + 256);
         expect(serialized(small)).toBeLessThanOrEqual(10_240);
         expect(small.notes).not.toMatch(loneSurrogate);
+
+        // Large caller maxBytes values are clamped for ACP drivers while non-ACP callers stay uncapped.
+        for (const requestedMaxBytes of [20_000, 32_768]) {
+          const antigravityClamped = yield* read(acpChildId, requestedMaxBytes);
+          expect(serialized(antigravityClamped)).toBeLessThanOrEqual(10_240);
+          expect(antigravityClamped.truncated).toBe(true);
+          expect(antigravityClamped.notes).not.toMatch(loneSurrogate);
+
+          const registryClamped = yield* read(acpRegistryChildId, requestedMaxBytes);
+          expect(serialized(registryClamped)).toBeLessThanOrEqual(7_680);
+          expect(registryClamped.truncated).toBe(true);
+          expect(registryClamped.notes).not.toMatch(loneSurrogate);
+        }
+
+        const registryDefault = yield* read(acpRegistryChildId);
+        expect(serialized(registryDefault)).toBeLessThanOrEqual(7_680);
+        expect(registryDefault.truncated).toBe(true);
+        expect(registryDefault.notes).not.toMatch(loneSurrogate);
+
+        const codexLarge = yield* read(codexChildId, 20_000);
+        expect(serialized(codexLarge)).toBeGreaterThan(10_240);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "clamps maxBytes and trims structured entries in ec_scratchpad(action: 'read') for ACP callers",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-acp-struct-" }),
+          ),
+        );
+        const teamThreadId = ThreadId.make("thread-acp-struct-team");
+        const acpChildId = ThreadId.make("thread-acp-struct-child");
+        const acpRegistryChildId = ThreadId.make("thread-acp-struct-reg-child");
+        const codexChildId = ThreadId.make("thread-codex-struct-child");
+        const subagentShell = (
+          id: ThreadId,
+          providerInstanceId: ProviderInstanceId,
+        ): OrchestrationV2ThreadShell => ({
+          ...liveThreadShell(id),
+          providerInstanceId,
+          modelSelection: { instanceId: providerInstanceId, model: "model-test" },
+          lineage: {
+            rootThreadId: teamThreadId,
+            parentThreadId: teamThreadId,
+            relationshipToParent: "subagent",
+            sideChat: false,
+          },
+        });
+        const makeLayer = makeCallerLayer(
+          {
+            [teamThreadId]: liveThreadShell(teamThreadId),
+            [acpChildId]: subagentShell(acpChildId, ProviderInstanceId.make("antigravity")),
+            [acpRegistryChildId]: subagentShell(
+              acpRegistryChildId,
+              ProviderInstanceId.make("acpRegistry"),
+            ),
+            [codexChildId]: subagentShell(codexChildId, ProviderInstanceId.make("codex")),
+          },
+          configLayer,
+        );
+        yield* pinClock;
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          for (let index = 0; index < 8; index += 1) {
+            yield* lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "append",
+                author: "Inspector",
+                heading: `Fact ${index}`,
+                kind: "verified_fact",
+                scope: "project",
+                note: `Fact_${index}: ${'"detail" '.repeat(260)}`,
+              }),
+            );
+          }
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              heading: "Huge structured fact",
+              kind: "verified_fact",
+              scope: "project",
+              note: `unique_oversized_token ${"\u{1F600}".repeat(4_000)}`,
+            }),
+          );
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+
+        const readStructured = (
+          callerId: ThreadId,
+          extra: {
+            readonly kind?: "verified_fact";
+            readonly query?: string;
+            readonly maxBytes?: number;
+          },
+        ) =>
+          Effect.gen(function* () {
+            const toolkit = yield* ScratchpadToolkit;
+            return (yield* lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "read",
+                ...extra,
+              }),
+            ))!;
+          }).pipe(Effect.provide(makeLayer(callerId, true)));
+        const serialized = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+        const loneSurrogate =
+          /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+        const codexStruct = yield* readStructured(codexChildId, {
+          kind: "verified_fact",
+          maxBytes: 20_000,
+        });
+        expect(serialized(codexStruct)).toBeGreaterThan(10_240);
+
+        for (const [callerId, cap] of [
+          [acpChildId, 10_240],
+          [acpRegistryChildId, 7_680],
+        ] as const) {
+          for (const maxBytes of [20_000, 32_768]) {
+            const byKind = yield* readStructured(callerId, {
+              kind: "verified_fact",
+              maxBytes,
+            });
+            expect(serialized(byKind)).toBeLessThanOrEqual(cap);
+            expect(byKind.truncated).toBe(true);
+            expect(Array.isArray(byKind.entries)).toBe(true);
+            expect(byKind.notes).not.toMatch(loneSurrogate);
+          }
+
+          const oversizedQuery = yield* readStructured(callerId, {
+            query: "unique_oversized_token",
+            maxBytes: 32_768,
+          });
+          expect(serialized(oversizedQuery)).toBeLessThanOrEqual(cap);
+          expect(oversizedQuery.truncated).toBe(true);
+          expect(oversizedQuery.entries).toHaveLength(1);
+          expect(oversizedQuery.notes).not.toMatch(loneSurrogate);
+        }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it("ec_verify_diff tool parametersSchema accepts 2,000-char verifyCmd and rejects 2,001-char verifyCmd", () => {
+  const decode = Schema.decodeUnknownSync(ReviewToolkit.tools.ec_verify_diff.parametersSchema);
+  const atLimit = "v".repeat(2_000);
+  expect(decode({ verifyCmd: atLimit }).verifyCmd).toBe(atLimit);
+  expect(() => decode({ verifyCmd: "v".repeat(2_001) })).toThrow();
+});
+
+it.effect(
+  "preserves head-ranked notes prefix when capScratchpadReadForInline falls back to empty entries on query read",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-acp-head-fallback-" }),
+          ),
+        );
+        const teamThreadId = ThreadId.make("thread-acp-head-fallback-team");
+        const acpRegistryChildId = ThreadId.make("thread-acp-head-fallback-reg-child");
+        const subagentShell = (
+          id: ThreadId,
+          providerInstanceId: ProviderInstanceId,
+        ): OrchestrationV2ThreadShell => ({
+          ...liveThreadShell(id),
+          providerInstanceId,
+          modelSelection: { instanceId: providerInstanceId, model: "model-test" },
+          lineage: {
+            rootThreadId: teamThreadId,
+            parentThreadId: teamThreadId,
+            relationshipToParent: "subagent",
+            sideChat: false,
+          },
+        });
+        const makeLayer = makeCallerLayer(
+          {
+            [teamThreadId]: liveThreadShell(teamThreadId),
+            [acpRegistryChildId]: subagentShell(
+              acpRegistryChildId,
+              ProviderInstanceId.make("acpRegistry"),
+            ),
+          },
+          configLayer,
+        );
+        yield* pinClock;
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              heading: "Heavy",
+              kind: "verified_fact",
+              scope: "project",
+              files: Array.from(
+                { length: 20 },
+                (_, index) => `apps/server/src/meta-${"x".repeat(400)}-${index}.ts`,
+              ),
+              note: `metadata_heavy_query HEAD_RANKED_MARKER ${"b".repeat(7_480)} TAIL_ONLY_MARKER`,
+            }),
+          );
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+
+        const result = (yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              query: "metadata_heavy_query",
+              maxBytes: 32_768,
+            }),
+          );
+        }).pipe(Effect.provide(makeLayer(acpRegistryChildId, true))))!;
+
+        const loneSurrogate =
+          /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+        expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBeLessThanOrEqual(7_680);
+        expect(result.truncated).toBe(true);
+        expect(result.entries).toEqual([]);
+        expect(result.notes).toContain("HEAD_RANKED_MARKER");
+        expect(result.notes).not.toContain("TAIL_ONLY_MARKER");
+        expect(result.notes).not.toMatch(loneSurrogate);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

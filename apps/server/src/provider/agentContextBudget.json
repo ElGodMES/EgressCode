@@ -7,8 +7,8 @@
   "claudeSystemAppendBytes": 7906,
   "codexAdditionalContextBytes": 9308,
   "delegatedCoderTurn1WrapperBytes": 1477,
-  "delegatedInspectorTurn1WrapperBytes": 2138,
-  "delegatedPlannerTurn1WrapperBytes": 2049,
-  "delegatedReviewerTurn1WrapperBytes": 1704,
+  "delegatedInspectorTurn1WrapperBytes": 2166,
+  "delegatedPlannerTurn1WrapperBytes": 2143,
+  "delegatedReviewerTurn1WrapperBytes": 1823,
   "mcpToolListJsonBytes": 70663
 }

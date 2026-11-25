@@ -7,9 +7,13 @@ import {
 } from "@egresscode/contracts";
 
 import {
+  ACP_ANTIGRAVITY_WAIT_CAP_MS,
   ACP_INLINE_CAP_BYTES,
   ACP_REGISTRY_INLINE_CAP_BYTES,
+  ACP_REGISTRY_WAIT_CAP_MS,
+  ACP_WAIT_CAP_MS,
   acpCallerInlineCapBytes,
+  acpCallerWaitCapMs,
 } from "./acpCallers.ts";
 
 describe("acpCallerInlineCapBytes", () => {
@@ -139,5 +143,99 @@ describe("acpCallerInlineCapBytes", () => {
         providerInstances,
       }),
     ).toBeUndefined();
+  });
+
+  describe("acpCallerWaitCapMs", () => {
+    it("exports 150_000 for antigravity and 95_000 for acpRegistry", () => {
+      expect(ACP_ANTIGRAVITY_WAIT_CAP_MS).toBe(150_000);
+      expect(ACP_REGISTRY_WAIT_CAP_MS).toBe(95_000);
+      expect(ACP_WAIT_CAP_MS).toBe(150_000);
+    });
+
+    it("returns 150_000 for antigravity callers across 2-arg, 3-arg, and object calls", () => {
+      expect(acpCallerWaitCapMs(providers, ProviderInstanceId.make("antigravity"))).toBe(150_000);
+      expect(
+        acpCallerWaitCapMs(
+          providers,
+          ProviderInstanceId.make("antigravity-alt"),
+          providerInstances,
+        ),
+      ).toBe(150_000);
+      expect(
+        acpCallerWaitCapMs({
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+          providers,
+        }),
+      ).toBe(150_000);
+      expect(
+        acpCallerWaitCapMs({
+          providerInstanceId: ProviderInstanceId.make("antigravity-alt"),
+          providers,
+          providerInstances,
+        }),
+      ).toBe(150_000);
+      expect(
+        acpCallerWaitCapMs({
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+        }),
+      ).toBe(150_000);
+    });
+
+    it("returns 95_000 for acpRegistry callers across 2-arg, 3-arg, and object calls", () => {
+      expect(acpCallerWaitCapMs(providers, ProviderInstanceId.make("devin-acp"))).toBe(95_000);
+      expect(
+        acpCallerWaitCapMs(providers, ProviderInstanceId.make("devin-settings"), providerInstances),
+      ).toBe(95_000);
+      expect(
+        acpCallerWaitCapMs({
+          providerInstanceId: ProviderInstanceId.make("devin-acp"),
+          providers,
+        }),
+      ).toBe(95_000);
+      expect(
+        acpCallerWaitCapMs({
+          providerInstanceId: ProviderInstanceId.make("devin-settings"),
+          providerInstances,
+        }),
+      ).toBe(95_000);
+      expect(
+        acpCallerWaitCapMs({
+          providerInstanceId: ProviderInstanceId.make("acpRegistry"),
+        }),
+      ).toBe(95_000);
+    });
+
+    it("returns undefined for non-ACP drivers and missing or unregistered callers", () => {
+      expect(acpCallerWaitCapMs(providers, undefined)).toBeUndefined();
+      expect(acpCallerWaitCapMs(providers, ProviderInstanceId.make("codex"))).toBeUndefined();
+      expect(acpCallerWaitCapMs(providers, ProviderInstanceId.make("claude-work"))).toBeUndefined();
+      expect(
+        acpCallerWaitCapMs(
+          providers,
+          ProviderInstanceId.make("claude-settings"),
+          providerInstances,
+        ),
+      ).toBeUndefined();
+      expect(
+        acpCallerWaitCapMs(
+          providers,
+          ProviderInstanceId.make("unknown-provider"),
+          providerInstances,
+        ),
+      ).toBeUndefined();
+      expect(
+        acpCallerWaitCapMs({
+          providerInstanceId: undefined,
+          providers,
+          providerInstances,
+        }),
+      ).toBeUndefined();
+      expect(
+        acpCallerWaitCapMs({
+          providerInstanceId: ProviderInstanceId.make("claude-settings"),
+          providerInstances,
+        }),
+      ).toBeUndefined();
+    });
   });
 });

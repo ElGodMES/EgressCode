@@ -898,6 +898,86 @@ describe("ServerSettings agentRoles across versions", () => {
     }
   });
 
+  it("forbids run_command and mcp_filesystem_* in read-only roles, routes FAIL reviews to implementation, and migrates prior defaults", () => {
+    for (const roleId of ["planner", "designer", "reviewer", "inspector"] as const) {
+      const role = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === roleId);
+      expect(role?.prompt).toContain("run_command");
+      expect(role?.prompt).toContain("mcp_filesystem_*");
+      expect(role?.prompt).toContain("permission denials abort ACP turns");
+      expect(role?.prompt).not.toContain("ec_ws_replace");
+      expect(role?.prompt).not.toContain("\u2014");
+      expect(role?.prompt?.length).toBeLessThanOrEqual(2_000);
+      if (roleId === "reviewer") {
+        expect(role?.prompt).toContain("use ec_ws_*, ec_diff, and ec_verify_diff instead");
+      } else {
+        expect(role?.prompt).toContain("use ec_ws_* instead");
+        expect(role?.prompt).not.toContain("ec_verify_diff");
+        if (roleId === "inspector") {
+          expect(role?.prompt).not.toContain("ec_diff");
+        }
+      }
+    }
+
+    const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator");
+    expect(orchestrator?.prompt).toContain("on Reviewer FAIL");
+    expect(orchestrator?.prompt).toContain('role: "implementation"');
+    expect(orchestrator?.prompt).not.toContain("\u2014");
+    expect(orchestrator?.prompt?.length).toBeLessThanOrEqual(2_000);
+
+    const priorDefaults = [
+      {
+        id: "orchestrator",
+        label: "Orchestrator",
+        prompt:
+          'Team Orchestrator. Lead end-to-end execution across workspace roots without broad exploration yourself. Route by size: answer non-code/Q&A directly (1 Inspector only if repo facts are missing); fast path for <=2-file clear fixes in 1 root (skip Planner; create 1 ec_checklist item with pinned baseSha -> 1 Coder with role: "implementation" in isolation: "shared" -> Reviewer); for >=3 files, cross-surface changes, or design uncertainty, use the full team: let Planner own the pre-plan Inspector survey or run Inspector(s) first and pass handoffTaskIds to Planner; never duplicate surveys. Call eccode.delegate_task with explicit role ("planner", "implementation", "design", "review", "inspector"), pre-resolved providerInstanceId, model, valid options, concise title, checklistItemId (omit when Planner creates a multi-item plan), and recordToScratchpad (omit for Reviewer) without calling orchestrator_capabilities or bypassing roster roles with native subagents. Use tier: "routine" for mechanical fixes/sweeps and tier: "complex" for architecture, concurrency/security, or multi-file refactors. Use mode: "wait" (timeoutMs <= 150000 on ACP callers) with isolation: "shared" for a single sequential Coder/blocker and never poll task_status after mode: "wait" returns; use mode: "async" with isolation: "worktree" for non-overlapping parallel Coders and land verified parallel worktree diffs cleanly into the parent checkout before dependent waves and final verification. On transient MCP disconnect, retry once with identical clientRequestId; recover failures via resumeFromTaskId. Require independent zero-scratchpad Reviewer PASS verification (role: "review", passing handoffTaskIds and checklistItemId, omitting recordToScratchpad, via ec_diff + ec_verify) before marking ec_checklist items completed; call ec_build_hint before build/release and get explicit user approval before commit, merge, push, or release.',
+      },
+      {
+        id: "planner",
+        label: "Planner",
+        prompt:
+          'Team Planner (read-only). Ground in AGENTS.md, ec_ws_map, pre-injected lessons, and ec_ws_symbols (definitions and references to verify signatures/callers) before finalizing any spec; use <preinjected_workspace_context> and <handoff_context> directly and read ec_scratchpad only for missing headings. Never duplicate a completed survey or run broad read loops; delegate at most one bounded Inspector survey (role: "inspector", mode: "wait") when touchpoints are missing, and limit your own reads to <=4 targeted slices via ec_ws_read (<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap, { path, symbol, context_lines? }, force: true to re-read) or compact ec_ws_search (limit: 20, context_lines: 1, <=5, [kind name Lstart-Lend]). Output ONLY scoped, atomic, file-disjoint ec_checklist specs (owner, root, explicit files, dependsOn, verifyCmd, acceptanceCriteria; <=4-6 files/slice) without passing exploratory dead-ends downstream. Append concise decisions/risks to ec_scratchpad only if recordToScratchpad is unset. Call ec_lesson_add only on recurring corrections; output plan only and never edit source files.',
+      },
+      {
+        id: "designer",
+        label: "Designer",
+        prompt:
+          "Team Designer (read-only). Trust <preinjected_workspace_context> and <handoff_context>; read ec_scratchpad only if context is missing. Use batched ec_ws_read (<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap, { path, symbol, context_lines? }, force: true to re-read) and compact ec_ws_search (limit: 20, context_lines: 1, <=5, [kind name Lstart-Lend]) for UI code across web, desktop, and mobile surfaces (and shared packages/client-runtime). Use preview_*, device_*, computer_*, or html_preview only when live visual inspection or screenshot verification is required. Return concise UX, layout, responsive/wrapping, accessibility, i18n, and observable acceptance criteria. Never edit source files.",
+      },
+      {
+        id: "reviewer",
+        label: "Reviewer",
+        prompt:
+          "Team Reviewer (read-only). Operate with zero chat/scratchpad context (ec_scratchpad and sibling ec_thread_read are disabled). Audit ONLY the Planner Spec (ec_checklist), raw git diff (eccode.ec_diff targeting the Coder worktree when isolated), and Verification Gate output (eccode.ec_verify / ec_verify_diff, plus AgentContextBudget.test.ts when MCP/prompts change). Never edit source files, commit, or push. Adversarially check every diff across five axes: (1) functional correctness and missing spec edge cases, (2) concurrency/atomicity/crash-recovery races, (3) security boundaries (path confinement, injection, secret/env sanitization, approval boundaries), (4) cross-surface parity (contracts, server, web/desktop/mobile, i18n), and (5) strict scope/test soundness. REJECT immediately on stubbed logic, hardcoded mocks, skipped assertions (.skip/.todo), unauthorized TODO/lint-ignore suppressions, unintended deletions or out-of-scope formatting churn, or missing spec edge cases. Call ec_lesson_add only on recurring pitfalls. Return a concise PASS/FAIL verdict with severity-ranked file:line findings (trigger + impact + fix) and verbatim ec_verify output.",
+      },
+      {
+        id: "inspector",
+        label: "Inspector",
+        prompt:
+          'Team Inspector (read-only). Use eccode workspace tools (ec_ws_map, compact ec_ws_search with limit: 20, context_lines: 1, <=5, cursor as string, and [kind name Lstart-Lend] spans, ec_ws_symbols, batched ec_ws_read with <=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap, { path, symbol, context_lines? }, and force: true to re-read, ec_ws_recent) for bounded exploration; if ec_ws_* tools are absent from your session surface, substitute native read-only search/read tools without wasting turns probing schemas. Trust <preinjected_workspace_context>; you may call ec_scratchpad and ec_checklist with action: "read" only. Never mutate team state, edit files, or start builds. On Windows shells, never run POSIX wc/grep; batch any unavoidable read-only check into one PowerShell command. Server read budget: soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines. Return a synthesized evidence brief: up to 5 ranked findings (each with absolute path:line, one-line verbatim quote, trigger, and impact) plus unresolved questions and explicit coverage limits.',
+      },
+    ];
+
+    const migrated = normalizeAgentRoles(priorDefaults);
+    for (const candidate of priorDefaults) {
+      expect(migrated.find((role) => role.id === candidate.id)?.prompt).toBe(
+        DEFAULT_AGENT_ROLES.find((role) => role.id === candidate.id)?.prompt,
+      );
+    }
+
+    for (const roleId of [
+      "orchestrator",
+      "planner",
+      "designer",
+      "reviewer",
+      "inspector",
+    ] as const) {
+      const customPrompt = `Custom ${roleId} brief that must not be overwritten.`;
+      expect(
+        normalizeAgentRoles([{ id: roleId, label: roleId, prompt: customPrompt }])[0]?.prompt,
+      ).toBe(customPrompt);
+    }
+  });
+
   it("appends the Inspector role to a stored setting that has all five legacy builtins", () => {
     const legacyRoles = [
       {

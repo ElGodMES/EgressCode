@@ -84,6 +84,7 @@ import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "./config.ts";
 import { sanitizeWinPath } from "./mcp/McpArgumentSanitizer.ts";
+import { parseReviewVerdict } from "./mcp/reviewDelegationRetryCap.ts";
 import { unavailable } from "./mcp/threadAccess.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
 import { toWorkspaceRelativePosixPath } from "./review/verificationDiagnostics.ts";
@@ -5083,6 +5084,7 @@ export interface TeamDelegatedTaskContext {
   readonly checklistItemId?: string | undefined;
   readonly ownerRole?: string | undefined;
   readonly baseSha: string | null;
+  readonly reviewDiffFingerprint?: string | undefined;
   readonly root?: string | undefined;
   readonly handoffTaskIds?: ReadonlyArray<NodeId> | undefined;
   readonly recordToScratchpad?:
@@ -5105,6 +5107,7 @@ const TeamDelegatedTaskContextSchema = Schema.Struct({
   checklistItemId: Schema.optionalKey(Schema.String),
   ownerRole: Schema.optionalKey(Schema.String),
   baseSha: Schema.NullOr(Schema.String),
+  reviewDiffFingerprint: Schema.optionalKey(Schema.String),
   root: Schema.optionalKey(Schema.String),
   handoffTaskIds: Schema.optionalKey(Schema.Array(Schema.String)),
   recordToScratchpad: Schema.optionalKey(
@@ -5149,7 +5152,11 @@ function isUnsettledDelegatedTaskContext(entry: TeamDelegatedTaskContext): boole
   if (entry.checklistItemId === undefined && entry.recordToScratchpad === undefined) {
     return false;
   }
-  if (entry.checklistItemId !== undefined && entry.checklistSettledKey === undefined) {
+  if (
+    entry.checklistItemId !== undefined &&
+    (entry.checklistSettledKey === undefined ||
+      entry.checklistSettledKey.endsWith(":pending_receipt"))
+  ) {
     return true;
   }
   return entry.scratchpadRecordedKey === undefined;
@@ -5321,6 +5328,31 @@ function boundedTaskNote(text: string, maxBytes: number): string {
   return `${prefix}${suffix}`;
 }
 
+const IMPLEMENTATION_OWNER_ROLES = new Set([
+  "implementation",
+  "coder",
+  "implementer",
+  "debugger",
+  "test-engineer",
+  "performance-specialist",
+  "integration-specialist",
+]);
+
+function isImplementationOwnerRole(role: string | null | undefined): boolean {
+  const normalized = role?.trim().toLowerCase();
+  return normalized !== undefined && IMPLEMENTATION_OWNER_ROLES.has(normalized);
+}
+
+function isReviewOwnerRole(role: string | null | undefined): boolean {
+  const normalized = role?.trim().toLowerCase();
+  return (
+    normalized === "review" ||
+    normalized === "reviewer" ||
+    normalized === "security-reviewer" ||
+    normalized === "audit"
+  );
+}
+
 export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeamDelegatedTask")(
   function* (
     scope: TeamScratchpadScope,
@@ -5329,9 +5361,10 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
       readonly terminalRunId: RunId | null | undefined;
       readonly terminalStatus: NonNullable<ReturnType<typeof delegatedTaskTerminalStatus>>;
       readonly verbatimSummary?: string | null | undefined;
+      readonly receiptFinalized?: boolean | undefined;
     },
   ) {
-    const { taskId, terminalRunId, terminalStatus, verbatimSummary } = input;
+    const { taskId, terminalRunId, terminalStatus, verbatimSummary, receiptFinalized } = input;
     yield* delegatedTaskLocks.withLock(
       `${scope.dir}:settle:${taskId}`,
       Effect.gen(function* () {
@@ -5343,41 +5376,153 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
         const { checklistItemId, recordToScratchpad, ownerRole, claimToken } = context;
         if (checklistItemId === undefined && recordToScratchpad === undefined) return;
         const settlementKey = `${taskId}:${terminalRunId ?? "none"}:${terminalStatus}`;
+        const pendingReceiptKey = `${settlementKey}:pending_receipt`;
         const completed = terminalStatus === "completed";
         if (checklistItemId !== undefined && context.checklistSettledKey !== settlementKey) {
           const checklistBefore = yield* readTeamChecklist(scope);
           const currentItem = checklistBefore.items.find((item) => item.id === checklistItemId);
           const blockedByDistillation =
             completed && currentItem !== undefined && isLessonDistillationPending(currentItem);
-          if (currentItem?.circuitBreakerTripped !== true) {
-            const targetStatus: ChecklistItemStatus =
-              completed && !blockedByDistillation ? "completed" : "pending";
-            yield* mutateTeamChecklist(
-              scope,
-              {
-                action: "update_item",
-                id: checklistItemId,
-                status: targetStatus,
-                claim: null,
-              },
-              (item) => {
-                if (item.circuitBreakerTripped === true) return false;
-                if (targetStatus === "completed" && isLessonDistillationPending(item)) {
-                  return false;
+          const persistedReceipt = yield* listTeamCompletionReceipts(scope).pipe(
+            Effect.map((receipts) => receipts.find((candidate) => candidate.taskId === taskId)),
+            Effect.catchCause(() => Effect.undefined),
+          );
+          const receiptReady =
+            receiptFinalized === false
+              ? false
+              : receiptFinalized === true ||
+                persistedReceipt !== undefined ||
+                context.childThreadId === null;
+          let nextChecklistSettledKey: string | undefined = settlementKey;
+          if (currentItem !== undefined && currentItem.circuitBreakerTripped !== true) {
+            if (isReviewOwnerRole(ownerRole)) {
+              if (completed && (!verbatimSummary?.trim() || !receiptReady)) {
+                nextChecklistSettledKey = undefined;
+              } else {
+                const verdict = parseReviewVerdict(verbatimSummary);
+                const reviewPassed =
+                  completed && verdict === "pass" && persistedReceipt?.status !== "failed";
+                if (reviewPassed && !blockedByDistillation) {
+                  const nowIso = DateTime.formatIso(yield* DateTime.now);
+                  const verifierRole = ownerRole?.trim().toLowerCase();
+                  const reviewEvidence: VerificationEvidence = {
+                    kind: "independent_review",
+                    passed: true,
+                    summary: `Independent review ${taskId} passed.`,
+                    ...(persistedReceipt !== undefined ? { receiptId: persistedReceipt.id } : {}),
+                    verifierRole:
+                      verifierRole && verifierRole.length > 0
+                        ? verifierRole.slice(0, 64)
+                        : "reviewer",
+                    recordedAt: nowIso,
+                  };
+                  yield* mutateTeamChecklist(
+                    scope,
+                    {
+                      action: "update_item",
+                      id: checklistItemId,
+                      status: "completed",
+                      claim: null,
+                      verificationEvidence: [reviewEvidence],
+                    },
+                    (item) =>
+                      item.circuitBreakerTripped !== true &&
+                      !isLessonDistillationPending(item) &&
+                      item.status !== "blocked" &&
+                      item.status !== "failed" &&
+                      item.status !== "completed",
+                  );
                 }
-                return claimToken !== undefined
-                  ? item.status === "in_progress" && item.claim === claimToken
-                  : item.claim === undefined &&
-                      (targetStatus === "completed"
-                        ? item.status !== "completed"
-                        : item.status === "in_progress");
-              },
-            );
+              }
+            } else if (isImplementationOwnerRole(ownerRole)) {
+              if (completed && context.checklistSettledKey === pendingReceiptKey) {
+                if (!receiptReady) {
+                  nextChecklistSettledKey = pendingReceiptKey;
+                } else if (persistedReceipt !== undefined) {
+                  const nowIso = DateTime.formatIso(yield* DateTime.now);
+                  yield* mutateTeamChecklist(
+                    scope,
+                    {
+                      action: "update_item",
+                      id: checklistItemId,
+                      verificationEvidence: [
+                        receiptToVerificationEvidence(persistedReceipt, nowIso),
+                      ],
+                    },
+                    (item) =>
+                      item.circuitBreakerTripped !== true &&
+                      !(item.verificationEvidence ?? []).some(
+                        (entry) =>
+                          entry.kind === "completion_receipt" &&
+                          entry.receiptId === persistedReceipt.id,
+                      ),
+                  );
+                }
+              } else {
+                const targetStatus: ChecklistItemStatus =
+                  !completed || blockedByDistillation ? "pending" : "in_progress";
+                const nowIso = DateTime.formatIso(yield* DateTime.now);
+                const receiptEvidence =
+                  completed && persistedReceipt !== undefined
+                    ? [receiptToVerificationEvidence(persistedReceipt, nowIso)]
+                    : undefined;
+                yield* mutateTeamChecklist(
+                  scope,
+                  {
+                    action: "update_item",
+                    id: checklistItemId,
+                    status: targetStatus,
+                    claim: null,
+                    ...(receiptEvidence !== undefined
+                      ? { verificationEvidence: receiptEvidence }
+                      : {}),
+                  },
+                  (item) => {
+                    if (item.circuitBreakerTripped === true) return false;
+                    return claimToken !== undefined
+                      ? item.status === "in_progress" && item.claim === claimToken
+                      : item.claim === undefined && item.status === "in_progress";
+                  },
+                );
+                if (completed && !receiptReady) {
+                  nextChecklistSettledKey = pendingReceiptKey;
+                }
+              }
+            } else {
+              const targetStatus: ChecklistItemStatus =
+                completed && !blockedByDistillation ? "completed" : "pending";
+              yield* mutateTeamChecklist(
+                scope,
+                {
+                  action: "update_item",
+                  id: checklistItemId,
+                  status: targetStatus,
+                  claim: null,
+                },
+                (item) => {
+                  if (item.circuitBreakerTripped === true) return false;
+                  if (targetStatus === "completed" && isLessonDistillationPending(item)) {
+                    return false;
+                  }
+                  return claimToken !== undefined
+                    ? item.status === "in_progress" && item.claim === claimToken
+                    : item.claim === undefined &&
+                        (targetStatus === "completed"
+                          ? item.status !== "completed"
+                          : item.status === "in_progress");
+                },
+              );
+            }
           }
-          context = yield* recordTeamDelegatedTaskContext(scope, {
-            ...context,
-            checklistSettledKey: settlementKey,
-          });
+          if (
+            nextChecklistSettledKey !== undefined &&
+            nextChecklistSettledKey !== context.checklistSettledKey
+          ) {
+            context = yield* recordTeamDelegatedTaskContext(scope, {
+              ...context,
+              checklistSettledKey: nextChecklistSettledKey,
+            });
+          }
         }
         if (context.scratchpadRecordedKey === settlementKey) return;
         const summary = verbatimSummary ?? "";

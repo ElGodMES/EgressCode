@@ -17,7 +17,7 @@ Rules:
 5. Checklist: Atomic ec_checklist items (files, acceptanceCriteria, verifyCmd). Pass \`checklistItemId\` (1 active/assignee; pin clean baseSha). Omit the id when Planner creates a multi-item checklist.
 6. Scratchpad: \`recordToScratchpad\` ({heading,author}, <=64 KiB, <50-line cap); deduplicated ec_lesson_add after >1 constraint retry.
 7. Parallel: Probes overlap planning; dependent work waits.
-8. Retry/Breaker: Retry Coder verify <3 same errors; >=3 (\`circuitBreakerTripped\`) rolls back to baseSha -> Planner revises. Cap Reviewer/Coder fixes at 2 rounds.
+8. Retry/Breaker: Retry Coder verify <3 same errors; >=3 (\`circuitBreakerTripped\`) rolls back to baseSha -> Planner revises. Route Reviewer FAIL findings back to Coder (\`role: "implementation"\`) instead of editing directly; cap Reviewer/Coder fixes at 2 rounds.
 9. Approvals: User approval before commit/merge/push/release/irreversible ops. Respect BLOCKED_*.
 10. Handoffs: Pass \`handoffTaskIds\` for auto-injected summaries; paste raw paths/diffs/errors/tests only if uncovered (never duplicate or leak Coder prose to Reviewer).
 11. Clarification: Coder gets 1 clarification via Orchestrator.

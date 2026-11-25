@@ -125,6 +125,7 @@ export interface FormatDiffInput {
 }
 
 const utf8ByteLength = (value: string): number => Buffer.byteLength(value, "utf8");
+const serializedStringBytes = (value: string): number => utf8ByteLength(JSON.stringify(value));
 
 /** Slices a string to at most `maxBytes` UTF-8 bytes without splitting surrogate pairs. */
 const sliceUtf8Prefix = (value: string, maxBytes: number): string => {
@@ -147,6 +148,25 @@ const sliceUtf8Prefix = (value: string, maxBytes: number): string => {
     }
   }
   return value.slice(0, low);
+};
+
+const sliceSerializedUtf8Prefix = (value: string, maxBytes: number): string => {
+  if (maxBytes < 2) return "";
+  if (serializedStringBytes(value) <= maxBytes) return value;
+  let low = 0;
+  let high = Math.min(utf8ByteLength(value), maxBytes);
+  let best = "";
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const candidate = sliceUtf8Prefix(value, mid);
+    if (serializedStringBytes(candidate) <= maxBytes) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
 };
 
 export const stripTrailingCr = (line: string): string =>
@@ -795,8 +815,8 @@ const formatDiff = (
 
 export const formatCappedDiffResult = (input: FormatDiffInput, maxBytes?: number): string => {
   const uncapped = formatDiff(input);
-  if (maxBytes === undefined || utf8ByteLength(uncapped) <= maxBytes) return uncapped;
-  if (input.lines.length === 0) return sliceUtf8Prefix(uncapped, maxBytes);
+  if (maxBytes === undefined || serializedStringBytes(uncapped) <= maxBytes) return uncapped;
+  if (input.lines.length === 0) return sliceSerializedUtf8Prefix(uncapped, maxBytes);
 
   const candidateForCount = (count: number): string =>
     formatDiff({
@@ -804,12 +824,12 @@ export const formatCappedDiffResult = (input: FormatDiffInput, maxBytes?: number
       lines: input.lines.slice(0, count),
     });
 
-  if (utf8ByteLength(candidateForCount(1)) <= maxBytes) {
+  if (serializedStringBytes(candidateForCount(1)) <= maxBytes) {
     let low = 1;
     let high = input.lines.length - 1;
     while (low < high) {
       const mid = (low + high + 1) >>> 1;
-      if (utf8ByteLength(candidateForCount(mid)) <= maxBytes) {
+      if (serializedStringBytes(candidateForCount(mid)) <= maxBytes) {
         low = mid;
       } else {
         high = mid - 1;
@@ -819,10 +839,22 @@ export const formatCappedDiffResult = (input: FormatDiffInput, maxBytes?: number
   }
 
   const template = formatDiff({ ...input, lines: ["…"] }, { lineClipped: true });
-  const lineBudget = maxBytes - utf8ByteLength(template);
-  if (lineBudget > 0) {
-    const clipped = sliceUtf8Prefix(input.lines[0]!, lineBudget);
-    return formatDiff({ ...input, lines: [`${clipped}…`] }, { lineClipped: true });
+  if (serializedStringBytes(template) > maxBytes) {
+    return sliceSerializedUtf8Prefix(template, maxBytes);
   }
-  return sliceUtf8Prefix(template, maxBytes);
+  let low = 0;
+  let high = Math.min(utf8ByteLength(input.lines[0]!), maxBytes);
+  let best = template;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const clipped = sliceUtf8Prefix(input.lines[0]!, mid);
+    const candidate = formatDiff({ ...input, lines: [`${clipped}…`] }, { lineClipped: true });
+    if (serializedStringBytes(candidate) <= maxBytes) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
 };
