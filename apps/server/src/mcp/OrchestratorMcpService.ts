@@ -182,6 +182,7 @@ import {
   formatHandoffContext,
   isIndependentReviewerRole,
   isLeafInspectorPrompt,
+  isPlannerPrompt,
   isReadOnlyDelegatedRole,
   isReviewRoundRole,
   isVerificationRole,
@@ -440,19 +441,23 @@ function resolveRoleTokenBudget(
     return explicitBudget;
   }
   if (settings === undefined) return undefined;
-  const projectSettings =
+  const resolvedProject =
     options?.projectId !== undefined
-      ? resolveProjectSettings(settings, options.projectId).settings
+      ? resolveProjectSettings(settings, options.projectId)
       : undefined;
+  const projectUsageSaverOverride = resolvedProject?.overrides.usageSaver;
   const usageSaver =
-    projectSettings?.usageSaver ?? settings.usageSaver ?? settings.adaptiveExecution?.usageSaver;
+    projectUsageSaverOverride ??
+    resolvedProject?.settings.usageSaver ??
+    settings.usageSaver ??
+    settings.adaptiveExecution?.usageSaver;
   if (usageSaver === undefined) return undefined;
   // Derive Usage Saver subagent budgets when explicitly configured away from default
   // or when custom budgets / efficiency-first / maximum-verification presets are active.
   if (
     usageSaver.mode === DEFAULT_USAGE_SAVER_SETTINGS.mode &&
     usageSaver.customBudget === undefined &&
-    projectSettings?.usageSaver === undefined
+    projectUsageSaverOverride === undefined
   ) {
     return undefined;
   }
@@ -1038,7 +1043,6 @@ function extractChecksFromTurnItems(
     recorded: recorded.map((entry) => ({
       check: entry.check,
       editEpoch: entry.editEpoch,
-      command: entry.normalizedCommand,
     })),
     finalEditEpoch: editEpoch,
   };
@@ -8243,14 +8247,30 @@ const make = Effect.gen(function* () {
               target,
               reviewerModes?.clampRuntimeMode ? { clampToCeiling: true } : undefined,
             );
-            // A routine implementation/review delegation with no explicit mode runs in
-            // default mode even when the parent is planning: it executes a bounded task
-            // rather than continuing the parent's deliberation.
-            const routineDefaultMode = routineDelegatedInteractionMode({
-              role: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
-              tier: delegateInput.tier,
-              interactionMode: delegateInput.interactionMode,
-            });
+            const priorResumeRole =
+              resumeSource?.priorContext?.ownerRole ??
+              (resumeSource !== undefined
+                ? delegatedRoleFromPrompt(resumeSource.sourceTask.prompt)
+                : undefined);
+            const isReadOnlyLineageResume =
+              resumeSource !== undefined &&
+              (isLeafInspectorPrompt(resumeSource.sourceTask.prompt) ||
+                isPlannerPrompt(resumeSource.sourceTask.prompt) ||
+                (isReadOnlyDelegatedRole(priorResumeRole, resumeSource.sourceTask.prompt) &&
+                  !isReviewRoundRole(priorResumeRole)));
+            const routineRole =
+              delegateInput.role !== undefined && delegateInput.role !== "general"
+                ? delegateInput.role
+                : (priorResumeRole ?? specialistRole ?? effectiveOwnerRole);
+            // Explicit non-general roles and read-only lineages outrank header-inferred specialist roles.
+            const routineDefaultMode =
+              readOnlySpecialistModes !== undefined || isReadOnlyLineageResume
+                ? undefined
+                : routineDelegatedInteractionMode({
+                    role: routineRole,
+                    tier: delegateInput.tier,
+                    interactionMode: input.interactionMode,
+                  });
             const interactionMode =
               routineDefaultMode ??
               (yield* resolveInteractionMode(

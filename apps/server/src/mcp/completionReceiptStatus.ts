@@ -3,34 +3,26 @@ import type { CompletionReceiptCheck, CompletionReceiptSummary } from "@egressco
 const isFailingCheck = (check: CompletionReceiptCheck): boolean =>
   check.exitCode !== 0 || check.errorCount > 0;
 
-/**
- * A red check needs a later matching check after an edit, the same command, or a
- * comprehensive verify at the final edit epoch. Same-epoch unrelated checks do not
- * supersede each other.
- */
 export function deriveCompletionReceiptStatus(input: {
   readonly terminalStatus: string;
   readonly fileCount: number;
   readonly recorded: ReadonlyArray<{
     readonly check: CompletionReceiptCheck;
     readonly editEpoch: number;
-    readonly command?: string | undefined;
   }>;
   readonly finalEditEpoch: number;
 }): CompletionReceiptSummary["status"] {
   if (input.terminalStatus !== "completed") return "failed";
-  for (const [index, entry] of input.recorded.entries()) {
-    if (!isFailingCheck(entry.check)) continue;
-    const superseded = input.recorded.slice(index + 1).some((later) => {
-      if (isFailingCheck(later.check)) return false;
-      if (later.check.source === "verify_cmd" && later.editEpoch >= input.finalEditEpoch) {
-        return true;
-      }
-      if (later.check.source !== entry.check.source) return false;
-      if (later.editEpoch > entry.editEpoch) return true;
-      return later.command === entry.command;
-    });
-    if (!superseded) return "failed";
+  const postFinalEdit = input.recorded.filter((entry) => entry.editEpoch >= input.finalEditEpoch);
+  // Fall back to earlier checks when nothing ran at finalEditEpoch so unverified
+  // edits still surface pre-edit failures.
+  const pool = postFinalEdit.length > 0 ? postFinalEdit : input.recorded;
+  const decisiveBySource = new Map<CompletionReceiptCheck["source"], CompletionReceiptCheck>();
+  for (const entry of pool) {
+    decisiveBySource.set(entry.check.source, entry.check);
   }
-  return input.recorded.length > 0 || input.fileCount === 0 ? "passed" : "partial";
+  for (const check of decisiveBySource.values()) {
+    if (isFailingCheck(check)) return "failed";
+  }
+  return decisiveBySource.size > 0 || input.fileCount === 0 ? "passed" : "partial";
 }

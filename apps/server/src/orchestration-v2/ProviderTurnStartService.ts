@@ -3,6 +3,7 @@ import { projectComposerContextForProvider } from "@egresscode/shared/composerCo
 import {
   type AdaptiveExecutionDecision,
   CommandId,
+  type CompletionReceiptSummary,
   DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
   DEFAULT_AGENT_ROLES,
   DEFAULT_USAGE_SAVER_SETTINGS,
@@ -18,10 +19,13 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadScratchpad,
   type OrchestrationV2ThreadScratchpadItem,
   type OrchestrationV2TurnItem,
+  type ProviderDriverKind,
+  ProviderInstanceId,
   type TaskSignalProfile,
   isCompactionCommandMessage,
   isDelegatedAppThread,
@@ -47,6 +51,7 @@ import {
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { utf8ByteLength } from "@egresscode/shared/scratchpad";
+import { formatThreadLink } from "@egresscode/shared/threadLinks";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -77,14 +82,19 @@ import {
   hasHostEnvironmentTag,
   HostEnvironmentProbe,
 } from "../environment/HostEnvironmentProbe.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
+import { acpCallerInlineCapBytes } from "../mcp/acpCallers.ts";
 import { isLessonRole } from "../mcp/toolkits/lesson/tools.ts";
 import { resolveWorkspaceRunState, WorkspaceRunState } from "../mcp/WorkspaceRunState.ts";
 import {
+  listTeamCompletionReceipts,
   queryScratchpadRelevant,
   readTeamChecklist,
+  readTeamDelegatedTaskContext,
   readTeamScratchpad,
   recordAdaptiveStateToScratchpadStore,
   resolveTeamThreadIdFromLookup,
+  type TeamScratchpadScope,
   teamScratchpadScope,
 } from "../teamScratchpadStore.ts";
 import { settleProjectedTeamDelegatedTask } from "../teamTaskLifecycle.ts";
@@ -103,6 +113,11 @@ import * as ExecutionTelemetryMonitor from "./ExecutionTelemetryMonitor.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
+import {
+  type DelegatedCompletionBannerTask,
+  formatDelegatedCompletionBanner,
+} from "./delegatedCompletionBanner.ts";
+import { reactiveWakeInteractionMode } from "./reactiveWakePolicy.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
@@ -615,11 +630,101 @@ export const layer: Layer.Layer<
       ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
     );
     const layerHostEnvironmentProbe = yield* Effect.serviceOption(HostEnvironmentProbe);
+    const layerServerEnvironmentIdentity = yield* Effect.serviceOption(ServerEnvironmentIdentity);
     const loadHostEnvironmentXml = Option.isNone(layerHostEnvironmentProbe)
       ? Effect.undefined
       : layerHostEnvironmentProbe.value
           .getFormattedXml()
           .pipe(Effect.catchCause(() => Effect.undefined));
+    const buildDelegatedCompletionBanner = Effect.fn(
+      "ProviderTurnStartService.buildDelegatedCompletionBanner",
+    )(function* (input: {
+      readonly threadId: ThreadId;
+      readonly taskIds: ReadonlyArray<NodeId>;
+      readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
+      readonly teamScope: TeamScratchpadScope | undefined;
+      readonly driver: ProviderDriverKind;
+      readonly fallbackText: string;
+    }) {
+      return yield* Effect.gen(function* () {
+        const seenTaskIds = new Set<NodeId>();
+        const orderedTasks: Array<OrchestrationV2Subagent> = [];
+        for (const taskId of input.taskIds) {
+          if (seenTaskIds.has(taskId)) continue;
+          seenTaskIds.add(taskId);
+          const match = input.subagents.find((candidate) => candidate.id === taskId);
+          if (match !== undefined) orderedTasks.push(match);
+        }
+        if (orderedTasks.length === 0) return input.fallbackText;
+        const receipts =
+          input.teamScope === undefined
+            ? ([] as ReadonlyArray<CompletionReceiptSummary>)
+            : yield* listTeamCompletionReceipts(input.teamScope).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  () => Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
+                ),
+              );
+        const environmentId = Option.isSome(layerServerEnvironmentIdentity)
+          ? yield* layerServerEnvironmentIdentity.value.getEnvironmentId.pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                () => Effect.succeed(null),
+              ),
+            )
+          : null;
+        const bannerTasks: Array<DelegatedCompletionBannerTask> = [];
+        for (const task of orderedTasks) {
+          const taskContext =
+            input.teamScope === undefined
+              ? undefined
+              : yield* readTeamDelegatedTaskContext(input.teamScope, task.id).pipe(
+                  Effect.catchCauseIf(
+                    (cause) => !Cause.hasInterruptsOnly(cause),
+                    () => Effect.undefined,
+                  ),
+                );
+          const receipt = receipts.find((candidate) => candidate.taskId === task.id);
+          const title = task.title?.trim() || task.remoteChild?.title?.trim() || task.id;
+          const threadLink =
+            task.remoteChild !== undefined
+              ? formatThreadLink(
+                  {
+                    environmentId: task.remoteChild.environmentId,
+                    threadId: task.remoteChild.threadId,
+                  },
+                  task.remoteChild.title ?? task.title ?? title,
+                )
+              : task.childThreadId !== null
+                ? formatThreadLink({ environmentId, threadId: task.childThreadId }, title)
+                : "none";
+          bannerTasks.push({
+            title,
+            taskId: task.id,
+            role: taskContext?.ownerRole ?? receipt?.ownerRole,
+            checklistItemId: taskContext?.checklistItemId ?? receipt?.checklistItemId,
+            status: task.status,
+            receipt: receipt?.status,
+            threadLink,
+            summary: task.result ?? "",
+          });
+        }
+        const inlineCapBytes = acpCallerInlineCapBytes({
+          providerInstanceId: ProviderInstanceId.make(input.driver),
+        });
+        return formatDelegatedCompletionBanner(bannerTasks, { inlineCapBytes });
+      }).pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning(
+              "Failed to build delegated completion banner; falling back to stored wake text",
+              { threadId: input.threadId },
+              cause,
+            ).pipe(Effect.as(input.fallbackText)),
+        ),
+      );
+    });
     const layerAdapterRegistry = yield* Effect.serviceOption(
       ProviderAdapterRegistry.ProviderAdapterRegistryV2,
     );
@@ -1599,6 +1704,8 @@ export const layer: Layer.Layer<
       const providerMessage = unsentResumeMessage ?? message;
       const delegatedCompletion =
         message.delegatedCompletion ?? providerMessage.delegatedCompletion;
+      let delegatedCompletionSubagents: ReadonlyArray<OrchestrationV2Subagent> = [];
+      let delegatedCompletionTeamScope: TeamScratchpadScope | undefined;
       if (delegatedCompletion !== undefined) {
         // The turn-start projection only includes provider-native subagents.
         const { subagents } = yield* projectionStore.getThreadRecords(
@@ -1608,12 +1715,14 @@ export const layer: Layer.Layer<
             subagentIds: delegatedCompletion.taskIds,
           },
         );
+        delegatedCompletionSubagents = subagents;
         const teamThreadId = yield* resolveTeamThreadIdFromLookup(
           input.threadId,
           projectionStore.getThreadShell,
         );
         if (teamThreadId !== null) {
           const scope = yield* teamScratchpadScope(teamThreadId);
+          delegatedCompletionTeamScope = scope;
           yield* Effect.forEach(
             subagents,
             (task) =>
@@ -1626,6 +1735,16 @@ export const layer: Layer.Layer<
                       "runs",
                       "contextTransfers",
                     ]),
+              ).pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "Failed to settle projected team delegated task before turn start",
+                      { threadId: input.threadId, taskId: task.id },
+                      cause,
+                    ),
+                ),
               ),
             { discard: true },
           );
@@ -1824,7 +1943,18 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const resolvedRuntimePolicy = resolvedPolicy.success;
+      const wakeInteractionMode = reactiveWakeInteractionMode(
+        projection.thread,
+        providerMessage,
+        resolvedPolicy.success.interactionMode,
+      );
+      const resolvedRuntimePolicy =
+        wakeInteractionMode === resolvedPolicy.success.interactionMode
+          ? resolvedPolicy.success
+          : {
+              ...resolvedPolicy.success,
+              interactionMode: wakeInteractionMode,
+            };
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
@@ -1949,13 +2079,24 @@ export const layer: Layer.Layer<
         | undefined;
       const firstUserMessage = projection.messages.find((candidate) => candidate.role === "user");
       const canReadThreads = !isLeafInspectorPrompt(firstUserMessage?.text ?? providerMessage.text);
-      const userText = withMessageSenderNote(
+      const baseUserText = withMessageSenderNote(
         providerMessage,
         projectComposerContextForProvider({
           text: providerMessage.text,
           records: providerMessage.context?.records ?? [],
         }),
       );
+      const userText =
+        delegatedCompletion === undefined || delegatedCompletionSubagents.length === 0
+          ? baseUserText
+          : yield* buildDelegatedCompletionBanner({
+              threadId: input.threadId,
+              taskIds: delegatedCompletion.taskIds,
+              subagents: delegatedCompletionSubagents,
+              teamScope: delegatedCompletionTeamScope,
+              driver: session.driver ?? providerThread.driver,
+              fallbackText: baseUserText,
+            });
       // Native goal commands go verbatim; handoff history waits a turn.
       const goalDriver =
         session.driver === "codex" ||

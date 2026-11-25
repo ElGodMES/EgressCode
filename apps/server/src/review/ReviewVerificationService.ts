@@ -520,9 +520,68 @@ function deriveScopedRootErrorSignature(
   return normalizeRootErrorSignature(`${command} exit code ${exitCode}`);
 }
 
+const WINDOWS_DRIVE_ROOT_RE = /^[A-Za-z]:\//;
+const WINDOWS_UNC_ROOT_RE = /^\/\/[^/]+\/[^/]+/;
+
+function normalizeChecklistItemRoot(
+  rawRoot: string | undefined,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (rawRoot === undefined) return undefined;
+  const trimmed = rawRoot.trim();
+  if (trimmed.length === 0) return undefined;
+  const slashes = trimmed.replace(/\\/g, "/");
+  let prefix = "";
+  let prefixNeedsSlash = false;
+  let rest = slashes;
+  let caseInsensitive = platform === "win32";
+  if (WINDOWS_DRIVE_ROOT_RE.test(slashes)) {
+    prefix = slashes.slice(0, 3);
+    rest = slashes.slice(3);
+    caseInsensitive = true;
+  } else {
+    const uncMatch = WINDOWS_UNC_ROOT_RE.exec(slashes);
+    if (uncMatch !== null) {
+      prefix = uncMatch[0];
+      prefixNeedsSlash = true;
+      rest = slashes.slice(prefix.length);
+      caseInsensitive = true;
+    } else if (slashes.startsWith("/")) {
+      prefix = "/";
+      rest = slashes.slice(1);
+      caseInsensitive = false;
+    }
+  }
+  const parts: Array<string> = [];
+  for (const segment of rest.split("/")) {
+    if (segment.length === 0 || segment === ".") continue;
+    if (segment === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") {
+        parts.pop();
+      } else if (prefix.length === 0) {
+        parts.push("..");
+      }
+      continue;
+    }
+    parts.push(segment);
+  }
+  const collapsed =
+    prefix.length === 0
+      ? parts.length === 0
+        ? "."
+        : parts.join("/")
+      : parts.length === 0
+        ? prefix
+        : prefixNeedsSlash
+          ? `${prefix}/${parts.join("/")}`
+          : `${prefix}${parts.join("/")}`;
+  return caseInsensitive ? collapsed.toLowerCase() : collapsed;
+}
+
 interface LinkedChecklistItemSnapshot {
   readonly id: string;
   readonly files?: ReadonlyArray<string>;
+  readonly exemptFiles?: ReadonlyArray<string>;
   readonly acceptanceCriteria?: string;
   readonly baseSha?: string;
   readonly verifyCmd?: string;
@@ -1015,10 +1074,24 @@ export const make = Effect.gen(function* () {
       );
       const matched = checklist?.items.find((entry) => entry.id === checklistItemId);
       if (matched !== undefined) {
+        const hostPlatform = yield* HostProcess.Platform;
+        const matchedRoot = normalizeChecklistItemRoot(matched.root, hostPlatform);
+        const siblingExemptFiles: Array<string> = [];
+        const seenExemptFiles = new Set<string>();
+        for (const sibling of checklist?.items ?? []) {
+          if (sibling.id === matched.id || sibling.status !== "completed") continue;
+          if (normalizeChecklistItemRoot(sibling.root, hostPlatform) !== matchedRoot) continue;
+          for (const file of sibling.files ?? []) {
+            if (file.trim().length === 0 || seenExemptFiles.has(file)) continue;
+            seenExemptFiles.add(file);
+            siblingExemptFiles.push(file);
+          }
+        }
         const resolvedBaseSha = matched.baseSha ?? delegatedTask?.baseSha ?? undefined;
         linkedItem = {
           id: matched.id,
           ...(matched.files !== undefined ? { files: matched.files } : {}),
+          ...(siblingExemptFiles.length > 0 ? { exemptFiles: siblingExemptFiles } : {}),
           ...(matched.acceptanceCriteria !== undefined
             ? { acceptanceCriteria: matched.acceptanceCriteria }
             : {}),
@@ -1696,6 +1769,9 @@ export const make = Effect.gen(function* () {
         ...(linkedItem?.files !== undefined && linkedItem.files.length > 0
           ? { allowedFiles: linkedItem.files }
           : {}),
+        ...(linkedItem?.exemptFiles !== undefined && linkedItem.exemptFiles.length > 0
+          ? { exemptFiles: linkedItem.exemptFiles }
+          : {}),
         ...(linkedItem?.acceptanceCriteria !== undefined
           ? { acceptanceCriteria: linkedItem.acceptanceCriteria }
           : {}),
@@ -2062,6 +2138,9 @@ export const make = Effect.gen(function* () {
             platform: yield* HostProcess.Platform,
             ...(linkedItem.files !== undefined && linkedItem.files.length > 0
               ? { allowedFiles: linkedItem.files }
+              : {}),
+            ...(linkedItem.exemptFiles !== undefined && linkedItem.exemptFiles.length > 0
+              ? { exemptFiles: linkedItem.exemptFiles }
               : {}),
             ...(linkedItem.acceptanceCriteria !== undefined
               ? { acceptanceCriteria: linkedItem.acceptanceCriteria }

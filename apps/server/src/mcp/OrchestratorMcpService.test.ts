@@ -14058,6 +14058,866 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
   );
 
   it.effect(
+    "applies role/tier default token budgets and full budget priority chain for local and remote delegation",
+    () =>
+      Effect.gen(function* () {
+        const runScenario = <E>(
+          name: string,
+          settings: Parameters<typeof ServerSettings.layerTest>[0],
+          run: (ctx: {
+            readonly service: OrchestratorMcpService.OrchestratorMcpService["Service"];
+            readonly scope: ReturnType<typeof makeResumeScope>;
+            readonly remoteForwardedRef: Ref.Ref<
+              Array<Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[1]>
+            >;
+            readonly markFailed: (taskId: NodeId) => Effect.Effect<void>;
+          }) => Effect.Effect<void, E>,
+        ) =>
+          Effect.gen(function* () {
+            const pid = ProjectId.make(`project:def-budget-${name}`);
+            const parentId = ThreadId.make(`thread:def-budget-${name}`);
+            const parentRunId = RunId.make(`run:def-budget-${name}`);
+            const parentNodeId = NodeId.make(`node:def-budget-${name}`);
+            const sScope = makeResumeScope(parentId, `def-budget-${name}`);
+            const remoteForwardedRef = yield* Ref.make<
+              Array<Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[1]>
+            >([]);
+            const subagentsRef = yield* Ref.make(
+              new Map<
+                NodeId,
+                {
+                  readonly id: NodeId;
+                  readonly childThreadId: ThreadId;
+                  readonly status: "running" | "completed" | "failed";
+                  readonly tokenBudget?: {
+                    readonly soft?: number | undefined;
+                    readonly hard?: number | undefined;
+                  };
+                }
+              >(),
+            );
+            let seq = 0;
+
+            const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell =>
+              ({
+                id: threadId,
+                projectId: pid,
+                title: `Thread ${threadId}`,
+                providerInstanceId: codexInstanceId,
+                modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                lineage:
+                  threadId === parentId
+                    ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
+                    : {
+                        parentThreadId: parentId,
+                        relationshipToParent: "subagent",
+                        rootThreadId: parentId,
+                      },
+                forkedFrom: null,
+                deletedAt: null,
+                archivedAt: null,
+              }) as unknown as OrchestrationV2ThreadShell;
+
+            const tmLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.gen(function* () {
+                  const states = yield* Ref.get(subagentsRef);
+                  if (threadId === parentId) {
+                    return {
+                      ...idleThreadProjection(makeShell(parentId)),
+                      runs: [
+                        {
+                          id: parentRunId,
+                          ordinal: 1,
+                          status: "running",
+                          rootNodeId: parentNodeId,
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        },
+                      ],
+                      subagents: [...states.values()].map((item) => ({
+                        id: item.id,
+                        threadId: parentId,
+                        origin: "app_owned",
+                        childThreadId: item.childThreadId,
+                        providerInstanceId: codexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: "Budgeted task",
+                        status: item.status,
+                        result: item.status === "failed" ? "Partial failure" : null,
+                        ...(item.tokenBudget === undefined
+                          ? {}
+                          : { tokenBudget: item.tokenBudget }),
+                      })),
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }
+                  const owner = [...states.values()].find(
+                    (item) => item.childThreadId === threadId,
+                  );
+                  return {
+                    ...idleThreadProjection(makeShell(threadId)),
+                    runs: [
+                      {
+                        id: RunId.make(`run:${threadId}`),
+                        ordinal: 1,
+                        status: owner?.status ?? "running",
+                        ...(owner === undefined ? {} : { delegatedTaskId: owner.id }),
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                      },
+                    ],
+                    messages: [],
+                    turnItems: [],
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    seq += 1;
+                    const id = NodeId.make(`node:def-budget-${name}-${seq}`);
+                    const childThreadId = ThreadId.make(`thread:def-budget-${name}-${seq}`);
+                    yield* Ref.update(subagentsRef, (map) => {
+                      const next = new Map(map);
+                      for (const [existingId, existing] of next) {
+                        if (existing.status === "running") {
+                          next.set(existingId, { ...existing, status: "completed" });
+                        }
+                      }
+                      next.set(id, {
+                        id,
+                        childThreadId,
+                        status: "running",
+                        ...(command.tokenBudget === undefined
+                          ? {}
+                          : { tokenBudget: command.tokenBudget }),
+                      });
+                      return next;
+                    });
+                    return {
+                      sequence: seq,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id,
+                              threadId: parentId,
+                              origin: "app_owned",
+                              childThreadId,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              ...(command.tokenBudget === undefined
+                                ? {}
+                                : { tokenBudget: command.tokenBudget }),
+                              status: "running",
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 1, storedEvents: [] } as never;
+                }),
+            });
+
+            const remoteLayer = Layer.mock(RemoteDelegation.RemoteDelegation)({
+              delegate: (_scope, forwardedInput) =>
+                Effect.gen(function* () {
+                  const count = (yield* Ref.get(remoteForwardedRef)).length + 1;
+                  yield* Ref.update(remoteForwardedRef, (items) => [...items, forwardedInput]);
+                  const taskId = NodeId.make(`node:remote-budget-${name}-${count}`);
+                  const childThreadId = ThreadId.make(`thread:remote-budget-${name}-${count}`);
+                  yield* Ref.update(subagentsRef, (map) => {
+                    const next = new Map(map);
+                    for (const [existingId, existing] of next) {
+                      if (existing.status === "running") {
+                        next.set(existingId, { ...existing, status: "completed" });
+                      }
+                    }
+                    next.set(taskId, {
+                      id: taskId,
+                      childThreadId,
+                      status: "running",
+                      ...(forwardedInput.tokenBudget === undefined
+                        ? {}
+                        : { tokenBudget: forwardedInput.tokenBudget }),
+                    });
+                    return next;
+                  });
+                  return {
+                    taskId,
+                    remoteChild: {
+                      environmentId: EnvironmentId.make("environment-remote-box"),
+                      threadId: childThreadId,
+                      label: "Remote Box",
+                      title: forwardedInput.title ?? "Remote task",
+                    },
+                  };
+                }),
+            });
+
+            const deps = Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              tmLayer,
+              ServerSettings.layerTest({
+                ...settings,
+                agentRoleAssignments: {
+                  inspector: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                },
+                adaptiveExecution: {
+                  ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+                  orchestrationPolicy: {
+                    ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+                    maxReviewRounds: 10,
+                  },
+                },
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([readyCodexProvider()]),
+                refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+              }),
+              singleCodexAdapterLayer(),
+              Layer.mock(ProjectService.ProjectService)({
+                getById: () =>
+                  Effect.succeedSome({
+                    id: pid,
+                    title: "Budget Project",
+                    workspaceRoot: process.cwd(),
+                  } as Project),
+              }),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+              Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              remoteLayer,
+              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+            );
+
+            yield* Effect.gen(function* () {
+              const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+              yield* run({
+                service,
+                scope: sScope,
+                remoteForwardedRef,
+                markFailed: (taskId) =>
+                  Ref.update(subagentsRef, (map) => {
+                    const next = new Map(map);
+                    next.set(taskId, { ...next.get(taskId)!, status: "failed" });
+                    return next;
+                  }),
+              });
+            }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(deps))));
+          });
+
+        const remoteTarget = {
+          environmentId: EnvironmentId.make("environment-remote-box"),
+          providerInstanceId: codexInstanceId,
+          model: "gpt-5.4",
+        };
+
+        yield* runScenario("defaults", undefined, ({ service, scope, remoteForwardedRef }) =>
+          Effect.gen(function* () {
+            const localCases = [
+              ["implementation", "complex", { soft: 180_000, hard: 280_000 }],
+              ["implementation", undefined, { soft: 180_000, hard: 280_000 }],
+              ["implementation", "routine", { soft: 100_000, hard: 160_000 }],
+              ["review", "complex", { soft: 120_000, hard: 200_000 }],
+              ["review", undefined, { soft: 120_000, hard: 200_000 }],
+              ["review", "routine", { soft: 64_000, hard: 120_000 }],
+              ["inspector", "complex", { soft: 64_000, hard: 120_000 }],
+              ["inspector", "routine", { soft: 64_000, hard: 120_000 }],
+              ["planner", "complex", { soft: 64_000, hard: 120_000 }],
+              ["planner", "routine", { soft: 64_000, hard: 120_000 }],
+              ["general", "routine", undefined],
+              ["research", "complex", undefined],
+              ["test", "routine", undefined],
+              ["design", "complex", undefined],
+              [undefined, "routine", undefined],
+            ] as const;
+            for (const [index, [role, tier, expected]] of localCases.entries()) {
+              const delegated = yield* service.delegateTask(scope, {
+                ...(role === undefined ? {} : { role }),
+                ...(tier === undefined ? {} : { tier }),
+                task: `Default local ${index}`,
+                mode: "async",
+                clientRequestId: `def-local-${index}`,
+              });
+              assert.deepEqual(
+                delegated.tokenBudget,
+                expected,
+                `role=${String(role)} tier=${String(tier)}`,
+              );
+            }
+
+            const remoteCases = [
+              ["implementation", "complex", { soft: 180_000, hard: 280_000 }],
+              ["implementation", "routine", { soft: 100_000, hard: 160_000 }],
+              ["review", "complex", { soft: 120_000, hard: 200_000 }],
+              ["review", "routine", { soft: 64_000, hard: 120_000 }],
+              ["planner", "routine", { soft: 64_000, hard: 120_000 }],
+              ["general", "routine", undefined],
+            ] as const;
+            for (const [index, [role, tier]] of remoteCases.entries()) {
+              yield* service.delegateTask(scope, {
+                role,
+                tier,
+                target: remoteTarget,
+                task: `Default remote ${index}`,
+                mode: "async",
+                clientRequestId: `def-remote-${index}`,
+              });
+            }
+            const forwarded = yield* Ref.get(remoteForwardedRef);
+            assert.equal(forwarded.length, remoteCases.length);
+            for (const [index, [, tier, expected]] of remoteCases.entries()) {
+              assert.equal(forwarded[index]?.tier, tier);
+              assert.deepEqual(forwarded[index]?.tokenBudget, expected);
+            }
+          }),
+        );
+
+        yield* runScenario(
+          "priority",
+          {
+            subagentTokenBudgets: { coder: { soft: 20_000, hard: 40_000 } },
+            usageSaver: { mode: "efficiency-first", preserveVerificationQuality: false },
+          },
+          ({ service, scope, remoteForwardedRef, markFailed }) =>
+            Effect.gen(function* () {
+              const fromSettings = yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "routine",
+                task: "Settings wins",
+                mode: "async",
+                clientRequestId: "prio-settings",
+              });
+              assert.deepEqual(fromSettings.tokenBudget, { soft: 20_000, hard: 40_000 });
+
+              const fromUsageSaver = yield* service.delegateTask(scope, {
+                role: "review",
+                tier: "complex",
+                task: "Usage Saver wins",
+                mode: "async",
+                clientRequestId: "prio-usage-saver",
+              });
+              assert.deepEqual(fromUsageSaver.tokenBudget, { soft: 24_000, hard: 40_000 });
+
+              const explicitCustom = yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "routine",
+                tokenBudget: { soft: 3_000, hard: 7_000 },
+                task: "Explicit custom",
+                mode: "async",
+                clientRequestId: "prio-explicit",
+              });
+              assert.deepEqual(explicitCustom.tokenBudget, { soft: 3_000, hard: 7_000 });
+
+              yield* markFailed(explicitCustom.taskId);
+              const fromResume = yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "routine",
+                resumeFromTaskId: explicitCustom.taskId,
+                task: "Resume wins",
+                mode: "async",
+                clientRequestId: "prio-resume",
+              });
+              assert.deepEqual(fromResume.tokenBudget, { soft: 3_000, hard: 7_000 });
+
+              yield* markFailed(fromResume.taskId);
+              const explicitUnlimited = yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "routine",
+                resumeFromTaskId: fromResume.taskId,
+                tokenBudget: {},
+                task: "Unlimited wins",
+                mode: "async",
+                clientRequestId: "prio-unlimited",
+              });
+              assert.isUndefined(explicitUnlimited.tokenBudget);
+
+              for (const [id, extra] of [
+                [
+                  "prio-r-unlim",
+                  { role: "implementation" as const, tier: "routine" as const, tokenBudget: {} },
+                ],
+                ["prio-r-set", { role: "implementation" as const, tier: "routine" as const }],
+                ["prio-r-us", { role: "review" as const, tier: "complex" as const }],
+              ] as const) {
+                yield* service.delegateTask(scope, {
+                  ...extra,
+                  target: remoteTarget,
+                  task: id,
+                  mode: "async",
+                  clientRequestId: id,
+                });
+              }
+              const forwarded = yield* Ref.get(remoteForwardedRef);
+              assert.deepEqual(forwarded[0]?.tokenBudget, {});
+              assert.deepEqual(forwarded[1]?.tokenBudget, { soft: 20_000, hard: 40_000 });
+              assert.deepEqual(forwarded[2]?.tokenBudget, { soft: 24_000, hard: 40_000 });
+            }),
+        );
+      }),
+  );
+
+  it.effect(
+    "defaults routine implementation and review delegations to default mode under a plan-mode parent while keeping explicit plan, complex, inspector, and planner in plan mode",
+    () =>
+      Effect.gen(function* () {
+        const testProjectId = ProjectId.make("project:plan-parent-matrix");
+        const testParentThreadId = ThreadId.make("thread:plan-parent-matrix");
+        const testParentRunId = RunId.make("run:plan-parent-matrix");
+        const testParentNodeId = NodeId.make("node:plan-parent-matrix");
+        const planScope = makeResumeScope(testParentThreadId, "plan-parent-matrix");
+        const dispatchedRef = yield* Ref.make<
+          Array<Extract<OrchestrationV2ServerCommand, { readonly type: "delegated_task.request" }>>
+        >([]);
+        const parentInteractionModeRef = yield* Ref.make<"plan" | "default">("plan");
+        const subagentsRef = yield* Ref.make<
+          Array<{
+            readonly id: NodeId;
+            readonly childThreadId: ThreadId;
+            readonly prompt: string;
+            readonly status: "running" | "completed" | "failed";
+          }>
+        >([]);
+        const markFailed = (taskId: NodeId) =>
+          Ref.update(subagentsRef, (items) =>
+            items.map((item) =>
+              item.id === taskId ? { ...item, status: "failed" as const } : item,
+            ),
+          );
+
+        const makePlanShell = (
+          threadId: ThreadId,
+          parentInteractionMode: "plan" | "default",
+        ): OrchestrationV2ThreadShell =>
+          ({
+            id: threadId,
+            projectId: testProjectId,
+            title: `Thread ${threadId}`,
+            providerInstanceId: codexInstanceId,
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            interactionMode: threadId === testParentThreadId ? parentInteractionMode : "plan",
+            branch: null,
+            worktreePath: null,
+            lineage:
+              threadId === testParentThreadId
+                ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
+                : {
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent",
+                    rootThreadId: testParentThreadId,
+                  },
+            forkedFrom: null,
+            deletedAt: null,
+            archivedAt: null,
+          }) as unknown as OrchestrationV2ThreadShell;
+
+        const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          hasReceipt: () => Effect.succeed(false),
+          assertProviderInstanceEnabled: () => Effect.void,
+          isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          getThreadShell: (threadId) =>
+            Ref.get(parentInteractionModeRef).pipe(
+              Effect.map((parentMode) => makePlanShell(threadId, parentMode)),
+            ),
+          getThreadRecords: (threadId) =>
+            Effect.gen(function* () {
+              const parentMode = yield* Ref.get(parentInteractionModeRef);
+              const subagents = yield* Ref.get(subagentsRef);
+              const owner = subagents.find((item) => item.childThreadId === threadId);
+              return {
+                ...idleThreadProjection(makePlanShell(threadId, parentMode)),
+                runs:
+                  threadId === testParentThreadId
+                    ? [
+                        {
+                          id: testParentRunId,
+                          ordinal: 1,
+                          status: "running",
+                          rootNodeId: testParentNodeId,
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        },
+                      ]
+                    : owner === undefined
+                      ? []
+                      : [
+                          {
+                            id: RunId.make(`run:${threadId}`),
+                            ordinal: 1,
+                            status: owner.status,
+                            delegatedTaskId: owner.id,
+                            providerInstanceId: codexInstanceId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                subagents:
+                  threadId === testParentThreadId
+                    ? subagents.map((item) => ({
+                        id: item.id,
+                        threadId: testParentThreadId,
+                        origin: "app_owned",
+                        childThreadId: item.childThreadId,
+                        providerInstanceId: codexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: item.prompt,
+                        status: item.status,
+                        result:
+                          item.status === "completed"
+                            ? "Done."
+                            : item.status === "failed"
+                              ? "Failed."
+                              : null,
+                      }))
+                    : [],
+              } as unknown as OrchestrationV2ThreadProjection;
+            }),
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type === "delegated_task.request") {
+                const count = (yield* Ref.get(dispatchedRef)).length + 1;
+                yield* Ref.update(dispatchedRef, (items) => [...items, command]);
+                const id = NodeId.make(`node:plan-matrix-${count}`);
+                const childThreadId = ThreadId.make(`thread:plan-matrix-${count}`);
+                yield* Ref.update(subagentsRef, (items) => [
+                  ...items.map((item) =>
+                    item.status === "running" ? { ...item, status: "completed" as const } : item,
+                  ),
+                  { id, childThreadId, prompt: command.task, status: "running" as const },
+                ]);
+                return {
+                  sequence: count,
+                  storedEvents: [
+                    {
+                      event: {
+                        type: "subagent.updated",
+                        payload: {
+                          id,
+                          threadId: testParentThreadId,
+                          origin: "app_owned",
+                          childThreadId,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: command.task,
+                          status: "running",
+                          result: null,
+                        },
+                      },
+                    },
+                  ],
+                } as never;
+              }
+              return {
+                sequence: 1,
+                storedEvents: [],
+              } as never;
+            }),
+        });
+
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          threadManagementLayer,
+          ServerSettings.layerTest({
+            agentRoleAssignments: {
+              inspector: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            },
+            adaptiveExecution: {
+              ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+              orchestrationPolicy: {
+                ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+                maxReviewRounds: 10,
+              },
+            },
+          }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([readyCodexProvider()]),
+            refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+          }),
+          singleCodexAdapterLayer(),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () =>
+              Effect.succeedSome({
+                id: testProjectId,
+                title: "Plan Parent Project",
+                workspaceRoot: process.cwd(),
+              } as Project),
+          }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const matrix = [
+            {
+              label: "routine implementation (omitted mode)",
+              input: { role: "implementation" as const, tier: "routine" as const },
+              expected: "default" as const,
+            },
+            {
+              label: "routine implementation (inherit mode)",
+              input: {
+                role: "implementation" as const,
+                tier: "routine" as const,
+                interactionMode: "inherit" as const,
+              },
+              expected: "default" as const,
+            },
+            {
+              label: "routine review (omitted mode)",
+              input: { role: "review" as const, tier: "routine" as const },
+              expected: "default" as const,
+            },
+            {
+              label: "routine review (inherit mode)",
+              input: {
+                role: "review" as const,
+                tier: "routine" as const,
+                interactionMode: "inherit" as const,
+              },
+              expected: "default" as const,
+            },
+            {
+              label: "routine specialist reviewer (omitted mode)",
+              input: {
+                role: "general" as const,
+                tier: "routine" as const,
+                task: "[reviewer] Check diff",
+              },
+              expected: "default" as const,
+            },
+            {
+              label: "routine implementation (explicit plan)",
+              input: {
+                role: "implementation" as const,
+                tier: "routine" as const,
+                interactionMode: "plan" as const,
+              },
+              expected: "plan" as const,
+            },
+            {
+              label: "routine review (explicit plan)",
+              input: {
+                role: "review" as const,
+                tier: "routine" as const,
+                interactionMode: "plan" as const,
+              },
+              expected: "plan" as const,
+            },
+            {
+              label: "complex implementation",
+              input: { role: "implementation" as const, tier: "complex" as const },
+              expected: "plan" as const,
+            },
+            {
+              label: "omitted-tier implementation",
+              input: { role: "implementation" as const },
+              expected: "plan" as const,
+            },
+            {
+              label: "complex review",
+              input: { role: "review" as const, tier: "complex" as const },
+              expected: "plan" as const,
+            },
+            {
+              label: "routine inspector",
+              input: { role: "inspector" as const, tier: "routine" as const },
+              expected: "plan" as const,
+            },
+            {
+              label: "routine inspector with implementer title header",
+              input: {
+                role: "inspector" as const,
+                tier: "routine" as const,
+                title: "Implementer: inspect auth",
+              },
+              expected: "plan" as const,
+            },
+            {
+              label: "routine inspector with reviewer task header",
+              input: {
+                role: "inspector" as const,
+                tier: "routine" as const,
+                task: "[reviewer] Inspect diff",
+              },
+              expected: "plan" as const,
+            },
+            {
+              label: "routine planner",
+              input: { role: "planner" as const, tier: "routine" as const },
+              expected: "plan" as const,
+            },
+            {
+              label: "routine planner with implementer title and reviewer task header",
+              input: {
+                role: "planner" as const,
+                tier: "routine" as const,
+                title: "Implementer: slice plan",
+                task: "[reviewer] Plan slices",
+              },
+              expected: "plan" as const,
+            },
+            {
+              label: "routine research with reviewer title header",
+              input: {
+                role: "research" as const,
+                tier: "routine" as const,
+                title: "Reviewer: research API",
+              },
+              expected: "plan" as const,
+            },
+            {
+              label: "routine design with implementer title header",
+              input: {
+                role: "design" as const,
+                tier: "routine" as const,
+                title: "Implementer: design UI",
+              },
+              expected: "plan" as const,
+            },
+            {
+              label: "routine test with reviewer title header",
+              input: {
+                role: "test" as const,
+                tier: "routine" as const,
+                title: "Reviewer: check suite",
+              },
+              expected: "plan" as const,
+            },
+            {
+              label: "routine general architect header",
+              input: {
+                role: "general" as const,
+                tier: "routine" as const,
+                task: "[architect] Design boundaries",
+              },
+              expected: "plan" as const,
+            },
+          ];
+
+          for (const [index, entry] of matrix.entries()) {
+            yield* service.delegateTask(planScope, {
+              task: `Plan parent case ${index}: ${entry.label}`,
+              ...entry.input,
+              mode: "async",
+              clientRequestId: `plan-matrix-${index}`,
+            });
+          }
+
+          const matrixCommands = yield* Ref.get(dispatchedRef);
+          assert.equal(matrixCommands.length, matrix.length);
+          for (const [index, entry] of matrix.entries()) {
+            assert.equal(matrixCommands[index]?.interactionMode, entry.expected, entry.label);
+          }
+
+          const failedInspector = yield* service.delegateTask(planScope, {
+            role: "inspector",
+            task: "Inspect auth boundaries",
+            mode: "async",
+            clientRequestId: "plan-resume-inspector-source",
+          });
+          yield* markFailed(failedInspector.taskId);
+          yield* service.delegateTask(planScope, {
+            resumeFromTaskId: failedInspector.taskId,
+            tier: "routine",
+            task: "Implementer: re-check",
+            mode: "async",
+            clientRequestId: "plan-resume-inspector-routine",
+          });
+
+          const failedPlanner = yield* service.delegateTask(planScope, {
+            role: "planner",
+            task: "Draft initial slices",
+            mode: "async",
+            clientRequestId: "plan-resume-planner-source",
+          });
+          yield* markFailed(failedPlanner.taskId);
+          yield* service.delegateTask(planScope, {
+            resumeFromTaskId: failedPlanner.taskId,
+            tier: "routine",
+            task: "Implementer: refine plan",
+            mode: "async",
+            clientRequestId: "plan-resume-planner-routine",
+          });
+
+          const failedImplementation = yield* service.delegateTask(planScope, {
+            role: "implementation",
+            tier: "complex",
+            task: "Implement initial fix",
+            mode: "async",
+            clientRequestId: "plan-resume-implementation-source",
+          });
+          yield* markFailed(failedImplementation.taskId);
+          yield* service.delegateTask(planScope, {
+            resumeFromTaskId: failedImplementation.taskId,
+            tier: "routine",
+            task: "Finish fix",
+            mode: "async",
+            clientRequestId: "plan-resume-implementation-routine",
+          });
+
+          yield* Ref.set(parentInteractionModeRef, "default");
+          yield* service.delegateTask(planScope, {
+            role: "planner",
+            tier: "routine",
+            title: "Implementer: slice plan",
+            task: "Plan slices under default parent",
+            mode: "async",
+            clientRequestId: "default-parent-routine-planner-header",
+          });
+
+          const allCommands = yield* Ref.get(dispatchedRef);
+          const resumedCommands = allCommands.slice(matrix.length);
+          assert.equal(resumedCommands.length, 7);
+          assert.equal(
+            resumedCommands[1]?.interactionMode,
+            "plan",
+            "resumed failed inspector stays plan",
+          );
+          assert.equal(
+            resumedCommands[3]?.interactionMode,
+            "plan",
+            "resumed failed planner stays plan",
+          );
+          assert.equal(
+            resumedCommands[5]?.interactionMode,
+            "default",
+            "resumed failed implementation defaults to default",
+          );
+          assert.equal(
+            resumedCommands[6]?.interactionMode,
+            "plan",
+            "routine planner with implementer title stays plan under default parent",
+          );
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect(
     "validates token budget soft < hard and positive integers in schemas and delegate_task",
     () =>
       Effect.gen(function* () {
@@ -17289,7 +18149,7 @@ describe("OrchestratorMcpService review attachment, receipt ordering, and TDD re
 
             const t3 = yield* service.delegateTask(scope, {
               role: "implementation",
-              task: "Stale lint failure",
+              task: "Pre-edit lint failure superseded by post-edit passing test",
               mode: "async",
               clientRequestId: "tdd-3",
             });
@@ -17324,17 +18184,22 @@ describe("OrchestratorMcpService review attachment, receipt ordering, and TDD re
                 },
               ],
             });
-            assert.equal((yield* service.taskStatus(scope, t3.taskId)).receipt?.status, "failed");
+            const s3 = yield* service.taskStatus(scope, t3.taskId);
+            assert.equal(s3.receipt?.status, "passed");
+            assert.deepEqual(
+              s3.receipt?.checks.map((check) => check.exitCode),
+              [1, 0],
+            );
 
             const t4 = yield* service.delegateTask(scope, {
               role: "implementation",
-              task: "Same epoch unrelated passing test",
+              task: "Same epoch retry test passes",
               mode: "async",
               clientRequestId: "tdd-4",
             });
             yield* harness.settleTask(t4.taskId, {
               status: "completed",
-              result: "Partial.",
+              result: "Retry passed.",
               turnItems: [
                 {
                   id: "ti:4-a-fail",
@@ -17358,7 +18223,51 @@ describe("OrchestratorMcpService review attachment, receipt ordering, and TDD re
                 },
               ],
             });
-            assert.equal((yield* service.taskStatus(scope, t4.taskId)).receipt?.status, "failed");
+            const s4 = yield* service.taskStatus(scope, t4.taskId);
+            assert.equal(s4.receipt?.status, "passed");
+            assert.deepEqual(
+              s4.receipt?.checks.map((check) => check.exitCode),
+              [1, 0],
+            );
+
+            const t4CrossSource = yield* service.delegateTask(scope, {
+              role: "implementation",
+              task: "Same epoch cross-source failure stays failed",
+              mode: "async",
+              clientRequestId: "tdd-4-cross-source",
+            });
+            yield* harness.settleTask(t4CrossSource.taskId, {
+              status: "completed",
+              result: "Tests pass but lint failed in same epoch.",
+              turnItems: [
+                {
+                  id: "ti:4c-lint-fail",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp run lint",
+                  output: "Found 1 error.\n",
+                  exitCode: 1,
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(120),
+                },
+                {
+                  id: "ti:4c-test-pass",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/b.test.ts",
+                  output: "Tests  1 passed (1)\n",
+                  exitCode: 0,
+                  startedAt: DateTime.makeUnsafe(130),
+                  completedAt: DateTime.makeUnsafe(150),
+                },
+              ],
+            });
+            const s4CrossSource = yield* service.taskStatus(scope, t4CrossSource.taskId);
+            assert.equal(s4CrossSource.receipt?.status, "failed");
+            assert.deepEqual(
+              s4CrossSource.receipt?.checks.map((check) => check.exitCode),
+              [1, 0],
+            );
 
             // Finding #6: Single-underscore MCP edit tools (e.g. mcp_eccode_ec_ws_replace,
             // mcp_filesystem_edit_file, mcp_filesystem_write_file) advance editEpoch so post-edit
@@ -17427,8 +18336,8 @@ describe("OrchestratorMcpService review attachment, receipt ordering, and TDD re
                   id: "ti:su-read-red",
                   type: "command_execution",
                   status: "completed",
-                  input: 'vp test run src/foo.test.ts -t "red"',
-                  output: "Tests  1 failed (1)\n",
+                  input: "vp run lint",
+                  output: "Found 1 error.\n",
                   exitCode: 1,
                   startedAt: DateTime.makeUnsafe(100),
                   completedAt: DateTime.makeUnsafe(120),
@@ -17452,9 +18361,11 @@ describe("OrchestratorMcpService review attachment, receipt ordering, and TDD re
                 },
               ],
             });
-            assert.equal(
-              (yield* service.taskStatus(scope, readOnlyToolTask.taskId)).receipt?.status,
-              "failed",
+            const readOnlyStatus = yield* service.taskStatus(scope, readOnlyToolTask.taskId);
+            assert.equal(readOnlyStatus.receipt?.status, "failed");
+            assert.deepEqual(
+              readOnlyStatus.receipt?.checks.map((check) => check.exitCode),
+              [1, 0],
             );
 
             for (const badStatus of ["failed", "cancelled"] as const) {
@@ -17472,8 +18383,8 @@ describe("OrchestratorMcpService review attachment, receipt ordering, and TDD re
                     id: `ti:fc-red-${badStatus}`,
                     type: "command_execution",
                     status: "completed",
-                    input: "vp test run src/a.test.ts",
-                    output: "Tests  1 failed (1)\n",
+                    input: "vp run lint",
+                    output: "Found 1 error.\n",
                     exitCode: 1,
                     startedAt: DateTime.makeUnsafe(100),
                     completedAt: DateTime.makeUnsafe(120),
@@ -17496,11 +18407,79 @@ describe("OrchestratorMcpService review attachment, receipt ordering, and TDD re
                   },
                 ],
               });
-              assert.equal(
-                (yield* service.taskStatus(scope, failedEditTask.taskId)).receipt?.status,
-                "failed",
+              const failedEditStatus = yield* service.taskStatus(scope, failedEditTask.taskId);
+              assert.equal(failedEditStatus.receipt?.status, "failed");
+              assert.deepEqual(
+                failedEditStatus.receipt?.checks.map((check) => check.exitCode),
+                [1, 0],
               );
             }
+
+            // Red test before final edit followed by green verify_cmd after it passes and
+            // preserves both chronological checks in receipt.checks.
+            const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+            yield* mutateTeamChecklist(scratchpadScope, {
+              action: "set",
+              items: [
+                {
+                  id: "item-tdd-chrono",
+                  text: "TDD red-then-green verify_cmd",
+                  status: "pending",
+                  verifyCmd: "vp run check:changed",
+                },
+              ],
+            });
+            const chronoTask = yield* service.delegateTask(scope, {
+              role: "implementation",
+              checklistItemId: "item-tdd-chrono",
+              task: "Write failing test, edit, then run verify_cmd",
+              mode: "async",
+              clientRequestId: "tdd-chrono-verify",
+            });
+            yield* harness.settleTask(chronoTask.taskId, {
+              status: "completed",
+              result: "Fixed and verified.",
+              turnItems: [
+                {
+                  id: "ti:chrono-red-test",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp test run src/foo.test.ts",
+                  output: "Tests  1 failed (1)\n",
+                  exitCode: 1,
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(120),
+                },
+                {
+                  id: "ti:chrono-edit",
+                  type: "file_change",
+                  fileName: "src/foo.ts",
+                },
+                {
+                  id: "ti:chrono-green-verify",
+                  type: "command_execution",
+                  status: "completed",
+                  input: "vp run check:changed",
+                  output: "All checks passed.\n",
+                  exitCode: 0,
+                  startedAt: DateTime.makeUnsafe(150),
+                  completedAt: DateTime.makeUnsafe(200),
+                },
+              ],
+            });
+            const chronoStatus = yield* service.taskStatus(scope, chronoTask.taskId);
+            assert.equal(chronoStatus.receipt?.status, "passed");
+            assert.deepEqual(
+              chronoStatus.receipt?.checks.map((check) => ({
+                source: check.source,
+                exitCode: check.exitCode,
+                summary: check.summary,
+              })),
+              [
+                { source: "test", exitCode: 1, summary: "vp test run src/foo.test.ts" },
+                { source: "verify_cmd", exitCode: 0, summary: "vp run check:changed" },
+              ],
+            );
           }).pipe(Effect.provide(harness.layer));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),

@@ -73,6 +73,7 @@ describe("formatDelegatedCompletionBanner", () => {
           "PASS: scoped tests green\r\nNo findings.\r\n\r\nChecked all criteria.\r\n",
           "reviewer",
         ),
+        receipt: undefined,
       },
     ]);
 
@@ -201,6 +202,133 @@ describe("formatDelegatedCompletionBanner", () => {
     });
 
     expect(utf8Bytes(banner)).toBeLessThanOrEqual(101);
+    expect(banner).not.toMatch(LONE_SURROGATE);
+  });
+
+  it("keeps a 2,500-character summary intact and truncates a 2,501-character summary", () => {
+    const exactSummary = "a".repeat(2_500);
+    const exactBanner = formatDelegatedCompletionBanner([task(1, exactSummary)]);
+    expect(excerptOf(exactBanner, "task-1")).toBe(exactSummary);
+    expect(exactBanner).not.toContain(MARKER);
+    expect(exactBanner).not.toContain(FOOTER);
+
+    const overSummary = "b".repeat(2_501);
+    const overBanner = formatDelegatedCompletionBanner([task(1, overSummary)]);
+    const overExcerpt = excerptOf(overBanner, "task-1");
+    expect(overExcerpt.length).toBeLessThanOrEqual(2_500);
+    expect(overExcerpt.endsWith(`\n${MARKER}`)).toBe(true);
+    expect(overBanner.endsWith(`\n\n${FOOTER}`)).toBe(true);
+  });
+
+  it("does not split a surrogate pair when capping a review verdict line at 200 characters", () => {
+    const verdictLine = `FAIL ${"\u{1f600}".repeat(120)}`;
+    const banner = formatDelegatedCompletionBanner([
+      task(1, `${verdictLine}\n${"y".repeat(5_000)}`, "reviewer"),
+    ]);
+    const firstLine = excerptOf(banner, "task-1").split("\n")[0]!;
+
+    expect(firstLine.length).toBeLessThanOrEqual(200);
+    expect(firstLine.startsWith("FAIL ")).toBe(true);
+    expect(banner).not.toMatch(LONE_SURROGATE);
+    expect(banner.endsWith(`\n\n${FOOTER}`)).toBe(true);
+  });
+
+  it("keeps short summaries intact under tight byte caps instead of replacing with omitted", () => {
+    const tasks = [task(1, "Done."), task(2, "x".repeat(5_000))];
+    const minBannerBytes =
+      utf8Bytes(formatDelegatedCompletionBanner([task(1, "Done."), task(2, OMITTED)])) +
+      utf8Bytes(`\n\n${FOOTER}`);
+
+    const banner = formatDelegatedCompletionBanner(tasks, { inlineCapBytes: minBannerBytes });
+
+    expect(utf8Bytes(banner)).toBeLessThanOrEqual(minBannerBytes);
+    expect(excerptOf(banner, "task-1")).toBe("Done.");
+    expect(excerptOf(banner, "task-2")).toBe(OMITTED);
+    expect(banner.endsWith(`\n\n${FOOTER}`)).toBe(true);
+  });
+
+  it("fits the exact byte cap during binary search and clamps negative caps", () => {
+    const tasks = [task(1, "a".repeat(3_000)), task(2, "b".repeat(3_000))];
+    const candidate = formatDelegatedCompletionBanner(tasks, { inlineCapBytes: 1_000 });
+    const exactCap = utf8Bytes(candidate);
+
+    const exactBanner = formatDelegatedCompletionBanner(tasks, { inlineCapBytes: exactCap });
+    expect(exactBanner).toBe(candidate);
+    expect(utf8Bytes(exactBanner)).toBe(exactCap);
+
+    const negativeBanner = formatDelegatedCompletionBanner([task(1, "Done.")], {
+      inlineCapBytes: -50,
+    });
+    expect(negativeBanner).toBe("");
+  });
+
+  it("trims header metadata and requires a word boundary for review verdicts", () => {
+    const banner = formatDelegatedCompletionBanner([
+      {
+        title: "Trimmed",
+        taskId: "task-1",
+        role: "  reviewer  ",
+        checklistItemId: "  item-1  ",
+        status: "completed",
+        receipt: "   ",
+        threadLink: "[Trimmed](ec-thread://env-1/thread-1)",
+        summary: `PASSING ${"x".repeat(250)}`,
+      },
+    ]);
+
+    expect(banner).toContain(
+      'Delegated task "Trimmed" finished. taskId: task-1; role: reviewer; checklistItemId: item-1; status: completed; receipt: none.',
+    );
+    expect(excerptOf(banner, "task-1")).toBe(`PASSING ${"x".repeat(250)}`);
+    expect(banner).not.toContain(FOOTER);
+  });
+
+  it("preserves 51-55 byte intact short summaries during tight-cap binary search", () => {
+    const shortSummary = "x".repeat(54);
+    const tasks = [
+      task(1, shortSummary),
+      task(2, "\u65e5".repeat(5_000)),
+      task(3, "\u65e5".repeat(5_000)),
+      task(4, "\u65e5".repeat(5_000)),
+    ];
+    const minBannerBytes =
+      utf8Bytes(
+        formatDelegatedCompletionBanner([
+          task(1, shortSummary),
+          task(2, OMITTED),
+          task(3, OMITTED),
+          task(4, OMITTED),
+        ]),
+      ) + utf8Bytes(`\n\n${FOOTER}`);
+
+    const banner = formatDelegatedCompletionBanner(tasks, { inlineCapBytes: minBannerBytes + 1 });
+
+    expect(utf8Bytes(banner)).toBeLessThanOrEqual(minBannerBytes + 1);
+    expect(excerptOf(banner, "task-1")).toBe(shortSummary);
+  });
+
+  it("keeps omitted instead of an empty truncated line for leading surrogate pairs at tight caps", () => {
+    const tasks = [
+      task(1, "\u{1f600}".repeat(5_000)),
+      task(2, "\u65e5".repeat(5_000)),
+      task(3, "\u65e5".repeat(5_000)),
+      task(4, "\u65e5".repeat(5_000)),
+    ];
+    const minBannerBytes =
+      utf8Bytes(
+        formatDelegatedCompletionBanner([
+          task(1, OMITTED),
+          task(2, OMITTED),
+          task(3, OMITTED),
+          task(4, OMITTED),
+        ]),
+      ) + utf8Bytes(`\n\n${FOOTER}`);
+
+    const banner = formatDelegatedCompletionBanner(tasks, { inlineCapBytes: minBannerBytes + 1 });
+
+    expect(utf8Bytes(banner)).toBeLessThanOrEqual(minBannerBytes + 1);
+    expect(excerptOf(banner, "task-1")).toBe(OMITTED);
+    expect(banner).not.toContain(`Summary:\n\n${MARKER}`);
     expect(banner).not.toMatch(LONE_SURROGATE);
   });
 });

@@ -5909,4 +5909,58 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         assert.notEqual(finished?.completionDelivery?.state, "disposed");
       }),
   );
+
+  it.effect(
+    "keeps stored thread interactionMode as plan and preserves delegatedCompletionWakeDetail text on completion delivery",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:plan-wake-stored-contract");
+        const projectId = ProjectId.make("project:plan-wake-stored-contract");
+        const runId = RunId.make("run:plan-wake-stored-contract");
+        const taskId = NodeId.make("task:plan-wake-stored-contract");
+        const messageId = MessageId.make(`message:delegated-delivery:${threadId}`);
+
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId: NodeId.make("root:plan-wake-stored-contract"),
+          taskId,
+          deliveryState: "claimed",
+          deliveryTaskIds: [taskId],
+          parentRunStatus: "completed",
+          now,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.interaction-mode.set",
+          commandId: CommandId.make("command:plan-wake-set-plan"),
+          threadId,
+          interactionMode: "plan",
+        });
+
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("command:plan-wake-deliver"),
+          threadId,
+          messageId,
+          text: "Delegated task completed.",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+          delegatedCompletion: {
+            parentRunId: runId,
+            generation: 1,
+            taskIds: [taskId],
+          },
+        });
+
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(projection.thread.interactionMode, "plan");
+        const storedMessage = projection.messages.find((candidate) => candidate.id === messageId)!;
+        assert.equal(storedMessage.text, `Delegated task ${taskId} [completed]:\nchild finished`);
+      }),
+  );
 });

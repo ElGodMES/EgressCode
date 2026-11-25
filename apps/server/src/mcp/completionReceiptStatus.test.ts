@@ -130,4 +130,51 @@ describe("deriveCompletionReceiptStatus", () => {
       }),
     ).toBe("failed");
   });
+
+  it("passes same-epoch red then green on a non-verify_cmd source regardless of command text", () => {
+    expect(
+      deriveCompletionReceiptStatus({
+        terminalStatus: "completed",
+        fileCount: 1,
+        recorded: [run("test", 1, 1), run("test", 0, 1)],
+        finalEditEpoch: 1,
+      }),
+    ).toBe("passed");
+    const retriedWithDifferentSyntax = [
+      { ...run("test", 1, 1), command: "cd apps/server && vp test run" },
+      { ...run("test", 0, 1), command: "cmd /c vp test run" },
+    ];
+    expect(
+      deriveCompletionReceiptStatus({
+        terminalStatus: "completed",
+        fileCount: 1,
+        recorded: retriedWithDifferentSyntax,
+        finalEditEpoch: 1,
+      }),
+    ).toBe("passed");
+  });
+
+  it("fails a red check in the final epoch even when a later verify_cmd is green", () => {
+    for (const source of ["typecheck", "lint", "cargo", "test"] as const) {
+      expect(
+        deriveCompletionReceiptStatus({
+          terminalStatus: "completed",
+          fileCount: 1,
+          recorded: [run(source, 2, 1), run("verify_cmd", 0, 1)],
+          finalEditEpoch: 1,
+        }),
+      ).toBe("failed");
+    }
+  });
+
+  it("passes a pre-final-edit red check when a post-final-edit non-verify_cmd check is green", () => {
+    expect(
+      deriveCompletionReceiptStatus({
+        terminalStatus: "completed",
+        fileCount: 1,
+        recorded: [run("typecheck", 2, 1), run("test", 0, 2)],
+        finalEditEpoch: 2,
+      }),
+    ).toBe("passed");
+  });
 });

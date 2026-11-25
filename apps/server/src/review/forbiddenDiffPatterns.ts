@@ -23,6 +23,7 @@ interface ScanForbiddenDiffInput {
   readonly diffText: string;
   readonly changedFiles?: ReadonlyArray<string>;
   readonly allowedFiles?: ReadonlyArray<string>;
+  readonly exemptFiles?: ReadonlyArray<string>;
   readonly root?: string;
   readonly platform?: NodeJS.Platform;
   readonly acceptanceCriteria?: string;
@@ -624,19 +625,28 @@ export function isChangedFileInChecklistScope(
   return isNormalizedFileInChecklistScope(normalizedChanged, allowedNormalized, caseInsensitive);
 }
 
+function isAlwaysExemptScopePath(normalizedPath: string, caseInsensitive: boolean): boolean {
+  const cmp = caseInsensitive ? normalizedPath.toLowerCase() : normalizedPath;
+  return cmp === ".agents" || cmp.startsWith(".agents/");
+}
+
 export function findOutOfScopeChangedFiles(
   changedFiles: ReadonlyArray<string>,
   allowedFiles: ReadonlyArray<string>,
   root?: string,
   platform?: NodeJS.Platform,
+  exemptFiles?: ReadonlyArray<string>,
 ): ReadonlyArray<string> {
   const allowedNormalized = allowedFiles
     .map((entry) => normalizeScopePath(entry, root))
     .filter((entry) => entry.length > 0);
   if (allowedNormalized.length === 0) return [];
+  const exemptNormalized = (exemptFiles ?? [])
+    .map((entry) => normalizeScopePath(entry, root))
+    .filter((entry) => entry.length > 0);
   const caseInsensitive = shouldCompareCaseInsensitive(
     root,
-    [...allowedFiles, ...changedFiles],
+    [...allowedFiles, ...(exemptFiles ?? []), ...changedFiles],
     platform,
   );
   const normalizedChanged = new Map<string, string>();
@@ -650,7 +660,12 @@ export function findOutOfScopeChangedFiles(
   }
   const outOfScope: Array<string> = [];
   for (const filePath of [...normalizedChanged.values()].sort()) {
-    if (!isNormalizedFileInChecklistScope(filePath, allowedNormalized, caseInsensitive)) {
+    if (isAlwaysExemptScopePath(filePath, caseInsensitive)) continue;
+    if (
+      !isNormalizedFileInChecklistScope(filePath, allowedNormalized, caseInsensitive) &&
+      (exemptNormalized.length === 0 ||
+        !isNormalizedFileInChecklistScope(filePath, exemptNormalized, caseInsensitive))
+    ) {
       outOfScope.push(filePath);
     }
   }
@@ -784,6 +799,7 @@ export function scanForbiddenDiffPatterns(
       allowedNormalized,
       input.root,
       input.platform,
+      input.exemptFiles,
     )) {
       violations.push({
         file: filePath,

@@ -675,6 +675,11 @@ const makeLaptop = (
   kept?: Context.Context<Layer.Success<ReturnType<typeof layerLinkingEnvironment>>>,
   /** Runs as each follow attempt here starts, on its follower's fiber. */
   beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
+  options?: {
+    readonly onDelegate?: (
+      input: Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[1],
+    ) => Effect.Effect<void>;
+  },
 ) =>
   Effect.gen(function* () {
     const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
@@ -699,46 +704,59 @@ const makeLaptop = (
       Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
       Layer.provideMerge(Layer.merge(layerOrchestrator, ServerSettings.layerTest())),
     );
-    const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
-      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-      Layer.provideMerge(
-        RemoteDelegation.layer.pipe(
-          Layer.provide(
-            Layer.effect(
-              ThreadManagement.ThreadManagementService,
-              Effect.gen(function* () {
-                const threads = yield* ThreadManagement.ThreadManagementService;
-                return {
-                  ...threads,
-                  getThreadEventSequence: (threadId: ThreadId) =>
-                    beforeFollow.pipe(Effect.andThen(threads.getThreadEventSequence(threadId))),
-                };
-              }),
-            ),
-          ),
-          Layer.provideMerge(PeerForwarding.layer),
-          Layer.provide(
-            Layer.mock(ProjectService.ProjectService)({
-              // A cold enrichment cache: the project itself reports no identity yet.
-              getById: () =>
-                Effect.succeedSome({
-                  workspaceRoot: "/home/me/app",
-                  repositoryIdentity: null,
-                } as never),
-            }),
-          ),
-          Layer.provide(
-            Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
-              resolve: (cwd) =>
-                Effect.succeed(
-                  cwd === "/home/me/app"
-                    ? ({ canonicalKey: "github.com/acme/app" } as RepositoryIdentity)
-                    : null,
-                ),
-            }),
-          ),
+    const baseRemoteLayer = RemoteDelegation.layer.pipe(
+      Layer.provide(
+        Layer.effect(
+          ThreadManagement.ThreadManagementService,
+          Effect.gen(function* () {
+            const threads = yield* ThreadManagement.ThreadManagementService;
+            return {
+              ...threads,
+              getThreadEventSequence: (threadId: ThreadId) =>
+                beforeFollow.pipe(Effect.andThen(threads.getThreadEventSequence(threadId))),
+            };
+          }),
         ),
       ),
+      Layer.provideMerge(PeerForwarding.layer),
+      Layer.provide(
+        Layer.mock(ProjectService.ProjectService)({
+          // A cold enrichment cache: the project itself reports no identity yet.
+          getById: () =>
+            Effect.succeedSome({
+              workspaceRoot: "/home/me/app",
+              repositoryIdentity: null,
+            } as never),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
+          resolve: (cwd) =>
+            Effect.succeed(
+              cwd === "/home/me/app"
+                ? ({ canonicalKey: "github.com/acme/app" } as RepositoryIdentity)
+                : null,
+            ),
+        }),
+      ),
+    );
+    const remoteLayer =
+      options?.onDelegate === undefined
+        ? baseRemoteLayer
+        : Layer.effect(
+            RemoteDelegation.RemoteDelegation,
+            Effect.gen(function* () {
+              const service = yield* RemoteDelegation.RemoteDelegation;
+              return {
+                ...service,
+                delegate: (scope, input) =>
+                  options.onDelegate!(input).pipe(Effect.andThen(service.delegate(scope, input))),
+              };
+            }),
+          ).pipe(Layer.provideMerge(baseRemoteLayer));
+    const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provideMerge(remoteLayer),
       Layer.provide(Layer.succeedContext(linking)),
       Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
       Layer.provide(NodeCrypto.layer),
@@ -2802,4 +2820,159 @@ it.effect("a local task runs in this thread's project", () =>
       expect(JSON.stringify(result.content)).toContain("invalid_request");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("forwards remote tier and default role tokenBudget to RemoteDelegation", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const target = {
+        environmentId: box.environmentId,
+        providerInstanceId: instanceId,
+        model: "gpt-5.4",
+      };
+      const defaultForwarded = yield* Ref.make<
+        Array<Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[1]>
+      >([]);
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const db = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(db, offers, undefined, Effect.void, {
+        onDelegate: (input) => Ref.update(defaultForwarded, (items) => [...items, input]),
+      });
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+
+      const defaultCases = [
+        {
+          role: "implementation",
+          tier: "routine",
+          expectedBudget: { soft: 100_000, hard: 160_000 },
+        },
+        {
+          role: "implementation",
+          tier: "complex",
+          expectedBudget: { soft: 180_000, hard: 280_000 },
+        },
+        {
+          role: "review",
+          tier: "routine",
+          expectedBudget: { soft: 64_000, hard: 120_000 },
+        },
+        {
+          role: "review",
+          tier: "complex",
+          expectedBudget: { soft: 120_000, hard: 200_000 },
+        },
+        {
+          role: "planner",
+          tier: "routine",
+          expectedBudget: { soft: 64_000, hard: 120_000 },
+        },
+        {
+          role: "general",
+          tier: "routine",
+          expectedBudget: undefined,
+        },
+      ] as const;
+
+      for (const [index, entry] of defaultCases.entries()) {
+        const res = yield* a.call("delegate_task", {
+          role: entry.role,
+          tier: entry.tier,
+          task: `Remote default budget ${index}`,
+          target,
+          mode: "async",
+          clientRequestId: `remote-default-budget-${index}`,
+        });
+        expect(res.isError, JSON.stringify(res.content)).toBe(false);
+      }
+
+      const seenDefaults = yield* Ref.get(defaultForwarded);
+      expect(seenDefaults).toHaveLength(defaultCases.length);
+      for (const [index, entry] of defaultCases.entries()) {
+        expect(seenDefaults[index]?.tier).toBe(entry.tier);
+        expect(seenDefaults[index]?.tokenBudget).toEqual(entry.expectedBudget);
+      }
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "forwards remote tokenBudget priority chain (explicit > settings > Usage Saver) to RemoteDelegation",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const target = {
+          environmentId: box.environmentId,
+          providerInstanceId: instanceId,
+          model: "gpt-5.4",
+        };
+        const prioForwarded = yield* Ref.make<
+          Array<Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[1]>
+        >([]);
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const db = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(db, offers, undefined, Effect.void, {
+          onDelegate: (input) => Ref.update(prioForwarded, (items) => [...items, input]),
+        });
+        yield* a.settings.updateSettings({
+          subagentTokenBudgets: {
+            coder: { soft: 20_000, hard: 40_000 },
+          },
+          usageSaver: {
+            mode: "efficiency-first",
+            preserveVerificationQuality: false,
+          },
+        });
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        const prioCalls = [
+          {
+            args: { role: "implementation", tier: "routine", tokenBudget: {} },
+            expectedBudget: {},
+          },
+          {
+            args: {
+              role: "implementation",
+              tier: "routine",
+              tokenBudget: { soft: 3_000, hard: 7_000 },
+            },
+            expectedBudget: { soft: 3_000, hard: 7_000 },
+          },
+          {
+            args: { role: "implementation", tier: "routine" },
+            expectedBudget: { soft: 20_000, hard: 40_000 },
+          },
+          {
+            args: { role: "review", tier: "complex" },
+            expectedBudget: { soft: 24_000, hard: 40_000 },
+          },
+        ] as const;
+
+        for (const [index, entry] of prioCalls.entries()) {
+          const res = yield* a.call("delegate_task", {
+            ...entry.args,
+            task: `Remote priority budget ${index}`,
+            target,
+            mode: "async",
+            clientRequestId: `remote-prio-budget-${index}`,
+          });
+          expect(res.isError, JSON.stringify(res.content)).toBe(false);
+        }
+
+        const seenPrio = yield* Ref.get(prioForwarded);
+        expect(seenPrio).toHaveLength(prioCalls.length);
+        for (const [index, entry] of prioCalls.entries()) {
+          expect(seenPrio[index]?.tokenBudget).toEqual(entry.expectedBudget);
+        }
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

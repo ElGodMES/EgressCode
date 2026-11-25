@@ -7,6 +7,7 @@ import {
   CommandId,
   ContextHandoffId,
   ContextTransferId,
+  EnvironmentId,
   GitCommandError,
   MessageId,
   NodeId,
@@ -20,6 +21,7 @@ import {
   RunId,
   ScheduledTaskId,
   ThreadId,
+  TrimmedNonEmptyString,
   TurnItemId,
   ProjectId,
   type OrchestrationV2ThreadProjection,
@@ -44,6 +46,7 @@ import {
   formatHostEnvironmentXml,
   HostEnvironmentProbe,
 } from "../environment/HostEnvironmentProbe.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -51,6 +54,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
@@ -64,6 +68,7 @@ import {
   mutateTeamScratchpad,
   readTeamChecklist,
   readTeamScratchpadNotes,
+  recordTeamCompletionReceipt,
   recordTeamDelegatedTaskContext,
   teamScratchpadScope,
 } from "../teamScratchpadStore.ts";
@@ -498,7 +503,9 @@ function makeLocalCommandHarness(input: {
   readonly nativeGoals?: boolean;
   readonly canForkWhileSourceRunning?: boolean;
   readonly exposesNativeTurnId?: boolean;
+  readonly driver?: ProviderDriverKind;
   readonly goalDriver?: "opencode" | "antigravity";
+  readonly environmentId?: EnvironmentId;
   readonly worktreePath?: string;
   readonly worktreesDir?: string;
   readonly workspaceRoot?: string;
@@ -597,9 +604,11 @@ function makeLocalCommandHarness(input: {
   };
   const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
     id: providerThreadId,
-    driver: ProviderDriverKind.make(
-      input.nativeGoals === undefined ? "codex" : (input.goalDriver ?? "opencode"),
-    ),
+    driver:
+      input.driver ??
+      ProviderDriverKind.make(
+        input.nativeGoals === undefined ? "codex" : (input.goalDriver ?? "opencode"),
+      ),
     providerInstanceId: newInstanceId,
     providerSessionId: input.missingProviderSession === true ? null : providerSessionId,
     appThreadId: threadId,
@@ -1408,6 +1417,9 @@ function makeLocalCommandHarness(input: {
       Effect.succeed({
         cwd: thread.worktreePath ?? "/tmp/native-account-command",
         runtimeMode: thread.runtimeMode,
+        ...(thread.interactionMode === undefined
+          ? {}
+          : { interactionMode: thread.interactionMode }),
       } as never),
   );
   const createWorktree = vi.fn<GitWorkflow.GitWorkflowService["Service"]["createWorktree"]>(() =>
@@ -1509,6 +1521,11 @@ function makeLocalCommandHarness(input: {
           : Layer.succeed(HostEnvironmentProbe, {
               getSnapshot: () => Effect.die("getSnapshot is unused"),
               getFormattedXml: () => Effect.succeed(input.hostEnvironmentXml!),
+            }),
+        input.environmentId === undefined
+          ? Layer.empty
+          : Layer.succeed(ServerEnvironmentIdentity, {
+              getEnvironmentId: Effect.succeed(input.environmentId),
             }),
         input.telemetryMonitor === undefined
           ? Layer.empty
@@ -5755,4 +5772,470 @@ effectIt.effect(
         ),
       ).toContain("- apps/server/src/keep.ts: L1-L30");
     }),
+);
+
+effectIt.effect(
+  "formats a self-contained delegated completion banner for provider-facing text while preserving stored messages",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-banner-wake-" });
+      const parentThreadId = ThreadId.make("thread-native-account-command");
+      const localTaskId = NodeId.make("task-banner-local");
+      const remoteTaskId = NodeId.make("task-banner-remote");
+      const localChildThreadId = ThreadId.make("thread-banner-child");
+      const remoteChildThreadId = ThreadId.make("thread-remote-2");
+      const localEnvId = EnvironmentId.make("env-banner-1");
+      const remoteEnvId = EnvironmentId.make("env-remote-2");
+      const scope = yield* teamScratchpadScope(parentThreadId).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir: root,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+      const checklist = yield* mutateTeamChecklist(scope, {
+        action: "add_item",
+        text: "Wire delegated completion banner",
+        status: "in_progress",
+      });
+      const checklistItemId = checklist.items[0]!.id;
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: localTaskId,
+        childThreadId: localChildThreadId,
+        checklistItemId,
+        ownerRole: "coder",
+        baseSha: null,
+      });
+      yield* recordTeamCompletionReceipt(scope, {
+        id: TrimmedNonEmptyString.make(`rcpt_${localTaskId}`),
+        taskId: localTaskId,
+        childThreadId: localChildThreadId,
+        checklistItemId,
+        ownerRole: "coder",
+        baseSha: null,
+        headSha: null,
+        root: TrimmedNonEmptyString.make(root),
+        files: [TrimmedNonEmptyString.make("src/route.ts")],
+        additions: 10,
+        deletions: 2,
+        status: "passed",
+        checks: [],
+        completedAt: "2026-11-25T12:00:00.000Z",
+      });
+      yield* recordTeamCompletionReceipt(scope, {
+        id: TrimmedNonEmptyString.make(`rcpt_${remoteTaskId}`),
+        taskId: remoteTaskId,
+        childThreadId: null,
+        checklistItemId: "item-receipt-fallback",
+        ownerRole: "inspector",
+        baseSha: null,
+        headSha: null,
+        root: TrimmedNonEmptyString.make(root),
+        files: [],
+        additions: 0,
+        deletions: 0,
+        status: "partial",
+        checks: [],
+        completedAt: "2026-11-25T12:01:00.000Z",
+      });
+      const storedWakeText =
+        "Delegated task task-banner-local (Implement route) in child thread thread-banner-child [completed]:\nImplemented the route.\nAll checks green.";
+      const harness = makeLocalCommandHarness({
+        text: storedWakeText,
+        createdBy: "agent",
+        fileSystem,
+        workspaceRoot: root,
+        stateDir: root,
+        environmentId: localEnvId,
+        teamTasks: [
+          {
+            id: localTaskId,
+            threadId: parentThreadId,
+            childThreadId: localChildThreadId,
+            origin: "app_owned",
+            title: "Implement route",
+            status: "completed",
+            result: "Implemented the route.\nAll checks green.",
+          } as OrchestrationV2ThreadProjection["subagents"][number],
+          {
+            id: remoteTaskId,
+            threadId: parentThreadId,
+            childThreadId: null,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteChildThreadId,
+              label: "Remote box",
+              title: "Remote audit",
+            },
+            origin: "app_owned",
+            title: "Remote audit",
+            status: "completed",
+            result: "Remote check complete.",
+          } as OrchestrationV2ThreadProjection["subagents"][number],
+        ],
+      });
+      const initial = harness.projection();
+      harness.setProjection({
+        ...initial,
+        messages: initial.messages.map((message) => ({
+          ...message,
+          creationSource: "server",
+          delegatedCompletion: {
+            generation: 1,
+            parentRunId: RunId.make("original-run"),
+            taskIds: [localTaskId, remoteTaskId],
+          },
+        })),
+      });
+
+      yield* harness.start;
+
+      expect(harness.startTurn).toHaveBeenCalledOnce();
+      const sentText = harness.startTurn.mock.calls[0]![0].message.text;
+      expect(sentText).toContain(
+        `Delegated task "Implement route" finished. taskId: ${localTaskId}; role: coder; checklistItemId: ${checklistItemId}; status: completed; receipt: passed.`,
+      );
+      expect(sentText).toContain(
+        `Thread: [Implement route](ec-thread://v2/${localEnvId}/${localChildThreadId})`,
+      );
+      expect(sentText).toContain("Summary:\nImplemented the route.\nAll checks green.");
+      expect(sentText).toContain(
+        `Delegated task "Remote audit" finished. taskId: ${remoteTaskId}; role: inspector; checklistItemId: item-receipt-fallback; status: completed; receipt: partial.`,
+      );
+      expect(sentText).toContain(
+        `Thread: [Remote audit](ec-thread://v2/${remoteEnvId}/${remoteChildThreadId})`,
+      );
+      expect(sentText).toContain("Summary:\nRemote check complete.");
+      expect(harness.projection().messages[0]?.text).toBe(storedWakeText);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "switches plan-mode root delegated completion wakes to default mode while keeping user turns and delegated children in plan mode",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-plan-wake-" });
+      const parentThreadId = ThreadId.make("thread-native-account-command");
+      const taskId = NodeId.make("task-plan-wake");
+      const childThreadId = ThreadId.make("thread-plan-child");
+
+      const rootWakeHarness = makeLocalCommandHarness({
+        text: "Delegated task finished.",
+        createdBy: "agent",
+        fileSystem,
+        workspaceRoot: root,
+        stateDir: root,
+        teamTasks: [
+          {
+            id: taskId,
+            threadId: parentThreadId,
+            childThreadId,
+            origin: "app_owned",
+            title: "Subtask",
+            status: "completed",
+            result: "Done.",
+          } as OrchestrationV2ThreadProjection["subagents"][number],
+        ],
+      });
+      const rootWakeInitial = rootWakeHarness.projection();
+      rootWakeHarness.setProjection({
+        ...rootWakeInitial,
+        thread: { ...rootWakeInitial.thread, interactionMode: "plan" },
+        messages: rootWakeInitial.messages.map((message) => ({
+          ...message,
+          creationSource: "server",
+          delegatedCompletion: {
+            generation: 1,
+            parentRunId: RunId.make("original-run"),
+            taskIds: [taskId],
+          },
+        })),
+      });
+      yield* rootWakeHarness.start;
+      expect(rootWakeHarness.startTurn.mock.calls[0]![0].runtimePolicy.interactionMode).toBe(
+        "default",
+      );
+      expect(rootWakeHarness.projection().thread.interactionMode).toBe("plan");
+
+      const rootUserHarness = makeLocalCommandHarness({
+        text: "Stay in plan mode for this user message.",
+        fileSystem,
+        workspaceRoot: root,
+        stateDir: root,
+      });
+      const rootUserInitial = rootUserHarness.projection();
+      rootUserHarness.setProjection({
+        ...rootUserInitial,
+        thread: { ...rootUserInitial.thread, interactionMode: "plan" },
+      });
+      yield* rootUserHarness.start;
+      expect(rootUserHarness.startTurn.mock.calls[0]![0].runtimePolicy.interactionMode).toBe(
+        "plan",
+      );
+
+      const delegatedChildHarness = makeLocalCommandHarness({
+        text: "Child delegated wake.",
+        createdBy: "agent",
+        fileSystem,
+        workspaceRoot: root,
+        stateDir: root,
+        teamTasks: [
+          {
+            id: taskId,
+            threadId: parentThreadId,
+            childThreadId,
+            origin: "app_owned",
+            title: "Nested subtask",
+            status: "completed",
+            result: "Nested done.",
+          } as OrchestrationV2ThreadProjection["subagents"][number],
+        ],
+      });
+      const delegatedChildInitial = delegatedChildHarness.projection();
+      delegatedChildHarness.setProjection({
+        ...delegatedChildInitial,
+        thread: {
+          ...delegatedChildInitial.thread,
+          interactionMode: "plan",
+          lineage: delegatedChildLineage,
+        },
+        messages: delegatedChildInitial.messages.map((message) => ({
+          ...message,
+          creationSource: "server",
+          delegatedCompletion: {
+            generation: 1,
+            parentRunId: RunId.make("original-run"),
+            taskIds: [taskId],
+          },
+        })),
+      });
+      yield* delegatedChildHarness.start;
+      expect(delegatedChildHarness.startTurn.mock.calls[0]![0].runtimePolicy.interactionMode).toBe(
+        "plan",
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "caps an Antigravity 20,000-char FAIL review banner at 10,240 bytes while keeping the FAIL verdict line",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-ag-banner-" });
+      const parentThreadId = ThreadId.make("thread-native-account-command");
+      const taskId = NodeId.make("task-review-fail");
+      const childThreadId = ThreadId.make("thread-review-child");
+      const scope = yield* teamScratchpadScope(parentThreadId).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir: root,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId,
+        childThreadId,
+        ownerRole: "reviewer",
+        baseSha: null,
+      });
+      const verdict = "FAIL: reactive wake mode missing in ProviderTurnStartService";
+      const longReview = `${verdict}\n${"x".repeat(20_000)}`;
+      const harness = makeLocalCommandHarness({
+        text: `Delegated task ${taskId} (Independent review) [completed]:\n${longReview}`,
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("antigravity"),
+        fileSystem,
+        workspaceRoot: root,
+        stateDir: root,
+        environmentId: EnvironmentId.make("env-ag-1"),
+        teamTasks: [
+          {
+            id: taskId,
+            threadId: parentThreadId,
+            childThreadId,
+            origin: "app_owned",
+            title: "Independent review",
+            status: "completed",
+            result: longReview,
+          } as OrchestrationV2ThreadProjection["subagents"][number],
+        ],
+      });
+      const initial = harness.projection();
+      harness.setProjection({
+        ...initial,
+        messages: initial.messages.map((message) => ({
+          ...message,
+          creationSource: "server",
+          delegatedCompletion: {
+            generation: 1,
+            parentRunId: RunId.make("original-run"),
+            taskIds: [taskId],
+          },
+        })),
+      });
+
+      yield* harness.start;
+
+      expect(harness.startTurn).toHaveBeenCalledOnce();
+      const sentText = harness.startTurn.mock.calls[0]![0].message.text;
+      expect(Buffer.byteLength(sentText, "utf8")).toBeLessThanOrEqual(10_240);
+      expect(sentText).toContain(verdict);
+      expect(sentText).toContain(`taskId: ${taskId}; role: reviewer;`);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "tolerates team-file read failures, logs a warning on unexpected banner errors, and preserves host_environment",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-banner-resilience-" });
+      const parentThreadId = ThreadId.make("thread-native-account-command");
+      const taskId = NodeId.make("task-resilient");
+      const childThreadId = ThreadId.make("thread-resilient-child");
+
+      const failingFs: FileSystem.FileSystem = {
+        ...fileSystem,
+        readFileString: (filePath, encoding) =>
+          filePath.includes("delegated-tasks.json") || filePath.includes("receipts.json")
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "readFileString",
+                  pathOrDescriptor: filePath,
+                  description: "Simulated team-file read failure",
+                }),
+              )
+            : fileSystem.readFileString(filePath, encoding),
+      };
+      const readFailureHarness = makeLocalCommandHarness({
+        text: "Stored fallback wake text.",
+        createdBy: "agent",
+        fileSystem: failingFs,
+        workspaceRoot: root,
+        stateDir: root,
+        teamTasks: [
+          {
+            id: taskId,
+            threadId: parentThreadId,
+            childThreadId,
+            origin: "app_owned",
+            title: "Resilient task",
+            status: "completed",
+            result: "Completed without team files.",
+          } as OrchestrationV2ThreadProjection["subagents"][number],
+        ],
+      });
+      const readFailureInitial = readFailureHarness.projection();
+      readFailureHarness.setProjection({
+        ...readFailureInitial,
+        messages: readFailureInitial.messages.map((message) => ({
+          ...message,
+          creationSource: "server",
+          delegatedCompletion: {
+            generation: 1,
+            parentRunId: RunId.make("original-run"),
+            taskIds: [taskId],
+          },
+        })),
+      });
+      yield* readFailureHarness.start;
+      const readFailureText = readFailureHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(readFailureText).toContain(
+        `Delegated task "Resilient task" finished. taskId: ${taskId}; role: unknown; status: completed; receipt: none.`,
+      );
+      expect(readFailureText).toContain(
+        `Thread: [Resilient task](ec-thread://v1/${childThreadId})`,
+      );
+      expect(readFailureText).not.toContain("checklistItemId:");
+
+      const explodingTask = {
+        id: taskId,
+        threadId: parentThreadId,
+        childThreadId,
+        origin: "app_owned",
+        status: "completed",
+        result: "Will trigger banner defect.",
+      } as OrchestrationV2ThreadProjection["subagents"][number];
+      Object.defineProperty(explodingTask, "title", {
+        enumerable: true,
+        get() {
+          throw new Error("Simulated banner build crash");
+        },
+      });
+      const warnings: Array<unknown> = [];
+      const warningLogger = Logger.make(({ logLevel, message }) => {
+        if (logLevel === "Warn") warnings.push(message);
+      });
+      const storedFallbackText = "Original wake text kept on banner failure.";
+      const fallbackHarness = makeLocalCommandHarness({
+        text: storedFallbackText,
+        createdBy: "agent",
+        fileSystem,
+        workspaceRoot: root,
+        stateDir: root,
+        teamTasks: [explodingTask],
+      });
+      const fallbackInitial = fallbackHarness.projection();
+      fallbackHarness.setProjection({
+        ...fallbackInitial,
+        messages: fallbackInitial.messages.map((message) => ({
+          ...message,
+          creationSource: "server",
+          delegatedCompletion: {
+            generation: 1,
+            parentRunId: RunId.make("original-run"),
+            taskIds: [taskId],
+          },
+        })),
+      });
+      yield* fallbackHarness.start.pipe(
+        Effect.provide(Logger.layer([warningLogger], { mergeWithExisting: false })),
+      );
+      expect(fallbackHarness.startTurn.mock.calls[0]![0].message.text).toBe(storedFallbackText);
+      expect(warnings.length).toBeGreaterThan(0);
+
+      const hostEnvHarness = makeLocalCommandHarness({
+        text: "Stored wake text for host env check.",
+        createdBy: "agent",
+        fileSystem,
+        workspaceRoot: root,
+        stateDir: root,
+        hostEnvironmentXml: hostEnvironmentXmlFixture,
+        environmentId: EnvironmentId.make("env-host-1"),
+        teamTasks: [
+          {
+            id: taskId,
+            threadId: parentThreadId,
+            childThreadId,
+            origin: "app_owned",
+            title: "Host env task",
+            status: "completed",
+            result: "Host env preserved.",
+          } as OrchestrationV2ThreadProjection["subagents"][number],
+        ],
+      });
+      const hostEnvInitial = hostEnvHarness.projection();
+      hostEnvHarness.setProjection({
+        ...hostEnvInitial,
+        messages: hostEnvInitial.messages.map((message) => ({
+          ...message,
+          creationSource: "server",
+          delegatedCompletion: {
+            generation: 1,
+            parentRunId: RunId.make("original-run"),
+            taskIds: [taskId],
+          },
+        })),
+      });
+      yield* hostEnvHarness.start;
+      const hostEnvSentText = hostEnvHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(hostEnvSentText).toContain(hostEnvironmentBlockFixture);
+      expect(hostEnvSentText).toContain(
+        `Delegated task "Host env task" finished. taskId: ${taskId};`,
+      );
+      expect(hostEnvSentText).toContain("Summary:\nHost env preserved.");
+      expect(hostEnvHarness.projection().messages[0]?.text).toBe(
+        "Stored wake text for host env check.",
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

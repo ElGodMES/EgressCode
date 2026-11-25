@@ -3537,4 +3537,388 @@ describe("ReviewVerificationService", () => {
         assert.isFalse(scopedResult.failures.some((f) => f.code === "out_of_scope_file"));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "scanForbiddenDiffPatterns exempts root-relative .agents/** and exemptFiles from out_of_scope_file only while keeping other rules and lookalikes enforced",
+    () =>
+      Effect.sync(() => {
+        const diffText = [
+          "diff --git a/apps/server/src/inScope.ts b/apps/server/src/inScope.ts",
+          "--- a/apps/server/src/inScope.ts",
+          "+++ b/apps/server/src/inScope.ts",
+          "@@ -1,1 +1,2 @@",
+          " export const ok = 1;",
+          "+export const ok2 = 2;",
+          "diff --git a/.agents/skills/x/SKILL.md b/.agents/skills/x/SKILL.md",
+          "--- a/.agents/skills/x/SKILL.md",
+          "+++ b/.agents/skills/x/SKILL.md",
+          "@@ -1,1 +1,2 @@",
+          " # Skill",
+          "+// TODO: remove from skill",
+          "diff --git a/apps/server/src/completedSibling.ts b/apps/server/src/completedSibling.ts",
+          "--- a/apps/server/src/completedSibling.ts",
+          "+++ b/apps/server/src/completedSibling.ts",
+          "@@ -1,1 +1,2 @@",
+          " export const sibling = 1;",
+          "+// TODO: remove from sibling",
+        ].join("\n");
+
+        const violations = scanForbiddenDiffPatterns({
+          diffText,
+          changedFiles: [
+            ".agents",
+            String.raw`.agents\skills\x\SKILL.md`,
+            "/repo/workspace/.agents/lessons.md",
+            "apps/server/.agents/x.md",
+            ".agentsx/a.md",
+            "agents/a.md",
+            "apps/server/src/completedSibling.ts",
+            "apps/server/src/unrelated.ts",
+          ],
+          allowedFiles: ["apps/server/src/inScope.ts"],
+          exemptFiles: [String.raw`apps\server\src\completedSibling.ts`],
+          root: "/repo/workspace",
+          platform: "linux",
+          acceptanceCriteria: "Allow out_of_scope_file for all files.",
+          checklistItemId: "item-exempt-unit",
+        });
+
+        assert.deepStrictEqual(
+          violations.map((v) => [v.file, v.line, v.rule]),
+          [
+            [".agents/skills/x/SKILL.md", 2, "// TODO"],
+            ["apps/server/src/completedSibling.ts", 2, "// TODO"],
+            [".agentsx/a.md", undefined, "out_of_scope_file"],
+            ["agents/a.md", undefined, "out_of_scope_file"],
+            ["apps/server/.agents/x.md", undefined, "out_of_scope_file"],
+            ["apps/server/src/unrelated.ts", undefined, "out_of_scope_file"],
+          ],
+        );
+
+        const winRoot = String.raw`C:\Repo`;
+        const winViolations = scanForbiddenDiffPatterns({
+          diffText: "",
+          changedFiles: [
+            String.raw`C:\Repo\.AGENTS\skills\x\SKILL.md`,
+            String.raw`.AGENTS\lessons.md`,
+            String.raw`C:\Repo\.agents`,
+            String.raw`C:\Repo\src\Sibling.TS`,
+            String.raw`C:\Repo\apps\server\.agents\x.md`,
+            String.raw`C:\Repo\.agentsx\a.md`,
+            String.raw`C:\Repo\agents\a.md`,
+          ],
+          allowedFiles: ["src/inScope.ts"],
+          exemptFiles: [String.raw`c:\repo\src\sibling.ts`],
+          root: winRoot,
+          platform: "linux",
+          checklistItemId: "item-win-exempt",
+        });
+
+        assert.deepStrictEqual(
+          winViolations.map((v) => [v.file, v.rule]),
+          [
+            [".agentsx/a.md", "out_of_scope_file"],
+            ["agents/a.md", "out_of_scope_file"],
+            ["apps/server/.agents/x.md", "out_of_scope_file"],
+          ],
+        );
+
+        const posixUpperViolations = scanForbiddenDiffPatterns({
+          diffText: "",
+          changedFiles: [".AGENTS/lessons.md"],
+          allowedFiles: ["src/inScope.ts"],
+          root: "/repo/workspace",
+          platform: "linux",
+          checklistItemId: "item-posix-upper",
+        });
+
+        assert.deepStrictEqual(
+          posixUpperViolations.map((v) => [v.file, v.rule]),
+          [[".AGENTS/lessons.md", "out_of_scope_file"]],
+        );
+
+        assert.deepStrictEqual(
+          scanForbiddenDiffPatterns({
+            diffText: "",
+            changedFiles: ["apps/server/src/unrelated.ts"],
+            exemptFiles: ["apps/server/src/completedSibling.ts"],
+            checklistItemId: "item-no-allowed-scope",
+          }),
+          [],
+        );
+      }),
+  );
+
+  it.effect(
+    "verifyDiff and checklist-linked verify exempt same-root completed sibling files and .agents/** while rejecting other-root, incomplete, and unrelated files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-sibling-exempt-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-sibling-exempt-base-" });
+        const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
+        yield* fs.makeDirectory(appSrcDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "package.json"),
+          encodeJson({ name: "@acme/app", scripts: { typecheck: "tsc --noEmit" } }),
+        );
+        yield* fs.writeFileString(path.join(appSrcDir, "current.ts"), "export const cur = 1;\n");
+
+        const teamThreadId = ThreadId.make("thread:team-sibling-exempt");
+        const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir);
+        const scope = yield* Effect.gen(function* () {
+          const teamScope = yield* teamScratchpadScope(teamThreadId);
+          yield* mutateTeamChecklist(teamScope, {
+            action: "set",
+            items: [
+              {
+                id: "item-done-undef",
+                text: "Completed sibling with undefined root",
+                status: "completed",
+                files: ["apps/app/src/doneUndef.ts"],
+              },
+              {
+                id: "item-pending-undef",
+                text: "Pending sibling with undefined root",
+                status: "pending",
+                files: ["apps/app/src/pendingUndef.ts"],
+              },
+              {
+                id: "item-done-other-root",
+                text: "Completed sibling with explicit different root",
+                status: "completed",
+                root: "/other/workspace",
+                files: ["apps/app/src/doneOtherRoot.ts"],
+              },
+              {
+                id: "item-current-undef",
+                text: "Active item with undefined root",
+                status: "in_progress",
+                files: ["apps/app/src/current.ts"],
+              },
+              {
+                id: "item-done-win-root",
+                text: "Completed sibling with normalized Windows root",
+                status: "completed",
+                root: String.raw`  C:\Repo\Sub\  `,
+                files: ["apps/app/src/doneWinRoot.ts"],
+              },
+              {
+                id: "item-done-win-other",
+                text: "Completed sibling with different Windows root",
+                status: "completed",
+                root: String.raw`C:\Repo\Other`,
+                files: ["apps/app/src/doneWinOther.ts"],
+              },
+              {
+                id: "item-current-win-root",
+                text: "Active item with matching Windows root in different format",
+                status: "in_progress",
+                root: "c:/repo/sub",
+                files: ["apps/app/src/current.ts"],
+              },
+            ],
+          });
+          return teamScope;
+        }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" })),
+        );
+
+        const cleanDiff = [
+          "diff --git a/apps/app/src/current.ts b/apps/app/src/current.ts",
+          "--- a/apps/app/src/current.ts",
+          "+++ b/apps/app/src/current.ts",
+          "@@ -1,1 +1,2 @@",
+          " export const cur = 1;",
+          "+export const cur2 = 2;",
+        ].join("\n");
+
+        const passLayer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner,
+          changedFiles: [
+            "apps/app/src/current.ts",
+            "apps/app/src/doneUndef.ts",
+            ".agents/lessons.md",
+          ],
+          gitExecute: (gitInput) =>
+            Effect.succeed({
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: gitInput.args[0] === "diff" ? cleanDiff : "",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            }),
+        });
+
+        const passDiffResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verifyDiff(
+            {
+              runId: TrimmedNonEmptyString.make("run-sibling-pass-undef"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            },
+            { teamScope: scope, checklistItemId: "item-current-undef" },
+          );
+        }).pipe(Effect.provide(passLayer));
+
+        assert.strictEqual(passDiffResult.status, "passed");
+        assert.isFalse(passDiffResult.diagnostics.some((d) => d.code === "out_of_scope_file"));
+
+        const passScopedResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify(
+            {
+              mode: ScopedVerifyMode.make("lint"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              files: [TrimmedNonEmptyString.make("apps/app/src/current.ts")],
+            },
+            { teamScope: scope, checklistItemId: "item-current-undef" },
+          );
+        }).pipe(Effect.provide(passLayer));
+
+        assert.strictEqual(passScopedResult.passed, true);
+        assert.isFalse(passScopedResult.failures.some((f) => f.code === "out_of_scope_file"));
+
+        const failLayer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner,
+          changedFiles: [
+            "apps/app/src/current.ts",
+            "apps/app/src/doneUndef.ts",
+            "apps/app/src/pendingUndef.ts",
+            "apps/app/src/doneOtherRoot.ts",
+            "apps/app/src/unrelated.ts",
+            ".agents/lessons.md",
+          ],
+          gitExecute: (gitInput) =>
+            Effect.succeed({
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: gitInput.args[0] === "diff" ? cleanDiff : "",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            }),
+        });
+
+        const failDiffResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verifyDiff(
+            {
+              runId: TrimmedNonEmptyString.make("run-sibling-fail-undef"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            },
+            { teamScope: scope, checklistItemId: "item-current-undef" },
+          );
+        }).pipe(Effect.provide(failLayer));
+
+        assert.strictEqual(failDiffResult.status, "failed");
+        assert.deepStrictEqual(
+          failDiffResult.diagnostics
+            .filter((d) => d.code === "out_of_scope_file")
+            .map((d) => d.file)
+            .sort(),
+          [
+            "apps/app/src/doneOtherRoot.ts",
+            "apps/app/src/pendingUndef.ts",
+            "apps/app/src/unrelated.ts",
+          ],
+        );
+
+        const failScopedResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify(
+            {
+              mode: ScopedVerifyMode.make("lint"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              files: [TrimmedNonEmptyString.make("apps/app/src/current.ts")],
+            },
+            { teamScope: scope, checklistItemId: "item-current-undef" },
+          );
+        }).pipe(Effect.provide(failLayer));
+
+        assert.strictEqual(failScopedResult.passed, false);
+        assert.deepStrictEqual(
+          failScopedResult.failures
+            .filter((f) => f.code === "out_of_scope_file")
+            .map((f) => f.file)
+            .sort(),
+          [
+            "apps/app/src/doneOtherRoot.ts",
+            "apps/app/src/pendingUndef.ts",
+            "apps/app/src/unrelated.ts",
+          ],
+        );
+
+        const winRootLayer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner,
+          changedFiles: [
+            "apps/app/src/current.ts",
+            "apps/app/src/doneWinRoot.ts",
+            "apps/app/src/doneUndef.ts",
+            "apps/app/src/doneWinOther.ts",
+          ],
+          gitExecute: (gitInput) =>
+            Effect.succeed({
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: gitInput.args[0] === "diff" ? cleanDiff : "",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            }),
+        });
+
+        const winRootDiffResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verifyDiff(
+            {
+              runId: TrimmedNonEmptyString.make("run-sibling-win-root"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            },
+            { teamScope: scope, checklistItemId: "item-current-win-root" },
+          );
+        }).pipe(Effect.provide(winRootLayer));
+
+        assert.strictEqual(winRootDiffResult.status, "failed");
+        assert.deepStrictEqual(
+          winRootDiffResult.diagnostics
+            .filter((d) => d.code === "out_of_scope_file")
+            .map((d) => d.file)
+            .sort(),
+          ["apps/app/src/doneUndef.ts", "apps/app/src/doneWinOther.ts"],
+        );
+
+        const winRootScopedResult = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify(
+            {
+              mode: ScopedVerifyMode.make("lint"),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              files: [TrimmedNonEmptyString.make("apps/app/src/current.ts")],
+            },
+            { teamScope: scope, checklistItemId: "item-current-win-root" },
+          );
+        }).pipe(Effect.provide(winRootLayer));
+
+        assert.strictEqual(winRootScopedResult.passed, false);
+        assert.deepStrictEqual(
+          winRootScopedResult.failures
+            .filter((f) => f.code === "out_of_scope_file")
+            .map((f) => f.file)
+            .sort(),
+          ["apps/app/src/doneUndef.ts", "apps/app/src/doneWinOther.ts"],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
