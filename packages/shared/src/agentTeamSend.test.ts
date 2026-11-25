@@ -1,4 +1,5 @@
 import {
+  ALL_BUILT_IN_AGENT_ROLES,
   DEFAULT_AGENT_ROLES,
   type ModelSelection,
   ProviderInstanceId,
@@ -151,12 +152,32 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(executionLoop).toContain('Use the returned `summary` after `mode: "wait"`');
     expect(executionLoop).toContain('For `mode: "async"` wakeups, call `task_status` only');
     expect(executionLoop?.match(/task_status/g)).toHaveLength(1);
+    expect(leadPrompt).not.toContain("\u2014");
     expect(leadPrompt).toContain("Omit the id when Planner creates a multi-item checklist.");
-    expect(leadPrompt).toContain("read-only planning in ec_checklist and ec_scratchpad");
-    expect(leadPrompt).toContain("scoped implementation, targeted tests, and verification");
-    expect(leadPrompt).toContain("UI/UX layout, state, and visual acceptance specs");
-    expect(leadPrompt).toContain("independent diff and test verification (read-only)");
-    expect(leadPrompt).toContain("fast read-only bounded ec_ws_* workspace probes");
+    for (const routingRule of [
+      "fast path (<=2 files",
+      "skip Planner",
+      'isolation: "shared"',
+      'isolation: "worktree"',
+      "land verified worktree Coder diffs into parent checkout",
+      "auto-injected summaries",
+      "never duplicate or leak Coder prose to Reviewer",
+      "zero-chat/zero-scratchpad Reviewer",
+      "handoffTaskIds: [coderTaskId]",
+      "Orchestrator marks ec_checklist completed with verificationEvidence only after Reviewer PASS.",
+      "ALL checklist items are completed and verified by Reviewer",
+    ]) {
+      expect(leadPrompt).toContain(routingRule);
+    }
+    for (const capability of [
+      'role "planner"; read-only planning in ec_checklist and ec_scratchpad',
+      'role "implementation"; scoped implementation, targeted tests, and verification',
+      'role "design"; UI/UX layout, state, and visual acceptance specs',
+      'role "review"; independent diff and test verification (read-only)',
+      'role "inspector"; fast read-only bounded ec_ws_* workspace probes (<=3 active/thread)',
+    ]) {
+      expect(leadPrompt).toContain(capability);
+    }
     expect(leadPrompt).not.toContain("Brief:");
     expect(leadPrompt).toContain(
       'Planner (Claude): providerInstanceId "claude", model "claude-opus-4-6", options [{"id":"effort","value":"medium"}].',
@@ -250,6 +271,60 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(result?.leadPrompt).toContain("Custom lead brief\n\nYou are leading an agent team.");
     expect(result?.leadPrompt).toContain("Brief: Custom coder brief");
     expect(hasAgentTeamLeadPreamble(result?.leadPrompt ?? "")).toBe(true);
+  });
+
+  it("emits exact delegate_task role capability lines for specialist roles and preserves custom prompts", () => {
+    const orchestrator: ModelSelection = { instanceId: claudeId, model: "claude-opus-4-6" };
+    const claudeSpecialist: ModelSelection = { instanceId: claudeId, model: "claude-sonnet-4-6" };
+    const codexSpecialist: ModelSelection = { instanceId: codexId, model: "gpt-5.4" };
+    const roleAssignments = {
+      orchestrator,
+      architect: claudeSpecialist,
+      researcher: claudeSpecialist,
+      implementer: codexSpecialist,
+      debugger: codexSpecialist,
+      "security-reviewer": claudeSpecialist,
+      "test-engineer": codexSpecialist,
+      "performance-specialist": codexSpecialist,
+      "integration-specialist": codexSpecialist,
+    };
+
+    const result = buildAgentTeamLeadPrompt({
+      selections: resolveTeamSelectionsFromRoleAssignments(roleAssignments),
+      roleAssignments,
+      roles: ALL_BUILT_IN_AGENT_ROLES,
+      isFollowUp: false,
+      providerFor,
+    });
+
+    const leadPrompt = result!.leadPrompt;
+    expect(leadPrompt).not.toContain("\u2014");
+    expect(leadPrompt).not.toContain("Brief:");
+    for (const capability of [
+      'role "planner"; read-only system boundaries, contracts, and workstream splits',
+      'role "research"; read-only codebase evidence and symbol verification',
+      'role "implementation"; scoped edits and targeted ec_verify',
+      'role "implementation"; deterministic reproduction, failing test first, minimal fix',
+      'role "review"; independent zero-context security and boundary audit',
+      'role "test"; deterministic behavior tests and verification',
+      'role "implementation"; measured hot-path optimization and ec_verify',
+      'role "implementation"; cross-surface wiring and parity verification',
+    ]) {
+      expect(leadPrompt).toContain(capability);
+    }
+
+    const customOverride = buildAgentTeamLeadPrompt({
+      selections: [orchestrator, claudeSpecialist],
+      roleAssignments: { orchestrator, architect: claudeSpecialist },
+      roles: ALL_BUILT_IN_AGENT_ROLES.map((role) =>
+        role.id === "architect" ? { ...role, prompt: "Custom architect brief" } : role,
+      ),
+      isFollowUp: false,
+      providerFor,
+    });
+
+    expect(customOverride?.leadPrompt).toContain("Brief: Custom architect brief");
+    expect(customOverride?.leadPrompt).not.toContain('role "planner"; read-only system boundaries');
   });
 
   it("preserves updated orchestratorSelection and concise follow-up instructions on existing team threads", () => {

@@ -8,6 +8,7 @@ import {
   EC_CODE_ORCHESTRATION_SECTIONS,
   EC_CODE_ORCHESTRATION_SECTIONS_RESOLVED_ROSTER,
   ecAcpPromptWithInstructions,
+  ecCodeOrchestrationSections,
   ecOrchestrationPrompt,
   ecOrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
@@ -245,5 +246,121 @@ describe("EC orchestration instructions", () => {
       }),
       "Again.",
     );
+  });
+
+  it("applies resolved team-lead upgrades across non-subagent surfaces within budget", () => {
+    const adaptiveTeamSections = ecCodeOrchestrationSections(true, undefined, {
+      resolvedExecutionMode: "team",
+      activatedCapabilities: ["team", "checklist", "scratchpad"],
+    });
+    const surfaces = [
+      EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER,
+      EC_CODE_ORCHESTRATION_SECTIONS_RESOLVED_ROSTER.join("\n\n"),
+      ecOrchestrationSystemPrompt(true, false, true)!,
+      ecAcpPromptWithInstructions({
+        prompt: "Lead the team.",
+        state: {
+          interactionMode: "default",
+          hasEcMcp: true,
+          hasDeviceTools: false,
+          rosterResolved: true,
+        },
+      }),
+      adaptiveTeamSections.join("\n\n"),
+    ];
+
+    for (const text of surfaces) {
+      assert.notInclude(text, "Ordinary coding tasks need no EC tools.");
+      assert.notInclude(text, "(one active per thread");
+      assert.notInclude(text, "at most one item `in_progress` at a time");
+      assert.include(text, "Team delegation: dispatch roster teammates via `delegate_task`");
+      assert.include(text, "Teammates are pre-resolved");
+      assert.include(text, "at most one `in_progress` item per assignee");
+      assert.include(text, "timeoutMs <= 150000");
+      assert.include(text, "up to 3 active per thread");
+      assert.include(
+        text,
+        'land verified parallel `isolation:"worktree"` diffs cleanly into the parent checkout before dependent waves and final verification',
+      );
+    }
+
+    for (const section of [
+      ...EC_CODE_ORCHESTRATION_SECTIONS_RESOLVED_ROSTER,
+      ...adaptiveTeamSections,
+    ]) {
+      assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000);
+      assert.notMatch(section, /\u2014/);
+    }
+  });
+
+  it("keeps subagent surfaces untouched when rosterResolved is true", () => {
+    for (const delegatedRole of [
+      "coder",
+      "implementation",
+      "planner",
+      "inspector",
+      "reviewer",
+      "review",
+      "research",
+      "test",
+    ] as const) {
+      const surfaces = [
+        ecAcpPromptWithInstructions({
+          prompt: "Implement the scoped change.",
+          state: {
+            interactionMode: "default",
+            hasEcMcp: true,
+            hasDeviceTools: true,
+            rosterResolved: true,
+            delegatedRole,
+          },
+        }),
+        ecCodeOrchestrationSections(true, delegatedRole, {
+          resolvedExecutionMode: "team",
+          activatedCapabilities: ["team", "checklist", "scratchpad"],
+        }).join("\n\n"),
+      ];
+
+      for (const text of surfaces) {
+        assert.notInclude(text, "Orchestrator leading an agent team");
+        assert.notInclude(text, "Team delegation:");
+        assert.notInclude(text, "at most one `in_progress` item per assignee");
+        assert.notInclude(text, "up to 3 active per thread");
+        assert.include(text, "Ordinary coding tasks need no EC tools.");
+        assert.include(text, "(one active per thread");
+        assert.include(text, "at most one item `in_progress` at a time");
+      }
+    }
+
+    const designAcp = ecAcpPromptWithInstructions({
+      prompt: "Inspect the UI.",
+      state: {
+        interactionMode: "default",
+        hasEcMcp: true,
+        hasDeviceTools: true,
+        rosterResolved: true,
+        delegatedRole: "design",
+      },
+    });
+    const designAdaptive = ecCodeOrchestrationSections(true, "design", {
+      resolvedExecutionMode: "team",
+      activatedCapabilities: ["team", "checklist", "scratchpad"],
+    }).join("\n\n");
+    assert.include(designAcp, "## Egress Code browser");
+    assert.include(designAcp, "## Egress Code devices");
+    for (const text of [designAcp, designAdaptive]) {
+      assert.notInclude(text, "Orchestrator leading an agent team");
+      assert.notInclude(text, "Team delegation:");
+      assert.notInclude(text, "at most one `in_progress` item per assignee");
+      assert.notInclude(text, "up to 3 active per thread");
+      assert.include(text, "Ordinary coding tasks need no EC tools.");
+      assert.include(text, "(one active per thread");
+    }
+
+    const testAdaptive = ecCodeOrchestrationSections(true, "test", {
+      resolvedExecutionMode: "team",
+      activatedCapabilities: ["team", "checklist", "scratchpad"],
+    }).join("\n\n");
+    assert.include(testAdaptive, "Independent reviewer mandate:");
   });
 });

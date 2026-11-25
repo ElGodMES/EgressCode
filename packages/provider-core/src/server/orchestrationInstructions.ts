@@ -16,6 +16,21 @@ const EC_CODE_ORCHESTRATION_DISCOVERY_BULLET = `- Call \`orchestrator_capabiliti
 
 const EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET = `- Teammates are pre-resolved: pass each one's \`providerInstanceId\` and \`model\` directly to \`delegate_task\` without calling \`orchestrator_capabilities\` (and do not call \`task_status\` after \`mode: "wait"\`). Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.`;
 
+const EC_CODE_SUBAGENTS_BULLET =
+  "- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:\"worktree\"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.";
+
+const EC_CODE_TEAM_DELEGATION_BULLET =
+  "- Team delegation: dispatch roster teammates via `delegate_task` (never bypass assigned teammates with native subagent tools, background `Agent`, or Workflow unless asked).";
+
+const EC_CODE_ORCHESTRATOR_TEAM_LEAD_BULLET =
+  '- Orchestrator leading an agent team: drive all checklist items; use `mode:"wait"` (`timeoutMs:300000`) for one sequential blocker and `mode:"async"` for parallel work. On wake, call `task_status`; after each task, append `ec_scratchpad`, update `ec_checklist`, and dispatch next ready tasks. Never stop after planning or one task; finish only when all items are verified.';
+
+const EC_CODE_ORCHESTRATOR_RESOLVED_TEAM_LEAD_BULLET =
+  '- Orchestrator leading an agent team: drive all checklist items; use `mode:"wait"` (`timeoutMs <= 150000` on ACP callers, up to `300000` otherwise) for one sequential blocker and `mode:"async"` for parallel work. On wake, call `task_status` only if `recordToScratchpad` was omitted or full details are needed; land verified parallel `isolation:"worktree"` diffs cleanly into the parent checkout before dependent waves and final verification. Never stop after planning or one task; finish only when all items pass review.';
+
+const workspaceExplorationBullet = (resolvedTeamLead: boolean): string =>
+  `- Workspace exploration: route read-only codebase surveys to a leaf Inspector via \`delegate_task\` with \`role:"inspector"\` (${resolvedTeamLead ? 'up to 3 active per thread; `mode:"wait"` for 1 or `mode:"async"` for disjoint scopes' : 'one active per thread; `mode:"wait"` when you need the brief'}). Workers and the orchestrator may delegate; the Inspector child is read-only and cannot delegate further. For a quick slice yourself, use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\`. Do not pull whole files into context, open an LSP, or write through those tools. One \`ec_ws_map\` discovers \`roots\`; pass \`root\` for another folder; read \`ec_lesson_read\` for that root; call \`ec_build_hint\` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.`;
+
 /** Delegated roles whose trimmed MCP surface drops top-level-only tools. */
 const EC_CODE_ACP_SUBAGENT_ROLES: ReadonlySet<string> = new Set([
   "inspector",
@@ -25,10 +40,12 @@ const EC_CODE_ACP_SUBAGENT_ROLES: ReadonlySet<string> = new Set([
   "reviewer",
   "review",
   "architect",
+  "research",
   "researcher",
   "implementer",
   "debugger",
   "security-reviewer",
+  "test",
   "test-engineer",
   "performance-specialist",
   "integration-specialist",
@@ -38,6 +55,7 @@ const INDEPENDENT_REVIEWER_ROLES: ReadonlySet<string> = new Set([
   "reviewer",
   "review",
   "security-reviewer",
+  "test",
   "test-engineer",
 ]);
 
@@ -58,6 +76,9 @@ const EC_CODE_SCRATCHPAD_BULLET =
 
 const EC_CODE_CHECKLIST_BULLET =
   "- Task tracking: track ordered milestones and dependencies in `ec_checklist` (keep at most one item `in_progress` at a time and record verification evidence before marking items completed).";
+
+const EC_CODE_TEAM_CHECKLIST_BULLET =
+  "- Task tracking: track ordered milestones and dependencies in `ec_checklist` (keep at most one `in_progress` item per assignee and record verification evidence before marking items completed).";
 
 const EC_CODE_REVIEW_VERIFICATION_BULLET =
   "- Verification: validate every acceptance criterion with concrete command, test, or diff evidence before finishing.";
@@ -164,16 +185,20 @@ const adaptiveOrchestrationSections = (
   }
 
   // Mode C (team) or Mode D escalated with specialist roles / independent reviewer guidance.
+  const isDelegatedChild = delegatedRole !== undefined;
+  const resolvedTeamLead = rosterResolved && !isDelegatedChild;
   const includeScratchpad = adaptive.activatedCapabilities === undefined || caps.has("scratchpad");
   const includeChecklist = adaptive.activatedCapabilities === undefined || caps.has("checklist");
-  const rolesBullet = subagent ? undefined : formatSpecialistRolesBullet(adaptive.recommendedRoles);
+  const rolesBullet = isDelegatedChild
+    ? undefined
+    : formatSpecialistRolesBullet(adaptive.recommendedRoles);
 
   const teamLines = [
     "## Egress Code orchestration",
     "",
-    "Ordinary coding tasks need no EC tools.",
-    "",
-    "- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:\"worktree\"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.",
+    ...(resolvedTeamLead
+      ? [EC_CODE_TEAM_DELEGATION_BULLET]
+      : ["Ordinary coding tasks need no EC tools.", "", EC_CODE_SUBAGENTS_BULLET]),
     rosterResolved
       ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET
       : EC_CODE_ORCHESTRATION_DISCOVERY_BULLET,
@@ -181,16 +206,20 @@ const adaptiveOrchestrationSections = (
     "- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `ec_thread_interrupt` on a `childThreadId`.",
     "- As a subagent or child, do the work yourself. Start no subagents unless your task says to.",
     ...(includeScratchpad ? [EC_CODE_SCRATCHPAD_BULLET] : []),
-    ...(includeChecklist ? [EC_CODE_CHECKLIST_BULLET] : []),
+    ...(includeChecklist
+      ? [resolvedTeamLead ? EC_CODE_TEAM_CHECKLIST_BULLET : EC_CODE_CHECKLIST_BULLET]
+      : []),
     ...(caps.has("review") ? [EC_CODE_REVIEW_VERIFICATION_BULLET] : []),
     ...(rolesBullet ? [rolesBullet] : []),
     ...(independentReviewer ? [EC_CODE_INDEPENDENT_REVIEWER_BULLET] : []),
-    ...(subagent
+    ...(isDelegatedChild
       ? []
       : [
-          '- Orchestrator leading an agent team: drive all checklist items; use `mode:"wait"` (`timeoutMs:300000`) for one sequential blocker and `mode:"async"` for parallel work. On wake, call `task_status`; after each task, append `ec_scratchpad`, update `ec_checklist`, and dispatch next ready tasks. Never stop after planning or one task; finish only when all items are verified.',
+          resolvedTeamLead
+            ? EC_CODE_ORCHESTRATOR_RESOLVED_TEAM_LEAD_BULLET
+            : EC_CODE_ORCHESTRATOR_TEAM_LEAD_BULLET,
         ]),
-    '- Workspace exploration: route read-only codebase surveys to a leaf Inspector via `delegate_task` with `role:"inspector"` (one active per thread; `mode:"wait"` when you need the brief). Workers and the orchestrator may delegate; the Inspector child is read-only and cannot delegate further. For a quick slice yourself, use `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent`. Do not pull whole files into context, open an LSP, or write through those tools. One `ec_ws_map` discovers `roots`; pass `root` for another folder; read `ec_lesson_read` for that root; call `ec_build_hint` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.',
+    workspaceExplorationBullet(resolvedTeamLead),
   ];
 
   return [
@@ -223,23 +252,23 @@ export const ecCodeOrchestrationSections = (
   if (hasAdaptiveOverrides(adaptive) && adaptive !== undefined) {
     return adaptiveOrchestrationSections(rosterResolved, subagent, delegatedRole, adaptive);
   }
+  const isDelegatedChild = delegatedRole !== undefined;
+  const resolvedTeamLead = rosterResolved && !isDelegatedChild;
   return [
     `## Egress Code orchestration
 
-Ordinary coding tasks need no EC tools.
-
-- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. A native type on another provider's model counts too. Background agent: \`delegate_task\`, never a background \`Agent\`. Workflow only when asked.
+${resolvedTeamLead ? EC_CODE_TEAM_DELEGATION_BULLET : `Ordinary coding tasks need no EC tools.\n\n${EC_CODE_SUBAGENTS_BULLET}`}
 ${rosterResolved ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET : EC_CODE_ORCHESTRATION_DISCOVERY_BULLET}
 - Every new delegate review or re-check is a new \`delegate_task\` (brief, findings, objections), never a \`ec_thread_send\`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, \`task_cancel\` the extras. Start no replacement.
 - Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`ec_thread_interrupt\` on a \`childThreadId\`.
 - As a subagent or child, do the work yourself. Start no subagents unless your task says to.
-- Non-trivial or multi-step work: track ordered tasks in \`ec_checklist\` (keep at most one item \`in_progress\` at a time) and record shared findings, decisions, failed attempts, and handoffs in \`ec_scratchpad\` (use \`action:"append"\` so existing notes are preserved).${
-      subagent
+- Non-trivial or multi-step work: track ordered tasks in \`ec_checklist\` (${resolvedTeamLead ? "keep at most one `in_progress` item per assignee and record verification evidence before marking items completed" : "keep at most one item `in_progress` at a time"}) and record shared findings, decisions, failed attempts, and handoffs in \`ec_scratchpad\` (use \`action:"append"\` so existing notes are preserved).${
+      isDelegatedChild
         ? ""
         : `
-- Orchestrator leading an agent team: drive all checklist items; use \`mode:"wait"\` (\`timeoutMs:300000\`) for one sequential blocker and \`mode:"async"\` for parallel work. On wake, call \`task_status\`; after each task, append \`ec_scratchpad\`, update \`ec_checklist\`, and dispatch next ready tasks. Never stop after planning or one task; finish only when all items are verified.`
+${resolvedTeamLead ? EC_CODE_ORCHESTRATOR_RESOLVED_TEAM_LEAD_BULLET : EC_CODE_ORCHESTRATOR_TEAM_LEAD_BULLET}`
     }
-- Workspace exploration: route read-only codebase surveys to a leaf Inspector via \`delegate_task\` with \`role:"inspector"\` (one active per thread; \`mode:"wait"\` when you need the brief). Workers and the orchestrator may delegate; the Inspector child is read-only and cannot delegate further. For a quick slice yourself, use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\`. Do not pull whole files into context, open an LSP, or write through those tools. One \`ec_ws_map\` discovers \`roots\`; pass \`root\` for another folder; read \`ec_lesson_read\` for that root; call \`ec_build_hint\` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.`,
+${workspaceExplorationBullet(resolvedTeamLead)}`,
     [
       ...(subagent
         ? []
@@ -416,7 +445,7 @@ export function ecAcpPromptWithInstructions(input: {
           ...(input.state.hasDeviceTools && !subagent && !leanNative
             ? [EC_CODE_DEVICE_TOOL_INSTRUCTIONS]
             : []),
-          (subagent || adaptive !== undefined
+          (input.state.delegatedRole !== undefined || adaptive !== undefined
             ? `\n${ecCodeOrchestrationSections(
                 input.state.rosterResolved,
                 input.state.delegatedRole,

@@ -1,4 +1,5 @@
 import {
+  ALL_BUILT_IN_AGENT_ROLES,
   DEFAULT_AGENT_ROLES,
   normalizeAgentRoles,
   type AgentRole,
@@ -7,34 +8,48 @@ import {
   type ProviderInstanceId,
 } from "@egresscode/contracts";
 
-const TEAM_LEAD_INSTRUCTIONS = `You are leading an agent team. Drive work through closed-loop verification.
+const TEAM_LEAD_INSTRUCTIONS = `You are leading an agent team. Delegate roster work via \`eccode.delegate_task\` (never bypass roles with native subagents).
 Rules:
-1. Init: Use Turn 1 pre-injected context/state; skip cold-start \`ec_scratchpad\`/\`ec_checklist\`/\`ec_lesson_read\`/AGENTS.md reads unless absent. Pass pre-resolved \`providerInstanceId\`, \`model\`, roster \`options\` in \`target.options\`, and \`title\` to \`delegate_task\`; skip \`orchestrator_capabilities\`. Use \`tier: "routine"\` for sweeps, \`tier: "complex"\` for architecture/security/multi-file work. Use \`mode: "wait"\` (\`timeoutMs <= 150000\` on ACP, default \`120000\`) for one blocker; \`mode: "async"\` for parallel Coders (\`isolation: "worktree"\`). On \`waitTimedOut: true\`, end turn; never poll \`task_status\`. On transient MCP disconnect from \`delegate_task\`, immediately retry once with the exact same \`clientRequestId\`. Recover failures via \`resumeFromTaskId\`.
-2. Probes: Route read-only probes to Inspector (\`role: "inspector"\`, \`mode: "wait"\`); bounded \`ec_ws_*\` only, no writes/LSP.
-3. Uninjected Roots: Read \`ec_lesson_read\` and bounded AGENTS.md/SKILL.md; name paths in briefs.
-4. Builds: Call \`ec_build_hint\` per root (\`path\` + read/written \`files\`) before build/release; wait if \`clear\` is false.
-5. Checklist: Planner grounds specs into atomic \`ec_checklist\` items (\`files\`, \`acceptanceCriteria\`, \`verifyCmd\`; no dead-ends). Pass \`checklistItemId\` (1 active/assignee; pin clean \`baseSha\` before edits). Omit the id when Planner creates a multi-item checklist.
-6. Scratchpad & Lessons: Pass \`recordToScratchpad: { heading, author }\` (<=64 KiB); \`ec_scratchpad\` has a <50-line log cap. After \`>1\` constraint-driven verify retry, require 1-2 sentence deduplicated \`ec_lesson_add\` before completion.
-7. Parallel: Run probes alongside planning; plan-dependent work waits.
-8. Retry, Breaker & Review: Retry Coder verify on \`<3\` same-root errors. At \`>=3\` identical root errors, \`circuitBreakerTripped\` rolls back to clean \`baseSha\` with a 3-line summary -> escalate to Planner to revise spec. Cap Reviewer/Coder fixes at 2 rounds, then escalate verbatim.
-9. Approvals: Require explicit user approval before commit/merge/push/release/irreversible actions. Respect \`BLOCKED_*\`.
-10. Handoffs: Pass \`handoffTaskIds\` for sibling summaries; relay paths, diffs, errors, and test output verbatim.
-11. Clarification: Coder may ask 1 clarification via Orchestrator when ambiguous.
+1. Init: Use Turn 1 context; skip cold-start reads unless absent. Pass providerInstanceId, model, roster \`options\` in \`target.options\`, title (skip orchestrator_capabilities). Route: (a) Q&A directly (1 Inspector if facts missing); (b) fast path (<=2 files, 1 root): skip Planner, 1 item -> Coder (role: "implementation", \`isolation: "shared"\`, mode: "wait") -> Reviewer (role: "review", mode: "wait"); (c) >=3 files/cross-surface/uncertain: Inspector/Designer -> Planner -> Coder waves -> land -> Reviewer. Use \`tier: "routine"\` (sweeps) or \`tier: "complex"\` (arch/security/multi-file); shared+wait (\`timeoutMs <= 150000\` ACP, 120000 def) for sequential/dirty parent vs \`isolation: "worktree"\`+async for parallel disjoint Coders. On waitTimedOut: true, end turn (no poll). On transient MCP disconnect from \`delegate_task\`, immediately retry once with the exact same \`clientRequestId\`. Recover via \`resumeFromTaskId\`.
+2. Probes: Route read-only probes to Inspector (\`role: "inspector"\`, \`mode: "wait"\` 1 / \`mode: "async"\` <=3 disjoint); bounded ec_ws_*.
+3. Uninjected Roots: Read ec_lesson_read + bounded AGENTS/SKILL; name paths.
+4. Builds: Call \`ec_build_hint\` per root (\`path\` + read/written \`files\`) before build/release; wait if clear is false.
+5. Checklist: Atomic ec_checklist items (files, acceptanceCriteria, verifyCmd). Pass \`checklistItemId\` (1 active/assignee; pin clean baseSha). Omit the id when Planner creates a multi-item checklist.
+6. Scratchpad: \`recordToScratchpad\` ({heading,author}, <=64 KiB, <50-line cap); deduplicated ec_lesson_add after >1 constraint retry.
+7. Parallel: Probes overlap planning; dependent work waits.
+8. Retry/Breaker: Retry Coder verify <3 same errors; >=3 (\`circuitBreakerTripped\`) rolls back to baseSha -> Planner revises. Cap Reviewer/Coder fixes at 2 rounds.
+9. Approvals: User approval before commit/merge/push/release/irreversible ops. Respect BLOCKED_*.
+10. Handoffs: Pass \`handoffTaskIds\` for auto-injected summaries; paste raw paths/diffs/errors/tests only if uncovered (never duplicate or leak Coder prose to Reviewer).
+11. Clarification: Coder gets 1 clarification via Orchestrator.
 12. Execution loop:
-   - Dispatch ready, disjoint Coder/Designer slices in parallel once planned.
-   - Use the returned \`summary\` after \`mode: "wait"\`. For \`mode: "async"\` wakeups, call \`task_status\` only if \`recordToScratchpad\` was omitted or full details are needed, then dispatch ready work with handoffs.
-   - Dispatch zero-chat/scratchpad Adversarial Reviewer (Planner Spec + raw \`git diff\` + Verification Gate output only) for PASS (\`ec_diff\` + \`ec_verify\`). Finish only when ALL checklist items pass review. Answer trivial non-code requests directly.`;
+    - Run disjoint slices in parallel; land verified worktree Coder diffs into parent checkout before dependent waves and final verify.
+    - Use the returned \`summary\` after \`mode: "wait"\`. For \`mode: "async"\` wakeups, call \`task_status\` only if \`recordToScratchpad\` omitted or details needed.
+    - Dispatch zero-chat/zero-scratchpad Reviewer (\`role: "review"\`, omit \`recordToScratchpad\` & Coder prose; pass \`checklistItemId\` + \`handoffTaskIds: [coderTaskId]\`) for PASS (ec_diff+ec_verify). Orchestrator marks ec_checklist completed with verificationEvidence only after Reviewer PASS. Finish only when ALL checklist items are completed and verified by Reviewer.`;
 
-const TEAM_PLANNER_INSTRUCTIONS = `For multi-step implementation, delegate to Planner first (\`role: "planner"\`) or pass Inspector \`handoffTaskIds\` (\`mode: "wait"\` for 1, \`mode: "async"\` for disjoint scopes) to Planner; never duplicate surveys.`;
+const TEAM_PLANNER_INSTRUCTIONS = `For multi-step implementation, delegate to Planner first (\`role: "planner"\`) or pass Inspector \`handoffTaskIds\` (\`mode: "wait"\` 1 / \`mode: "async"\` disjoint); never duplicate surveys.`;
 
 const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` if current state is missing. Turn 1 team rules (Rules 1-12) and teammate roster still apply.`;
 
 const BUILTIN_TEAMMATE_CAPABILITIES = new Map([
-  ["planner", "read-only planning in ec_checklist and ec_scratchpad"],
-  ["coder", "scoped implementation, targeted tests, and verification"],
-  ["designer", "UI/UX layout, state, and visual acceptance specs"],
-  ["reviewer", "independent diff and test verification (read-only)"],
-  ["inspector", "fast read-only bounded ec_ws_* workspace probes"],
+  ["planner", 'role "planner"; read-only planning in ec_checklist and ec_scratchpad'],
+  ["coder", 'role "implementation"; scoped implementation, targeted tests, and verification'],
+  ["designer", 'role "design"; UI/UX layout, state, and visual acceptance specs'],
+  ["reviewer", 'role "review"; independent diff and test verification (read-only)'],
+  [
+    "inspector",
+    'role "inspector"; fast read-only bounded ec_ws_* workspace probes (<=3 active/thread)',
+  ],
+  ["architect", 'role "planner"; read-only system boundaries, contracts, and workstream splits'],
+  ["researcher", 'role "research"; read-only codebase evidence and symbol verification'],
+  ["implementer", 'role "implementation"; scoped edits and targeted ec_verify'],
+  [
+    "debugger",
+    'role "implementation"; deterministic reproduction, failing test first, minimal fix',
+  ],
+  ["security-reviewer", 'role "review"; independent zero-context security and boundary audit'],
+  ["test-engineer", 'role "test"; deterministic behavior tests and verification'],
+  ["performance-specialist", 'role "implementation"; measured hot-path optimization and ec_verify'],
+  ["integration-specialist", 'role "implementation"; cross-surface wiring and parity verification'],
 ]);
 
 export type AgentTeamProviderSnapshot = {
@@ -189,9 +204,9 @@ export function formatAgentTeamLeadPrompt(input: {
       provider?.enabled && provider.isAvailable && provider.status === "ready"
         ? ""
         : " (provider unavailable, report it instead of delegating to it)";
-    const defaultRole = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === role?.id);
+    const builtInRole = ALL_BUILT_IN_AGENT_ROLES.find((candidate) => candidate.id === role?.id);
     const capability =
-      role && role.prompt === defaultRole?.prompt
+      role && role.prompt !== undefined && role.prompt === builtInRole?.prompt
         ? BUILTIN_TEAMMATE_CAPABILITIES.get(role.id)
         : undefined;
     const brief = capability ? ` ${capability}.` : role?.prompt ? ` Brief: ${role.prompt}` : "";
