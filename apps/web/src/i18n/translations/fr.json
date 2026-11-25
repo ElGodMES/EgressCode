@@ -5935,8 +5935,6 @@
   "ed09d936d8ba9792": "Stop watching",
   "af6adbd67cef13b1": "Watch for changes",
   "13eb3e529a3e9bff": "Dismiss from thread",
-  "93cebe7fdcc9821e": "Linked pull requests unavailable",
-  "47c92b77099a6346": "This environment does not support multiple linked pull requests.",
   "e18c90152452a50e": "{openCount, plural, one {{openCount} open} other {{openCount} open}} · {linkCount, plural, one {{linkCount} linked} other {{linkCount} linked}}",
   "106c1bf3308a8c33": "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts",
   "15a560968264b0ed": "Open",
@@ -5951,7 +5949,6 @@
       "v": "v"
     }
   ],
-  "74da2dae824a4573": "Link",
   "731b95ffeba539c2": "Merge requested",
   "646b611650064cb9": "Marked ready for review",
   "a35d421d18e5fa87": "Converted to draft",
@@ -9671,5 +9668,19 @@
   "27d76249d09eb69f": "Review guide ready",
   "faa3bb26abb39c93": "Review guide failed",
   "b7df38b7d8792d78": "Open guide",
-  "9e91e9a77b664e4e": "Could not start a review guide"
+  "9e91e9a77b664e4e": "Could not start a review guide",
+  "4a9e547eda5a1d3b": "Impossible de dissocier le ticket",
+  "6672a18b56815053": "Impossible d’associer le ticket",
+  "a0295b5f63009ecf": "Le serveur l’a refusé.",
+  "1d1268c1a332a292": "Dissocier de ce fil",
+  "882a7614e3caa566": "Associer à ce fil",
+  "bdb2f1444e74c895": "Associer le ticket à un fil",
+  "abbbacfec60327d7": "Afficher les éléments associés",
+  "b872b70a1387351a": "Éléments associés indisponibles",
+  "ff700a2d719110d8": "L’environnement du fil n’est pas disponible.",
+  "b935e8d2dad4d8ba": "Tickets associés",
+  "24303a7d08e18647": "Tickets",
+  "7d160729d1afcd58": "Associer une pull request",
+  "f31a95961de19433": "Ticket {key} : {title}, {state}",
+  "2dd9d295c882ef65": "{count, plural, one {{count} ticket lié} other {{count} tickets liés}}"
 }

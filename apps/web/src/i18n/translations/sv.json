@@ -5934,8 +5934,6 @@
   "ed09d936d8ba9792": "Sluta bevaka",
   "af6adbd67cef13b1": "Bevaka ändringar",
   "13eb3e529a3e9bff": "Avfärda från tråden",
-  "93cebe7fdcc9821e": "Länkade pull requests är inte tillgängliga",
-  "47c92b77099a6346": "Den här miljön stöder inte flera länkade pull requests.",
   "e18c90152452a50e": "{openCount, plural, one {{openCount} öppen} other {{openCount} öppna}} · {linkCount, plural, one {{linkCount} länkad} other {{linkCount} länkade}}",
   "106c1bf3308a8c33": "Bevakar: agenten vaknar när kontrollerna är klara, någon kommenterar eller grenen får konflikter",
   "15a560968264b0ed": "Öppna",
@@ -5950,7 +5948,6 @@
       "v": "v"
     }
   ],
-  "74da2dae824a4573": "Länka",
   "731b95ffeba539c2": "Merge begärd",
   "646b611650064cb9": "Markerad som redo för granskning",
   "a35d421d18e5fa87": "Konverterad till utkast",
@@ -9670,5 +9667,19 @@
   "27d76249d09eb69f": "Granskningsguiden är klar",
   "faa3bb26abb39c93": "Granskningsguiden misslyckades",
   "b7df38b7d8792d78": "Öppna guiden",
-  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide"
+  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide",
+  "4a9e547eda5a1d3b": "Kunde inte ta bort länken till ärendet",
+  "6672a18b56815053": "Kunde inte länka ärendet",
+  "a0295b5f63009ecf": "Servern nekade.",
+  "1d1268c1a332a292": "Ta bort länken från den här tråden",
+  "882a7614e3caa566": "Länka till den här tråden",
+  "bdb2f1444e74c895": "Länka ärendet till en tråd",
+  "abbbacfec60327d7": "Visa länkade objekt",
+  "b872b70a1387351a": "Länkade objekt är inte tillgängliga",
+  "ff700a2d719110d8": "Trådens miljö är inte tillgänglig.",
+  "b935e8d2dad4d8ba": "Länkade ärenden",
+  "24303a7d08e18647": "Ärenden",
+  "7d160729d1afcd58": "Länka pull request",
+  "f31a95961de19433": "Ärende {key}: {title}, {state}",
+  "2dd9d295c882ef65": "{count, plural, one {{count} länkat ärende} other {{count} länkade ärenden}}"
 }
