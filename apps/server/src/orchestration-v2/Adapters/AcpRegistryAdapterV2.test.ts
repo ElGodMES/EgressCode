@@ -5243,6 +5243,370 @@ describe("AcpRegistryAdapterV2", () => {
   );
 
   it.live(
+    "preserves Devin model catalog and options across startup and mid-session workspace-dirs updates",
+    () =>
+      Effect.gen(function* () {
+        const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const replayDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "ec-devin-workspace-dirs-",
+        });
+        const statusPath = path.join(replayDir, "status.json");
+        const sessionId = "devin-workspace-dirs-session";
+        const devinModeOption = (currentValue: string) => ({
+          id: "mode",
+          name: "Session Mode",
+          category: "mode",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "accept-edits", name: "Code" },
+            { value: "smart", name: "Smart" },
+          ],
+        });
+        const devinModelOption = (currentValue: string) => ({
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "swe-2-high", name: "SWE 2 High" },
+            { value: "claude-fable-5-2-medium", name: "Claude Fable 5.2 Medium" },
+          ],
+        });
+        const devinThoughtOption = (currentValue: string) => ({
+          id: "thought_level",
+          name: "Thinking",
+          category: "thought_level",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ],
+        });
+        const workspaceDirsOption = (currentValue: string) => ({
+          id: "workspace-dirs",
+          name: "Workspace Directories",
+          type: "select",
+          currentValue,
+          options: [],
+        });
+        const transcript = yield* decodeAcpReplayTranscript(
+          {
+            provider: ACP_REGISTRY_PROVIDER,
+            protocol: "acp.ndjson-jsonrpc",
+            version: "1",
+            scenario: "devin-workspace-dirs-partial-update",
+            entries: [
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "initialize", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "initialize",
+                  result: {
+                    protocolVersion: 1,
+                    agentInfo: { name: "affogato", title: "Devin Agent", version: "3000.14.30821" },
+                    agentCapabilities: { loadSession: true },
+                    authMethods: [],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/new", params: "<any>" },
+              },
+              // Reproduce Devin's exact startup wire order with additionalDirectories:
+              // full config_option_update -> current_mode_update -> partial workspace-dirs -> session/new.
+              claudeFrames.update(sessionId, {
+                sessionUpdate: "config_option_update",
+                configOptions: [
+                  devinModeOption("accept-edits"),
+                  devinModelOption("swe-2-high"),
+                  devinThoughtOption("medium"),
+                ],
+              }),
+              claudeFrames.update(sessionId, {
+                sessionUpdate: "current_mode_update",
+                currentModeId: "accept-edits",
+              }),
+              claudeFrames.update(sessionId, {
+                sessionUpdate: "config_option_update",
+                configOptions: [workspaceDirsOption('["C:\\\\EgressHS"]')],
+              }),
+              claudeFrames.update(sessionId, {
+                sessionUpdate: "available_commands_update",
+                availableCommands: [],
+              }),
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/new",
+                  result: {
+                    sessionId,
+                    modes: {
+                      currentModeId: "accept-edits",
+                      availableModes: [
+                        { id: "accept-edits", name: "Code" },
+                        { id: "smart", name: "Smart" },
+                      ],
+                    },
+                    configOptions: [
+                      devinModeOption("accept-edits"),
+                      devinModelOption("swe-2-high"),
+                      devinThoughtOption("medium"),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId,
+                    configId: "model",
+                    value: "claude-fable-5-2-medium",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("accept-edits"),
+                      devinModelOption("claude-fable-5-2-medium"),
+                      devinThoughtOption("medium"),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId,
+                    configId: "thought_level",
+                    value: "high",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("accept-edits"),
+                      devinModelOption("claude-fable-5-2-medium"),
+                      devinThoughtOption("high"),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/prompt", params: "<any>" },
+              },
+              claudeFrames.update(sessionId, {
+                sessionUpdate: "config_option_update",
+                configOptions: [workspaceDirsOption('["C:\\\\EgressHS","C:\\\\RustWeb"]')],
+              }),
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/prompt",
+                  result: { stopReason: "end_turn" },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId,
+                    configId: "model",
+                    value: "swe-2-high",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("accept-edits"),
+                      devinModelOption("swe-2-high"),
+                      devinThoughtOption("high"),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: {
+                  kind: "request",
+                  method: "session/set_config_option",
+                  params: {
+                    sessionId,
+                    configId: "thought_level",
+                    value: "medium",
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/set_config_option",
+                  result: {
+                    configOptions: [
+                      devinModeOption("accept-edits"),
+                      devinModelOption("swe-2-high"),
+                      devinThoughtOption("medium"),
+                    ],
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                frame: { kind: "request", method: "session/prompt", params: "<any>" },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  kind: "response",
+                  method: "session/prompt",
+                  result: { stopReason: "end_turn" },
+                },
+              },
+            ] as never,
+          },
+          ACP_REGISTRY_PROVIDER,
+        );
+        const instanceId = ProviderInstanceId.make("acpRegistry_devin");
+        const adapter = yield* makeAcpRegistryAdapterV2({
+          selfInvocation: yield* resolveSelfInvocation(),
+          instanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({ agentId: "devin" }),
+          environment: {},
+          makeRuntime: makeAcpReplayRuntime({
+            transcript,
+            statusPath,
+            scriptPath: yield* path.fromFileUrl(
+              new URL("../../../scripts/acp-replay-agent.ts", import.meta.url),
+            ),
+            childProcessSpawner,
+            fileSystem,
+          }),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+        const threadId = ThreadId.make("thread-devin-workspace-dirs");
+        const turn1Selection: ModelSelection = {
+          instanceId,
+          model: "claude-fable-5-2-medium",
+          options: [{ id: "thought_level", value: "high" }],
+        };
+        const turn2Selection: ModelSelection = {
+          instanceId,
+          model: "swe-2-high",
+          options: [{ id: "thought_level", value: "medium" }],
+        };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: replayDir,
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const runtime = yield* adapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("provider-session-devin-workspace-dirs"),
+              modelSelection: turn1Selection,
+              runtimePolicy,
+            });
+            assert.isTrue(
+              runtime.providerSession.capabilities.sessions.supportsModelSwitchInSession,
+            );
+            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+            yield* runtime.events.pipe(
+              Stream.runForEach((event) => Queue.offer(events, event)),
+              Effect.forkScoped,
+            );
+            const providerThread = yield* runtime.ensureThread({
+              threadId,
+              modelSelection: turn1Selection,
+              runtimePolicy,
+            });
+            const awaitTurnTerminal = Effect.gen(function* () {
+              while (true) {
+                const event = yield* Queue.take(events);
+                if (event.type === "turn.terminal") {
+                  return;
+                }
+              }
+            });
+            yield* runtime.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now: yield* DateTime.now,
+                ordinal: 1,
+                modelSelection: turn1Selection,
+              }),
+            );
+            yield* awaitTurnTerminal;
+            const liveAfterTurn1 = yield* coordinator.getLiveConfiguration(instanceId);
+            assert.isTrue(Option.isSome(liveAfterTurn1));
+            if (Option.isSome(liveAfterTurn1)) {
+              assert.deepEqual(
+                liveAfterTurn1.value.models.map((model) => model.id),
+                ["swe-2-high", "claude-fable-5-2-medium"],
+              );
+              assert.deepEqual(
+                liveAfterTurn1.value.configOptions.map((option) => option.id),
+                ["mode", "thought_level"],
+              );
+            }
+            yield* runtime.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now: yield* DateTime.now,
+                ordinal: 2,
+                modelSelection: turn2Selection,
+              }),
+            );
+            yield* awaitTurnTerminal;
+          }),
+        );
+        yield* makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript);
+      }).pipe(Effect.provide(Layer.merge(layerTest, AcpRegistryRuntimeCoordinator.layer))),
+  );
+
+  it.live(
     "treats Devin devin-default sentinel as default when absent from configOptions while still rejecting unadvertised claude-fable-5-2-medium",
     () =>
       Effect.gen(function* () {

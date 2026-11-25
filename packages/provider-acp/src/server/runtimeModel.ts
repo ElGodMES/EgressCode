@@ -453,6 +453,52 @@ export function collectSessionConfigOptionValues(
   );
 }
 
+/** True for uncategorized empty selects (such as Devin's `workspace-dirs` telemetry update). */
+export function isMetadataOnlyConfigOption(option: EffectAcpSchema.SessionConfigOption): boolean {
+  return (
+    option.category == null &&
+    option.type === "select" &&
+    collectSessionConfigOptionValues(option).length === 0
+  );
+}
+
+export function isMetadataOnlyConfigOptionUpdate(
+  configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+): boolean {
+  return configOptions.length > 0 && configOptions.every(isMetadataOnlyConfigOption);
+}
+
+/**
+ * Merges a `config_option_update` payload into the active config options.
+ * Preserves ACP full-replace semantics except when the update carries only
+ * metadata-only options (e.g. Devin's `workspace-dirs` push alongside the catalog).
+ */
+export function mergeAcpConfigOptionUpdate(
+  current: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+  incoming: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+): ReadonlyArray<EffectAcpSchema.SessionConfigOption> {
+  if (
+    incoming.length === 0 ||
+    current.length === 0 ||
+    !isMetadataOnlyConfigOptionUpdate(incoming)
+  ) {
+    return incoming;
+  }
+  const incomingById = new Map<string, EffectAcpSchema.SessionConfigOption>();
+  for (const option of incoming) {
+    incomingById.set(option.id, option);
+  }
+  const existingIds = new Set(current.map((option) => option.id));
+  const updated = current.map((option) => incomingById.get(option.id) ?? option);
+  const appended: Array<EffectAcpSchema.SessionConfigOption> = [];
+  for (const [id, option] of incomingById) {
+    if (!existingIds.has(id)) {
+      appended.push(option);
+    }
+  }
+  return appended.length === 0 ? updated : [...updated, ...appended];
+}
+
 export function parseSessionModeState(
   sessionResponse: AcpSessionSetupResponse,
 ): AcpSessionModeState | undefined {

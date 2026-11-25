@@ -10,6 +10,9 @@ import {
   acpContentBlockDisplayText,
   embeddedTerminalIdsFromSessionUpdate,
   extractMcpToolCallIdentity,
+  isMetadataOnlyConfigOption,
+  isMetadataOnlyConfigOptionUpdate,
+  mergeAcpConfigOptionUpdate,
   mergeToolCallState,
   parsePermissionRequest,
   parseSessionModeState,
@@ -1921,5 +1924,90 @@ describe("embeddedTerminalIdsFromSessionUpdate", () => {
         },
       }),
     ).toBeUndefined();
+  });
+});
+
+describe("mergeAcpConfigOptionUpdate", () => {
+  const modeOption: EffectAcpSchema.SessionConfigOption = {
+    id: "mode",
+    name: "Session Mode",
+    category: "mode",
+    type: "select",
+    currentValue: "accept-edits",
+    options: [
+      { value: "accept-edits", name: "Code" },
+      { value: "smart", name: "Smart" },
+    ],
+  };
+  const modelOption: EffectAcpSchema.SessionConfigOption = {
+    id: "model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "swe-2-high",
+    options: [
+      { value: "swe-2-high", name: "SWE 2 High" },
+      { value: "claude-fable-5-2-medium", name: "Claude Fable 5.2 Medium" },
+    ],
+  };
+  const thoughtOption: EffectAcpSchema.SessionConfigOption = {
+    id: "thought_level",
+    name: "Thinking",
+    category: "thought_level",
+    type: "select",
+    currentValue: "high",
+    options: [
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+    ],
+  };
+  const workspaceDirsOption = (currentValue: string): EffectAcpSchema.SessionConfigOption => ({
+    id: "workspace-dirs",
+    name: "Workspace Directories",
+    type: "select",
+    currentValue,
+    options: [],
+  });
+
+  it("identifies metadata-only config options and updates", () => {
+    const dirs = workspaceDirsOption('["C:\\\\EgressHS"]');
+    expect(isMetadataOnlyConfigOption(dirs)).toBe(true);
+    expect(isMetadataOnlyConfigOption(modelOption)).toBe(false);
+    expect(
+      isMetadataOnlyConfigOption({
+        id: "flag",
+        name: "Flag",
+        type: "boolean",
+        currentValue: true,
+      }),
+    ).toBe(false);
+    expect(isMetadataOnlyConfigOptionUpdate([dirs])).toBe(true);
+    expect(isMetadataOnlyConfigOptionUpdate([dirs, modelOption])).toBe(false);
+    expect(isMetadataOnlyConfigOptionUpdate([])).toBe(false);
+  });
+
+  it("preserves existing catalog options when a metadata-only update arrives and updates in place", () => {
+    const current = [modeOption, modelOption, thoughtOption];
+    const initialDirs = workspaceDirsOption('["C:\\\\EgressHS"]');
+    const mergedFirst = mergeAcpConfigOptionUpdate(current, [initialDirs]);
+    expect(mergedFirst).toEqual([modeOption, modelOption, thoughtOption, initialDirs]);
+
+    const updatedDirs = workspaceDirsOption('["C:\\\\EgressHS","C:\\\\RustWeb"]');
+    const mergedSecond = mergeAcpConfigOptionUpdate(mergedFirst, [updatedDirs]);
+    expect(mergedSecond).toEqual([modeOption, modelOption, thoughtOption, updatedDirs]);
+  });
+
+  it("preserves ACP full-replace semantics for catalog updates and authoritative empty arrays", () => {
+    const current = [modeOption, modelOption, thoughtOption];
+    expect(mergeAcpConfigOptionUpdate(current, [modeOption, modelOption])).toEqual([
+      modeOption,
+      modelOption,
+    ]);
+    expect(mergeAcpConfigOptionUpdate(current, [])).toEqual([]);
+  });
+
+  it("accepts a metadata-only update when current options are empty", () => {
+    const dirs = workspaceDirsOption('["C:\\\\EgressHS"]');
+    expect(mergeAcpConfigOptionUpdate([], [dirs])).toEqual([dirs]);
   });
 });

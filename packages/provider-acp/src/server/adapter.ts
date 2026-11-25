@@ -85,6 +85,7 @@ import {
   embeddedTerminalIdsFromSessionUpdate,
   extractMcpToolCallIdentity,
   findModelConfigOption,
+  isMetadataOnlyConfigOption,
   mergeToolCallState,
   parsePermissionRequest,
   parseSessionUpdateEvent,
@@ -8727,13 +8728,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               );
             } else if (
               initialNonModeOptionIds.length > 0 &&
-              initialConfigOptions.every((option) => isModeCategory(option.category))
+              initialConfigOptions.every(
+                (option) => isModeCategory(option.category) || isMetadataOnlyConfigOption(option),
+              )
             ) {
               yield* waitForLateSessionConfigOptions(
                 (candidate) =>
                   initialNonModeOptionIds.some((id) =>
                     candidate.some((option) => option.id === id),
-                  ) || candidate.some((option) => !isModeCategory(option.category)),
+                  ) ||
+                  candidate.some(
+                    (option) =>
+                      !isModeCategory(option.category) && !isMetadataOnlyConfigOption(option),
+                  ),
               );
             }
           }

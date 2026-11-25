@@ -48,6 +48,8 @@ import {
   extractModelConfigId,
   findModelConfigOption,
   findSessionConfigOption,
+  isMetadataOnlyConfigOptionUpdate,
+  mergeAcpConfigOptionUpdate,
   mergeToolCallState,
   toolCallProgressLength,
   parseSessionModeState,
@@ -1869,10 +1871,11 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
 
   const acp = yield* Effect.service(EffectAcpClient.AcpClient).pipe(Effect.provide(acpContext));
 
-  // Counts applied `config_option_update`s; see setConfigOption.
+  // Counts applied catalog-bearing `config_option_update`s; see setConfigOption.
   const configOptionUpdates = yield* Ref.make(0);
   const processSessionUpdate = (notification: EffectAcpSchema.SessionNotification) =>
-    (notification.update.sessionUpdate === "config_option_update"
+    (notification.update.sessionUpdate === "config_option_update" &&
+    !isMetadataOnlyConfigOptionUpdate(notification.update.configOptions)
       ? Ref.update(configOptionUpdates, (count) => count + 1)
       : Effect.void
     ).pipe(
@@ -1922,25 +1925,54 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         const startState = yield* Ref.get(startStateRef);
         if (startState._tag === "Starting") {
           if (isStartupMetadataUpdate(notification)) {
-            yield* Ref.update(startupMetadataRef, (current) =>
-              [
+            yield* Ref.update(startupMetadataRef, (current) => {
+              const previousConfig =
+                notification.update.sessionUpdate === "config_option_update"
+                  ? current.find(
+                      (previous) =>
+                        previous.sessionId === notification.sessionId &&
+                        previous.update.sessionUpdate === "config_option_update",
+                    )
+                  : undefined;
+              const bufferedNotification =
+                previousConfig !== undefined &&
+                previousConfig.update.sessionUpdate === "config_option_update" &&
+                notification.update.sessionUpdate === "config_option_update"
+                  ? {
+                      ...notification,
+                      update: {
+                        ...notification.update,
+                        configOptions: mergeAcpConfigOptionUpdate(
+                          previousConfig.update.configOptions,
+                          notification.update.configOptions,
+                        ),
+                      },
+                    }
+                  : notification;
+              return [
                 ...current.filter(
                   (previous) =>
                     previous.sessionId !== notification.sessionId ||
                     previous.update.sessionUpdate !== notification.update.sessionUpdate,
                 ),
-                notification,
-              ].slice(-maxStartupMetadataUpdates),
-            );
+                bufferedNotification,
+              ].slice(-maxStartupMetadataUpdates);
+            });
           }
           return;
         }
         if (loadingThisSession) {
           if (notification.update.sessionUpdate === "config_option_update") {
-            const candidateConfigOptions = notification.update.configOptions;
+            const incomingConfigOptions = notification.update.configOptions;
             yield* Ref.update(sessionLoadGateRef, (current) =>
               Option.isSome(current)
-                ? Option.some({ ...current.value, candidateConfigOptions })
+                ? Option.some({
+                    ...current.value,
+                    candidateConfigOptions: mergeAcpConfigOptionUpdate(
+                      current.value.candidateConfigOptions ?? [],
+                      incomingConfigOptions,
+                    ),
+                  })
                 : current,
             );
           }
@@ -3048,12 +3080,16 @@ const handleSessionUpdate =
     readonly assistantItemRuntimeId: string;
     readonly params: EffectAcpSchema.SessionNotification;
   }): Effect.fn.Return<void> {
+    let mergedConfigOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | undefined;
     if (params.update.sessionUpdate === "config_option_update") {
-      const configOptions = params.update.configOptions;
-      yield* SubscriptionRef.set(configOptionsRef, configOptions);
+      const incoming = params.update.configOptions;
+      mergedConfigOptions = yield* SubscriptionRef.modify(configOptionsRef, (current) => {
+        const next = mergeAcpConfigOptionUpdate(current, incoming);
+        return [next, next] as const;
+      });
       yield* Ref.update(
         modeStateRef,
-        (current) => parseSessionModeState({ configOptions }) ?? current,
+        (current) => parseSessionModeState({ configOptions: incoming }) ?? current,
       );
     }
     const parsed = parseSessionUpdateEvent(params);
@@ -3121,6 +3157,13 @@ const handleSessionUpdate =
         yield* Queue.offer(queue, {
           ...event,
           itemId,
+        });
+        continue;
+      }
+      if (event._tag === "ConfigOptionsUpdated" && mergedConfigOptions !== undefined) {
+        yield* Queue.offer(queue, {
+          ...event,
+          configOptions: mergedConfigOptions,
         });
         continue;
       }

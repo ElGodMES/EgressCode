@@ -29,6 +29,7 @@ import * as PtyAdapter from "@egresscode/shared/PtyAdapter";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import {
   findModelConfigOption,
+  mergeAcpConfigOptionUpdate,
   parseSessionModeState,
 } from "@egresscode/provider-acp/server/runtimeModel";
 import {
@@ -538,10 +539,12 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
           );
         }
         if (update.sessionUpdate === "config_option_update") {
-          const hasAdvertisedModels = acpRegistryAdvertisesModelCatalog(update.configOptions);
-          return Ref.set(configOptionsRef, update.configOptions).pipe(
-            Effect.andThen(
-              hasAdvertisedModels
+          return Ref.modify(configOptionsRef, (current) => {
+            const merged = mergeAcpConfigOptionUpdate(current ?? [], update.configOptions);
+            return [merged, merged] as const;
+          }).pipe(
+            Effect.flatMap((merged) =>
+              acpRegistryAdvertisesModelCatalog(merged)
                 ? Deferred.succeed(modelsAdvertised, undefined).pipe(Effect.asVoid)
                 : Effect.void,
             ),
