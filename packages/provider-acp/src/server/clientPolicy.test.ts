@@ -575,10 +575,11 @@ describe("acpPermissionDisposition", () => {
     ];
 
     for (const request of writeRequests) {
+      const isWsReplace = request.toolCall.toolCallId === "ws-replace";
       assert.equal(
         acpPermissionDisposition({ runtimeMode: "auto", interactionMode: "plan", cwd }, request),
-        "deny",
-        `expected plan mode to deny ${request.toolCall.toolCallId}`,
+        isWsReplace ? "deny" : "allow",
+        `expected plan mode to ${isWsReplace ? "deny" : "allow"} ${request.toolCall.toolCallId}`,
       );
       assert.equal(
         acpPermissionDisposition(
@@ -837,6 +838,114 @@ describe("acpPermissionDisposition", () => {
         `expected approval-required to ask for ${spoofedRequest.toolCall.toolCallId}`,
       );
     }
+  });
+
+  it("auto-allows eccode coordination-state writes in plan mode only for the root, orchestrator, and planner", () => {
+    const eccodeRequest = (
+      toolCallId: string,
+      title: string,
+      rawInput?: unknown,
+      kind: NonNullable<EffectAcpSchema.RequestPermissionRequest["toolCall"]["kind"]> = "other",
+    ): EffectAcpSchema.RequestPermissionRequest => ({
+      options: [],
+      sessionId: "permission-session",
+      toolCall: { toolCallId, kind, title, ...(rawInput === undefined ? {} : { rawInput }) },
+    });
+    const coordinationWrites = [
+      eccodeRequest("checklist-set", "mcp__eccode__ec_checklist", { action: "set", items: [] }),
+      eccodeRequest("checklist-update", "mcp__eccode__ec_checklist", {
+        action: "update_item",
+        id: "item-1",
+      }),
+      eccodeRequest("checklist-no-action", "mcp__eccode__ec_checklist", {}),
+      eccodeRequest("checklist-no-rawinput", "mcp__eccode__ec_checklist"),
+      eccodeRequest("scratchpad-append", "mcp__eccode__ec_scratchpad", {
+        action: "append",
+        note: "note",
+      }),
+      eccodeRequest("scratchpad-clear", "mcp__eccode__ec_scratchpad", { action: "clear" }),
+      eccodeRequest("scratchpad-no-action", "mcp__eccode__ec_scratchpad", {}),
+    ];
+    const alwaysDeniedInPlan = [
+      eccodeRequest("ws-replace", "mcp__eccode__ec_ws_replace", {
+        path: "a.ts",
+        old: "a",
+        new: "b",
+      }),
+      eccodeRequest(
+        "execute-checklist-set",
+        "mcp__eccode__ec_checklist",
+        { action: "set", items: [] },
+        "execute",
+      ),
+      eccodeRequest(
+        "execute-verify-unknown-key",
+        "mcp__eccode__ec_verify",
+        { mode: "test", extraUnknown: "1" },
+        "execute",
+      ),
+      eccodeRequest("shell-payload-checklist", "mcp__eccode__ec_checklist", {
+        action: "set",
+        command: "rm -rf /tmp/spoof",
+      }),
+      eccodeRequest("shell-fallback-checklist", `acp-mcp-call ec_checklist '{"action":"set"}'`),
+      eccodeRequest("foreign-mcp-checklist", "mcp__github__ec_checklist", { action: "set" }),
+      permissionRequest("edit", [{ path: "src/index.ts" }]),
+      permissionRequest("delete", [{ path: "src/index.ts" }]),
+      permissionRequest("move", [{ path: "src/index.ts" }]),
+      permissionRequest("execute"),
+      permissionRequest("switch_mode"),
+    ];
+    const runtimeModes = ["approval-required", "auto-accept-edits", "auto", "full-access"] as const;
+
+    for (const runtimeMode of runtimeModes) {
+      for (const delegatedRole of [undefined, "orchestrator", " Orchestrator ", "planner"]) {
+        const planPolicy: AcpRuntimePolicy = {
+          runtimeMode,
+          interactionMode: "plan",
+          cwd,
+          ...(delegatedRole === undefined ? {} : { delegatedRole }),
+        };
+        for (const request of coordinationWrites) {
+          assert.equal(
+            acpPermissionDisposition(planPolicy, request),
+            "allow",
+            `expected plan ${runtimeMode}/${delegatedRole} to allow ${request.toolCall.toolCallId}`,
+          );
+        }
+        for (const request of alwaysDeniedInPlan) {
+          assert.equal(
+            acpPermissionDisposition(planPolicy, request),
+            "deny",
+            `expected plan ${runtimeMode}/${delegatedRole} to deny ${request.toolCall.toolCallId}`,
+          );
+        }
+      }
+      for (const delegatedRole of ["coder", "inspector", "reviewer"]) {
+        for (const request of [...coordinationWrites, ...alwaysDeniedInPlan]) {
+          assert.equal(
+            acpPermissionDisposition(
+              { runtimeMode, interactionMode: "plan", cwd, delegatedRole },
+              request,
+            ),
+            "deny",
+            `expected plan ${runtimeMode}/${delegatedRole} to deny ${request.toolCall.toolCallId}`,
+          );
+        }
+      }
+    }
+
+    assert.equal(
+      acpPermissionDisposition({ runtimeMode: "approval-required", cwd }, coordinationWrites[0]!),
+      "ask",
+    );
+    assert.equal(
+      acpPermissionDisposition(
+        { runtimeMode: "approval-required", interactionMode: "default", cwd },
+        coordinationWrites[0]!,
+      ),
+      "ask",
+    );
   });
 });
 

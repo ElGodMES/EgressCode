@@ -411,6 +411,14 @@ export function acpPermissionDisposition(
           isUnconditionallyReadOnlyAcpPolicy(runtimePolicy))
       ) {
         return acpReadDisposition(runtimePolicy);
+      } else if (
+        toolKind === "other" &&
+        runtimePolicy.interactionMode === "plan" &&
+        (mcpTool === "ec_checklist" || mcpTool === "ec_scratchpad") &&
+        [undefined, "orchestrator"].includes(normalizeDelegatedRole(runtimePolicy.delegatedRole))
+      ) {
+        // Plan mode keeps coordination state writable for the root/orchestrator; planners pass above.
+        return acpReadDisposition(runtimePolicy);
       }
     }
   }

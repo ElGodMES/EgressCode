@@ -5806,7 +5806,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     );
 
     it.effect(
-      "allows read-only eccode MCP calls in Plan mode while denying write actions when approvals are never allowed",
+      "allows read-only and coordination-state eccode MCP calls in Plan mode while denying other writes when approvals are never allowed",
       () =>
         Effect.gen(function* () {
           const turn = yield* openPlanTurn("full-access", "never");
@@ -5815,6 +5815,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ["mcp__eccode__ec_verify_diff", { scopedOnly: true }],
             ["mcp__eccode__ec_checklist", { action: "read" }],
             ["mcp__eccode__ec_scratchpad", { action: "read" }],
+            ["mcp__eccode__ec_checklist", { action: "set", items: [] }],
+            ["mcp__eccode__ec_checklist", {}],
+            ["mcp__eccode__ec_scratchpad", { action: "append", note: "note" }],
+            ["mcp__eccode__ec_scratchpad", {}],
           ] as const) {
             const permission = yield* requestWrite(turn, toolName, toolInput);
             assert.equal(
@@ -5824,14 +5828,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             );
             if (permission.first.type !== "decision") return;
             assert.equal(permission.first.result?.behavior, "allow");
+            if (permission.first.result?.behavior === "allow") {
+              assert.deepEqual(permission.first.result.updatedInput, toolInput);
+            }
           }
 
           for (const [toolName, toolInput] of [
-            ["mcp__eccode__ec_checklist", { action: "set", items: [] }],
-            ["mcp__eccode__ec_checklist", {}],
-            ["mcp__eccode__ec_scratchpad", { action: "append", note: "note" }],
-            ["mcp__eccode__ec_scratchpad", {}],
             ["mcp__eccode__ec_ws_replace", { path: "a.ts", old: "a", new: "b" }],
+            ["Write", { file_path: "/workspace/a.ts", content: "a" }],
           ] as const) {
             const permission = yield* requestWrite(turn, toolName, toolInput);
             assert.equal(permission.first.type, "decision");

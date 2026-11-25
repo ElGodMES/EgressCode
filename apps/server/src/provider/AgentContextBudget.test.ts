@@ -26,7 +26,7 @@ import {
   formatCompactToolSignature,
   ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
 } from "../mcp/delegatedRootContext.ts";
-import { taskPrompt } from "../mcp/delegatedTaskModes.ts";
+import { HOST_ENVIRONMENT_GUIDANCE, taskPrompt } from "../mcp/delegatedTaskModes.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as McpToolExposure from "../mcp/McpToolExposure.ts";
@@ -273,6 +273,7 @@ it.effect("agent context matches the committed budget", () =>
         ),
       ),
       ...acpContextMeasurements(),
+      hostEnvironmentGuidanceBytes: utf8Bytes(HOST_ENVIRONMENT_GUIDANCE),
     };
 
     expect(measured.mcpToolListJsonBytes).toBeLessThanOrEqual(75_100);

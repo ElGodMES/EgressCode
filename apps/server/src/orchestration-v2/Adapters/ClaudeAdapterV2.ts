@@ -2691,6 +2691,12 @@ function isReadOnlyClaudeEccodeMcpToolCall(
   return false;
 }
 
+// Plan mode lets agents record checklist and scratchpad state; McpToolAccess still refuses per role.
+function isClaudeEccodeCoordinationStateToolCall(toolName: string): boolean {
+  const tool = parseClaudeEccodeMcpToolName(toolName);
+  return tool === "ec_checklist" || tool === "ec_scratchpad";
+}
+
 // request_secret can wait an hour; exceed Claude's default 60 s timeout.
 export const CLAUDE_EC_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
 
@@ -12500,7 +12506,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           const autoAllowReadOnlyEccodeMcp =
-            isReadOnlyClaudeEccodeMcpToolCall(toolName, toolInput) &&
+            (isReadOnlyClaudeEccodeMcpToolCall(toolName, toolInput) ||
+              (context.input.runtimePolicy.interactionMode === "plan" &&
+                isClaudeEccodeCoordinationStateToolCall(toolName))) &&
             (context.input.runtimePolicy.interactionMode === "plan" ||
               sandboxPolicyKindForClaudeRuntimePolicy(context.input.runtimePolicy) === "readOnly" ||
               (context.input.runtimePolicy.runtimeMode !== "approval-required" &&

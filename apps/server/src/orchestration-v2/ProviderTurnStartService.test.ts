@@ -34,11 +34,16 @@ import {
 } from "../mcp/WorkspaceRunState.ts";
 
 import {
+  HOST_ENVIRONMENT_GUIDANCE,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   PREINJECTED_STANDING_CHILD_PREAMBLE,
   STANDING_CHILD_PREAMBLE,
   taskPrompt,
 } from "../mcp/delegatedTaskModes.ts";
+import {
+  formatHostEnvironmentXml,
+  HostEnvironmentProbe,
+} from "../environment/HostEnvironmentProbe.ts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -83,6 +88,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { withInlineContext } from "./ContextHandoffDelivery.ts";
 import * as EventSink from "./EventSink.ts";
+import * as ExecutionTelemetryMonitor from "./ExecutionTelemetryMonitor.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -116,14 +122,18 @@ const normalize = (target: string) => {
   }
   return `/${parts.join("/")}`;
 };
-const layerWorktreeLocation = (worktreesDir = managedWorktreesDir, stateDir?: string) =>
+const layerWorktreeLocation = (
+  worktreesDir = managedWorktreesDir,
+  stateDir?: string,
+  serverSettings?: Parameters<typeof ServerSettings.layerTest>[0],
+) =>
   Layer.mergeAll(
     Path.layer,
     Layer.mock(ServerConfig.ServerConfig)({
       worktreesDir,
       stateDir,
     } as ServerConfig.ServerConfig["Service"]),
-    ServerSettings.layerTest(),
+    ServerSettings.layerTest(serverSettings),
   );
 
 function startWithMissingWorktree(
@@ -497,6 +507,9 @@ function makeLocalCommandHarness(input: {
   readonly beforeTeamTurn?: Effect.Effect<void>;
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
   readonly fileSystem?: FileSystem.FileSystem;
+  readonly hostEnvironmentXml?: string;
+  readonly telemetryMonitor?: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
+  readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
   readonly createdBy?: "agent" | "system";
@@ -1490,7 +1503,19 @@ function makeLocalCommandHarness(input: {
         Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)(
           input.allowRecoveryHandoff === true ? { allocate: () => Effect.succeed(1) } : {},
         ),
-        layerWorktreeLocation(input.worktreesDir, input.stateDir),
+        layerWorktreeLocation(input.worktreesDir, input.stateDir, input.serverSettings),
+        input.hostEnvironmentXml === undefined
+          ? Layer.empty
+          : Layer.succeed(HostEnvironmentProbe, {
+              getSnapshot: () => Effect.die("getSnapshot is unused"),
+              getFormattedXml: () => Effect.succeed(input.hostEnvironmentXml!),
+            }),
+        input.telemetryMonitor === undefined
+          ? Layer.empty
+          : Layer.succeed(
+              ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
+              input.telemetryMonitor,
+            ),
         input.fileSystem === undefined
           ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
           : Layer.succeed(FileSystem.FileSystem, input.fileSystem),
@@ -4629,6 +4654,321 @@ effectIt.effect(
       const sameSessionText = sameSessionHarness.startTurn.mock.calls[0]![0].message.text;
       expect(sameSessionText).toBe(turn2Prompt);
       expect(sameSessionText).not.toContain("<preinjected_workspace_context");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const hostEnvironmentXmlFixture = formatHostEnvironmentXml({
+  os: "win32",
+  arch: "x64",
+  shell: "powershell 5.1 (no '&&')",
+  runtimes: { node: "24.1.0", python: "3.12.4", git: "2.47.1", rustc: "1.90.0", cargo: "1.90.0" },
+  cli: { vp: "0.1.0", pnpm: "10.0.0", npm: "10.9.0" },
+  browsers: { chrome: "absent", msedge: "absent" },
+});
+const hostEnvironmentBlockFixture = `${HOST_ENVIRONMENT_GUIDANCE}\n\n${hostEnvironmentXmlFixture}`;
+const countOccurrences = (text: string, needle: string) => text.split(needle).length - 1;
+const delegatedChildLineage = {
+  parentThreadId: ThreadId.make("thread-delegated-parent"),
+  relationshipToParent: "subagent" as const,
+  rootThreadId: ThreadId.make("thread-delegated-parent"),
+};
+
+effectIt.effect.each(["native", "augmented", "team"] as const)(
+  "injects <host_environment> once on a root Turn 1 in %s mode",
+  (mode) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-host-env-root-" });
+      yield* fileSystem.writeFileString(
+        path.join(root, "AGENTS.md"),
+        "# Root Rules\nStay small.\n",
+      );
+      const telemetryMonitor = yield* ExecutionTelemetryMonitor.makeExecutionTelemetryMonitor();
+      const leadInstance = ProviderInstanceId.make("codex");
+      const coderInstance = ProviderInstanceId.make("claude");
+      const text =
+        mode === "team"
+          ? `${
+              buildAgentTeamLeadPrompt({
+                selections: [
+                  { instanceId: leadInstance, model: "gpt-5.4" },
+                  { instanceId: coderInstance, model: "claude-sonnet-4-6" },
+                ],
+                roleAssignments: {
+                  orchestrator: { instanceId: leadInstance, model: "gpt-5.4" },
+                  coder: { instanceId: coderInstance, model: "claude-sonnet-4-6" },
+                },
+                isFollowUp: false,
+                providerFor: (instanceId) => ({
+                  instanceId,
+                  displayName: instanceId,
+                  enabled: true,
+                  isAvailable: true,
+                  status: "ready",
+                }),
+              })!.leadPrompt
+            }\n\nImplement the change`
+          : mode === "augmented"
+            ? "Inspect parser streaming behavior"
+            : "Fix typo in README";
+      const harness = makeLocalCommandHarness({
+        text,
+        fileSystem,
+        workspaceRoot: root,
+        stateDir: root,
+        hostEnvironmentXml: hostEnvironmentXmlFixture,
+        telemetryMonitor,
+        serverSettings: {
+          adaptiveExecution:
+            mode === "augmented"
+              ? {
+                  executionMode: "augmented",
+                  capabilities: {
+                    scratchpadPolicy: "enabled",
+                    checklistPolicy: "disabled",
+                    teamPolicy: "disabled",
+                  },
+                }
+              : { executionMode: "auto" },
+        },
+      });
+
+      yield* harness.start;
+
+      const sent = harness.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+      expect(countOccurrences(sent, hostEnvironmentXmlFixture)).toBe(1);
+      expect(countOccurrences(sent, HOST_ENVIRONMENT_GUIDANCE)).toBe(1);
+      expect(sent).toContain(hostEnvironmentBlockFixture);
+      expect(sent).toContain(text);
+      if (mode === "native") {
+        const snapshot = yield* telemetryMonitor.getSnapshot(
+          String(harness.projection().thread.id),
+        );
+        expect(snapshot.contextInjectionBytes).toBe(0);
+        expect(yield* fileSystem.exists(path.join(root, "scratchpads"))).toBe(false);
+        expect(sent).not.toContain("<preinjected_workspace_context");
+      }
+      if (mode === "team") {
+        expect(sent).toContain('<preinjected_workspace_context root="');
+        expect(sent.indexOf(hostEnvironmentXmlFixture)).toBeLessThan(
+          sent.indexOf('<preinjected_workspace_context root="'),
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "re-injects root <host_environment> on a fresh failover session but not on Turn 2 of the same native session",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const stateDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-host-env-same-" });
+      const turn1Prompt = "Fix typo in README";
+      const turn2Prompt = "Continue where you left off.";
+
+      const failoverHarness = makeLocalCommandHarness({
+        text: turn2Prompt,
+        modelSwitch: { from: "gpt-5.4" },
+        allowRecoveryHandoff: true,
+        hostEnvironmentXml: hostEnvironmentXmlFixture,
+      });
+      const initial = failoverHarness.projection();
+      const baseThread = initial.providerThreads[0]!;
+      failoverHarness.setProjection({
+        ...initial,
+        runs: initial.runs.map((candidate, index) =>
+          index === 0 ? { ...candidate, startedAt: initial.updatedAt } : candidate,
+        ),
+        messages: [
+          {
+            ...initial.messages[0]!,
+            id: MessageId.make("msg-root-host-1"),
+            runId: initial.runs[0]!.id,
+            text: turn1Prompt,
+            createdAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+          },
+          ...initial.messages,
+        ],
+        providerThreads: [
+          {
+            ...baseThread,
+            nativeThreadRef: {
+              driver: baseThread.driver,
+              nativeId: "native-root-host-1",
+              strength: "strong" as const,
+            },
+          },
+        ],
+      });
+      failoverHarness.open.mockReturnValue(
+        Effect.succeed({
+          driver: baseThread.driver,
+          providerSession: failoverHarness.providerSession,
+          ensureThread: () =>
+            Effect.succeed({
+              ...baseThread,
+              nativeThreadRef: {
+                driver: baseThread.driver,
+                nativeId: "native-root-host-2",
+                strength: "strong" as const,
+              },
+            }),
+          resumeThread: () =>
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterEventStreamError({
+                driver: baseThread.driver,
+                providerSessionId: failoverHarness.providerSession.id,
+                cause: "native thread expired",
+              }),
+            ),
+          startTurn: failoverHarness.startTurn,
+        } as never),
+      );
+
+      yield* failoverHarness.start;
+
+      const failoverText = failoverHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(countOccurrences(failoverText, hostEnvironmentBlockFixture)).toBe(1);
+      expect(failoverText).toContain(turn2Prompt);
+
+      const sameSessionHarness = makeLocalCommandHarness({
+        text: turn2Prompt,
+        fileSystem,
+        stateDir,
+        hostEnvironmentXml: hostEnvironmentXmlFixture,
+      });
+      const sameInitial = sameSessionHarness.projection();
+      const sameBaseThread = {
+        ...sameInitial.providerThreads[0]!,
+        nativeThreadRef: {
+          driver: sameInitial.providerThreads[0]!.driver,
+          nativeId: "native-root-host-same-1",
+          strength: "strong" as const,
+        },
+      };
+      const sameTurn1Run = sameInitial.runs[0]!;
+      sameSessionHarness.setProjection({
+        ...sameInitial,
+        providerThreads: [sameBaseThread],
+        runs: sameInitial.runs.map((candidate, index) =>
+          index === 0 ? { ...candidate, startedAt: sameInitial.updatedAt } : candidate,
+        ),
+        attempts: [
+          {
+            ...sameInitial.attempts[0]!,
+            id: RunAttemptId.make("attempt-root-host-1"),
+            runId: sameTurn1Run.id,
+            attemptOrdinal: 1,
+            providerThreadId: sameBaseThread.id,
+            providerTurnId: ProviderTurnId.make("turn-root-host-1"),
+            nativeThreadId: sameBaseThread.nativeThreadRef.nativeId,
+            status: "completed" as const,
+            startedAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+            completedAt: DateTime.makeUnsafe("2026-09-04T11:05:00Z"),
+          },
+          ...sameInitial.attempts,
+        ],
+        providerTurns: [
+          {
+            id: ProviderTurnId.make("turn-root-host-1"),
+            providerThreadId: sameBaseThread.id,
+            nodeId: sameInitial.nodes[0]!.id,
+            runAttemptId: RunAttemptId.make("attempt-root-host-1"),
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "completed" as const,
+            startedAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+            completedAt: DateTime.makeUnsafe("2026-09-04T11:05:00Z"),
+          },
+          ...sameInitial.providerTurns,
+        ],
+        messages: [
+          {
+            ...sameInitial.messages[0]!,
+            id: MessageId.make("msg-root-host-same-1"),
+            runId: sameTurn1Run.id,
+            text: turn1Prompt,
+            createdAt: DateTime.makeUnsafe("2026-09-04T11:00:00Z"),
+          },
+          ...sameInitial.messages,
+        ],
+      });
+      sameSessionHarness.open.mockReturnValue(
+        Effect.succeed({
+          driver: sameBaseThread.driver,
+          providerSession: sameSessionHarness.providerSession,
+          ensureThread: () => Effect.succeed(sameBaseThread),
+          resumeThread: () => Effect.succeed(sameBaseThread),
+          startTurn: sameSessionHarness.startTurn,
+        } as never),
+      );
+
+      yield* sameSessionHarness.start;
+
+      expect(sameSessionHarness.startTurn).toHaveBeenCalledTimes(1);
+      expect(sameSessionHarness.startTurn.mock.calls[0]![0].message.text).toBe(turn2Prompt);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect.each(["with AGENTS.md", "without AGENTS.md", "already supplied"] as const)(
+  "injects delegated worktree <host_environment> once on Turn 1 (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktree = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-host-env-worktree-",
+      });
+      if (scenario === "with AGENTS.md") {
+        yield* fileSystem.writeFileString(
+          path.join(worktree, "AGENTS.md"),
+          "# Host Worktree Rules\nUse ec_verify.\n",
+        );
+      }
+      const text =
+        scenario === "already supplied"
+          ? taskPrompt(
+              { role: "implementation", task: "Implement the parser fix." },
+              { preinjectedRootContext: hostEnvironmentXmlFixture },
+            )
+          : taskPrompt({
+              role: "implementation",
+              isolation: "worktree",
+              task: "Implement the parser fix.",
+            });
+      const harness = makeLocalCommandHarness({
+        text,
+        fileSystem,
+        worktreePath: worktree,
+        stateDir: worktree,
+        hostEnvironmentXml: hostEnvironmentXmlFixture,
+      });
+      const projection = harness.projection();
+      harness.setProjection({
+        ...projection,
+        thread: { ...projection.thread, lineage: delegatedChildLineage },
+      });
+
+      yield* harness.start;
+
+      const sentText = harness.startTurn.mock.calls[0]?.[0]?.message.text ?? "";
+      expect(countOccurrences(sentText, hostEnvironmentXmlFixture)).toBe(1);
+      expect(countOccurrences(sentText, HOST_ENVIRONMENT_GUIDANCE)).toBe(1);
+      expect(sentText).toContain(hostEnvironmentBlockFixture);
+      if (scenario === "with AGENTS.md") {
+        expect(sentText).toContain(`<preinjected_workspace_context root="${worktree}">`);
+        expect(sentText.indexOf(hostEnvironmentXmlFixture)).toBeLessThan(
+          sentText.indexOf(`<preinjected_workspace_context root="${worktree}">`),
+        );
+        expect(sentText).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+        expect(sentText).not.toContain(STANDING_CHILD_PREAMBLE);
+      } else {
+        expect(sentText).not.toContain("<preinjected_workspace_context");
+        expect(sentText).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+        expect(sentText).toContain(STANDING_CHILD_PREAMBLE);
+        expect(sentText).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

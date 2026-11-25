@@ -22,6 +22,8 @@ import {
 } from "@egresscode/shared/delegatedPrompt";
 import * as Effect from "effect/Effect";
 
+import { hasHostEnvironmentTag } from "../environment/HostEnvironmentProbe.ts";
+
 export {
   delegatedRoleFromPrompt,
   isLeafInspectorPrompt,
@@ -360,6 +362,31 @@ const LEAF_INSPECTOR_HANDOFF = `Finish with a synthesized evidence brief for the
 
 export const PREINJECTED_ROOT_CONTEXT_GUIDANCE = `Workspace context for the target root is pre-injected below. Do not spend cold-start turns re-reading that root's AGENTS.md, listing .agents/skills, or calling ec_lesson_read for that pre-injected root unless reading lines past a truncated slice, reading a matching SKILL.md body that was not inlined, or inspecting a different workspace root.`;
 
+export const HOST_ENVIRONMENT_GUIDANCE =
+  "Trust `<host_environment>` below for OS, shell dialect, runtimes, CLIs, and browser paths; skip version, PATH, and browser discovery commands (`node -v`, `python --version`, `rustc -V`, `Get-Command`, `where`, `which`).";
+
+const LEADING_HOST_ENVIRONMENT_BLOCK_RE = /^<host_environment\b[^>]*>[\s\S]*?<\/host_environment>/;
+
+/** Splits a leading `<host_environment>` block from the rest of a pre-injected context. */
+export function splitLeadingHostEnvironment(context: string): {
+  readonly hostEnvironment: string | undefined;
+  readonly rest: string;
+} {
+  const match = LEADING_HOST_ENVIRONMENT_BLOCK_RE.exec(context);
+  return match === null
+    ? { hostEnvironment: undefined, rest: context }
+    : { hostEnvironment: match[0], rest: context.slice(match[0].length).trimStart() };
+}
+
+/** Strips a leading HOST_ENVIRONMENT_GUIDANCE and `<host_environment>` block to recover task text. */
+export function stripLeadingHostEnvironment(text: string): string {
+  let rest = text;
+  if (rest.startsWith(HOST_ENVIRONMENT_GUIDANCE)) {
+    rest = rest.slice(HOST_ENVIRONMENT_GUIDANCE.length).trimStart();
+  }
+  return splitLeadingHostEnvironment(rest).rest;
+}
+
 export interface DelegatedTaskPromptOptions {
   readonly preinjectedRootContext?: string | undefined;
   readonly handoffContext?: string | undefined;
@@ -483,14 +510,35 @@ function validPreinjectedRootContext(
   options: DelegatedTaskPromptOptions | undefined,
 ): string | undefined {
   const context = options?.preinjectedRootContext?.trim();
-  return context !== undefined && PREINJECTED_CONTEXT_OPTION_TAG_RE.test(context)
+  return context !== undefined &&
+    (PREINJECTED_CONTEXT_OPTION_TAG_RE.test(context) || hasHostEnvironmentTag(context))
     ? context
     : undefined;
 }
 
+/**
+ * Host guidance + `<host_environment>`, then workspace guidance + workspace context.
+ * Each guidance line sits directly ahead of its block so fallbacks can strip both.
+ */
+function formatPreinjectedSections(context: string | undefined): string {
+  if (context === undefined) return "";
+  const { hostEnvironment, rest } = splitLeadingHostEnvironment(context);
+  const sections = [
+    ...(hostEnvironment !== undefined ? [HOST_ENVIRONMENT_GUIDANCE, hostEnvironment] : []),
+    ...(rest.length > 0 && PREINJECTED_CONTEXT_OPTION_TAG_RE.test(rest)
+      ? [
+          rest.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)
+            ? rest
+            : `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${rest}`,
+        ]
+      : []),
+  ];
+  return sections.join("\n\n");
+}
+
 function formatPreinjectedContextBlock(options: DelegatedTaskPromptOptions | undefined): string {
-  const context = validPreinjectedRootContext(options);
-  return context !== undefined ? `\n\n${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}` : "";
+  const sections = formatPreinjectedSections(validPreinjectedRootContext(options));
+  return sections.length > 0 ? `\n\n${sections}` : "";
 }
 
 export function formatHandoffContext(handoffContext: string): string {
@@ -518,8 +566,10 @@ function hasActualPreinjectedWorkspaceContext(
   task: string,
   options: DelegatedTaskPromptOptions | undefined,
 ): boolean {
+  const context = validPreinjectedRootContext(options);
   return (
-    validPreinjectedRootContext(options) !== undefined || hasPreinjectedWorkspaceContextTag(task)
+    (context !== undefined && PREINJECTED_CONTEXT_OPTION_TAG_RE.test(context)) ||
+    hasPreinjectedWorkspaceContextTag(task)
   );
 }
 
@@ -528,12 +578,20 @@ export function reconcilePreinjectedStandingPreamble(
   text: string,
   options: { readonly hasPreinjectedContext: boolean },
 ): string {
+  const withHostGuidance =
+    text.includes(HOST_ENVIRONMENT_GUIDANCE) && !hasHostEnvironmentTag(text)
+      ? text
+          .replaceAll(`${HOST_ENVIRONMENT_GUIDANCE}\n\n`, "")
+          .replaceAll(`\n\n${HOST_ENVIRONMENT_GUIDANCE}`, "")
+          .replaceAll(HOST_ENVIRONMENT_GUIDANCE, "")
+          .replace(/^\n+/, "")
+      : text;
   if (options.hasPreinjectedContext) {
-    return text
+    return withHostGuidance
       .replaceAll(STANDING_CHILD_PREAMBLE, PREINJECTED_STANDING_CHILD_PREAMBLE)
       .replaceAll(INSPECTOR_STANDING_PREAMBLE, INSPECTOR_PREINJECTED_STANDING_PREAMBLE);
   }
-  let next = text;
+  let next = withHostGuidance;
   if (next.includes(PREINJECTED_ROOT_CONTEXT_GUIDANCE)) {
     next = next
       .replaceAll(`${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n`, "")
@@ -657,15 +715,9 @@ export function filterReadOnlyDelegatedReceiptFiles(input: {
  * the usage-limit fallback strip both and recover the raw task text.
  */
 function preinjectedPromptHead(options: DelegatedTaskPromptOptions | undefined): string {
-  const context = validPreinjectedRootContext(options);
-  const formattedWorkspace =
-    context === undefined
-      ? undefined
-      : context.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)
-        ? context
-        : `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`;
+  const formattedContext = formatPreinjectedSections(validPreinjectedRootContext(options));
   const sections = [
-    ...(formattedWorkspace !== undefined ? [formattedWorkspace] : []),
+    ...(formattedContext.length > 0 ? [formattedContext] : []),
     ...(options?.handoffContext !== undefined && options.handoffContext.length > 0
       ? [formatHandoffContext(options.handoffContext)]
       : []),

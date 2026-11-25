@@ -13,6 +13,7 @@ import * as Path from "effect/Path";
 import { describe, expect, it } from "@effect/vitest";
 
 import * as ServerConfig from "../config.ts";
+import { formatHostEnvironmentXml } from "../environment/HostEnvironmentProbe.ts";
 import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
 import { recoveryRole } from "../orchestration-v2/subagentUsageLimitFallback.ts";
 import {
@@ -29,6 +30,7 @@ import {
   delegatedRoleFromPrompt,
   filterReadOnlyDelegatedReceiptFiles,
   findDelegatedRole,
+  HOST_ENVIRONMENT_GUIDANCE,
   isIndependentReviewerRole,
   isLeafInspectorPrompt,
   isPlannerPrompt,
@@ -50,6 +52,7 @@ import {
   resolveSpecialistRoleId,
   reviewerDelegationModes,
   STANDING_CHILD_PREAMBLE,
+  stripLeadingHostEnvironment,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
 import * as WorkspaceRunState from "./WorkspaceRunState.ts";
@@ -707,6 +710,124 @@ describe("reconcilePreinjectedStandingPreamble", () => {
       hasPreinjectedContext: false,
     });
     expect(inspectorDowngraded).toBe(inspectorWithout);
+  });
+});
+
+describe("host environment pre-injection", () => {
+  const hostXml = formatHostEnvironmentXml({
+    os: "win32",
+    arch: "x64",
+    shell: "powershell 5.1 (no '&&')",
+    runtimes: { node: "24.1.0", python: "3.12.4", git: "2.47.1", rustc: "absent", cargo: "absent" },
+    cli: { vp: "0.1.0", pnpm: "10.0.0", npm: "10.9.0" },
+    browsers: { chrome: "absent", msedge: "absent" },
+  });
+  const workspace =
+    '<preinjected_workspace_context root="/repo">\n### AGENTS.md\n# Rules\n</preinjected_workspace_context>';
+  const hostBlock = `${HOST_ENVIRONMENT_GUIDANCE}\n\n${hostXml}`;
+  const occurrences = (text: string, needle: string) => text.split(needle).length - 1;
+
+  it("exports a one-line guidance that trusts <host_environment> and skips discovery commands", () => {
+    expect(HOST_ENVIRONMENT_GUIDANCE).not.toMatch(/[\r\n\u2014]/);
+    for (const token of [
+      "<host_environment>",
+      "node -v",
+      "python --version",
+      "rustc -V",
+      "Get-Command",
+      "where",
+      "which",
+    ]) {
+      expect(HOST_ENVIRONMENT_GUIDANCE).toContain(token);
+    }
+  });
+
+  it("emits the guidance once ahead of a leading <host_environment> alongside workspace context", () => {
+    for (const role of ["general", "implementation", "planner", "inspector", "review"] as const) {
+      const prompt = taskPrompt(
+        { role, task: "Fix the queue." },
+        { preinjectedRootContext: `${hostXml}\n\n${workspace}` },
+      );
+      expect(occurrences(prompt, HOST_ENVIRONMENT_GUIDANCE), role).toBe(1);
+      expect(occurrences(prompt, hostXml), role).toBe(1);
+      expect(prompt, role).toContain(hostBlock);
+      expect(prompt.indexOf(hostXml), role).toBeLessThan(
+        prompt.indexOf("<preinjected_workspace_context"),
+      );
+      expect(prompt, role).toContain(`${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${workspace}`);
+      if (role !== "inspector") {
+        expect(prompt, role).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+        expect(prompt, role).not.toContain(STANDING_CHILD_PREAMBLE);
+      }
+    }
+  });
+
+  it("keeps the standing preamble when only <host_environment> is pre-injected", () => {
+    for (const role of ["general", "implementation", "planner"] as const) {
+      const prompt = taskPrompt(
+        { role, task: "Fix the queue." },
+        { preinjectedRootContext: hostXml },
+      );
+      expect(occurrences(prompt, hostBlock), role).toBe(1);
+      expect(prompt, role).toContain(STANDING_CHILD_PREAMBLE);
+      expect(prompt, role).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(prompt, role).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+    }
+    const inspector = leafInspectorTaskPrompt("Locate callers.", {
+      preinjectedRootContext: hostXml,
+    });
+    expect(inspector).toContain(hostBlock);
+    expect(inspector).toContain("Call ec_lesson_read");
+  });
+
+  it("omits the guidance when no <host_environment> is pre-injected", () => {
+    for (const role of ["general", "implementation", "planner", "inspector"] as const) {
+      const withWorkspace = taskPrompt(
+        { role, task: "Fix the queue." },
+        { preinjectedRootContext: workspace },
+      );
+      expect(withWorkspace, role).not.toContain(HOST_ENVIRONMENT_GUIDANCE);
+      expect(taskPrompt({ role, task: "Fix the queue." }), role).not.toContain(
+        HOST_ENVIRONMENT_GUIDANCE,
+      );
+    }
+  });
+
+  it("strips orphaned guidance in reconcilePreinjectedStandingPreamble only when <host_environment> is absent", () => {
+    const withHost = taskPrompt(
+      { role: "implementation", task: "Fix the queue." },
+      { preinjectedRootContext: hostXml },
+    );
+    for (const hasPreinjectedContext of [true, false]) {
+      expect(reconcilePreinjectedStandingPreamble(withHost, { hasPreinjectedContext })).toContain(
+        hostBlock,
+      );
+      const orphaned = withHost.replace(`\n\n${hostXml}`, "");
+      expect(orphaned).toContain(HOST_ENVIRONMENT_GUIDANCE);
+      const reconciled = reconcilePreinjectedStandingPreamble(orphaned, { hasPreinjectedContext });
+      expect(reconciled).not.toContain(HOST_ENVIRONMENT_GUIDANCE);
+      expect(reconciled).toContain("Fix the queue.");
+    }
+  });
+
+  it("recovers the delegated role after stripping a leading <host_environment> block", () => {
+    const firstUserPrompt = taskPrompt(
+      { task: "Team Coder: implement the route" },
+      { preinjectedRootContext: `${hostXml}\n\n${workspace}` },
+    );
+    expect(stripLeadingHostEnvironment(`${hostBlock}\n\nTeam Coder: go`)).toBe("Team Coder: go");
+    expect(
+      recoveryRole(
+        {
+          firstUserPrompt,
+          delegatedTaskId: NodeId.make("host-env-task"),
+          title: "Implement the route",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        },
+        DEFAULT_AGENT_ROLES,
+        undefined,
+      )?.id,
+    ).toBe("coder");
   });
 });
 

@@ -68,10 +68,15 @@ import {
 import {
   findDelegatedRole,
   hasPreinjectedWorkspaceContextTag,
+  HOST_ENVIRONMENT_GUIDANCE,
   isLeafInspectorPrompt,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   reconcilePreinjectedStandingPreamble,
 } from "../mcp/delegatedTaskModes.ts";
+import {
+  hasHostEnvironmentTag,
+  HostEnvironmentProbe,
+} from "../environment/HostEnvironmentProbe.ts";
 import { isLessonRole } from "../mcp/toolkits/lesson/tools.ts";
 import { resolveWorkspaceRunState, WorkspaceRunState } from "../mcp/WorkspaceRunState.ts";
 import {
@@ -609,6 +614,12 @@ export const layer: Layer.Layer<
     const layerTelemetryMonitor = yield* Effect.serviceOption(
       ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
     );
+    const layerHostEnvironmentProbe = yield* Effect.serviceOption(HostEnvironmentProbe);
+    const loadHostEnvironmentXml = Option.isNone(layerHostEnvironmentProbe)
+      ? Effect.undefined
+      : layerHostEnvironmentProbe.value
+          .getFormattedXml()
+          .pipe(Effect.catchCause(() => Effect.undefined));
     const layerAdapterRegistry = yield* Effect.serviceOption(
       ProviderAdapterRegistry.ProviderAdapterRegistryV2,
     );
@@ -1985,6 +1996,7 @@ export const layer: Layer.Layer<
       });
       let teamContext: string | undefined;
       let adaptiveContextNote: string | undefined;
+      let hostEnvironmentNote: string | undefined;
       const targetRun = resumeSource ?? run;
       const firstRun = projection.runs.reduce<OrchestrationV2Run | undefined>(
         (earliest, candidate) =>
@@ -1998,15 +2010,15 @@ export const layer: Layer.Layer<
         firstRun?.id === targetRun.id &&
         projection.providerTurns.length === 0;
       const telemetryMonitor = yield* resolveTelemetryMonitor;
-      if (
+      const isRootUserTurn =
         projection.thread.lineage.parentThreadId === null &&
         !isDelegatedAppThread(projection.thread) &&
         !goalCommand &&
         !isCompactionCommandMessage(providerMessage) &&
         !isSlashCommand &&
         !isPromptlessNativeResume &&
-        providerMessage.role === "user"
-      ) {
+        providerMessage.role === "user";
+      if (isRootUserTurn) {
         const adaptiveResult = yield* evaluateAdaptiveTurnContext({
           projection,
           run,
@@ -2036,6 +2048,13 @@ export const layer: Layer.Layer<
           return undefined;
         }
         delegatedContextAttempted = true;
+        if (!hasHostEnvironmentTag(providerMessage.text)) {
+          const hostEnvironmentXml = yield* loadHostEnvironmentXml;
+          hostEnvironmentNote =
+            hostEnvironmentXml === undefined
+              ? undefined
+              : `${HOST_ENVIRONMENT_GUIDANCE}\n\n${hostEnvironmentXml}`;
+        }
         // Worktree-isolated and remote delegates dispatch before their checkout binds,
         // so the workspace root context lands here on Turn 1 and on fresh failover
         // provider sessions instead of baking the parent's root into the stored prompt.
@@ -2096,7 +2115,14 @@ export const layer: Layer.Layer<
       }
       let compactionLedgerNote: string | undefined;
       const buildPromptNote = () =>
-        [restartNote, modelSwitchNote, teamContext, adaptiveContextNote, compactionLedgerNote]
+        [
+          restartNote,
+          modelSwitchNote,
+          hostEnvironmentNote,
+          teamContext,
+          adaptiveContextNote,
+          compactionLedgerNote,
+        ]
           .filter(Boolean)
           .join("\n\n");
       const tokenCap = yield* handoffTokenCapConfig.pipe(
@@ -2897,6 +2923,20 @@ export const layer: Layer.Layer<
       if (teamContext === undefined && canInjectDelegatedWorktreeContext && !nativeThreadHasTurns) {
         teamContext = yield* loadDelegatedWorktreeContext();
       }
+      // Root turns get the host block once per native session; Mode A records no injection bytes.
+      if (
+        isRootUserTurn &&
+        !nativeThreadHasTurns &&
+        ![providerMessage.text, teamContext, adaptiveContextNote].some(
+          (part) => part !== undefined && hasHostEnvironmentTag(part),
+        )
+      ) {
+        const hostEnvironmentXml = yield* loadHostEnvironmentXml;
+        hostEnvironmentNote =
+          hostEnvironmentXml === undefined
+            ? undefined
+            : `${HOST_ENVIRONMENT_GUIDANCE}\n\n${hostEnvironmentXml}`;
+      }
       if (manualResume && unsentResumeMessage === undefined && session.resumeTurn === undefined) {
         yield* settleStartFailure({
           signal: "resume-unsupported",
@@ -3209,9 +3249,20 @@ export const layer: Layer.Layer<
               : sideChatHandoff.summaryText;
           const inlineDeliveryContext = delivery.context === userText ? "" : delivery.context;
           const basePromptNote = buildPromptNote();
+          const deliveredWorkspaceContext =
+            teamContext !== undefined && hasPreinjectedWorkspaceContextTag(inlineDeliveryContext);
+          const deliveredHostEnvironment =
+            hostEnvironmentNote !== undefined && hasHostEnvironmentTag(inlineDeliveryContext);
           const effectivePromptNote =
-            teamContext !== undefined && hasPreinjectedWorkspaceContextTag(inlineDeliveryContext)
-              ? [restartNote, modelSwitchNote, adaptiveContextNote, compactionLedgerNote]
+            deliveredWorkspaceContext || deliveredHostEnvironment
+              ? [
+                  restartNote,
+                  modelSwitchNote,
+                  deliveredHostEnvironment ? undefined : hostEnvironmentNote,
+                  deliveredWorkspaceContext ? undefined : teamContext,
+                  adaptiveContextNote,
+                  compactionLedgerNote,
+                ]
                   .filter(Boolean)
                   .join("\n\n")
               : basePromptNote;

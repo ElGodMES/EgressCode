@@ -342,6 +342,7 @@ export function makeAntigravityReadRepair() {
 
 const ANTIGRAVITY_LEADING_WRAPPER_TAGS = [
   "ec_code_instructions",
+  "host_environment",
   "preinjected_workspace_context",
   "handoff_context",
   "pull_request_linking",

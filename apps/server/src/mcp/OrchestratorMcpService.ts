@@ -196,9 +196,19 @@ import {
   resolveRuntimeMode,
   reviewerDelegationModes,
   runtimeModeRank,
+  splitLeadingHostEnvironment,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
+import { deriveCompletionReceiptStatus } from "./completionReceiptStatus.ts";
+import {
+  defaultDelegatedTokenBudget,
+  routineDelegatedInteractionMode,
+} from "./delegatedTaskDefaults.ts";
 import { resolveUsageSaverProfile } from "@egresscode/provider-core/adaptiveRouter";
+import {
+  hasHostEnvironmentTag,
+  HostEnvironmentProbe,
+} from "../environment/HostEnvironmentProbe.ts";
 import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
 import { resolveEffectiveSubagentBudget } from "../orchestration-v2/SubagentTokenBudgetGuard.ts";
 import { resolveCallerDelegatedRole } from "./delegatedRoleLineage.ts";
@@ -497,6 +507,13 @@ const PREINJECTED_WORKSPACE_CLOSE_TAG = "\n</preinjected_workspace_context>";
 function truncatePreinjectedWorkspaceContext(block: string, maxBytes: number): string | undefined {
   if (maxBytes <= 0 || block.length === 0) return undefined;
   if (Buffer.byteLength(block, "utf8") <= maxBytes) return block;
+  const { hostEnvironment, rest } = splitLeadingHostEnvironment(block);
+  if (hostEnvironment !== undefined) {
+    const hostBytes = Buffer.byteLength(`${hostEnvironment}\n\n`, "utf8");
+    if (Buffer.byteLength(hostEnvironment, "utf8") > maxBytes) return undefined;
+    const boundedRest = truncatePreinjectedWorkspaceContext(rest, maxBytes - hostBytes);
+    return boundedRest === undefined ? hostEnvironment : `${hostEnvironment}\n\n${boundedRest}`;
+  }
   if (
     !block.startsWith("<preinjected_workspace_context") ||
     !block.endsWith(PREINJECTED_WORKSPACE_CLOSE_TAG)
@@ -937,7 +954,14 @@ function extractChecksFromTurnItems(
   workspaceRoot: string,
   scopedFiles: ReadonlyArray<string>,
   checklistVerifyCmd?: string,
-): ReadonlyArray<CompletionReceiptCheck> {
+): {
+  readonly checks: ReadonlyArray<CompletionReceiptCheck>;
+  readonly recorded: ReadonlyArray<{
+    readonly check: CompletionReceiptCheck;
+    readonly editEpoch: number;
+  }>;
+  readonly finalEditEpoch: number;
+} {
   const recorded: Array<{
     readonly check: CompletionReceiptCheck;
     readonly editEpoch: number;
@@ -994,26 +1018,30 @@ function extractChecksFromTurnItems(
       normalizedCommand: summaryCommand.toLowerCase(),
     });
   }
-  return recorded
-    .filter((entry, index) => {
-      for (let later = index + 1; later < recorded.length; later += 1) {
-        const candidate = recorded[later]!;
-        if (
-          entry.normalizedCommand.length > 0 &&
-          candidate.normalizedCommand === entry.normalizedCommand
-        ) {
-          return false;
-        }
-        if (
-          candidate.check.source === entry.check.source &&
-          candidate.editEpoch > entry.editEpoch
-        ) {
-          return false;
-        }
+  const filtered = recorded.filter((entry, index) => {
+    for (let later = index + 1; later < recorded.length; later += 1) {
+      const candidate = recorded[later]!;
+      if (
+        entry.normalizedCommand.length > 0 &&
+        candidate.normalizedCommand === entry.normalizedCommand
+      ) {
+        return false;
       }
-      return true;
-    })
-    .map((entry) => entry.check);
+      if (candidate.check.source === entry.check.source && candidate.editEpoch > entry.editEpoch) {
+        return false;
+      }
+    }
+    return true;
+  });
+  return {
+    checks: filtered.map((entry) => entry.check),
+    recorded: recorded.map((entry) => ({
+      check: entry.check,
+      editEpoch: entry.editEpoch,
+      command: entry.normalizedCommand,
+    })),
+    finalEditEpoch: editEpoch,
+  };
 }
 
 const MIN_CONFIGURED_MAX_WAIT_TIMEOUT_MS = 1_000;
@@ -2481,6 +2509,7 @@ const make = Effect.gen(function* () {
   const layerTelemetryMonitor = yield* Effect.serviceOption(
     ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
   );
+  const layerHostEnvironmentProbe = yield* Effect.serviceOption(HostEnvironmentProbe);
   const resolveTelemetryMonitor = Effect.gen(function* () {
     const callMonitor = yield* Effect.serviceOption(
       ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
@@ -2840,7 +2869,7 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const loadChildRootContext = Effect.fn("OrchestratorMcpService.loadChildRootContext")(function* (
+  const loadChildWorkspace = Effect.fn("OrchestratorMcpService.loadChildWorkspace")(function* (
     parentThread: Pick<
       OrchestrationV2ThreadShell,
       "id" | "projectId" | "worktreePath" | "lineage" | "delegatedFrom" | "deletedAt"
@@ -2893,6 +2922,25 @@ const make = Effect.gen(function* () {
       Effect.provideService(Path.Path, pathService.value),
       Effect.catchCause(() => Effect.undefined),
     );
+  });
+
+  // The host block leads so Turn-1 bounding can keep it intact while trimming the workspace.
+  const loadChildRootContext = Effect.fn("OrchestratorMcpService.loadChildRootContext")(function* (
+    parentThread: Parameters<typeof loadChildWorkspace>[0],
+    taskText: string,
+    options?: Parameters<typeof loadChildWorkspace>[2],
+  ) {
+    const hostEnvironmentXml =
+      Option.isNone(layerHostEnvironmentProbe) || hasHostEnvironmentTag(taskText)
+        ? undefined
+        : yield* layerHostEnvironmentProbe.value
+            .getFormattedXml()
+            .pipe(Effect.catchCause(() => Effect.undefined));
+    const workspaceContext = yield* loadChildWorkspace(parentThread, taskText, options);
+    const sections = [hostEnvironmentXml, workspaceContext].filter(
+      (section): section is string => section !== undefined && section.length > 0,
+    );
+    return sections.length === 0 ? undefined : sections.join("\n\n");
   });
 
   const formatDelegatedChecklistFailureReason = (
@@ -3395,19 +3443,19 @@ const make = Effect.gen(function* () {
       deletions = filteredReceipt.deletions;
     }
 
-    const checks = extractChecksFromTurnItems(
+    const extractedChecks = extractChecksFromTurnItems(
       receiptTurnItems,
       receiptRoot,
       files,
       checklistVerifyCmd,
     );
-    const receiptStatus: CompletionReceiptSummary["status"] =
-      input.status !== "completed" ||
-      checks.some((check) => check.exitCode !== 0 || check.errorCount > 0)
-        ? "failed"
-        : checks.length > 0 || files.length === 0
-          ? "passed"
-          : "partial";
+    const checks = extractedChecks.checks;
+    const receiptStatus: CompletionReceiptSummary["status"] = deriveCompletionReceiptStatus({
+      terminalStatus: input.status,
+      fileCount: files.length,
+      recorded: extractedChecks.recorded,
+      finalEditEpoch: extractedChecks.finalEditEpoch,
+    });
     const completedAt = DateTime.formatIso(
       input.terminalRun?.completedAt ?? input.task.completedAt ?? (yield* DateTime.now),
     );
@@ -7503,12 +7551,14 @@ const make = Effect.gen(function* () {
           input.tokenBudget !== undefined
             ? yield* validateAndNormalizeTokenBudget(input.tokenBudget)
             : yield* serverSettings.getSettings.pipe(
-                Effect.map((settings) =>
-                  resolveRoleTokenBudget(settings, requestedOwnerRole, {
-                    projectId: parent.thread.projectId,
-                    prompt: input.task,
-                    title: input.title,
-                  }),
+                Effect.map(
+                  (settings) =>
+                    resolveRoleTokenBudget(settings, requestedOwnerRole, {
+                      projectId: parent.thread.projectId,
+                      prompt: input.task,
+                      title: input.title,
+                    }) ??
+                    defaultDelegatedTokenBudget({ role: requestedOwnerRole, tier: input.tier }),
                 ),
                 Effect.mapError(() =>
                   failure("orchestration_error", "Unable to read server settings."),
@@ -8193,11 +8243,21 @@ const make = Effect.gen(function* () {
               target,
               reviewerModes?.clampRuntimeMode ? { clampToCeiling: true } : undefined,
             );
-            const interactionMode = yield* resolveInteractionMode(
-              parent.thread.interactionMode,
-              delegateInput.interactionMode,
-              reviewerModes?.clampInteractionMode ? { clampToCeiling: true } : undefined,
-            );
+            // A routine implementation/review delegation with no explicit mode runs in
+            // default mode even when the parent is planning: it executes a bounded task
+            // rather than continuing the parent's deliberation.
+            const routineDefaultMode = routineDelegatedInteractionMode({
+              role: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
+              tier: delegateInput.tier,
+              interactionMode: delegateInput.interactionMode,
+            });
+            const interactionMode =
+              routineDefaultMode ??
+              (yield* resolveInteractionMode(
+                parent.thread.interactionMode,
+                delegateInput.interactionMode,
+                reviewerModes?.clampInteractionMode ? { clampToCeiling: true } : undefined,
+              ));
             let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
             let capturedRoot: string | undefined;
             let capturedBaseSha: string | null = null;
@@ -8381,15 +8441,20 @@ const make = Effect.gen(function* () {
                   ),
                 );
               }
-              resolvedTokenBudget = resolveRoleTokenBudget(
-                loadedSettings,
-                specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
-                {
-                  projectId: parent.thread.projectId,
-                  prompt: delegateInput.task,
-                  title: delegateInput.title,
-                },
-              );
+              resolvedTokenBudget =
+                resolveRoleTokenBudget(
+                  loadedSettings,
+                  specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
+                  {
+                    projectId: parent.thread.projectId,
+                    prompt: delegateInput.task,
+                    title: delegateInput.title,
+                  },
+                ) ??
+                defaultDelegatedTokenBudget({
+                  role: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
+                  tier: delegateInput.tier,
+                });
             }
             const dispatchedPrompt = taskPrompt(promptDelegateInput, {
               preinjectedRootContext: boundedPreinjectedRootContext,

@@ -29,6 +29,7 @@ import {
   findDelegatedRole,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   STANDING_CHILD_PREAMBLE,
+  stripLeadingHostEnvironment,
 } from "../mcp/delegatedTaskModes.ts";
 import type { ProjectionLimitRecoveryCandidate } from "./ProjectionStore.ts";
 
@@ -89,6 +90,7 @@ function stripDelegatedPromptBoilerplate(message: string | null | undefined): st
   if (rest.startsWith(STANDING_CHILD_PREAMBLE)) {
     rest = rest.slice(STANDING_CHILD_PREAMBLE.length).trimStart();
   }
+  rest = stripLeadingHostEnvironment(rest);
   if (rest.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)) {
     rest = rest
       .slice(PREINJECTED_ROOT_CONTEXT_GUIDANCE.length)

@@ -5,6 +5,7 @@ import {
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   PREINJECTED_STANDING_CHILD_PREAMBLE,
   STANDING_CHILD_PREAMBLE,
+  stripLeadingHostEnvironment,
 } from "./delegatedTaskModes.ts";
 
 export const MAX_STALLED_REVIEW_ATTEMPTS = 2;
@@ -135,6 +136,7 @@ function stripDelegatedTaskBoilerplate(message: string | null | undefined): stri
     if (rest.startsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)) {
       rest = rest.slice(PREINJECTED_STANDING_CHILD_PREAMBLE.length).trimStart();
     }
+    rest = stripLeadingHostEnvironment(rest);
     if (rest.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)) {
       rest = rest.slice(PREINJECTED_ROOT_CONTEXT_GUIDANCE.length).trimStart();
     }

@@ -231,6 +231,7 @@ import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
 import * as IdleCompactionService from "./orchestration-v2/IdleCompactionService.ts";
 import * as ExecutionTelemetryMonitor from "./orchestration-v2/ExecutionTelemetryMonitor.ts";
+import * as HostEnvironmentProbe from "./environment/HostEnvironmentProbe.ts";
 import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as RunFinalizationService from "./orchestration-v2/RunFinalizationService.ts";
@@ -773,9 +774,10 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(MilestoneHub.layer),
   Layer.provideMerge(layerOrchestrationApplication),
   Layer.provideMerge(
-    Layer.merge(
+    Layer.mergeAll(
       RuntimeLayer.layerEventInfrastructure,
       ExecutionTelemetryMonitor.ExecutionTelemetryMonitorLive,
+      HostEnvironmentProbe.layer,
     ),
   ),
   Layer.provideMerge(Layer.merge(ProjectStore.layer, ThreadSearch.layer)),

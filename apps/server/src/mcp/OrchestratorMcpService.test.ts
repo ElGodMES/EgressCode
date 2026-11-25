@@ -125,13 +125,20 @@ import {
   resolveCallerDriver,
 } from "./acpCallers.ts";
 import {
+  HOST_ENVIRONMENT_GUIDANCE,
   isLeafInspectorPrompt,
   isPlannerPrompt,
   LEAF_INSPECTOR_PROMPT_MARKER,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+  PREINJECTED_STANDING_CHILD_PREAMBLE,
   resolveRuntimeMode,
+  STANDING_CHILD_PREAMBLE,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
+import {
+  formatHostEnvironmentXml,
+  HostEnvironmentProbe,
+} from "../environment/HostEnvironmentProbe.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import type * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 
@@ -2719,6 +2726,60 @@ describe("OrchestratorMcpService provider resolution", () => {
     assert.notInclude(rendered, "<handoff_context");
   });
 
+  it("keeps a leading <host_environment> block intact while truncating Turn-1 workspace context", () => {
+    const hostXml = formatHostEnvironmentXml({
+      os: "linux",
+      arch: "x64",
+      shell: "bash 5.2.21",
+      runtimes: {
+        node: "24.1.0",
+        python: "absent",
+        git: "2.47.1",
+        rustc: "absent",
+        cargo: "absent",
+      },
+      cli: { vp: "absent", pnpm: "10.0.0", npm: "10.9.0" },
+      browsers: { chrome: "absent", msedge: "absent" },
+    });
+    const workspaceBody = Array.from(
+      { length: 140 },
+      (_, i) => `rule-${i}: ${"w".repeat(60)}`,
+    ).join("\n");
+    const workspaceContext = `<preinjected_workspace_context root="/repo">\n### AGENTS.md\n${workspaceBody}\n</preinjected_workspace_context>`;
+    const combined = `${hostXml}\n\n${workspaceContext}`;
+    const hostBytes = Buffer.byteLength(`${hostXml}\n\n`, "utf8");
+
+    const tight = OrchestratorMcpService.boundTurn1ContextBlocks({
+      preinjectedRootContext: combined,
+      maxBytes: hostBytes + 2_000,
+    });
+    assert.isDefined(tight.preinjectedRootContext);
+    assert.isTrue(tight.preinjectedRootContext!.startsWith(`${hostXml}\n\n`));
+    const boundedWorkspace = tight.preinjectedRootContext!.slice(hostBytes);
+    assert.isTrue(boundedWorkspace.startsWith('<preinjected_workspace_context root="/repo">\n'));
+    assert.isTrue(boundedWorkspace.endsWith("\n</preinjected_workspace_context>"));
+    assert.include(boundedWorkspace, "workspace context truncated");
+    assert.isAtMost(Buffer.byteLength(tight.preinjectedRootContext!, "utf8"), hostBytes + 2_000);
+
+    const hostOnlyBudget = OrchestratorMcpService.boundTurn1ContextBlocks({
+      preinjectedRootContext: combined,
+      maxBytes: hostBytes + 8,
+    });
+    assert.equal(hostOnlyBudget.preinjectedRootContext, hostXml);
+
+    assert.equal(
+      OrchestratorMcpService.boundTurn1ContextBlocks({ preinjectedRootContext: hostXml })
+        .preinjectedRootContext,
+      hostXml,
+    );
+    assert.isUndefined(
+      OrchestratorMcpService.boundTurn1ContextBlocks({
+        preinjectedRootContext: combined,
+        maxBytes: hostBytes - 10,
+      }).preinjectedRootContext,
+    );
+  });
+
   it("caps task_status for ACP callers on UTF-8 boundaries with a continuation hint", () => {
     const base: Parameters<typeof OrchestratorMcpService.capTaskStatusForInline>[0] = {
       taskId: NodeId.make("node:cap-task"),
@@ -3595,6 +3656,158 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.notInclude(prompts[1], "[coder-scoped]");
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "pre-injects <host_environment> once into delegate_task prompts with and without AGENTS.md",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const primaryRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-delegate-host-env-",
+          });
+          const emptyRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-delegate-host-env-empty-",
+          });
+          yield* fs.writeFileString(
+            path.join(primaryRoot, "AGENTS.md"),
+            "# Host Env Rules\nTrust the probe.\n",
+          );
+          const hostXml = formatHostEnvironmentXml({
+            os: "win32",
+            arch: "x64",
+            shell: "pwsh 7.5.0",
+            runtimes: {
+              node: "24.1.0",
+              python: "3.12.4",
+              git: "2.47.1",
+              rustc: "1.90.0",
+              cargo: "1.90.0",
+            },
+            cli: { vp: "0.1.0", pnpm: "10.0.0", npm: "10.9.0" },
+            browsers: { chrome: "absent", msedge: "absent" },
+          });
+          const probeCalls = yield* Ref.make(0);
+
+          const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+          const recordedTasks = yield* Ref.make<ReadonlyArray<unknown>>([]);
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.succeed(HostEnvironmentProbe, {
+              getSnapshot: () => Effect.die("getSnapshot is unused"),
+              getFormattedXml: () => Ref.update(probeCalls, (n) => n + 1).pipe(Effect.as(hostXml)),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              getThreadRecords: (threadId) =>
+                Ref.get(recordedTasks).pipe(
+                  Effect.map((tasks) =>
+                    threadId === parentThreadId ? parentProjection(tasks) : childProjection,
+                  ),
+                ),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  yield* Ref.update(dispatched, (prev) => [...prev, command]);
+                  if (command.type === "delegated_task.request") {
+                    const current = yield* Ref.get(recordedTasks);
+                    const createdTask = {
+                      id: NodeId.make(`node:host-env-${current.length + 1}`),
+                      threadId: parentThreadId,
+                      origin: "app_owned" as const,
+                      childThreadId,
+                      providerInstanceId: codexInstanceId,
+                      driver: "codex",
+                      model: "gpt-5.4",
+                      prompt: command.task,
+                      status: "completed",
+                      result: "ok",
+                    };
+                    yield* Ref.set(recordedTasks, [...current, createdTask]);
+                    return {
+                      sequence: current.length + 1,
+                      storedEvents: [{ event: { type: "subagent.updated", payload: createdTask } }],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              additionalWorkspaceRoots: [emptyRoot],
+              agentRoleAssignments: {
+                coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              },
+            }),
+            providerRegistryLayer([
+              providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                model: "gpt-5.4",
+              }),
+            ]),
+            adapterRegistryLayer([codexInstanceId]),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (requestedId) =>
+                Effect.succeed(
+                  requestedId === projectId
+                    ? Option.some({
+                        id: projectId,
+                        title: "Host Env",
+                        workspaceRoot: primaryRoot,
+                      } as Project)
+                    : Option.none(),
+                ),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* service.delegateTask(scope, {
+              role: "implementation",
+              task: "Fix the queue.",
+              clientRequestId: "host-env-primary",
+            });
+            yield* service.delegateTask(scope, {
+              role: "implementation",
+              task: `Workspace Root: ${emptyRoot}\nFix the empty root.`,
+              clientRequestId: "host-env-empty",
+            });
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+
+          const prompts = (yield* Ref.get(dispatched)).flatMap((cmd) =>
+            cmd.type === "delegated_task.request" ? [cmd.task] : [],
+          );
+          assert.lengthOf(prompts, 2);
+          const hostBlock = `${HOST_ENVIRONMENT_GUIDANCE}\n\n${hostXml}`;
+          for (const prompt of prompts) {
+            assert.equal(prompt.split(hostXml).length - 1, 1);
+            assert.equal(prompt.split(HOST_ENVIRONMENT_GUIDANCE).length - 1, 1);
+            assert.include(prompt, hostBlock);
+          }
+          const [primaryPrompt, emptyPrompt] = prompts as [string, string];
+          assert.include(primaryPrompt, `<preinjected_workspace_context root="${primaryRoot}">`);
+          assert.include(primaryPrompt, "# Host Env Rules");
+          assert.isBelow(
+            primaryPrompt.indexOf(hostXml),
+            primaryPrompt.indexOf("<preinjected_workspace_context root="),
+          );
+          assert.include(primaryPrompt, PREINJECTED_STANDING_CHILD_PREAMBLE);
+          assert.notInclude(primaryPrompt, STANDING_CHILD_PREAMBLE);
+          assert.notInclude(emptyPrompt, "<preinjected_workspace_context root=");
+          assert.notInclude(emptyPrompt, PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+          assert.include(emptyPrompt, STANDING_CHILD_PREAMBLE);
+          assert.notInclude(emptyPrompt, PREINJECTED_STANDING_CHILD_PREAMBLE);
+          assert.isAtLeast(yield* Ref.get(probeCalls), 2);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
