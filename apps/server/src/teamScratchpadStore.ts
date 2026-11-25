@@ -2731,24 +2731,40 @@ const readScratchpadIndex = Effect.fn("TeamScratchpadStore.readScratchpadIndex")
   };
 });
 
+interface WorkspaceFileHashCacheEntry {
+  readonly status: "missing" | "skip" | "too_large" | "ok";
+  readonly hash?: string;
+}
+
 const hashWorkspaceFileIfExists = Effect.fn("TeamScratchpadStore.hashWorkspaceFileIfExists")(
-  function* (resolvedPath: string) {
+  function* (resolvedPath: string, cache?: Map<string, WorkspaceFileHashCacheEntry>) {
+    const cached = cache?.get(resolvedPath);
+    if (cached !== undefined) {
+      return cached;
+    }
     const fileSystem = yield* FileSystem.FileSystem;
     const stat = yield* fileSystem.stat(resolvedPath).pipe(
       Effect.asSome,
       Effect.catch(() => Effect.succeedNone),
     );
-    if (Option.isNone(stat)) return { status: "missing" as const };
-    if (stat.value.type !== "File") return { status: "skip" as const };
-    if (Number(stat.value.size) > MAX_HASHABLE_FILE_BYTES) {
-      return { status: "too_large" as const };
+    let outcome: WorkspaceFileHashCacheEntry;
+    if (Option.isNone(stat)) {
+      outcome = { status: "missing" };
+    } else if (stat.value.type !== "File") {
+      outcome = { status: "skip" };
+    } else if (Number(stat.value.size) > MAX_HASHABLE_FILE_BYTES) {
+      outcome = { status: "too_large" };
+    } else {
+      const bytes = yield* fileSystem.readFile(resolvedPath).pipe(
+        Effect.asSome,
+        Effect.catch(() => Effect.succeedNone),
+      );
+      outcome = Option.isNone(bytes)
+        ? { status: "skip" }
+        : { status: "ok", hash: sha256Hex(bytes.value) };
     }
-    const bytes = yield* fileSystem.readFile(resolvedPath).pipe(
-      Effect.asSome,
-      Effect.catch(() => Effect.succeedNone),
-    );
-    if (Option.isNone(bytes)) return { status: "skip" as const };
-    return { status: "ok" as const, hash: sha256Hex(bytes.value) };
+    cache?.set(resolvedPath, outcome);
+    return outcome;
   },
 );
 
@@ -2765,15 +2781,33 @@ const computeEntryFileHashes = Effect.fn("TeamScratchpadStore.computeEntryFileHa
   files: ReadonlyArray<string> | undefined,
 ) {
   if (files === undefined || files.length === 0) return undefined;
-  const hashes: Record<string, string> = {};
-  let hashedCount = 0;
+  const targets: Array<{ readonly fileKey: string; readonly resolved: string }> = [];
+  const uniqueResolved: Array<string> = [];
+  const seenResolved = new Set<string>();
   for (const fileKey of files) {
-    if (hashedCount >= MAX_HASHED_FILES_PER_ENTRY) break;
+    if (targets.length >= MAX_HASHED_FILES_PER_ENTRY) break;
     const resolved = resolveEntryFileOnDisk(fileKey, root);
     if (resolved === null) continue;
-    const outcome = yield* hashWorkspaceFileIfExists(resolved);
-    if (outcome.status === "ok") {
-      hashes[fileKey] = outcome.hash;
+    targets.push({ fileKey, resolved });
+    if (!seenResolved.has(resolved)) {
+      seenResolved.add(resolved);
+      uniqueResolved.push(resolved);
+    }
+  }
+  if (uniqueResolved.length === 0) return undefined;
+
+  const cache = new Map<string, WorkspaceFileHashCacheEntry>();
+  yield* Effect.forEach(uniqueResolved, (resolved) => hashWorkspaceFileIfExists(resolved, cache), {
+    concurrency: 8,
+    discard: true,
+  });
+
+  const hashes: Record<string, string> = {};
+  let hashedCount = 0;
+  for (const target of targets) {
+    const outcome = cache.get(target.resolved);
+    if (outcome?.status === "ok" && outcome.hash !== undefined) {
+      hashes[target.fileKey] = outcome.hash;
       hashedCount += 1;
     }
   }
@@ -2781,7 +2815,12 @@ const computeEntryFileHashes = Effect.fn("TeamScratchpadStore.computeEntryFileHa
 });
 
 const evaluateMetadataStaleness = Effect.fn("TeamScratchpadStore.evaluateMetadataStaleness")(
-  function* (metadata: ScratchpadEntryMetadata, supersededById: string | undefined, nowMs: number) {
+  function* (
+    metadata: ScratchpadEntryMetadata,
+    supersededById: string | undefined,
+    nowMs: number,
+    fileHashCache?: Map<string, WorkspaceFileHashCacheEntry>,
+  ) {
     const expiresMs =
       metadata.expiresAt !== undefined ? parseUtcIsoTimestamp(metadata.expiresAt) : null;
     if (expiresMs !== null && expiresMs <= nowMs) {
@@ -2810,7 +2849,7 @@ const evaluateMetadataStaleness = Effect.fn("TeamScratchpadStore.evaluateMetadat
       for (const [fileKey, expectedHash] of Object.entries(metadata.fileHashes)) {
         const resolved = resolveEntryFileOnDisk(fileKey, metadata.root);
         if (resolved === null) continue;
-        const current = yield* hashWorkspaceFileIfExists(resolved);
+        const current = yield* hashWorkspaceFileIfExists(resolved, fileHashCache);
         if (current.status === "missing") {
           removedFiles.push(fileKey);
         } else if (
@@ -2857,38 +2896,71 @@ function matchesScratchpadRootIsolation(
   return metadata.scope !== "project";
 }
 
+interface IndexedScratchpadLookup {
+  readonly indexed: ReadonlyArray<IndexedScratchpadEntry>;
+  readonly byIdempotencyKey: ReadonlyMap<string, ReadonlyArray<number>>;
+  readonly byText: ReadonlyMap<string, ReadonlyArray<number>>;
+  readonly usedIndices: Set<number>;
+}
+
+function createIndexedScratchpadLookup(
+  indexed: ReadonlyArray<IndexedScratchpadEntry>,
+): IndexedScratchpadLookup {
+  const byIdempotencyKey = new Map<string, Array<number>>();
+  const byText = new Map<string, Array<number>>();
+  for (let i = 0; i < indexed.length; i += 1) {
+    const entry = indexed[i]!;
+    if (entry.idempotencyKey !== undefined) {
+      const bucket = byIdempotencyKey.get(entry.idempotencyKey);
+      if (bucket === undefined) byIdempotencyKey.set(entry.idempotencyKey, [i]);
+      else bucket.push(i);
+    }
+    const textBucket = byText.get(entry.text);
+    if (textBucket === undefined) byText.set(entry.text, [i]);
+    else textBucket.push(i);
+  }
+  return {
+    indexed,
+    byIdempotencyKey,
+    byText,
+    usedIndices: new Set<number>(),
+  };
+}
+
 function findMatchingIndexedEntry(
   source: ScratchpadNoteEntry,
-  indexed: ReadonlyArray<IndexedScratchpadEntry>,
-  usedIndices: Set<number>,
+  lookup: IndexedScratchpadLookup,
 ): IndexedScratchpadEntry | undefined {
   if (source.idempotencyKey !== undefined) {
-    const idx = indexed.findIndex(
-      (candidate, i) => !usedIndices.has(i) && candidate.idempotencyKey === source.idempotencyKey,
-    );
-    if (idx >= 0) {
-      usedIndices.add(idx);
-      return indexed[idx];
+    const bucket = lookup.byIdempotencyKey.get(source.idempotencyKey);
+    if (bucket !== undefined) {
+      for (const idx of bucket) {
+        if (!lookup.usedIndices.has(idx)) {
+          lookup.usedIndices.add(idx);
+          return lookup.indexed[idx];
+        }
+      }
     }
   }
-  const exactIdx = indexed.findIndex(
-    (candidate, i) =>
-      !usedIndices.has(i) &&
-      candidate.text === source.text &&
-      (source.timestamp === undefined ||
-        candidate.timestamp === undefined ||
-        candidate.timestamp === source.timestamp),
-  );
-  if (exactIdx >= 0) {
-    usedIndices.add(exactIdx);
-    return indexed[exactIdx];
+  const textBucket = lookup.byText.get(source.text);
+  if (textBucket === undefined) return undefined;
+  for (const idx of textBucket) {
+    if (lookup.usedIndices.has(idx)) continue;
+    const candidate = lookup.indexed[idx]!;
+    if (
+      source.timestamp === undefined ||
+      candidate.timestamp === undefined ||
+      candidate.timestamp === source.timestamp
+    ) {
+      lookup.usedIndices.add(idx);
+      return candidate;
+    }
   }
-  const textIdx = indexed.findIndex(
-    (candidate, i) => !usedIndices.has(i) && candidate.text === source.text,
-  );
-  if (textIdx >= 0) {
-    usedIndices.add(textIdx);
-    return indexed[textIdx];
+  for (const idx of textBucket) {
+    if (!lookup.usedIndices.has(idx)) {
+      lookup.usedIndices.add(idx);
+      return lookup.indexed[idx];
+    }
   }
   return undefined;
 }
@@ -2905,7 +2977,7 @@ function tokenizeQuery(text: string): ReadonlyArray<string> {
 function normalizePathForScoring(filePath: string, root: string | undefined): string {
   const trimmed = filePath.trim().replace(/\\/gu, "/");
   if (root !== undefined && isAbsolutePath(filePath)) {
-    const rel = toWorkspaceRelativePosixPath(filePath, root);
+    const rel = toWorkspaceRelativePosixPath(root, filePath);
     if (rel !== null && rel !== undefined) return rel.toLowerCase();
   }
   return trimmed.replace(/^\.\//u, "").replace(/\/+$/u, "").toLowerCase();
@@ -3109,12 +3181,13 @@ const loadEvaluatedScratchpadCandidates = Effect.fn(
       ? normalizeProjectPathForComparison(queryRoot)
       : undefined;
   const normalizedAuthor = filters.author?.trim().toLowerCase();
-  const usedIndices = new Set<number>();
+  const indexedLookup = createIndexedScratchpadLookup(index.entries);
+  const fileHashCache = new Map<string, WorkspaceFileHashCacheEntry>();
   const candidates: Array<EvaluatedScratchpadCandidate> = [];
 
   for (let i = 0; i < parsedEntries.length; i += 1) {
     const source = parsedEntries[i]!;
-    const indexed = findMatchingIndexedEntry(source, index.entries, usedIndices);
+    const indexed = findMatchingIndexedEntry(source, indexedLookup);
     const baseMetadata: ScratchpadEntryMetadata = indexed?.metadata ?? {
       id: `legacy_${i}`,
       kind: "note",
@@ -3122,19 +3195,11 @@ const loadEvaluatedScratchpadCandidates = Effect.fn(
       verified: false,
       version: 1,
     };
-    const staleness = yield* evaluateMetadataStaleness(
-      baseMetadata,
-      indexed?.supersededById,
-      nowMs,
-    );
-    if (staleness.expired) continue;
-    const metadata = staleness.metadata;
-    if (filters.includeStale !== true && metadata.stale === true) continue;
-    if (!matchesScratchpadRootIsolation(metadata, queryRootKey)) continue;
-    if (filters.scope !== undefined && metadata.scope !== filters.scope) continue;
-    if (filters.kind !== undefined && metadata.kind !== filters.kind) continue;
-    if (filters.verifiedOnly === true && !metadata.verified) continue;
-    if (filters.excludeHypotheses === true && metadata.kind === "hypothesis") continue;
+    if (!matchesScratchpadRootIsolation(baseMetadata, queryRootKey)) continue;
+    if (filters.scope !== undefined && baseMetadata.scope !== filters.scope) continue;
+    if (filters.kind !== undefined && baseMetadata.kind !== filters.kind) continue;
+    if (filters.verifiedOnly === true && !baseMetadata.verified) continue;
+    if (filters.excludeHypotheses === true && baseMetadata.kind === "hypothesis") continue;
     if (normalizedAuthor !== undefined) {
       const entryAuthor = (source.author ?? indexed?.author)?.trim().toLowerCase();
       if (entryAuthor !== normalizedAuthor) continue;
@@ -3143,6 +3208,15 @@ const loadEvaluatedScratchpadCandidates = Effect.fn(
       const ts = source.timestampMs ?? indexed?.timestampMs;
       if (ts === undefined || ts < filters.sinceMs) continue;
     }
+    const staleness = yield* evaluateMetadataStaleness(
+      baseMetadata,
+      indexed?.supersededById,
+      nowMs,
+      fileHashCache,
+    );
+    if (staleness.expired) continue;
+    const metadata = staleness.metadata;
+    if (filters.includeStale !== true && metadata.stale === true) continue;
     candidates.push({
       source,
       heading: indexed?.heading ?? extractScratchpadEntryHeading(source.text),
@@ -5383,19 +5457,17 @@ export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratch
   if (scratchpadIndex.entries.length > 0 && scratchpad.raw.trim().length > 0) {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const parsedEntries = parseScratchpad(scratchpad.raw).entries;
-    const usedIndices = new Set<number>();
+    const indexedLookup = createIndexedScratchpadLookup(scratchpadIndex.entries);
+    const fileHashCache = new Map<string, WorkspaceFileHashCacheEntry>();
     metadataByEntryIndex = new Map();
     for (let i = 0; i < parsedEntries.length; i += 1) {
-      const indexed = findMatchingIndexedEntry(
-        parsedEntries[i]!,
-        scratchpadIndex.entries,
-        usedIndices,
-      );
+      const indexed = findMatchingIndexedEntry(parsedEntries[i]!, indexedLookup);
       if (indexed === undefined) continue;
       const staleness = yield* evaluateMetadataStaleness(
         indexed.metadata,
         indexed.supersededById,
         nowMs,
+        fileHashCache,
       );
       metadataByEntryIndex.set(i, staleness.metadata);
     }

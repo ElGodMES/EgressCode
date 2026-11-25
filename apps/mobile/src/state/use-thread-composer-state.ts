@@ -711,14 +711,23 @@ export function useThreadComposerState(input: {
       return null;
     }
     const modelSelection = draft.modelSelection ?? thread.modelSelection;
+    const nextTurnModelSelection =
+      resolveEffectiveNextTurnModelSelection({
+        selectedModelSelection: modelSelection ?? null,
+        isExistingTeam,
+        sendToTeam: false,
+        sendWithoutTeam: false,
+        roleAssignments: effectiveRoleAssignments,
+        orchestratorAvailable,
+      }) ?? modelSelection;
     const serverConfig = selectedEnvironmentRuntime?.serverConfig;
     const modelUnavailable =
       selectedEnvironmentRuntime?.connectionState === "connected" &&
-      isModelSelectionUnavailable(serverConfig, modelSelection, thread.projectId);
+      isModelSelectionUnavailable(serverConfig, nextTurnModelSelection, thread.projectId);
     const alertModelUnavailable = () => {
       const { title, detail } = describeUnavailableModelSelection(
         serverConfig,
-        modelSelection,
+        nextTurnModelSelection,
         thread.projectId,
       );
       Dialog.alert(title, detail);
@@ -943,7 +952,7 @@ export function useThreadComposerState(input: {
       !freshContext &&
       followUpDispatchMode === null &&
       appAtomRegistry.get(fullHistoryThreadKeysAtom)[threadKey] !== true &&
-      resumeCompactionTokens(modelSelection, text, metadata.createdAt) !== null;
+      resumeCompactionTokens(nextTurnModelSelection, text, metadata.createdAt) !== null;
     const messageId = MessageId.make(metadata.messageId);
     onWillEnqueue?.();
     clearThreadComposerError(threadKey);

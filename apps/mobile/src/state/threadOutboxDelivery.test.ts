@@ -7,11 +7,16 @@ import * as Fiber from "effect/Fiber";
 import {
   CommandId,
   ComposerContextId,
+  DEFAULT_AGENT_ROLES,
+  DEFAULT_UNIFIED_SETTINGS,
   EnvironmentId,
   MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  type OrchestrationV2ThreadProjection,
+  type ServerConfig,
 } from "@egresscode/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import { afterEach, beforeEach, vi } from "vite-plus/test";
@@ -168,6 +173,7 @@ import {
   prepareQueuedMessageAttachments,
   recoverEditedCreationAfterDelivery,
   removeAcknowledgedExistingThreadMessage,
+  resolveOutboxTurnDispatchPlan,
   restoreRejectedQueuedMessage,
 } from "./threadOutboxDelivery";
 
@@ -1018,4 +1024,109 @@ describe("thread outbox recovery rollback", () => {
       expect(appAtomRegistry.get(threadComposerErrorsAtom)[draftKey]?.message).toBe("too large");
     }),
   );
+});
+
+describe("resolveOutboxTurnDispatchPlan", () => {
+  const codexInstanceId = ProviderInstanceId.make("codex-mobile");
+  const claudeInstanceId = ProviderInstanceId.make("claude-mobile");
+  const codexSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
+  const claudeSelection = { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" };
+
+  function makeServerConfig(
+    adaptiveExecution: typeof DEFAULT_UNIFIED_SETTINGS.adaptiveExecution,
+  ): ServerConfig {
+    return {
+      providers: [
+        {
+          instanceId: codexInstanceId,
+          driver: ProviderDriverKind.make("codex"),
+          displayName: "Codex",
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-04-01T00:00:00.000Z",
+          models: [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: {} }],
+          slashCommands: [],
+          skills: [],
+        },
+        {
+          instanceId: claudeInstanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          displayName: "Claude",
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-04-01T00:00:00.000Z",
+          models: [
+            {
+              slug: "claude-sonnet-4-6",
+              name: "Sonnet 4.6",
+              isCustom: false,
+              capabilities: {},
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        },
+      ],
+      settings: {
+        ...DEFAULT_UNIFIED_SETTINGS,
+        agentRoles: [...DEFAULT_AGENT_ROLES],
+        agentRoleAssignments: {
+          orchestrator: claudeSelection,
+        },
+        adaptiveExecution,
+      },
+      environment: { capabilities: {} },
+    } as unknown as ServerConfig;
+  }
+
+  function makeExistingTeamThread(): OrchestrationV2ThreadProjection {
+    return {
+      thread: {
+        id: ThreadId.make("team-thread-1"),
+        agentRoles: [...DEFAULT_AGENT_ROLES],
+        agentRoleAssignments: {
+          orchestrator: claudeSelection,
+        },
+      },
+      messages: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+  }
+
+  it("suppresses team routing on an existing team thread when mode is augmented, manual without team enabled, or teamPolicy is disabled", () => {
+    const baseAdaptive = DEFAULT_UNIFIED_SETTINGS.adaptiveExecution;
+    const cases: ReadonlyArray<typeof baseAdaptive> = [
+      { ...baseAdaptive, executionMode: "augmented" },
+      {
+        ...baseAdaptive,
+        executionMode: "manual",
+        capabilities: { ...baseAdaptive.capabilities, teamPolicy: "auto" },
+      },
+      {
+        ...baseAdaptive,
+        executionMode: "auto",
+        capabilities: { ...baseAdaptive.capabilities, teamPolicy: "disabled" },
+      },
+    ];
+
+    for (const adaptiveExecution of cases) {
+      const result = resolveOutboxTurnDispatchPlan({
+        serverConfig: makeServerConfig(adaptiveExecution),
+        projectId: null,
+        threadProjection: makeExistingTeamThread(),
+        composerSelection: codexSelection,
+        messageText: "Investigate cross-surface dispatch parity",
+      });
+      expect(result).toMatchObject({
+        kind: "ready",
+        modelSelection: codexSelection,
+        messageText: "Investigate cross-surface dispatch parity",
+      });
+    }
+  });
 });

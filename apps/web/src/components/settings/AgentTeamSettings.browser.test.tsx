@@ -252,3 +252,68 @@ it("wraps cleanly at 300px, sanitizes fallback options, isolates primary/fallbac
     agentRoleAssignments: {},
   });
 });
+
+it("commits role renames on blur and preserves usageSaver when resetting adaptive strategy", async () => {
+  state.onPatch.mockReset();
+  using mount = narrowContainer();
+
+  function ControlledMixedSettings() {
+    const [settings, setSettings] = useState<UnifiedSettings>(() => ({
+      ...DEFAULT_UNIFIED_SETTINGS,
+      adaptiveExecution: {
+        ...DEFAULT_UNIFIED_SETTINGS.adaptiveExecution,
+        executionMode: "hybrid",
+        usageSaver: {
+          mode: "efficiency-first",
+          preserveVerificationQuality: false,
+        },
+      },
+    }));
+    state.onPatch.mockImplementation((patch: Partial<UnifiedSettings>) => {
+      setSettings((prev) => ({
+        ...prev,
+        ...patch,
+      }));
+    });
+    return (
+      <AgentTeamSettings
+        entries={entries}
+        providers={providers}
+        settings={settings}
+        environmentId={null}
+        scopeKey="test-adaptive-scope"
+        mixed={false}
+        modelDisabledReason={() => null}
+      />
+    );
+  }
+
+  await using _screen = await render(<ControlledMixedSettings />, { container: mount.container });
+
+  const coderInput = page.getByRole("textbox", { name: "Coder role name" });
+  await coderInput.fill("Implementer");
+  await page.getByRole("textbox", { name: "Orchestrator role name" }).click();
+  await expect
+    .poll(() =>
+      state.onPatch.mock.calls.some((call) =>
+        (call[0] as Partial<UnifiedSettings>).agentRoles?.some(
+          (role) => role.label === "Implementer",
+        ),
+      ),
+    )
+    .toBe(true);
+
+  const strategyReset = page.getByRole("button", { name: "execution strategy" });
+  await expect.element(strategyReset).toBeVisible();
+  await strategyReset.click();
+  const adaptivePatch = state.onPatch.mock.calls.at(-1)?.[0] as
+    | Partial<UnifiedSettings>
+    | undefined;
+  expect(adaptivePatch?.adaptiveExecution).toEqual({
+    ...DEFAULT_UNIFIED_SETTINGS.adaptiveExecution,
+    usageSaver: {
+      mode: "efficiency-first",
+      preserveVerificationQuality: false,
+    },
+  });
+});

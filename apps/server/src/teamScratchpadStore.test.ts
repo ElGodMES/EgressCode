@@ -1347,3 +1347,84 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "scores absolute-path file references accurately and memoizes repeated file hashes per scratchpad read",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-pad-hash-cache-" });
+        const repoDir = path.join(tempDir, "repo");
+        const stateDir = path.join(tempDir, "state");
+        yield* fs.makeDirectory(path.join(repoDir, "src"), { recursive: true });
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+
+        const targetFileAbs = path.join(repoDir, "src", "auth.ts");
+        const otherFileAbs = path.join(repoDir, "src", "unrelated.ts");
+        yield* fs.writeFileString(targetFileAbs, "export const verifyToken = () => true;\n");
+        yield* fs.writeFileString(otherFileAbs, "export const other = () => false;\n");
+
+        const configLayer = ServerConfig.ServerConfig.layerTest(repoDir, stateDir);
+        const scope = yield* teamScratchpadScope(ThreadId.make("thread:team-hash-cache")).pipe(
+          Effect.provide(configLayer),
+        );
+
+        yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          heading: "Other Finding",
+          note: "Observation about general utilities.",
+          kind: "verified_fact",
+          root: repoDir,
+          files: [otherFileAbs],
+        }).pipe(Effect.provide(configLayer));
+
+        yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          heading: "Auth Finding",
+          note: "Observation tied to absolute target file.",
+          kind: "note",
+          root: repoDir,
+          files: [targetFileAbs],
+        }).pipe(Effect.provide(configLayer));
+
+        yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          heading: "Second Auth Note",
+          note: "Follow-up note referencing the exact same file.",
+          kind: "note",
+          root: repoDir,
+          files: ["src/auth.ts"],
+        }).pipe(Effect.provide(configLayer));
+
+        let targetReadCalls = 0;
+        const countingFs = FileSystem.makeNoop({
+          ...fs,
+          readFile: (filePath) => {
+            if (path.resolve(filePath) === path.resolve(targetFileAbs)) {
+              targetReadCalls += 1;
+            }
+            return fs.readFile(filePath);
+          },
+        });
+        const countingLayer = Layer.mergeAll(
+          configLayer,
+          Layer.succeed(FileSystem.FileSystem, countingFs),
+        );
+
+        const relevant = yield* queryScratchpadRelevant(scope, {
+          root: repoDir,
+          files: [targetFileAbs],
+        }).pipe(Effect.provide(countingLayer));
+
+        expect(relevant.entries[0]?.heading).toBe("Second Auth Note");
+        expect(relevant.entries.some((entry) => entry.heading === "Auth Finding")).toBe(true);
+        expect(relevant.entries[0]?.score).toBeGreaterThan(
+          relevant.entries.find((entry) => entry.heading === "Other Finding")!.score,
+        );
+        // Two indexed entries reference targetFileAbs, yet disk read/hash runs only once per query.
+        expect(targetReadCalls).toBe(1);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);

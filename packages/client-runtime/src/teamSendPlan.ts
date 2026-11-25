@@ -690,7 +690,12 @@ export function resolveEffectiveAdaptiveExecutionSettings(
   override?: AdaptiveExecutionSettingsPatch | null | undefined,
 ): AdaptiveExecutionSettings {
   const customBudget: UsageSaverCustomBudget | undefined =
-    override?.usageSaver?.customBudget ?? base?.usageSaver?.customBudget;
+    base?.usageSaver?.customBudget !== undefined || override?.usageSaver?.customBudget !== undefined
+      ? {
+          ...base?.usageSaver?.customBudget,
+          ...override?.usageSaver?.customBudget,
+        }
+      : undefined;
   return {
     executionMode:
       override?.executionMode ??

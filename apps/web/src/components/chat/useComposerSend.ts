@@ -767,7 +767,11 @@ export function useComposerSend(input: ComposerSendInput) {
       activeThread !== undefined &&
       (teamThread?.agentRoles != null ||
         teamThread?.agentRoleAssignments != null ||
-        appAtomRegistry.get(teamThreadSelectionsAtom(activeThread.id)) === true ||
+        appAtomRegistry.get(
+          teamThreadSelectionsAtom(
+            scopedThreadKey(scopeThreadRef(activeThread.environmentId, activeThread.id)),
+          ),
+        ) === true ||
         isAgentTeamThread(threadMessages));
 
     const routeTeamSendOverride = readTeamSendOverride(
@@ -832,7 +836,9 @@ export function useComposerSend(input: ComposerSendInput) {
       effectiveAdaptiveSettings.capabilities.teamPolicy === "disabled" ||
       (!routeTeamSendOverride.sendToTeam &&
         (effectiveAdaptiveSettings.executionMode === "native" ||
-          effectiveAdaptiveSettings.executionMode === "augmented"));
+          effectiveAdaptiveSettings.executionMode === "augmented" ||
+          (effectiveAdaptiveSettings.executionMode === "manual" &&
+            effectiveAdaptiveSettings.capabilities.teamPolicy !== "enabled")));
     const teamSendResolution = teamDisabledByPolicy
       ? { kind: "none" as const }
       : resolveAgentTeamSend({
@@ -1687,7 +1693,14 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
-        if (agentTeamPlan) appAtomRegistry.set(teamThreadSelectionsAtom(threadIdForSend), true);
+        if (agentTeamPlan) {
+          appAtomRegistry.set(
+            teamThreadSelectionsAtom(
+              scopedThreadKey(scopeThreadRef(environmentId, threadIdForSend)),
+            ),
+            true,
+          );
+        }
         if (checkoutPullRequestUrl) {
           linkCheckoutPullRequest(
             scopeThreadRef(environmentId, threadIdForSend),

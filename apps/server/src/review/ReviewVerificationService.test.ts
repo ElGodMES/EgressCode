@@ -2436,4 +2436,210 @@ describe("ReviewVerificationService", () => {
         assert.strictEqual(untrackedExists, true);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "detects vite.config.ts run.tasks.typecheck and normalizes repo-root-prefixed files for subdirectory cwd",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-vite-tc-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-vite-tc-base-" });
+        const webDir = path.join(workspaceRoot, "apps", "web");
+        const webSrcDir = path.join(webDir, "src");
+        yield* fs.makeDirectory(webSrcDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          'packages:\n  - "apps/*"\n',
+        );
+        yield* fs.writeFileString(
+          path.join(webDir, "package.json"),
+          encodeJson({ name: "@acme/web", scripts: { test: "vp test run" } }),
+        );
+        yield* fs.writeFileString(
+          path.join(webDir, "vite.config.ts"),
+          'export default { run: { tasks: { typecheck: { command: "effect-tsgo tsrs --noEmit" } } } };\n',
+        );
+        yield* fs.writeFileString(path.join(webDir, "tsconfig.json"), "{}\n");
+        yield* fs.writeFileString(
+          path.join(webSrcDir, "view.ts"),
+          "export const v: number = 'x';\n",
+        );
+
+        const spawns: Array<RecordedSpawn> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            const inspected = inspectChildCommand(command);
+            spawns.push(inspected);
+            const joined = [inspected.command, ...inspected.args].join(" ");
+            if (joined.includes("run typecheck")) {
+              return Effect.succeed(
+                makeStaticHandle({
+                  exitCode: 2,
+                  stdout:
+                    "src/view.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+                }),
+              );
+            }
+          }
+          return Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" }));
+        });
+
+        const layer = makeTestLayer({ workspaceRoot, baseDir, spawner });
+        const [tcResult, lintResult] = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const tc = yield* service.verify({
+            mode: "typecheck",
+            cwd: TrimmedNonEmptyString.make(webDir),
+            files: [TrimmedNonEmptyString.make("apps/web/src/view.ts")],
+          });
+          const lint = yield* service.verify({
+            mode: "lint",
+            cwd: TrimmedNonEmptyString.make(webDir),
+            files: [TrimmedNonEmptyString.make("apps/web/src/view.ts")],
+          });
+          return [tc, lint] as const;
+        }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+        assert.strictEqual(tcResult.command, "vp run typecheck");
+        assert.strictEqual(tcResult.passed, false);
+        assert.strictEqual(tcResult.counts.targetFileErrors, 1);
+        assert.strictEqual(tcResult.counts.unrelatedErrors, 0);
+        assert.deepStrictEqual(spawns[0]?.args, ["run", "typecheck"]);
+        assert.deepStrictEqual(spawns[1]?.args, ["lint", "--format", "json", "src/view.ts"]);
+        assert.strictEqual(lintResult.passed, true);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "does not trip checklist circuit breaker or roll back files when scoped typecheck has zero targetFileErrors and only unrelatedErrors",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-oos-nobreaker-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-oos-nobreaker-base-" });
+        const appSrcDir = path.join(workspaceRoot, "apps", "app", "src");
+        yield* fs.makeDirectory(appSrcDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          'packages:\n  - "apps/*"\n',
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "package.json"),
+          encodeJson({ name: "@acme/app", scripts: { typecheck: "effect-tsgo tsrs --noEmit" } }),
+        );
+        yield* fs.writeFileString(path.join(appSrcDir, "cleanTarget.ts"), "export const ok = 1;\n");
+
+        const teamThreadId = ThreadId.make("thread:team-oos");
+        const coderThreadId = ThreadId.make("thread:coder-oos");
+        const baseSha = "b1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+
+        const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir);
+        const scope = yield* Effect.gen(function* () {
+          const teamScope = yield* teamScratchpadScope(teamThreadId);
+          yield* mutateTeamChecklist(teamScope, {
+            action: "set",
+            items: [
+              {
+                id: "item-oos",
+                text: "Edit cleanTarget.ts",
+                status: "in_progress",
+                owner: "Coder",
+                files: ["apps/app/src/cleanTarget.ts"],
+                baseSha,
+              },
+            ],
+          });
+          yield* recordTeamDelegatedTaskContext(teamScope, {
+            taskId: NodeId.make("task-coder-oos"),
+            childThreadId: coderThreadId,
+            checklistItemId: "item-oos",
+            ownerRole: "implementation",
+            baseSha,
+          });
+          return teamScope;
+        }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+
+        const gitCalls: Array<ReadonlyArray<string>> = [];
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            makeStaticHandle({
+              exitCode: 2,
+              stdout:
+                "src/unrelated.ts(1,14): error TS2322: Pre-existing error outside target files.\n",
+            }),
+          ),
+        );
+
+        const testLayer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner,
+          changedFiles: ["apps/app/src/cleanTarget.ts"],
+          gitExecute: (gitInput) =>
+            Effect.sync(() => {
+              gitCalls.push(gitInput.args);
+              return {
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: "",
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              };
+            }),
+        });
+
+        for (const _attempt of [1, 2, 3, 4]) {
+          const res = yield* Effect.gen(function* () {
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            return yield* service.verify(
+              {
+                mode: ScopedVerifyMode.make("typecheck"),
+                cwd: TrimmedNonEmptyString.make(workspaceRoot),
+                files: [TrimmedNonEmptyString.make("apps/app/src/cleanTarget.ts")],
+              },
+              {
+                teamScope: scope,
+                checklistItemId: "item-oos",
+                callerThreadId: coderThreadId,
+                isolation: "shared",
+              },
+            );
+          }).pipe(Effect.provide(testLayer));
+
+          assert.strictEqual(res.passed, false);
+          assert.strictEqual(res.counts.targetFileErrors, 0);
+          assert.strictEqual(res.counts.unrelatedErrors, 1);
+          assert.isFalse(res.failures.some((f) => f.code === "circuit_breaker_tripped"));
+        }
+
+        const checklist = yield* readTeamChecklist(scope);
+        const item = checklist.items.find((entry) => entry.id === "item-oos");
+        assert.strictEqual(item?.verificationRetryCount ?? 0, 0);
+        assert.strictEqual(item?.consecutiveSameRootErrorCount ?? 0, 0);
+        assert.strictEqual(item?.circuitBreakerTripped ?? false, false);
+        assert.strictEqual(item?.status, "in_progress");
+        assert.isFalse(
+          gitCalls.some(
+            (args) => args[0] === "reset" || args[0] === "clean" || args[0] === "checkout",
+          ),
+        );
+
+        const combinedCounts = parseScopedCheckChangedOutput({
+          stdoutText: [
+            "src/a.ts(1,1): error TS2322: Type mismatch.",
+            " Test Files  1 passed (1)",
+            "      Tests  3 passed (3)",
+          ].join("\n"),
+          stderrText: "",
+          exitCode: 2,
+          workspaceRoot,
+          fallbackFile: "src/a.ts",
+        });
+        assert.strictEqual(combinedCounts.counts.passed, 3);
+        assert.strictEqual(combinedCounts.counts.failed, 1);
+        assert.strictEqual(combinedCounts.counts.total, 4);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

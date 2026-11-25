@@ -1244,3 +1244,67 @@ it.effect(
       }).pipe(Effect.provide(protocolServerLayer));
     }),
 );
+
+it.effect(
+  "caches delegated role lookups across guarded MCP calls in WorkspaceRunState and fast-paths omitted checklist action",
+  () =>
+    Effect.gen(function* () {
+      const parentId = ThreadId.make("thread:cache-parent");
+      const coderId = ThreadId.make("thread:cache-coder");
+      let getThreadRecordsCalls = 0;
+
+      const shellOf = (threadId: ThreadId) =>
+        threadId === coderId
+          ? {
+              ...liveThreadShell(threadId),
+              lineage: {
+                rootThreadId: parentId,
+                parentThreadId: parentId,
+                relationshipToParent: "subagent" as const,
+              },
+            }
+          : liveThreadShell(threadId);
+
+      const threadsLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: (threadId) => Effect.succeed(shellOf(threadId)),
+        getThreadRecords: (threadId, _fields, filter) => {
+          getThreadRecordsCalls += 1;
+          return Effect.succeed({
+            ...idleThreadProjection(shellOf(threadId)),
+            subagents:
+              threadId === parentId && filter?.subagentChildThreadIds?.includes(coderId)
+                ? [
+                    {
+                      id: NodeId.make("task:cache-coder"),
+                      threadId: parentId,
+                      childThreadId: coderId,
+                      origin: "app_owned",
+                      prompt: taskPrompt({ role: "implementation", task: "Do work." }),
+                      title: null,
+                    } as OrchestrationV2Subagent,
+                  ]
+                : [],
+          });
+        },
+      });
+
+      const serverLayer = McpHttpServer.toolkitRegistration(ProbeToolkit, layerProbeHandlers).pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provideMerge(threadsLayer),
+        Layer.provideMerge(
+          ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-role-cache-" }),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const coderScope = threadCaller(coderId);
+        expect(yield* call("reads_as_caller", coderScope)).toBe("ran");
+        const callsAfterFirst = getThreadRecordsCalls;
+        expect(callsAfterFirst).toBeGreaterThan(0);
+
+        expect(yield* call("reads_as_caller", coderScope)).toBe("ran");
+        expect(yield* call("reads_as_caller", coderScope)).toBe("ran");
+        expect(getThreadRecordsCalls).toBe(callsAfterFirst);
+      }).pipe(Effect.provide(serverLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

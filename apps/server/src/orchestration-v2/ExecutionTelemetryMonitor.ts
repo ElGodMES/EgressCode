@@ -355,7 +355,7 @@ export function classifyTokenAttribution(input: {
   if (normalizedRole !== undefined && normalizedRole.length > 0) {
     return COORDINATION_ROLES.has(normalizedRole) ? "coordination" : "direct";
   }
-  return input.isRoot === false ? "direct" : "direct";
+  return "direct";
 }
 
 export function extractTelemetryTokensFromTurn(
@@ -634,14 +634,25 @@ function createScopeState(): MutableScopeState {
   };
 }
 
+const MAX_TELEMETRY_SCOPES = 256;
+
 function getOrCreateScope(
   scopes: Map<string, MutableScopeState>,
   scopeKey: string,
 ): MutableScopeState {
   let state = scopes.get(scopeKey);
-  if (state === undefined) {
-    state = createScopeState();
+  if (state !== undefined) {
+    // Refresh LRU order so active threads stay warm while old completed scopes evict cleanly.
+    scopes.delete(scopeKey);
     scopes.set(scopeKey, state);
+    return state;
+  }
+  state = createScopeState();
+  scopes.set(scopeKey, state);
+  while (scopes.size > MAX_TELEMETRY_SCOPES) {
+    const oldestKey = scopes.keys().next().value;
+    if (oldestKey === undefined) break;
+    scopes.delete(oldestKey);
   }
   return state;
 }

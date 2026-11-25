@@ -158,7 +158,7 @@ describe("Agent Team Send Plan", () => {
   it("verifies Coder and Inspector default roles and resolves Flash-tier Inspector with low effort", () => {
     const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
     expect(coder?.prompt).toContain(
-      "request at most one clarification round-trip through Orchestrator if requirements are ambiguous.",
+      "request at most one clarification through Orchestrator if ambiguous.",
     );
     const inspector = DEFAULT_AGENT_ROLES.find((role) => role.id === "inspector");
     expect(inspector).toBeDefined();

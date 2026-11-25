@@ -431,7 +431,7 @@ export const layerBotAdmin = HttpApiBuilder.group(
       )
       .handle(
         "revokeBotCredential",
-        Effect.fn("environment.botAdmin.mint")(
+        Effect.fn("environment.botAdmin.revoke")(
           function* (args) {
             yield* annotateEnvironmentRequest(args.endpoint.name);
             yield* requireEnvironmentScope(AuthAccessWriteScope);

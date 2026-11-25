@@ -2573,7 +2573,7 @@ export default function ChatView(props: ChatViewProps) {
     },
   );
   const teamSendOverride = readTeamSendOverride(teamSendOverridesByThreadKey, routeThreadKey);
-  const teamSelectionsForThread = useAtomValue(teamThreadSelectionsAtom(routeThreadRef.threadId));
+  const teamSelectionsForThread = useAtomValue(teamThreadSelectionsAtom(routeThreadKey));
   const isExistingTeamThread =
     isServerThread &&
     (serverProjection?.thread.agentRoles != null ||

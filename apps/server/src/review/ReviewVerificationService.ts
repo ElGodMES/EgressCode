@@ -214,6 +214,21 @@ function hasPackageTypecheckScript(manifestText: string): boolean {
   return typeof typecheck === "string" && typecheck.trim().length > 0;
 }
 
+const VITE_CONFIG_FILES = [
+  "vite.config.ts",
+  "vite.config.mts",
+  "vite.config.js",
+  "vite.config.mjs",
+] as const;
+
+function hasViteTypecheckTask(configText: string): boolean {
+  if (!configText.includes("typecheck")) return false;
+  const tasksMatch = /(?:^|[\s,{])["']?tasks["']?\s*:\s*\{/.exec(configText);
+  if (tasksMatch === null) return false;
+  const fromTasks = configText.slice(tasksMatch.index);
+  return /(?:^|[\s,{])["']?typecheck["']?\s*:/.test(fromTasks);
+}
+
 function rewriteTypeScriptSubdirPaths(
   pathService: Path.Path,
   workspaceRoot: string,
@@ -621,6 +636,36 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  const resolveDirectoryTypecheckSpec = Effect.fn(
+    "ReviewVerificationService.resolveDirectoryTypecheckSpec",
+  )(function* (stepCwd: string): Effect.fn.Return<ScopedVerifyCommandSpec | undefined> {
+    const manifestText = yield* fileSystem
+      .readFileString(path.join(stepCwd, "package.json"))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (manifestText !== null && hasPackageTypecheckScript(manifestText)) {
+      return { stepCwd, command: "vp", args: ["run", "typecheck"] };
+    }
+    for (const configFile of VITE_CONFIG_FILES) {
+      const configText = yield* fileSystem
+        .readFileString(path.join(stepCwd, configFile))
+        .pipe(Effect.orElseSucceed(() => null));
+      if (configText !== null && hasViteTypecheckTask(configText)) {
+        return { stepCwd, command: "vp", args: ["run", "typecheck"] };
+      }
+    }
+    const hasTsconfig = yield* fileSystem
+      .exists(path.join(stepCwd, "tsconfig.json"))
+      .pipe(Effect.orElseSucceed(() => false));
+    if (hasTsconfig) {
+      return {
+        stepCwd,
+        command: "vp",
+        args: ["exec", "tsc", "--noEmit", "--pretty", "false"],
+      };
+    }
+    return undefined;
+  });
+
   const resolveTypecheckCommands = Effect.fn("ReviewVerificationService.resolveTypecheckCommands")(
     function* (
       workspaceRoot: string,
@@ -633,30 +678,13 @@ export const make = Effect.gen(function* () {
           : lintFiles.some((file) => TYPESCRIPT_SOURCE_FILE.test(file))
             ? ["."]
             : [];
-      const commands: Array<{
-        readonly stepCwd: string;
-        readonly command: string;
-        readonly args: ReadonlyArray<string>;
-      }> = [];
+      const commands: Array<ScopedVerifyCommandSpec> = [];
 
       for (const dir of candidateDirs) {
         const stepCwd = dir === "." ? workspaceRoot : path.join(workspaceRoot, ...dir.split("/"));
-        const manifestText = yield* fileSystem
-          .readFileString(path.join(stepCwd, "package.json"))
-          .pipe(Effect.orElseSucceed(() => null));
-        if (manifestText !== null && hasPackageTypecheckScript(manifestText)) {
-          commands.push({ stepCwd, command: "vp", args: ["run", "typecheck"] });
-          continue;
-        }
-        const hasTsconfig = yield* fileSystem
-          .exists(path.join(stepCwd, "tsconfig.json"))
-          .pipe(Effect.orElseSucceed(() => false));
-        if (hasTsconfig) {
-          commands.push({
-            stepCwd,
-            command: "vp",
-            args: ["exec", "tsc", "--noEmit", "--pretty", "false"],
-          });
+        const spec = yield* resolveDirectoryTypecheckSpec(stepCwd);
+        if (spec !== undefined) {
+          commands.push(spec);
         }
       }
       return commands;
@@ -1608,6 +1636,63 @@ export const make = Effect.gen(function* () {
     return { runId: input.runId, cancelled: true };
   });
 
+  const resolveEnclosingWorkspaceRoot = Effect.fn(
+    "ReviewVerificationService.resolveEnclosingWorkspaceRoot",
+  )(function* (candidateCwd: string): Effect.fn.Return<string | undefined> {
+    let current = candidateCwd;
+    while (true) {
+      const hasWorkspaceManifest = yield* fileSystem
+        .exists(path.join(current, "pnpm-workspace.yaml"))
+        .pipe(Effect.orElseSucceed(() => false));
+      const hasGitMarker =
+        hasWorkspaceManifest ||
+        (yield* fileSystem
+          .exists(path.join(current, ".git"))
+          .pipe(Effect.orElseSucceed(() => false)));
+      if (hasGitMarker) {
+        return current;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return undefined;
+      current = parent;
+    }
+  });
+
+  const normalizeScopedFilesForCwd = Effect.fn(
+    "ReviewVerificationService.normalizeScopedFilesForCwd",
+  )(function* (
+    candidateCwd: string,
+    inputFiles: ReadonlyArray<string> | undefined,
+  ): Effect.fn.Return<ReadonlyArray<string> | undefined> {
+    if (inputFiles === undefined || inputFiles.length === 0) return inputFiles;
+    const enclosingRoot = yield* resolveEnclosingWorkspaceRoot(candidateCwd);
+    if (enclosingRoot === undefined) return inputFiles;
+    const relCwd = toWorkspaceRelativePosixPath(enclosingRoot, candidateCwd);
+    if (relCwd === undefined || relCwd.length === 0) return inputFiles;
+    const prefix = `${relCwd}/`;
+
+    const normalized: Array<string> = [];
+    for (const file of inputFiles) {
+      if (path.isAbsolute(file)) {
+        normalized.push(file);
+        continue;
+      }
+      const posixFile = file.replace(/\\/g, "/").replace(/^\.\//, "");
+      if (posixFile.startsWith(prefix)) {
+        const directExists = yield* fileSystem
+          .exists(path.resolve(candidateCwd, file))
+          .pipe(Effect.orElseSucceed(() => false));
+        const stripped = posixFile.slice(prefix.length);
+        if (!directExists && stripped.length > 0) {
+          normalized.push(stripped);
+          continue;
+        }
+      }
+      normalized.push(file);
+    }
+    return normalized;
+  });
+
   const resolveScopedTypecheckCommands = Effect.fn(
     "ReviewVerificationService.resolveScopedTypecheckCommands",
   )(function* (
@@ -1621,25 +1706,8 @@ export const make = Effect.gen(function* () {
       }
       return yield* resolveTypecheckCommands(candidateCwd, directDirs, []);
     }
-    const manifestText = yield* fileSystem
-      .readFileString(path.join(candidateCwd, "package.json"))
-      .pipe(Effect.orElseSucceed(() => null));
-    if (manifestText !== null && hasPackageTypecheckScript(manifestText)) {
-      return [{ stepCwd: candidateCwd, command: "vp", args: ["run", "typecheck"] }];
-    }
-    const hasTsconfig = yield* fileSystem
-      .exists(path.join(candidateCwd, "tsconfig.json"))
-      .pipe(Effect.orElseSucceed(() => false));
-    if (hasTsconfig) {
-      return [
-        {
-          stepCwd: candidateCwd,
-          command: "vp",
-          args: ["exec", "tsc", "--noEmit", "--pretty", "false"],
-        },
-      ];
-    }
-    return [{ stepCwd: candidateCwd, command: "vp", args: ["run", "typecheck"] }];
+    const spec = yield* resolveDirectoryTypecheckSpec(candidateCwd);
+    return [spec ?? { stepCwd: candidateCwd, command: "vp", args: ["run", "typecheck"] }];
   });
 
   const verify: ReviewVerificationService["Service"]["verify"] = Effect.fn(
@@ -1672,7 +1740,7 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    const files = validatedFiles.files;
+    const files = yield* normalizeScopedFilesForCwd(candidateCwd, validatedFiles.files);
     const fallbackFile = files?.[0] ?? "";
     const maxBytes = input.maxBytes ?? DEFAULT_SCOPED_VERIFY_MAX_BYTES;
     const hostEnv = yield* HostProcess.Environment;
@@ -1692,6 +1760,7 @@ export const make = Effect.gen(function* () {
     const finalizeScopedVerify = Effect.fn("ReviewVerificationService.finalizeScopedVerify")(
       function* (params: {
         readonly passed: boolean;
+        readonly failedSolelyOutOfScope?: boolean | undefined;
         readonly exitCode: number;
         readonly durationMs: number;
         readonly command: string;
@@ -1704,6 +1773,7 @@ export const make = Effect.gen(function* () {
         let counts = params.counts;
         const allFailures: Array<ScopedVerifyFailure> = [...params.allFailures];
         let effectiveRoot = candidateCwd;
+        let forbiddenViolationsCount = 0;
 
         const linkedItem = protocolContext.linkedItem;
         if (linkedItem !== undefined) {
@@ -1749,6 +1819,7 @@ export const make = Effect.gen(function* () {
               : {}),
             checklistItemId: linkedItem.id,
           });
+          forbiddenViolationsCount = forbiddenViolations.length;
           if (forbiddenViolations.length > 0) {
             for (const violation of forbiddenViolations) {
               allFailures.push(toForbiddenDiffScopedFailure(violation));
@@ -1762,22 +1833,28 @@ export const make = Effect.gen(function* () {
           }
         }
 
-        const rootErrorSignature = !passed
+        // Preserve overall exit failure on unrelated package errors without tripping item rollback.
+        const protocolPassed =
+          passed || (params.failedSolelyOutOfScope === true && forbiddenViolationsCount === 0);
+        const rootErrorSignature = !protocolPassed
           ? deriveScopedRootErrorSignature(allFailures, params.command, exitCode)
           : "";
         const breakerOutcome = yield* recordVerificationProtocolOutcome({
           protocolContext,
           effectiveRoot,
-          passed,
+          passed: protocolPassed,
           rootErrorSignature,
           evidenceKind,
-          summary: !passed
-            ? rootErrorSignature || `${input.mode} verify failed`
-            : `${input.mode} verify passed`,
+          summary:
+            protocolPassed && !passed
+              ? `${input.mode} verify passed on target files (0 target errors; ${counts.unrelatedErrors ?? 0} unrelated errors)`
+              : !protocolPassed
+                ? rootErrorSignature || `${input.mode} verify failed`
+                : `${input.mode} verify passed`,
           command: params.command || `ec_verify:${input.mode}`,
         });
         if (
-          !passed &&
+          !protocolPassed &&
           breakerOutcome !== undefined &&
           breakerOutcome.circuitBreakerTripped &&
           breakerOutcome.circuitBreakerSummary !== undefined
@@ -1904,8 +1981,15 @@ export const make = Effect.gen(function* () {
       });
       const passed =
         worstExitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
+      const failedSolelyOutOfScope =
+        !passed &&
+        files !== undefined &&
+        files.length > 0 &&
+        (parsed.counts.targetFileErrors ?? 0) === 0 &&
+        (parsed.counts.unrelatedErrors ?? 0) > 0;
       return yield* finalizeScopedVerify({
         passed,
+        failedSolelyOutOfScope,
         exitCode: worstExitCode,
         durationMs,
         command: formatScopedVerifyCommand(commands, candidateCwd),

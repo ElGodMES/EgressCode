@@ -20,6 +20,7 @@ import {
   resolveAdaptiveExecutionSendPlan,
   resolveAdaptiveTurnIdleCompaction,
   resolveAgentTeamSend,
+  resolveEffectiveAdaptiveExecutionSettings,
   toTeamSendProviderEntry,
 } from "@egresscode/client-runtime/team-send-plan";
 import {
@@ -191,6 +192,7 @@ export function resolveOutboxTurnDispatchPlan(input: {
       }
     : undefined;
 
+  const effectiveAdaptiveSettings = resolveEffectiveAdaptiveExecutionSettings(adaptiveSettings);
   const adaptivePlan = resolveAdaptiveExecutionSendPlan({
     adaptiveSettings,
     configuredIdleCompaction,
@@ -213,11 +215,19 @@ export function resolveOutboxTurnDispatchPlan(input: {
     };
   }
 
+  const teamDisabledByPolicy =
+    effectiveAdaptiveSettings.capabilities.teamPolicy === "disabled" ||
+    adaptivePlan.requestedMode === "native" ||
+    adaptivePlan.requestedMode === "augmented" ||
+    (adaptivePlan.requestedMode === "manual" &&
+      effectiveAdaptiveSettings.capabilities.teamPolicy !== "enabled");
   const explicitTeamRequested =
-    adaptivePlan.requestedMode === "team" && adaptivePlan.resolvedMode === "team";
+    !teamDisabledByPolicy &&
+    adaptivePlan.requestedMode === "team" &&
+    adaptivePlan.resolvedMode === "team";
   const teamResolution = resolveAgentTeamSend({
     sendToTeam: explicitTeamRequested,
-    sendWithoutTeam: adaptivePlan.requestedMode === "native",
+    sendWithoutTeam: teamDisabledByPolicy,
     isExistingTeam,
     multipleModelSelections: null,
     roleAssignments,
@@ -233,8 +243,9 @@ export function resolveOutboxTurnDispatchPlan(input: {
     };
   }
 
-  const activeTeamPlan =
-    adaptivePlan.teamPlan ?? (teamResolution.kind === "team" ? teamResolution.plan : null);
+  const activeTeamPlan = teamDisabledByPolicy
+    ? null
+    : (adaptivePlan.teamPlan ?? (teamResolution.kind === "team" ? teamResolution.plan : null));
   const effectiveModelSelection = activeTeamPlan?.selection ?? composerSelection;
   const effectiveMessageText = activeTeamPlan
     ? messageText.length > 0

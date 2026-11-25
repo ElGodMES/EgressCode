@@ -542,13 +542,26 @@ describe("resolveAdaptiveExecutionSendPlan", () => {
       {
         executionMode: "auto",
         orchestrationPolicy: { maxParallelAgents: 6, reservationConflictMode: "enforce" },
+        usageSaver: {
+          mode: "custom",
+          preserveVerificationQuality: true,
+          customBudget: { maxInputTokens: 64_000, maxParallelSubagents: 5 },
+        },
       },
-      { executionMode: "hybrid", capabilities: { scratchpadPolicy: "enabled" } },
+      {
+        executionMode: "hybrid",
+        capabilities: { scratchpadPolicy: "enabled" },
+        usageSaver: { customBudget: { maxParallelSubagents: 2 } },
+      },
     );
     expect(merged.executionMode).toBe("hybrid");
     expect(merged.capabilities.scratchpadPolicy).toBe("enabled");
     expect(merged.orchestrationPolicy.maxParallelAgents).toBe(6);
     expect(merged.orchestrationPolicy.reservationConflictMode).toBe("enforce");
+    expect(merged.usageSaver.customBudget).toEqual({
+      maxInputTokens: 64_000,
+      maxParallelSubagents: 2,
+    });
 
     const idleOff = resolveAdaptiveIdleCompactionMode({
       usageSaver: { mode: "efficiency-first", preserveVerificationQuality: true },

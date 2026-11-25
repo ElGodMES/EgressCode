@@ -382,7 +382,7 @@ export function resolveMultipleModelTargets(input: {
   });
 }
 
-export const teamThreadSelectionsAtom = Atom.family((_threadId: string) =>
+export const teamThreadSelectionsAtom = Atom.family((_threadKey: string) =>
   Atom.make<true | null>(null).pipe(Atom.keepAlive),
 );
 

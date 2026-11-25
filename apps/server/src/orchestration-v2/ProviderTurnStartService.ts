@@ -99,7 +99,7 @@ import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts"
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
-import { contextBoundaryOrdinal } from "./contextBoundary.ts";
+import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
   handoffTokenCapConfig,
@@ -614,6 +614,7 @@ export const layer: Layer.Layer<
     const layerThreadManagement = yield* Effect.serviceOption(
       ThreadManagementService.ThreadManagementService,
     );
+    const MAX_THREAD_ADAPTIVE_STATES = 256;
     const threadAdaptiveStates = new Map<
       string,
       {
@@ -621,6 +622,31 @@ export const layer: Layer.Layer<
         readonly lastTransitionTurnCount: number;
       }
     >();
+    const getThreadAdaptiveState = (key: string) => {
+      const value = threadAdaptiveStates.get(key);
+      if (value !== undefined) {
+        threadAdaptiveStates.delete(key);
+        threadAdaptiveStates.set(key, value);
+      }
+      return value;
+    };
+    const setThreadAdaptiveState = (
+      key: string,
+      value: {
+        readonly decision: AdaptiveExecutionDecision;
+        readonly lastTransitionTurnCount: number;
+      },
+    ) => {
+      if (threadAdaptiveStates.has(key)) {
+        threadAdaptiveStates.delete(key);
+      }
+      threadAdaptiveStates.set(key, value);
+      while (threadAdaptiveStates.size > MAX_THREAD_ADAPTIVE_STATES) {
+        const oldestKey = threadAdaptiveStates.keys().next().value;
+        if (oldestKey === undefined) break;
+        threadAdaptiveStates.delete(oldestKey);
+      }
+    };
 
     const resolveTelemetryMonitor = Effect.map(
       Effect.serviceOption(ExecutionTelemetryMonitor.ExecutionTelemetryMonitor),
@@ -797,7 +823,7 @@ export const layer: Layer.Layer<
         nowIso,
       } = input;
 
-      const inMemoryState = threadAdaptiveStates.get(scopeKey);
+      const inMemoryState = getThreadAdaptiveState(scopeKey);
       const priorDecision =
         inMemoryState?.decision ??
         existingScratchpad?.adaptiveDecision ??
@@ -874,7 +900,7 @@ export const layer: Layer.Layer<
       const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
 
       if (transitionResult.shouldTransition && transitionResult.transition !== null) {
-        threadAdaptiveStates.set(scopeKey, {
+        setThreadAdaptiveState(scopeKey, {
           decision,
           lastTransitionTurnCount: currentTurnCount,
         });
@@ -918,7 +944,7 @@ export const layer: Layer.Layer<
         return { decision, instructionOptions, teamContext: undefined, adaptiveContextNote };
       }
 
-      threadAdaptiveStates.set(scopeKey, {
+      setThreadAdaptiveState(scopeKey, {
         decision,
         lastTransitionTurnCount: inMemoryState?.lastTransitionTurnCount ?? 0,
       });
@@ -1012,11 +1038,19 @@ export const layer: Layer.Layer<
       const hasExistingChecklistState = (existingScratchpad?.checklist.length ?? 0) > 0;
       const hasExistingAdaptiveState = existingScratchpad?.adaptiveDecision !== undefined;
 
+      const priorDecisionForTelemetry =
+        getThreadAdaptiveState(scopeKey)?.decision ?? existingScratchpad?.adaptiveDecision;
+      const isTeamOrchestratorThread =
+        priorDecisionForTelemetry?.resolvedMode === "team" ||
+        projection.thread.agentRoles !== undefined ||
+        projection.thread.agentRoleAssignments !== undefined;
+
       for (const completedTurn of projection.providerTurns) {
         if (completedTurn.status === "completed") {
           yield* input.telemetryMonitor.recordProviderTurnUsage({
             scopeKey,
             isRoot: true,
+            ...(isTeamOrchestratorThread ? { role: "orchestrator" } : {}),
             turn: completedTurn,
           });
         }
@@ -1085,7 +1119,7 @@ export const layer: Layer.Layer<
           decidedAt: nowIso,
         });
         const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
-        threadAdaptiveStates.set(scopeKey, { decision, lastTransitionTurnCount: 0 });
+        setThreadAdaptiveState(scopeKey, { decision, lastTransitionTurnCount: 0 });
         yield* input.telemetryMonitor.startScope(scopeKey, {
           mode: decision.resolvedMode,
           usageSaver: usageSaverSettings,
@@ -1472,13 +1506,16 @@ export const layer: Layer.Layer<
           (handoff.transferId == null || !subagentResultTransfers.has(handoff.transferId)) &&
           isPendingForRun(handoff),
       );
-      // Carried forward until a provider turn accepts it, also after a provider switch.
-      const sideChatHandoff = projection.contextHandoffs.find(
+      // Carried forward until a provider turn accepts them, also after a provider switch. A fresh
+      // session starts without them, and an unscheduled fresh run retires them. A schedule's fresh
+      // run is a side conversation, so the thread's next turn still gets them.
+      const carriedSideChatHandoffs = projection.contextHandoffs.filter(
         (handoff) =>
           isSideChatHandoff(handoff) &&
           handoff.delivery === undefined &&
           isPendingForRun(handoff, true),
       );
+      const sideChatHandoff = run.freshContext === true ? undefined : carriedSideChatHandoffs[0];
       const nativeForkTransfer = projection.contextTransfers.find(
         (transfer) =>
           transfer.type === "fork" &&
@@ -1499,6 +1536,31 @@ export const layer: Layer.Layer<
           runId,
           cause: `Run ${runId} is missing its execution projection state.`,
         });
+      }
+      if (
+        carriedSideChatHandoffs.length > 0 &&
+        run.freshContext === true &&
+        !isScheduledFreshRun(run, projection.turnItems)
+      ) {
+        const updatedAt = yield* DateTime.now;
+        const retired = yield* eventSink.writeIfRunCurrent({
+          threadId: run.threadId,
+          runId,
+          activeAttemptId: attempt.id,
+          expectedStatus: "starting",
+          events: yield* Effect.forEach(carriedSideChatHandoffs, (handoff) =>
+            Effect.map(idAllocator.allocate.event({ threadId: projection.thread.id }), (id) => ({
+              id,
+              type: "context-handoff.updated" as const,
+              threadId: projection.thread.id,
+              runId: run.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: updatedAt,
+              payload: { ...handoff, status: "superseded" as const, updatedAt },
+            })),
+          ),
+        });
+        if (!retired.committed) return;
       }
       const manualResume =
         run.manualContinuationOfRunId !== undefined &&

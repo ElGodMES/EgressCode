@@ -20,7 +20,7 @@ import * as HostProcess from "@egresscode/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@egresscode/shared/relayAuth";
 import { resolveSpawnCommand } from "@egresscode/shared/shell";
 import rootPackageJson from "../package.json" with { type: "json" };
-import { EGRESS_CODE_UPDATE_FEED_URL } from "../apps/desktop/src/updates/egressUpdateFeed.ts";
+import { EGRESS_CODE_UPDATE_FEED_URL } from "@egresscode/shared/egressUpdateFeed";
 import desktopPackageJson from "../apps/desktop/package.json" with { type: "json" };
 import gnomeCaptureBundle from "../apps/desktop/gnome-extension/bundle.json" with { type: "json" };
 import serverPackageJson from "../apps/server/package.json" with { type: "json" };

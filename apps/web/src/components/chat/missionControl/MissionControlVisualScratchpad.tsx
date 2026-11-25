@@ -307,7 +307,7 @@ function ScratchpadEntryCard({
           {displayBody.length > 0 ? (
             <ChatMarkdown
               text={displayBody}
-              cwd={undefined}
+              cwd={root ?? undefined}
               threadRef={scopeThreadRef(environmentId, threadId)}
               className="max-w-full text-xs leading-relaxed text-muted-foreground"
             />

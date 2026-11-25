@@ -5,7 +5,6 @@ import {
   deriveExecutionModeTransitionViewModels,
   deriveExecutionTelemetryViewModel,
   flattenVisibleChecklistTree,
-  summarizeVerificationEvidence,
   type AdaptiveDecisionViewModel,
   type ChecklistDagExecutionStatus,
   type DerivedChecklistDagItem,
@@ -13,7 +12,6 @@ import {
   type ExecutionModeTransitionInput,
   type ExecutionModeTransitionViewModel,
   type ExecutionTelemetryViewModel,
-  type VerificationEvidenceSummary,
 } from "@egresscode/client-runtime/mission-control";
 import { scopeThreadRef } from "@egresscode/client-runtime/environment";
 import type {
@@ -49,7 +47,7 @@ import {
   ShieldCheckIcon,
   XCircleIcon,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useDiffPanelSessionStore, useDiffPanelStore } from "~/diffPanelStore";
 import { namedClipboardTarget, useCopyToClipboard } from "~/hooks/useCopyToClipboard";
@@ -461,11 +459,8 @@ function ChecklistDagItemRow({
     circuitBreakerSummary,
     lessonDistillationStatus,
     distilledLessonId,
+    verificationSummary,
   } = dagItem;
-  const verificationSummary: VerificationEvidenceSummary = summarizeVerificationEvidence(
-    item.verificationEvidence,
-    receipt,
-  );
   const blockingSet = new Set(blockingIds);
   const files = item.files ?? [];
   const dependsOn = item.dependsOn ?? [];
@@ -1023,6 +1018,24 @@ function ChecklistDagItemRow({
   );
 }
 
+const EMPTY_COLLAPSED_PARENTS: ReadonlySet<string> = new Set();
+
+interface ChecklistDagUiState {
+  readonly scopeKey: string;
+  readonly highlightedId: string | null;
+  readonly activeReceiptItem: DerivedChecklistDagItem | null;
+  readonly collapsedParentIds: ReadonlySet<string>;
+}
+
+function createChecklistDagUiState(scopeKey: string): ChecklistDagUiState {
+  return {
+    scopeKey,
+    highlightedId: null,
+    activeReceiptItem: null,
+    collapsedParentIds: EMPTY_COLLAPSED_PARENTS,
+  };
+}
+
 export function MissionControlChecklistDag({
   environmentId,
   threadId,
@@ -1039,14 +1052,33 @@ export function MissionControlChecklistDag({
   onOpenThread,
 }: MissionControlChecklistDagProps) {
   const gt = useGT();
-  const threadRef = scopeThreadRef(environmentId, threadId);
   const rowRefs = useRef<Map<string, HTMLLIElement>>(new Map());
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [highlightedId, setHighlightedId] = useState<string | null>(null);
-  const [activeReceiptItem, setActiveReceiptItem] = useState<DerivedChecklistDagItem | null>(null);
-  const [collapsedParentIds, setCollapsedParentIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
+  const [uiState, setUiState] = useState<ChecklistDagUiState>(() =>
+    createChecklistDagUiState(`${environmentId}:${threadId}`),
   );
+
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- clear pending highlight timer on unmount
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const scopeKey = `${environmentId}:${threadId}`;
+  const threadRef = scopeThreadRef(environmentId, threadId);
+  const activeUiState =
+    uiState.scopeKey === scopeKey ? uiState : createChecklistDagUiState(scopeKey);
+  const { highlightedId, activeReceiptItem, collapsedParentIds } = activeUiState;
+
+  const updateScopedUiState = (updater: (current: ChecklistDagUiState) => ChecklistDagUiState) => {
+    setUiState((current) =>
+      updater(current.scopeKey === scopeKey ? current : createChecklistDagUiState(scopeKey)),
+    );
+  };
 
   const effectiveDecision = adaptiveDecision ?? scratchpad?.adaptiveDecision ?? null;
   const effectiveTransitions = modeTransitions ?? scratchpad?.modeTransitions ?? [];
@@ -1075,25 +1107,21 @@ export function MissionControlChecklistDag({
   let failedVerificationCount = 0;
   let unverifiedCount = 0;
   for (const dagItem of dagItems) {
-    const summary = summarizeVerificationEvidence(
-      dagItem.item.verificationEvidence,
-      dagItem.receipt,
-    );
-    if (summary.status === "verified") verifiedCount += 1;
-    else if (summary.status === "failed") failedVerificationCount += 1;
+    if (dagItem.verificationSummary.status === "verified") verifiedCount += 1;
+    else if (dagItem.verificationSummary.status === "failed") failedVerificationCount += 1;
     else unverifiedCount += 1;
   }
   const hasVerificationSignals = verifiedCount > 0 || failedVerificationCount > 0;
 
   const toggleParentCollapse = (parentId: string) => {
-    setCollapsedParentIds((current) => {
-      const next = new Set(current);
+    updateScopedUiState((current) => {
+      const next = new Set(current.collapsedParentIds);
       if (next.has(parentId)) {
         next.delete(parentId);
       } else {
         next.add(parentId);
       }
-      return next;
+      return { ...current, collapsedParentIds: next };
     });
   };
 
@@ -1116,26 +1144,31 @@ export function MissionControlChecklistDag({
       }
       cursor = dagById.get(cursor)?.parentId ?? null;
     }
-    if (ancestorsToExpand.length > 0) {
-      setCollapsedParentIds((current) => {
-        const next = new Set(current);
-        for (const id of ancestorsToExpand) {
-          next.delete(id);
-        }
-        return next;
-      });
-    }
 
     const target = rowRefs.current.get(dependencyId);
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
-    setHighlightedId(dependencyId);
+    updateScopedUiState((current) => {
+      let nextCollapsed = current.collapsedParentIds;
+      if (ancestorsToExpand.length > 0) {
+        const updated = new Set(current.collapsedParentIds);
+        for (const id of ancestorsToExpand) {
+          updated.delete(id);
+        }
+        nextCollapsed = updated;
+      }
+      return { ...current, collapsedParentIds: nextCollapsed, highlightedId: dependencyId };
+    });
     if (highlightTimerRef.current !== null) {
       clearTimeout(highlightTimerRef.current);
     }
     highlightTimerRef.current = setTimeout(() => {
-      setHighlightedId((current) => (current === dependencyId ? null : current));
+      setUiState((current) =>
+        current.scopeKey === scopeKey && current.highlightedId === dependencyId
+          ? { ...current, highlightedId: null }
+          : current,
+      );
       highlightTimerRef.current = null;
     }, 2000);
   };
@@ -1230,7 +1263,9 @@ export function MissionControlChecklistDag({
                 onJumpToDependency={handleJumpToDependency}
                 onOpenFile={handleOpenFile}
                 onVerifyDiff={handleVerifyDiff}
-                onOpenReceipt={setActiveReceiptItem}
+                onOpenReceipt={(item) =>
+                  updateScopedUiState((current) => ({ ...current, activeReceiptItem: item }))
+                }
               />
             ))}
           </ul>
@@ -1240,7 +1275,9 @@ export function MissionControlChecklistDag({
       <CompletionReceiptDrawer
         open={activeReceiptItem !== null && activeReceiptItem.receipt !== null}
         onOpenChange={(open) => {
-          if (!open) setActiveReceiptItem(null);
+          if (!open) {
+            updateScopedUiState((current) => ({ ...current, activeReceiptItem: null }));
+          }
         }}
         receipt={activeReceiptItem?.receipt ?? null}
         taskLabel={activeReceiptItem?.item.text ?? null}
@@ -1252,7 +1289,7 @@ export function MissionControlChecklistDag({
           ? {
               onReverify: () => {
                 const target = activeReceiptItem;
-                setActiveReceiptItem(null);
+                updateScopedUiState((current) => ({ ...current, activeReceiptItem: null }));
                 handleVerifyDiff(target);
               },
             }

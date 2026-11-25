@@ -253,11 +253,9 @@ switch ($req.op) {
 
 const runRequest = Effect.fn("computerUse.runRequest")(function* (request: unknown) {
   if ((yield* HostProcess.Platform) !== "win32") {
-    return yield* Effect.fail(
-      new ComputerUseFailure({
-        message: "Computer use runs on the Windows desktop this server is on.",
-      }),
-    );
+    return yield* new ComputerUseFailure({
+      message: "Computer use runs on the Windows desktop this server is on.",
+    });
   }
   return yield* Effect.tryPromise({
     try: () =>

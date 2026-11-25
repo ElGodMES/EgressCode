@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
@@ -50,8 +51,13 @@ export class BotCredentialStore extends Context.Service<
     readonly mint: (input: {
       readonly name: string;
       readonly scope: BotCredentialScope;
-    }) => Effect.Effect<{ record: BotCredentialRecord; token: string }>;
-    readonly revoke: (id: BotCredentialId) => Effect.Effect<boolean>;
+    }) => Effect.Effect<
+      { record: BotCredentialRecord; token: string },
+      PlatformError.PlatformError | Schema.SchemaError
+    >;
+    readonly revoke: (
+      id: BotCredentialId,
+    ) => Effect.Effect<boolean, PlatformError.PlatformError | Schema.SchemaError>;
     readonly list: () => Effect.Effect<ReadonlyArray<BotCredentialListEntry>>;
     readonly verify: (
       token: string,
@@ -59,9 +65,9 @@ export class BotCredentialStore extends Context.Service<
       VerifiedBotCredential,
       BotCredentialUnknownError | BotCredentialRevokedError
     >;
-    readonly reload: () => Effect.Effect<void>;
+    readonly reload: () => Effect.Effect<void, PlatformError.PlatformError | Schema.SchemaError>;
   }
->()("BotCredentialStore") {}
+>()("ec/auth/BotCredentialStore") {}
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
@@ -76,8 +82,9 @@ const make = Effect.gen(function* () {
     .getOrCreateRandom(BOT_CREDENTIAL_PEPPER, 32)
     .pipe(Effect.orDie);
 
-  const decodeStore = Schema.decodeUnknownEffect(Schema.Array(BotCredentialRecordSchema));
-  const encodeStore = Schema.encodeEffect(Schema.Array(BotCredentialRecordSchema));
+  const BotCredentialStoreJson = Schema.fromJsonString(Schema.Array(BotCredentialRecordSchema));
+  const decodeStore = Schema.decodeUnknownEffect(BotCredentialStoreJson);
+  const encodeStore = Schema.encodeEffect(BotCredentialStoreJson);
 
   const digestToken = (token: string) =>
     Effect.sync(() =>
@@ -91,14 +98,14 @@ const make = Effect.gen(function* () {
       return;
     }
     const contents = yield* fileSystem.readFileString(storePath);
-    const decoded = yield* decodeStore(JSON.parse(contents));
+    const decoded = yield* decodeStore(contents);
     yield* Ref.set(recordsRef, decoded);
   });
 
   const persist = Effect.fn("BotCredentialStore.persist")(function* () {
     const records = yield* Ref.get(recordsRef);
     const encoded = yield* encodeStore(records);
-    yield* fileSystem.writeFileString(storePath, JSON.stringify(encoded, null, 2));
+    yield* fileSystem.writeFileString(storePath, encoded);
   });
 
   yield* load();
@@ -244,12 +251,14 @@ export const layerMemory = Layer.effect(
       } satisfies VerifiedBotCredential;
     });
 
+    const reload = Effect.fn("BotCredentialStore.reload")(function* () {});
+
     return BotCredentialStore.of({
       mint,
       revoke,
       list,
       verify,
-      reload: Effect.void,
+      reload,
     });
   }),
 );

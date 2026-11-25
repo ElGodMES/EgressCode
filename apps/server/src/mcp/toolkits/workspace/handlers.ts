@@ -632,109 +632,114 @@ interface CallerWorkspaceBinding {
   readonly boundViaExplicitRoot: boolean;
 }
 
-const resolveCallerWorkspaceBinding = Effect.fn("WorkspaceHandlers.resolveCallerWorkspaceBinding")(
-  function* (): Effect.fn.Return<
-    CallerWorkspaceBinding,
-    OrchestratorMcpFailure,
-    | McpInvocationContext.McpInvocationContext
-    | ThreadManagementService.ThreadManagementService
-    | ProjectService.ProjectService
-  > {
-    const scope = yield* McpInvocationContext.McpInvocationContext;
-    const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "Workspace tools");
-    const threads = yield* ThreadManagementService.ThreadManagementService;
-    const projects = yield* ProjectService.ProjectService;
+type LineageThreadRecord = Pick<
+  OrchestrationV2ThreadShell,
+  "id" | "projectId" | "deletedAt" | "worktreePath" | "lineage" | "delegatedFrom"
+>;
 
-    const initialShell = yield* threads
-      .getThreadShell(threadScope.thread.threadId)
-      .pipe(Effect.mapError(unavailable));
-    if (initialShell === null || initialShell.deletedAt !== null) {
-      return yield* new OrchestratorMcpFailure({
-        code: "thread_not_found",
-        message: "The calling thread was not found.",
-      });
-    }
-    let shell: OrchestrationV2ThreadShell = initialShell;
+const readLightThread = (
+  threads: ThreadManagementService.ThreadManagementService["Service"],
+  threadId: ThreadId,
+): Effect.Effect<LineageThreadRecord | null, OrchestratorMcpFailure> => {
+  if (typeof threads.getThreadRecords === "function") {
+    return threads.getThreadRecords(threadId, []).pipe(
+      Effect.map((records) => records.thread as LineageThreadRecord | null),
+      Effect.mapError(unavailable),
+    );
+  }
+  return threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+};
 
-    for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
-      if (shell.worktreePath !== null) {
-        return {
-          root: shell.worktreePath,
-          boundViaWorktree: true,
-          boundViaExplicitRoot: false,
-        };
-      }
-      const records = yield* threads
-        .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
-        .pipe(Effect.orElseSucceed(() => null));
-      if (records !== null) {
-        let bound: { ordinal: number; root: string | null } | null = null;
-        for (const run of records.runs) {
-          const prep = run.workspacePreparation;
-          if (prep === undefined || prep.type !== "root") continue;
-          if (bound === null || run.ordinal < bound.ordinal) {
-            const root = prep.root?.trim();
-            bound = {
-              ordinal: run.ordinal,
-              root: root !== undefined && root.length > 0 && isAbsolutePath(root) ? root : null,
-            };
-          }
-        }
-        if (bound !== null) {
-          if (bound.root !== null) {
-            return {
-              root: bound.root,
-              boundViaWorktree: false,
-              boundViaExplicitRoot: true,
-            };
-          }
-          break;
-        }
-      }
-      const parentId: ThreadId | null =
-        shell.lineage.relationshipToParent === "subagent"
-          ? shell.lineage.parentThreadId
-          : (shell.delegatedFrom?.threadId ?? null);
-      if (parentId === null) break;
-      const parentShell: OrchestrationV2ThreadShell | null = yield* threads
-        .getThreadShell(parentId)
-        .pipe(Effect.orElseSucceed(() => null));
-      if (parentShell === null || parentShell.deletedAt !== null) break;
-      shell = parentShell;
-    }
-
-    const project = yield* projects
-      .getById(shell.projectId)
-      .pipe(Effect.orElseSucceed(() => Option.none()));
-    if (Option.isNone(project) || project.value.workspaceRoot.trim().length === 0) {
-      return yield* invalidRequest("The calling thread does not have a resolved workspace root.");
-    }
-    return {
-      root: project.value.workspaceRoot,
-      boundViaWorktree: false,
-      boundViaExplicitRoot: false,
-    };
-  },
-);
-
-/** Caller first, then each live ancestor up to the team root. */
-const resolveLineageShells = Effect.fn("WorkspaceHandlers.resolveLineageShells")(function* (
-  initialShell: OrchestrationV2ThreadShell,
+/** Caller first, then each live ancestor up to the team root in a single pass. */
+const loadLineageThreads = Effect.fn("WorkspaceHandlers.loadLineageThreads")(function* (
+  startThreadId: ThreadId,
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const shells: OrchestrationV2ThreadShell[] = [initialShell];
-  for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
-    const shell = shells[shells.length - 1]!;
-    const parentId: ThreadId | null =
-      shell.lineage.relationshipToParent === "subagent"
-        ? shell.lineage.parentThreadId
-        : (shell.delegatedFrom?.threadId ?? null);
-    if (parentId === null) break;
-    const parent = yield* threads.getThreadShell(parentId).pipe(Effect.orElseSucceed(() => null));
-    if (parent === null || parent.deletedAt !== null) break;
-    shells.push(parent);
+  const initialThread = yield* readLightThread(threads, startThreadId);
+  if (initialThread === null || initialThread.deletedAt !== null) {
+    return yield* new OrchestratorMcpFailure({
+      code: "thread_not_found",
+      message: "The calling thread was not found.",
+    });
   }
-  return shells;
+  const lineage: LineageThreadRecord[] = [initialThread];
+  const visited = new Set<ThreadId>([initialThread.id]);
+  for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
+    const current = lineage[lineage.length - 1]!;
+    const parentId: ThreadId | null =
+      current.lineage.relationshipToParent === "subagent"
+        ? current.lineage.parentThreadId
+        : (current.delegatedFrom?.threadId ?? null);
+    if (parentId === null || visited.has(parentId)) break;
+    visited.add(parentId);
+    const parent = yield* readLightThread(threads, parentId).pipe(Effect.orElseSucceed(() => null));
+    if (parent === null || parent.deletedAt !== null) break;
+    lineage.push(parent);
+  }
+  return lineage;
+});
+
+const resolveCallerWorkspaceBindingFromLineage = Effect.fn(
+  "WorkspaceHandlers.resolveCallerWorkspaceBindingFromLineage",
+)(function* (
+  lineageThreads: ReadonlyArray<LineageThreadRecord>,
+): Effect.fn.Return<
+  CallerWorkspaceBinding,
+  OrchestratorMcpFailure,
+  ThreadManagementService.ThreadManagementService | ProjectService.ProjectService
+> {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const projects = yield* ProjectService.ProjectService;
+
+  for (const shell of lineageThreads) {
+    if (shell.worktreePath !== null) {
+      return {
+        root: shell.worktreePath,
+        boundViaWorktree: true,
+        boundViaExplicitRoot: false,
+      };
+    }
+    const records = yield* threads
+      .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
+      .pipe(Effect.orElseSucceed(() => null));
+    if (records !== null) {
+      let bound: { ordinal: number; root: string | null } | null = null;
+      for (const run of records.runs) {
+        const prep = run.workspacePreparation;
+        if (prep === undefined || prep.type !== "root") continue;
+        if (bound === null || run.ordinal < bound.ordinal) {
+          const root = prep.root?.trim();
+          bound = {
+            ordinal: run.ordinal,
+            root: root !== undefined && root.length > 0 && isAbsolutePath(root) ? root : null,
+          };
+        }
+      }
+      if (bound !== null) {
+        if (bound.root !== null) {
+          return {
+            root: bound.root,
+            boundViaWorktree: false,
+            boundViaExplicitRoot: true,
+          };
+        }
+        break;
+      }
+    }
+  }
+
+  const fallbackShell = lineageThreads[lineageThreads.length - 1]!;
+  const project = yield* projects
+    .getById(fallbackShell.projectId)
+    .pipe(Effect.orElseSucceed(() => Option.none()));
+  if (Option.isNone(project) || project.value.workspaceRoot.trim().length === 0) {
+    return yield* invalidRequest("The calling thread does not have a resolved workspace root.");
+  }
+  return {
+    root: project.value.workspaceRoot,
+    boundViaWorktree: false,
+    boundViaExplicitRoot: false,
+  };
 });
 
 const rootBasename = (absolutePath: string) => {
@@ -771,18 +776,8 @@ export const resolveWorkspaceRootsContext = Effect.fn(
   const path = yield* Path.Path;
   const resolveNativeIdentity = yield* WorkspaceNativePathIdentity;
 
-  const initialShell = yield* threads
-    .getThreadShell(threadScope.thread.threadId)
-    .pipe(Effect.mapError(unavailable));
-  if (initialShell === null || initialShell.deletedAt !== null) {
-    return yield* new OrchestratorMcpFailure({
-      code: "thread_not_found",
-      message: "The calling thread was not found.",
-    });
-  }
-
-  const binding = yield* resolveCallerWorkspaceBinding();
-  const lineageShells = yield* resolveLineageShells(initialShell);
+  const lineageShells = yield* loadLineageThreads(threadScope.thread.threadId);
+  const binding = yield* resolveCallerWorkspaceBindingFromLineage(lineageShells);
   const settingsShell = lineageShells[lineageShells.length - 1]!;
   const project = yield* projects
     .getById(settingsShell.projectId)
@@ -893,9 +888,9 @@ export const resolveWorkspaceRootsContext = Effect.fn(
     if (records === null) continue;
     for (const task of records.subagents) {
       if (task.childThreadId === null) continue;
-      const childShell = yield* threads
-        .getThreadShell(task.childThreadId)
-        .pipe(Effect.orElseSucceed(() => null));
+      const childShell = yield* readLightThread(threads, task.childThreadId).pipe(
+        Effect.orElseSucceed(() => null),
+      );
       if (childShell === null || childShell.deletedAt !== null) continue;
       if (childShell.worktreePath !== null) {
         yield* registerRoot(childShell.worktreePath, false);

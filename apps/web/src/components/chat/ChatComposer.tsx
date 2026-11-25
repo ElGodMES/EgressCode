@@ -2548,7 +2548,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     props.onTeamSendOverrideChange?.(routeSendToTeamKey, { sendWithoutTeam: next });
   });
   const threadMessages = props.threadMessages;
-  const teamSelectionsForThread = useAtomValue(teamThreadSelectionsAtom(routeThreadRef.threadId));
+  const teamSelectionsForThread = useAtomValue(teamThreadSelectionsAtom(routeSendToTeamKey));
   const isExistingTeamThread =
     teamSelectionsForThread !== null ||
     (routeKind === "server" && isAgentTeamThread(threadMessages));

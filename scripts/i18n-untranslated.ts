@@ -3,15 +3,26 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodePath from "node:path";
 
+import { vitePlusCommand } from "./check-changed-command.ts";
+
 const ROOTS = ["apps/web/src", "apps/mobile/src", "packages/client-runtime/src"];
 const RULE = "no-untranslated-copy";
 // Split these one level deeper; they hold most of each app.
 const SPLIT = new Set(["apps/web/src/components", "apps/mobile/src/features"]);
 
-const lint = NodeChildProcess.spawnSync("vp", ["lint", "--format=json", ...ROOTS], {
+const [command, commandArgs] = vitePlusCommand(["lint", "--format=json", ...ROOTS]);
+const lint = NodeChildProcess.spawnSync(command, commandArgs, {
   encoding: "utf8",
   maxBuffer: 512 * 1024 * 1024,
 });
+if (lint.error) {
+  throw lint.error;
+}
+if (typeof lint.stdout !== "string" || lint.stdout.trim().length === 0) {
+  throw new Error(
+    `vp lint returned no JSON output (status=${String(lint.status)}): ${lint.stderr ?? ""}`,
+  );
+}
 const report: { diagnostics: ReadonlyArray<{ code?: string; filename: string }> } = JSON.parse(
   lint.stdout,
 );

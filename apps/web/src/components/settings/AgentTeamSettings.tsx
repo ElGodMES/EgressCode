@@ -1,4 +1,3 @@
-import { useRef } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import { T, useGT } from "gt-react";
@@ -107,7 +106,6 @@ export function AgentTeamEditor({
 }: AgentTeamEditorProps) {
   const gt = useGT();
   const navigate = useNavigate();
-  const labelEdited = useRef(false);
 
   const setRoles = (next: ReadonlyArray<AgentRole>) => {
     const nextIds = new Set(next.map((role) => role.id));
@@ -238,17 +236,13 @@ export function AgentTeamEditor({
                   disabled={readOnly}
                   key={role.label}
                   defaultValue={role.label}
-                  onChange={() => {
-                    labelEdited.current = true;
-                  }}
                   onBlur={(event) => {
                     const label = event.target.value.trim();
-                    if (labelEdited.current && label.length > 0 && label !== role.label) {
+                    if (label.length > 0 && label !== role.label) {
                       const next = roles.slice();
                       next[index] = { ...role, label };
                       setRoles(next);
                     }
-                    labelEdited.current = false;
                   }}
                 />
               </div>
@@ -335,7 +329,7 @@ export function AgentTeamEditor({
                 setRoles([
                   ...roles,
                   {
-                    id: `role-${Date.now().toString(36)}`,
+                    id: `role-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
                     label: gt("New role"),
                   },
                 ])
@@ -470,6 +464,7 @@ export function AgentTeamSettings({
       );
     });
   const adaptiveDirty =
+    mixed ||
     adaptive.executionMode !== DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.executionMode ||
     adaptive.capabilities.scratchpadPolicy !==
       DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.capabilities.scratchpadPolicy ||
@@ -483,6 +478,8 @@ export function AgentTeamSettings({
       DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.orchestrationPolicy.maxReviewRounds ||
     adaptive.orchestrationPolicy.allowDynamicEscalation !==
       DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.orchestrationPolicy.allowDynamicEscalation ||
+    adaptive.orchestrationPolicy.escalationRiskThreshold !==
+      DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.orchestrationPolicy.escalationRiskThreshold ||
     adaptive.orchestrationPolicy.reservationConflictMode !==
       DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.orchestrationPolicy.reservationConflictMode;
 
@@ -562,6 +559,7 @@ export function AgentTeamSettings({
       <SettingsRow
         serverScoped
         settingKeys={["adaptiveExecution"]}
+        mixed={mixed}
         {...searchableSetting("adaptive-execution-mode")}
         description={gt(
           "Choose how turns pick between native single-agent (Mode A), augmented (Mode B), team orchestration (Mode C), or dynamic escalation (Mode D).",
@@ -570,7 +568,12 @@ export function AgentTeamSettings({
           adaptiveDirty && !effectiveReadOnly ? (
             <SettingResetButton
               ariaLabel={gt("execution strategy")}
-              onClick={() => updateAdaptive({ ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS })}
+              onClick={() =>
+                updateAdaptive({
+                  ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+                  usageSaver: adaptive.usageSaver,
+                })
+              }
             />
           ) : null
         }
@@ -601,6 +604,7 @@ export function AgentTeamSettings({
       <SettingsRow
         serverScoped
         settingKeys={["adaptiveExecution"]}
+        mixed={mixed}
         {...searchableSetting("adaptive-capability-policies")}
         description={gt(
           "Control whether scratchpad, checklist, and team delegation activate automatically, stay enabled, or stay disabled.",
@@ -653,6 +657,7 @@ export function AgentTeamSettings({
       <SettingsRow
         serverScoped
         settingKeys={["adaptiveExecution"]}
+        mixed={mixed}
         {...searchableSetting("adaptive-orchestration-policy")}
         description={gt(
           "Bounds for parallel subagents, review rounds, and in-flight dynamic escalation.",
@@ -751,6 +756,7 @@ export function AgentTeamSettings({
       <SettingsRow
         serverScoped
         settingKeys={["adaptiveExecution"]}
+        mixed={mixed}
         {...searchableSetting("reservation-conflict-mode")}
         description={gt(
           "Warn when parallel agents reserve overlapping files, or enforce exclusive write leases.",

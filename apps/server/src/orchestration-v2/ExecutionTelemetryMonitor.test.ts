@@ -486,7 +486,25 @@ describe("Usage Saver budget evaluation & preserveVerificationQuality invariant"
     assert.strictEqual(classifyTokenAttribution({ role: "coder" }), "direct");
     assert.strictEqual(classifyTokenAttribution({ category: "context_injection" }), "coordination");
     assert.strictEqual(classifyTokenAttribution({ category: "verification" }), "direct");
+    assert.strictEqual(classifyTokenAttribution({ isRoot: false }), "direct");
   });
+
+  it.effect("evicts least-recently-used telemetry scopes when exceeding 256 active keys", () =>
+    Effect.gen(function* () {
+      const monitor = yield* makeExecutionTelemetryMonitor();
+      for (let i = 0; i < 260; i += 1) {
+        yield* monitor.recordTokenUsage({
+          scopeKey: `scope:${i}`,
+          inputTokens: 100,
+          outputTokens: 20,
+        });
+      }
+      const evicted = yield* monitor.getSnapshot("scope:0");
+      assert.strictEqual(evicted.inputTokens, 0);
+      const retained = yield* monitor.getSnapshot("scope:259");
+      assert.strictEqual(retained.inputTokens, 100);
+    }),
+  );
 });
 
 describe("SubagentTokenBudgetGuard Usage Saver integration & resumedFromTaskId carryover", () => {

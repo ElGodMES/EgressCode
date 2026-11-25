@@ -704,11 +704,17 @@ export function parseScopedCheckChangedOutput(input: {
         ? 1
         : 0;
 
+  const failed = vitestParsed.counts.failed > 0 ? vitestParsed.counts.failed : errors;
+  const minTotal = vitestParsed.counts.passed + failed + vitestParsed.counts.skipped;
+
   return {
     counts: {
-      total: vitestParsed.counts.total > 0 ? vitestParsed.counts.total : errors + warnings,
+      total:
+        vitestParsed.counts.total > 0
+          ? Math.max(vitestParsed.counts.total, minTotal)
+          : errors + warnings,
       passed: vitestParsed.counts.passed,
-      failed: vitestParsed.counts.failed > 0 ? vitestParsed.counts.failed : errors,
+      failed,
       skipped: vitestParsed.counts.skipped,
       errors,
       warnings,

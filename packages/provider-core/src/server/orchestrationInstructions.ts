@@ -40,6 +40,8 @@ const EC_CODE_ACP_SUBAGENT_ROLES: ReadonlySet<string> = new Set([
   "reviewer",
   "review",
   "architect",
+  "design",
+  "designer",
   "research",
   "researcher",
   "implementer",

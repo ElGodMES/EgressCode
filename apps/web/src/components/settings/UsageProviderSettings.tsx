@@ -209,10 +209,7 @@ export function UsageProviderSettings({
                 const nextMode = value as UsageSaverMode;
                 updateUsageSaver({
                   mode: nextMode,
-                  preserveVerificationQuality:
-                    nextMode === "maximum-verification"
-                      ? true
-                      : usageSaver.preserveVerificationQuality,
+                  preserveVerificationQuality: usageSaver.preserveVerificationQuality,
                   ...(nextMode === "custom" && customBudget !== undefined ? { customBudget } : {}),
                 });
               }}

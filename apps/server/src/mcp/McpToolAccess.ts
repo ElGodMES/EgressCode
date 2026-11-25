@@ -23,10 +23,12 @@ import {
   DispatchModeLimit,
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
+import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import { assertNotLinked, assertSameLink, callerLinkOrigin } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { WorkspaceRunState, resolveWorkspaceRunState } from "./WorkspaceRunState.ts";
 import {
   CODER_CORE_TOOLS,
   INSPECTOR_CORE_TOOLS,
@@ -586,8 +588,14 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
   const invocation = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
   if (Option.isNone(invocation) || invocation.value.thread === undefined) return;
   const scope = invocation.value;
-  const threadId = invocation.value.thread.threadId;
-  if (inspectorTools.has(name) || (name === "ec_checklist" && params.action === "read")) return;
+  const thread = invocation.value.thread;
+  const threadId = thread.threadId;
+  if (
+    inspectorTools.has(name) ||
+    (name === "ec_checklist" && (params.action === undefined || params.action === "read"))
+  ) {
+    return;
+  }
 
   const threadsAtCall = yield* Effect.serviceOption(
     ThreadManagementService.ThreadManagementService,
@@ -599,7 +607,28 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
       message: "Unable to verify the caller's delegated role.",
     });
   }
-  const role = yield* resolveCallerDelegatedRole(scope, threads.value);
+  const runStateService = yield* Effect.serviceOption(WorkspaceRunState);
+  const serverConfigService = Option.isSome(runStateService)
+    ? Option.none()
+    : yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const runState = Option.isSome(runStateService)
+    ? runStateService.value
+    : Option.isSome(serverConfigService)
+      ? yield* resolveWorkspaceRunState()
+      : undefined;
+  const roleCacheKey = `role:${threadId}\0${thread.providerSessionId ?? ""}`;
+  let role: DelegatedLineageRole | undefined;
+  if (runState !== undefined) {
+    const cached = runState.getCachedDelegatedRole(roleCacheKey);
+    if (cached.resolved) {
+      role = cached.role;
+    } else {
+      role = yield* resolveCallerDelegatedRole(scope, threads.value);
+      runState.setCachedDelegatedRole(roleCacheKey, role);
+    }
+  } else {
+    role = yield* resolveCallerDelegatedRole(scope, threads.value);
+  }
   const denial = delegatedToolDenial(role, name, params);
   if (denial !== undefined) return yield* denial;
   if (role !== "planner" || !taskControlTools.has(name)) return;

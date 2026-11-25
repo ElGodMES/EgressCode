@@ -361,14 +361,21 @@ export function resolveAdaptiveContextByteBudget(input: AdaptiveContextByteBudge
   const baseBytes = input.baseBudgetBytes ?? DEFAULT_CONTEXT_BUDGET_BYTES;
   const modeMultiplier = input.resolvedMode === "team" ? 1.25 : 1.0;
 
-  let budgetBytes = Math.round(baseBytes * modeMultiplier * profile.contextBudgetMultiplier);
+  let budgetBytes = Math.max(
+    MIN_ADAPTIVE_CONTEXT_BUDGET_BYTES,
+    Math.round(baseBytes * modeMultiplier * profile.contextBudgetMultiplier),
+  );
 
   if (usageSaver.mode === "custom" && usageSaver.customBudget) {
+    const maxInput = usageSaver.customBudget.maxInputTokens;
+    const maxTotal = usageSaver.customBudget.maxTotalTokens;
     const tokenCeiling =
-      usageSaver.customBudget.maxInputTokens ?? usageSaver.customBudget.maxTotalTokens;
+      maxInput !== undefined && maxTotal !== undefined
+        ? Math.min(maxInput, maxTotal)
+        : (maxInput ?? maxTotal);
     if (tokenCeiling !== undefined) {
       // Reserve at most 15% of the custom token budget for injected coordination context (~4 bytes/token).
-      const customByteCeiling = Math.floor(tokenCeiling * 0.15 * 4);
+      const customByteCeiling = Math.max(0, Math.floor(tokenCeiling * 0.15 * 4));
       budgetBytes = Math.min(budgetBytes, customByteCeiling);
     }
   }
@@ -384,10 +391,7 @@ export function resolveAdaptiveContextByteBudget(input: AdaptiveContextByteBudge
     budgetBytes = Math.min(budgetBytes, windowCapBytes);
   }
 
-  return Math.max(
-    MIN_ADAPTIVE_CONTEXT_BUDGET_BYTES,
-    Math.min(MAX_ADAPTIVE_CONTEXT_BUDGET_BYTES, budgetBytes),
-  );
+  return Math.max(0, Math.min(MAX_ADAPTIVE_CONTEXT_BUDGET_BYTES, budgetBytes));
 }
 
 export function extractTaskSignalProfile(input: TaskSignalExtractionInput): TaskSignalProfile {
@@ -711,7 +715,9 @@ function computeMaxParallelAgents(input: {
     }
   }
   const providerSubagentCap = input.providerCapabilities?.adaptiveExecution.maxConcurrentSubagents;
+  const usesNativeSubagentsOnly = input.providerCapabilities?.tools.supportsMcpTools === false;
   if (
+    usesNativeSubagentsOnly &&
     providerSubagentCap !== undefined &&
     providerSubagentCap > 0 &&
     providerSubagentCap < maxAgents
@@ -837,7 +843,11 @@ export function evaluateAdaptiveExecution(
     reasonCodes.push("user_override_manual");
     if (settings.capabilities.scratchpadPolicy === "enabled") capabilities.push("scratchpad");
     if (settings.capabilities.checklistPolicy === "enabled") capabilities.push("checklist");
-    if (settings.capabilities.teamPolicy === "enabled" && providerCanTeam) {
+    if (
+      settings.capabilities.teamPolicy === "enabled" &&
+      providerCanTeam &&
+      !supervisedBlocksTeam
+    ) {
       resolvedMode = "team";
       capabilities.push("team");
       if (autoNeedsReview && usageSaver.preserveVerificationQuality) capabilities.push("review");
@@ -853,10 +863,11 @@ export function evaluateAdaptiveExecution(
         availableSpecialistRoles: input.availableSpecialistRoles,
         verificationRequired,
       });
-    } else if (capabilities.length > 0) {
-      resolvedMode = "augmented";
     } else {
-      resolvedMode = "native";
+      if (settings.capabilities.teamPolicy === "enabled" && supervisedBlocksTeam) {
+        reasonCodes.push("supervised_mode_blocks_team_fallback");
+      }
+      resolvedMode = capabilities.length > 0 ? "augmented" : "native";
     }
   } else if (requestedMode === "augmented") {
     resolvedMode = "augmented";
@@ -871,9 +882,13 @@ export function evaluateAdaptiveExecution(
     if (needsCompaction) capabilities.push("compaction");
   } else if (requestedMode === "team") {
     reasonCodes.push("user_override_team");
-    if (!providerCanTeam) {
+    if (!providerCanTeam || supervisedBlocksTeam) {
       resolvedMode = "augmented";
-      reasonCodes.push("provider_lacks_delegation_fallback");
+      reasonCodes.push(
+        !providerCanTeam
+          ? "provider_lacks_delegation_fallback"
+          : "supervised_mode_blocks_team_fallback",
+      );
       if (canUseScratchpad) capabilities.push("scratchpad");
       if (canUseChecklist) capabilities.push("checklist");
       if (autoNeedsReview) capabilities.push("review");
@@ -1207,10 +1222,7 @@ export function evaluateInFlightTransition(
       0,
       escalationMaxAgents,
     );
-  } else if (
-    (currentDecision.resolvedMode === "native" || currentDecision.resolvedMode === "hybrid") &&
-    nextCaps.size > currentCaps.size
-  ) {
+  } else if (currentDecision.resolvedMode === "native" && nextCaps.size > currentCaps.size) {
     toMode = "augmented";
     direction = "escalate";
   } else if (nextCaps.size > currentCaps.size) {
@@ -1232,7 +1244,11 @@ export function evaluateInFlightTransition(
 
     if (!reviewBudgetRemaining) {
       for (const verifier of INDEPENDENT_VERIFIER_ROLES) {
-        if (completedSet.has(verifier) && !releasedRoles.includes(verifier)) {
+        if (
+          activeRoles.includes(verifier) &&
+          completedSet.has(verifier) &&
+          !releasedRoles.includes(verifier)
+        ) {
           releasedRoles.push(verifier);
         }
       }
@@ -1290,8 +1306,7 @@ export function evaluateInFlightTransition(
       signals?.hasExistingChecklistState !== true &&
       settings.capabilities.scratchpadPolicy === "auto" &&
       settings.capabilities.checklistPolicy === "auto" &&
-      currentCaps.size > 0 &&
-      input.remainingChecklistItemCount === 0
+      currentCaps.size > 0
     ) {
       toMode = "native";
       direction = "deescalate";

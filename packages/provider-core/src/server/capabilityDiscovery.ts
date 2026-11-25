@@ -172,6 +172,7 @@ export function resolveValidatedProviderCapabilities(
     !staticCaps.approvals.approvalsCanOriginateFromSubagents
   ) {
     degradationReasons.push("subagent_approvals_unsupported_in_supervised_mode");
+    supportsSubagents = false;
     maxConcurrentSubagents = 0;
   }
 

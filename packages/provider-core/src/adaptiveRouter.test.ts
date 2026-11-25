@@ -824,6 +824,173 @@ describe("orchestrationInstructions: adaptive Mode A/B/C/D and independent revie
     });
     assert.include(escalatedMidThread, "## Egress Code orchestration");
     assert.include(escalatedMidThread, "`security-reviewer`");
+
+    for (const role of ["designer", "design"] as const) {
+      const designerPrompt = ecAcpPromptWithInstructions({
+        prompt: "Review layout alignment.",
+        state: {
+          ...baseState,
+          delegatedRole: role,
+          resolvedExecutionMode: "team",
+          activatedCapabilities: ["team", "scratchpad"],
+        },
+      });
+      assert.notInclude(designerPrompt, "`create_threads`");
+      assert.notInclude(designerPrompt, "ec_environment_links");
+    }
+  });
+
+  it("enforces supervised block in team/manual modes, keeps hybrid on reconfigure, unblocks augmented de-escalation, and gates provider_subagent_cap on non-MCP", () => {
+    const staticCaps = makeProviderCapabilities({
+      approvalsCanOriginateFromSubagents: false,
+      maxConcurrentSubagents: 2,
+      supportsMcpTools: true,
+    });
+    const supervisedCaps = resolveValidatedProviderCapabilities({
+      staticCapabilities: staticCaps,
+      constraints: { runtimeMode: "approval-required" },
+    });
+    expect(supervisedCaps.capabilities.subagents.supportsSubagents).toBe(false);
+    expect(supervisedCaps.capabilities.adaptiveExecution.maxConcurrentSubagents).toBe(0);
+
+    const teamBlocked = evaluateAdaptiveExecution({
+      prompt: "Update a.ts and b.ts",
+      settings: { ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS, executionMode: "team" },
+      runtimeMode: "approval-required",
+      providerCapabilities: staticCaps,
+      decidedAt: FIXED_TIMESTAMP,
+    });
+    expect(teamBlocked.resolvedMode).toBe("augmented");
+    expect(teamBlocked.reasonCodes).toContain("supervised_mode_blocks_team_fallback");
+
+    const manualBlocked = evaluateAdaptiveExecution({
+      prompt: "Update a.ts and b.ts",
+      settings: {
+        ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+        executionMode: "manual",
+        capabilities: {
+          scratchpadPolicy: "enabled",
+          checklistPolicy: "auto",
+          teamPolicy: "enabled",
+        },
+      },
+      runtimeMode: "approval-required",
+      providerCapabilities: staticCaps,
+      decidedAt: FIXED_TIMESTAMP,
+    });
+    expect(manualBlocked.resolvedMode).toBe("augmented");
+    expect(manualBlocked.reasonCodes).toContain("supervised_mode_blocks_team_fallback");
+
+    const mcpTeamDecision = evaluateAdaptiveExecution({
+      prompt:
+        "Implement OAuth token authentication and cross-surface parity across apps/server/src/auth.ts, apps/web/src/auth.tsx, and apps/mobile/src/auth.tsx in parallel.",
+      settings: {
+        ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+        orchestrationPolicy: {
+          ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.orchestrationPolicy,
+          maxParallelAgents: 6,
+        },
+      },
+      signalHints: { workspaceRootCount: 2, parallelizableWorkstreams: 3 },
+      providerCapabilities: makeProviderCapabilities({
+        supportsMcpTools: true,
+        maxConcurrentSubagents: 2,
+      }),
+      decidedAt: FIXED_TIMESTAMP,
+    });
+    expect(mcpTeamDecision.maxParallelAgents).toBe(6);
+
+    const nativeSubagentTeamDecision = evaluateAdaptiveExecution({
+      prompt:
+        "Implement OAuth token authentication and cross-surface parity across apps/server/src/auth.ts, apps/web/src/auth.tsx, and apps/mobile/src/auth.tsx in parallel.",
+      settings: {
+        ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+        orchestrationPolicy: {
+          ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.orchestrationPolicy,
+          maxParallelAgents: 6,
+        },
+      },
+      signalHints: { workspaceRootCount: 2, parallelizableWorkstreams: 3 },
+      providerCapabilities: makeProviderCapabilities({
+        supportsMcpTools: false,
+        supportsSubagents: true,
+        maxConcurrentSubagents: 2,
+      }),
+      decidedAt: FIXED_TIMESTAMP,
+    });
+    expect(nativeSubagentTeamDecision.maxParallelAgents).toBe(2);
+    expect(nativeSubagentTeamDecision.reasonCodes).toContain("provider_subagent_cap");
+
+    const smallBudget = resolveAdaptiveContextByteBudget({
+      usageSaver: {
+        mode: "custom",
+        preserveVerificationQuality: true,
+        customBudget: { maxInputTokens: 10_000, maxTotalTokens: 1_000 },
+      },
+      resolvedMode: "augmented",
+      activatedCapabilities: ["scratchpad"],
+    });
+    expect(smallBudget).toBe(600);
+
+    const hybridStart = evaluateAdaptiveExecution({
+      prompt: "Investigate intermittent queue delays and compare options.",
+      signals: {
+        complexityScore: 0.35,
+        riskScore: 0.3,
+        uncertaintyScore: 0.65,
+        estimatedFileCount: 2,
+        estimatedStepCount: 2,
+        workspaceRootCount: 1,
+        parallelizableWorkstreams: 1,
+        requiresCrossSurfaceParity: false,
+        requiresIndependentVerification: false,
+        hasSecuritySensitiveScope: false,
+        hasExistingScratchpadState: false,
+        hasExistingChecklistState: false,
+        promptCharCount: 60,
+      },
+      decidedAt: FIXED_TIMESTAMP,
+    });
+    expect(hybridStart.resolvedMode).toBe("hybrid");
+    const hybridReconfigured = evaluateInFlightTransition({
+      currentDecision: hybridStart,
+      discoveredDependencyCount: 3,
+      transitionedAt: FIXED_TIMESTAMP,
+    });
+    expect(hybridReconfigured.shouldTransition).toBe(true);
+    expect(hybridReconfigured.transition?.direction).toBe("reconfigure");
+    expect(hybridReconfigured.transition?.toMode).toBe("hybrid");
+    expect(hybridReconfigured.nextDecision.resolvedMode).toBe("hybrid");
+
+    const augStart = evaluateAdaptiveExecution({
+      prompt: "Apply a few structured edits.",
+      signals: {
+        complexityScore: 0.45,
+        riskScore: 0.1,
+        uncertaintyScore: 0.2,
+        estimatedFileCount: 3,
+        estimatedStepCount: 3,
+        workspaceRootCount: 1,
+        parallelizableWorkstreams: 1,
+        requiresCrossSurfaceParity: false,
+        requiresIndependentVerification: false,
+        hasSecuritySensitiveScope: false,
+        hasExistingScratchpadState: false,
+        hasExistingChecklistState: false,
+        promptCharCount: 30,
+      },
+      decidedAt: FIXED_TIMESTAMP,
+    });
+    expect(augStart.resolvedMode).toBe("augmented");
+    const augDeescalate = evaluateInFlightTransition({
+      currentDecision: augStart,
+      activeChecklistItemCount: 0,
+      turnsSinceLastTransition: 2,
+      transitionedAt: FIXED_TIMESTAMP,
+    });
+    expect(augDeescalate.shouldTransition).toBe(true);
+    expect(augDeescalate.transition?.direction).toBe("deescalate");
+    expect(augDeescalate.transition?.toMode).toBe("native");
   });
 });
 

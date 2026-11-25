@@ -869,7 +869,7 @@ export const make = Effect.gen(function* () {
       yield* workspaceEntries.refresh(input.cwd);
     }
     return { relativePath: target.relativePath };
-  });
+  }, withMutation);
 
   const replaceText: WorkspaceFileSystem["Service"]["replaceText"] = Effect.fn(
     "WorkspaceFileSystem.replaceText",
@@ -1251,7 +1251,7 @@ export const make = Effect.gen(function* () {
       after,
       changed: true,
     };
-  });
+  }, withMutation);
 
   const readFileSlice = makeReadFileSlice({
     path,
@@ -1267,8 +1267,8 @@ export const make = Effect.gen(function* () {
     getMetadata,
     readFile,
     readFileSlice,
-    writeFile: (input) => withMutation(writeFile(input)),
-    replaceText: (input) => withMutation(replaceText(input)),
+    writeFile,
+    replaceText,
   });
 });
 

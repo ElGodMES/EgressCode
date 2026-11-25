@@ -70,7 +70,11 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 const BRANCH_NAME_TIMEOUT = "20 seconds";
 
 export type ThreadLaunchWorkspaceStrategy =
-  | { readonly type: "root"; readonly branch?: string | undefined }
+  | {
+      readonly type: "root";
+      readonly branch?: string | undefined;
+      readonly root?: string | undefined;
+    }
   | {
       readonly type: "existing_worktree";
       readonly worktreePath: string;
@@ -81,6 +85,7 @@ export type ThreadLaunchWorkspaceStrategy =
       readonly baseRef: string;
       readonly branch?: string | undefined;
       readonly startFromOrigin?: boolean | undefined;
+      readonly root?: string | undefined;
     };
 
 export interface ThreadLaunchInitialMessage {
@@ -146,6 +151,7 @@ export class ThreadLaunchError extends Schema.TaggedError<ThreadLaunchError>()(
   {
     operation: Schema.Literals([
       "resolve-project",
+      "resolve-workspace-root",
       "read-receipt",
       "generate-metadata",
       "provision-worktree",
@@ -398,16 +404,19 @@ const make = Effect.gen(function* () {
     if (project === undefined) return;
     // Honor a bound workspace root for the git pre-checks; the launch itself
     // validates the root against the project's allowed roots before any write.
-    const boundRoot =
-      strategy.type === "root" || strategy.type === "worktree" ? strategy.root : undefined;
+    const boundRoot = strategy.root;
     let cwd = project.workspaceRoot;
     if (boundRoot !== undefined && isAbsolutePath(boundRoot)) {
+      const additionalRoots = yield* serverSettings.getSettings.pipe(
+        Effect.map(
+          (settings) =>
+            resolveProjectSettings(settings, input.projectId, project).settings
+              .additionalWorkspaceRoots,
+        ),
+        Effect.orElseSucceed((): ReadonlyArray<string> => []),
+      );
       const allowedRoots = new Set(
-        [
-          project.workspaceRoot,
-          ...resolveProjectSettings(yield* serverSettings.getSettings, input.projectId, project)
-            .settings.additionalWorkspaceRoots,
-        ].map(normalizeProjectPathForComparison),
+        [project.workspaceRoot, ...additionalRoots].map(normalizeProjectPathForComparison),
       );
       if (allowedRoots.has(normalizeProjectPathForComparison(boundRoot))) cwd = boundRoot;
     }
@@ -579,13 +588,11 @@ const make = Effect.gen(function* () {
         !isAbsolutePath(boundRoot) ||
         !allowedRoots.has(normalizeProjectPathForComparison(boundRoot))
       ) {
-        return yield* Effect.fail(
-          mapError(
-            input,
-            "resolve-workspace-root",
-            threadId,
-          )(`Workspace root "${boundRoot}" is not an allowed project root.`),
-        );
+        return yield* mapError(
+          input,
+          "resolve-workspace-root",
+          threadId,
+        )(`Workspace root "${boundRoot}" is not an allowed project root.`);
       }
       workspaceRoot = boundRoot;
     }

@@ -26,7 +26,11 @@ vi.mock("gt-react", async (importOriginal) => {
 });
 
 vi.mock("../../ChatMarkdown", () => ({
-  default: ({ text }: { readonly text: string }) => <div data-slot="chat-markdown">{text}</div>,
+  default: ({ text, cwd }: { readonly text: string; readonly cwd?: string }) => (
+    <div data-slot="chat-markdown" data-cwd={cwd ?? ""}>
+      {text}
+    </div>
+  ),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -411,7 +415,20 @@ describe("Mission Control companion components and usage providers", () => {
     expect(html).toContain('data-scope-badge="project"');
     expect(html).toContain("Project");
     expect(html).toContain('data-root-tag="true"');
+    expect(html).toContain('data-cwd="C:/Github/EgressCode"');
     expect(html).toContain("#contracts");
+  });
+
+  it("returns empty markup when checklist, strategy, and telemetry are all empty", () => {
+    const html = renderToStaticMarkup(
+      <MissionControlChecklistDag
+        environmentId={environmentId}
+        threadId={threadId}
+        checklist={[]}
+        receipts={[]}
+      />,
+    );
+    expect(html).toBe("");
   });
 
   it("formats dynamic specialist role labels in MissionControlChildRunsStrip", () => {

@@ -60,7 +60,6 @@ fragment LinearIssue on Issue {
   number
   title
   url
-  description
   createdAt
   updatedAt
   completedAt
@@ -122,6 +121,7 @@ query EcIssues($first: Int!, $after: String, $filter: IssueFilter!, $orderBy: Pa
 query EcIssue($id: String!, $comments: Int!) {
   issue(id: $id) {
     ...LinearIssue
+    description
     team {
       states(first: 100) {
         nodes {

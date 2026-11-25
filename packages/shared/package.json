@@ -650,6 +650,10 @@
     "./pinOrderKey": {
       "types": "./src/pinOrderKey.ts",
       "import": "./src/pinOrderKey.ts"
+    },
+    "./egressUpdateFeed": {
+      "types": "./src/egressUpdateFeed.ts",
+      "import": "./src/egressUpdateFeed.ts"
     }
   },
   "scripts": {

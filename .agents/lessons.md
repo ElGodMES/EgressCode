@@ -192,3 +192,8 @@
   <!-- ec_lesson: {"updatedAt":"2026-11-24T19:41:12.640Z","occurrences":1,"roles":["orchestrator","coder"],"paths":["apps/server/src/mcp/OrchestratorMcpService.ts","apps/server/src/orchestration-v2/subagentUsageLimitFallback.ts"],"severity":"medium"} -->
 - 9188d2a1 In isolated ec.json worktrees on Windows, node_modules junctions resolve @egresscode/* workspace packages against the base checkout, and ec_verify(mode: "typecheck") in apps/web falls back to vp exec tsc because typecheck is defined in vite.config.ts rather than package.json. Run node_modules\.bin\vp.cmd run typecheck from apps/web for web typechecks, and unlink worktree-local junctions (or verify after integrating disjoint slices) when cross-package types change.
   <!-- ec_lesson: {"updatedAt":"2026-11-24T20:58:14.442Z","occurrences":1,"roles":["orchestrator","coder","reviewer"],"paths":["apps/web/vite.config.ts","apps/server/src/review/ReviewVerificationService.ts"],"severity":"medium"} -->
+
+## 2026-11-25
+
+- f5802810 In C:\Github\EgressCode, .vite-hooks/pre-commit runs vp staged, whose '*' task (vite.config.ts) runs tree-wide `vp fmt --no-error-on-unmatched-pattern` and auto-stages unstaged concurrent files that get formatted. When committing a strict subset alongside concurrent edits, run fmt/lint/knip explicitly, commit with --no-verify, and verify `git show --name-only --format="" HEAD` before pushing.
+  <!-- ec_lesson: {"updatedAt":"2026-11-25T00:43:21.441Z","occurrences":1,"roles":["orchestrator","coder"],"paths":["vite.config.ts",".vite-hooks/pre-commit"],"severity":"high"} -->
