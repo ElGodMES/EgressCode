@@ -549,6 +549,9 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         assert.equal(yield* homeFor("~someone/ec-dev"), path.resolve("~someone/ec-dev"));
         assert.equal(yield* homeFor("relative/ec-dev"), path.resolve("relative/ec-dev"));
         assert.equal(yield* homeFor("/tmp/ec-dev"), path.resolve("/tmp/ec-dev"));
+        // An explicit ~/.ec would put state in the live userdata; leaving it implicit selects ~/.ec/dev.
+        assert.equal(yield* homeFor("~/.ec"), undefined);
+        assert.equal(yield* homeFor("/home/dev/.ec/"), undefined);
       }),
     );
 
@@ -795,7 +798,7 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
             Effect.provideService(HostProcess.Platform, "linux"),
             Effect.provideService(HostProcess.WorkingDirectory, input.cwd),
             // No ~/.ec here, so these runs never seed from this machine's install.
-            Effect.provideService(HostProcess.HomeDirectory, input.cwd),
+            Effect.provideService(HostProcess.HomeDirectory, NodePath.join(input.cwd, "home")),
             Effect.provideService(
               HostProcess.Environment,
               input.ambientHome === undefined ? {} : { ECCODE_HOME: input.ambientHome },

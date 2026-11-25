@@ -533,6 +533,10 @@ if ! ec_runtime_ready; then
     *) printf 'Remote host %s has no ec release archive.\\n' "$(uname -s) $(uname -m)" >&2; exit 1 ;;
   esac
   EC_ARCHIVE="ec-$EC_ARCHIVE_VERSION-$EC_PLATFORM_KEY.tar.gz"
+  if ! command -v tar >/dev/null 2>&1; then
+    printf 'Remote host needs tar to unpack %s. Install tar on it and try again.\\n' "$EC_ARCHIVE" >&2
+    exit 1
+  fi
   EC_STAGING="$(mktemp -d "$HOME/.ec/runtime/versions/.staging-XXXXXX")"
   trap 'rm -rf "$EC_STAGING" "$EC_LOCK"' EXIT
   ec_fetch() {

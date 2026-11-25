@@ -329,7 +329,12 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
       `http://${isDesktopMode ? DESKTOP_DEV_LOOPBACK_HOST : "localhost"}:${webPort}`,
   };
 
-  if (configuredBaseDir !== undefined) {
+  const path = yield* Path.Path;
+  // The server stores an explicit home's state in userdata, which for ~/.ec is the live
+  // install. Left implicit, dev state goes to ~/.ec/dev.
+  const isLiveHome =
+    path.resolve(resolvedBaseDir) === path.resolve(yield* HostProcess.HomeDirectory, ".ec");
+  if (configuredBaseDir !== undefined && !isLiveHome) {
     output.ECCODE_HOME = resolvedBaseDir;
   } else {
     delete output.ECCODE_HOME;

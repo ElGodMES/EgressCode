@@ -88,7 +88,10 @@ Before declaring frontend work done, report which checks applied.
 - Worktrees install via `ec.json`. Wait while `.ec/setup-running` names a live PID. Check
   `.ec/setup-done` or the error tail in `.ec/setup-failed`. Run `vp i` when there is no marker.
 - Worktree dev state defaults to `.ec` ahead of ambient `ECCODE_HOME`. Explicit `--home-dir` wins.
-  Read actual ports from `[dev-runner]`. Port selection is stable by worktree unless a port is occupied.
+  A plain `git clone` is not a worktree: it shares `~/.ec/dev` with the main checkout and is not
+  seeded. To isolate one, run `vp run migrate-dev-db --base-dir <clone>/.ec`, then
+  `vp run dev --home-dir <clone>/.ec`. Read actual ports from `[dev-runner]`. Port selection is
+  stable by worktree unless a port is occupied.
 - For tailnet sharing, run `vp run dev --share` and give the full `pairingUrl:` to the unpaired browser.
   Leave the link for the user and let the dev runner manage Tailscale. A reusable dev cookie can use
   the bare origin. Mint a fresh standard-scope link with `node apps/server/src/bin.ts pair` if needed.

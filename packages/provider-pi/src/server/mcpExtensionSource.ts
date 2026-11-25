@@ -3,6 +3,7 @@ import {
   EC_CODE_ORCHESTRATION_INSTRUCTIONS,
   EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER,
 } from "@egresscode/provider-core/server/orchestrationInstructions";
+import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@egresscode/provider-core/server/runtimeInstructions";
 
 export const PI_EC_MCP_EXTENSION_FILENAME = "pi-ec-mcp-extension.ts";
 
@@ -30,6 +31,7 @@ const RESOLVED_ROSTER_ENV = ${JSON.stringify(EC_PI_RESOLVED_ROSTER_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(EC_PI_MCP_EXTENSION_PATH_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(EC_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
 const ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER = ${JSON.stringify(EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER.trim())};
+const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_EC_SERVICE_TIER_COMMAND)};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -507,13 +509,14 @@ export default async function ecMcpExtension(pi: ExtensionAPI) {
     : ORCHESTRATION_INSTRUCTIONS;
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
+    const instructions = orchestrationInstructions + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS;
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       // A full prompt override bypasses Pi's later section rendering.
-      sections.ec_code_orchestration = orchestrationInstructions;
+      sections.ec_code_orchestration = instructions;
       return undefined;
     }
-    return { systemPrompt: event.systemPrompt + "\\n\\n" + orchestrationInstructions };
+    return { systemPrompt: event.systemPrompt + "\\n\\n" + instructions };
   });
 }
 `;
