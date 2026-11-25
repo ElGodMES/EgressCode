@@ -642,6 +642,7 @@
   },
   "dependencies": {
     "@egresscode/contracts": "workspace:*",
+    "@egresscode/issue-tracker-linear": "workspace:*",
     "@egresscode/provider-acp-registry": "workspace:*",
     "@egresscode/provider-core": "workspace:*",
     "@egresscode/provider-cursor": "workspace:*",

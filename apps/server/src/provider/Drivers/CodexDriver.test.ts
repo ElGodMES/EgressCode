@@ -14,6 +14,7 @@ import {
   ThreadId,
 } from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
+import { symlinksSupported } from "@egresscode/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -21,6 +22,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -43,7 +45,9 @@ import {
   createProviderVersionAdvisory,
   resolveLatestProviderVersion,
 } from "@egresscode/provider-core/server/maintenanceResolver";
+import { codexAppServerArgs } from "../codexLaunchArgs.ts";
 import { CodexDriver } from "./CodexDriver.ts";
+import { codexHomeLaunchArgs } from "./CodexHomeLayout.ts";
 import * as CodexAdapterV2 from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
@@ -382,6 +386,122 @@ it.layer(layerTest)("CodexDriver", (it) => {
           env: { CODEX_HOME: sharedHome },
         });
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn)),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "points a shadow home's bundled marketplace at the shadow CODEX_HOME",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "eccodex-driver-" });
+        const sharedHome = NodePath.join(tempDir, "codex home");
+        const shadowHome = NodePath.join(tempDir, "codex shadow");
+        const launches: Array<
+          Parameters<CodexAdapterV2.CodexAppServerClientFactoryShape["open"]>[0]
+        > = [];
+        const instance = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("codex-shadow"),
+          displayName: "Codex test",
+          enabled: false,
+          environment: [],
+          config: {
+            ...CodexDriver.defaultConfig(),
+            homePath: sharedHome,
+            shadowHomePath: shadowHome,
+            launchArgs: "-c model_auto_compact_token_limit=250000",
+          },
+        }).pipe(
+          Effect.provideService(
+            CodexAdapterV2.CodexAppServerClientFactory,
+            CodexAdapterV2.CodexAppServerClientFactory.of({
+              open: (launch) =>
+                Effect.sync(() => launches.push(launch)).pipe(
+                  Effect.andThen(Effect.die("The fixture stops after recording the launch")),
+                ),
+            }),
+          ),
+        );
+
+        yield* instance.orchestrationAdapter
+          .openSession({
+            threadId: ThreadId.make("shadow-home-thread"),
+            providerSessionId: ProviderSessionId.make("shadow-home-session"),
+            modelSelection: { instanceId: instance.instanceId, model: "gpt-5.4" },
+            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: tempDir,
+            }),
+          })
+          .pipe(Effect.scoped, Effect.exit);
+
+        expect(launches).toHaveLength(1);
+        const settings = launches[0]!.settings;
+        expect(settings.homePath).toBe(shadowHome);
+        const bundledSource = NodePath.join(
+          shadowHome,
+          ".tmp",
+          "bundled-marketplaces",
+          "openai-bundled",
+        );
+        expect(codexAppServerArgs(settings.launchArgs)).toEqual([
+          "app-server",
+          "-c",
+          "thread_unload_delay_secs=0",
+          "-c",
+          `marketplaces.openai-bundled.source=${JSON.stringify(bundledSource)}`,
+          "-c",
+          "model_auto_compact_token_limit=250000",
+        ]);
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+        Effect.scoped,
+      ),
+  );
+
+  it.effect("formats bundled marketplace launch args for shadow homes only", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "eccodex-driver-" });
+      const sharedHome = path.join(tempDir, "codex home");
+      const shadowHome = path.join(tempDir, "codex shadow");
+      const userArgs = "-c model_auto_compact_token_limit=250000";
+
+      expect(
+        codexHomeLaunchArgs(
+          path,
+          {
+            mode: "direct",
+            sharedHomePath: sharedHome,
+            effectiveHomePath: sharedHome,
+            continuationKey: `codex:home:${sharedHome}`,
+          },
+          userArgs,
+        ),
+      ).toBe(userArgs);
+
+      const shadowArgs = codexHomeLaunchArgs(
+        path,
+        {
+          mode: "authOverlay",
+          sharedHomePath: sharedHome,
+          effectiveHomePath: shadowHome,
+          continuationKey: `codex:home:${sharedHome}`,
+        },
+        userArgs,
+      );
+      const bundledSource = path.join(shadowHome, ".tmp", "bundled-marketplaces", "openai-bundled");
+      expect(codexAppServerArgs(shadowArgs)).toEqual([
+        "app-server",
+        "-c",
+        "thread_unload_delay_secs=0",
+        "-c",
+        `marketplaces.openai-bundled.source=${JSON.stringify(bundledSource)}`,
+        "-c",
+        "model_auto_compact_token_limit=250000",
+      ]);
+    }),
   );
 
   it.effect.skipIf(windowsHost)(

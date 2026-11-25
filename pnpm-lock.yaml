@@ -1520,6 +1520,9 @@ importers:
       '@egresscode/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@egresscode/issue-tracker-linear':
+        specifier: workspace:*
+        version: link:../issue-tracker-linear
       '@egresscode/provider-acp-registry':
         specifier: workspace:*
         version: link:../provider-acp-registry
