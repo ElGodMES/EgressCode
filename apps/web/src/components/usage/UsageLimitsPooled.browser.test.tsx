@@ -8,6 +8,9 @@ import {
 } from "@egresscode/contracts";
 import { CHATGPT_USAGE_URL, DEVIN_RATE_LIMIT_WINDOW_ID } from "@egresscode/shared/usageLimits";
 import { describe, expect, it } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import "~/index.css";
 
 import { render } from "../../../test/render";
 import { usageLimitsBannerItem } from "../chat/ComposerUsageLimits";
@@ -159,6 +162,91 @@ describe("UsageLimitsPooled Devin rate-limit card", () => {
     await expect
       .element(screen.getByRole("button", { name: /Devin: 0% left, resets in 10m/i }))
       .toBeVisible();
+  });
+});
+
+describe("UsageLimitsPooled narrow legend", () => {
+  it("fits a labeled single-account card within 126px without hiding the legend", async () => {
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    await page.viewport(390, 844);
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+    };
+    const provider: ServerProvider = {
+      ...managedChatGpt("codex_work", "Work"),
+      usageLimits: {
+        checkedAt,
+        windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 20 }],
+      },
+    };
+    const presentations = new Map([
+      [
+        EnvironmentId.make("desk"),
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: { providers: [provider] },
+        },
+      ],
+    ]);
+    await using screen = await render(
+      <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+    );
+
+    await expect.element(screen.getByText("Session", { exact: true })).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: /Segment 1.*Work.*80%/ }))
+      .toBeVisible();
+    const card = screen.container.querySelector("section > div")!;
+    expect(card.getBoundingClientRect().height).toBeLessThanOrEqual(126);
+  });
+
+  it("packs sparse reporting accounts side by side and opens their details", async () => {
+    const providers = [1, 2, 3, 4].map((index): ServerProvider => ({
+      ...managedChatGpt(`codex_${index}`, `Account ${index}`),
+      usageLimits: {
+        checkedAt,
+        windows: [
+          { id: "session", kind: "session", label: "Session", usedPercent: 0 },
+          ...(index === 2 || index === 4
+            ? [{ id: "weekly", kind: "weekly" as const, label: "Weekly", usedPercent: index * 10 }]
+            : []),
+        ],
+      },
+    }));
+    const presentations = new Map([
+      [
+        EnvironmentId.make("desk"),
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: { providers },
+        },
+      ],
+    ]);
+    const container = document.createElement("div");
+    container.style.width = "360px";
+    await using screen = await render(
+      <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+      { container },
+    );
+
+    const second = screen.getByRole("button", { name: /Segment 2.*Account 2.*80%/ });
+    const fourth = screen.getByRole("button", { name: /Segment 4.*Account 4.*60%/ });
+    await expect.element(second).toBeVisible();
+    await expect.element(fourth).toBeVisible();
+    const secondRect = second.element().getBoundingClientRect();
+    const fourthRect = fourth.element().getBoundingClientRect();
+    expect(secondRect.top).toBeCloseTo(fourthRect.top, 0);
+    expect(secondRect.right).toBeLessThanOrEqual(fourthRect.left);
+
+    const details = page.getByRole("dialog");
+    await second.click();
+    await expect.element(details.getByText("Account 2", { exact: true })).toBeVisible();
+    await expect.element(details.getByText("80%", { exact: true })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(details).not.toBeInTheDocument();
+    await fourth.click();
+    await expect.element(details.getByText("Account 4", { exact: true })).toBeVisible();
+    await expect.element(details.getByText("60%", { exact: true })).toBeVisible();
   });
 });
 

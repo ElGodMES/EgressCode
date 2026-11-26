@@ -329,7 +329,9 @@ function PoolSegment({
   readonly color: string;
   readonly now: number;
   readonly index: number;
-  readonly showAccountName: boolean;
+  readonly columnCount: number;
+  readonly legendIndex: number;
+  readonly reportingCount: number;
 }) {
   return account.redeem ? (
     <RedeemableSegment account={account} redeemAt={account.redeem} {...props} />
@@ -376,14 +378,19 @@ function SegmentTriggers({
   color,
   now,
   index,
-  showAccountName,
+  columnCount,
+  legendIndex,
+  reportingCount,
 }: SegmentPayload & {
   readonly refillPercent: number;
   readonly color: string;
   readonly now: number;
   readonly index: number;
-  readonly showAccountName: boolean;
+  readonly columnCount: number;
+  readonly legendIndex: number;
+  readonly reportingCount: number;
 }) {
+  const showAccountName = columnCount > 1;
   const popover = use(SegmentPopoverContext) ?? undefined;
   const payload: SegmentPayload = { account, window, reset, redeem };
   const remaining = remainingPercent(window);
@@ -422,9 +429,13 @@ function SegmentTriggers({
           <button
             ref={segmentRef}
             type="button"
-            style={{ gridColumn: index, gridRow: 1, ...paceMark?.gappedTrack }}
+            style={{
+              gridColumn: `${index * 2 - 1} / span 2`,
+              gridRow: 1,
+              ...paceMark?.gappedTrack,
+            }}
             aria-label={segmentLabel}
-            className="relative h-5 min-w-0 cursor-pointer rounded-md bg-muted text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background data-[popup-open]:ring-1 data-[popup-open]:ring-inset data-[popup-open]:ring-border @2xl/pool:h-8"
+            className="relative h-4 min-w-0 cursor-pointer rounded-md bg-muted text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background data-[popup-open]:ring-1 data-[popup-open]:ring-inset data-[popup-open]:ring-border @2xl/pool:h-6"
           />
         }
       >
@@ -494,7 +505,15 @@ function SegmentTriggers({
           ) : null}
         </div>
       </PopoverTrigger>
-      <LegendRow payload={payload} color={color} now={now} index={index} />
+      <LegendRow
+        payload={payload}
+        color={color}
+        now={now}
+        index={index}
+        columnCount={columnCount}
+        legendIndex={legendIndex}
+        reportingCount={reportingCount}
+      />
     </>
   );
 }
@@ -504,11 +523,17 @@ function LegendRow({
   color,
   now,
   index,
+  columnCount,
+  legendIndex,
+  reportingCount,
 }: {
   readonly payload: SegmentPayload;
   readonly color: string;
   readonly now: number;
   readonly index: number;
+  readonly columnCount: number;
+  readonly legendIndex: number;
+  readonly reportingCount: number;
 }) {
   const popover = use(SegmentPopoverContext) ?? undefined;
   const { account, window } = payload;
@@ -521,7 +546,13 @@ function LegendRow({
     <PopoverTrigger
       handle={popover}
       payload={payload}
-      style={{ gridColumn: "1 / -1", gridRow: index + 1 }}
+      style={{
+        gridColumn:
+          reportingCount === 1
+            ? "1 / -1"
+            : `${legendIndex % 2 === 1 ? 1 : columnCount + 1} / span ${columnCount}`,
+        gridRow: Math.ceil(legendIndex / 2) + 1,
+      }}
       render={<Button variant="ghost" size="compact" />}
       className="min-w-0 @2xl/pool:hidden"
     >
@@ -536,14 +567,19 @@ function LegendRow({
       </span>
       <AccountName account={account} className="min-w-0 truncate font-medium text-foreground" />
       <span className="shrink-0 font-semibold text-foreground tabular-nums">{remaining}%</span>
-      <span className="ms-auto flex shrink-0 items-center gap-1.5 text-2xs text-muted-foreground tabular-nums">
-        {resetsIn ?? ""}
+      <span
+        className={cn(
+          "ms-auto flex min-w-0 shrink-0 items-center gap-1.5 text-2xs text-muted-foreground tabular-nums",
+          reportingCount > 1 && "max-w-1/2",
+        )}
+      >
+        {resetsIn ? <span className="truncate">{resetsIn}</span> : null}
         {credits ? (
           <>
             {resetsIn ? <span aria-hidden>·</span> : null}
             <span
               aria-hidden
-              className="inline-flex items-center gap-0.5 font-semibold text-foreground"
+              className="inline-flex shrink-0 items-center gap-0.5 font-semibold text-foreground"
             >
               <TicketIcon className="size-3" aria-hidden />
               {credits}
@@ -571,12 +607,15 @@ function PoolBar({
   readonly now: number;
 }) {
   const restores = new Map(pool.resets.map((reset) => [reset.member.account.key, reset]));
+  const legendIndexes = new Map(
+    pool.members.map((member, index) => [member.account.key, index + 1]),
+  );
   const gt = useGT();
   return (
     <div className="@container/pool min-w-0">
       <div
         className="grid gap-x-1 gap-y-1"
-        style={{ gridTemplateColumns: `repeat(${pool.columns.length}, minmax(0, 1fr))` }}
+        style={{ gridTemplateColumns: `repeat(${pool.columns.length * 2}, minmax(0, 1fr))` }}
       >
         {pool.columns.map((member, position) =>
           member.window ? (
@@ -589,13 +628,15 @@ function PoolBar({
               color={normalizeProviderAccentColor(member.account.accentColor) ?? color}
               now={now}
               index={position + 1}
-              showAccountName={pool.columns.length > 1}
+              columnCount={pool.columns.length}
+              legendIndex={legendIndexes.get(member.account.key)!}
+              reportingCount={pool.members.length}
             />
           ) : pool.kind === "monthly" && member.account.limits.zeroSpendCap ? (
             <div
               key={member.account.key}
-              style={{ gridColumn: position + 1, gridRow: 1 }}
-              className="flex h-5 min-w-0 items-center justify-center gap-1.5 overflow-hidden rounded-md border border-dashed border-border text-3xs whitespace-nowrap text-muted-foreground @2xl/pool:h-8 @2xl/pool:justify-start @2xl/pool:px-2 @2xl/pool:text-xs"
+              style={{ gridColumn: `${position * 2 + 1} / span 2`, gridRow: 1 }}
+              className="flex h-4 min-w-0 items-center justify-center gap-1.5 overflow-hidden rounded-md border border-dashed border-border text-3xs whitespace-nowrap text-muted-foreground @2xl/pool:h-6 @2xl/pool:justify-start @2xl/pool:px-2 @2xl/pool:text-xs"
             >
               <AccountName
                 account={member.account}
@@ -625,13 +666,13 @@ function PoolWindowCard({
 }) {
   const nextRefill = pool.resets.find((reset) => reset.restoresPercent > 0);
   return (
-    <div className="grid items-center gap-x-6 gap-y-3 rounded-lg border border-border/60 p-4 md:grid-cols-[11rem_minmax(0,1fr)]">
-      <div className="flex flex-col gap-1">
+    <div className="grid items-center gap-x-6 gap-y-2 rounded-lg border border-border/60 px-4 py-2 md:grid-cols-[11rem_minmax(0,1fr)]">
+      <div className="flex flex-col gap-0.5">
         {label !== null ? (
           <span className="text-sm font-medium text-foreground">{label ?? pool.label}</span>
         ) : null}
         <span className="flex items-baseline gap-2">
-          <span className="text-3xl font-semibold text-foreground tabular-nums">
+          <span className="text-2xl leading-tight font-semibold text-foreground tabular-nums">
             {pool.remainingPercent}%
           </span>
           <span className="inline-flex items-center gap-2 text-sm text-muted-foreground">
@@ -665,7 +706,7 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
   const windows = displayLimitWindows(pool);
   const m = useMessages();
   return (
-    <section className="flex flex-col gap-3">
+    <section className="flex flex-col gap-2">
       <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
         <ProviderInstanceIcon
           driverKind={pool.driver}
@@ -713,7 +754,7 @@ export function UsageLimitsPooled({
   const notices = collectLimitNotices(presentations, m);
   const externalLinks = collectExternalUsageLinks(presentations, m);
   return (
-    <div className="flex flex-col gap-8">
+    <div className="flex flex-col gap-5">
       {pools.length === 0 && notices.length === 0 && externalLinks.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           <T>No provider on the selected environments reports subscription limits.</T>

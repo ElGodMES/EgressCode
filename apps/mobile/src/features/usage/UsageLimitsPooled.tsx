@@ -232,16 +232,16 @@ function PoolWindowCard({
       now,
     });
   const summary = (
-    <>
-      <View className={wide ? "gap-1" : "flex-row items-start justify-between gap-3"}>
-        <View className="gap-1">
+    <View className={wide ? "w-44 gap-0.5" : "gap-0.5"}>
+      <View className={wide ? "gap-0.5" : "flex-row items-start justify-between gap-3"}>
+        <View className="gap-0.5">
           {label !== null ? (
             <Text className="text-sm font-ec-medium text-foreground">{label ?? pool.label}</Text>
           ) : null}
           <View className="flex-row items-baseline gap-1.5">
             <Text className="text-sm text-foreground-muted">
               <T>
-                <Text className="text-3xl font-ec-bold tabular-nums text-foreground">
+                <Text className="text-2xl font-ec-bold tabular-nums text-foreground">
                   <Var>{pool.remainingPercent}</Var>%
                 </Text>{" "}
                 left
@@ -259,21 +259,17 @@ function PoolWindowCard({
           {refillLabel(nextRefill.member.window, now, nextRefill.restoresPercent, m)}
         </Text>
       ) : null}
-    </>
+    </View>
   );
+  const barHeight = wide ? "h-7" : "h-5";
   const bar = (
     <View
-      className="flex-row gap-1"
+      // Only expand the bar's hit area when no legend action is available.
+      className={`flex-row items-center gap-1 ${inlineLabels ? "min-h-[44px]" : barHeight}`}
       onLayout={(event) => setBarWidth(event.nativeEvent.layout.width)}
     >
       {pool.columns.map((member, index) => {
-        if (!member.window)
-          return (
-            <View
-              key={member.account.key}
-              className={wide ? "h-9 min-w-0 flex-1" : "h-7 min-w-0 flex-1"}
-            />
-          );
+        if (!member.window) return <View key={member.account.key} className="min-w-0 flex-1" />;
         const { account, window } = member;
         const timeLeft = paceRemainingPercent(window, now);
         const credits = account.limits.resetCredits?.availableCount ?? 0;
@@ -301,7 +297,8 @@ function PoolWindowCard({
             }
             accessibilityHint={gt("Show account details")}
             onPress={() => openAccount(account)}
-            className={wide ? "h-9 min-w-0 flex-1 rounded-md" : "h-7 min-w-0 flex-1 rounded-md"}
+            hitSlop={inlineLabels ? { top: 8, bottom: 8 } : undefined}
+            className={`min-w-0 flex-1 rounded-md ${barHeight}`}
           >
             <PaceGap timeLeft={timeLeft}>
               <View className="absolute inset-0 rounded-md bg-subtle" />
@@ -375,8 +372,9 @@ function PoolWindowCard({
       })}
     </View>
   );
+  const twoColumnLegend = pool.columns.filter((member) => member.window).length > 1;
   const legend = (
-    <View>
+    <View className={twoColumnLegend ? "flex-row flex-wrap" : undefined}>
       {pool.columns.map(({ account, window }, index) => {
         if (!window) return null;
         const segmentColor = normalizeProviderAccentColor(account.accentColor) ?? color;
@@ -424,7 +422,7 @@ function PoolWindowCard({
             }
             accessibilityHint={gt("Show account details")}
             onPress={() => openAccount(account)}
-            className="min-h-[44px] flex-row items-center gap-2 active:opacity-60"
+            className={`min-h-[44px] min-w-0 flex-row items-center gap-1.5 active:opacity-60${twoColumnLegend ? " w-1/2 pe-2" : ""}`}
           >
             <View className="relative size-5 items-center justify-center overflow-hidden rounded-md bg-subtle-strong">
               <View
@@ -445,7 +443,7 @@ function PoolWindowCard({
             <Text className="text-sm font-ec-medium tabular-nums text-foreground">
               {remainingPercent(window)}%
             </Text>
-            <View className="flex-row items-center gap-1">
+            <View className="min-w-0 shrink flex-row items-center gap-1">
               {resetsIn ? (
                 <>
                   <SymbolView
@@ -453,7 +451,10 @@ function PoolWindowCard({
                     size={12}
                     tintColorClassName="accent-foreground-muted"
                   />
-                  <Text className="text-xs tabular-nums text-foreground-muted">
+                  <Text
+                    numberOfLines={1}
+                    className="shrink text-xs tabular-nums text-foreground-muted"
+                  >
                     {reset?.compact}
                   </Text>
                 </>
@@ -475,9 +476,9 @@ function PoolWindowCard({
   );
   if (wide) {
     return (
-      <View className="flex-row items-center gap-6 rounded-[24px] border-continuous bg-grouped-card p-4">
-        <View className="w-44 gap-1">{summary}</View>
-        <View className="min-w-0 flex-1 gap-1">
+      <View className="flex-row items-center gap-6 rounded-[24px] border-continuous bg-grouped-card px-4 py-2.5">
+        {summary}
+        <View className="min-w-0 flex-1">
           {bar}
           {inlineLabels ? null : legend}
         </View>
@@ -485,7 +486,7 @@ function PoolWindowCard({
     );
   }
   return (
-    <View className="gap-3 rounded-[24px] border-continuous bg-grouped-card p-4">
+    <View className="gap-1.5 rounded-[24px] border-continuous bg-grouped-card px-4 py-2">
       {summary}
       {bar}
       {legend}
@@ -516,7 +517,7 @@ export function UsageLimitsSection({
   const colors = useProviderColors();
   const gt = useGT();
   return (
-    <View className="gap-6">
+    <View className="gap-4">
       {pools.length === 0 &&
       notices.length === 0 &&
       failedLabels.length === 0 &&
@@ -538,7 +539,7 @@ export function UsageLimitsSection({
           (isDevin ? officialAcpRegistryIconUrlForAgentId("devin") : undefined);
         return (
           <Fragment key={pool.driver}>
-            <View className="gap-3">
+            <View className="gap-2">
               <View className="flex-row items-center gap-2 px-1">
                 <ProviderIcon provider={pool.driver} iconUrl={poolIconUrl} size={18} />
                 <Text className="text-base font-ec-medium text-foreground">{poolLabel}</Text>
