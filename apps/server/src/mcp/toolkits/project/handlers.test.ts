@@ -15,6 +15,7 @@ import {
 } from "@egresscode/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -511,6 +512,94 @@ it.effect("a retried launch replays after the project loses its default model", 
       launched[0]?.threadId,
       launched[0]?.threadId,
     ]);
+  }),
+);
+
+it.effect("rejects an unlisted worktree without resolving its path", () =>
+  Effect.gen(function* () {
+    const { dependencies, projectId, modelSelection } = clientLaunchHarness({
+      runtimeModeCeiling: "auto",
+      launched: [],
+    });
+    const resolved: string[] = [];
+    const fixtures = Layer.mergeAll(
+      dependencies,
+      ServerSettings.layerTest({
+        projectSettingsFolded: true,
+        projectSettingsOverrides: {
+          [projectId]: {
+            additionalWorkspaceRoots: ["/secondary"],
+            defaultModelSelection: modelSelection,
+          },
+        },
+      }),
+      Layer.mock(GitVcsDriver.GitVcsDriver)({
+        listWorktreePaths: (root) =>
+          root === "/secondary"
+            ? Effect.succeed(["/secondary-wt"])
+            : Effect.succeed([
+                "/",
+                "/repo/listed",
+                "/repo/a\\b",
+                "W:\\checkout",
+                "R:\\",
+                "\\\\host\\share",
+              ]),
+      }),
+      FileSystem.layerNoop({
+        realPath: (path) =>
+          Effect.sync(() => {
+            resolved.push(path);
+            return path === "W:\\checkout" ? "\\\\fixture\\share\\Checkout" : path;
+          }),
+      }),
+    );
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(fixtures)),
+      ),
+    );
+    const launch = (worktreePath: string, platform: "linux" | "win32" = "win32") =>
+      toolkit
+        .handle("ec_thread_launch", {
+          title: "Fix",
+          projectId,
+          workspaceStrategy: { type: "existing_worktree", worktreePath },
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(fixtures),
+          Effect.provideService(HostProcess.Platform, platform),
+        );
+    for (const path of ["/repo/unlisted", "/repo/listed ", "//unknown/share/checkout", "r:"]) {
+      expect((yield* launch(path)).at(-1)?.result).toMatchObject({ code: "invalid_request" });
+      expect(resolved).not.toContain(path);
+    }
+    expect((yield* launch("/secondary-wt", "linux")).at(-1)?.result).toMatchObject({ projectId });
+    for (const [platform, request, selected] of [
+      ["win32", "w:/CHECKOUT/", "W:\\checkout"],
+      ["win32", "r://", "R:\\"],
+      ["win32", "//FIXTURE/share/checkout/", "\\\\fixture\\share\\Checkout"],
+      ["win32", "\\/fixture\\share/checkout", "\\\\fixture\\share\\Checkout"],
+      ["win32", "//HOST/share/", "\\\\host\\share"],
+      ["linux", "/repo/listed///", "/repo/listed"],
+      ["linux", "/repo/a\\b/", "/repo/a\\b"],
+      ["linux", "///", "/"],
+    ] as const) {
+      expect((yield* launch(request, platform)).at(-1)?.result).toMatchObject({ projectId });
+      const candidate = yield* ThreadLaunch.selectProjectWorktree("/repo", request).pipe(
+        Effect.provide(fixtures),
+        Effect.provideService(HostProcess.Platform, platform),
+      );
+      expect(candidate).toBe(selected);
+    }
+    for (const request of ["/repo/listed /", "/repo/listed\\", "/repo/a/b", "/REPO/listed/"]) {
+      expect((yield* launch(request, "linux")).at(-1)?.result).toMatchObject({
+        code: "invalid_request",
+      });
+      expect(resolved).not.toContain(request);
+    }
   }),
 );
 

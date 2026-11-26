@@ -5638,6 +5638,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     }
     const checkoutRef = newRefName ?? input.refName;
+    const retainOnUnclaimedFailure = options?.retainOnUnclaimedFailure === true;
     const progress = options?.progress;
     const onCheckoutProgress = progress?.onCheckoutProgress;
     const checkoutProgressOptions: ExecuteGitOptions = onCheckoutProgress
@@ -5665,9 +5666,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { concurrency: "unbounded" },
     );
     const checkoutWorkers = configuredCheckoutWorkers ?? "0";
-    // The cache clones a full checkout, so a sparse worktree uses Git's own checkout.
+    // The cache requires a full checkout and can delete its partial checkout before falling back.
     const fastCheckout =
-      checkoutCache !== undefined && options?.fastCheckout === true && sparsePatterns === null;
+      checkoutCache !== undefined &&
+      options?.fastCheckout === true &&
+      sparsePatterns === null &&
+      !retainOnUnclaimedFailure;
     const cacheGeneration = fastCheckout ? yield* checkoutCache.currentGeneration : 0;
     const stockCheckout = executeGitWithStableDiagnostics(
       "GitVcsDriver.createWorktree",
@@ -5721,10 +5725,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             // A worktree without its files is no use. removeWorktree refuses a locked worktree,
             // so one that carries the lock reason is unlocked first.
             Effect.onError(() =>
-              (lockReason
-                ? releaseWorktreeRegistration(input.cwd, lockReason, true)
-                : removeWorktree({ cwd: input.cwd, path: worktreePath, force: true })
-              ).pipe(Effect.ignore),
+              retainOnUnclaimedFailure
+                ? Effect.void
+                : (lockReason
+                    ? releaseWorktreeRegistration(input.cwd, lockReason, true)
+                    : removeWorktree({ cwd: input.cwd, path: worktreePath, force: true })
+                  ).pipe(Effect.ignore),
             ),
           );
     // Set inside the claim's uninterruptible region: a pending cancel still surfaces as it ends.
@@ -5761,7 +5767,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           : Effect.void,
       ),
       Effect.onError((cause) =>
-        newRefName && !claimed
+        newRefName && !claimed && !retainOnUnclaimedFailure
           ? // A failed hook keeps its worktree, as Git does; only a cancel abandons it.
             (Cause.hasInterrupts(cause)
               ? lockReason

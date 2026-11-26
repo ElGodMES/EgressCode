@@ -15,6 +15,7 @@ import type {
   ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
+  RunId,
   ThreadId,
   TurnItemId,
 } from "@egresscode/contracts";
@@ -248,12 +249,37 @@ export function delegatedTaskReportRuns(
   return end === -1 ? earlier : earlier.slice(0, end);
 }
 
+export const subagentReportToolTypes: ReadonlyArray<OrchestrationV2TurnItem["type"]> = [
+  "command_execution",
+  "dynamic_tool",
+  "file_change",
+  "file_search",
+  "web_search",
+  "subagent",
+  "user_input_request",
+];
+
+export const subagentResultTurnItemTypes: ReadonlyArray<OrchestrationV2TurnItem["type"]> = [
+  "assistant_message",
+  "proposed_plan",
+  "error",
+  "system_notice",
+];
+
+type SubagentResultProjection = Pick<
+  OrchestrationV2ThreadProjection,
+  "messages" | "turnItems" | "providerTurns"
+> & {
+  readonly lastTurnItemOrdinals?: ReadonlyMap<RunId, number> | undefined;
+};
+
 /**
  * `runs` scopes where a run that completed without saying anything finds its report, see
- * `delegatedTaskReportRuns`. The projection must hold the assistant records of every run given.
+ * `delegatedTaskReportRuns`. Include result items and either tool items or their last
+ * ordinal per run.
  */
 export function subagentResultForRun(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns"> & {
+  projection: SubagentResultProjection & {
     readonly runs?: ReadonlyArray<OrchestrationV2Run>;
   },
   run: OrchestrationV2Run,
@@ -277,43 +303,88 @@ export function subagentResultForRun(
 }
 
 function resultOfRun(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns">,
+  projection: SubagentResultProjection,
   run: OrchestrationV2Run,
 ): {
   readonly text: string;
   readonly messageId: OrchestrationV2ConversationMessage["id"] | null;
   readonly turnItemId: OrchestrationV2TurnItem["id"] | null;
 } {
-  const turnItem =
-    projection.turnItems
-      .filter(
-        (
-          candidate,
-        ): candidate is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
-          candidate.runId === run.id &&
-          candidate.type === "assistant_message" &&
-          candidate.text.trim().length > 0,
-      )
-      .toSorted((left, right) => right.ordinal - left.ordinal)[0] ?? null;
   const messages = projection.messages.filter(
     (candidate) =>
       candidate.runId === run.id &&
       candidate.role === "assistant" &&
       candidate.text.trim().length > 0,
   );
+  const messagesById = new Map(messages.map((message) => [message.id, message]));
+  const assistantText = (
+    item: Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }>,
+  ) => messagesById.get(item.messageId)?.text ?? item.text;
   // Prefer turn item order; providers can finalize messages with identical timestamps.
+  const runItems = projection.turnItems.filter((candidate) => candidate.runId === run.id);
+  const lastToolOrdinal =
+    projection.lastTurnItemOrdinals?.get(run.id) ??
+    runItems.reduce(
+      (ordinal, item) =>
+        subagentReportToolTypes.includes(item.type) ? Math.max(ordinal, item.ordinal) : ordinal,
+      -1,
+    );
+  const completedPlan =
+    run.status === "completed"
+      ? runItems
+          .filter((item) => item.type === "proposed_plan")
+          .filter(
+            (item) =>
+              item.status === "completed" && !item.streaming && item.markdown.trim().length > 0,
+          )
+          .toSorted((left, right) => right.ordinal - left.ordinal)[0]
+      : undefined;
+  const assistantItems = runItems
+    .filter(
+      (
+        candidate,
+      ): candidate is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
+        candidate.type === "assistant_message" && assistantText(candidate).trim().length > 0,
+    )
+    .toSorted((left, right) => right.ordinal - left.ordinal);
+  let turnItem = assistantItems[0] ?? null;
+  let plan = completedPlan;
+  if (
+    run.status === "completed" &&
+    lastToolOrdinal >= 0 &&
+    turnItem !== null &&
+    turnItem.ordinal > lastToolOrdinal
+  ) {
+    const planBeforeTool = plan !== undefined && plan.ordinal < lastToolOrdinal;
+    const lastText = assistantText(turnItem).trim();
+    const isAcknowledgement = (text: string) =>
+      /^(?:(?:done|all done|all set|ok(?:ay)?|completed?|finished|thanks|acknowledged)\b[,.!\s]*)+$/i.test(
+        text,
+      );
+    if (planBeforeTool || (lastText.length < 80 && isAcknowledgement(lastText))) {
+      const report = assistantItems.find((item) => {
+        if (item.ordinal <= lastToolOrdinal) return false;
+        const text = assistantText(item).trim();
+        return !isAcknowledgement(text) && (planBeforeTool || text.length >= lastText.length * 2);
+      });
+      if (report !== undefined) {
+        turnItem = report;
+        if (planBeforeTool) plan = undefined;
+      }
+    }
+  }
   const message =
-    messages.find((candidate) => candidate.id === turnItem?.messageId) ??
-    messages.toSorted(
-      (left, right) =>
-        DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
-        DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
-    )[0] ??
-    null;
+    turnItem !== null
+      ? (messagesById.get(turnItem.messageId) ?? null)
+      : (messages.toSorted(
+          (left, right) =>
+            DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
+            DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
+        )[0] ?? null);
   const failure =
     run.status === "failed"
-      ? projection.turnItems
-          .filter((item) => item.runId === run.id && item.type === "error")
+      ? runItems
+          .filter((item) => item.type === "error")
           .toSorted((left, right) => right.ordinal - left.ordinal)[0]
       : undefined;
   const reportBeforeFailure =
@@ -326,6 +397,7 @@ function resultOfRun(
         ? failure.failure.message
         : `${failure.failure.message}\n\nLast assistant message before the run failed:\n\n${reportBeforeFailure}`
       : undefined) ??
+    plan?.markdown ??
     message?.text ??
     turnItem?.text ??
     (run.status === "completed"
@@ -342,8 +414,11 @@ function resultOfRun(
       executedModel === undefined
         ? text
         : withExecutedModelNote(text, run.modelSelection.model, executedModel),
-    messageId: failure === undefined ? (message?.id ?? turnItem?.messageId ?? null) : null,
-    turnItemId: failure?.id ?? turnItem?.id ?? null,
+    messageId:
+      failure === undefined && plan === undefined
+        ? (message?.id ?? turnItem?.messageId ?? null)
+        : null,
+    turnItemId: failure?.id ?? plan?.id ?? turnItem?.id ?? null,
   };
 }
 

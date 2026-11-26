@@ -413,6 +413,8 @@ export interface ProjectionRecordFilter {
   readonly nodeIds?: ReadonlyArray<NodeId>;
   readonly turnItemRequestIds?: ReadonlyArray<RuntimeRequestId>;
   readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
+  /** Reads the last ordinal per run for these types without decoding their bodies. */
+  readonly turnItemOrdinalTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
   readonly turnItemStatuses?: ReadonlyArray<OrchestrationV2TurnItem["status"]>;
   readonly omitSettledLeafNodes?: boolean;
   /**
@@ -466,7 +468,9 @@ export type ProjectionRecordField = Exclude<
 export type ProjectionRecords<K extends ProjectionRecordField> = Pick<
   OrchestrationV2ThreadProjection,
   "thread" | K
->;
+> & {
+  readonly lastTurnItemOrdinals?: ReadonlyMap<RunId, number> | undefined;
+};
 
 /**
  * A page holds the oldest matches after `afterPosition`, or with `beforePosition`,
@@ -6982,16 +6986,39 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       fields,
       filter,
     ) =>
-      sql.withTransaction(readCanonicalProjection(threadId, undefined, fields, filter)).pipe(
-        Effect.map(
-          (projection) =>
-            Object.fromEntries([
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const projection = yield* readCanonicalProjection(threadId, undefined, fields, filter);
+            const records = Object.fromEntries([
               ["thread", projection.thread],
               ...fields.map((field) => [field, projection[field]]),
-            ]) as ProjectionRecords<(typeof fields)[number]>,
-        ),
-        Effect.mapError(controlReadError(threadId)),
-      );
+            ]) as ProjectionRecords<(typeof fields)[number]>;
+            if (filter?.turnItemOrdinalTypes === undefined) return records;
+            const ordinalFilter = { ...filter, turnItemTypes: filter.turnItemOrdinalTypes };
+            const rows = matchesNothing(
+              ordinalFilter.turnItemTypes,
+              ordinalFilter.turnItemRunIds,
+              ordinalFilter.turnItemNodeIds,
+              ordinalFilter.turnItemRequestIds,
+              ordinalFilter.turnItemStatuses,
+            )
+              ? []
+              : yield* sql<{ readonly run_id: string; readonly ordinal: number }>`
+                  SELECT run_id, MAX(ordinal) AS ordinal
+                  FROM orchestration_v2_projection_turn_items
+                  WHERE ${turnItemMatch(threadId, ordinalFilter)} AND run_id IS NOT NULL
+                  GROUP BY run_id
+                `;
+            return {
+              ...records,
+              lastTurnItemOrdinals: new Map(
+                rows.map((row) => [RunId.make(row.run_id), row.ordinal]),
+              ),
+            };
+          }),
+        )
+        .pipe(Effect.mapError(controlReadError(threadId)));
 
     const getRunProviderRecords: ProjectionStoreV2Shape["getRunProviderRecords"] = Effect.fn(
       "ProjectionStore.getRunProviderRecords",

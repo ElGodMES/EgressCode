@@ -285,6 +285,44 @@ const addRolledBackRecoveryCandidate = Effect.fn("addRolledBackRecoveryCandidate
   return threadId;
 });
 
+it.effect("reads the latest tool ordinal per selected run without decoding tool bodies", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = yield* addRolledBackRecoveryCandidate("tool-ordinal");
+    const projection = yield* store.getThreadProjection(threadId);
+    const runId = projection.runs[0]!.id;
+    const command = projection.turnItems[0]!;
+    yield* store.apply({
+      id: EventId.make("event:tool-ordinal:later-command"),
+      type: "turn-item.updated",
+      threadId,
+      runId,
+      occurredAt: command.updatedAt,
+      payload: {
+        ...command,
+        id: TurnItemId.make("item:tool-ordinal:later-command"),
+        ordinal: 3,
+      },
+    });
+    yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json = '{}'
+      WHERE thread_id = ${threadId} AND type = 'command_execution'`;
+    const filter = {
+      turnItemRunIds: [runId],
+      turnItemTypes: ["assistant_message"],
+      turnItemOrdinalTypes: ["command_execution"],
+    } as const;
+    const records = yield* store.getThreadRecords(threadId, ["turnItems"], filter);
+    assert.deepInclude(records, { lastTurnItemOrdinals: new Map([[runId, 3]]) });
+    assert.isEmpty(records.turnItems);
+    const unselected = yield* store.getThreadRecords(threadId, ["turnItems"], {
+      ...filter,
+      turnItemRunIds: [RunId.make("run:unselected")],
+    });
+    assert.deepInclude(unselected, { lastTurnItemOrdinals: new Map() });
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("routes full projection reads to readers and retains uncommitted writer state", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -1620,6 +1658,28 @@ it.effect("shells flag a latest run triggered by a provider background wake", ()
       );
       yield* assertShellIndexCoversShells();
     }
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("round-trips literal lesson bindings while legacy runs remain unbound", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* addRolledBackRecoveryCandidate("lesson-binding");
+    const { thread, runs } = yield* store.getThreadProjection(threadId);
+    const run = runs[0]!;
+    assert.isUndefined(run.lessonRootBinding);
+    const binding = { projectId: thread.projectId, root: "/repo/ " };
+    yield* store.apply({
+      id: EventId.make("lesson-binding:release"),
+      type: "run.updated",
+      threadId,
+      occurredAt: yield* DateTime.now,
+      payload: { ...run, lessonRootBinding: binding },
+    });
+    assert.deepEqual(
+      (yield* store.getThreadProjection(threadId)).runs[0]?.lessonRootBinding,
+      binding,
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 

@@ -43,7 +43,7 @@ import {
   ProviderOptionSelections,
 } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
-import { ProjectScript, type ProjectMutation } from "./project.ts";
+import { ProjectScript, WorkspaceRootInput, type ProjectMutation } from "./project.ts";
 import { DEFAULT_RUNTIME_MODE, RuntimeMode } from "./providerPolicy.ts";
 import { BrowserProfile, BrowserProfileId, DEFAULT_BROWSER_PROFILE_ID } from "./browserProfile.ts";
 import {
@@ -1503,7 +1503,7 @@ export const ProjectSettingsOverrides = Schema.Struct({
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvMode),
-  additionalWorkspaceRoots: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  additionalWorkspaceRoots: Schema.optionalKey(Schema.Array(WorkspaceRootInput)),
   newWorktreesStartFromOrigin: Schema.optionalKey(Schema.Boolean),
   worktreeSubmodules: ForwardCompatibleOptional(WorktreeSubmodules),
   defaultAutoPull: Schema.optionalKey(Schema.Boolean),
@@ -1732,7 +1732,7 @@ export const ServerSettings = Schema.Struct({
   defaultRuntimeMode: RuntimeMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE)),
   ),
-  additionalWorkspaceRoots: Schema.Array(TrimmedNonEmptyString).pipe(
+  additionalWorkspaceRoots: Schema.Array(WorkspaceRootInput).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
   agentRoles: AgentRolesSetting.pipe(
@@ -2200,7 +2200,7 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
-  additionalWorkspaceRoots: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  additionalWorkspaceRoots: Schema.optionalKey(Schema.Array(WorkspaceRootInput)),
   agentRoles: Schema.optionalKey(AgentRolesSetting),
   agentRoleAssignments: Schema.optionalKey(AgentRoleAssignments),
   fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),

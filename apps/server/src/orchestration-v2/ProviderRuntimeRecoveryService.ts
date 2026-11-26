@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import { ThreadLaunchService, type ThreadLaunchPreparationInput } from "./ThreadLaunchService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
@@ -189,7 +190,9 @@ function latestStartedRun(
   );
 }
 
-export const make = Effect.gen(function* () {
+const makeRecovery = Effect.fn("ProviderRuntimeRecoveryService.make")(function* (
+  prepareRun?: ThreadLaunchService["Service"]["prepareRun"],
+) {
   const settings = yield* ServerSettings.ServerSettingsService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const eventSink = yield* EventSink.EventSinkV2;
@@ -261,7 +264,44 @@ export const make = Effect.gen(function* () {
       const now = yield* DateTime.now;
       const projection = yield* rewindUnacceptedRuns(stored);
       let runs = [] as Array<OrchestrationV2ThreadProjection["runs"][number]>;
+      const preparations: ThreadLaunchPreparationInput[] = [];
       for (const run of nonterminalRuns(projection)) {
+        if (
+          trigger === "startup" &&
+          prepareRun !== undefined &&
+          run.status === "preparing" &&
+          neverStarted(run) &&
+          run.lessonRootBinding === undefined &&
+          run.threadId === projection.thread.id &&
+          run.worktreeBindingProjectId === projection.thread.projectId &&
+          run.workspacePreparation?.type === "worktree" &&
+          run.preparedWorktreeRoot === projection.thread.worktreePath &&
+          run.preparedWorktreeBranch === projection.thread.branch &&
+          run.activeAttemptId !== null
+        ) {
+          const attempts = projection.attempts.filter((attempt) => attempt.runId === run.id);
+          const { providerTurns } = yield* projections.getThreadRecords(
+            run.threadId,
+            ["providerTurns"],
+            {
+              providerTurnAttemptIds: [
+                run.activeAttemptId,
+                ...attempts.map((attempt) => attempt.id),
+              ],
+            },
+          );
+          if (
+            providerTurns.length === 0 &&
+            !(yield* restartStopRequested(projections.getThreadRecords, projection.thread, run))
+          ) {
+            preparations.push({
+              threadId: run.threadId,
+              runId: run.id,
+              commandId: CommandId.make(`command:restart-workspace:${run.id}`),
+            });
+            continue;
+          }
+        }
         if (run.status === "waiting") {
           const checkpointEffects = yield* outbox
             .listByCommandId(CommandId.make(`command:effect:checkpoint.capture:${run.id}`))
@@ -840,7 +880,10 @@ export const make = Effect.gen(function* () {
           payload: { ...task, completionWake: "always", updatedAt: now },
         });
       }
-      const recoveredNonterminalRunIds = new Set(runs.map((run) => run.id));
+      const recoveredNonterminalRunIds = new Set([
+        ...runs.map((run) => run.id),
+        ...preparations.map((input) => input.runId),
+      ]);
       const cancelledStaleNodeIds = new Set<string>();
       for (const item of projection.turnItems ?? []) {
         if (item.runId !== null && recoveredNonterminalRunIds.has(item.runId)) {
@@ -1035,6 +1078,7 @@ export const make = Effect.gen(function* () {
         retiredEffects = result.cancelledEffectCount;
       }
       return {
+        preparations,
         terminalizedRuns: runs.length,
         stoppedSessions,
         closedRequests: requests.length,
@@ -1056,6 +1100,7 @@ export const make = Effect.gen(function* () {
           (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
         ),
       );
+    const preparations: ThreadLaunchPreparationInput[] = [];
     let terminalizedRuns = 0;
     let stoppedSessions = 0;
     let closedRequests = 0;
@@ -1085,6 +1130,7 @@ export const make = Effect.gen(function* () {
           const result = yield* reconcileProjection(projection, trigger, enabled);
           cancelledEffectIds.push(...result.cancelledEffectIds);
           resends.push(...result.resends);
+          preparations.push(...result.preparations);
           terminalizedRuns += result.terminalizedRuns;
           stoppedSessions += result.stoppedSessions;
           closedRequests += result.closedRequests;
@@ -1117,6 +1163,7 @@ export const make = Effect.gen(function* () {
           ),
         );
     }
+    if (prepareRun) yield* Effect.forEach(preparations, prepareRun, { discard: true });
     return {
       terminalizedRuns,
       stoppedSessions,
@@ -1196,4 +1243,9 @@ export const make = Effect.gen(function* () {
   return ProviderRuntimeRecoveryService.of({ reconcile, prepareForShutdown, recover });
 });
 
+export const make = makeRecovery();
 export const layer = Layer.effect(ProviderRuntimeRecoveryService, make);
+export const layerWithPreparation = Layer.effect(
+  ProviderRuntimeRecoveryService,
+  ThreadLaunchService.use((launches) => makeRecovery(launches.prepareRun)),
+);

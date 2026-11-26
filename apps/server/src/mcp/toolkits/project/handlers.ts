@@ -82,17 +82,13 @@ function worktreeCheckHint(
 
 /** Require project worktrees so launches cannot target arbitrary host directories. */
 const assertProjectWorktree = Effect.fn("mcp.assertProjectWorktree")(function* (
-  workspaceRoot: string,
+  project: ProjectRecord,
   worktreePath: string,
 ) {
-  const git = yield* GitVcsDriver.GitVcsDriver;
-  const fileSystem = yield* FileSystem.FileSystem;
-  const real = (path: string) => fileSystem.realPath(path).pipe(Effect.orElseSucceed(() => path));
-  const worktrees = yield* git.listWorktreePaths(workspaceRoot).pipe(
-    Effect.flatMap((paths) => Effect.forEach(paths, real)),
-    Effect.orElseSucceed((): ReadonlyArray<string> => []),
+  const selected = yield* ThreadLaunch.selectRegisteredWorktree(project, worktreePath).pipe(
+    Effect.orElseSucceed(() => undefined),
   );
-  if (!worktrees.includes(yield* real(worktreePath)))
+  if (selected === undefined)
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
       message:
@@ -278,7 +274,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
               );
         if (project !== undefined && input.workspaceStrategy?.type === "existing_worktree")
-          yield* assertProjectWorktree(project.workspaceRoot, input.workspaceStrategy.worktreePath);
+          yield* assertProjectWorktree(project, input.workspaceStrategy.worktreePath);
         if (!replaying && input.modelSelection !== undefined) {
           const { instanceId, model } = input.modelSelection;
           const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;

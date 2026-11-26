@@ -3391,6 +3391,243 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+const checklistCapFixture = Effect.fn("ScratchpadTest.checklistCapFixture")(function* () {
+  const configLayer = Layer.succeedContext(
+    yield* Layer.build(ServerConfig.layerTest(process.cwd(), { prefix: "checklist-cap-tool-" })),
+  );
+  const leadId = ThreadId.make("thread:cap-lead");
+  const idleId = ThreadId.make("thread:cap-idle");
+  const coderId = ThreadId.make("thread:cap-coder");
+  const reviewerId = ThreadId.make("thread:cap-reviewer");
+  const plannerId = ThreadId.make("thread:cap-planner");
+  const nestedId = ThreadId.make("thread:cap-nested");
+  const delegate = (id: ThreadId, parentThreadId: ThreadId) => ({
+    ...liveThreadShell(id),
+    lineage: {
+      rootThreadId: leadId,
+      parentThreadId,
+      relationshipToParent: "subagent" as const,
+    },
+  });
+  const makeLayer = makeCallerLayer(
+    {
+      [leadId]: liveThreadShell(leadId),
+      [idleId]: liveThreadShell(idleId, { activeRunId: null }),
+      [coderId]: delegate(coderId, leadId),
+      [reviewerId]: delegate(reviewerId, leadId),
+      [plannerId]: delegate(plannerId, leadId),
+      [nestedId]: { ...delegate(nestedId, coderId), title: "Orchestrator" },
+    },
+    configLayer,
+    {
+      [leadId]: [
+        { origin: "app_owned", childThreadId: coderId, prompt: "Team Implementation" },
+        { origin: "app_owned", childThreadId: reviewerId, prompt: "Team Reviewer" },
+        { origin: "app_owned", childThreadId: plannerId, prompt: "Team Planner" },
+      ],
+      [coderId]: [{ origin: "app_owned", childThreadId: nestedId, prompt: "Team Orchestrator" }],
+    },
+  );
+  const asLead = makeLayer(leadId, false);
+  const read = Effect.gen(function* () {
+    const toolkit = yield* ScratchpadToolkit;
+    return yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
+  }).pipe(Effect.provide(asLead));
+
+  yield* pinClock;
+  yield* Effect.gen(function* () {
+    const toolkit = yield* ScratchpadToolkit;
+    yield* lastResult(
+      toolkit.handle("ec_checklist", {
+        action: "set",
+        items: [
+          { id: "target", text: "Fix parser", status: "in_progress" },
+          { id: "other", text: "Other work" },
+        ],
+      }),
+    );
+  }).pipe(Effect.provide(asLead));
+  const scope = yield* teamScratchpadScope(leadId).pipe(Effect.provide(configLayer));
+  yield* recordChecklistVerificationAttempt(scope, {
+    id: "target",
+    passed: false,
+    rootErrorSignature: "Parser test failed",
+  }).pipe(Effect.provide(configLayer));
+  return { asLead, makeLayer, leadId, idleId, coderId, reviewerId, plannerId, nestedId, read };
+});
+
+const extendCapInput = {
+  action: "extend_cap",
+  checklistItemId: "target",
+  reason: "User approved another round.",
+} as const;
+
+it.effect("extends only the named checklist item's cap and keeps its verification history", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { asLead, read } = yield* checklistCapFixture();
+      const before = (yield* read)!;
+      expect(before.items[0]?.verificationRetryCount).toBe(1);
+      const result = yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        const granted = yield* lastResult(
+          toolkit.handle("ec_checklist", { ...extendCapInput, expectedRevision: before.revision }),
+        );
+        expect(granted?.revision).not.toBe(before.revision);
+        expect(granted).toEqual({
+          revision: granted?.revision,
+          items: [
+            {
+              ...before.items[0],
+              capExtensions: [
+                {
+                  recordedAt: isoAtOffsetMs(0),
+                  reason: extendCapInput.reason,
+                  reviewIncrement: 8,
+                  fixIncrement: 6,
+                },
+              ],
+            },
+            before.items[1],
+          ],
+        });
+        return yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            ...extendCapInput,
+            additionalReviewRounds: 8,
+            additionalFixRounds: 6,
+          }),
+        );
+      }).pipe(Effect.provide(asLead));
+      expect(result?.items[0]?.capExtensions).toHaveLength(2);
+      expect(result?.items[0]?.capExtensions?.[1]).toEqual({
+        recordedAt: isoAtOffsetMs(0),
+        reason: extendCapInput.reason,
+        reviewIncrement: 8,
+        fixIncrement: 6,
+      });
+      expect(yield* read).toEqual(result);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("denies cap extensions to delegated, native subagent, and stale callers", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { makeLayer, leadId, idleId, coderId, reviewerId, plannerId, nestedId, read } =
+        yield* checklistCapFixture();
+      const before = yield* read;
+      for (const [id, subagent, code] of [
+        [coderId, false, "capability_denied"],
+        [reviewerId, false, "capability_denied"],
+        [plannerId, false, "capability_denied"],
+        [nestedId, false, "capability_denied"],
+        [leadId, true, "capability_denied"],
+        [idleId, false, "parent_not_active"],
+      ] as const) {
+        const failure = yield* expectMcpFailure(
+          Effect.gen(function* () {
+            const toolkit = yield* ScratchpadToolkit;
+            return yield* lastResult(toolkit.handle("ec_checklist", extendCapInput));
+          }).pipe(Effect.provide(makeLayer(id, subagent))),
+        );
+        expect(failure.code).toBe(code);
+      }
+      expect(yield* read).toEqual(before);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("rejects stale or malformed checklist cap grants without mutation", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { asLead, read } = yield* checklistCapFixture();
+      const before = yield* read;
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        for (const invalid of [
+          { expectedRevision: "stale" },
+          { checklistItemId: "missing" },
+          { reason: "   " },
+          { additionalReviewRounds: 0, additionalFixRounds: 0 },
+          { id: "other" },
+          { status: "completed" },
+          { items: [{ id: "other", text: "Rewrite" }] },
+        ] as const) {
+          const failure = yield* expectMcpFailure(
+            lastResult(toolkit.handle("ec_checklist", { ...extendCapInput, ...invalid })),
+          );
+          expect(failure.code).toBe("invalid_request");
+        }
+        for (const invalid of [
+          { additionalReviewRounds: 9 },
+          { additionalFixRounds: 7 },
+          { additionalFixRounds: -1 },
+          { additionalFixRounds: 1.5 },
+        ]) {
+          const rejected = yield* Effect.exit(
+            lastResult(toolkit.handle("ec_checklist", { ...extendCapInput, ...invalid })),
+          );
+          expect(Exit.isFailure(rejected) && Cause.squash(rejected.cause)).toMatchObject({
+            reason: { _tag: "ToolParameterValidationError" },
+          });
+        }
+      }).pipe(Effect.provide(asLead));
+      expect(yield* read).toEqual(before);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("rejects unknown checklist cap grant fields before they can trigger defaults", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { asLead, read } = yield* checklistCapFixture();
+      const before = yield* read;
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        const invalidFields = [
+          { reviewIncrement: 0, fixIncrement: 1, capExtensions: [] },
+          { reviewIncrement: 0 },
+          { fixIncrement: 1 },
+          { capExtensions: [] },
+          { additionalFixRound: 1 },
+        ];
+        for (const invalid of invalidFields) {
+          const rejected = yield* Effect.exit(
+            lastResult(toolkit.handle("ec_checklist", { ...extendCapInput, ...invalid })),
+          );
+          expect(Exit.isFailure(rejected) && Cause.squash(rejected.cause)).toMatchObject({
+            reason: { _tag: "ToolParameterValidationError" },
+          });
+        }
+        expect(
+          yield* lastResult(toolkit.handle("ec_checklist", { action: "read", extra: true })),
+        ).toEqual(before);
+      }).pipe(Effect.provide(asLead));
+      expect(yield* read).toEqual(before);
+
+      const result = yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        return yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            ...extendCapInput,
+            additionalReviewRounds: 0,
+            additionalFixRounds: 1,
+          }),
+        );
+      }).pipe(Effect.provide(asLead));
+      expect(result?.items[0]?.capExtensions).toEqual([
+        {
+          recordedAt: isoAtOffsetMs(0),
+          reason: extendCapInput.reason,
+          reviewIncrement: 0,
+          fixIncrement: 1,
+        },
+      ]);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
   "exposes lessonDistillationStatus and distilledLessonId on ec_checklist and enforces retry distillation gate",
   () =>

@@ -6513,6 +6513,138 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
   });
 
   describe("worktree operations", () => {
+    it.effect.each([
+      { stop: "interrupt", lockReasons: true, retain: true },
+      { stop: "checkout failure", lockReasons: true, retain: true },
+      { stop: "sparse failure", lockReasons: true, retain: true },
+      { stop: "sparse failure", lockReasons: false, retain: true },
+      { stop: "interrupt", lockReasons: true, retain: false },
+    ] as const)(
+      "pre-claim retention ($stop, lock reasons=$lockReasons, retain=$retain)",
+      ({ stop, lockReasons, retain }) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const commonDir = path.join(cwd, ".git");
+          const worktreePath = path.join(cwd, "checkout");
+          const lockedFile = path.join(commonDir, "worktrees", "checkout", "locked");
+          const entered = yield* Deferred.make<void>();
+          const finish = yield* Deferred.make<void>();
+          const mutations: string[] = [];
+          const failure = "fatal: simulated checkout failure";
+          const sparse = stop === "sparse failure";
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              assert.isTrue(ChildProcess.isStandardCommand(command));
+              if (!ChildProcess.isStandardCommand(command)) return makeNonRepositoryHandle();
+              const args = (command.args[0] === "-c" ? command.args.slice(2) : command.args).map(
+                String,
+              );
+              const [verb, subcommand] = args;
+              if (verb === "show") {
+                return sparse
+                  ? makeSuccessfulHandle('{"worktreeSparsePatternsPath":".sparse"}')
+                  : makeFailedHandle("no ec.json");
+              }
+              if (verb === "cat-file") return makeSuccessfulHandle("/src/\n");
+              if (verb === "config") return makeFailedHandle("");
+              if (verb === "rev-parse" && subcommand === "--git-common-dir") {
+                return makeSuccessfulHandle(commonDir);
+              }
+              if (verb === "rev-parse" && subcommand === "--show-toplevel") {
+                return makeSuccessfulHandle(cwd);
+              }
+              if (verb === "symbolic-ref" || verb === "rev-parse") {
+                return makeSuccessfulHandle("refs/heads/main");
+              }
+              if (verb === "worktree" && subcommand === "add" && args.includes("-h")) {
+                return makeFailedHandle(lockReasons ? "usage: git worktree add --reason" : "usage");
+              }
+
+              mutations.push(`${verb} ${subcommand}`);
+              if (verb === "worktree" && subcommand === "add") {
+                if (lockReasons) {
+                  const reason = args[args.indexOf("--reason") + 1];
+                  assert.isTrue(reason?.startsWith("ec-create-"));
+                  yield* writeTextFile(commonDir, "worktrees/checkout/locked", `${reason}\n`);
+                  yield* writeTextFile(
+                    commonDir,
+                    "worktrees/checkout/gitdir",
+                    `${path.join(worktreePath, ".git")}\n`,
+                  );
+                  yield* writeTextFile(commonDir, "worktrees/unrelated/locked", "another-owner\n");
+                  yield* writeTextFile(
+                    commonDir,
+                    "worktrees/unrelated/gitdir",
+                    `${path.join(cwd, "unrelated", ".git")}\n`,
+                  );
+                }
+                if (sparse) return makeSuccessfulHandle("");
+              } else if (verb === "worktree" && subcommand === "unlock") {
+                assert.equal(args[3], worktreePath);
+                yield* fs.remove(lockedFile);
+                return makeSuccessfulHandle("");
+              } else if (verb !== "sparse-checkout") {
+                return makeSuccessfulHandle("");
+              }
+
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(finish);
+              return makeFailedHandle(failure);
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path),
+            ),
+          );
+          const driver = yield* makeGitVcsDriverCore().pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provide(layerServerConfig),
+          );
+          let claims = 0;
+          const creation = yield* driver
+            .createWorktree(
+              { cwd, path: worktreePath, refName: "main", newRefName: "feature" },
+              {
+                ...(retain ? { retainOnUnclaimedFailure: true } : {}),
+                progress: { onWorktreeClaimed: () => Effect.sync(() => void claims++) },
+              },
+            )
+            .pipe(Effect.forkChild);
+          yield* Effect.raceFirst(
+            Deferred.await(entered),
+            Fiber.join(creation).pipe(Effect.andThen(Effect.die("checkout gate was not reached"))),
+          );
+          if (stop === "interrupt") yield* Fiber.interrupt(creation);
+          else yield* Deferred.succeed(finish, undefined);
+
+          const exit = yield* Fiber.await(creation);
+          if (Exit.isSuccess(exit)) return assert.fail("expected worktree creation to fail");
+          if (stop === "interrupt") {
+            assert.isTrue(Cause.hasInterruptsOnly(exit.cause));
+          } else {
+            const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+            assert.equal(error?.exitCode, 1);
+            assert.equal(
+              error?.operation,
+              sparse ? "GitVcsDriver.createWorktree.sparseCheckout" : "GitVcsDriver.createWorktree",
+            );
+            assert.equal(
+              error?.detail,
+              sparse ? "Git command exited with a non-zero status." : "git worktree add failed",
+            );
+          }
+          assert.equal(claims, 0);
+          assert.deepEqual(mutations, [
+            "branch --no-track",
+            "worktree add",
+            ...(sparse ? ["sparse-checkout set"] : []),
+            ...(lockReasons ? ["worktree unlock"] : []),
+            ...(retain ? [] : ["worktree remove", "branch -D"]),
+          ]);
+        }),
+    );
+
     it.effect.each(["current", "legacy"] as const)(
       "preserves another creator's worktree on its new branch at the same path (%s)",
       (version) =>

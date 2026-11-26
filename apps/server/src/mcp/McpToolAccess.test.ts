@@ -1,3 +1,4 @@
+import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -15,6 +16,7 @@ import {
   RuntimeMode,
   ThreadId,
 } from "@egresscode/contracts";
+import { MCP_TOOL_EXPOSURE_HEADER } from "@egresscode/provider-core/server/mcpSession";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -23,6 +25,7 @@ import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
+import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as ServerConfig from "../config.ts";
 import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
@@ -38,10 +41,12 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
+import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import { taskPrompt } from "./delegatedTaskModes.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
@@ -95,7 +100,7 @@ const shells = new Map([
   ],
 ]);
 
-const threadCaller = (threadId: ThreadId): McpInvocationContext.McpInvocationScope => ({
+const threadCaller = (threadId: ThreadId): McpInvocationContext.McpThreadInvocationScope => ({
   environmentId: EnvironmentId.make("environment"),
   requestNamespace: `provider:${threadId}`,
   thread: {
@@ -596,6 +601,29 @@ const LinkedProbeToolkit = Toolkit.make(
 const ranHere = <P extends object>(params: P) =>
   Effect.succeed({ ran: "environmentId" in params ? "saw environmentId" : "here" });
 
+const delegatedProbeThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+  getThreadShell: (threadId) => Effect.succeed(probeShell(threadId)),
+  getThreadRecords: (threadId, _fields, filter) =>
+    Effect.succeed({
+      ...idleThreadProjection(probeShell(threadId)),
+      subagents: probeTasks.flatMap(({ threadId: owner, childThreadId, id, role }) =>
+        owner === threadId &&
+        ((childThreadId !== undefined && filter?.subagentChildThreadIds?.includes(childThreadId)) ||
+          (id !== undefined && filter?.subagentIds?.includes(id)))
+          ? [
+              {
+                id,
+                threadId: owner,
+                childThreadId,
+                origin: "app_owned",
+                prompt: taskPrompt({ role, task: "Look around." }),
+              } as OrchestrationV2Subagent,
+            ]
+          : [],
+      ),
+    }),
+});
+
 const linkedProbeServer = McpHttpServer.toolkitRegistration(
   LinkedProbeToolkit,
   McpToolAccess.toLayer(LinkedProbeToolkit, {
@@ -629,31 +657,7 @@ const linkedProbeServer = McpHttpServer.toolkitRegistration(
   }),
 ).pipe(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-  Layer.provideMerge(
-    Layer.mock(ThreadManagement.ThreadManagementService)({
-      getThreadShell: (threadId) => Effect.succeed(probeShell(threadId)),
-      getThreadRecords: (threadId, _fields, filter) =>
-        Effect.succeed({
-          ...idleThreadProjection(probeShell(threadId)),
-          subagents: probeTasks.flatMap(({ threadId: owner, childThreadId, id, role }) =>
-            owner === threadId &&
-            ((childThreadId !== undefined &&
-              filter?.subagentChildThreadIds?.includes(childThreadId)) ||
-              (id !== undefined && filter?.subagentIds?.includes(id)))
-              ? [
-                  {
-                    id,
-                    threadId: owner,
-                    childThreadId,
-                    origin: "app_owned",
-                    prompt: taskPrompt({ role, task: "Look around." }),
-                  } as OrchestrationV2Subagent,
-                ]
-              : [],
-          ),
-        }),
-    }),
-  ),
+  Layer.provideMerge(delegatedProbeThreads),
   // Stands in for the linked environment, answering with where the call went.
   Layer.provide(
     Layer.mock(PeerForwarding.PeerForwarding)({
@@ -801,6 +805,207 @@ it.effect.each([
   Effect.gen(function* () {
     expect(yield* call(tool, threadCaller(threadId), params)).toBe(expected);
   }).pipe(Effect.provide(linkedProbeServer)),
+);
+
+const delegatedPreviewServices = Layer.mergeAll(
+  PreviewAutomationBroker.layer,
+  ServerConfig.layerTest(process.cwd(), { prefix: "ec-delegated-preview-" }),
+);
+
+const delegatedPreviewServer = McpHttpServer.layerPreviewToolkit.pipe(
+  Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+  Layer.provide(delegatedProbeThreads),
+  Layer.provide(delegatedPreviewServices),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
+const previewReadCalls = [
+  ["preview_status", {}, "status"],
+  ["preview_snapshot", {}, "snapshot"],
+  ["preview_wait_for", { text: "Ready" }, "waitFor"],
+] as const;
+
+it.effect.each(previewReadCalls)(
+  "routes delegated inspection through the real %s handler",
+  ([name, args, operation]) =>
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      for (const threadId of [
+        coderThreadId,
+        reviewerThreadId,
+        inspectorThreadId,
+        plannerThreadId,
+      ]) {
+        const scope = { ...threadCaller(threadId), capabilities: new Set(["preview"] as const) };
+        const result = yield* server
+          .callTool({ name, arguments: args })
+          .pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, scope));
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result.content), threadId).toContain(
+          threadId === coderThreadId || threadId === reviewerThreadId
+            ? `No preview automation host is available for ${operation}`
+            : `role cannot use ${name} with these parameters`,
+        );
+      }
+    }).pipe(
+      Effect.provideService(McpSchema.McpServerClient, mcpClient),
+      Effect.provide(delegatedPreviewServer),
+    ),
+);
+
+it.live("discovers delegated Coder preview reads over MCP without listing them eagerly", () =>
+  Effect.gen(function* () {
+    const serverLayer = McpHttpServer.layerMcpTransport(
+      Layer.mergeAll(McpHttpServer.layerPreviewToolkit, McpHttpServer.layerToolSearch),
+    ).pipe(
+      Layer.provide(delegatedPreviewServices),
+      Layer.provide(delegatedProbeThreads),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+          resolve: (token) => {
+            const threadId = [coderThreadId, reviewerThreadId].find((id) => id === token);
+            return Effect.succeed(
+              threadId === undefined
+                ? undefined
+                : {
+                    ...threadCaller(threadId),
+                    capabilities: new Set(["orchestration", "preview"] as const),
+                  },
+            );
+          },
+        }),
+      ),
+      Layer.provide(
+        Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+          authenticate: () => Effect.undefined,
+        }),
+      ),
+    );
+    yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+      Layer.build,
+    );
+    const httpClient = yield* HttpClient.HttpClient;
+    const session = Effect.fnUntraced(function* (threadId: ThreadId, deferred: boolean) {
+      const headers = {
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${threadId}`,
+        ...(deferred ? { [MCP_TOOL_EXPOSURE_HEADER]: "deferred" } : {}),
+      };
+      const initialize = yield* httpClient.post("/mcp", {
+        headers,
+        body: HttpBody.jsonUnsafe({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: mcpClient.initializePayload,
+        }),
+      });
+      const sessionId = initialize.headers["mcp-session-id"];
+      if (sessionId === undefined) throw new Error("MCP initialize did not return a session ID");
+      const rpc = (method: string, params: object) =>
+        httpClient
+          .post("/mcp", {
+            headers: {
+              ...headers,
+              "mcp-session-id": sessionId,
+              "mcp-protocol-version": mcpClient.protocolVersion,
+            },
+            body: HttpBody.jsonUnsafe({ jsonrpc: "2.0", id: 2, method, params }),
+          })
+          .pipe(
+            Effect.flatMap((response) => response.text),
+            Effect.map((body) =>
+              body
+                .split("\n")
+                .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
+                .map((line) => JSON.parse(line.replace(/^data: /u, "")) as { id?: number })
+                .find((message) => message.id === 2),
+            ),
+          );
+      return {
+        list: rpc("tools/list", {}).pipe(
+          Effect.map((message) => {
+            const response = message as { result: { tools: ReadonlyArray<{ name: string }> } };
+            return response.result.tools.map(({ name }) => name).sort();
+          }),
+        ),
+        call: (name: string, args: object) => rpc("tools/call", { name, arguments: args }),
+      };
+    });
+
+    const browserNames = (names: ReadonlyArray<string>) =>
+      names.filter((name) => name.startsWith("preview_"));
+    const reads = previewReadCalls.map(([name]) => name).sort();
+    const eager = yield* session(coderThreadId, false);
+    expect(yield* eager.list).toEqual([]);
+    const deferred = yield* session(coderThreadId, true);
+    expect(yield* deferred.list).toEqual(["tool_search"]);
+
+    const search = yield* deferred.call("tool_search", { query: reads.join(" ") });
+    expect(search).toMatchObject({
+      result: {
+        structuredContent: {
+          tools: expect.arrayContaining(reads.map((name) => expect.objectContaining({ name }))),
+        },
+      },
+    });
+    expect(yield* deferred.list).toEqual(expect.arrayContaining(reads));
+    expect(yield* eager.list).toEqual([]);
+
+    for (const isDeferred of [false, true]) {
+      const reviewer = yield* session(reviewerThreadId, isDeferred);
+      expect(browserNames(yield* reviewer.list)).toEqual(reads);
+    }
+    for (const [name, args, operation] of previewReadCalls) {
+      const result = yield* deferred.call(name, args);
+      expect(result).toMatchObject({
+        result: {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: expect.stringContaining(
+                `No preview automation host is available for ${operation}`,
+              ),
+            },
+          ],
+        },
+      });
+    }
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeCrypto.layer)),
+  ),
+);
+
+it.effect.each([
+  ["preview_open", {}],
+  ["preview_navigate", { url: "https://example.test" }],
+  ["preview_resize", { mode: "fill" }],
+  ["preview_act", { action: "click", locator: "aria-ref=e1" }],
+  ["preview_evaluate", { expression: "document.title" }],
+  ["preview_recording_start", {}],
+  ["preview_recording_stop", {}],
+  ["preview_snapshot", { save: true }],
+] as const)("denies delegated reviewer browser mutations through %s", ([name, args]) =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const scope = {
+      ...threadCaller(reviewerThreadId),
+      capabilities: new Set(["preview"] as const),
+    };
+    const result = yield* server
+      .callTool({ name, arguments: args })
+      .pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, scope));
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain(
+      `The delegated reviewer role cannot use ${name} with these parameters.`,
+    );
+  }).pipe(
+    Effect.provideService(McpSchema.McpServerClient, mcpClient),
+    Effect.provide(delegatedPreviewServer),
+  ),
 );
 
 it.effect("maintains list/call parity for delegated reviewer tools", () =>

@@ -355,16 +355,12 @@ const layerEffectExecutorProvided = EffectWorker.layerExecutor.pipe(
 const layerEffectWorkerProvided = EffectWorker.layer.pipe(
   Layer.provide(Layer.merge(layerStores, layerEffectExecutorProvided)),
 );
-const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerEffectWorkerProvided,
-      layerStores,
-      layerEventSink,
-      IdAllocator.layer,
-      ProjectionStore.layer,
-    ),
-  ),
+const layerRecoveryDependencies = Layer.mergeAll(
+  layerEffectWorkerProvided,
+  layerStores,
+  layerEventSink,
+  IdAllocator.layer,
+  ProjectionStore.layer,
 );
 
 const layerMcpAppRequestsProvided = McpAppRequests.layer.pipe(
@@ -378,7 +374,7 @@ const layerMcpAppRequestsProvided = McpAppRequests.layer.pipe(
   ),
 );
 
-export const layer = Layer.mergeAll(
+const layerCommon = Layer.mergeAll(
   layerCommandOutputHubProvided,
   layerOrchestratorProvided,
   layerMcpAppRequestsProvided,
@@ -386,16 +382,23 @@ export const layer = Layer.mergeAll(
   layerEffectWorkerProvided,
   layerProviderSessionManagerProvided,
   layerProviderAuthServiceProvided,
-  layerProviderRuntimeRecoveryProvided,
   layerProjectionMaintenanceProvided,
   layerLegacyV1ThreadImporterProvided,
+);
+
+export const layer = Layer.merge(
+  layerCommon,
+  ProviderRuntimeRecoveryService.layer.pipe(Layer.provide(layerRecoveryDependencies)),
 );
 
 export const layerProduction = Layer.mergeAll(
   WorktreeBranchSync.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, ProjectionStore.layer)),
   ),
-  layer,
+  layerCommon,
+  ProviderRuntimeRecoveryService.layerWithPreparation.pipe(
+    Layer.provide(Layer.merge(layerRecoveryDependencies, layerThreadLaunchProvided)),
+  ),
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerScheduledTaskProvided,

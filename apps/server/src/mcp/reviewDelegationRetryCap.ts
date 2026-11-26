@@ -1,21 +1,67 @@
 import type { NodeId } from "@egresscode/contracts";
+import { stripDelegatedPromptMarker } from "@egresscode/shared/delegatedPrompt";
 
 import {
   delegatedRoleFromPrompt,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   PREINJECTED_STANDING_CHILD_PREAMBLE,
   STANDING_CHILD_PREAMBLE,
+  isIndependentReviewerRole,
+  isReviewRoundRole,
+  resolveSpecialistRoleId,
   stripLeadingHostEnvironment,
 } from "./delegatedTaskModes.ts";
 
 export const MAX_STALLED_REVIEW_ATTEMPTS = 2;
-export const MAX_ITEM_REVIEW_PASSES = 4;
+export const MAX_ITEM_REVIEW_PASSES = 16;
+export const MAX_ITEM_IMPLEMENTATION_FIXES = 12;
 
-const TEAM_REVIEW_HEADER_PATTERN = /^(?:Brief\s*:\s*)?Team\s+(?:Reviewer|Review|Audit)\b/i;
-const BRACKET_REVIEW_HEADER_PATTERN = /^(?:Brief\s*:\s*)?\[(?:Reviewer|Review|Audit)\]/i;
-const COLON_REVIEW_HEADER_PATTERN = /^(?:Brief\s*:\s*)?(?:Reviewer|Review|Audit)\s*:/i;
-const DASH_REVIEW_HEADER_PATTERN = /^(?:Brief\s*:\s*)?(?:Reviewer|Review|Audit)\s+[—-]\s+/i;
-const EXACT_REVIEW_TITLE_PATTERN = /^(?:Reviewer|Review|Audit)$/i;
+interface IndependentReviewVerdict {
+  readonly taskId: NodeId;
+  readonly timestampMs: number;
+  readonly verdict: "pass" | "fail";
+}
+
+export function countImplementationFixes(
+  verdicts: ReadonlyArray<IndependentReviewVerdict>,
+  implementations: ReadonlyArray<{
+    readonly taskId: NodeId;
+    readonly dispatchedAtMs: number;
+    readonly outcome: ReviewDelegationAttemptRecord["outcome"];
+    readonly fixForReviewTaskId?: NodeId | null | undefined;
+  }>,
+) {
+  // Equal timestamps do not establish completion order. Keep a tied FAIL in force and
+  // use task IDs only to choose a stable causal reference among equivalent verdicts.
+  const latestFirst = verdicts.toSorted(
+    (left, right) =>
+      right.timestampMs - left.timestampMs ||
+      Number(left.verdict === "pass") - Number(right.verdict === "pass") ||
+      left.taskId.localeCompare(right.taskId),
+  );
+  const fixes = new Set<NodeId>();
+  for (const attempt of implementations) {
+    if (attempt.outcome === "crashed" || attempt.fixForReviewTaskId === null) continue;
+    if (attempt.fixForReviewTaskId !== undefined) {
+      fixes.add(attempt.taskId);
+      continue;
+    }
+    // Legacy records cannot establish causality when dispatch and verdict timestamps tie.
+    const priorVerdict = latestFirst.find((entry) => entry.timestampMs < attempt.dispatchedAtMs);
+    if (priorVerdict?.verdict === "fail") fixes.add(attempt.taskId);
+  }
+  const latest = latestFirst[0];
+  return {
+    count: fixes.size,
+    fixForReviewTaskId: latest?.verdict === "fail" ? latest.taskId : undefined,
+  };
+}
+
+const TEAM_REVIEW_HEADER_PATTERN = /^(?:Brief\s*:\s*)?Team\s+(Reviewer|Review|Audit)\b/i;
+const BRACKET_REVIEW_HEADER_PATTERN = /^(?:Brief\s*:\s*)?\[(Reviewer|Review|Audit)\]/i;
+const COLON_REVIEW_HEADER_PATTERN = /^(?:Brief\s*:\s*)?(Reviewer|Review|Audit)\s*:/i;
+const DASH_REVIEW_HEADER_PATTERN = /^(?:Brief\s*:\s*)?(Reviewer|Review|Audit)\s+[—-]\s+/i;
+const EXACT_REVIEW_ROLE_PATTERN = /^(?:Reviewer|Review|Audit)$/i;
 const REVIEWER_PREFIX_TITLE_PATTERN = /^Reviewer\s+/i;
 
 const FRAMED_HANDOFF_OPEN = /^<handoff_context chars="(\d+)">\r?\n/;
@@ -168,12 +214,22 @@ function firstNonEmptyLine(text: string | null | undefined): string | undefined 
     .find((line) => line.length > 0);
 }
 
-function hasAnchoredReviewHeader(line: string): boolean {
+function anchoredReviewHeaderRole(line: string | undefined): string | undefined {
+  if (line === undefined) return undefined;
   return (
-    TEAM_REVIEW_HEADER_PATTERN.test(line) ||
-    BRACKET_REVIEW_HEADER_PATTERN.test(line) ||
-    COLON_REVIEW_HEADER_PATTERN.test(line) ||
-    DASH_REVIEW_HEADER_PATTERN.test(line)
+    TEAM_REVIEW_HEADER_PATTERN.exec(line)?.[1] ??
+    BRACKET_REVIEW_HEADER_PATTERN.exec(line)?.[1] ??
+    COLON_REVIEW_HEADER_PATTERN.exec(line)?.[1] ??
+    DASH_REVIEW_HEADER_PATTERN.exec(line)?.[1]
+  )?.toLowerCase();
+}
+
+function legacyReviewTitleRole(line: string | undefined): string | undefined {
+  if (line === undefined) return undefined;
+  return (
+    anchoredReviewHeaderRole(line) ??
+    EXACT_REVIEW_ROLE_PATTERN.exec(line)?.[0].toLowerCase() ??
+    (REVIEWER_PREFIX_TITLE_PATTERN.test(line) ? "reviewer" : undefined)
   );
 }
 
@@ -193,17 +249,11 @@ function isDirectReviewOrAuditDelegation(input: {
   if (isExplicitNonGeneralRole(promptRole)) {
     return isReviewRoleToken(promptRole);
   }
-  const titleLine = firstNonEmptyLine(input.title);
-  if (
-    titleLine !== undefined &&
-    (hasAnchoredReviewHeader(titleLine) ||
-      EXACT_REVIEW_TITLE_PATTERN.test(titleLine) ||
-      REVIEWER_PREFIX_TITLE_PATTERN.test(titleLine))
-  ) {
-    return true;
-  }
-  const taskFirstLine = firstNonEmptyLine(stripDelegatedTaskBoilerplate(input.task));
-  return taskFirstLine !== undefined && hasAnchoredReviewHeader(taskFirstLine);
+  return (
+    legacyReviewTitleRole(firstNonEmptyLine(input.title)) !== undefined ||
+    anchoredReviewHeaderRole(firstNonEmptyLine(stripDelegatedTaskBoilerplate(input.task))) !==
+      undefined
+  );
 }
 
 export function isReviewOrAuditDelegation(input: {
@@ -242,6 +292,82 @@ export function isReviewOrAuditDelegation(input: {
     }
   }
   return isDirectReviewOrAuditDelegation(input);
+}
+
+function isImplementationDelegationRole(role: string | undefined): boolean {
+  return (
+    role === "coder" ||
+    role === "implementation" ||
+    role === "implementer" ||
+    role === "debugger" ||
+    role === "performance-specialist" ||
+    role === "integration-specialist"
+  );
+}
+
+function classifyChecklistRole(role: string | undefined) {
+  return {
+    countsAsReview: role === "audit" || isReviewRoundRole(role),
+    suppliesVerdict: isIndependentReviewerRole(role),
+    isImplementation: isImplementationDelegationRole(role),
+  };
+}
+
+const BRIEF_HEADER_PREFIX = /^Brief\s*:\s*/i;
+const LEGACY_GENERIC_ROLE_HEADER =
+  /^(?:Team\s+)?(Coder|Implementation|Planner|Inspector|Design(?:er)?|Research|Test|General)(?:\s*[:.]|\s+[-—]\s+|\s*$)/i;
+
+function firstLegacyRoleHeader(text: string | null | undefined): string | undefined {
+  const header = text?.trimStart().replace(BRIEF_HEADER_PREFIX, "") ?? "";
+  return firstNonEmptyLine(stripDelegatedPromptMarker(header));
+}
+
+function anchoredChecklistRole(line: string | undefined): string | undefined {
+  // A role preamble is authoritative only at the start of the actual task.
+  if (line === undefined || delegatedRoleFromPrompt(line) !== undefined) return undefined;
+  return canonicalChecklistRole(
+    anchoredReviewHeaderRole(line) ??
+      EXACT_REVIEW_ROLE_PATTERN.exec(line)?.[0].toLowerCase() ??
+      LEGACY_GENERIC_ROLE_HEADER.exec(line)?.[1]?.toLowerCase() ??
+      resolveSpecialistRoleId(undefined, line),
+  );
+}
+
+function canonicalChecklistRole(role: string | undefined): string | undefined {
+  return resolveSpecialistRoleId(role) ?? role;
+}
+
+export function classifyChecklistReview(input: {
+  readonly ownerRole?: string | null | undefined;
+  readonly fixForReviewTaskId?: NodeId | null | undefined;
+  readonly task?: string | null | undefined;
+  readonly title?: string | null | undefined;
+}) {
+  const persistedRole = normalizeRoleToken(input.ownerRole);
+  if (persistedRole !== undefined) return classifyChecklistRole(persistedRole);
+  // Both ordinary and corrective budget decisions only come from implementation admission.
+  if (input.fixForReviewTaskId !== undefined) return classifyChecklistRole("coder");
+
+  const task = stripDelegatedTaskBoilerplate(input.task);
+  const promptRole = normalizeRoleToken(delegatedRoleFromPrompt(task));
+  if (promptRole !== undefined && promptRole !== "general") {
+    return classifyChecklistRole(canonicalChecklistRole(promptRole));
+  }
+
+  const titleLine = firstLegacyRoleHeader(input.title);
+  const titleRole = anchoredChecklistRole(titleLine) ?? legacyReviewTitleRole(titleLine);
+  const taskRole = anchoredChecklistRole(firstLegacyRoleHeader(task));
+  // Conflicting loose headers can reserve a slot but cannot establish a verdict or a fix.
+  if (titleRole !== undefined && taskRole !== undefined && titleRole !== taskRole) {
+    return {
+      countsAsReview:
+        classifyChecklistRole(titleRole).countsAsReview ||
+        classifyChecklistRole(taskRole).countsAsReview,
+      suppliesVerdict: false,
+      isImplementation: false,
+    };
+  }
+  return classifyChecklistRole(titleRole ?? taskRole);
 }
 
 function compareReviewAttempts(

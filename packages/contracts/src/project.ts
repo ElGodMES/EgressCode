@@ -16,6 +16,23 @@ import {
   type UnknownUnionMember,
 } from "./baseSchemas.ts";
 
+export const LiteralWorkspaceRoot = Schema.String.check(
+  Schema.makeFilter((root) => root.trim().length > 0, {
+    expected: "a non-blank workspace root",
+    toJsonSchema: () => [{ minLength: 1 }, true],
+    arbitraryConstraint: { minLength: 1 },
+  }),
+);
+
+const trimNonPosixRoot = (root: string) => (root.startsWith("/") ? root : root.trim());
+
+export const WorkspaceRootInput = Schema.String.pipe(
+  Schema.decodeTo(
+    LiteralWorkspaceRoot,
+    SchemaTransformation.transform({ decode: trimNonPosixRoot, encode: trimNonPosixRoot }),
+  ),
+);
+
 const PROJECT_SEARCH_ENTRIES_MAX_LIMIT = 200;
 const PROJECT_SEARCH_CONTENTS_MAX_LIMIT = 500;
 export const PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH = 256;
@@ -160,7 +177,7 @@ export const ReceivedProjectIcon = ForwardCompatibleUnion(projectIconMembers, "k
 export const Project = Schema.Struct({
   id: ProjectId,
   title: TrimmedNonEmptyString,
-  workspaceRoot: TrimmedNonEmptyString,
+  workspaceRoot: LiteralWorkspaceRoot,
   repositoryIdentity: Schema.optional(Schema.NullOr(RepositoryIdentity)),
   faviconPath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   projectIcon: Schema.optional(Schema.NullOr(ReceivedProjectIcon)),
@@ -185,7 +202,7 @@ export type ProjectSnapshot = typeof ProjectSnapshot.Type;
 
 export const ProjectCreatePayload = Schema.Struct({
   title: TrimmedNonEmptyString,
-  workspaceRoot: TrimmedNonEmptyString,
+  workspaceRoot: WorkspaceRootInput,
   createWorkspaceRootIfMissing: Schema.optional(Schema.Boolean),
   defaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
   scripts: Schema.optional(Schema.Array(ProjectScript)),
@@ -194,7 +211,7 @@ export type ProjectCreatePayload = typeof ProjectCreatePayload.Type;
 
 export const ProjectUpdatePayload = Schema.Struct({
   title: Schema.optional(TrimmedNonEmptyString),
-  workspaceRoot: Schema.optional(TrimmedNonEmptyString),
+  workspaceRoot: Schema.optional(WorkspaceRootInput),
   defaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
   autoPull: Schema.optional(Schema.Boolean),
   projectIcon: Schema.optional(Schema.NullOr(ProjectIconOverride)),
@@ -592,7 +609,7 @@ export type ProjectCreateNewInput = typeof ProjectCreateNewInput.Type;
 
 export const ProjectCreateNewResult = Schema.Struct({
   projectId: ProjectId,
-  workspaceRoot: TrimmedNonEmptyString,
+  workspaceRoot: LiteralWorkspaceRoot,
   /** The project and its files exist either way. */
   commitError: Schema.optionalKey(TrimmedNonEmptyString),
 });

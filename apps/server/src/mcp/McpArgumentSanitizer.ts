@@ -59,12 +59,6 @@ const SINGLE_PATH_TOOLS = new Set([
 ]);
 
 const ROOT_ONLY_TOOLS = new Set(["ec_ws_recent"]);
-const DIFF_AND_LESSON_TOOLS = new Set([
-  "ec_diff",
-  "ec_lesson_read",
-  "ec_lesson_search",
-  "ec_lesson_add",
-]);
 const VERIFY_CWD_TOOLS = new Set(["ec_verify", "ec_verify_diff"]);
 const STRING_CURSOR_TOOLS = new Set([
   "ec_ws_search",
@@ -1190,7 +1184,7 @@ export const sanitizeToolArguments = <T = unknown>(
         }
       }
     }
-  } else if (DIFF_AND_LESSON_TOOLS.has(toolName)) {
+  } else if (toolName === "ec_diff") {
     let subpath: string | undefined;
     let caseInsensitive = false;
 
@@ -1223,7 +1217,7 @@ export const sanitizeToolArguments = <T = unknown>(
         ensureCopy();
         next.paths = pathsRes.value;
       }
-    } else if (toolName === "ec_diff" && subpath !== undefined && subpath.length > 0) {
+    } else if (subpath !== undefined && subpath.length > 0) {
       ensureCopy();
       next.paths = [subpath];
     }

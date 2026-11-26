@@ -457,6 +457,8 @@ export const OrchestratorMcpThreadReadInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   threadId: ThreadId,
   itemId: Schema.optional(TurnItemId),
+  /** Linked followers request the exact completed run's report instead of paging history. */
+  resultRunId: Schema.optional(RunId),
   textOffset: Schema.optional(NonNegativeInt),
   view: Schema.optional(Schema.Literals(["messages", "activity"])),
   afterPosition: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(-1))),
@@ -558,6 +560,16 @@ export type OrchestratorMcpThreadTimelineItem = typeof OrchestratorMcpThreadTime
 export const OrchestratorMcpThreadReadResult = Schema.Struct({
   thread: OrchestratorMcpThreadDetail,
   recentRuns: Schema.Array(OrchestratorMcpThreadRun),
+  /** Absent on older peers, which return an ordinary timeline page instead. */
+  runResult: Schema.optional(
+    Schema.Struct({
+      text: Schema.String,
+      messageId: Schema.NullOr(MessageId),
+      turnItemId: Schema.NullOr(TurnItemId),
+      executedModel: OrchestratorMcpExecutedModel,
+      nextTextOffset: Schema.NullOr(NonNegativeInt),
+    }),
+  ),
   items: Schema.Array(OrchestratorMcpThreadTimelineItem),
   nextPosition: Schema.NullOr(NonNegativeInt),
   hasMore: Schema.Boolean,
@@ -611,6 +623,8 @@ export const OrchestratorMcpThreadWaitResult = Schema.Struct({
   status: OrchestratorMcpThreadStatus,
   timedOut: Schema.Boolean,
   next: Schema.optional(OrchestratorMcpRunningTaskNext),
+  /** Older peers reject resultRunId, so followers send it only when advertised. */
+  supportsRunResult: Schema.optional(Schema.Literal(true)),
   /** With untilDelegatedWorkSettled, once settled: the run whose reply is the thread's result. */
   resultRun: Schema.optional(Schema.Struct({ runId: RunId, status: OrchestrationV2RunStatus })),
 });
@@ -974,5 +988,13 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "target_required",
     ]),
     message: Schema.String,
+    cap: Schema.optionalKey(
+      Schema.Struct({
+        kind: Schema.Literals(["review", "fix"]),
+        checklistItemId: TrimmedNonEmptyString,
+        count: NonNegativeInt,
+        limit: NonNegativeInt,
+      }),
+    ),
   },
 ) {}

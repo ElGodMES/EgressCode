@@ -17,6 +17,7 @@ import {
 } from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -192,6 +193,368 @@ it.effect(
         ),
       ),
     ),
+);
+
+it.effect("appends item cap grants and keeps them through later writes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const initial = yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [
+          { id: "target", text: "Apply review feedback" },
+          { id: "other", text: "Unrelated work" },
+        ],
+      });
+      expect(initial.items.find((item) => item.id === "target")?.capExtensions).toBeUndefined();
+
+      const reviewTaskId = NodeId.make("node:cap-review");
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: reviewTaskId,
+        childThreadId: null,
+        ownerRole: "reviewer",
+        checklistItemId: "target",
+        baseSha: null,
+        recordToScratchpad: { heading: "Independent review" },
+      });
+      const verdict = "### Verdict: FAIL\n- Missing null check.";
+      yield* settleTeamDelegatedTask(scope, {
+        taskId: reviewTaskId,
+        terminalRunId: RunId.make("run:cap-review"),
+        terminalStatus: "completed",
+        verbatimSummary: verdict,
+      });
+      const fs = yield* FileSystem.FileSystem;
+      const reviewNotes = yield* fs.readFileString(scope.scratchpadPath);
+      expect(reviewNotes).toContain(verdict);
+      const attempt = yield* recordChecklistVerificationAttempt(scope, {
+        id: "target",
+        passed: false,
+        rootErrorSignature: "Verification failed",
+      });
+      const reason = "  User authorized another review and fix.  ";
+      const recordedAt = DateTime.formatIso(yield* DateTime.now);
+      const first = yield* mutateTeamChecklist(scope, {
+        action: "extend_cap",
+        checklistItemId: "target",
+        expectedRevision: attempt.revision,
+        reason,
+      });
+      expect(first.revision).not.toBe(attempt.revision);
+      expect(first.items[0]).toEqual({
+        ...attempt.item,
+        capExtensions: [
+          {
+            recordedAt,
+            reason: reason.trim(),
+            reviewIncrement: 8,
+            fixIncrement: 6,
+          },
+        ],
+      });
+
+      yield* Effect.all(
+        [
+          mutateTeamChecklist(scope, {
+            action: "extend_cap",
+            checklistItemId: "target",
+            reason: "User approved review only.",
+            reviewIncrement: 1,
+            fixIncrement: 0,
+          }),
+          mutateTeamChecklist(scope, {
+            action: "extend_cap",
+            checklistItemId: "target",
+            reason: "User approved fixes only.",
+            reviewIncrement: 0,
+            fixIncrement: 3,
+          }),
+        ],
+        { concurrency: 2 },
+      );
+      const stored = yield* readTeamChecklist(scope);
+      const extensions = stored.items[0]?.capExtensions;
+      expect(extensions).toHaveLength(3);
+      expect(extensions?.[0]).toEqual(first.items[0]?.capExtensions?.[0]);
+      expect(extensions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            reason: "User approved review only.",
+            reviewIncrement: 1,
+            fixIncrement: 0,
+          }),
+          expect.objectContaining({
+            reason: "User approved fixes only.",
+            reviewIncrement: 0,
+            fixIncrement: 3,
+          }),
+        ]),
+      );
+      expect(stored.items[1]).toEqual(initial.items[1]);
+
+      yield* mutateTeamChecklist(scope, { action: "update_item", id: "target", owner: "Coder" });
+      yield* reassignChecklistItem(scope, { id: "target", owner: "Worker", reason: "Handoff" });
+      yield* recordChecklistVerificationAttempt(scope, {
+        id: "target",
+        passed: false,
+        rootErrorSignature: "Verification failed",
+      });
+      yield* recordChecklistVerificationAttempt(scope, {
+        id: "target",
+        passed: false,
+        rootErrorSignature: "Verification failed",
+      });
+      const updated = yield* mutateTeamChecklist(scope, {
+        action: "extend_cap",
+        checklistItemId: "other",
+        reason: "User approved an extension for unrelated work.",
+      });
+      expect(updated.items[0]?.verificationRetryCount).toBe(3);
+      expect(updated.items[0]?.circuitBreakerTripped).toBe(true);
+      const path = yield* Path.Path;
+      const metaPath = path.join(scope.dir, "checklist-meta.json");
+      const beforeSet = JSON.parse(yield* fs.readFileString(metaPath));
+      expect(beforeSet.items.target.reassignmentHistory).toMatchObject([
+        { previousOwner: "Coder", newOwner: "Worker", reason: "Handoff" },
+      ]);
+
+      const replacement = {
+        id: "target",
+        text: "Apply review feedback",
+        owner: "Worker",
+        verificationRetryCount: 0,
+        circuitBreakerTripped: false,
+        reassignmentHistory: [],
+        capExtensions: [],
+      };
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        expectedRevision: updated.revision,
+        items: [replacement],
+      });
+      const replaced = yield* readTeamChecklist(scope);
+      expect(replaced.items).toEqual([updated.items[0]]);
+      const afterSet = JSON.parse(yield* fs.readFileString(metaPath));
+      expect(afterSet.items.target.reassignmentHistory).toEqual(
+        beforeSet.items.target.reassignmentHistory,
+      );
+      expect(afterSet.items).not.toHaveProperty("other");
+
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        expectedRevision: replaced.revision,
+        items: [
+          {
+            id: "target",
+            text: "Apply review feedback",
+            owner: "Worker",
+            acceptanceCriteria: "Use an explicit null guard.",
+            status: "in_progress",
+          },
+        ],
+      });
+      const revised = yield* readTeamChecklist(scope);
+      expect(revised.items[0]).toMatchObject({
+        acceptanceCriteria: "Use an explicit null guard.",
+        status: "in_progress",
+        verificationRetryCount: 3,
+        consecutiveSameRootErrorCount: 0,
+        circuitBreakerTripped: false,
+        capExtensions: stored.items[0]?.capExtensions,
+      });
+      expect(revised.items[0]?.circuitBreakerSummary).toBeUndefined();
+      const afterRevision = JSON.parse(yield* fs.readFileString(metaPath));
+      expect(afterRevision.items.target.reassignmentHistory).toEqual(
+        beforeSet.items.target.reassignmentHistory,
+      );
+      expect(yield* fs.readFileString(scope.scratchpadPath)).toBe(reviewNotes);
+    }).pipe(
+      Effect.provide(
+        ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-team-store-test-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  ),
+);
+
+it.effect("admits only eight cap extensions per item, including concurrent requests", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [
+          { id: "target", text: "Apply review feedback" },
+          { id: "other", text: "Review changes" },
+        ],
+      });
+      const extend = (checklistItemId: string) =>
+        mutateTeamChecklist(scope, {
+          action: "extend_cap",
+          checklistItemId,
+          reason: "Progress on review findings.",
+        });
+      for (let i = 0; i < 7; i++) {
+        yield* extend("target");
+      }
+      const results = yield* Effect.all(
+        [extend("target").pipe(Effect.result), extend("target").pipe(Effect.result)],
+        { concurrency: 2 },
+      );
+      expect(results.map((result) => result._tag).sort()).toEqual(["Failure", "Success"]);
+      const failure = results.find((result) => result._tag === "Failure");
+      expect(failure?.failure).toMatchObject({
+        code: "invalid_request",
+        message:
+          "Checklist item 'target' has reached the maximum of 8 cap extensions. Split or revise the checklist item instead of extending its cap further.",
+      });
+      const persisted = yield* readTeamChecklist(scope);
+      expect(persisted).toEqual(results.find((result) => result._tag === "Success")?.success);
+      expect(persisted.items[0]?.capExtensions).toHaveLength(8);
+      const other = yield* extend("other");
+      expect(other.items[0]).toEqual(persisted.items[0]);
+      expect(other.items[1]?.capExtensions).toHaveLength(1);
+    }).pipe(
+      Effect.provide(
+        ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-team-store-test-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  ),
+);
+
+it.effect("rejects a malformed recorded cap grant without rewriting the sidecar", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [{ id: "target", text: "Apply review feedback" }],
+      });
+      const extend = (reason: string) =>
+        mutateTeamChecklist(scope, { action: "extend_cap", checklistItemId: "target", reason });
+      for (let i = 0; i < 8; i++) {
+        yield* extend(`Review finding ${i} resolved.`);
+      }
+      const metaPath = path.join(scope.dir, "checklist-meta.json");
+      const valid = yield* fs.readFileString(metaPath);
+      const corrupt = valid.replace('"reason": "Review finding 0 resolved."', '"reason": ""');
+      expect(corrupt).not.toBe(valid);
+      yield* fs.writeFileString(metaPath, corrupt);
+      const before = yield* fs.readFile(metaPath);
+
+      const result = yield* extend("Ninth grant.").pipe(Effect.result);
+
+      expect({
+        outcome: result._tag,
+        sidecar: yield* fs.readFile(metaPath),
+      }).toEqual({ outcome: "Failure", sidecar: before });
+
+      const verification = yield* recordChecklistVerificationAttempt(scope, {
+        id: "target",
+        passed: false,
+        rootErrorSignature: "Verification failed",
+      }).pipe(Effect.result);
+
+      expect({
+        outcome: verification._tag,
+        sidecar: yield* fs.readFile(metaPath),
+      }).toEqual({ outcome: "Failure", sidecar: before });
+    }).pipe(
+      Effect.provide(
+        ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-team-store-test-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  ),
+);
+
+it.effect("rejects invalid cap grants without changing the checklist or its revision", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [{ id: "target", text: "Apply review feedback" }],
+      });
+      const before = yield* readTeamChecklist(scope);
+      const grant = {
+        action: "extend_cap",
+        checklistItemId: "target",
+        reason: "User approved the extension.",
+      } as const;
+      const results = yield* Effect.forEach(
+        [
+          mutateTeamChecklist(scope, { ...grant, reason: " \t " }),
+          mutateTeamChecklist(scope, { ...grant, checklistItemId: "missing" }),
+          mutateTeamChecklist(scope, { ...grant, expectedRevision: "stale" }),
+          mutateTeamChecklist(scope, { ...grant, reviewIncrement: 1.5 }),
+          mutateTeamChecklist(scope, { ...grant, fixIncrement: -1 }),
+          mutateTeamChecklist(scope, { ...grant, reviewIncrement: 9 }),
+          mutateTeamChecklist(scope, { ...grant, fixIncrement: 7 }),
+          mutateTeamChecklist(scope, { ...grant, reviewIncrement: 0, fixIncrement: 0 }),
+        ],
+        Effect.exit,
+      );
+      expect(results.map(Exit.isFailure)).toEqual([true, true, true, true, true, true, true, true]);
+      expect(yield* readTeamChecklist(scope)).toEqual(before);
+    }).pipe(
+      Effect.provide(
+        ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-team-store-test-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  ),
+);
+
+it.effect("round-trips ordinary, corrective, and unclassified legacy task contexts", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const review = {
+        taskId: NodeId.make("node:failed-review"),
+        childThreadId: ownerB,
+        ownerRole: "reviewer",
+        checklistItemId: "target",
+        baseSha: null,
+      };
+      const fix = {
+        ...review,
+        taskId: NodeId.make("node:corrective-task"),
+        childThreadId: ownerA,
+        ownerRole: "coder",
+        fixForReviewTaskId: review.taskId,
+      };
+      const ordinary = {
+        ...fix,
+        taskId: NodeId.make("node:ordinary-task"),
+        fixForReviewTaskId: null,
+      };
+      const legacy = {
+        ...review,
+        taskId: NodeId.make("node:legacy-implementation"),
+        ownerRole: "coder",
+      };
+      yield* recordTeamDelegatedTaskContext(scope, ordinary);
+      yield* recordTeamDelegatedTaskContext(scope, fix);
+      yield* recordTeamDelegatedTaskContext(scope, legacy);
+      expect(yield* readTeamDelegatedTaskContext(scope, ordinary.taskId)).toStrictEqual(ordinary);
+      expect(yield* readTeamDelegatedTaskContext(scope, fix.taskId)).toStrictEqual(fix);
+      expect(yield* readTeamDelegatedTaskContext(scope, legacy.taskId)).toStrictEqual(legacy);
+    }).pipe(
+      Effect.provide(
+        ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-team-store-test-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  ),
 );
 
 it.effect(

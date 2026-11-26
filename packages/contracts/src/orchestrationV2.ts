@@ -90,6 +90,7 @@ import {
   RuntimeMode,
 } from "./providerPolicy.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { LiteralWorkspaceRoot, WorkspaceRootInput } from "./project.ts";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 import {
   TurnTokenUsage,
@@ -512,7 +513,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(TrimmedNonEmptyString),
-  worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  worktreePath: Schema.NullOr(WorkspaceRootInput),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
@@ -782,11 +783,11 @@ export const OrchestrationV2ThreadLaunchWorkspaceStrategy = Schema.Union([
     type: Schema.Literal("root"),
     branch: Schema.optional(TrimmedNonEmptyString),
     /** Multi-root: bind the thread's git context to this workspace root. */
-    root: Schema.optional(TrimmedNonEmptyString),
+    root: Schema.optional(WorkspaceRootInput),
   }),
   Schema.Struct({
     type: Schema.Literal("existing_worktree"),
-    worktreePath: TrimmedNonEmptyString,
+    worktreePath: WorkspaceRootInput,
     branch: Schema.optional(TrimmedNonEmptyString),
   }),
   Schema.Struct({
@@ -795,7 +796,7 @@ export const OrchestrationV2ThreadLaunchWorkspaceStrategy = Schema.Union([
     branch: Schema.optional(TrimmedNonEmptyString),
     startFromOrigin: Schema.optional(Schema.Boolean),
     /** Multi-root: create the worktree in this workspace root's repository. */
-    root: Schema.optional(TrimmedNonEmptyString),
+    root: Schema.optional(WorkspaceRootInput),
   }),
 ]);
 export type OrchestrationV2ThreadLaunchWorkspaceStrategy =
@@ -838,6 +839,13 @@ export const OrchestrationV2Run = Schema.Struct({
   ),
   delegatedCompletion: Schema.optional(OrchestrationV2DelegatedCompletionCohort),
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+  worktreeBindingProjectId: Schema.optionalKey(ProjectId),
+  preparedWorktreeRepository: Schema.optionalKey(LiteralWorkspaceRoot),
+  preparedWorktreeRoot: Schema.optionalKey(LiteralWorkspaceRoot),
+  preparedWorktreeBranch: Schema.optionalKey(Schema.NonEmptyString),
+  lessonRootBinding: Schema.optionalKey(
+    Schema.Struct({ projectId: ProjectId, root: LiteralWorkspaceRoot }),
+  ),
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
 });
@@ -2316,7 +2324,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(TrimmedNonEmptyString),
-  worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  worktreePath: Schema.NullOr(WorkspaceRootInput),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
@@ -3213,7 +3221,7 @@ export const OrchestrationV2Command = Schema.Union([
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
     branch: Schema.NullOr(TrimmedNonEmptyString),
-    worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+    worktreePath: Schema.NullOr(WorkspaceRootInput),
     /** Only the server sets this; a client's thread.create never carries one. */
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */
@@ -3366,8 +3374,8 @@ export const OrchestrationV2Command = Schema.Union([
     title: Schema.optional(TrimmedNonEmptyString),
     regenerateTitle: Schema.optional(Schema.Boolean),
     branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-    worktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
-    expectedWorktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+    worktreePath: Schema.optional(Schema.NullOr(WorkspaceRootInput)),
+    expectedWorktreePath: Schema.optional(Schema.NullOr(WorkspaceRootInput)),
     expectedBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     /** A message queued in the same commit, so a workspace change cannot settle the thread first. */
     continuation: Schema.optional(Schema.Struct({ messageId: MessageId, text: Schema.String })),
@@ -4147,6 +4155,19 @@ const ChecklistItemIdRef = TrimmedNonEmptyString.check(
   Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u),
 );
 
+export const OrchestrationV2ChecklistCapExtension = Schema.Struct({
+  recordedAt: IsoDateTime,
+  reason: TrimmedNonEmptyString,
+  reviewIncrement: NonNegativeInt.check(Schema.isLessThanOrEqualTo(8)),
+  fixIncrement: NonNegativeInt.check(Schema.isLessThanOrEqualTo(6)),
+}).check(
+  Schema.makeFilter(
+    ({ reviewIncrement, fixIncrement }) =>
+      reviewIncrement > 0 || fixIncrement > 0 || "At least one cap increment must be positive.",
+  ),
+);
+export type OrchestrationV2ChecklistCapExtension = typeof OrchestrationV2ChecklistCapExtension.Type;
+
 export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
   id: Schema.String,
   text: Schema.String,
@@ -4169,6 +4190,7 @@ export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
   verificationEvidence: Schema.optional(
     Schema.Array(VerificationEvidence).check(Schema.isMaxLength(50)),
   ),
+  capExtensions: Schema.optionalKey(Schema.Array(OrchestrationV2ChecklistCapExtension)),
   verificationRetryCount: Schema.optional(NonNegativeInt),
   consecutiveSameRootErrorCount: Schema.optional(NonNegativeInt),
   lastRootErrorSignature: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),

@@ -1,3 +1,4 @@
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -20,10 +21,13 @@ import {
   loadPreinjectedRootContext,
   ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
   resolveWorkspaceTargetRoot,
+  selectWorkspaceRoot,
   utf8ByteLength,
 } from "./delegatedRootContext.ts";
-import { NodeId, ThreadId } from "@egresscode/contracts";
+import { NodeId, ProjectId, ThreadId } from "@egresscode/contracts";
 import * as ServerConfig from "../config.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { resolveRegisteredProjectLessonPath } from "./projectLessonStorage.ts";
 import {
   mutateTeamChecklist,
   mutateTeamScratchpad,
@@ -59,6 +63,27 @@ describe("boundRunWorkspaceRoot", () => {
 });
 
 describe("resolveWorkspaceTargetRoot", () => {
+  it("keeps the first selected candidate's literal spelling through routing comparisons", () => {
+    const literal = "/repo\\dir ";
+    const task = "Check the workspace";
+    for (const roots of [
+      { worktreeRoot: literal, boundRoot: literal.trim() },
+      { boundRoot: literal, projectRoot: literal.trim() },
+      { projectRoot: literal, additionalRoots: [literal.trim()] },
+      { pinnedRoot: literal, projectRoot: literal.trim() },
+      { homeRoot: literal },
+    ]) {
+      expect(selectWorkspaceRoot({ task, ...roots })).toBe(literal);
+      expect(resolveWorkspaceTargetRoot({ task, ...roots })).toBe(literal.trim());
+    }
+    expect(
+      selectWorkspaceRoot({
+        task: "Check /extra",
+        projectRoot: "/repo",
+        additionalRoots: ["/extra ", "/extra"],
+      }),
+    ).toBe("/extra ");
+  });
   it("prefers the worktree by default and falls back to the project", () => {
     expect(
       resolveWorkspaceTargetRoot({
@@ -193,6 +218,10 @@ describe("resolveWorkspaceTargetRoot", () => {
     ).toBe("/extra");
   });
 });
+
+const configuredRootContextLayer = ServerConfig.layerTest(process.cwd(), {
+  prefix: "ec-root-context-state-",
+}).pipe(Layer.provideMerge(NodeServices.layer));
 
 describe("delegatedRootContext", () => {
   it.effect("fits the repository's core operational guidance in the AGENTS.md excerpt", () =>
@@ -331,6 +360,240 @@ describe("delegatedRootContext", () => {
   );
 
   it.effect(
+    "keeps legacy seeds and withholds lessons when a proven root lacks overlay services",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const skillDir = path.join(root, ".agents", "skills", "alpha");
+        yield* fs.makeDirectory(skillDir, { recursive: true });
+        yield* fs.writeFileString(path.join(root, "AGENTS.md"), "# Workspace guide");
+        yield* fs.writeFileString(path.join(skillDir, "SKILL.md"), "# Alpha skill");
+        const lesson = "Validate workspace paths before sharing cached lesson guidance.";
+        yield* fs.writeFileString(
+          path.join(root, ".agents", "lessons.md"),
+          `## 2026-11-18\n- ${lesson}`,
+        );
+        const loader = createDelegatedRootContextLoader();
+        const input = { root, task: "Validate workspace paths", role: "reviewer" } as const;
+        const legacy = yield* loader.load(input);
+        expect(legacy).toContain(lesson);
+        const projectId = ProjectId.make("root-context-test");
+        const proven = loader.load({ ...input, lessonRootBinding: { root, projectId } });
+        const unconfigured = yield* proven;
+        const unavailable = yield* proven.pipe(
+          Effect.provide(ServerConfig.layerTest(root, { prefix: "ec-root-ctx-config-" })),
+        );
+        expect(unavailable).not.toContain(lesson);
+        expect(unconfigured).toContain("# Workspace guide");
+        expect(unconfigured).toContain("alpha (.agents/skills/alpha/SKILL.md)");
+        expect(unconfigured).not.toContain(lesson);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("keys cached POSIX seeds by literal case, whitespace and backslashes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const physical = yield* fs.makeTempFileScoped();
+      yield* fs.writeFileString(physical, "stamp");
+      const roots = ["/Repo", "/repo", "/repo ", "/repo\\dir", "/repo/dir"];
+      const seeds = new Map(
+        roots.map((root, index) => [
+          root + "/.agents/lessons.md",
+          "## 2026-11-18\n- Check workspace seed number " + index,
+        ]),
+      );
+      const virtual = FileSystem.FileSystem.of({
+        ...fs,
+        stat: (target) => fs.stat(seeds.has(target) ? physical : physical + ".missing"),
+        readDirectory: () => Effect.succeed([]),
+        readFileString: (target) => Effect.succeed(seeds.get(target) ?? ""),
+      });
+      const loader = createDelegatedRootContextLoader();
+      for (const [index, root] of roots.entries()) {
+        const prompt = yield* loader
+          .load({ root, task: "Check workspace seed" })
+          .pipe(
+            Effect.provideService(FileSystem.FileSystem, virtual),
+            Effect.provide(NodePath.layerPosix),
+          );
+        expect(prompt).toContain("Check workspace seed number " + index);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("resolves lesson overlay IDs before deduplicating cached seed text", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const seedDir = path.join(root, ".agents");
+      yield* fs.makeDirectory(seedDir);
+      const revised = "Validate workspace paths before sharing revised guidance.";
+      const earlier = "Validate workspace paths before sharing earlier guidance.";
+      yield* fs.writeFileString(
+        path.join(seedDir, "lessons.md"),
+        `- Undated workspace guidance.\n## 2026-11-18\n- [11111111] ${revised}\n- [22222222] ${revised}\n`,
+      );
+      const loader = createDelegatedRootContextLoader();
+      const input = { root, task: "Validate workspace paths", role: "reviewer" } as const;
+      const seedOnly = yield* loader.load(input);
+      expect(seedOnly).toContain(`- [11111111] ${revised}`);
+      expect(seedOnly).not.toContain("[22222222]");
+      expect(seedOnly).not.toContain("Undated workspace guidance.");
+
+      const projectId = ProjectId.make("root-context-test");
+      const registry = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () => Effect.succeed([{ projectId, workspaceRoot: root } as ProjectStore.ProjectRow]),
+      });
+      const binding = { projectId, root };
+      const overlayPath = (yield* resolveRegisteredProjectLessonPath(
+        root,
+        config.stateDir,
+        projectId,
+      ).pipe(Effect.provide(registry)))!;
+      yield* fs.makeDirectory(path.dirname(overlayPath), { recursive: true });
+      yield* fs.writeFileString(
+        overlayPath,
+        `## 2026-11-18\n- [11111111] ${earlier}\n  <!-- ec_lesson: {"roles":["reviewer"]} -->\n`,
+      );
+      const legacy = yield* loader.load(input).pipe(Effect.provide(registry));
+      expect(legacy).not.toContain(earlier);
+      const reviewer = yield* loader
+        .load({ ...input, lessonRootBinding: binding })
+        .pipe(Effect.provide(registry));
+      expect(reviewer).toContain(`- [11111111] ${earlier}`);
+      expect(reviewer).toContain(`- [22222222] ${revised}`);
+
+      const coder = yield* loader
+        .load({ ...input, lessonRootBinding: binding, role: "coder" })
+        .pipe(Effect.provide(registry));
+      expect(coder).not.toContain(earlier);
+      expect(coder).toContain(`- [22222222] ${revised}`);
+      const stamp = (yield* fs.stat(overlayPath)).mtime;
+      const changed = earlier.replace("earlier", "current");
+      yield* fs.writeFileString(
+        overlayPath,
+        (yield* fs.readFileString(overlayPath)).replace(earlier, changed),
+      );
+      if (Option.isSome(stamp)) yield* fs.utimes(overlayPath, stamp.value, stamp.value);
+      const refreshed = yield* loader
+        .load({ ...input, lessonRootBinding: binding })
+        .pipe(Effect.provide(registry));
+      expect(refreshed).toContain(changed);
+      expect(refreshed).not.toContain(earlier);
+      const fallbackRoot = yield* fs.makeTempDirectoryScoped();
+      yield* fs.makeDirectory(path.join(fallbackRoot, ".agents", "skills", "alpha"), {
+        recursive: true,
+      });
+      yield* fs.writeFileString(path.join(fallbackRoot, "AGENTS.md"), "# Fallback instructions");
+      yield* fs.writeFileString(
+        path.join(fallbackRoot, ".agents", "skills", "alpha", "SKILL.md"),
+        "# Alpha",
+      );
+      yield* fs.writeFileString(
+        path.join(fallbackRoot, ".agents", "lessons.md"),
+        "## 2026-11-18\n- Validate workspace paths in fallback seeds.",
+      );
+      const isolated = yield* loader
+        .load({ ...input, root: fallbackRoot, fallbackRoot: root, lessonRootBinding: binding })
+        .pipe(Effect.provide(registry));
+      expect(isolated).toContain(revised);
+      expect(isolated).not.toContain(changed);
+      const combined = loader.load({ ...input, fallbackRoot, lessonRootBinding: binding });
+      const primaryRow = { projectId, workspaceRoot: root } as ProjectStore.ProjectRow;
+      const foreign = {
+        ...primaryRow,
+        projectId: ProjectId.make("fallback-context-test"),
+        workspaceRoot: fallbackRoot,
+      };
+      const storeRows = (rows: ReadonlyArray<ProjectStore.ProjectRow>) =>
+        Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed([...rows]) });
+      const both = storeRows([primaryRow, foreign]);
+      const foreignPath = (yield* resolveRegisteredProjectLessonPath(
+        fallbackRoot,
+        config.stateDir,
+        foreign.projectId,
+      ).pipe(Effect.provide(both)))!;
+      yield* fs.makeDirectory(path.dirname(foreignPath), { recursive: true });
+      yield* fs.writeFileString(
+        foreignPath,
+        "## 2026-11-18\n- [foreign] Validate workspace paths in foreign overlay.",
+      );
+      const selected = yield* combined.pipe(Effect.provide(both));
+      expect(selected).toContain(changed);
+      expect(selected).not.toContain("foreign overlay");
+      const duplicate = { ...foreign, workspaceRoot: root };
+      for (const rows of [[primaryRow, duplicate], [duplicate, primaryRow], [foreign]]) {
+        const ambiguous = yield* combined.pipe(Effect.provide(storeRows(rows)));
+        expect(ambiguous).toContain(revised);
+        expect(ambiguous).not.toContain(changed);
+        expect(ambiguous).not.toContain("foreign overlay");
+      }
+      const primarySeed = path.join(seedDir, "lessons.md");
+      const missingPath = path.join(root, "missing-seed");
+      for (const seed of [primarySeed, path.join(fallbackRoot, ".agents", "lessons.md")]) {
+        const retryLoader = createDelegatedRootContextLoader();
+        const retry = retryLoader
+          .load({ ...input, fallbackRoot, lessonRootBinding: binding })
+          .pipe(Effect.provide(registry));
+        const failedRead = yield* retry.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readFileString: (target, encoding) =>
+              fs.readFileString(target === seed ? missingPath : target, encoding),
+          }),
+        );
+        const recovered = yield* retry;
+        expect.soft(recovered).toContain(revised);
+        expect.soft(recovered).toContain("Validate workspace paths in fallback seeds.");
+        const failedStat = yield* retry.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            stat: (target) => (target === seed ? Effect.die("stat unavailable") : fs.stat(target)),
+          }),
+        );
+        for (const failed of [failedRead, failedStat]) {
+          expect(failed).toContain("# Fallback instructions");
+          expect(failed).toContain("alpha (.agents/skills/alpha/SKILL.md)");
+          expect.soft(failed).not.toContain("### Lessons");
+        }
+        expect(yield* retry).toContain(changed);
+      }
+      const missingPrimary = yield* combined.pipe(
+        Effect.provide(registry),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          stat: (target) => fs.stat(target === primarySeed ? missingPath : target),
+        }),
+      );
+      expect(missingPrimary).toContain(changed);
+      expect(missingPrimary).toContain("Validate workspace paths in fallback seeds.");
+      const failedLookup = yield* combined.pipe(
+        Effect.provide(
+          Layer.mock(ProjectStore.ProjectStoreV2)({
+            list: () => Effect.die(new Error("registry unavailable")),
+          }),
+        ),
+      );
+      yield* fs.remove(overlayPath);
+      yield* fs.makeDirectory(overlayPath);
+      const failedRead = yield* combined.pipe(Effect.provide(registry));
+      for (const failed of [failedLookup, failedRead]) {
+        expect(failed).toContain("# Fallback instructions");
+        expect(failed).toContain("alpha (.agents/skills/alpha/SKILL.md)");
+        expect(failed).not.toContain("### Lessons");
+      }
+      yield* fs.remove(overlayPath, { recursive: true });
+      const recovered = yield* combined.pipe(Effect.provide(registry));
+      expect(recovered).toContain(revised);
+      expect(recovered).toContain("Validate workspace paths in fallback seeds.");
+    }).pipe(Effect.scoped, Effect.provide(configuredRootContextLayer)),
+  );
+
+  it.effect(
     "returns undefined when root docs are absent and catches unexpected filesystem errors",
     () =>
       Effect.scoped(
@@ -454,7 +717,7 @@ describe("delegatedRootContext", () => {
           const lower = Array.from(
             { length: 24 },
             (_, index) =>
-              `- [filler-${index}] ${matching.repeat(5)}\n  <!-- ec_lesson: {"severity":"medium"} -->`,
+              `- [filler-${index}] ${matching.repeat(5)} (${index})\n  <!-- ec_lesson: {"severity":"medium"} -->`,
           );
           yield* fs.writeFileString(
             path.join(root, ".agents", "lessons.md"),
@@ -471,7 +734,7 @@ describe("delegatedRootContext", () => {
               "## 2026-11-22",
               `- [unrelated-high] ${matching}`,
               '  <!-- ec_lesson: {"paths":["apps/mobile"],"severity":"high"} -->',
-              `- [coder-low] ${matching}`,
+              `- [coder-low] ${matching} Recheck the registry limits.`,
               '  <!-- ec_lesson: {"roles":["coder"],"severity":"low"} -->',
               ...lower,
             ].join("\n"),
@@ -518,7 +781,7 @@ describe("delegatedRootContext", () => {
               "## 2026-11-22",
               `- [high-1] ${block1400}`,
               '  <!-- ec_lesson: {"roles":["coder"],"paths":["apps/server/**/registry.ts"],"severity":"high","updatedAt":"2026-11-22T04:00:00.000Z"} -->',
-              `- [high-2] ${block1400}`,
+              `- [high-2] ${"Z".repeat(block1400.length)}`,
               '  <!-- ec_lesson: {"roles":["coder"],"paths":["apps/server/**/registry.ts"],"severity":"high","updatedAt":"2026-11-22T03:00:00.000Z"} -->',
               `- [oversized-high] ${block500}`,
               '  <!-- ec_lesson: {"roles":["coder"],"paths":["apps/server/**/registry.ts"],"severity":"high","updatedAt":"2026-11-22T02:00:00.000Z"} -->',
@@ -535,7 +798,7 @@ describe("delegatedRootContext", () => {
           expect(budgetEdge).toContain("[compact-high]");
           expect(budgetEdge).not.toContain("[oversized-high]");
         }),
-      ).pipe(Effect.provide(NodeServices.layer)),
+      ).pipe(Effect.provide(configuredRootContextLayer)),
   );
 
   it.effect(
@@ -589,11 +852,13 @@ describe("delegatedRootContext", () => {
             prefix: "ec-root-ctx-lessons-cap-",
           });
           yield* fs.makeDirectory(path.join(manyRoot, ".agents"), { recursive: true });
-          const twentyMatching = Array.from(
-            { length: 20 },
-            (_, idx) =>
-              `- [m${String(idx + 1).padStart(2, "0")}] Lesson ${idx + 1} for apps/server/src/mcp/delegatedTaskModes.ts.`,
-          ).join("\n");
+          const twentyMatching =
+            "## 2026-11-18\n" +
+            Array.from(
+              { length: 20 },
+              (_, idx) =>
+                `- [m${String(idx + 1).padStart(2, "0")}] Lesson ${idx + 1} for apps/server/src/mcp/delegatedTaskModes.ts.`,
+            ).join("\n");
           yield* fs.writeFileString(path.join(manyRoot, ".agents", "lessons.md"), twentyMatching);
 
           const capped = yield* loader.load({
@@ -613,7 +878,7 @@ describe("delegatedRootContext", () => {
             DELEGATED_ROOT_LESSONS_MAX_BYTES,
           );
         }),
-      ).pipe(Effect.provide(NodeServices.layer)),
+      ).pipe(Effect.provide(configuredRootContextLayer)),
   );
 
   it.effect(
@@ -776,7 +1041,10 @@ describe("delegatedRootContext", () => {
           const skillFile = path.join(root, ".agents", "skills", "alpha", "SKILL.md");
           yield* baseFs.makeDirectory(path.dirname(skillFile), { recursive: true });
           yield* baseFs.writeFileString(agentsFile, "# Initial Agents Guide\n");
-          yield* baseFs.writeFileString(lessonsFile, "- [a1] Initial lesson on FooService.ts.\n");
+          yield* baseFs.writeFileString(
+            lessonsFile,
+            "## 2026-11-18\n- [a1] Initial lesson on FooService.ts.\n",
+          );
           yield* baseFs.writeFileString(
             skillFile,
             "---\nname: alpha\ndescription: Initial alpha skill.\n---\nAlpha v1 body.\n",
@@ -801,7 +1069,7 @@ describe("delegatedRootContext", () => {
               ),
             readFileString: (target, encoding) =>
               Effect.sync(() => {
-                readCount += 1;
+                if ([agentsFile, lessonsFile, skillFile].includes(target)) readCount += 1;
               }).pipe(Effect.andThen(baseFs.readFileString(target, encoding))),
           });
 
@@ -820,7 +1088,7 @@ describe("delegatedRootContext", () => {
           expect(first).toContain("Initial alpha skill.");
           expect(readCount).toBe(3);
 
-          const trailingSepRoot = `${root}${path.sep}`;
+          const trailingSepRoot = path.sep === "/" ? root : `${root}${path.sep}`;
           const second = yield* loader
             .load({ root: trailingSepRoot, task: "Run alpha skill on FooService.ts" })
             .pipe(Effect.provide(layer));
@@ -839,7 +1107,10 @@ describe("delegatedRootContext", () => {
           expect(afterAgentsSizeUpdate).toContain("# Updated Agents Guide With Extra Rules");
 
           // Same-size edit with bumped mtime invalidates cached entries immediately.
-          yield* baseFs.writeFileString(lessonsFile, "- [b2] Revised lesson on FooService.ts.\n");
+          yield* baseFs.writeFileString(
+            lessonsFile,
+            "## 2026-11-18\n- [b2] Revised lesson on FooService.ts.\n",
+          );
           mtimeBumpMs = 1_000;
           const afterMtimeUpdate = yield* loader
             .load({ root, task: "Check FooService.ts" })
@@ -847,7 +1118,7 @@ describe("delegatedRootContext", () => {
           expect(afterMtimeUpdate).toContain("[b2] Revised lesson on FooService.ts.");
           expect(afterMtimeUpdate).not.toContain("[a1]");
         }),
-      ).pipe(Effect.provide(NodeServices.layer)),
+      ).pipe(Effect.provide(configuredRootContextLayer)),
   );
 
   it.effect(
@@ -1013,7 +1284,7 @@ describe("delegatedRootContext", () => {
           });
           expect(empty).toBeUndefined();
         }),
-      ).pipe(Effect.provide(NodeServices.layer)),
+      ).pipe(Effect.provide(configuredRootContextLayer)),
   );
 
   it.effect(
@@ -1134,7 +1405,7 @@ describe("delegatedRootContext", () => {
           });
           expect(bothEmpty).toBeUndefined();
         }),
-      ).pipe(Effect.provide(NodeServices.layer)),
+      ).pipe(Effect.provide(configuredRootContextLayer)),
   );
 
   it.effect(

@@ -4,8 +4,22 @@ import * as Queue from "effect/Queue";
 import * as Tracer from "effect/Tracer";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { CommandId, type Project, ProjectId, ProviderInstanceId } from "@egresscode/contracts";
+import {
+  ApplicationProjectCreatedPayload,
+  ApplicationProjectMetaUpdatedPayload,
+  CommandId,
+  OrchestrationProjectShell,
+  Project,
+  ProjectCreatePayload,
+  ProjectId,
+  ProjectSettingsOverrides,
+  ProjectUpdatePayload,
+  ProviderInstanceId,
+  ServerSettings as ServerSettingsSchema,
+  ServerSettingsPatch,
+} from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -14,8 +28,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -31,6 +49,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
+import * as ApplicationEvents from "../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -100,12 +119,20 @@ const layerTestFor = (
     | ProjectFaviconResolver.ProjectFaviconResolver
     | RepositoryIdentityResolver.RepositoryIdentityResolver
   >,
+  workspaceLayer = layerWorkspacePaths,
+  sqliteLayer:
+    | typeof SqlitePersistence.layerMemory
+    | ReturnType<typeof SqlitePersistence.layerFromPath> = SqlitePersistence.layerMemory,
 ) =>
-  RuntimeLayer.layerProjectService.pipe(
+  Layer.mergeAll(
+    RuntimeLayer.layerProjectService,
+    ApplicationEvents.layer,
+    ProjectStore.layer,
+  ).pipe(
     Layer.provideMerge(ProjectEnrichmentService.layer),
-    Layer.provideMerge(layerWorkspacePaths),
+    Layer.provideMerge(workspaceLayer),
     Layer.provideMerge(projectMetadataLayer),
-    Layer.provideMerge(SqlitePersistence.layerMemory),
+    Layer.provideMerge(sqliteLayer),
     Layer.provideMerge(ServerSettings.layerTest()),
     Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "project-service-test-" })),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -113,6 +140,191 @@ const layerTestFor = (
   );
 
 const layerTest = layerTestFor(layerMetadata);
+
+const decodeServerSettings = Schema.decodeSync(ServerSettingsSchema);
+const encodeServerSettings = Schema.encodeSync(ServerSettingsSchema);
+const decodeSettingsPatch = Schema.decodeSync(ServerSettingsPatch);
+const encodeSettingsPatch = Schema.encodeSync(ServerSettingsPatch);
+const decodeProjectOverrides = Schema.decodeSync(ProjectSettingsOverrides);
+const decodeCreatedEvent = Schema.decodeSync(ApplicationProjectCreatedPayload);
+const encodeCreatedEvent = Schema.encodeSync(ApplicationProjectCreatedPayload);
+const decodeUpdatedEvent = Schema.decodeSync(ApplicationProjectMetaUpdatedPayload);
+const encodeUpdatedEvent = Schema.encodeSync(ApplicationProjectMetaUpdatedPayload);
+const decodeProjectCreate = Schema.decodeSync(ProjectCreatePayload);
+const decodeProjectUpdate = Schema.decodeSync(ProjectUpdatePayload);
+const decodeProjectCreateEffect = Schema.decodeEffect(ProjectCreatePayload);
+const decodeProjectUpdateEffect = Schema.decodeEffect(ProjectUpdatePayload);
+const decodeProject = Schema.decodeEffect(Project);
+const decodeProjectShell = Schema.decodeEffect(OrchestrationProjectShell);
+
+it("preserves literal POSIX roots through global and per-project settings", () => {
+  const roots = ["/tmp/project", "/tmp/project ", "/tmp/project/ "];
+  const input = {
+    additionalWorkspaceRoots: roots,
+    projectSettingsOverrides: { registration: { additionalWorkspaceRoots: roots } },
+  };
+  assert.deepInclude(encodeServerSettings(decodeServerSettings(input)), input);
+  assert.deepEqual(encodeSettingsPatch(decodeSettingsPatch(input)), input);
+  const blank = { additionalWorkspaceRoots: ["  "] };
+  assert.throws(() => decodeProjectOverrides(blank));
+  assert.throws(() => decodeServerSettings(blank));
+  assert.throws(() => decodeSettingsPatch(blank));
+});
+
+it("preserves the project root in created and metadata-updated event codecs", () => {
+  const projectId = ProjectId.make("project:literal-events");
+  const timestamp = "2026-06-20T10:00:00.000Z";
+  const created = decodeCreatedEvent({
+    projectId,
+    title: "Project",
+    workspaceRoot: "/tmp/project ",
+    defaultModelSelection: null,
+    scripts: [],
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  });
+  const updated = decodeUpdatedEvent({
+    projectId,
+    workspaceRoot: "/tmp/project/ ",
+    updatedAt: timestamp,
+  });
+  assert.deepEqual(
+    [
+      created.workspaceRoot,
+      encodeCreatedEvent(created).workspaceRoot,
+      updated.workspaceRoot,
+      encodeUpdatedEvent(updated).workspaceRoot,
+    ],
+    ["/tmp/project ", "/tmp/project ", "/tmp/project/ ", "/tmp/project/ "],
+  );
+});
+
+it("preserves project root input spelling without changing relative and drive path trimming", () => {
+  assert.equal(
+    decodeProjectCreate({ title: "Project", workspaceRoot: "/tmp/project " }).workspaceRoot,
+    "/tmp/project ",
+  );
+  assert.equal(
+    decodeProjectUpdate({ workspaceRoot: "/tmp/project/ " }).workspaceRoot,
+    "/tmp/project/ ",
+  );
+  assert.equal(decodeProjectUpdate({ workspaceRoot: "  ~/project  " }).workspaceRoot, "~/project");
+  assert.equal(decodeProjectUpdate({ workspaceRoot: "  ./project  " }).workspaceRoot, "./project");
+  assert.equal(
+    decodeProjectUpdate({ workspaceRoot: "  C:\\project  " }).workspaceRoot,
+    "C:\\project",
+  );
+  assert.throws(() => decodeProjectCreate({ title: "Project", workspaceRoot: " \t " }));
+  assert.throws(() => decodeProjectUpdate({ workspaceRoot: " \t " }));
+});
+
+it.effect("registers, reloads and replays exactly the inspected POSIX directories", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const temp = yield* fs.makeTempDirectoryScoped({ prefix: "eccode-project-literal-" });
+    const isWindows = (yield* HostProcess.Platform) === "win32";
+    const plain = (isWindows ? "/tmp" : temp) + "/project";
+    const spaced = plain + " ";
+    const child = plain + "/ ";
+    const roots = [plain, spaced, child];
+    const inspected: Array<string> = [];
+    if (!isWindows) {
+      for (const root of roots) yield* fs.makeDirectory(root);
+    }
+    const directory = yield* fs.stat(temp);
+    const workspaceLayer = WorkspacePaths.layer.pipe(
+      Layer.provide(NodePath.layerPosix),
+      Layer.provide(
+        FileSystem.layerNoop({
+          stat: (target) =>
+            Effect.suspend(() => {
+              inspected.push(target);
+              if (!isWindows) return fs.stat(target);
+              return roots.includes(target.replace(/\/+$/, ""))
+                ? Effect.succeed(directory)
+                : Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "NotFound",
+                      module: "FileSystem",
+                      method: "stat",
+                      pathOrDescriptor: target,
+                    }),
+                  );
+            }),
+        }),
+      ),
+    );
+    const appLayer = layerTestFor(
+      layerMetadata,
+      workspaceLayer,
+      SqlitePersistence.layerFromPath(path.join(temp, "registry.sqlite")),
+    );
+    const legacyId = ProjectId.make("project:historical-root");
+    const literalId = ProjectId.make("project:literal-root");
+    const createId = CommandId.make("command:literal-root:create");
+    const updateId = CommandId.make("command:literal-root:update");
+    yield* Effect.gen(function* () {
+      const service = yield* ProjectService.ProjectService;
+      yield* service.create({
+        ...(yield* decodeProjectCreateEffect({ title: "Existing", workspaceRoot: plain })),
+        commandId: CommandId.make("command:historical-root:create"),
+        projectId: legacyId,
+      });
+      assert.equal(Option.getOrThrow(yield* service.getByWorkspaceRoot(plain + "/")).id, legacyId);
+      const created = yield* service.create({
+        ...(yield* decodeProjectCreateEffect({ title: "Spaced", workspaceRoot: spaced + "/" })),
+        commandId: createId,
+        projectId: literalId,
+      });
+      assert.equal((yield* decodeProject(created)).workspaceRoot, spaced);
+      assert.equal(Option.getOrThrow(yield* service.getByWorkspaceRoot(spaced)).id, literalId);
+      assert.equal(
+        Option.getOrThrow(yield* service.getByWorkspaceRoot(spaced + "/")).id,
+        literalId,
+      );
+      const updated = yield* service.update({
+        ...(yield* decodeProjectUpdateEffect({ workspaceRoot: child })),
+        commandId: updateId,
+        projectId: literalId,
+      });
+      assert.equal(updated.workspaceRoot, child);
+      assert.deepEqual(inspected, [plain, plain, spaced, spaced, spaced, child]);
+    }).pipe(Effect.provide(appLayer), Effect.scoped);
+
+    yield* Effect.gen(function* () {
+      const service = yield* ProjectService.ProjectService;
+      const store = yield* ProjectStore.ProjectStoreV2;
+      const events = yield* ApplicationEvents.OrchestrationEventStore;
+      assert.equal(Option.getOrThrow(yield* service.getById(legacyId)).workspaceRoot, plain);
+      assert.equal(Option.getOrThrow(yield* service.getById(literalId)).workspaceRoot, child);
+      const shell = yield* decodeProjectShell(Option.getOrThrow(yield* store.getShell(literalId)));
+      assert.equal(shell.workspaceRoot, child);
+      assert.equal(Option.getOrThrow(yield* service.getByWorkspaceRoot(plain)).id, legacyId);
+      assert.equal(Option.getOrThrow(yield* service.getByWorkspaceRoot(child)).id, literalId);
+      assert.isTrue(Option.isNone(yield* service.getByWorkspaceRoot(spaced)));
+      const replay = yield* events
+        .readApplicationEvents({
+          afterSequence: 0,
+          throughSequence: yield* events.latestApplicationSequence,
+        })
+        .pipe(Stream.runCollect);
+      assert.deepEqual(
+        replay.flatMap((event) =>
+          "aggregateKind" in event &&
+          (event.type === "project.created" || event.type === "project.meta-updated")
+            ? [[event.aggregateId, event.type, event.payload.workspaceRoot]]
+            : [],
+        ),
+        [
+          [legacyId, "project.created", plain],
+          [literalId, "project.created", spaced],
+          [literalId, "project.meta-updated", child],
+        ],
+      );
+    }).pipe(Effect.provide(appLayer), Effect.scoped);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.effect("resolves only the requested active project page in creation order", () =>
   Effect.gen(function* () {

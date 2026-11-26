@@ -129,7 +129,8 @@ export interface ExecuteGitProgress {
 export interface CreateWorktreeProgress {
   /**
    * Runs uninterruptibly once the worktree exists; from then on the caller owns its cleanup.
-   * For new-branch calls on Git supporting add --reason, cancellation before the claim removes what it made.
+   * For new-branch calls on Git supporting add --reason, cancellation before the claim removes what it made
+   * unless `retainOnUnclaimedFailure` is set.
    */
   readonly onWorktreeClaimed?: (path: string) => Effect.Effect<void, never>;
   readonly onCheckoutProgress?: (input: {
@@ -150,6 +151,8 @@ export interface CreateWorktreeProgress {
 
 export interface CreateWorktreeOptions {
   readonly progress?: CreateWorktreeProgress;
+  /** Keep the branch and any surviving checkout on failure or interruption before the claim. */
+  readonly retainOnUnclaimedFailure?: boolean;
   /** Null or omitted defers to the checkout's ec.json. */
   readonly submodules?: WorktreeSubmodules | null;
   readonly worktreesDirectory?: string;

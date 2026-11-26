@@ -39,6 +39,7 @@ import {
   INSPECTOR_CORE_TOOLS,
   ORCHESTRATOR_CORE_TOOLS,
   PLANNER_CORE_TOOLS,
+  PREVIEW_INSPECTION_TOOLS,
   REVIEWER_CORE_TOOLS,
 } from "./McpToolExposure.ts";
 import { resolveCallerDelegatedRole, type DelegatedLineageRole } from "./delegatedRoleLineage.ts";
@@ -492,6 +493,7 @@ const plannerListedTools = new Set([
 const reviewerListedTools = new Set([
   ...inspectorTools,
   ...reviewerTools,
+  ...PREVIEW_INSPECTION_TOOLS,
   "ec_checklist",
   "ec_build_hint",
   "component_workbench",
@@ -529,6 +531,7 @@ export function isToolEagerlyListedForDelegatedRole(
 
 type DelegatedToolParams = Parameters<typeof restrictedDelegateTaskDenial>[1] & {
   readonly action?: unknown;
+  readonly save?: unknown;
   readonly kind?: unknown;
   readonly path?: unknown;
   readonly checkParityPaths?: unknown;
@@ -562,6 +565,12 @@ function delegatedToolDenial(
   }
   if (role === "reviewer") {
     if (reviewerTools.has(tool)) return undefined;
+    if (
+      PREVIEW_INSPECTION_TOOLS.has(tool) &&
+      !(tool === "preview_snapshot" && params.save === true)
+    ) {
+      return undefined;
+    }
     if (tool === "ec_scratchpad") {
       return new OrchestratorMcpFailure({
         code: "capability_denied",

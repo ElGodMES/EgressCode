@@ -42,7 +42,9 @@ const ChecklistMetadataParams = {
   acceptanceCriteria: Schema.optional(ChecklistAcceptanceCriteriaText),
   baseSha: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
   verificationEvidence: Schema.optional(
-    Schema.Array(VerificationEvidence).check(Schema.isMaxLength(50)),
+    Schema.Array(VerificationEvidence)
+      .check(Schema.isMaxLength(50))
+      .annotate({ identifier: "ChecklistVerificationEvidence" }),
   ),
   lessonDistillationStatus: Schema.optional(LessonDistillationStatus),
   distilledLessonId: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
@@ -120,7 +122,8 @@ export const ScratchpadToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_checklist", {
-    description: "Read or update checklist.",
+    description:
+      "Read or update checklist. Only the active lead may extend_cap. Self-extend once if rounds make concrete progress without repeating errors. Otherwise get explicit user approval. Pass checklistItemId and reason. Defaults: +8 review rounds, +6 fix rounds. At least one increment must be positive.",
     parameters: Schema.Struct({
       ...ChecklistMetadataParams,
       action: Schema.Literals([
@@ -129,6 +132,7 @@ export const ScratchpadToolkit = Toolkit.make(
         "update_item",
         "remove_item",
         "reassign_item",
+        "extend_cap",
         "set",
         "add",
         "update",
@@ -143,8 +147,25 @@ export const ScratchpadToolkit = Toolkit.make(
       enforceEvidenceGate: Schema.optional(Schema.Boolean),
       requireVerificationEvidence: Schema.optional(Schema.Boolean),
       reason: Schema.optional(ChecklistMetadataText),
+      checklistItemId: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+      additionalReviewRounds: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(8)),
+      ),
+      additionalFixRounds: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(6)),
+      ),
       expectedRevision: ExpectedRevisionParam,
-    }),
+    }).pipe((parameters) =>
+      Schema.StructWithRest(parameters, [Schema.Record(Schema.String, Schema.Unknown)])
+        .check(
+          Schema.makeFilter((input) => {
+            if (input.action !== "extend_cap") return;
+            const key = Object.keys(input).find((key) => !Object.hasOwn(parameters.fields, key));
+            if (key !== undefined) return { path: [key], issue: "Unknown cap extension field." };
+          }),
+        )
+        .pipe(Schema.decodeTo(parameters)),
+    ),
     success: Schema.Struct({
       revision: Schema.String,
       items: Schema.Array(OrchestrationV2ThreadScratchpadItem),

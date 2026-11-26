@@ -614,17 +614,16 @@ const make = Effect.gen(function* () {
       .pipe(Effect.asVoid);
 
   /**
-   * The last reply `runId` gave on the task's thread there, which is its
-   * result, read whole however long it is. A failed run prefers its error
-   * from the activity view over an earlier reply, without taking another run's.
-   * Led by a note when its provider reported running another model than it asked for.
+   * A completed run's report is selected there. Older peers return a timeline page
+   * instead; failed runs still prefer their own activity error over earlier replies.
    */
   const lastReply = Effect.fn("RemoteDelegation.lastReply")(function* (
     scope: ThreadScope,
     remote: OrchestrationV2RemoteTaskChild,
     runId: RunId | null,
     failed = false,
-    probeSuccess = true,
+    completed = true,
+    supportsRunResult = false,
   ) {
     let reply: OrchestratorMcpThreadTimelineItem | undefined;
     let error: OrchestratorMcpThreadTimelineItem | undefined;
@@ -633,16 +632,48 @@ const make = Effect.gen(function* () {
     let remainingItems = 0;
     let tailProbed = false;
     while (true) {
+      const resultRunId = supportsRunResult && afterPosition === undefined ? runId : null;
       const read = yield* forwarding.readThread(scope, remote.environmentId, {
         threadId: remote.threadId,
+        ...(resultRunId === null ? {} : { resultRunId }),
         view: failed ? "activity" : "messages",
         limit: 100,
-        runLimit: 50,
+        runLimit: resultRunId === null ? 50 : 1,
         // Keep the first and expected final activity pages whole. A result on a
         // middle page then needs an extra text read after the scan.
         maxCharsPerItem: failed && remainingItems > 100 ? 1 : 20_000,
         ...(afterPosition === undefined ? {} : { afterPosition }),
       });
+      if (resultRunId !== null && read.runResult !== undefined) {
+        const result = read.runResult;
+        let text = result.text;
+        let textOffset = result.nextTextOffset;
+        while (textOffset !== null) {
+          const rest = yield* forwarding.readThread(scope, remote.environmentId, {
+            threadId: remote.threadId,
+            resultRunId,
+            textOffset,
+            limit: 1,
+            runLimit: 1,
+            maxCharsPerItem: 20_000,
+          });
+          const part = rest.runResult;
+          if (
+            part === undefined ||
+            part.messageId !== result.messageId ||
+            part.turnItemId !== result.turnItemId ||
+            (part.nextTextOffset !== null && part.nextTextOffset <= textOffset)
+          ) {
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "The linked run's report changed while it was being read.",
+            });
+          }
+          text += part.text;
+          textOffset = part.nextTextOffset;
+        }
+        return { text, executedModel: result.executedModel ?? undefined };
+      }
       run ??= read.recentRuns.find((candidate) => candidate.runId === runId);
       reply =
         read.items.findLast(
@@ -655,7 +686,7 @@ const make = Effect.gen(function* () {
           ) ?? error;
       }
       if (!read.hasMore || read.nextPosition === null) break;
-      if (!failed && probeSuccess && !tailProbed) {
+      if (!failed && completed && !tailProbed) {
         tailProbed = true;
         const tailPosition = Math.floor((read.thread.itemCount - 1) / 100) * 100 - 1;
         if (tailPosition > read.nextPosition) {
@@ -902,6 +933,7 @@ const make = Effect.gen(function* () {
       resultRun.runId,
       resultRun.status === "failed",
       resultRun.status === "completed",
+      resultRun.status === "completed" && waited.supportsRunResult === true,
     );
     yield* complete(
       parentThreadId,

@@ -164,9 +164,21 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
           exposure.isListed("s-initial", tool.name, role),
       );
 
+    const previewReads = ["preview_snapshot", "preview_status", "preview_wait_for"];
     for (const role of ["inspector", "planner", "reviewer", "coder", undefined] as const) {
+      const expected = role === "reviewer" ? previewReads : [];
       const eagerNames = eagerFor(role).map((tool) => tool.name);
-      expect(eagerNames.filter(isDeferredNonCoreTool)).toEqual([]);
+      const deferredNames = deferredFor(role).map((tool) => tool.name);
+      const isPreviewRead = (name: string) => previewReads.includes(name);
+      expect(eagerNames.filter(isPreviewRead).sort(), `${role} eager preview reads`).toEqual(
+        expected,
+      );
+      expect(deferredNames.filter(isPreviewRead).sort(), `${role} deferred preview reads`).toEqual(
+        expected,
+      );
+      expect(
+        eagerNames.filter((name) => isDeferredNonCoreTool(name) && !isPreviewRead(name)),
+      ).toEqual([]);
     }
 
     expect(

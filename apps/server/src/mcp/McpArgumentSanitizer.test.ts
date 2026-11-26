@@ -341,8 +341,8 @@ describe("sanitizeToolArguments", () => {
       winContext,
     );
     expect(lessonSubpath.args).toEqual({
-      root: "C:\\Github\\EgressCode",
-      paths: ["apps/server/src/main.ts"],
+      root: "C:\\Github\\EgressCode\\apps\\server",
+      paths: ["src\\main.ts"],
     });
 
     const checklist = sanitizeToolArguments(

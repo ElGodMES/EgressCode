@@ -1,3 +1,4 @@
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, describe, expect } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -23,6 +24,76 @@ const makeTempDir = Effect.fn("makeTempDir")(function* () {
 
 it.layer(layerTest)("WorkspacePathsLive", (it) => {
   describe("normalizeWorkspaceRoot", () => {
+    it.effect("preserves relative, home and Windows root input behavior but rejects blanks", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const directory = yield* fs.stat(yield* makeTempDir());
+        const probed: Array<string> = [];
+        const layerFileSystem = FileSystem.layerNoop({
+          stat: (target) =>
+            Effect.sync(() => {
+              probed.push(target);
+              return directory;
+            }),
+        });
+
+        for (const { layer, home, relative, absolute, expectedAbsolute } of [
+          {
+            layer: NodePath.layerPosix,
+            home: "/home/ec-test",
+            relative: "  ./repo  ",
+            absolute: "/home/ec-test/./project /",
+            expectedAbsolute: "/home/ec-test/project ",
+          },
+          {
+            layer: NodePath.layerWin32,
+            home: "C:\\Users\\ec-test",
+            relative: "  .\\repo  ",
+            absolute: "C:\\work\\repo  ",
+            expectedAbsolute: "C:\\work\\repo",
+          },
+        ]) {
+          yield* Effect.gen(function* () {
+            const { normalizeWorkspaceRoot } = yield* WorkspacePaths.WorkspacePaths;
+            const path = yield* Path.Path;
+            expect(yield* normalizeWorkspaceRoot(relative)).toBe(path.resolve("repo"));
+            expect(yield* normalizeWorkspaceRoot("  ~  ")).toBe(home);
+            expect(yield* normalizeWorkspaceRoot(absolute)).toBe(expectedAbsolute);
+            if (path.sep === "\\") {
+              expect(yield* normalizeWorkspaceRoot("/work/repo  ")).toBe(
+                path.resolve("/work/repo"),
+              );
+            }
+            if ((path.sep === "\\") === ((yield* HostProcess.Platform) === "win32")) {
+              expect(yield* normalizeWorkspaceRoot("  ~/project  ")).toBe(
+                path.join(home, "project"),
+              );
+            }
+
+            const beforeBlank = probed.length;
+            const blankRoot = " \t ";
+            const error = yield* normalizeWorkspaceRoot(blankRoot, { createIfMissing: true }).pipe(
+              Effect.flip,
+            );
+            expect(error).toMatchObject({
+              _tag: "WorkspaceRootNotExistsError",
+              workspaceRoot: blankRoot,
+              normalizedWorkspaceRoot: "",
+            });
+            expect(error.message).toBe("Workspace root must not be blank.");
+            expect(probed).toHaveLength(beforeBlank);
+          }).pipe(
+            Effect.provide(
+              Layer.fresh(
+                WorkspacePaths.layer.pipe(Layer.provideMerge(Layer.merge(layer, layerFileSystem))),
+              ),
+            ),
+            Effect.provideService(HostProcess.HomeDirectory, home),
+          );
+        }
+      }),
+    );
+
     it.effect("creates missing directories when createIfMissing is enabled", () =>
       Effect.gen(function* () {
         const workspacePaths = yield* WorkspacePaths.WorkspacePaths;

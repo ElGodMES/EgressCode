@@ -44,9 +44,16 @@ import {
   lessonSeverityRank,
   type LessonRole,
   type LessonTags,
-  parseLessonMetadata,
-  parseLessonTags,
 } from "./toolkits/lesson/tools.ts";
+import {
+  type LessonEntry,
+  exactLessonRootPath,
+  LESSON_SEED_PATH,
+  mergeProjectLessons,
+  parseLessonsDocument,
+  resolveRegisteredProjectLessonPath,
+} from "./projectLessonStorage.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { ReviewToolkit } from "./toolkits/review/tools.ts";
 import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
 import { WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
@@ -157,11 +164,11 @@ interface CachedSkillDoc {
   readonly domainTerms: ReadonlySet<string>;
 }
 
-interface CachedRootSnapshot {
+interface CachedRootSnapshot<A = ReadonlyArray<LessonEntry> | null> {
   readonly agentsStamp: FileStamp | null;
   readonly agents: AgentsDocument | null;
   readonly lessonsStamp: FileStamp | null;
-  readonly lessons: ReadonlyArray<ParsedRootLesson>;
+  readonly lessons: A;
   readonly skills: ReadonlyArray<CachedSkillDoc>;
 }
 
@@ -840,94 +847,6 @@ function scoreLessonAgainstTask(lesson: TextSignals, task: TextSignals): number 
   return keywordOverlap >= 2 ? keywordOverlap * 2 : 0;
 }
 
-const DATE_HEADING_RE = /^##\s+(\d{4}-\d{2}-\d{2})\s*$/;
-const ANY_HEADING_RE = /^#{1,6}\s+/;
-const HTML_COMMENT_RE = /^\s*<!--.*-->\s*$/;
-const TOP_BULLET_RE = /^[-*]\s+(.+)$/;
-const BRACKET_ID_BULLET_RE = /^\[([^\]\s]+)\]\s+(.+)$/;
-const HEX_ID_BULLET_RE = /^([0-9a-f]{8})\s+(.+)$/i;
-
-function parseRootLessons(raw: string): ReadonlyArray<ParsedRootLesson> {
-  if (raw.trim().length === 0) return [];
-  const lines = raw.replace(/\r\n/g, "\n").split("\n");
-  const lessons: Array<ParsedRootLesson> = [];
-  let currentDate: string | null = null;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    const dateHeading = DATE_HEADING_RE.exec(line);
-    if (dateHeading !== null) {
-      currentDate = dateHeading[1]!;
-      continue;
-    }
-    if (ANY_HEADING_RE.test(line)) {
-      currentDate = null;
-      continue;
-    }
-    const bulletMatch = TOP_BULLET_RE.exec(line);
-    if (bulletMatch === null) continue;
-
-    const rawBody = bulletMatch[1]!.trim();
-    let id: string | undefined;
-    let textParts: Array<string>;
-    const bracketMatch = BRACKET_ID_BULLET_RE.exec(rawBody);
-    const hexMatch = bracketMatch === null ? HEX_ID_BULLET_RE.exec(rawBody) : null;
-    if (bracketMatch !== null) {
-      id = bracketMatch[1]!;
-      textParts = [bracketMatch[2]!.trim()];
-    } else if (hexMatch !== null) {
-      id = hexMatch[1]!;
-      textParts = [hexMatch[2]!.trim()];
-    } else {
-      textParts = [rawBody];
-    }
-
-    let metadataTimestampMs: number | null = null;
-    const tags: LessonTags = {};
-    while (i + 1 < lines.length) {
-      const nextLine = lines[i + 1]!;
-      if (nextLine.trim().length === 0) break;
-      if (ANY_HEADING_RE.test(nextLine) || TOP_BULLET_RE.test(nextLine)) break;
-      const metadata = parseLessonMetadata(nextLine);
-      if (metadata !== undefined) {
-        Object.assign(tags, parseLessonTags(metadata));
-        const ms = typeof metadata.updatedAt === "string" ? Date.parse(metadata.updatedAt) : NaN;
-        if (!Number.isNaN(ms)) metadataTimestampMs = ms;
-        i += 1;
-        continue;
-      }
-      if (HTML_COMMENT_RE.test(nextLine)) {
-        i += 1;
-        continue;
-      }
-      if (/^\s+\S/.test(nextLine)) {
-        textParts.push(nextLine.trim());
-        i += 1;
-        continue;
-      }
-      break;
-    }
-
-    const normalizedText = textParts.join(" ").replace(/\s+/g, " ").trim();
-    if (normalizedText.length === 0) continue;
-
-    const fallbackDateMs = currentDate !== null ? Date.parse(`${currentDate}T00:00:00.000Z`) : 0;
-    const updatedAtMs = metadataTimestampMs ?? (Number.isNaN(fallbackDateMs) ? 0 : fallbackDateMs);
-
-    lessons.push({
-      id,
-      date: currentDate,
-      text: normalizedText,
-      updatedAtMs,
-      index: lessons.length,
-      signals: extractTextSignals(normalizedText),
-      ...tags,
-    });
-  }
-
-  return lessons;
-}
-
 function unquoteYamlScalar(value: string): string {
   const trimmed = value.trim();
   if (
@@ -1058,30 +977,28 @@ function findAllowedRootMentionIndex(task: string, root: string): number | undef
   return match === null ? undefined : match.index + match[0].length - match[1]!.length;
 }
 
-/**
- * The workspace root a thread bound at launch (`workspacePreparation.type: "root"`). The
- * earliest bound run wins; `undefined` means no run carries a root binding, and `null` means
- * the earliest bound run's root is unusable (relative or missing), which stops lineage walks.
- */
+export function earliestRootRun<
+  A extends Pick<OrchestrationV2Run, "ordinal" | "workspacePreparation">,
+>(runs: ReadonlyArray<A>) {
+  let earliest: A | undefined;
+  for (const run of runs) {
+    if (run.workspacePreparation?.type === "root" && (!earliest || run.ordinal < earliest.ordinal))
+      earliest = run;
+  }
+  return earliest;
+}
+
+/** An unusable root on the earliest bound run stops the lineage walk. */
 export function boundRunWorkspaceRoot(
   runs: ReadonlyArray<Pick<OrchestrationV2Run, "ordinal" | "workspacePreparation">>,
 ): string | null | undefined {
-  let bound: { ordinal: number; root: string | null } | null = null;
-  for (const run of runs) {
-    const prep = run.workspacePreparation;
-    if (prep === undefined || prep.type !== "root") continue;
-    if (bound === null || run.ordinal < bound.ordinal) {
-      const root = prep.root?.trim();
-      bound = {
-        ordinal: run.ordinal,
-        root: root !== undefined && root.length > 0 && isAbsolutePath(root) ? root : null,
-      };
-    }
-  }
-  return bound === null ? undefined : bound.root;
+  const run = earliestRootRun(runs);
+  if (run?.workspacePreparation?.type !== "root") return undefined;
+  const root = run.workspacePreparation.root?.trim();
+  return root && isAbsolutePath(root) ? root : null;
 }
 
-export function resolveWorkspaceTargetRoot(input: {
+export function selectWorkspaceRoot(input: {
   readonly task: string;
   readonly worktreeRoot?: string | null | undefined;
   readonly boundRoot?: string | null | undefined;
@@ -1092,14 +1009,11 @@ export function resolveWorkspaceTargetRoot(input: {
   readonly allowHomeFallback?: boolean | undefined;
 }): string | undefined {
   // A pinned active worktree checkout is authoritative; task text cannot retarget it.
-  const pinned = input.pinnedRoot?.trim();
-  if (pinned !== undefined && pinned.length > 0 && isAbsolutePath(pinned)) {
+  const pinned = input.pinnedRoot;
+  if (pinned && isAbsolutePath(pinned.trim())) {
     return pinned;
   }
 
-  const worktreeRoot = input.worktreeRoot?.trim();
-  const boundRoot = input.boundRoot?.trim();
-  const projectRoot = input.projectRoot?.trim();
   const trimmedHome = input.homeRoot?.trim();
   const validHomeRoot =
     trimmedHome !== undefined && trimmedHome.length > 0 && isAbsolutePath(trimmedHome)
@@ -1107,22 +1021,25 @@ export function resolveWorkspaceTargetRoot(input: {
       : undefined;
   const normalizedHomeKey =
     validHomeRoot !== undefined ? normalizeProjectPathForComparison(validHomeRoot) : undefined;
-  const attachedDefault = worktreeRoot || boundRoot || projectRoot;
+  const attachedDefault = [input.worktreeRoot, input.boundRoot, input.projectRoot].find(
+    (candidate) => candidate?.trim(),
+  );
   const defaultRoot =
-    attachedDefault || (input.allowHomeFallback !== false ? validHomeRoot : undefined);
+    attachedDefault ??
+    (input.allowHomeFallback !== false && validHomeRoot ? input.homeRoot : undefined);
   if (!defaultRoot) return undefined;
 
   const blockHomeOverride =
     normalizedHomeKey !== undefined &&
-    normalizeProjectPathForComparison(defaultRoot) !== normalizedHomeKey;
+    normalizeProjectPathForComparison(defaultRoot.trim()) !== normalizedHomeKey;
 
   const seen = new Set<string>();
   let bestRoot = defaultRoot;
   let bestIndex = Number.POSITIVE_INFINITY;
   let bestLength = 0;
-  for (const candidate of [defaultRoot, projectRoot, ...(input.additionalRoots ?? [])]) {
+  for (const candidate of [defaultRoot, input.projectRoot, ...(input.additionalRoots ?? [])]) {
     const root = candidate?.trim();
-    if (!root || !isAbsolutePath(root)) continue;
+    if (!candidate || !root || !isAbsolutePath(root)) continue;
     const key = normalizeProjectPathForComparison(root);
     if (blockHomeOverride && key === normalizedHomeKey) continue;
     if (seen.has(key)) continue;
@@ -1132,12 +1049,16 @@ export function resolveWorkspaceTargetRoot(input: {
       index !== undefined &&
       (index < bestIndex || (index === bestIndex && root.length > bestLength))
     ) {
-      bestRoot = root;
+      bestRoot = candidate;
       bestIndex = index;
       bestLength = root.length;
     }
   }
   return bestRoot;
+}
+
+export function resolveWorkspaceTargetRoot(input: Parameters<typeof selectWorkspaceRoot>[0]) {
+  return selectWorkspaceRoot(input)?.trim();
 }
 
 function containsTokenBoundary(haystackLower: string, needleLower: string): boolean {
@@ -1502,7 +1423,7 @@ const ORCHESTRATOR_TOOL_MAP_SECTION = [
 
 function renderPreinjectedContext(
   root: string,
-  snapshot: CachedRootSnapshot,
+  snapshot: CachedRootSnapshot<ReadonlyArray<ParsedRootLesson>>,
   { task, role, fallbackRoot }: DelegatedRootContextLoadInput,
 ): string | undefined {
   const openTag = `<preinjected_workspace_context root="${escapeXmlAttribute(root)}">\n`;
@@ -1585,7 +1506,7 @@ function renderPreinjectedContext(
   return `${openTag}${inner}${closeTag}`;
 }
 
-const statRegularFile = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
+const readFileStamp = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
   fileSystem.stat(targetPath).pipe(
     Effect.map((info): FileStamp | null =>
       info.type === "File"
@@ -1595,13 +1516,16 @@ const statRegularFile = (fileSystem: FileSystem.FileSystem, targetPath: string) 
           }
         : null,
     ),
-    Effect.catchCause(() => Effect.succeed(null)),
   );
+
+const statRegularFile = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
+  readFileStamp(fileSystem, targetPath).pipe(Effect.catchCause(() => Effect.succeed(null)));
 
 const readOptionalFileString = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
   fileSystem.readFileString(targetPath).pipe(Effect.catchCause(() => Effect.succeed(null)));
 
 interface DelegatedRootContextLoadInput {
+  readonly lessonRootBinding?: NonNullable<OrchestrationV2Run["lessonRootBinding"]> | undefined;
   readonly root: string;
   readonly fallbackRoot?: string | undefined;
   readonly task: string;
@@ -1864,17 +1788,6 @@ export const loadPreinjectedRootContext = Effect.fn(
   return rendered;
 });
 
-function normalizeLessonDedupKey(lesson: ParsedRootLesson): {
-  readonly idKey: string | undefined;
-  readonly textKey: string;
-} {
-  const trimmedId = lesson.id?.trim().toLowerCase();
-  return {
-    idKey: trimmedId !== undefined && trimmedId.length > 0 ? trimmedId : undefined,
-    textKey: lesson.text.trim().toLowerCase(),
-  };
-}
-
 function mergeRootSnapshots(
   primary: CachedRootSnapshot,
   fallback: CachedRootSnapshot,
@@ -1892,33 +1805,14 @@ function mergeRootSnapshots(
   }
   skills.sort((left, right) => left.dirName.localeCompare(right.dirName));
 
-  const seenLessonIds = new Set<string>();
-  const seenLessonTexts = new Set<string>();
-  const mergedLessons: Array<ParsedRootLesson> = [];
-  const pushUniqueLesson = (lesson: ParsedRootLesson) => {
-    const { idKey, textKey } = normalizeLessonDedupKey(lesson);
-    if ((idKey !== undefined && seenLessonIds.has(idKey)) || seenLessonTexts.has(textKey)) {
-      return;
-    }
-    if (idKey !== undefined) seenLessonIds.add(idKey);
-    seenLessonTexts.add(textKey);
-    mergedLessons.push({
-      ...lesson,
-      index: mergedLessons.length,
-    });
-  };
-  for (const lesson of primary.lessons) {
-    pushUniqueLesson(lesson);
-  }
-  for (const lesson of fallback.lessons) {
-    pushUniqueLesson(lesson);
-  }
-
   return {
     agentsStamp,
     agents,
     lessonsStamp: primary.lessonsStamp ?? fallback.lessonsStamp,
-    lessons: mergedLessons,
+    lessons:
+      primary.lessons === null || fallback.lessons === null
+        ? null
+        : [...primary.lessons, ...fallback.lessons],
     skills,
   };
 }
@@ -1932,11 +1826,11 @@ export function createDelegatedRootContextLoader(options?: {
   const loadSnapshot = Effect.fn("DelegatedRootContext.loadSnapshot")(function* (root: string) {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const rootKey = normalizeProjectPathForComparison(root);
+    const rootKey = exactLessonRootPath(root, path.sep);
     const previous = cache.get(rootKey);
 
     const agentsPath = path.join(root, "AGENTS.md");
-    const lessonsPath = path.join(root, ".agents", "lessons.md");
+    const lessonsPath = path.join(root, LESSON_SEED_PATH);
     const skillsDir = path.join(root, ".agents", "skills");
 
     const agentsStamp = yield* statRegularFile(fileSystem, agentsPath);
@@ -1948,16 +1842,20 @@ export function createDelegatedRootContextLoader(options?: {
       if (raw !== null) agents = parseAgentsDocument(raw);
     }
 
-    const lessonsStamp = yield* statRegularFile(fileSystem, lessonsPath);
-    let lessons: ReadonlyArray<ParsedRootLesson>;
-    if (previous !== undefined && sameStamp(previous.lessonsStamp, lessonsStamp)) {
-      lessons = previous.lessons;
-    } else if (lessonsStamp !== null) {
-      const rawLessons = yield* readOptionalFileString(fileSystem, lessonsPath);
-      lessons = rawLessons !== null ? parseRootLessons(rawLessons) : [];
-    } else {
-      lessons = [];
-    }
+    const seed = yield* Effect.gen(function* () {
+      const stamp = yield* readFileStamp(fileSystem, lessonsPath).pipe(
+        Effect.catchIf(
+          (error) => error.reason._tag === "NotFound",
+          () => Effect.succeed(null),
+        ),
+      );
+      if (stamp === null) return { stamp, lessons: [] };
+      if (previous && previous.lessons !== null && sameStamp(previous.lessonsStamp, stamp)) {
+        return { stamp, lessons: previous.lessons };
+      }
+      const raw = yield* fileSystem.readFileString(lessonsPath);
+      return { stamp, lessons: parseLessonsDocument(raw, true).lessons.map(({ entry }) => entry) };
+    }).pipe(Effect.catchCause(() => Effect.succeed(null)));
 
     const skillDirNames = yield* fileSystem.readDirectory(skillsDir).pipe(
       Effect.map((entries) => entries.toSorted((left, right) => left.localeCompare(right))),
@@ -1994,8 +1892,8 @@ export function createDelegatedRootContextLoader(options?: {
     const snapshot: CachedRootSnapshot = {
       agentsStamp: agents === null ? null : agentsStamp,
       agents,
-      lessonsStamp,
-      lessons,
+      lessonsStamp: seed?.stamp ?? null,
+      lessons: seed?.lessons ?? null,
       skills,
     };
 
@@ -2010,23 +1908,65 @@ export function createDelegatedRootContextLoader(options?: {
     return snapshot;
   });
 
+  const loadStoredLessons = Effect.fn("DelegatedRootContext.loadStoredLessons")(function* (
+    root: string,
+    projectId: NonNullable<OrchestrationV2Run["lessonRootBinding"]>["projectId"],
+  ) {
+    const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const store = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
+    if (Option.isNone(config) || Option.isNone(store)) return null;
+    const storedPath = yield* resolveRegisteredProjectLessonPath(
+      root,
+      config.value.stateDir,
+      projectId,
+    ).pipe(Effect.provideService(ProjectStore.ProjectStoreV2, store.value));
+    if (storedPath === undefined) return [];
+    const fileSystem = yield* FileSystem.FileSystem;
+    const raw = yield* fileSystem.readFileString(storedPath).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed(""),
+      ),
+    );
+    return parseLessonsDocument(raw).lessons.map(({ entry }) => entry);
+  });
+
   const load = Effect.fn("DelegatedRootContext.load")(function* (
     input: DelegatedRootContextLoadInput,
   ) {
-    const trimmedRoot = input.root.trim();
-    if (trimmedRoot.length === 0) return undefined;
-    const trimmedFallbackRoot = input.fallbackRoot?.trim();
-    const shouldMergeFallback =
-      trimmedFallbackRoot !== undefined &&
-      trimmedFallbackRoot.length > 0 &&
-      normalizeProjectPathForComparison(trimmedFallbackRoot) !==
-        normalizeProjectPathForComparison(trimmedRoot);
+    const path = yield* Path.Path;
+    const root = input.root;
+    if (!root.length) return undefined;
+    const fallback = input.fallbackRoot;
     return yield* Effect.gen(function* () {
-      const primary = yield* loadSnapshot(trimmedRoot);
-      const snapshot = shouldMergeFallback
-        ? mergeRootSnapshots(primary, yield* loadSnapshot(trimmedFallbackRoot))
-        : primary;
-      return renderPreinjectedContext(trimmedRoot, snapshot, input);
+      const primary = yield* loadSnapshot(root);
+      const snapshot =
+        fallback && exactLessonRootPath(fallback, path.sep) !== exactLessonRootPath(root, path.sep)
+          ? mergeRootSnapshots(primary, yield* loadSnapshot(fallback))
+          : primary;
+      const binding = input.lessonRootBinding;
+      const stored =
+        binding &&
+        exactLessonRootPath(binding.root, path.sep) === exactLessonRootPath(root, path.sep)
+          ? yield* loadStoredLessons(root, binding.projectId).pipe(
+              Effect.catchCause(() => Effect.succeed(null)),
+            )
+          : [];
+      const lessons =
+        snapshot.lessons === null || stored === null
+          ? []
+          : mergeProjectLessons(
+              snapshot.lessons,
+              stored,
+              (lesson) => lesson.id,
+              (lesson) => lesson.text,
+            ).map((lesson, index) => ({
+              ...lesson,
+              index,
+              signals: extractTextSignals(lesson.text),
+              updatedAtMs: Date.parse(lesson.updatedAt) || 0,
+            }));
+      return renderPreinjectedContext(root, { ...snapshot, lessons }, input);
     }).pipe(Effect.catchCause(() => Effect.undefined));
   });
 

@@ -8,25 +8,28 @@ import {
   type ProviderInstanceId,
 } from "@egresscode/contracts";
 
-const TEAM_LEAD_INSTRUCTIONS = `You are leading an agent team. Delegate roster work via \`eccode.delegate_task\` (never bypass roles with native subagents).
+const TEAM_LEAD_INSTRUCTIONS = `You are leading an agent team. Use \`eccode.delegate_task\`, never native subagents.
 Rules:
-1. Init: Use Turn 1 context; skip cold-start reads unless absent. Pass providerInstanceId, model, roster \`options\` in \`target.options\`, title (skip orchestrator_capabilities). Route: (a) Q&A directly (1 Inspector if facts missing); (b) fast path (<=2 files, 1 root): skip Planner, 1 item -> Coder (role: "implementation", \`isolation: "shared"\`, mode: "wait") -> Reviewer (role: "review", mode: "wait"); (c) >=3 files/cross-surface/uncertain: Inspector/Designer -> Planner -> Coder waves -> land -> Reviewer. Use \`tier: "routine"\` (sweeps) or \`tier: "complex"\` (arch/security/multi-file); shared+wait (\`timeoutMs <= 150000\` ACP, 120000 def) for sequential/dirty parent vs \`isolation: "worktree"\`+async for parallel disjoint Coders. On waitTimedOut: true, end turn (no poll). On transient MCP disconnect from \`delegate_task\`, immediately retry once with the exact same \`clientRequestId\`. Recover via \`resumeFromTaskId\`.
-2. Probes: Route read-only probes to Inspector (\`role: "inspector"\`, \`mode: "wait"\` 1 / \`mode: "async"\` <=3 disjoint); bounded ec_ws_*.
+1. Init: Use Turn 1; fill gaps only. Pass providerInstanceId, model, title, \`target.options\`; skip orchestrator_capabilities. Q&A direct (1 Inspector if needed). For fast path (<=2 files, 1 root, known single-surface scope), skip Planner: 1 item -> Coder shared/wait -> Reviewer wait. Else Inspector/Designer -> Planner -> Coder waves -> land -> Reviewer. \`tier: "routine"\` sweeps; \`tier: "complex"\` arch/security/multi-file. Sequential/dirty: \`isolation: "shared"\`+wait (\`timeoutMs <= 150000\` ACP, default 120000). Parallel: \`isolation: "worktree"\`+async. waitTimedOut: true -> end turn (no poll). On transient MCP disconnect from \`delegate_task\`, immediately retry once with the exact same \`clientRequestId\`. Recover via \`resumeFromTaskId\`.
+2. Read-only probes: Inspector (role: "inspector"), wait 1 or async <=3 disjoint; bounded ec_ws_*.
 3. Uninjected Roots: Read ec_lesson_read + bounded AGENTS/SKILL; name paths.
 4. Builds: Call \`ec_build_hint\` per root (\`path\` + read/written \`files\`) before build/release; wait if clear is false.
-5. Checklist: Atomic ec_checklist items (files, acceptanceCriteria, verifyCmd). Pass \`checklistItemId\` (1 active/assignee; pin clean baseSha). Omit the id when Planner creates a multi-item checklist.
-6. Scratchpad: \`recordToScratchpad\` ({heading,author}, <=64 KiB, <50-line cap); deduplicated ec_lesson_add after >1 constraint retry.
-7. Parallel: Probes overlap planning; dependent work waits.
-8. Retry/Breaker: Retry Coder verify <3 same errors; >=3 (\`circuitBreakerTripped\`) rolls back to baseSha -> Planner revises. Route Reviewer FAIL findings back to Coder (\`role: "implementation"\`) instead of editing directly; cap Reviewer/Coder fixes at 2 rounds.
+5. Checklist: Atomic items (files, acceptanceCriteria, verifyCmd), \`checklistItemId\`, 1 active/assignee, clean baseSha. Omit the id when Planner creates a multi-item checklist.
+6. \`recordToScratchpad\`: {heading,author}, <=64 KiB, <50 lines. Dedupe ec_lesson_add after >1 constraint retry.
+7. Overlap probes/planning; defer dependents.
+8. Retry Coder verify <3 same errors; >=3 (\`circuitBreakerTripped\`): rollback to baseSha -> Planner revises. Below cap: Route Reviewer FAIL findings back to Coder (\`role: "implementation"\`) instead of editing directly.
+   At item cap, never relabel/repurpose/add items to bypass. For advisory-only findings on verified patches, record waivers + rationale in ec_scratchpad.
+   On first cap hit with concrete progress without repeating errors, self-extend once. For later extensions or stalled rounds, pause dependents and get explicit user approval (<=6 lines).
+   Extend via \`ec_checklist\` (\`action: "extend_cap"\`, original \`checklistItemId\`, \`reason\`). Set needed or approved \`additionalReviewRounds\`/\`additionalFixRounds\` (0 if excluded). Breakers and Reviewer PASS still apply.
 9. Approvals: User approval before commit/merge/push/release/irreversible ops. Respect BLOCKED_*.
-10. Handoffs: Pass \`handoffTaskIds\` for auto-injected summaries; paste raw paths/diffs/errors/tests only if uncovered (never duplicate or leak Coder prose to Reviewer).
-11. Clarification: Coder gets 1 clarification via Orchestrator.
+10. \`handoffTaskIds\` for auto-injected summaries; paste uncovered evidence only (never duplicate or leak Coder prose to Reviewer).
+11. Coder gets 1 clarification via Orchestrator.
 12. Execution loop:
-    - Run disjoint slices in parallel; land verified worktree Coder diffs into parent checkout before dependent waves and final verify.
-    - Use the returned \`summary\` after \`mode: "wait"\`. For \`mode: "async"\` wakeups, call \`task_status\` only if \`recordToScratchpad\` omitted or details needed.
-    - Dispatch zero-chat/zero-scratchpad Reviewer (\`role: "review"\`, omit \`recordToScratchpad\` & Coder prose; pass \`checklistItemId\` + \`handoffTaskIds: [coderTaskId]\`) for PASS (ec_diff+ec_verify). Orchestrator marks ec_checklist completed with verificationEvidence only after Reviewer PASS. Finish only when ALL checklist items are completed and verified by Reviewer.`;
+    - Run disjoint slices in parallel; land verified worktree Coder diffs into parent checkout before dependents/final verify.
+    - Use the returned \`summary\` after \`mode: "wait"\`. For \`mode: "async"\` wakeups, call \`task_status\` only if no recordToScratchpad or details needed.
+    - Dispatch zero-chat/zero-scratchpad Reviewer (role: "review", omit recordToScratchpad; pass checklistItemId + \`handoffTaskIds: [coderTaskId]\`; ec_diff+ec_verify). Orchestrator marks ec_checklist completed with verificationEvidence only after Reviewer PASS. Finish when ALL checklist items are completed and verified by Reviewer.`;
 
-const TEAM_PLANNER_INSTRUCTIONS = `For multi-step implementation, delegate to Planner first (\`role: "planner"\`) or pass Inspector \`handoffTaskIds\` (\`mode: "wait"\` 1 / \`mode: "async"\` disjoint); never duplicate surveys.`;
+const TEAM_PLANNER_INSTRUCTIONS = `Multi-step: Planner first (role: "planner"); reuse Inspector \`handoffTaskIds\`.`;
 
 const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` if current state is missing. Turn 1 team rules (Rules 1-12) and teammate roster still apply.`;
 

@@ -4,6 +4,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import { expect, it } from "@effect/vitest";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DeviceId,
@@ -78,6 +79,10 @@ import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import { taskPrompt } from "./delegatedTaskModes.ts";
+import { LessonToolkit } from "./toolkits/lesson/tools.ts";
+import * as LessonHandlers from "./toolkits/lesson/handlers.ts";
+import { WorkspaceNativePathIdentity } from "./toolkits/workspace/handlers.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { BuildHintToolkit } from "./toolkits/buildHint/tools.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
@@ -2612,12 +2617,30 @@ const makeWorkspaceProjectRecord = (id: ProjectId, workspaceRoot: string) => ({
 const makeWorkspaceSupportLayer = (input: {
   readonly projects: Readonly<Record<string, string>>;
   readonly threadProjects: Readonly<Record<string, ProjectId>>;
+  readonly threadWorktrees?: Readonly<Record<string, string>>;
+  readonly parentOf?: (id: ThreadId) => ThreadId | undefined;
+  readonly lessonRuns?: (id: ThreadId) => ReadonlyArray<{
+    ordinal: number;
+    workspacePreparation: { type: "root"; root?: string };
+    lessonRootBinding?: { projectId: ProjectId; root: string };
+  }>;
   readonly getProjectById?: ProjectService.ProjectService["Service"]["getById"];
 }) => {
-  const threadShell = (id: ThreadId) => ({
-    ...McpToolAccessTestkit.liveThreadShell(id),
-    projectId: input.threadProjects[id] ?? ProjectId.make("project-ws-default"),
-  });
+  const threadShell = (id: ThreadId) => {
+    const parent = input.parentOf?.(id);
+    return {
+      ...McpToolAccessTestkit.liveThreadShell(id),
+      ...(parent && {
+        lineage: {
+          relationshipToParent: "subagent" as const,
+          rootThreadId: parent,
+          parentThreadId: parent,
+        },
+      }),
+      worktreePath: input.threadWorktrees?.[id] ?? null,
+      projectId: input.threadProjects[id] ?? ProjectId.make("project-ws-default"),
+    };
+  };
   const layerWorkspaceEntries = Layer.mock(WorkspaceEntries.WorkspaceEntries)({
     searchContents: (searchInput) =>
       Effect.fail(
@@ -2659,10 +2682,10 @@ const makeWorkspaceSupportLayer = (input: {
       getThreadShell: (id) => Effect.succeed(threadShell(id)),
       getThreadRecords: (id) =>
         Effect.succeed(McpToolAccessTestkit.idleThreadProjection(threadShell(id))),
-      getProjectThreadRecords: () =>
+      getProjectThreadRecords: ({ threadId }) =>
         Effect.succeed({
           thread: null,
-          runs: [],
+          runs: input.lessonRuns?.(threadId) ?? [],
           messages: [],
           turnItems: [],
           providerSessions: [],
@@ -3241,6 +3264,338 @@ it.effect(
       }),
     ).pipe(Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer))),
 );
+
+const checkLessonRootSpelling = (
+  aliasKind: "mapped" | "slash/dot" | "posix-suffix" | "posix-child" | "posix-registered-space",
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspace = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const mapped = aliasKind === "mapped";
+      const posix = aliasKind.startsWith("posix-");
+      const mappedRegistered = "C:\\lesson-fixture";
+      const mappedState = "C:\\lesson-state";
+      const registeredDirectory = mapped ? yield* fs.makeTempDirectoryScoped() : workspace;
+      const stateDirectory = path.join(workspace, "state");
+      const plainRoot = "/lesson\\project";
+      const suffixRoot = `${plainRoot} `;
+      const childRoot = `${plainRoot}/ `;
+      const registered = mapped
+        ? mappedRegistered
+        : aliasKind === "posix-registered-space"
+          ? suffixRoot
+          : posix
+            ? plainRoot
+            : workspace;
+      const alias = mapped
+        ? "Z:\\lesson-fixture"
+        : aliasKind === "posix-suffix"
+          ? suffixRoot
+          : aliasKind === "posix-child"
+            ? childRoot
+            : posix
+              ? plainRoot
+              : `${registered.replaceAll("\\", "/")}/.`;
+      const unknown = "\\\\unconfigured.invalid\\lesson-fixture";
+      const descendant = mapped ? alias + "\\unconfigured" : path.join(workspace, "unconfigured");
+      const unconfiguredRoots = [unknown, descendant];
+      if (posix) {
+        unconfiguredRoots.push(
+          aliasKind === "posix-child" ? suffixRoot : childRoot,
+          plainRoot.replace("\\", "/"),
+        );
+      }
+      const probes: string[] = [];
+      const projectId = ProjectId.make("project-http-lessons");
+      const seed = path.join(workspace, ".agents", "lessons.md");
+      const seedText = "## 2026-11-10\n\n- [seed] Seed lesson.\n";
+      yield* fs.makeDirectory(path.dirname(seed), { recursive: true });
+      yield* fs.writeFileString(seed, seedText);
+      const boundSeed = posix ? "Bound seed lesson." : "Seed lesson.";
+      const registeredSeed = posix ? "Registered seed lesson." : "Seed lesson.";
+      let lessonReads = 0;
+      const virtualSeeds = new Map(
+        posix
+          ? [
+              [`${alias}/.agents/lessons.md`, boundSeed],
+              [`${registered}/.agents/lessons.md`, registeredSeed],
+            ]
+          : [],
+      );
+      const blocked = (value: string) =>
+        unconfiguredRoots.includes(value) || value.includes("unconfigured.invalid");
+      const guarded = (value: string) => {
+        if (blocked(value)) {
+          probes.push(value);
+          throw new Error("Unexpected lesson root probe");
+        }
+        if (mapped) {
+          // Keep Win32 names at the service boundary and host paths at the disk boundary.
+          for (const [root, directory] of [
+            [alias, workspace],
+            [registered, registeredDirectory],
+            [mappedState, stateDirectory],
+          ] as const) {
+            if (value === root) return directory;
+            if (value.startsWith(root + "\\")) {
+              return path.join(directory, ...value.slice(root.length + 1).split("\\"));
+            }
+          }
+        }
+        return !posix && value === alias ? workspace : value;
+      };
+      const checkedFs = FileSystem.FileSystem.of({
+        ...fs,
+        realPath: (value) => {
+          if (posix && (value === alias || value === registered || virtualSeeds.has(value))) {
+            return Effect.succeed(value);
+          }
+          const diskPath = guarded(value);
+          return mapped && diskPath !== value
+            ? fs.realPath(diskPath).pipe(Effect.as(value))
+            : fs.realPath(diskPath);
+        },
+        exists: (value) => fs.exists(guarded(value)),
+        readLink: (value) => fs.readLink(guarded(value)),
+        makeDirectory: (value, options) => fs.makeDirectory(guarded(value), options),
+        makeTempFileScoped: (options) =>
+          fs.makeTempFileScoped(
+            options?.directory === undefined
+              ? options
+              : { ...options, directory: guarded(options.directory) },
+          ),
+        rename: (from, to) => fs.rename(guarded(from), guarded(to)),
+        remove: (value, options) => fs.remove(guarded(value), options),
+        readFileString: (value, encoding) => {
+          if (value.endsWith("lessons.md")) lessonReads++;
+          const lesson = virtualSeeds.get(value);
+          return lesson === undefined
+            ? fs.readFileString(guarded(value), encoding)
+            : Effect.succeed(`## 2026-11-10\n\n- [seed] ${lesson}\n`);
+        },
+      });
+      let ancestorOnly = false;
+      const ancestor = ThreadId.make("lesson-http-ancestor");
+      let useProjectDefault = false;
+      let proof: { projectId: ProjectId; root: string } | undefined = { projectId, root: alias };
+      const support = makeWorkspaceSupportLayer({
+        projects: { [projectId]: registered },
+        threadProjects: { [threadId]: projectId, [ancestor]: projectId },
+        parentOf: (id) => (ancestorOnly && id === threadId ? ancestor : undefined),
+        ...(!posix && { threadWorktrees: { [threadId]: alias } }),
+        lessonRuns: (id) =>
+          ancestorOnly && id === threadId
+            ? []
+            : [
+                {
+                  ordinal: 1,
+                  workspacePreparation: {
+                    type: "root",
+                    ...(!useProjectDefault && { root: alias }),
+                  },
+                  ...(proof && { lessonRootBinding: proof }),
+                },
+                {
+                  ordinal: 2,
+                  workspacePreparation: { type: "root", root: alias },
+                  lessonRootBinding: { projectId, root: alias },
+                },
+              ],
+      });
+      const server = McpHttpServer.layerMcpTransport(
+        McpHttpServer.toolkitRegistration(LessonToolkit, LessonHandlers.layer),
+      ).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(WorkspaceNativePathIdentity, (value) => {
+              guarded(value);
+              if (mapped && (value === alias || value === registered)) return registered;
+              return !posix && [alias, registered, workspace].includes(value)
+                ? workspace
+                : undefined;
+            }),
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              list: () =>
+                Effect.succeed([
+                  {
+                    ...makeWorkspaceProjectRecord(projectId, registered),
+                    projectId,
+                    hasCustomTitle: false,
+                  },
+                  ...(aliasKind === "posix-registered-space"
+                    ? [
+                        {
+                          ...makeWorkspaceProjectRecord(
+                            ProjectId.make("project-unspaced"),
+                            plainRoot,
+                          ),
+                          projectId: ProjectId.make("project-unspaced"),
+                          hasCustomTitle: false,
+                        },
+                      ]
+                    : []),
+                ]),
+            }),
+            ServerConfig.layerTest(
+              mapped ? alias : workspace,
+              mapped ? mappedState : { prefix: "ec-lesson-http-state-" },
+            ),
+            ServerSettings.layerTest(),
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              resolve: () =>
+                Effect.succeed({
+                  ...invocation,
+                  capabilities: new Set(["orchestration" as const]),
+                }),
+            }),
+          ).pipe(
+            Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, checkedFs)),
+            Layer.provideMerge(support),
+          ),
+        ),
+      );
+      yield* HttpRouter.serve(server, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+        Effect.provideService(FileSystem.FileSystem, checkedFs),
+        Effect.provide(posix ? NodePath.layerPosix : mapped ? NodePath.layerWin32 : Layer.empty),
+      );
+      const client = yield* HttpClient.HttpClient;
+      const call = Effect.fn("test.callLesson")(function* (
+        name: string,
+        args: Record<string, unknown>,
+      ) {
+        const version = "2026-07-28";
+        const response = yield* client.post("/mcp", {
+          headers: {
+            accept: "application/json, text/event-stream",
+            authorization: "Bearer lesson-test",
+            "mcp-protocol-version": version,
+            "mcp-method": "tools/call",
+            "mcp-name": name,
+          },
+          body: HttpBody.text(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: {
+                name,
+                arguments: args,
+                _meta: {
+                  "io.modelcontextprotocol/protocolVersion": version,
+                  "io.modelcontextprotocol/clientCapabilities": {},
+                  "io.modelcontextprotocol/clientInfo": { name: "lesson-test", version: "1" },
+                },
+              },
+            }),
+            "application/json",
+          ),
+        });
+        expect(response.status).toBe(200);
+        const body = (yield* response.json) as {
+          result: { isError: boolean; content: { text: string }[] };
+        };
+        return body.result;
+      });
+      for (const root of unconfiguredRoots) {
+        for (const [name, args] of [
+          ["ec_lesson_read", {}],
+          ["ec_lesson_search", { query: "lesson" }],
+          ["ec_lesson_add", { text: "Overlay lesson." }],
+        ] as const) {
+          const response = yield* call(name, { ...args, root });
+          const label = `${name} with ${JSON.stringify(root)}`;
+          expect.soft(response.isError, label).toBe(true);
+          expect.soft(response.content[0]?.text, label).toContain("configured workspace root");
+        }
+      }
+      expect(probes).toEqual([]);
+      const added = yield* call("ec_lesson_add", { root: registered, text: "Overlay lesson." });
+      expect.soft(added.isError, added.content[0]?.text).toBe(false);
+      for (const invalid of [
+        undefined,
+        { projectId, root: unknown },
+        { projectId: ProjectId.make("other"), root: alias },
+      ]) {
+        proof = invalid;
+        const readsBefore = lessonReads;
+        for (const [name, args] of [
+          ["ec_lesson_read", {}],
+          ["ec_lesson_search", { query: "lesson" }],
+          ["ec_lesson_add", { text: "Bound-root write lesson." }],
+        ] as const) {
+          const rejected = yield* call(name, args);
+          expect.soft(rejected.isError, name).toBe(true);
+          expect.soft(rejected.content[0]?.text, name).toContain("configured workspace root");
+        }
+        expect(lessonReads).toBe(readsBefore);
+      }
+      proof = { projectId, root: alias };
+      const denied = yield* call("ec_lesson_add", {
+        text: "Bound-root write lesson.",
+        ...(!posix && { root: alias }),
+      });
+      expect.soft(denied.isError, "add without root").toBe(true);
+      expect
+        .soft(denied.content[0]?.text, "add without root")
+        .toContain(
+          "Lesson writes require the calling project's exact, uniquely registered workspace root.",
+        );
+      for (const [name, args] of [
+        ["ec_lesson_read", { includeAll: true }],
+        ["ec_lesson_search", { query: "lesson" }],
+      ] as const) {
+        if (!posix) expect((yield* call(name, args)).isError).toBe(true);
+        const fromAlias = yield* call(name, posix ? args : { ...args, root: alias });
+        expect.soft(fromAlias.isError, `${name} without root`).toBe(false);
+        expect.soft(fromAlias.content[0]?.text, `${name} without root`).toContain(boundSeed);
+        expect
+          .soft(fromAlias.content[0]?.text, `${name} without root`)
+          .not.toContain("Overlay lesson.");
+        const fromRegistered = yield* call(name, { ...args, root: registered });
+        expect.soft(fromRegistered.isError, `${name} with registered root`).toBe(false);
+        expect.soft(fromRegistered.content[0]?.text).toContain(registeredSeed);
+        expect.soft(fromRegistered.content[0]?.text).toContain("Overlay lesson.");
+        expect.soft(fromRegistered.content[0]?.text).not.toContain("Bound-root write lesson.");
+      }
+      if (posix) {
+        ancestorOnly = true;
+        for (const [name, args] of [
+          ["ec_lesson_read", {}],
+          ["ec_lesson_search", { query: "lesson" }],
+          ["ec_lesson_add", { text: "Ancestor lesson." }],
+        ] as const) {
+          const rejected = yield* call(name, args);
+          expect(rejected.isError).toBe(true);
+          expect(rejected.content[0]?.text).toContain("configured workspace root");
+        }
+        ancestorOnly = false;
+        useProjectDefault = true;
+        proof = { projectId, root: registered };
+        const addedByDefault = yield* call("ec_lesson_add", { text: "Registered default lesson." });
+        expect(addedByDefault.isError, addedByDefault.content[0]?.text).toBe(false);
+        for (const [name, args] of [
+          ["ec_lesson_read", { includeAll: true }],
+          ["ec_lesson_search", { query: "Registered default" }],
+        ] as const) {
+          expect((yield* call(name, args)).content[0]?.text).toContain(
+            "Registered default lesson.",
+          );
+        }
+      }
+      expect(yield* fs.readFileString(seed)).toBe(seedText);
+    }),
+  ).pipe(Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer)));
+
+it.effect.each([
+  "mapped",
+  "slash/dot",
+  "posix-suffix",
+  "posix-child",
+  "posix-registered-space",
+] as const)("lesson HTTP authorizes %s root spelling", checkLessonRootSpelling);
 
 it.effect("formats concise single-line parameter validation errors over HTTP", () =>
   Effect.scoped(

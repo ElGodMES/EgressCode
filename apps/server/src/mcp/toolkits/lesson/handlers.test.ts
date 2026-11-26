@@ -1,3 +1,4 @@
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
@@ -30,9 +31,11 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../../../config.ts";
+import { resolveRegisteredProjectLessonPath } from "../../projectLessonStorage.ts";
+import * as ProjectStore from "../../../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
@@ -66,6 +69,147 @@ const projectId = ProjectId.make("project:lesson");
 const PINNED_TIME = Date.UTC(2026, 10, 18, 18, 0, 0);
 const PINNED_UTC = DateTime.makeUnsafe(PINNED_TIME);
 const PINNED_ISO = DateTime.formatIso(PINNED_UTC);
+
+const makeRegistration = (id: ProjectId, workspaceRoot: string): ProjectStore.ProjectRow => ({
+  projectId: id,
+  workspaceRoot,
+  title: "Test Project",
+  hasCustomTitle: false,
+  autoPull: false,
+  defaultModelSelection: null,
+  defaultThreadEnvMode: null,
+  faviconPath: null,
+  projectIcon: null,
+  scripts: [],
+  pinnedAt: null,
+  archivedAt: null,
+  deletedAt: null,
+  createdAt: PINNED_ISO,
+  updatedAt: PINNED_ISO,
+});
+
+it.effect.each([
+  {
+    label: "allows a single forward-slash registration",
+    registered: "//server/share/project",
+    others: [],
+    selected: "\\\\server\\share\\project",
+    allowed: true,
+  },
+  {
+    label: "denies duplicate registrations written with different separators",
+    registered: "\\\\server\\share\\project",
+    others: ["//server/share/project"],
+    selected: "\\\\server\\share\\project",
+    allowed: false,
+  },
+  {
+    label: "denies duplicate registrations in reversed order",
+    registered: "//server/share/project",
+    others: ["\\\\server\\share\\project"],
+    selected: "\\\\server\\share\\project",
+    allowed: false,
+  },
+  {
+    label: "denies duplicate registrations with mixed case and dot segments",
+    registered: "\\\\server\\share\\project",
+    others: ["//SERVER/share/other\\..\\Project\\"],
+    selected: "\\\\server\\share\\project",
+    allowed: false,
+  },
+  {
+    label: "allows an exact registration beside a sibling",
+    registered: "//server/share\\project",
+    others: ["\\\\SERVER\\share\\project-sibling"],
+    selected: "\\\\server\\share\\project",
+    allowed: true,
+  },
+  {
+    label: "requires exact lexical selection even with a matching comparison key",
+    registered: "//server/share/project",
+    others: [],
+    selected: "\\\\server\\share\\Project",
+    allowed: false,
+  },
+])("Windows UNC lesson overlay $label", ({ registered, others, selected, allowed }) =>
+  Effect.gen(function* () {
+    const overlay = yield* resolveRegisteredProjectLessonPath(selected, "C:\\state", projectId);
+    if (allowed) {
+      expect(overlay).toMatch(
+        /^C:\\state\\project-lessons\\registered-v1\\[a-f0-9]{64}\\lessons\.md$/,
+      );
+    } else {
+      expect(overlay).toBeUndefined();
+    }
+  }).pipe(
+    Effect.provide(
+      Layer.merge(
+        NodePath.layerWin32,
+        Layer.mock(ProjectStore.ProjectStoreV2)({
+          list: () =>
+            Effect.succeed([
+              makeRegistration(projectId, registered),
+              ...others.map((root, index) =>
+                makeRegistration(ProjectId.make(`project:${index}`), root),
+              ),
+            ]),
+        }),
+      ),
+    ),
+  ),
+);
+
+it.effect.each([
+  { registered: "/project", other: "/project/." },
+  { registered: "/project/.", other: "/project" },
+])(
+  "POSIX lesson overlay rejects ambiguous registrations for $registered",
+  ({ registered, other }) =>
+    Effect.gen(function* () {
+      const owner = makeRegistration(projectId, registered);
+      const duplicate = makeRegistration(ProjectId.make("project:duplicate"), other);
+      for (const rows of [
+        [owner, duplicate],
+        [duplicate, owner],
+      ]) {
+        const overlay = yield* resolveRegisteredProjectLessonPath(
+          registered,
+          "/state",
+          projectId,
+        ).pipe(
+          Effect.provide(
+            Layer.mock(ProjectStore.ProjectStoreV2)({ list: () => Effect.succeed(rows) }),
+          ),
+        );
+        expect(overlay).toBeUndefined();
+      }
+    }).pipe(Effect.provide(NodePath.layerPosix)),
+);
+
+it.effect("POSIX lesson overlay requires the exact spelling of a unique registration", () =>
+  Effect.gen(function* () {
+    const overlay = yield* resolveRegisteredProjectLessonPath("/project/.", "/state", projectId);
+    expect(overlay).toMatch(/^\/state\/project-lessons\/registered-v1\/[a-f0-9]{64}\/lessons\.md$/);
+    const alias = yield* resolveRegisteredProjectLessonPath("/project", "/state", projectId);
+    expect(alias).toBeUndefined();
+  }).pipe(
+    Effect.provide(
+      Layer.merge(
+        NodePath.layerPosix,
+        Layer.mock(ProjectStore.ProjectStoreV2)({
+          list: () => Effect.succeed([makeRegistration(projectId, "/project/.")]),
+        }),
+      ),
+    ),
+  ),
+);
+
+const overlayPath = Effect.fn("test.overlayPath")(function* (root: string) {
+  const config = yield* ServerConfig.ServerConfig;
+  const target = yield* resolveRegisteredProjectLessonPath(root, config.stateDir, projectId);
+  if (target === undefined) throw new Error("Expected a registered lesson overlay");
+  return target;
+});
 
 const notGit = (
   _input: VcsProcess.VcsProcessInput,
@@ -105,13 +249,14 @@ const makeLayer = (input: {
   readonly shells?: Readonly<Record<string, OrchestrationV2ThreadShell>>;
   readonly serverSettings?: ServerSettingsModel;
   readonly projects?: Readonly<Record<string, Project>>;
+  readonly listRegistrations?: ProjectStore.ProjectStoreV2["Service"]["list"];
   readonly fileSystem?: FileSystem.FileSystem;
   readonly mutationGate?: Effect.Effect<void>;
   readonly mutationQueue?: Effect.Effect<void>;
   readonly onGetThreadShell?: (id: ThreadId) => void;
   readonly subagents?: ReadonlyArray<OrchestrationV2Subagent>;
   readonly messages?: ReadonlyArray<OrchestrationV2ConversationMessage>;
-  readonly configLayer?: Layer.Layer<ServerConfig.ServerConfig>;
+  readonly configLayer?: Layer.Layer<ServerConfig.ServerConfig, PlatformError.PlatformError>;
 }) => {
   const shells = input.shells ?? {
     [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
@@ -163,6 +308,11 @@ const makeLayer = (input: {
   const baseServices = Layer.mergeAll(
     NodeServices.layer,
     configLayer,
+    Layer.mock(ProjectStore.ProjectStoreV2)({
+      list:
+        input.listRegistrations ??
+        (() => Effect.succeed([makeRegistration(projectId, input.workspaceRoot)])),
+    }),
     Layer.succeed(VcsProcess.VcsProcess, VcsProcess.VcsProcess.of({ run: notGit })),
     Layer.succeed(
       McpInvocationContext.McpInvocationContext,
@@ -188,7 +338,13 @@ const makeLayer = (input: {
       getProjectThreadRecords: (recordInput) =>
         Effect.succeed({
           thread: shells[recordInput.threadId] ?? null,
-          runs: [],
+          runs: [
+            {
+              ordinal: 1,
+              workspacePreparation: { type: "root", root: input.workspaceRoot },
+              lessonRootBinding: { projectId, root: input.workspaceRoot },
+            },
+          ],
           messages: [],
           turnItems: [],
           providerSessions: [],
@@ -368,7 +524,13 @@ it.effect("merges scoped lesson metadata and searches by ID, path, role, and sev
           occurrences: 2,
         });
         expect(entry.updatedAt).not.toBe((first!.lesson as LessonEntry).updatedAt);
-        const raw = yield* fs.readFileString(path.join(root, ".agents", "lessons.md"));
+        const seed = path.join(root, ".agents", "lessons.md");
+        expect(yield* fs.exists(seed)).toBe(false);
+        const config = yield* ServerConfig.ServerConfig;
+        const overlayDir = path.join(config.stateDir, "project-lessons", "registered-v1");
+        const [project] = yield* fs.readDirectory(overlayDir);
+        expect(project).toMatch(/^[a-f0-9]{64}$/);
+        const raw = yield* fs.readFileString(path.join(overlayDir, project!, "lessons.md"));
         expect(raw).toContain(String.raw`docs/\u002d\u002d\u003e.md`);
         expect(raw.match(/-->/g)).toHaveLength(1);
         expect(
@@ -584,11 +746,77 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("ec_lesson_add appends under today's UTC date and a read returns it", () =>
+it.live("adding a registered lesson keeps a clean Git workspace clean", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const git = (args: string[]) => spawner.string(ChildProcess.make("git", args, { cwd: root }));
+      yield* git(["init", "--quiet"]);
+      expect(yield* git(["status", "--porcelain"])).toBe("");
+      yield* Effect.gen(function* () {
+        expect(
+          yield* call("ec_lesson_add", { text: "Store this lesson outside Git." }),
+        ).toMatchObject({ deduplicated: false });
+        expect((yield* call("ec_lesson_read", {}))?.lessons).toHaveLength(1);
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: root })));
+      expect(yield* git(["status", "--porcelain"])).toBe("");
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a queued add rechecks registration before opening the seed", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const seed = path.join(root, ".agents", "lessons.md");
+      const held = yield* Deferred.make<void>();
+      const queued = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let owner = projectId;
+      let staleSeedReads = 0;
+      const services = makeLayer({
+        callerId: parentThreadId,
+        workspaceRoot: root,
+        listRegistrations: () => Effect.succeed([makeRegistration(owner, root)]),
+        mutationGate: Deferred.succeed(held, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        ),
+        mutationQueue: Deferred.succeed(queued, undefined).pipe(Effect.asVoid),
+        fileSystem: FileSystem.FileSystem.of({
+          ...fs,
+          readFileString: (target, encoding) => {
+            if (target === seed && owner !== projectId) staleSeedReads++;
+            return fs.readFileString(target, encoding);
+          },
+        }),
+      });
+      yield* Effect.gen(function* () {
+        const holder = yield* call("ec_lesson_add", { text: "First test entry." }).pipe(
+          Effect.forkChild(),
+        );
+        yield* Deferred.await(held);
+        const waiter = yield* callWithFailure("ec_lesson_add", { text: "Queued test entry." }).pipe(
+          Effect.forkChild(),
+        );
+        yield* Deferred.await(queued);
+        owner = ProjectId.make("project:reassigned");
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(holder);
+        expect(yield* Fiber.join(waiter)).toMatchObject({ code: "invalid_request" });
+        expect(staleSeedReads).toBe(0);
+      }).pipe(Effect.provide(services));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_lesson_add appends under today's UTC date and a read returns it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
       const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-add-" });
       const realRoot = yield* fs.realPath(workspaceRoot);
       const text = "Always run validate-js after editing Web JS";
@@ -621,7 +849,7 @@ it.effect("ec_lesson_add appends under today's UTC date and a read returns it", 
           truncated: false,
         });
 
-        const onDisk = yield* fs.readFileString(path.join(realRoot, ".agents", "lessons.md"));
+        const onDisk = yield* fs.readFileString(yield* overlayPath(realRoot));
         expect(onDisk).toContain("## 2026-11-18");
         expect(onDisk).toContain(`- ${lessonIdForText(normalized)} ${normalized}`);
         expect(onDisk).toContain(
@@ -638,7 +866,6 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-dup-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
         const text = "Duplicate lesson should stay idempotent";
@@ -669,7 +896,7 @@ it.effect(
             truncated: false,
           });
 
-          const onDisk = yield* fs.readFileString(path.join(realRoot, ".agents", "lessons.md"));
+          const onDisk = yield* fs.readFileString(yield* overlayPath(realRoot));
           const bullets = onDisk.split("\n").filter((line) => line.startsWith("- "));
           expect(bullets).toHaveLength(1);
           expect(onDisk).toContain(
@@ -733,7 +960,6 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-near-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
 
@@ -763,7 +989,7 @@ it.effect(
           });
 
           // Ambiguous near-duplicate candidates must never merge; exact match still wins.
-          const lessonsPath = path.join(realRoot, ".agents", "lessons.md");
+          const lessonsPath = yield* overlayPath(realRoot);
           const existingDisk = yield* fs.readFileString(lessonsPath);
           yield* fs.writeFileString(
             lessonsPath,
@@ -926,7 +1152,10 @@ it.effect(
           expect(onDisk).toContain(
             "## Manual Notes\n\n- deadbeef Not under a dated heading\nKeep this paragraph intact.",
           );
-          expect(onDisk).toContain("## 2026-11-18\n\n- ");
+          expect(onDisk).not.toContain("Fresh lesson added under today");
+          expect(yield* fs.readFileString(yield* overlayPath(realRoot))).toContain(
+            "Fresh lesson added under today",
+          );
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -1033,7 +1262,6 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-race-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
         const alternateRootForm = `${realRoot.replaceAll("\\", "/")}/`;
@@ -1044,7 +1272,12 @@ it.effect(
         const secondEntered = yield* Deferred.make<void>();
         const seenCallers = new Set<ThreadId>();
 
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-race-state-" });
+        const configLayer = ServerConfig.layerTest(realRoot, stateDir).pipe(
+          Layer.provide(NodeServices.layer),
+        );
         const parentDupLayer = makeLayer({
+          configLayer,
           callerId: parentThreadId,
           workspaceRoot: realRoot,
           onGetThreadShell: (id) => {
@@ -1056,6 +1289,7 @@ it.effect(
           }),
         });
         const childDupLayer = makeLayer({
+          configLayer,
           callerId: childThreadId,
           subagent: true,
           workspaceRoot: realRoot,
@@ -1104,7 +1338,7 @@ it.effect(
         });
 
         const onDiskAfterDup = yield* fs.readFileString(
-          path.join(realRoot, ".agents", "lessons.md"),
+          yield* overlayPath(realRoot).pipe(Effect.provide(parentDupLayer)),
         );
         expect(onDiskAfterDup.split("\n").filter((line) => line.startsWith("- "))).toHaveLength(1);
 
@@ -1115,6 +1349,7 @@ it.effect(
         const distinctEntered = yield* Deferred.make<void>();
 
         const parentDistinctLayer = makeLayer({
+          configLayer,
           callerId: parentThreadId,
           workspaceRoot: realRoot,
           mutationGate: Effect.gen(function* () {
@@ -1123,6 +1358,7 @@ it.effect(
           }),
         });
         const childDistinctLayer = makeLayer({
+          configLayer,
           callerId: childThreadId,
           subagent: true,
           workspaceRoot: realRoot,
@@ -1149,9 +1385,7 @@ it.effect(
         yield* Fiber.join(first);
         yield* Fiber.join(second);
 
-        const read = yield* call("ec_lesson_read", {}).pipe(
-          Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })),
-        );
+        const read = yield* call("ec_lesson_read", {}).pipe(Effect.provide(parentDupLayer));
         const texts = (read!.lessons as Array<LessonEntry>).map((entry) => entry.text);
         expect(texts).toContain("Distinct concurrent lesson alpha");
         expect(texts).toContain("Distinct concurrent lesson beta");
@@ -1210,15 +1444,11 @@ it.effect(
           }).pipe(Effect.forkChild({ startImmediately: true }));
           yield* Deferred.await(holderParked);
 
-          // Distinct root B must succeed immediately without waiting for root A.
-          const secondaryRes = yield* call("ec_lesson_add", {
+          const secondaryRes = yield* callWithFailure("ec_lesson_add", {
             root: realSecondary,
             text: "Unblocked lesson on secondary root",
           });
-          expect(secondaryRes).toMatchObject({
-            root: realSecondary,
-            deduplicated: false,
-          });
+          expect(secondaryRes).toMatchObject({ code: "invalid_request" });
 
           // Interrupting a queued waiter must not strand the lock for the next waiter.
           const cancelledWaiter = yield* call("ec_lesson_add", {
@@ -1278,8 +1508,9 @@ it.effect(
             message: "Failed to write .agents/lessons.md.",
           });
 
-          const entriesAfterFailure = yield* fs.readDirectory(`${realPrimary}/.agents`);
-          expect(entriesAfterFailure).toEqual(["lessons.md"]);
+          const path = yield* Path.Path;
+          const directory = path.dirname(yield* overlayPath(realPrimary));
+          expect(yield* fs.readDirectory(directory)).toEqual([]);
 
           const succeeded = yield* call("ec_lesson_add", {
             text: "Subsequent write succeeds after failed publish",
@@ -1289,7 +1520,7 @@ it.effect(
             lesson: { text: "Subsequent write succeeds after failed publish" },
           });
 
-          const entriesAfterSuccess = yield* fs.readDirectory(`${realPrimary}/.agents`);
+          const entriesAfterSuccess = yield* fs.readDirectory(directory);
           expect(entriesAfterSuccess).toEqual(["lessons.md"]);
         }).pipe(Effect.provide(failureLayer));
       }),
@@ -1373,17 +1604,12 @@ it.effect("ec_lesson tools accept delegated worktree roots and reject unrelated 
 
       yield* pinClock;
       yield* Effect.gen(function* () {
-        const added = yield* call("ec_lesson_add", {
+        const added = yield* callWithFailure("ec_lesson_add", {
           root: realWorktree,
           text: "Delegated worktree lesson entry",
         });
-        expect(added).toMatchObject({ root: realWorktree });
-
-        const read = yield* call("ec_lesson_read", { root: realWorktree });
-        expect(read).not.toBeNull();
-        expect((read!.lessons as Array<{ text: string }>)[0]?.text).toContain(
-          "Delegated worktree lesson entry",
-        );
+        expect(added).toMatchObject({ code: "invalid_request" });
+        expect((yield* call("ec_lesson_read", { root: realWorktree }))?.lessons).toEqual([]);
 
         const denied = yield* callWithFailure("ec_lesson_read", { root: realOutsider });
         expect(denied).toMatchObject({ code: "invalid_request" });
@@ -1394,7 +1620,7 @@ it.effect("ec_lesson tools accept delegated worktree roots and reject unrelated 
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("lessons stay in separate files per allowed workspace root", () =>
+it.effect("additional workspace roots without a project registration stay seed-only", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -1407,24 +1633,15 @@ it.effect("lessons stay in separate files per allowed workspace root", () =>
       yield* pinClock;
       yield* Effect.gen(function* () {
         yield* call("ec_lesson_add", { text: "Primary root lesson entry" });
-        yield* call("ec_lesson_add", { root: realExtra, text: "Extra root lesson entry" });
-
-        const primaryRead = yield* call("ec_lesson_read", {});
-        const extraRead = yield* call("ec_lesson_read", { root: realExtra });
-        expect(primaryRead).not.toBeNull();
-        expect(extraRead).not.toBeNull();
-        expect(primaryRead!.lessons).toHaveLength(1);
-        expect(extraRead!.lessons).toHaveLength(1);
-        expect((primaryRead!.lessons as Array<{ text: string }>)[0]?.text).toContain("Primary");
-        expect((extraRead!.lessons as Array<{ text: string }>)[0]?.text).toContain("Extra");
-
-        const primaryDisk = yield* fs.readFileString(
-          path.join(realPrimary, ".agents", "lessons.md"),
-        );
-        const extraDisk = yield* fs.readFileString(path.join(realExtra, ".agents", "lessons.md"));
-        expect(primaryDisk).toContain("Primary root");
-        expect(extraDisk).toContain("Extra root");
-        expect(primaryDisk).not.toContain("Extra root");
+        const extra = yield* callWithFailure("ec_lesson_add", {
+          root: realExtra,
+          text: "Extra root lesson entry",
+        });
+        expect(extra).toMatchObject({ code: "invalid_request" });
+        expect((yield* call("ec_lesson_read", {}))?.lessons).toHaveLength(1);
+        expect((yield* call("ec_lesson_read", { root: realExtra }))?.lessons).toEqual([]);
+        expect(yield* fs.exists(path.join(realPrimary, ".agents", "lessons.md"))).toBe(false);
+        expect(yield* fs.exists(path.join(realExtra, ".agents", "lessons.md"))).toBe(false);
       }).pipe(
         Effect.provide(
           makeLayer({

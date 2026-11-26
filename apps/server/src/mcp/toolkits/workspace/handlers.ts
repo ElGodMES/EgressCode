@@ -1,7 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off - readdir with file types avoids an lstat per child
 import * as NodeFS from "node:fs";
 
-import { OrchestratorMcpFailure, type OrchestrationV2ThreadShell } from "@egresscode/contracts";
+import {
+  OrchestratorMcpFailure,
+  type OrchestrationV2ThreadShell,
+  type OrchestrationV2Run,
+} from "@egresscode/contracts";
 import { isAbsolutePath, normalizeProjectPathForComparison } from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import type { ThreadId } from "@egresscode/contracts";
@@ -28,6 +32,7 @@ import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
+import { exactLessonRootPath } from "../../projectLessonStorage.ts";
 import { unavailable } from "../../threadAccess.ts";
 import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
 import { isAntigravitySpillOutputRelativePath } from "../../LeafInspectorGuardrails.ts";
@@ -590,15 +595,16 @@ const isBlockingReadLinkError = (error: unknown): boolean => {
  * rejecting dangling symlinks, symlink loops, and unreadable links.
  */
 const canonicalizeFilesystemPath = Effect.fn("WorkspaceHandlers.canonicalizeFilesystemPath")(
-  function* (rawPath: string) {
+  function* (rawPath: string, literalPosix = false) {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     if (rawPath.includes("\0")) {
       return yield* invalidRequest(`Path '${rawPath}' contains a NUL byte.`);
     }
-    const resolved = isExplicitWindowsPath(rawPath)
-      ? sanitizeWinPath(rawPath)
-      : path.resolve(rawPath);
+    const resolved =
+      !literalPosix && isExplicitWindowsPath(rawPath)
+        ? sanitizeWinPath(rawPath)
+        : path.resolve(rawPath);
     let candidate = resolved;
     const missingSuffix: Array<string> = [];
     while (true) {
@@ -628,6 +634,8 @@ const canonicalizeFilesystemPath = Effect.fn("WorkspaceHandlers.canonicalizeFile
 
 interface CallerWorkspaceBinding {
   readonly root: string;
+  readonly literalRoot?: string;
+  readonly defaultLessonRootBinding?: NonNullable<OrchestrationV2Run["lessonRootBinding"]>;
   readonly boundViaWorktree: boolean;
   readonly boundViaExplicitRoot: boolean;
 }
@@ -691,6 +699,7 @@ const resolveCallerWorkspaceBindingFromLineage = Effect.fn(
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const projects = yield* ProjectService.ProjectService;
 
+  let defaultProof: OrchestrationV2Run["lessonRootBinding"];
   for (const shell of lineageThreads) {
     if (shell.worktreePath !== null) {
       return {
@@ -703,26 +712,30 @@ const resolveCallerWorkspaceBindingFromLineage = Effect.fn(
       .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
       .pipe(Effect.orElseSucceed(() => null));
     if (records !== null) {
-      let bound: { ordinal: number; root: string | null } | null = null;
+      let bound: (typeof records.runs)[number] | undefined;
       for (const run of records.runs) {
         const prep = run.workspacePreparation;
         if (prep === undefined || prep.type !== "root") continue;
-        if (bound === null || run.ordinal < bound.ordinal) {
-          const root = prep.root?.trim();
-          bound = {
-            ordinal: run.ordinal,
-            root: root !== undefined && root.length > 0 && isAbsolutePath(root) ? root : null,
-          };
-        }
+        if (bound === undefined || run.ordinal < bound.ordinal) bound = run;
       }
-      if (bound !== null) {
-        if (bound.root !== null) {
+      if (bound?.workspacePreparation?.type === "root") {
+        const literalRoot = bound.workspacePreparation.root;
+        const root = literalRoot?.trim();
+        const proof =
+          shell.id === lineageThreads[0]?.id &&
+          bound.lessonRootBinding?.projectId === shell.projectId
+            ? bound.lessonRootBinding
+            : undefined;
+        if (root && isAbsolutePath(root) && literalRoot !== undefined) {
           return {
-            root: bound.root,
+            root,
+            literalRoot,
+            ...(proof?.root === literalRoot && { defaultLessonRootBinding: proof }),
             boundViaWorktree: false,
             boundViaExplicitRoot: true,
           };
         }
+        if (literalRoot === undefined) defaultProof = proof;
         break;
       }
     }
@@ -737,6 +750,10 @@ const resolveCallerWorkspaceBindingFromLineage = Effect.fn(
   }
   return {
     root: project.value.workspaceRoot,
+    ...(defaultProof?.projectId === fallbackShell.projectId &&
+      defaultProof.root === project.value.workspaceRoot && {
+        defaultLessonRootBinding: defaultProof,
+      }),
     boundViaWorktree: false,
     boundViaExplicitRoot: false,
   };
@@ -758,17 +775,20 @@ const rootLabelFor = (absolutePath: string, allowedRoots: ReadonlyArray<string>)
 
 export interface WorkspaceRootsContext {
   readonly defaultRoot: string;
+  readonly defaultRootSpelling: string;
+  readonly defaultLessonRootBinding?: NonNullable<OrchestrationV2Run["lessonRootBinding"]>;
   readonly allowedRoots: ReadonlyArray<string>;
   readonly writableRoots: ReadonlyArray<string>;
   readonly isWorktreeIsolated: boolean;
   readonly realPathByAllowedRoot: ReadonlyMap<string, string>;
   readonly nativeIdentityByAllowedRoot: ReadonlyMap<string, string>;
+  readonly configuredRootByExactKey: ReadonlyMap<string, string>;
   readonly canonicalRootByAliasKey: ReadonlyMap<string, string>;
 }
 
 export const resolveWorkspaceRootsContext = Effect.fn(
   "WorkspaceHandlers.resolveWorkspaceRootsContext",
-)(function* () {
+)(function* (lesson?: { requested: string | undefined }) {
   const scope = yield* McpInvocationContext.McpInvocationContext;
   const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "Workspace tools");
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -778,6 +798,10 @@ export const resolveWorkspaceRootsContext = Effect.fn(
 
   const lineageShells = yield* loadLineageThreads(threadScope.thread.threadId);
   const binding = yield* resolveCallerWorkspaceBindingFromLineage(lineageShells);
+  if (lesson && lesson.requested === undefined && binding.defaultLessonRootBinding === undefined) {
+    return yield* invalidRequest("Select a configured workspace root for lessons.");
+  }
+  const bindingRoot = lesson ? (binding.literalRoot ?? binding.root) : binding.root;
   const settingsShell = lineageShells[lineageShells.length - 1]!;
   const project = yield* projects
     .getById(settingsShell.projectId)
@@ -800,17 +824,27 @@ export const resolveWorkspaceRootsContext = Effect.fn(
   const allowedRoots: string[] = [];
   const realPathByAllowedRoot = new Map<string, string>();
   const nativeIdentityByAllowedRoot = new Map<string, string>();
+  const configuredRootByExactKey = new Map<string, string>();
   const canonicalRootByAliasKey = new Map<string, string>();
 
   const registerRoot = Effect.fn("WorkspaceHandlers.registerRoot")(function* (
     rawCandidate: string,
     required: boolean,
   ) {
-    if (rawCandidate.includes("\0") || hasRawDotDotSegment(rawCandidate)) {
+    const literalPosix = lesson !== undefined && path.sep === "/" && rawCandidate.startsWith("/");
+    if (
+      rawCandidate.includes("\0") ||
+      (literalPosix ? rawCandidate.split("/").includes("..") : hasRawDotDotSegment(rawCandidate))
+    ) {
       if (required) {
         return yield* invalidRequest(`Workspace root '${rawCandidate}' is not valid.`);
       }
       return undefined;
+    }
+    if (literalPosix) {
+      configuredRootByExactKey.set(rawCandidate, rawCandidate);
+      allowedRoots.push(rawCandidate);
+      return rawCandidate;
     }
     const configured = sanitizePathInput(rawCandidate, { allowMsysDrive });
     if (configured.length === 0 || !isAbsolutePath(configured)) {
@@ -844,6 +878,10 @@ export const resolveWorkspaceRootsContext = Effect.fn(
       canonicalRootByAliasKey.get(realKey) ??
       (nativeKey !== undefined ? canonicalRootByAliasKey.get(nativeKey) : undefined);
 
+    configuredRootByExactKey.set(
+      exactLessonRootPath(rawCandidate, path.sep),
+      existing ?? configured,
+    );
     if (existing !== undefined) {
       canonicalRootByAliasKey.set(configuredKey, existing);
       canonicalRootByAliasKey.set(realKey, existing);
@@ -867,7 +905,7 @@ export const resolveWorkspaceRootsContext = Effect.fn(
     return configured;
   });
 
-  const defaultRoot = (yield* registerRoot(binding.root, true))!;
+  const defaultRoot = (yield* registerRoot(bindingRoot, true))!;
   const canonicalProjectRoot = yield* registerRoot(project.value.workspaceRoot, false);
   for (const root of additionalWorkspaceRoots) {
     yield* registerRoot(root, false);
@@ -907,6 +945,11 @@ export const resolveWorkspaceRootsContext = Effect.fn(
 
   return {
     defaultRoot,
+    defaultRootSpelling: bindingRoot,
+    ...(binding.defaultLessonRootBinding && {
+      defaultLessonRootBinding: binding.defaultLessonRootBinding,
+    }),
+    configuredRootByExactKey,
     allowedRoots,
     writableRoots,
     isWorktreeIsolated,
@@ -1170,6 +1213,21 @@ export const resolveWorkspaceSanitizerContext = Effect.fn(
             !hasRawDotDotSegment(sanitizedPath) &&
             extractAntigravityBrainRelativeSpillPath(spillRoot, sanitizedPath) !== undefined,
   } satisfies McpSanitizerRootContext;
+});
+
+export const resolveLessonFile = Effect.fn("WorkspaceHandlers.resolveLessonFile")(function* (
+  root: string,
+  file: ".agents/lessons.md" | "AGENTS.md",
+) {
+  const path = yield* Path.Path;
+  if (path.sep !== "/" || !root.startsWith("/")) return yield* resolveInsideWorkspace(root, file);
+  const realRoot = yield* canonicalizeFilesystemPath(root, true);
+  const target = yield* canonicalizeFilesystemPath(path.join(realRoot, file), true);
+  const relative = path.relative(realRoot, target);
+  if (relative === ".." || relative.startsWith("../") || path.isAbsolute(relative)) {
+    return yield* invalidRequest(`Path '${file}' escapes the workspace.`);
+  }
+  return { root: realRoot, target, relative };
 });
 
 /** Every path a tool touches must resolve inside the real workspace root. */

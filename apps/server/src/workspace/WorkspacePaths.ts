@@ -16,7 +16,9 @@ export class WorkspaceRootNotExistsError extends Schema.TaggedError<WorkspaceRoo
   },
 ) {
   override get message(): string {
-    return `Workspace root does not exist: ${this.normalizedWorkspaceRoot}`;
+    return this.normalizedWorkspaceRoot === ""
+      ? "Workspace root must not be blank."
+      : `Workspace root does not exist: ${this.normalizedWorkspaceRoot}`;
   }
 }
 
@@ -133,9 +135,17 @@ const make = Effect.gen(function* () {
   const normalizeWorkspaceRoot: WorkspacePaths["Service"]["normalizeWorkspaceRoot"] = Effect.fn(
     "WorkspacePaths.normalizeWorkspaceRoot",
   )(function* (workspaceRoot, options) {
-    const normalizedWorkspaceRoot = path.resolve(
-      expandHomePath(workspaceRoot.trim(), yield* HostProcess.HomeDirectory),
-    );
+    const trimmed = workspaceRoot.trim();
+    if (trimmed.length === 0) {
+      return yield* new WorkspaceRootNotExistsError({
+        workspaceRoot,
+        normalizedWorkspaceRoot: trimmed,
+      });
+    }
+    const normalizedWorkspaceRoot =
+      path.sep === "/" && workspaceRoot.startsWith("/")
+        ? path.resolve(workspaceRoot)
+        : path.resolve(expandHomePath(trimmed, yield* HostProcess.HomeDirectory));
     let workspaceStat = yield* statWorkspaceRoot(
       workspaceRoot,
       normalizedWorkspaceRoot,

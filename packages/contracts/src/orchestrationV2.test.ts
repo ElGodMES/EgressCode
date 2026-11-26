@@ -23,7 +23,9 @@ import {
   OrchestrationV2ReleaseReservationInput,
   OrchestrationV2ReleaseReservationOutput,
   OrchestrationV2RpcSchemas,
+  OrchestrationV2RunJson,
   OrchestrationV2Subagent,
+  OrchestrationV2ThreadLaunchWorkspaceStrategy,
   OrchestrationV2ThreadShellJson,
   OrchestrationV2SubagentJson,
   OrchestrationV2ThreadHistoryPage,
@@ -36,6 +38,52 @@ import {
 } from "./orchestrationV2.ts";
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
+
+it("round-trips recorded destinations and historical runs", () => {
+  const decode = Schema.decodeUnknownSync(OrchestrationV2RunJson);
+  const encode = Schema.encodeSync(OrchestrationV2RunJson);
+  const run = {
+    id: "run",
+    threadId: "thread",
+    ordinal: 1,
+    providerInstanceId: "codex",
+    modelSelection: { instanceId: "codex", model: "test" },
+    providerThreadId: null,
+    userMessageId: "message",
+    rootNodeId: null,
+    activeAttemptId: null,
+    status: "preparing",
+    requestedAt: "2026-04-20T00:00:00.000Z",
+    startedAt: null,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  for (const value of [
+    run,
+    { ...run, preparedWorktreeRoot: "/checkout " },
+    {
+      ...run,
+      preparedWorktreeRepository: "/repo ",
+      preparedWorktreeRoot: "/checkout ",
+      preparedWorktreeBranch: "feature",
+    },
+  ]) {
+    expect(encode(decode(value))).toEqual(value);
+  }
+});
+
+it("preserves literal POSIX directories in workspace preparation", () => {
+  const decode = Schema.decodeUnknownSync(OrchestrationV2ThreadLaunchWorkspaceStrategy);
+  const encode = Schema.encodeSync(OrchestrationV2ThreadLaunchWorkspaceStrategy);
+  for (const strategy of [
+    { type: "root", root: "/repo " },
+    { type: "worktree", root: "/repo/ ", baseRef: "main" },
+    { type: "existing_worktree", worktreePath: "/checkout " },
+  ]) {
+    expect(encode(decode(strategy))).toEqual(strategy);
+  }
+});
 
 it("round-trips legacy and typed scratchpad items through the wire schema", () => {
   const decode = Schema.decodeSync(OrchestrationV2ThreadScratchpadItem);

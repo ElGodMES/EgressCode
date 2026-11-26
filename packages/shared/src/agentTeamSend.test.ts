@@ -142,6 +142,10 @@ describe("buildAgentTeamLeadPrompt", () => {
     ]) {
       expect(leadPrompt).toContain(behavior);
     }
+    expect(leadPrompt).toMatch(
+      /first cap hit.*concrete progress.*without repeating errors.*self-extend once/,
+    );
+    expect(leadPrompt).toMatch(/later extensions or stalled rounds.*explicit user approval/);
     expect(leadPrompt).toContain(
       "On transient MCP disconnect from `delegate_task`, immediately retry once with the exact same `clientRequestId`.",
     );

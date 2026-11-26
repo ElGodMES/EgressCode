@@ -99,6 +99,17 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as SecretResolver from "@egresscode/secret-provider-core/server/SecretResolver";
+import { ChildProcessSpawner } from "effect/process";
+import { CloudManagedEndpointRuntime } from "../cloud/ManagedEndpointRuntime.ts";
+import { AnalyticsService } from "../telemetry/AnalyticsService.ts";
+import { ServerSecretStore } from "../auth/ServerSecretStore.ts";
+import { DocumentText } from "../provider/DocumentText.ts";
+import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
+import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
+import { ProjectCloneTracker } from "../project/ProjectCloneTracker.ts";
+import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import { TextGeneration } from "../textGeneration/TextGeneration.ts";
 import * as DeviceHost from "../device/DeviceHost.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as PreviewManager from "../preview/Manager.ts";
@@ -388,6 +399,253 @@ const layerTest = Layer.mergeAll(
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
   Layer.provide(layerPlatformTest),
+);
+
+it.effect("production preparation recovery delivers the persisted attempt once", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "production-recovery-" });
+    const repository = path.join(directory, "repository");
+    const root = path.join(directory, "checkout");
+    yield* fs.makeDirectory(repository);
+    yield* fs.makeDirectory(root);
+    const branch = "feature";
+    const starts: Array<Pick<ProviderAdapter.ProviderAdapterV2TurnInput, "runId" | "attemptId">> =
+      [];
+    const instance: ProviderInstance = {
+      ...providerInstance,
+      orchestrationAdapter: {
+        ...orchestrationAdapter,
+        openSession: ({ providerSessionId }) =>
+          Effect.gen(function* () {
+            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+            const now = yield* DateTime.now;
+            const unused = () => Effect.die("Unexpected recovery provider operation");
+            return {
+              driver,
+              instanceId: modelSelection.instanceId,
+              providerSessionId,
+              providerSession: {
+                id: providerSessionId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                status: "ready",
+                cwd: root,
+                model: modelSelection.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+              events: Stream.fromQueue(events),
+              ensureThread: ({ threadId }) =>
+                Effect.succeed({
+                  id: ProviderThreadId.make("recovered-provider-thread"),
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  providerSessionId,
+                  appThreadId: threadId,
+                  ownerNodeId: null,
+                  nativeThreadRef: { driver, nativeId: "recovered", strength: "strong" },
+                  nativeConversationHeadRef: null,
+                  status: "idle",
+                  firstRunOrdinal: null,
+                  lastRunOrdinal: null,
+                  handoffIds: [],
+                  contextUsage: null,
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                }),
+              startTurn: (input) =>
+                Effect.gen(function* () {
+                  starts.push({ runId: input.runId, attemptId: input.attemptId });
+                  yield* Queue.offer(events, {
+                    type: "provider_turn.updated",
+                    driver,
+                    providerTurn: {
+                      id: ProviderTurnId.make("recovered-turn"),
+                      providerThreadId: input.providerThread.id,
+                      nodeId: input.rootNodeId,
+                      runAttemptId: input.attemptId,
+                      nativeTurnRef: null,
+                      ordinal: input.runOrdinal,
+                      status: "running",
+                      startedAt: now,
+                      completedAt: null,
+                    },
+                  });
+                }),
+              resumeThread: unused,
+              steerTurn: unused,
+              interruptTurn: unused,
+              rollbackThread: unused,
+              forkThread: unused,
+              readThreadSnapshot: unused,
+              respondToRuntimeRequest: unused,
+            } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+          }),
+      },
+    };
+    const production = RuntimeLayer.layerProduction.pipe(
+      Layer.provideMerge(ProjectStore.layer),
+      Layer.provide(
+        Layer.mergeAll(
+          WorktreeSetupTracker.layer,
+          ManagedPolicy.layerTest(),
+          Layer.mock(ServerSecretStore)({
+            directory,
+            getOrCreateRandom: () => Effect.succeed(new Uint8Array(32)),
+          }),
+          Layer.mock(SecretResolver.SecretResolver)({}),
+          Layer.mock(CloudManagedEndpointRuntime)({}),
+          Layer.mock(AnalyticsService)({}),
+          Layer.mock(DocumentText)({}),
+          Layer.mock(ProjectCloneTracker)({}),
+          Layer.mock(TextGeneration)({}),
+          Layer.mock(DeviceService.DeviceService)({}),
+          Layer.mock(PreviewManager.PreviewManager)({}),
+          Layer.mock(TerminalManager.TerminalManager)({}),
+          Layer.mock(VcsStatusBroadcaster)({ streamBranchChanges: Stream.empty }),
+          Layer.mock(WorkspacePaths.WorkspacePaths)({}),
+          Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+            getAvailable: () =>
+              Effect.succeed({
+                repositoryIdentity: null,
+                faviconPath: null,
+                repositoryIdentityResolved: false,
+              }),
+          }),
+          Layer.mock(CheckpointStore.CheckpointStore)({
+            isGitRepository: () => Effect.succeed(false),
+          }),
+          Layer.mock(GitWorkflow.GitWorkflowService)({
+            currentBranch: () => Effect.succeed(branch),
+          }),
+          Layer.mock(GitVcsDriver)({
+            listWorktreePaths: () => Effect.succeed([repository, root]),
+            execute: ({ args }) =>
+              Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout:
+                  args.length === 3 &&
+                  args[0] === "symbolic-ref" &&
+                  args[1] === "--quiet" &&
+                  args[2] === "HEAD"
+                    ? `refs/heads/${branch}\n`
+                    : repository +
+                      "/.git\n" +
+                      (args.includes("--show-toplevel") ? root.replaceAll("\\", "/") + "\n" : ""),
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              }),
+          }),
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+            getInstance: () => Effect.succeed(instance),
+            listInstances: Effect.succeed([instance]),
+          }),
+          layerUsageLimitProviderRegistry,
+          McpSessionRegistryTestkit.layer,
+          McpProviderSessions.layer,
+        ),
+      ),
+      Layer.provide(SqlitePersistence.layerMemory),
+      Layer.provide(layerServerConfig),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerPlatformTest),
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = ThreadId.make("production-recovery");
+      const projectId = ProjectId.make("production-recovery-project");
+      yield* seedProject({
+        projectId,
+        title: "Recovery",
+        workspaceRoot: repository,
+        defaultModelSelection: modelSelection,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("create"),
+        projectId,
+        threadId,
+        title: "Recovery",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      yield* orchestrator
+        .dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("message"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId,
+          messageId: MessageId.make("message"),
+          text: "Resume",
+          attachments: [],
+          dispatchMode: {
+            type: "defer_start",
+            workspaceStrategy: { type: "worktree", branch, baseRef: "main" },
+          },
+        })
+        .pipe(Effect.provideService(Orchestrator.WorktreeBindingProject, projectId));
+      const [run] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert.exists(run);
+      yield* orchestrator
+        .dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("record"),
+          threadId,
+          branch,
+          worktreePath: root,
+        })
+        .pipe(
+          Effect.provideService(Orchestrator.PreparedWorktreeContext, {
+            projectId,
+            runId: run.id,
+            repository,
+            root,
+            branch,
+          }),
+        );
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(before.runs[0]?.status, "preparing");
+      assert.equal(before.runs[0]?.preparedWorktreeRoot, root);
+      const afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
+      yield* recovery.recover;
+      yield* orchestrator
+        .streamStoredEventsFrom({ threadId, afterSequence, eventType: "run.updated" })
+        .pipe(
+          Stream.filter(
+            ({ event }) => event.type === "run.updated" && event.payload.status !== "preparing",
+          ),
+          Stream.runHead,
+        );
+      assert.equal((yield* orchestrator.getThreadProjection(threadId)).runs[0]?.status, "starting");
+      yield* worker.drain();
+      yield* orchestrator
+        .streamStoredEventsFrom({ threadId, afterSequence, eventType: "provider-turn.updated" })
+        .pipe(Stream.runHead);
+      const accepted = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(
+        accepted.providerTurns.map((turn) => turn.runAttemptId),
+        [run.activeAttemptId],
+      );
+      yield* recovery.recover;
+      yield* worker.drain();
+      assert.deepEqual(starts, [{ runId: run.id, attemptId: run.activeAttemptId }]);
+    }).pipe(Effect.provide(production));
+  }).pipe(Effect.provide(layerPlatformTest)),
 );
 
 const layerLegacyImportTest = Layer.merge(RuntimeLayer.layer, layerProjectionReplayTest).pipe(

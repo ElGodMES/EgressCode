@@ -1,4 +1,5 @@
 import {
+  isDelegatedAppThread,
   type OrchestrationV2ThreadShell,
   OrchestratorMcpFailure,
   type ThreadId,
@@ -30,7 +31,7 @@ import {
 } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { assertLiveCaller, type Caller, loadCaller } from "../../threadAccess.ts";
+import { assertLiveCaller, type Caller, loadCaller, readCaller } from "../../threadAccess.ts";
 import {
   resolvePathWithinAllowedRoots,
   resolveWorkspaceRootsContext,
@@ -502,9 +503,69 @@ const canonicalizeChecklistRootInput = Effect.fn(
   return matched ?? rawRoot;
 });
 
-const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (
-  input: Tool.Parameters<typeof ScratchpadToolkit.tools.ec_checklist>,
+const applyChecklistMutation = Effect.fn("ScratchpadHandlers.applyChecklistMutation")(function* (
+  scope: TeamScratchpadScope,
+  input: Parameters<typeof mutateTeamChecklist>[1],
 ) {
+  const result = yield* mutateTeamChecklist(scope, input).pipe(
+    Effect.catchTags({
+      ScratchpadValidationError: (error) =>
+        Effect.fail(
+          new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
+        ),
+    }),
+  );
+  return { revision: result.revision, items: result.items };
+});
+
+type ChecklistInput = Tool.Parameters<typeof ScratchpadToolkit.tools.ec_checklist>;
+
+const extendChecklistCap = Effect.fn("ScratchpadHandlers.extendChecklistCap")(function* ({
+  action,
+  checklistItemId,
+  reason,
+  additionalReviewRounds,
+  additionalFixRounds,
+  expectedRevision,
+  ...unrelated
+}: ChecklistInput & { readonly action: "extend_cap" }) {
+  const context = yield* readCaller();
+  const { caller, scope } = context;
+  if (caller === undefined || scope.thread?.subagent === true || isDelegatedAppThread(caller)) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "Only the active top-level lead may extend a checklist cap.",
+    });
+  }
+  yield* assertLiveCaller(context);
+  if (caller.activeRunId === null) {
+    return yield* new OrchestratorMcpFailure({
+      code: "parent_not_active",
+      message: "The calling lead no longer owns an active thread run.",
+    });
+  }
+
+  if (Object.keys(unrelated).length > 0) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "For 'extend_cap', use checklistItemId and omit other checklist mutation fields.",
+    });
+  }
+  return yield* applyChecklistMutation(yield* teamScratchpadScope(caller.id), {
+    action,
+    checklistItemId,
+    reason,
+    reviewIncrement: additionalReviewRounds,
+    fixIncrement: additionalFixRounds,
+    expectedRevision,
+  });
+});
+
+const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input: ChecklistInput) {
+  if (input.action === "extend_cap") {
+    return yield* extendChecklistCap({ ...input, action: input.action });
+  }
+
   const scope = yield* resolveCallerTeamScope();
   if (input.action === "read") {
     const result = yield* readTeamChecklist(scope);
@@ -533,23 +594,12 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (
         )
       : undefined;
 
-  const result = yield* mutateTeamChecklist(scope, {
+  return yield* applyChecklistMutation(scope, {
     ...input,
     ...(canonicalRoot !== undefined ? { root: canonicalRoot } : {}),
     ...(canonicalItems !== undefined ? { items: canonicalItems } : {}),
     action: input.action,
-  }).pipe(
-    Effect.catchTags({
-      ScratchpadValidationError: (error) =>
-        Effect.fail(
-          new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
-        ),
-    }),
-  );
-  return {
-    revision: result.revision,
-    items: result.items,
-  };
+  });
 });
 
 const handlers = {

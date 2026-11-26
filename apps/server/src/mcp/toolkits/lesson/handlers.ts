@@ -1,11 +1,10 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto digest is effectful; a sync SHA-256 hash keeps lessonIdForText a plain function.
-import * as NodeCrypto from "node:crypto";
+import * as ServerConfig from "../../../config.ts";
 
 import { OrchestratorMcpFailure } from "@egresscode/contracts";
 import { hasAgentTeamLeadPreamble } from "@egresscode/shared/agentTeamSend";
 import { isWindowsRenameLock } from "@egresscode/shared/atomicWrite";
 import * as HostProcess from "@egresscode/shared/HostProcess";
-import { isAbsolutePath, normalizeProjectPathForComparison } from "@egresscode/shared/path";
+import { isAbsolutePath } from "@egresscode/shared/path";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -31,7 +30,17 @@ import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertLiveCaller, loadCaller } from "../../threadAccess.ts";
-import { resolveInsideWorkspace, resolveSelectedWorkspaceRoot } from "../workspace/handlers.ts";
+import {
+  exactLessonRootPath,
+  lessonIdForText,
+  mergeProjectLessons,
+  normalizeLessonText,
+  parseLessonsDocument,
+  resolveRegisteredProjectLessonPath,
+  type LessonEntry,
+  type ParsedLesson,
+} from "../../projectLessonStorage.ts";
+import { resolveLessonFile, resolveWorkspaceRootsContext } from "../workspace/handlers.ts";
 import {
   type LessonRole,
   type LessonSeverity,
@@ -43,8 +52,6 @@ import {
   MAX_LESSON_PATHS,
   normalizeLessonPath,
   normalizeLessonRoles,
-  parseLessonMetadata,
-  parseLessonTags,
 } from "./tools.ts";
 
 const LESSONS_RELATIVE = ".agents/lessons.md";
@@ -54,28 +61,11 @@ const MIN_READ_MAX_BYTES = 2;
 const DEFAULT_READ_MAX_BYTES = 8_192;
 const MAX_READ_MAX_BYTES = 16_384;
 const AGENTS_FILE = "AGENTS.md";
-const MAX_DISTILLED_LESSON_SENTENCES = 2;
+const MAX_DISTILLED_LESSON_SENTENCES = 5;
 const LOCKED_RENAME_RETRIES = 20;
 const LOCKED_RENAME_RETRY_DELAY = "100 millis";
 
-export interface LessonEntry extends LessonTags {
-  readonly id: string;
-  readonly date: string;
-  readonly text: string;
-  readonly updatedAt: string;
-  readonly occurrences: number;
-}
-
-interface ParsedLesson {
-  readonly entry: LessonEntry;
-  readonly bulletLineIndex: number;
-  readonly metadataLineIndex: number | null;
-}
-
-interface ParsedLessonsDocument {
-  readonly lines: Array<string>;
-  readonly lessons: Array<ParsedLesson>;
-}
+export { lessonIdForText, normalizeLessonText, parseLessonsDocument, type LessonEntry };
 
 interface RootLockState {
   readonly waiters: ReadonlyArray<Deferred.Deferred<void>>;
@@ -95,15 +85,8 @@ export const LessonMutationQueue = Context.Reference<Effect.Effect<void>>(
   { defaultValue: () => Effect.void },
 );
 
-export const normalizeLessonText = (text: string): string => text.trim().replace(/\s+/g, " ");
-
-export const lessonIdForText = (normalized: string): string =>
-  NodeCrypto.createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 8);
-
 const utcDateFromUtc = (instant: DateTime.Utc): string => DateTime.formatIso(instant).slice(0, 10);
 
-const BULLET_RE = /^- ([0-9a-f]{8}) (.+)$/;
-const HEADING_RE = /^## (\d{4}-\d{2}-\d{2})$/;
 const ANY_HEADING_RE = /^#{1,6}\s+/;
 
 const BENIGN_ARTICLES = new Set(["a", "an", "the"]);
@@ -353,76 +336,6 @@ const formatMetadataLine = ({ updatedAt, occurrences, roles, paths, severity }: 
   return `  <!-- ec_lesson: ${json} -->`;
 };
 
-const splitDocumentLines = (raw: string): Array<string> => {
-  if (raw.length === 0) return [];
-  const normalized = raw.replace(/\r\n/g, "\n");
-  const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
-  return trimmed.split("\n");
-};
-
-const parseMetadataComment = (
-  line: string,
-  defaultUpdatedAt: string,
-): (LessonTags & Pick<LessonEntry, "updatedAt" | "occurrences">) | null => {
-  const record = parseLessonMetadata(line);
-  if (record === undefined) return null;
-  const updatedAt =
-    typeof record.updatedAt === "string" && !Number.isNaN(Date.parse(record.updatedAt))
-      ? record.updatedAt
-      : defaultUpdatedAt;
-  const occurrences =
-    typeof record.occurrences === "number" &&
-    Number.isSafeInteger(record.occurrences) &&
-    record.occurrences >= 1
-      ? record.occurrences
-      : 1;
-  return { updatedAt, occurrences, ...parseLessonTags(record) };
-};
-
-export const parseLessonsDocument = (raw: string): ParsedLessonsDocument => {
-  const lines = splitDocumentLines(raw);
-  const lessons: Array<ParsedLesson> = [];
-  let currentDate: string | null = null;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    const heading = line.match(HEADING_RE);
-    if (heading !== null) {
-      currentDate = heading[1] ?? null;
-      continue;
-    }
-    if (ANY_HEADING_RE.test(line)) {
-      currentDate = null;
-      continue;
-    }
-    if (currentDate === null) continue;
-    const bullet = line.match(BULLET_RE);
-    if (bullet === null) continue;
-
-    const defaultUpdatedAt = `${currentDate}T00:00:00.000Z`;
-    const nextLine = lines[i + 1];
-    const parsedMeta =
-      nextLine !== undefined ? parseMetadataComment(nextLine, defaultUpdatedAt) : null;
-    const metadataLineIndex = parsedMeta !== null ? i + 1 : null;
-    if (metadataLineIndex !== null) {
-      i += 1;
-    }
-
-    lessons.push({
-      entry: {
-        id: bullet[1]!,
-        date: currentDate,
-        text: bullet[2]!,
-        ...(parsedMeta ?? { updatedAt: defaultUpdatedAt, occurrences: 1 }),
-      },
-      bulletLineIndex: metadataLineIndex !== null ? i - 1 : i,
-      metadataLineIndex,
-    });
-  }
-
-  return { lines, lessons };
-};
-
 const applyLessonUpdate = (
   lines: ReadonlyArray<string>,
   target: ParsedLesson,
@@ -441,7 +354,8 @@ const applyLessonUpdate = (
 const applyLessonInsert = (lines: ReadonlyArray<string>, lesson: LessonEntry): string => {
   const next = [...lines];
   const wantedHeading = `## ${lesson.date}`;
-  const entryLines = [`- ${lesson.id} ${lesson.text}`, formatMetadataLine(lesson)];
+  const id = /^[a-f0-9]{8}$/i.test(lesson.id) ? lesson.id : `[${lesson.id}]`;
+  const entryLines = [`- ${id} ${lesson.text}`, formatMetadataLine(lesson)];
 
   let headingIndex = -1;
   for (let i = next.length - 1; i >= 0; i -= 1) {
@@ -516,55 +430,86 @@ const isFilesystemPathLesson = (text: string): boolean => {
   return false;
 };
 
-const canonicalRootKey = Effect.fn("LessonHandlers.canonicalRootKey")(function* (
-  rootAbsolute: string,
+const invalidLessonRoot = () =>
+  new OrchestratorMcpFailure({
+    code: "invalid_request",
+    message: "Select a configured workspace root for lessons.",
+  });
+
+const resolveLessonRoot = Effect.fn("LessonHandlers.resolveLessonRoot")(function* (
+  requested?: string,
 ) {
-  const fileSystem = yield* FileSystem.FileSystem;
-  const realRoot = yield* fileSystem
-    .realPath(rootAbsolute)
-    .pipe(Effect.orElseSucceed(() => rootAbsolute));
-  return normalizeProjectPathForComparison(realRoot);
+  const roots = yield* resolveWorkspaceRootsContext({ requested });
+  const path = yield* Path.Path;
+  const selected = requested ?? roots.defaultLessonRootBinding?.root;
+  if (selected === undefined) return yield* invalidLessonRoot();
+  if (
+    !isAbsolutePath(selected) ||
+    /[\r\n\0]/.test(selected) ||
+    selected.split(path.sep === "/" ? "/" : /[\\/]/).includes("..")
+  ) {
+    return yield* invalidLessonRoot();
+  }
+  const root = roots.configuredRootByExactKey.get(exactLessonRootPath(selected, path.sep));
+  if (root === undefined)
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: `Select a configured workspace root for lessons. Allowed roots: ${roots.allowedRoots.join(", ")}.`,
+    });
+  const { caller } = yield* loadCaller();
+  if (caller === undefined) return yield* invalidLessonRoot();
+  const config = yield* ServerConfig.ServerConfig;
+  const overlay = yield* resolveRegisteredProjectLessonPath(
+    selected,
+    config.stateDir,
+    caller.projectId,
+  ).pipe(
+    Effect.mapError(
+      () =>
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "Could not read project registration.",
+        }),
+    ),
+  );
+  return { root, overlay };
+});
+
+const readLessonsFile = Effect.fn("LessonHandlers.readLessonsFile")(function* (
+  target: string,
+  seed = false,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const raw = yield* fs.readFileString(target).pipe(
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeed(""),
+    ),
+    Effect.mapError(
+      () =>
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "Failed to read lessons.",
+        }),
+    ),
+  );
+  return parseLessonsDocument(raw, seed);
 });
 
 const readLessonsAtRoot = Effect.fn("LessonHandlers.readLessonsAtRoot")(function* (
-  rootAbsolute: string,
+  root: string,
+  overlay: string | undefined,
 ) {
-  const fileSystem = yield* FileSystem.FileSystem;
-  const resolved = yield* resolveInsideWorkspace(rootAbsolute, LESSONS_RELATIVE);
-  const exists = yield* fileSystem.exists(resolved.target).pipe(
-    Effect.mapError(
-      () =>
-        new OrchestratorMcpFailure({
-          code: "orchestration_error",
-          message: `Failed to access ${LESSONS_RELATIVE}.`,
-        }),
-    ),
+  const resolved = yield* resolveLessonFile(root, LESSONS_RELATIVE);
+  const seed = yield* readLessonsFile(resolved.target, true);
+  const stored = overlay === undefined ? parseLessonsDocument("") : yield* readLessonsFile(overlay);
+  const merged = mergeProjectLessons(
+    seed.lessons,
+    stored.lessons,
+    (item) => item.entry.id,
+    (item) => item.entry.text,
   );
-  if (!exists) {
-    return {
-      root: rootAbsolute,
-      raw: "",
-      document: { lines: [], lessons: [] } satisfies ParsedLessonsDocument,
-      lessons: [] as Array<LessonEntry>,
-    };
-  }
-  const raw = yield* fileSystem.readFileString(resolved.target).pipe(
-    Effect.mapError(
-      () =>
-        new OrchestratorMcpFailure({
-          code: "orchestration_error",
-          message: `Failed to read ${LESSONS_RELATIVE}.`,
-        }),
-    ),
-  );
-  const document = parseLessonsDocument(raw);
-  return {
-    root: rootAbsolute,
-    raw,
-    document,
-    lessons: document.lessons.map((item) => item.entry),
-    path: resolved.target,
-  };
+  return { stored, merged, lessons: merged.map((item) => item.entry) };
 });
 
 const renameWithWindowsRetry = Effect.fn("LessonHandlers.renameWithWindowsRetry")(function* (
@@ -595,17 +540,16 @@ const renameWithWindowsRetry = Effect.fn("LessonHandlers.renameWithWindowsRetry"
 });
 
 const writeLessonsDocument = Effect.fn("LessonHandlers.writeLessonsDocument")(function* (
-  rootAbsolute: string,
+  target: string,
   content: string,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const resolved = yield* resolveInsideWorkspace(rootAbsolute, LESSONS_RELATIVE);
   if (content.length === 0) {
-    yield* fileSystem.remove(resolved.target, { force: true }).pipe(Effect.ignore);
+    yield* fileSystem.remove(target, { force: true }).pipe(Effect.ignore);
     return;
   }
-  const dir = path.dirname(resolved.target);
+  const dir = path.dirname(target);
   yield* Effect.scoped(
     Effect.gen(function* () {
       yield* fileSystem.makeDirectory(dir, { recursive: true });
@@ -615,7 +559,7 @@ const writeLessonsDocument = Effect.fn("LessonHandlers.writeLessonsDocument")(fu
         suffix: ".tmp",
       });
       yield* fileSystem.writeFileString(tempPath, `${content}\n`);
-      yield* renameWithWindowsRetry(tempPath, resolved.target);
+      yield* renameWithWindowsRetry(tempPath, target);
     }),
   ).pipe(
     Effect.mapError(
@@ -633,7 +577,7 @@ const agentsContainsLesson = Effect.fn("LessonHandlers.agentsContainsLesson")(fu
   normalized: string,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
-  const resolved = yield* resolveInsideWorkspace(rootAbsolute, AGENTS_FILE);
+  const resolved = yield* resolveLessonFile(rootAbsolute, AGENTS_FILE);
   const exists = yield* fileSystem.exists(resolved.target).pipe(Effect.orElseSucceed(() => false));
   if (!exists) return false;
   const agents = yield* fileSystem
@@ -920,7 +864,7 @@ const handlers = {
   ec_lesson_read: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof LessonToolkit.tools.ec_lesson_read>) =>
       Effect.gen(function* () {
-        const root = yield* resolveSelectedWorkspaceRoot(input.root);
+        const { root, overlay } = yield* resolveLessonRoot(input.root);
         const limit = input.limit ?? DEFAULT_READ_LIMIT;
         if (limit < 1 || limit > 50) {
           return yield* new OrchestratorMcpFailure({
@@ -938,7 +882,7 @@ const handlers = {
         const paths = yield* normalizeInputPaths(input.paths);
         const role: LessonRole | undefined =
           input.includeAll || input.all ? undefined : (input.role ?? (yield* callerLessonRole()));
-        const { lessons } = yield* readLessonsAtRoot(root);
+        const { lessons } = yield* readLessonsAtRoot(root, overlay);
         const page = selectLessonsPage(
           lessons.filter((lesson) => lessonMatchesRole(lesson, role)),
           limit,
@@ -951,7 +895,7 @@ const handlers = {
   ec_lesson_search: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof LessonToolkit.tools.ec_lesson_search>) =>
       Effect.gen(function* () {
-        const root = yield* resolveSelectedWorkspaceRoot(input.root);
+        const { root, overlay } = yield* resolveLessonRoot(input.root);
         const query = input.query.trim();
         if (query.length === 0) {
           return yield* new OrchestratorMcpFailure({
@@ -960,7 +904,7 @@ const handlers = {
           });
         }
         const paths = yield* normalizeInputPaths(input.paths);
-        const { lessons } = yield* readLessonsAtRoot(root);
+        const { lessons } = yield* readLessonsAtRoot(root, overlay);
         const needle = query.toLowerCase();
         const hits: Array<LessonEntry> = [];
         for (const lesson of lessons) {
@@ -984,7 +928,7 @@ const handlers = {
   ec_lesson_add: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof LessonToolkit.tools.ec_lesson_add>) =>
       Effect.gen(function* () {
-        const root = yield* resolveSelectedWorkspaceRoot(input.root);
+        const { root, overlay } = yield* resolveLessonRoot(input.root);
         const trimmed = input.text.trim();
         if (trimmed.length === 0 || trimmed.length > 500) {
           return yield* new OrchestratorMcpFailure({
@@ -1008,18 +952,27 @@ const handlers = {
         const paths = yield* normalizeInputPaths(input.paths);
         const roles = normalizeLessonRoles(input.roles ?? []);
 
-        const rootKey = yield* canonicalRootKey(root);
+        if (overlay === undefined) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message:
+              "Lesson writes require the calling project's exact, uniquely registered workspace root.",
+          });
+        }
         return yield* withRootMutationLock(
-          rootKey,
+          overlay,
           Effect.gen(function* () {
             yield* requireActiveCaller;
+            const current = yield* resolveLessonRoot(input.root);
+            if (current.overlay !== overlay || current.root !== root)
+              return yield* invalidLessonRoot();
             const checklistLink = yield* resolveLessonChecklistLink(input.checklistItemId);
             if (checklistLink !== undefined) {
               const sentenceCount = countLessonSentences(normalized);
               if (sentenceCount < 1 || sentenceCount > MAX_DISTILLED_LESSON_SENTENCES) {
                 return yield* new OrchestratorMcpFailure({
                   code: "invalid_request",
-                  message: `Checklist-linked lessons must be concise 1-2 sentence rules (got ${sentenceCount} sentences).`,
+                  message: `Checklist-linked lessons must be concise 1-5 sentence rules (got ${sentenceCount} sentences).`,
                 });
               }
             }
@@ -1031,12 +984,12 @@ const handlers = {
               });
             }
 
-            const snapshot = yield* readLessonsAtRoot(root);
+            const snapshot = yield* readLessonsAtRoot(root, overlay);
             yield* yield* LessonMutationGate;
 
             const now = yield* DateTime.now;
             const updatedAt = DateTime.formatIso(now);
-            const existing = findDuplicateLesson(snapshot.document.lessons, normalized);
+            const existing = findDuplicateLesson(snapshot.merged, normalized);
 
             if (existing !== null) {
               const mergedPaths = yield* normalizeInputPaths([
@@ -1057,8 +1010,10 @@ const handlers = {
                 ...(mergedPaths.length > 0 ? { paths: mergedPaths } : {}),
                 ...(severity !== undefined ? { severity } : {}),
               };
-              const nextContent = applyLessonUpdate(snapshot.document.lines, existing, updated);
-              yield* writeLessonsDocument(root, nextContent);
+              const nextContent = snapshot.stored.lessons.includes(existing)
+                ? applyLessonUpdate(snapshot.stored.lines, existing, updated)
+                : applyLessonInsert(snapshot.stored.lines, updated);
+              yield* writeLessonsDocument(overlay, nextContent);
               const linkedChecklistItemId =
                 checklistLink !== undefined
                   ? yield* linkLessonToChecklistItem(checklistLink, updated.id)
@@ -1073,7 +1028,7 @@ const handlers = {
               };
             }
 
-            const id = allocateLessonId(normalized, snapshot.document.lessons);
+            const id = allocateLessonId(normalized, snapshot.merged);
             const lesson: LessonEntry = {
               id,
               date: utcDateFromUtc(now),
@@ -1084,8 +1039,8 @@ const handlers = {
               ...(paths.length > 0 ? { paths } : {}),
               ...(input.severity !== undefined ? { severity: input.severity } : {}),
             };
-            const nextContent = applyLessonInsert(snapshot.document.lines, lesson);
-            yield* writeLessonsDocument(root, nextContent);
+            const nextContent = applyLessonInsert(snapshot.stored.lines, lesson);
+            yield* writeLessonsDocument(overlay, nextContent);
             const linkedChecklistItemId =
               checklistLink !== undefined
                 ? yield* linkLessonToChecklistItem(checklistLink, lesson.id)

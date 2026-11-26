@@ -32,7 +32,14 @@ export const PLANNER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "task_status",
 ]);
 
+export const PREVIEW_INSPECTION_TOOLS: ReadonlySet<string> = new Set([
+  "preview_status",
+  "preview_snapshot",
+  "preview_wait_for",
+]);
+
 export const REVIEWER_CORE_TOOLS: ReadonlySet<string> = new Set([
+  ...PREVIEW_INSPECTION_TOOLS,
   "ec_ws_search",
   "ec_ws_symbols",
   "ec_ws_read",
@@ -49,6 +56,7 @@ export const REVIEWER_CORE_TOOLS: ReadonlySet<string> = new Set([
 /** Tools hidden from Independent Reviewer tools/list (both eager and deferred). */
 const REVIEWER_HIDDEN_TOOLS: ReadonlySet<string> = new Set(["ec_scratchpad", "ec_thread_search"]);
 
+// Preview schemas stay discoverable without exceeding Coder's initial list budget.
 export const CODER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_ws_map",
   "ec_ws_search",

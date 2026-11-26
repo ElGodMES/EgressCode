@@ -208,7 +208,9 @@ import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
   makeSubagentChildThread,
+  subagentReportToolTypes,
   subagentResultForRun,
+  subagentResultTurnItemTypes,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
   monitorUpdateRunIds,
@@ -238,6 +240,40 @@ import { resolveSubagentUsageLimitFallback } from "./subagentUsageLimitFallback.
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
+);
+
+export const DraftLaunchMessageContext = Context.Reference<
+  | {
+      readonly projectId: ProjectId;
+      readonly message: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
+    }
+  | undefined
+>("ec/orchestration-v2/DraftLaunchMessageContext", { defaultValue: () => undefined });
+
+interface PreparedWorktreeProof {
+  readonly projectId: ProjectId;
+  readonly runId: RunId;
+  readonly root: string;
+  readonly repository: string;
+  readonly branch: string;
+}
+
+export const PreparedWorktreeContext = Context.Reference<
+  (PreparedWorktreeProof & { readonly invalidateOnly?: true }) | undefined
+>("ec/orchestration-v2/PreparedWorktreeContext", { defaultValue: () => undefined });
+
+export const VerifiedReleaseCheckout = Context.Reference<
+  (PreparedWorktreeProof & { readonly verify: () => Effect.Effect<void, Error> }) | undefined
+>("ec/orchestration-v2/VerifiedReleaseCheckout", { defaultValue: () => undefined });
+
+export const WorktreeBindingProject = Context.Reference<ProjectId | undefined>(
+  "ec/orchestration-v2/WorktreeBindingProject",
+  { defaultValue: () => undefined },
+);
+
+export const LessonRootBindingContext = Context.Reference<OrchestrationV2Run["lessonRootBinding"]>(
+  "ec/orchestration-v2/LessonRootBindingContext",
+  { defaultValue: () => undefined },
 );
 
 export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDispatchError>()(
@@ -5600,6 +5636,64 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: updatedThread,
     });
+    const prepared =
+      command.type === "thread.metadata.update" ? yield* PreparedWorktreeContext : undefined;
+    if (command.type === "thread.metadata.update" && prepared !== undefined) {
+      const { runs } = yield* projectionStore
+        .getThreadRecords(thread.id, ["runs"], { runIds: [prepared.runId] })
+        .pipe(mapDispatchError(command));
+      const run = runs.find((candidate) => candidate.id === prepared.runId);
+      const clearing =
+        (prepared.invalidateOnly === true && command.worktreePath === undefined) ||
+        (command.worktreePath === null && command.expectedWorktreePath === prepared.root);
+      const renaming = command.expectedBranch !== undefined && !clearing;
+      if (
+        prepared.projectId !== thread.projectId ||
+        run?.threadId !== thread.id ||
+        run.worktreeBindingProjectId !== thread.projectId ||
+        run.workspacePreparation?.type !== "worktree" ||
+        ((clearing || renaming) && run.preparedWorktreeRepository !== prepared.repository) ||
+        (clearing
+          ? run.preparedWorktreeRoot !== prepared.root ||
+            run.preparedWorktreeBranch !== prepared.branch ||
+            run.lessonRootBinding !== undefined
+          : command.worktreePath !== prepared.root ||
+            command.branch !== prepared.branch ||
+            (renaming
+              ? run.preparedWorktreeRoot !== prepared.root ||
+                run.preparedWorktreeBranch !== command.expectedBranch
+              : run.status !== "preparing" || run.preparedWorktreeRoot !== undefined))
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Prepared checkout does not match the accepted run.",
+        });
+      }
+      const {
+        preparedWorktreeRoot: _root,
+        preparedWorktreeRepository: _repository,
+        preparedWorktreeBranch: _branch,
+        ...rest
+      } = run;
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "run.updated",
+        threadId: thread.id,
+        runId: run.id,
+        occurredAt: now,
+        payload: clearing
+          ? rest
+          : {
+              ...rest,
+              preparedWorktreeRepository: prepared.repository,
+              preparedWorktreeRoot: prepared.root,
+              preparedWorktreeBranch: prepared.branch,
+            },
+      });
+    }
     // Archiving ends the guest share, so its waiting files go too.
     yield* releaseGuestAttachments(command, thread.guestShare, updatedThread.guestShare, effects);
 
@@ -8596,11 +8690,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ),
                 mapDispatchError(command),
               );
+      const lessonRootBinding = yield* LessonRootBindingContext;
+      const worktreeBindingProjectId = yield* WorktreeBindingProject;
       const run: OrchestrationV2Run = {
         id: runId,
         threadId: command.threadId,
         ordinal,
         providerInstanceId: modelSelection.instanceId,
+        ...(dispatchMode.type === "defer_start" &&
+        dispatchMode.workspaceStrategy?.type === "worktree" &&
+        worktreeBindingProjectId === projection.thread.projectId
+          ? { worktreeBindingProjectId }
+          : {}),
+        ...(dispatchMode.type === "defer_start" &&
+        lessonRootBinding?.projectId === projection.thread.projectId
+          ? { lessonRootBinding }
+          : {}),
         modelSelection,
         providerThreadId,
         userMessageId: command.messageId,
@@ -12971,6 +13076,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const resolvedRuntimePolicy = yield* runtimePolicy
         .resolve({ thread: projection.thread, modelSelection: state.run.modelSelection })
         .pipe(mapDispatchError(command));
+      const destination = state.run.preparedWorktreeRoot;
+      const verified = yield* VerifiedReleaseCheckout;
+      if (
+        (destination !== undefined || state.run.worktreeBindingProjectId !== undefined) &&
+        (verified === undefined ||
+          verified.runId !== state.run.id ||
+          verified.projectId !== projection.thread.projectId ||
+          verified.root !== destination ||
+          verified.repository !== state.run.preparedWorktreeRepository ||
+          verified.branch !== state.run.preparedWorktreeBranch ||
+          state.run.worktreeBindingProjectId !== projection.thread.projectId ||
+          state.run.workspacePreparation?.type !== "worktree" ||
+          state.run.preparedWorktreeRepository === undefined ||
+          destination === undefined ||
+          destination !== projection.thread.worktreePath ||
+          state.run.preparedWorktreeBranch === undefined ||
+          state.run.preparedWorktreeBranch !== projection.thread.branch)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Recorded checkout no longer matches the thread.",
+        });
+      }
       const checkpointScope = yield* checkpointService
         .prepareRootRunScope({
           threadId: command.threadId,
@@ -13024,7 +13153,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: state.rootNode.id,
         providerInstanceId: state.run.providerInstanceId,
         occurredAt: now,
-        payload: { ...state.run, status: "starting" },
+        payload: {
+          ...state.run,
+          ...(state.run.lessonRootBinding === undefined && destination !== undefined
+            ? { lessonRootBinding: { projectId: projection.thread.projectId, root: destination } }
+            : {}),
+          status: "starting",
+        },
       });
       yield* Ref.update(effects, (existing) => [
         ...existing,
@@ -16143,7 +16278,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           messageRoles: ["assistant"],
           messageRunIds: resultRunIds,
           turnItemRunIds: resultRunIds,
-          turnItemTypes: ["assistant_message", "error", "system_notice"],
+          turnItemTypes: subagentResultTurnItemTypes,
+          turnItemOrdinalTypes: subagentReportToolTypes,
           providerTurnAttemptIds: [childRun, ...reportRuns].flatMap(
             (run) => run.activeAttemptId ?? [],
           ),
@@ -16164,6 +16300,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runs: reportRuns,
         messages: childResult.messages,
         turnItems: childResult.turnItems,
+        lastTurnItemOrdinals: childResult.lastTurnItemOrdinals,
         providerTurns: [...childResult.providerTurns, ...steeredTurns],
         attempts: childResult.attempts,
       };
@@ -16841,7 +16978,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchThreadMutation(command, events, effects);
         break;
       case "thread.metadata.update": {
-        const continuation = metadataUpdateContinuation(command);
+        const draft = yield* DraftLaunchMessageContext;
+        if (draft !== undefined) {
+          const thread = yield* projectionStore
+            .getThread(command.threadId)
+            .pipe(mapDispatchError(command));
+          if (
+            command.expectedEmpty !== true ||
+            draft.projectId !== thread.projectId ||
+            draft.message.threadId !== command.threadId ||
+            draft.message.commandId !== command.commandId ||
+            draft.message.dispatchMode.type !== "defer_start"
+          ) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "Draft launch identity changed.",
+            });
+          }
+        }
+        const continuation =
+          draft === undefined
+            ? metadataUpdateContinuation(command)
+            : withoutGuestAttribution(draft.message);
         if (continuation !== undefined) yield* refuseNativeSubagentMessage(command);
         yield* dispatchThreadMutation(command, events, effects);
         if (continuation !== undefined) {
@@ -17347,6 +17506,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
+    if (command.type === "prepared-run.release") {
+      const checkout = yield* VerifiedReleaseCheckout;
+      if (checkout) yield* checkout.verify().pipe(mapDispatchError(command));
+    }
     const committed = yield* eventSink
       .commitCommand({
         commandId: command.commandId,
@@ -17500,7 +17663,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Taken before the lineage read, so a message whose read yields keeps its
     // place ahead of later messages to the same thread.
     const message =
-      command.type === "thread.metadata.update" ? metadataUpdateContinuation(command) : command;
+      command.type === "thread.metadata.update"
+        ? ((yield* DraftLaunchMessageContext)?.message ?? metadataUpdateContinuation(command))
+        : command;
     if (message?.type === "message.dispatch")
       return yield* messageIntake.withLock(
         message.threadId,

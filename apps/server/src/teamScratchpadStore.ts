@@ -8,7 +8,8 @@ import {
   ExecutionModeTransition,
   ExecutionTelemetrySnapshot,
   LessonDistillationStatus,
-  type NodeId,
+  NodeId,
+  OrchestrationV2ChecklistCapExtension,
   OrchestrationV2FileReservation,
   type OrchestrationV2FileReservationMode,
   type OrchestrationV2GetThreadScratchpadInput,
@@ -213,6 +214,7 @@ export const resolveTeamThreadIdFromLookup = Effect.fn(
     E,
     R
   >,
+  options?: { readonly strict?: boolean },
 ) {
   const initialShell = yield* lookup(threadId);
   if (initialShell === null || initialShell.deletedAt !== null) return null;
@@ -224,7 +226,10 @@ export const resolveTeamThreadIdFromLookup = Effect.fn(
         ? shell.lineage.parentThreadId
         : (shell.delegatedFrom?.threadId ?? null);
     if (parentId === null) break;
-    const parent = yield* lookup(parentId).pipe(Effect.orElseSucceed(() => null));
+    const parentLookup = lookup(parentId);
+    const parent = yield* options?.strict
+      ? parentLookup
+      : parentLookup.pipe(Effect.orElseSucceed(() => null));
     if (parent === null || parent.deletedAt !== null) break;
     shell = parent;
     teamThreadId = parent.id;
@@ -240,10 +245,13 @@ export const resolveTeamThreadIdFromLookup = Effect.fn(
  */
 export const resolveTeamThreadId = Effect.fn("TeamScratchpadStore.resolveTeamThreadId")(function* (
   threadId: ThreadId,
+  options?: { readonly strict?: boolean },
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  return yield* resolveTeamThreadIdFromLookup(threadId, (id) =>
-    threads.getThreadShell(id).pipe(Effect.mapError(unavailable)),
+  return yield* resolveTeamThreadIdFromLookup(
+    threadId,
+    (id) => threads.getThreadShell(id).pipe(Effect.mapError(unavailable)),
+    options,
   );
 });
 
@@ -545,6 +553,7 @@ export interface TeamScratchpadChecklistItem extends Omit<ChecklistItem, "owner"
   readonly blockedReason?: string;
   readonly failureReason?: string;
   readonly verificationEvidence?: ReadonlyArray<VerificationEvidence>;
+  readonly capExtensions?: ReadonlyArray<OrchestrationV2ChecklistCapExtension>;
   readonly verificationRetryCount?: number;
   readonly consecutiveSameRootErrorCount?: number;
   readonly lastRootErrorSignature?: string;
@@ -580,6 +589,7 @@ interface ChecklistItemSidecarMeta {
   readonly failureReason?: string | undefined;
   readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
   readonly reassignmentHistory?: ReadonlyArray<ChecklistReassignmentRecord> | undefined;
+  readonly capExtensions?: ReadonlyArray<OrchestrationV2ChecklistCapExtension>;
   readonly verificationRetryCount?: number | undefined;
   readonly consecutiveSameRootErrorCount?: number | undefined;
   readonly lastRootErrorSignature?: string | undefined;
@@ -592,7 +602,12 @@ interface ChecklistItemSidecarMeta {
 
 const MAX_ROOT_ERROR_SIGNATURE_LENGTH = 256;
 const CIRCUIT_BREAKER_ERROR_STREAK_THRESHOLD = 3;
+const MAX_ITEM_CAP_EXTENSIONS = 8;
 const ANSI_ESCAPE_REGEX = /\u001b\[[0-9;]*[A-Za-z]/gu;
+
+export function reachedChecklistCapExtensionLimit(grantCount: number): number | undefined {
+  return grantCount >= MAX_ITEM_CAP_EXTENSIONS ? MAX_ITEM_CAP_EXTENSIONS : undefined;
+}
 
 export function normalizeRootErrorSignature(raw: string): string {
   return raw
@@ -680,22 +695,35 @@ const checklistRevision = (content: string, metaRaw: string): string =>
     ? scratchpadRevision(content)
     : scratchpadContentHash(`${content}\0${metaRaw}`);
 
-function decodeChecklistMetaJson(raw: string): ReadonlyMap<string, ChecklistItemSidecarMeta> {
-  if (raw.trim().length === 0) return new Map();
+const decodeCapExtension = Schema.decodeUnknownOption(OrchestrationV2ChecklistCapExtension);
+
+function decodeChecklistMetaJson(
+  raw: string,
+  strict = false,
+): ReadonlyMap<string, ChecklistItemSidecarMeta> {
+  if (raw.length === 0 || (!strict && raw.trim().length === 0)) return new Map();
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch {
+  } catch (cause) {
+    if (strict) throw cause;
     return new Map();
   }
-  if (typeof parsed !== "object" || parsed === null) return new Map();
-  const rawItems = (parsed as { readonly items?: unknown }).items;
+  const rawItems =
+    typeof parsed === "object" && parsed !== null
+      ? (parsed as { readonly items?: unknown }).items
+      : undefined;
   if (typeof rawItems !== "object" || rawItems === null || Array.isArray(rawItems)) {
+    if (strict) throw new Error("Invalid checklist metadata envelope.");
     return new Map();
   }
   const map = new Map<string, ChecklistItemSidecarMeta>();
   for (const [id, value] of Object.entries(rawItems as Record<string, unknown>)) {
-    if (!isValidChecklistItemId(id) || typeof value !== "object" || value === null) continue;
+    if (!isValidChecklistItemId(id) || typeof value !== "object" || value === null) {
+      if (strict) throw new Error("Invalid checklist metadata item.");
+      continue;
+    }
+    if (strict && Array.isArray(value)) throw new Error("Invalid checklist metadata item.");
     const record = value as Record<string, unknown>;
     const status =
       record.status === "blocked" || record.status === "failed" ? record.status : undefined;
@@ -790,8 +818,27 @@ function decodeChecklistMetaJson(raw: string): ReadonlyMap<string, ChecklistItem
       typeof record.distilledLessonId === "string" && record.distilledLessonId.trim().length > 0
         ? record.distilledLessonId.trim().slice(0, 64)
         : undefined;
+    const capExtensions: Array<OrchestrationV2ChecklistCapExtension> = [];
+    if (Array.isArray(record.capExtensions)) {
+      for (const candidate of record.capExtensions) {
+        const decoded = decodeCapExtension(candidate);
+        if (Option.isSome(decoded)) capExtensions.push(decoded.value);
+      }
+    }
+    // Admission must not silently discard the fields that decide whether work can start.
+    if (
+      strict &&
+      ((record.capExtensions !== undefined &&
+        (!Array.isArray(record.capExtensions) ||
+          record.capExtensions.length !== capExtensions.length)) ||
+        (record.status !== undefined && status === undefined) ||
+        (record.circuitBreakerTripped !== undefined && circuitBreakerTripped === undefined))
+    ) {
+      throw new Error(`Invalid delegation metadata for checklist item ${id}.`);
+    }
     const entry: ChecklistItemSidecarMeta = {
       ...(status !== undefined ? { status } : {}),
+      ...(capExtensions.length > 0 ? { capExtensions } : {}),
       ...(parentId !== undefined ? { parentId } : {}),
       ...(discoveredFromId !== undefined ? { discoveredFromId } : {}),
       ...(blockedReason !== undefined ? { blockedReason } : {}),
@@ -820,6 +867,7 @@ function encodeChecklistMetaJson(meta: ReadonlyMap<string, ChecklistItemSidecarM
   for (const [id, entry] of meta) {
     const cleaned: ChecklistItemSidecarMeta = {
       ...(entry.status !== undefined ? { status: entry.status } : {}),
+      ...(entry.capExtensions !== undefined ? { capExtensions: entry.capExtensions } : {}),
       ...(entry.parentId !== undefined ? { parentId: entry.parentId } : {}),
       ...(entry.discoveredFromId !== undefined ? { discoveredFromId: entry.discoveredFromId } : {}),
       ...(entry.blockedReason !== undefined ? { blockedReason: entry.blockedReason } : {}),
@@ -888,6 +936,7 @@ const mergeChecklistWithSidecar = (
       ...(meta?.verificationEvidence !== undefined && meta.verificationEvidence.length > 0
         ? { verificationEvidence: meta.verificationEvidence }
         : {}),
+      ...(meta?.capExtensions !== undefined ? { capExtensions: meta.capExtensions } : {}),
       ...(meta?.verificationRetryCount !== undefined
         ? { verificationRetryCount: meta.verificationRetryCount }
         : {}),
@@ -1022,36 +1071,31 @@ const checkScratchpadRevision = (input: {
 
 const readChecklistSidecar = Effect.fn("TeamScratchpadStore.readChecklistSidecar")(function* (
   scope: TeamScratchpadScope,
+  options?: { readonly strict?: boolean },
 ) {
   const path = yield* Path.Path;
   const metaPath = checklistMetaPath(scope, path);
   yield* assertConfinedTeamFile(scope.dir, metaPath);
-  const metaFile = yield* readScratchpadFile(metaPath).pipe(
-    Effect.orElseSucceed(
-      () =>
-        ({
-          exists: false,
-          raw: "",
-          byteLength: 0,
-          revision: "0",
-        }) satisfies AuthoritativeScratchpadFile,
-    ),
-  );
-  return {
-    metaPath,
-    raw: metaFile.raw,
-    meta: decodeChecklistMetaJson(metaFile.raw),
-  };
+  const read = readScratchpadFile(metaPath).pipe(Effect.map((file) => file.raw));
+  const raw = yield* options?.strict
+    ? read.pipe(Effect.mapError((cause) => toStoreFailure("read", metaPath, cause)))
+    : read.pipe(Effect.orElseSucceed(() => ""));
+  const meta = yield* Effect.try({
+    try: () => decodeChecklistMetaJson(raw, options?.strict),
+    catch: (cause) => toStoreFailure("decode", metaPath, cause),
+  });
+  return { metaPath, raw, meta };
 });
 
 export const readTeamChecklist = Effect.fn("TeamScratchpadStore.readTeamChecklist")(function* (
   scope: TeamScratchpadScope,
+  options?: { readonly strict?: boolean },
 ) {
   yield* assertConfinedTeamFile(scope.dir, scope.checklistPath);
   const current = yield* readScratchpadFile(scope.checklistPath).pipe(
     Effect.mapError((cause) => toStoreFailure("read", scope.checklistPath, cause)),
   );
-  const sidecar = yield* readChecklistSidecar(scope);
+  const sidecar = yield* readChecklistSidecar(scope, options);
   const parsed = parseScratchpad(current.raw);
   const merged = mergeChecklistWithSidecar(parsed.checklist, sidecar.meta);
   return buildChecklistResult(scope.checklistPath, current.raw, merged, sidecar.raw);
@@ -1074,6 +1118,7 @@ interface TeamChecklistMutationInput extends ChecklistItemMetadata {
     | "update_item"
     | "remove_item"
     | "reassign_item"
+    | "extend_cap"
     | "set"
     | "add"
     | "update"
@@ -1094,6 +1139,9 @@ interface TeamChecklistMutationInput extends ChecklistItemMetadata {
   readonly requireVerificationEvidence?: boolean | undefined;
   readonly enforceEvidenceGate?: boolean | undefined;
   readonly reason?: string | undefined;
+  readonly checklistItemId?: string | undefined;
+  readonly reviewIncrement?: number | undefined;
+  readonly fixIncrement?: number | undefined;
   readonly onlyCompleted?: boolean | undefined;
   readonly expectedRevision?: string | undefined;
 }
@@ -1356,6 +1404,7 @@ function buildSidecarMetaFromPatch(
     ...(previous?.reassignmentHistory !== undefined && previous.reassignmentHistory.length > 0
       ? { reassignmentHistory: previous.reassignmentHistory }
       : {}),
+    ...(previous?.capExtensions !== undefined ? { capExtensions: previous.capExtensions } : {}),
     ...(previous?.verificationRetryCount !== undefined
       ? { verificationRetryCount: previous.verificationRetryCount }
       : {}),
@@ -1634,7 +1683,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
   return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
     Effect.gen(function* () {
       const existing = parseScratchpad(current.raw);
-      const sidecar = yield* readChecklistSidecar(scope);
+      const sidecar = yield* readChecklistSidecar(scope, { strict: true });
       const previousMerged = mergeChecklistWithSidecar(existing.checklist, sidecar.meta);
       const currentRevision = checklistRevision(current.raw, sidecar.raw);
 
@@ -1665,6 +1714,53 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
 
       let nextChecklist: ReadonlyArray<ChecklistItem> = existing.checklist;
       const nextSidecar = new Map<string, ChecklistItemSidecarMeta>(sidecar.meta);
+      if (input.action === "extend_cap") {
+        const targetId = input.checklistItemId?.trim();
+        if (targetId === undefined || !previousMerged.some((item) => item.id === targetId)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Pass an existing checklistItemId for 'extend_cap'.",
+          });
+        }
+        const meta = nextSidecar.get(targetId);
+        const capExtensionLimit = reachedChecklistCapExtensionLimit(
+          meta?.capExtensions?.length ?? 0,
+        );
+        if (capExtensionLimit !== undefined) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Checklist item '${targetId}' has reached the maximum of ${capExtensionLimit} cap extensions. Split or revise the checklist item instead of extending its cap further.`,
+          });
+        }
+        const grant = decodeCapExtension({
+          recordedAt: DateTime.formatIso(yield* DateTime.now),
+          reason: input.reason?.trim(),
+          reviewIncrement: input.reviewIncrement === undefined ? 8 : input.reviewIncrement,
+          fixIncrement: input.fixIncrement === undefined ? 6 : input.fixIncrement,
+        });
+        if (Option.isNone(grant)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message:
+              "'extend_cap' requires a non-blank reason and integer increments (reviews 0–8, fixes 0–6, at least one positive).",
+          });
+        }
+        nextSidecar.set(targetId, {
+          ...meta,
+          capExtensions: [...(meta?.capExtensions ?? []), grant.value],
+        });
+        const nextMetaRaw = encodeChecklistMetaJson(nextSidecar);
+        yield* publishTeamFile(scope.dir, sidecar.metaPath, nextMetaRaw);
+        return {
+          result: buildChecklistResult(
+            scope.checklistPath,
+            current.raw,
+            mergeChecklistWithSidecar(existing.checklist, nextSidecar),
+            nextMetaRaw,
+          ),
+        };
+      }
+
       const explicitEvidenceItemIds = new Set<string>();
       const mdStatus =
         input.status !== undefined ? toMarkdownChecklistStatus(input.status) : undefined;
@@ -1801,6 +1897,9 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           ...(prevMeta?.distilledLessonId !== undefined
             ? { distilledLessonId: prevMeta.distilledLessonId }
             : {}),
+          ...(prevMeta?.capExtensions !== undefined
+            ? { capExtensions: prevMeta.capExtensions }
+            : {}),
           reassignmentHistory: [...(prevMeta?.reassignmentHistory ?? []), record].slice(-20),
         });
       } else if (input.action === "remove_item") {
@@ -1829,6 +1928,34 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           if (meta.verificationEvidence !== undefined && meta.verificationEvidence.length > 0) {
             explicitEvidenceItemIds.add(id);
           }
+        }
+        for (const { id } of built.items) {
+          const previous = sidecar.meta.get(id);
+          if (previous === undefined) continue;
+          const submitted = nextSidecar.get(id);
+          nextSidecar.set(id, {
+            ...submitted,
+            ...(previous.capExtensions !== undefined
+              ? { capExtensions: previous.capExtensions }
+              : {}),
+            reassignmentHistory: previous.reassignmentHistory,
+            verificationRetryCount: previous.verificationRetryCount,
+            consecutiveSameRootErrorCount: previous.consecutiveSameRootErrorCount,
+            lastRootErrorSignature: previous.lastRootErrorSignature,
+            circuitBreakerTripped: previous.circuitBreakerTripped,
+            circuitBreakerSummary: previous.circuitBreakerSummary,
+            verificationEvidence: mergeVerificationEvidence(
+              previous.verificationEvidence,
+              submitted?.verificationEvidence,
+            ),
+            lessonDistillationStatus:
+              submitted?.lessonDistillationStatus ?? previous.lessonDistillationStatus,
+            lessonDistillationWaiverReason:
+              submitted?.lessonDistillationStatus === undefined
+                ? previous.lessonDistillationWaiverReason
+                : submitted.lessonDistillationWaiverReason,
+            distilledLessonId: submitted?.distilledLessonId ?? previous.distilledLessonId,
+          });
         }
       } else if (input.action === "add") {
         const itemInputs = input.items ?? [];
@@ -1905,29 +2032,35 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
       }
 
       const prevById = new Map(previousMerged.map((item) => [item.id, item]));
-      if (input.action === "update_item" || input.action === "update") {
+      if (input.action === "set" || input.action === "update_item" || input.action === "update") {
         for (const item of nextChecklist) {
           const prev = prevById.get(item.id);
-          if (prev?.circuitBreakerTripped === true && didRevisePlannerSpec(prev, item)) {
-            const currentMeta = nextSidecar.get(item.id);
-            const resetStatus =
-              input.status === undefined &&
-              currentMeta?.status === "blocked" &&
-              currentMeta.blockedReason === undefined
-                ? undefined
-                : currentMeta?.status;
-            const {
-              circuitBreakerSummary: _droppedSummary,
-              status: _droppedStatus,
-              ...restMeta
-            } = currentMeta ?? {};
-            nextSidecar.set(item.id, {
-              ...restMeta,
-              ...(resetStatus !== undefined ? { status: resetStatus } : {}),
-              circuitBreakerTripped: false,
-              consecutiveSameRootErrorCount: 0,
-            });
+          if (prev?.circuitBreakerTripped !== true) continue;
+          const currentMeta = nextSidecar.get(item.id);
+          if (!didRevisePlannerSpec(prev, item)) {
+            if (input.action === "set") {
+              nextSidecar.set(item.id, { ...currentMeta, status: "blocked" });
+            }
+            continue;
           }
+          const resetStatus =
+            input.action !== "set" &&
+            input.status === undefined &&
+            currentMeta?.status === "blocked" &&
+            currentMeta.blockedReason === undefined
+              ? undefined
+              : currentMeta?.status;
+          const {
+            circuitBreakerSummary: _droppedSummary,
+            status: _droppedStatus,
+            ...restMeta
+          } = currentMeta ?? {};
+          nextSidecar.set(item.id, {
+            ...restMeta,
+            ...(resetStatus !== undefined ? { status: resetStatus } : {}),
+            circuitBreakerTripped: false,
+            consecutiveSameRootErrorCount: 0,
+          });
         }
       }
 
@@ -2015,7 +2148,7 @@ export const recordChecklistVerificationAttempt = Effect.fn(
   return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
     Effect.gen(function* () {
       const existing = parseScratchpad(current.raw);
-      const sidecar = yield* readChecklistSidecar(scope);
+      const sidecar = yield* readChecklistSidecar(scope, { strict: true });
       const mergedExisting = mergeChecklistWithSidecar(existing.checklist, sidecar.meta);
       const existingItem = existing.checklist.find((candidate) => candidate.id === targetId);
       const existingRich = mergedExisting.find((candidate) => candidate.id === targetId);
@@ -2125,6 +2258,7 @@ export const recordChecklistVerificationAttempt = Effect.fn(
         ...(prevMeta?.reassignmentHistory !== undefined && prevMeta.reassignmentHistory.length > 0
           ? { reassignmentHistory: prevMeta.reassignmentHistory }
           : {}),
+        ...(prevMeta?.capExtensions !== undefined ? { capExtensions: prevMeta.capExtensions } : {}),
         verificationRetryCount: nextRetryCount,
         consecutiveSameRootErrorCount: nextStreak,
         ...(nextSignature !== undefined ? { lastRootErrorSignature: nextSignature } : {}),
@@ -2212,7 +2346,7 @@ export const claimChecklistItemForDelegation = Effect.fn(
   return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
     Effect.gen(function* () {
       const existing = parseScratchpad(current.raw);
-      const sidecar = yield* readChecklistSidecar(scope);
+      const sidecar = yield* readChecklistSidecar(scope, { strict: true });
       const mergedExisting = mergeChecklistWithSidecar(existing.checklist, sidecar.meta);
       const item = mergedExisting.find((candidate) => candidate.id === input.id);
       if (item === undefined) {
@@ -5081,6 +5215,8 @@ export interface TeamDelegatedTaskContext {
   readonly claimToken?: string | undefined;
   readonly registrationState?: "intent" | "bound" | undefined;
   readonly resumedFromTaskId?: NodeId | undefined;
+  // Null marks ordinary implementation. An absent key leaves legacy causality unknown.
+  readonly fixForReviewTaskId?: NodeId | null | undefined;
   readonly checklistItemId?: string | undefined;
   readonly ownerRole?: string | undefined;
   readonly baseSha: string | null;
@@ -5104,6 +5240,7 @@ const TeamDelegatedTaskContextSchema = Schema.Struct({
   claimToken: Schema.optionalKey(Schema.String),
   registrationState: Schema.optionalKey(Schema.Literals(["intent", "bound"])),
   resumedFromTaskId: Schema.optionalKey(Schema.String),
+  fixForReviewTaskId: Schema.optionalKey(Schema.NullOr(NodeId)),
   checklistItemId: Schema.optionalKey(Schema.String),
   ownerRole: Schema.optionalKey(Schema.String),
   baseSha: Schema.NullOr(Schema.String),
@@ -5118,12 +5255,16 @@ const TeamDelegatedTaskContextSchema = Schema.Struct({
 });
 const decodeDelegatedTaskContextOption = Schema.decodeUnknownOption(TeamDelegatedTaskContextSchema);
 
-function decodeDelegatedTasksJson(raw: string): ReadonlyArray<TeamDelegatedTaskContext> {
-  if (raw.trim().length === 0) return [];
+function decodeDelegatedTasksJson(
+  raw: string,
+  strict = false,
+): ReadonlyArray<TeamDelegatedTaskContext> {
+  if (!strict && raw.trim().length === 0) return [];
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return [];
   }
   const candidates = Array.isArray(parsed)
@@ -5132,12 +5273,18 @@ function decodeDelegatedTasksJson(raw: string): ReadonlyArray<TeamDelegatedTaskC
         parsed !== null &&
         Array.isArray((parsed as { readonly tasks?: unknown }).tasks)
       ? (parsed as { readonly tasks: ReadonlyArray<unknown> }).tasks
-      : [];
+      : undefined;
+  if (candidates === undefined) {
+    if (strict) throw new Error("Expected a delegated task history array.");
+    return [];
+  }
   const decoded: Array<TeamDelegatedTaskContext> = [];
-  for (const item of candidates) {
+  for (const [index, item] of candidates.entries()) {
     const option = decodeDelegatedTaskContextOption(item);
     if (Option.isSome(option)) {
       decoded.push(option.value as TeamDelegatedTaskContext);
+    } else if (strict) {
+      throw new Error(`Invalid delegated task history record at index ${index}.`);
     }
   }
   return decoded;
@@ -5228,6 +5375,22 @@ export const removeUncommittedTeamDelegatedTaskIntent = Effect.fn(
       };
     }),
   );
+});
+
+export const readTeamDelegatedTaskBudgetHistory = Effect.fn(
+  "TeamScratchpadStore.readTeamDelegatedTaskBudgetHistory",
+)(function* (scope: TeamScratchpadScope) {
+  const path = yield* Path.Path;
+  const filePath = path.join(scope.dir, TEAM_DELEGATED_TASKS_FILE_NAME);
+  yield* assertConfinedTeamFile(scope.dir, filePath);
+  const current = yield* readScratchpadFile(filePath).pipe(
+    Effect.mapError((cause) => toStoreFailure("read", filePath, cause)),
+  );
+  if (!current.exists) return [];
+  return yield* Effect.try({
+    try: () => decodeDelegatedTasksJson(current.raw, true),
+    catch: (cause) => toStoreFailure("decode", filePath, cause),
+  });
 });
 
 export const readTeamDelegatedTaskContext = Effect.fn(

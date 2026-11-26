@@ -102,7 +102,9 @@ import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
+import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
+import * as Data from "effect/Data";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -126,7 +128,9 @@ import {
   usageLimitBreakerFor,
 } from "../orchestration-v2/subagentUsageLimitFallback.ts";
 import {
+  subagentReportToolTypes,
   subagentResultForRun,
+  subagentResultTurnItemTypes,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
   monitorUpdateRunIds,
@@ -138,6 +142,7 @@ import {
 import type {
   ProjectionRecordField,
   ProjectionRecordFilter,
+  ProjectionRecords,
 } from "../orchestration-v2/ProjectionStore.ts";
 import {
   delegatedTaskAwaitsWork,
@@ -149,6 +154,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -166,10 +172,10 @@ import * as Metrics from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
 import { acpCallerInlineCapBytes, acpCallerWaitCapMs } from "./acpCallers.ts";
 import {
-  boundRunWorkspaceRoot,
+  earliestRootRun,
   createDelegatedRootContextLoader,
   loadPreinjectedRootContext,
-  resolveWorkspaceTargetRoot,
+  selectWorkspaceRoot,
 } from "./delegatedRootContext.ts";
 import { isLessonRole } from "./toolkits/lesson/tools.ts";
 import { delegatedTaskRun, taskResultTransfer } from "../teamTaskLifecycle.ts";
@@ -214,8 +220,11 @@ import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemet
 import { resolveEffectiveSubagentBudget } from "../orchestration-v2/SubagentTokenBudgetGuard.ts";
 import { resolveCallerDelegatedRole } from "./delegatedRoleLineage.ts";
 import {
+  MAX_ITEM_IMPLEMENTATION_FIXES,
   MAX_ITEM_REVIEW_PASSES,
   MAX_STALLED_REVIEW_ATTEMPTS,
+  classifyChecklistReview,
+  countImplementationFixes,
   evaluateReviewDelegationRetryStreak,
   formatReviewDelegationRetryCapMessage,
   isReviewOrAuditDelegation,
@@ -239,8 +248,10 @@ import {
   hasDelegatedFinalSummary,
   listTeamCompletionReceipts,
   mutateTeamChecklist,
+  reachedChecklistCapExtensionLimit,
   readFullTeamScratchpad,
   readTeamChecklist,
+  readTeamDelegatedTaskBudgetHistory,
   readTeamDelegatedTaskContext,
   readTeamScratchpadNotes,
   reassignChecklistItem,
@@ -1693,14 +1704,17 @@ function directAppOwnedChildTasks(
 
 // The child's transfers include the results it sent, so the parent's transfers are never read.
 
+const emptySubagentResultRecords: Omit<ProjectionRecords<"messages" | "turnItems">, "thread"> = {
+  messages: [],
+  turnItems: [],
+};
+
 function pageIncludesTerminalTaskResult(input: {
   readonly parentThreadId: ThreadId;
   readonly items: ReadonlyArray<OrchestratorMcpThreadTimelineItem>;
   readonly task: OrchestrationV2Subagent;
-  readonly target: Pick<
-    OrchestrationV2ThreadProjection,
-    "thread" | "runs" | "contextTransfers" | "messages" | "turnItems" | "providerTurns"
-  >;
+  readonly target: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "contextTransfers"> &
+    Parameters<typeof subagentResultForRun>[0];
 }): boolean {
   const transfer = taskResultTransfer(input.parentThreadId, input.target, input.task);
   if (transfer === undefined) return false;
@@ -2417,6 +2431,13 @@ function timelineItem(input: {
 }
 
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+// MCP returns both the structured result and its JSON representation inside a text block.
+const linkedReadBytes = (value: unknown) => {
+  const json = JSON.stringify(value);
+  return Buffer.byteLength(json) + jsonBytes(json);
+};
+// Includes the JSON-RPC envelope, MCP content block, and page cursor.
+const LINKED_READ_PAYLOAD_BYTES = THREAD_READ_RESULT_MAX_BYTES - 256;
 const serializeCapabilitiesCacheKey = (value: unknown) => JSON.stringify(value);
 
 /** The longest prefix length in [low, high] that `fits`, or `low - 1`. */
@@ -2438,22 +2459,23 @@ function longestFitting(low: number, high: number, fits: (length: number) => boo
 function timelineItemWithin(
   input: Parameters<typeof timelineItem>[0],
   maxBytes: number,
+  measure: typeof jsonBytes,
 ): OrchestratorMcpThreadTimelineItem {
   const longestText = (title: string | null) => {
     const withText = (maxChars: number) => ({ ...timelineItem({ ...input, maxChars }), title });
-    const chars = longestFitting(2, input.maxChars - 1, (n) => jsonBytes(withText(n)) <= maxBytes);
+    const chars = longestFitting(2, input.maxChars - 1, (n) => measure(withText(n)) <= maxBytes);
     return withText(Math.max(chars, 1));
   };
   const item = longestText(input.row.item.title);
   const title = item.title;
-  if (title === null || jsonBytes(item) <= maxBytes) return item;
+  if (title === null || measure(item) <= maxBytes) return item;
   // Half the budget for the title keeps `textOffset` pages of the text useful.
   const cutTitle = (chars: number) =>
     title.slice(0, chars === 0 ? 0 : textPageEnd(title, 0, chars));
   const titleChars = longestFitting(
     1,
     title.length - 1,
-    (n) => jsonBytes({ ...item, title: cutTitle(n) }) <= maxBytes / 2,
+    (n) => measure({ ...item, title: cutTitle(n) }) <= maxBytes / 2,
   );
   return longestText(cutTitle(Math.max(titleChars, 0)));
 }
@@ -2466,22 +2488,24 @@ function timelineItemsWithinBudget(
   envelope: Omit<OrchestratorMcpThreadReadResult, "items">,
   inputs: ReadonlyArray<Parameters<typeof timelineItem>[0]>,
   newestFirst: boolean,
+  linked: boolean,
 ): { readonly items: Array<OrchestratorMcpThreadTimelineItem>; readonly start: number } {
   // An oversized envelope (say, a huge thread title) must not starve items to one char per read.
-  const budget = Math.max(
-    THREAD_READ_RESULT_MAX_BYTES - jsonBytes({ ...envelope, items: [] }),
-    THREAD_READ_RESULT_MAX_BYTES / 2,
-  );
+  const measure = linked ? linkedReadBytes : jsonBytes;
+  const envelopeBytes = measure({ ...envelope, items: [] });
+  const budget = linked
+    ? LINKED_READ_PAYLOAD_BYTES - envelopeBytes
+    : Math.max(THREAD_READ_RESULT_MAX_BYTES - envelopeBytes, THREAD_READ_RESULT_MAX_BYTES / 2);
   const items: Array<OrchestratorMcpThreadTimelineItem> = [];
   let bytes = 0;
   for (const input of newestFirst ? inputs.toReversed() : inputs) {
     const item = timelineItem(input);
-    bytes += jsonBytes(item) + (items.length === 0 ? 0 : 1);
+    bytes += measure(item) + (items.length === 0 ? 0 : 1);
     if (bytes <= budget) {
       items.push(item);
       continue;
     }
-    if (items.length === 0) items.push(timelineItemWithin(input, budget));
+    if (items.length === 0) items.push(timelineItemWithin(input, budget, measure));
     break;
   }
   return newestFirst
@@ -2510,6 +2534,7 @@ const make = Effect.gen(function* () {
   const layerFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const layerPath = yield* Effect.serviceOption(Path.Path);
   const layerServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const layerProjectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
   const layerTelemetryMonitor = yield* Effect.serviceOption(
     ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
   );
@@ -2736,8 +2761,8 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const resolveTeamScopeOption = Effect.fn("OrchestratorMcpService.resolveTeamScopeOption")(
-    function* (threadId: ThreadId) {
+  const resolveTeamScopeResult = Effect.fn("OrchestratorMcpService.resolveTeamScopeResult")(
+    function* (threadId: ThreadId, options?: { readonly strict?: boolean }) {
       const callServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
       const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
       const callPath = yield* Effect.serviceOption(Path.Path);
@@ -2777,14 +2802,24 @@ const make = Effect.gen(function* () {
         );
       return yield* provide(
         Effect.gen(function* () {
-          const teamThreadId = yield* resolveTeamThreadId(threadId);
+          const teamThreadId = yield* resolveTeamThreadId(threadId, options);
           if (teamThreadId === null) return Option.none();
           const scope = yield* teamScratchpadScope(teamThreadId);
           return Option.some({ scope, provide });
         }),
-      ).pipe(Effect.catchCause(() => Effect.succeedNone));
+      );
     },
   );
+
+  const resolveTeamScopeOption = (threadId: ThreadId) =>
+    resolveTeamScopeResult(threadId).pipe(Effect.catchCause(() => Effect.succeedNone));
+
+  const resolveDelegationTeamScope = (threadId: ThreadId, strict: boolean) =>
+    strict
+      ? resolveTeamScopeResult(threadId, { strict: true }).pipe(
+          Effect.mapError(delegationBudgetReadFailure),
+        )
+      : resolveTeamScopeOption(threadId);
 
   /** Matches the workspace handler lineage walk bound. */
   const MAX_LINEAGE_DEPTH = 8;
@@ -2806,14 +2841,27 @@ const make = Effect.gen(function* () {
     for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
       if (shell.deletedAt != null) break;
       if (typeof shell.worktreePath === "string" && shell.worktreePath.length > 0) {
-        return shell.worktreePath;
+        return { root: shell.worktreePath, lessonRootBinding: undefined };
       }
       const records = yield* threadManagement
         .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
         .pipe(Effect.catchCause(() => Effect.succeed(null)));
       if (records !== null && Array.isArray(records.runs)) {
-        const bound = boundRunWorkspaceRoot(records.runs);
-        if (bound !== undefined) return bound === null ? undefined : bound;
+        const run = earliestRootRun(records.runs);
+        if (run?.workspacePreparation?.type === "root") {
+          const literal = run.workspacePreparation.root;
+          const root = literal?.trim();
+          const binding = run.lessonRootBinding;
+          return {
+            root: root && isAbsolutePath(root) ? literal : undefined,
+            lessonRootBinding:
+              depth === 0 &&
+              binding?.projectId === initialThread.projectId &&
+              (literal === undefined || (root && isAbsolutePath(root) && literal === binding.root))
+                ? binding
+                : undefined,
+          };
+        }
       }
       const parentId =
         shell.lineage?.relationshipToParent === "subagent"
@@ -2829,7 +2877,7 @@ const make = Effect.gen(function* () {
     return undefined;
   });
 
-  const resolveDelegatedTaskTargetRoot = Effect.fn(
+  const resolveDelegatedTaskTarget = Effect.fn(
     "OrchestratorMcpService.resolveDelegatedTaskTargetRoot",
   )(function* (
     parentThread: Pick<
@@ -2842,9 +2890,9 @@ const make = Effect.gen(function* () {
       readonly allowHomeFallback?: boolean | undefined;
     },
   ) {
-    const pinned = options?.pinnedRoot?.trim();
-    if (pinned !== undefined && pinned.length > 0 && isAbsolutePath(pinned)) {
-      return resolveWorkspaceTargetRoot({ task: taskText, pinnedRoot: pinned });
+    const pinned = options?.pinnedRoot;
+    if (pinned && isAbsolutePath(pinned.trim())) {
+      return { root: pinned.trim(), literalRoot: pinned, lessonRootBinding: undefined };
     }
     const projectLookup = yield* projects.getById(parentThread.projectId).pipe(
       Effect.map((option) => ({ resolved: true as const, project: Option.getOrUndefined(option) })),
@@ -2854,14 +2902,14 @@ const make = Effect.gen(function* () {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.catchCause(() => Effect.undefined),
     );
-    const boundRoot = yield* resolveThreadBoundWorkspaceRoot(parentThread);
+    const bound = yield* resolveThreadBoundWorkspaceRoot(parentThread);
     const homeRoot = yield* HostProcess.HomeDirectory.pipe(
       Effect.catchCause(() => Effect.undefined),
     );
-    return resolveWorkspaceTargetRoot({
+    const literalRoot = selectWorkspaceRoot({
       task: taskText,
       worktreeRoot: parentThread.worktreePath,
-      boundRoot,
+      boundRoot: bound?.root,
       projectRoot: project?.workspaceRoot,
       additionalRoots:
         settings === undefined
@@ -2871,7 +2919,15 @@ const make = Effect.gen(function* () {
       homeRoot,
       allowHomeFallback: Boolean(options?.allowHomeFallback && projectLookup.resolved),
     });
+    const proof = bound?.lessonRootBinding;
+    const defaultRoot = bound?.root ?? project?.workspaceRoot;
+    const lessonRootBinding =
+      proof && literalRoot === defaultRoot && proof.root === literalRoot ? proof : undefined;
+    return { root: literalRoot?.trim(), literalRoot, lessonRootBinding };
   });
+
+  const resolveDelegatedTaskTargetRoot = (...args: Parameters<typeof resolveDelegatedTaskTarget>) =>
+    resolveDelegatedTaskTarget(...args).pipe(Effect.map((target) => target.root));
 
   const loadChildWorkspace = Effect.fn("OrchestratorMcpService.loadChildWorkspace")(function* (
     parentThread: Pick<
@@ -2881,6 +2937,7 @@ const make = Effect.gen(function* () {
     taskText: string,
     options?: {
       readonly pinnedRoot?: string | null | undefined;
+      readonly resumed?: boolean | undefined;
       readonly role?: string | undefined;
       readonly delegatedRole?: string | undefined;
       readonly teamScope?: TeamScratchpadScope | undefined;
@@ -2890,19 +2947,27 @@ const make = Effect.gen(function* () {
   ) {
     const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
     const callPath = yield* Effect.serviceOption(Path.Path);
+    const callServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const callProjectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
     const fsService = Option.orElse(callFileSystem, () => layerFileSystem);
     const pathService = Option.orElse(callPath, () => layerPath);
+    const configService = Option.orElse(callServerConfig, () => layerServerConfig);
+    const storeService = Option.orElse(callProjectStore, () => layerProjectStore);
     if (Option.isNone(fsService) || Option.isNone(pathService)) {
       return undefined;
     }
 
     // The agent's home directory may feed preinjected context only when the
     // thread has no attached workspace at all, and never for git base SHAs.
-    const targetRoot = yield* resolveDelegatedTaskTargetRoot(parentThread, taskText, {
-      pinnedRoot: options?.pinnedRoot,
-      allowHomeFallback: true,
-    });
-    if (targetRoot === undefined) {
+    const { literalRoot, lessonRootBinding } = yield* resolveDelegatedTaskTarget(
+      parentThread,
+      taskText,
+      {
+        pinnedRoot: options?.pinnedRoot,
+        allowHomeFallback: true,
+      },
+    );
+    if (literalRoot === undefined) {
       return undefined;
     }
     const normalizedRole = normalizeDelegatedOwnerRole(
@@ -2910,7 +2975,8 @@ const make = Effect.gen(function* () {
       taskText,
     )?.toLowerCase();
     return yield* loadPreinjectedRootContext(rootContextLoader, {
-      root: targetRoot,
+      root: pathService.value.isAbsolute(literalRoot) ? literalRoot : literalRoot.trim(),
+      lessonRootBinding: options?.resumed ? undefined : lessonRootBinding,
       task: taskText,
       role: isLessonRole(normalizedRole) ? normalizedRole : undefined,
       ...(options?.delegatedRole === undefined ? {} : { delegatedRole: options.delegatedRole }),
@@ -2924,6 +2990,14 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fsService.value),
       Effect.provideService(Path.Path, pathService.value),
+      (effect) =>
+        Option.isSome(configService)
+          ? Effect.provideService(effect, ServerConfig.ServerConfig, configService.value)
+          : effect,
+      (effect) =>
+        Option.isSome(storeService)
+          ? Effect.provideService(effect, ProjectStore.ProjectStoreV2, storeService.value)
+          : effect,
       Effect.catchCause(() => Effect.undefined),
     );
   });
@@ -2963,7 +3037,7 @@ const make = Effect.gen(function* () {
       firstLine !== undefined && firstLine.length > 0
         ? `Delegated task ${taskId} ${terminalStatus}: ${firstLine}`
         : `Delegated task ${taskId} ${terminalStatus}.`;
-    return raw.length <= 500 ? raw : `${raw.slice(0, 497)}...`;
+    return raw.length <= 1000 ? raw : `${raw.slice(0, 997)}...`;
   };
 
   const checkOwnedChecklistItemBeforeSettle = Effect.fn(
@@ -3639,8 +3713,25 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const delegationBudgetReadFailure = (error: unknown) =>
+    failure(
+      "orchestration_error",
+      `Unable to verify the delegation budget. Retry delegate_task after the underlying data is readable. ${errorMessage(error)}`,
+    );
+
+  type ChildReviewRead<E> = <A, B, SourceError>(
+    read: Effect.Effect<A, SourceError>,
+    fallback: B,
+  ) => Effect.Effect<A | B, E>;
+
+  const readChildReviewBestEffort: ChildReviewRead<never> = (read, fallback) =>
+    read.pipe(Effect.catchCause(() => Effect.succeed(fallback)));
+
+  const readChildReviewForBudget: ChildReviewRead<OrchestratorMcpFailure> = (read) =>
+    read.pipe(Effect.mapError(delegationBudgetReadFailure));
+
   const loadChildReviewTurnContent = Effect.fn("OrchestratorMcpService.loadChildReviewTurnContent")(
-    function* (
+    function* <E>(
       subagent: OrchestrationV2Subagent,
       childControls: Pick<
         OrchestrationV2ThreadProjection,
@@ -3654,6 +3745,7 @@ const make = Effect.gen(function* () {
         | "runtimeRequests"
         | "nodes"
       >,
+      readChild: ChildReviewRead<E>,
     ) {
       const childThreadId = subagent.childThreadId;
       if (childThreadId === null) {
@@ -3690,21 +3782,17 @@ const make = Effect.gen(function* () {
         failedChildRuns.length === 0
           ? resultRunIds
           : [...new Set([...resultRunIds, ...failedChildRuns.map((run) => run.id)])];
-      const resultRecords = yield* threadManagement
-        .getThreadRecords(childThreadId, ["messages", "turnItems"], {
+      const resultRecords = yield* readChild(
+        threadManagement.getThreadRecords(childThreadId, ["messages", "turnItems"], {
           messageRoles: ["assistant"],
           ...(resultRunIds.length > 0 ? { messageRunIds: resultRunIds } : {}),
-          ...(turnItemRunIds.length > 0 ? { turnItemRunIds } : {}),
-          turnItemTypes: ["assistant_message", "error", "system_notice"],
-        })
-        .pipe(
-          Effect.catchCause(() =>
-            Effect.succeed({
-              messages: [] as ReadonlyArray<OrchestrationV2ThreadProjection["messages"][number]>,
-              turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem>,
-            }),
-          ),
-        );
+          ...(turnItemRunIds.length > 0
+            ? { turnItemRunIds, turnItemOrdinalTypes: subagentReportToolTypes }
+            : {}),
+          turnItemTypes: subagentResultTurnItemTypes,
+        }),
+        emptySubagentResultRecords,
+      );
       const targetRun = taskResultRun ?? terminalRun ?? childRun;
       const rootFailureMessage =
         targetRun !== undefined
@@ -3718,6 +3806,7 @@ const make = Effect.gen(function* () {
         ...childControls,
         messages: [...childControls.messages, ...resultRecords.messages],
         turnItems: resultRecords.turnItems,
+        lastTurnItemOrdinals: resultRecords.lastTurnItemOrdinals,
       };
       const derivedText =
         targetRun !== undefined
@@ -3776,7 +3865,11 @@ const make = Effect.gen(function* () {
         )
         .pipe(Effect.catchCause(() => Effect.undefined)));
     if (childControls === undefined) return undefined;
-    const content = yield* loadChildReviewTurnContent(subagent, childControls);
+    const content = yield* loadChildReviewTurnContent(
+      subagent,
+      childControls,
+      readChildReviewBestEffort,
+    );
     const derived = content.derivedText?.trim();
     if (derived !== undefined && derived.length > 0) return derived;
     const fallback = content.fallbackAssistantItem?.text.trim();
@@ -3785,7 +3878,7 @@ const make = Effect.gen(function* () {
 
   const extractChildReviewFailureDetail = Effect.fn(
     "OrchestratorMcpService.extractChildReviewFailureDetail",
-  )(function* (
+  )(function* <E>(
     subagent: OrchestrationV2Subagent,
     childControls: Pick<
       OrchestrationV2ThreadProjection,
@@ -3800,6 +3893,7 @@ const make = Effect.gen(function* () {
       | "nodes"
     >,
     status: "completed" | "failed" | "interrupted",
+    readChild: ChildReviewRead<E>,
   ) {
     if (subagent.childThreadId === null) {
       return (
@@ -3808,7 +3902,7 @@ const make = Effect.gen(function* () {
       );
     }
     const { rootFailureMessage, fallbackErrorItem, derivedText, fallbackAssistantItem } =
-      yield* loadChildReviewTurnContent(subagent, childControls);
+      yield* loadChildReviewTurnContent(subagent, childControls, readChild);
     if (status === "completed") {
       return (
         subagent.result?.trim() ||
@@ -3831,14 +3925,19 @@ const make = Effect.gen(function* () {
 
   const resolveProjectedSubagentRetryOutcome = Effect.fn(
     "OrchestratorMcpService.resolveProjectedSubagentRetryOutcome",
-  )(function* (
+  )(function* <E>(
     subagent: OrchestrationV2Subagent,
-    receipt?: CompletionReceiptSummary | undefined,
-  ): Effect.fn.Return<{
-    readonly outcome: ReviewDelegationAttemptRecord["outcome"];
-    readonly timestampMs: number;
-    readonly failureDetail?: string | undefined;
-  }> {
+    readChild: ChildReviewRead<E>,
+    receipt?: CompletionReceiptSummary,
+  ): Effect.fn.Return<
+    {
+      readonly outcome: ReviewDelegationAttemptRecord["outcome"];
+      readonly timestampMs: number;
+      readonly verdict?: "pass" | "fail" | undefined;
+      readonly failureDetail?: string | undefined;
+    },
+    E
+  > {
     const baseTimestampMs =
       safeDateTimeMillis(subagent.completedAt) ??
       safeDateTimeMillis(subagent.startedAt) ??
@@ -3847,8 +3946,8 @@ const make = Effect.gen(function* () {
     const loadChildReviewControls = () =>
       subagent.childThreadId === null
         ? Effect.succeed(null)
-        : threadManagement
-            .getThreadRecords(
+        : readChild(
+            threadManagement.getThreadRecords(
               subagent.childThreadId,
               [
                 "runs",
@@ -3861,14 +3960,17 @@ const make = Effect.gen(function* () {
                 "nodes",
               ],
               { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
-            )
-            .pipe(Effect.catchCause(() => Effect.succeed(null)));
+            ),
+            null,
+          );
     const classifyCompletedOutcome = (summary: string, timestampMs: number) => {
-      const verdict = parseReviewVerdict(summary);
+      const parsedVerdict = parseReviewVerdict(summary);
+      const verdict = parsedVerdict === "unknown" ? undefined : parsedVerdict;
       if (verdict === "fail" || receipt?.status === "failed") {
         return {
           outcome: "completed_fail" as const,
           timestampMs,
+          verdict,
           failureDetail:
             summary.length > 0
               ? summary
@@ -3877,7 +3979,7 @@ const make = Effect.gen(function* () {
                 : `Delegated review task ${subagent.id} returned FAIL.`,
         };
       }
-      return { outcome: "completed_pass" as const, timestampMs };
+      return { outcome: "completed_pass" as const, timestampMs, verdict };
     };
     if (subagent.status === "cancelled" || subagent.cancelledRunId !== undefined) {
       return { outcome: "cancelled", timestampMs: baseTimestampMs };
@@ -3891,7 +3993,7 @@ const make = Effect.gen(function* () {
               Effect.flatMap((controls) =>
                 controls === null
                   ? Effect.succeed("")
-                  : extractChildReviewFailureDetail(subagent, controls, "completed"),
+                  : extractChildReviewFailureDetail(subagent, controls, "completed", readChild),
               ),
             );
       return classifyCompletedOutcome(summary, baseTimestampMs);
@@ -3916,7 +4018,12 @@ const make = Effect.gen(function* () {
       const detail =
         childControls === null
           ? `Delegated review task ${subagent.id} ended with status "${subagent.status}".`
-          : yield* extractChildReviewFailureDetail(subagent, childControls, subagent.status);
+          : yield* extractChildReviewFailureDetail(
+              subagent,
+              childControls,
+              subagent.status,
+              readChild,
+            );
       return {
         outcome: "crashed",
         timestampMs: baseTimestampMs,
@@ -3952,12 +4059,15 @@ const make = Effect.gen(function* () {
     );
     const heldForRestart =
       taskWorkState === "result_available" &&
-      (yield* Effect.suspend(() =>
-        threadManagement.delegatedTaskResultPending(
-          subagent.childThreadId!,
-          childRun?.delegatedTaskId,
+      (yield* readChild(
+        Effect.suspend(() =>
+          threadManagement.delegatedTaskResultPending(
+            subagent.childThreadId!,
+            childRun?.delegatedTaskId,
+          ),
         ),
-      ).pipe(Effect.catchCause(() => Effect.succeed(false))));
+        false,
+      ));
     if (hasActiveChildRun || hasQueuedChildRun || heldForRestart) {
       return { outcome: "active", timestampMs: baseTimestampMs };
     }
@@ -3972,14 +4082,19 @@ const make = Effect.gen(function* () {
       const summary =
         directResult.length > 0
           ? directResult
-          : yield* extractChildReviewFailureDetail(subagent, childControls, "completed");
+          : yield* extractChildReviewFailureDetail(subagent, childControls, "completed", readChild);
       return classifyCompletedOutcome(summary, terminalTimestampMs);
     }
     if (runStatus === "cancelled") {
       return { outcome: "cancelled", timestampMs: terminalTimestampMs };
     }
     if (runStatus === "failed" || runStatus === "interrupted") {
-      const detail = yield* extractChildReviewFailureDetail(subagent, childControls, runStatus);
+      const detail = yield* extractChildReviewFailureDetail(
+        subagent,
+        childControls,
+        runStatus,
+        readChild,
+      );
       return {
         outcome: "crashed",
         timestampMs: terminalTimestampMs,
@@ -3991,17 +4106,19 @@ const make = Effect.gen(function* () {
 
   const resolveChecklistItemIdFromHandoffs = Effect.fn(
     "OrchestratorMcpService.resolveChecklistItemIdFromHandoffs",
-  )(function* (
+  )(function* <E>(
     handoffIds: ReadonlyArray<NodeId> | undefined,
     options: {
-      readonly readContext: (taskId: NodeId) => Effect.Effect<TeamDelegatedTaskContext | undefined>;
+      readonly readContext: (
+        taskId: NodeId,
+      ) => Effect.Effect<TeamDelegatedTaskContext | undefined, E>;
       readonly resolveSubagent: (
         taskId: NodeId,
       ) => Effect.Effect<OrchestrationV2Subagent | undefined>;
       readonly receipts?: ReadonlyArray<CompletionReceiptSummary> | undefined;
       readonly initialVisited?: ReadonlyArray<NodeId> | undefined;
     },
-  ): Effect.fn.Return<string | undefined> {
+  ): Effect.fn.Return<string | undefined, E> {
     if (handoffIds === undefined || handoffIds.length === 0) return undefined;
     const visited = new Set<NodeId>(options.initialVisited ?? []);
     const queue: Array<NodeId> = [...handoffIds];
@@ -4023,7 +4140,16 @@ const make = Effect.gen(function* () {
         handoffCtx?.checklistItemId?.trim() || handoffReceipt?.checklistItemId?.trim() || undefined;
       if (itemId !== undefined) {
         (readOnlyOrReview ? fallbackIds : primaryIds).push(itemId);
-      } else if (readOnlyOrReview && handoffCtx?.handoffTaskIds !== undefined) {
+      } else if (
+        handoffCtx?.handoffTaskIds !== undefined &&
+        (readOnlyOrReview ||
+          classifyChecklistReview({
+            ownerRole: handoffCtx.ownerRole ?? handoffReceipt?.ownerRole,
+            fixForReviewTaskId: handoffCtx.fixForReviewTaskId,
+            task: handoffSubagent?.prompt,
+            title: handoffSubagent?.title,
+          }).isImplementation)
+      ) {
         for (const nestedId of handoffCtx.handoffTaskIds) {
           if (!visited.has(nestedId)) queue.push(nestedId);
         }
@@ -4032,6 +4158,182 @@ const make = Effect.gen(function* () {
     return primaryIds.length > 0
       ? resolveUniqueChecklistItemId(primaryIds)
       : resolveUniqueChecklistItemId(fallbackIds);
+  });
+
+  const readDelegatedTaskContextUnlocked = Effect.fn(
+    "OrchestratorMcpService.readDelegatedTaskContextUnlocked",
+  )(function* (store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>, taskId: NodeId) {
+    const cached = delegatedTaskContextByTaskId.get(taskId);
+    if (cached !== undefined) return cached;
+    if (Option.isNone(store)) return undefined;
+    const { scope, provide } = store.value;
+    const context = yield* provide(readTeamDelegatedTaskContext(scope, taskId));
+    if (context !== undefined) delegatedTaskContextByTaskId.set(taskId, context);
+    return context;
+  });
+
+  const loadDelegationBudgetContexts = Effect.fn(
+    "OrchestratorMcpService.loadDelegationBudgetContexts",
+  )(function* ({
+    scope,
+    provide,
+  }: Option.Option.Value<Effect.Success<ReturnType<typeof resolveTeamScopeOption>>>) {
+    const contexts = yield* provide(readTeamDelegatedTaskBudgetHistory(scope)).pipe(
+      Effect.mapError(delegationBudgetReadFailure),
+    );
+    return new Map(contexts.map((context) => [context.taskId, context]));
+  });
+
+  const resolveDelegationBudgetItemId = Effect.fn(
+    "OrchestratorMcpService.resolveDelegationBudgetItemId",
+  )(function* (
+    parentThreadId: ThreadId,
+    store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
+    input: {
+      readonly checklistItemId: string | undefined;
+      readonly handoffTaskIds: ReadonlyArray<NodeId> | undefined;
+      readonly classification: ReturnType<typeof classifyChecklistReview>;
+      readonly subagents?: ReadonlyArray<OrchestrationV2Subagent> | undefined;
+    },
+  ) {
+    if (
+      input.checklistItemId !== undefined ||
+      input.handoffTaskIds === undefined ||
+      Option.isNone(store) ||
+      (!input.classification.countsAsReview && !input.classification.isImplementation)
+    ) {
+      return input.checklistItemId;
+    }
+    const subagents =
+      input.subagents ?? (yield* loadThreadRecords(parentThreadId, ["subagents"])).subagents;
+    const tasks = new Map(subagents.map((task) => [task.id, task]));
+    const { scope, provide } = store.value;
+    const contexts = yield* loadDelegationBudgetContexts(store.value);
+    return yield* resolveChecklistItemIdFromHandoffs(input.handoffTaskIds, {
+      readContext: (id) => Effect.succeed(contexts.get(id)),
+      resolveSubagent: (id) => Effect.succeed(tasks.get(id)),
+      receipts: yield* provide(listTeamCompletionReceipts(scope)).pipe(
+        Effect.mapError(delegationBudgetReadFailure),
+      ),
+    });
+  });
+
+  const readDelegationChecklist = ({
+    scope,
+    provide,
+  }: Option.Option.Value<Effect.Success<ReturnType<typeof resolveTeamScopeOption>>>) =>
+    provide(readTeamChecklist(scope, { strict: true })).pipe(
+      Effect.mapError(delegationBudgetReadFailure),
+    );
+
+  // Runs inside the team registration lock, through dispatch and context binding.
+  const enforceChecklistDelegationBudget = Effect.fn(
+    "OrchestratorMcpService.enforceChecklistDelegationBudget",
+  )(function* (
+    parentThreadId: ThreadId,
+    store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
+    input: {
+      readonly checklistItemId: string | undefined;
+      readonly classification: ReturnType<typeof classifyChecklistReview>;
+      readonly subagents?: ReadonlyArray<OrchestrationV2Subagent> | undefined;
+    },
+  ) {
+    const { checklistItemId } = input;
+    const { countsAsReview: isReview, isImplementation: isFixCandidate } = input.classification;
+    if (checklistItemId === undefined || Option.isNone(store) || (!isReview && !isFixCandidate)) {
+      return undefined;
+    }
+    const { scope, provide } = store.value;
+    const checklist = yield* readDelegationChecklist(store.value);
+    const item = checklist.items.find((candidate) => candidate.id === checklistItemId);
+    if (item === undefined || item.circuitBreakerTripped === true) return undefined;
+
+    const subagents =
+      input.subagents ?? (yield* loadThreadRecords(parentThreadId, ["subagents"])).subagents;
+    const tasks = new Map(
+      subagents
+        .filter((task) => task.origin === "app_owned" && task.threadId === parentThreadId)
+        .map((task) => [task.id, task]),
+    );
+    const contexts = yield* loadDelegationBudgetContexts(store.value);
+    const readContext = (taskId: NodeId) => Effect.succeed(contexts.get(taskId));
+    let receipts: ReadonlyArray<CompletionReceiptSummary> | undefined;
+    const verdicts: Array<Parameters<typeof countImplementationFixes>[0][number]> = [];
+    const implementations: Array<Parameters<typeof countImplementationFixes>[1][number]> = [];
+    let reviewCount = 0;
+    for (const task of tasks.values()) {
+      const context = contexts.get(task.id);
+      if (context === undefined) continue;
+      if (context.checklistItemId === undefined && context.handoffTaskIds?.length) {
+        receipts ??= yield* provide(listTeamCompletionReceipts(scope)).pipe(
+          Effect.mapError(delegationBudgetReadFailure),
+        );
+      }
+      const taskItemId =
+        context.checklistItemId ??
+        (yield* resolveChecklistItemIdFromHandoffs(context.handoffTaskIds, {
+          readContext,
+          resolveSubagent: (id) => Effect.succeed(tasks.get(id)),
+          receipts,
+          initialVisited: [task.id],
+        }));
+      if (taskItemId !== checklistItemId) continue;
+      const { countsAsReview, suppliesVerdict, isImplementation } = classifyChecklistReview({
+        ownerRole: context.ownerRole,
+        fixForReviewTaskId: context.fixForReviewTaskId,
+        task: task.prompt,
+        title: task.title,
+      });
+      if (countsAsReview || (!isReview && suppliesVerdict)) {
+        const result = yield* resolveProjectedSubagentRetryOutcome(task, readChildReviewForBudget);
+        // Active reviews reserve a slot until they finish, crash, or are cancelled.
+        if (countsAsReview && result.outcome !== "crashed" && result.outcome !== "cancelled") {
+          reviewCount += 1;
+        }
+        if (suppliesVerdict && result.verdict !== undefined) {
+          verdicts.push({
+            taskId: task.id,
+            timestampMs: result.timestampMs,
+            verdict: result.verdict,
+          });
+        }
+      } else if (!isReview && isImplementation) {
+        const { outcome } = yield* resolveProjectedSubagentRetryOutcome(
+          task,
+          readChildReviewForBudget,
+        );
+        implementations.push({
+          taskId: task.id,
+          outcome,
+          dispatchedAtMs:
+            safeDateTimeMillis(task.startedAt) ?? safeDateTimeMillis(task.updatedAt) ?? 0,
+          fixForReviewTaskId: context.fixForReviewTaskId,
+        });
+      }
+    }
+
+    const grants = item.capExtensions ?? [];
+    const fixes = countImplementationFixes(verdicts, implementations);
+    const kind = isReview ? "review" : "fix";
+    const count = isReview ? reviewCount : fixes.count;
+    const limit = isReview
+      ? grants.reduce((total, grant) => total + grant.reviewIncrement, MAX_ITEM_REVIEW_PASSES)
+      : grants.reduce((total, grant) => total + grant.fixIncrement, MAX_ITEM_IMPLEMENTATION_FIXES);
+    if (count >= limit && (isReview || fixes.fixForReviewTaskId !== undefined)) {
+      const capExtensionLimit = reachedChecklistCapExtensionLimit(grants.length);
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        cap: { kind, checklistItemId, count, limit },
+        message:
+          `Checklist item ${checklistItemId} has used ${count} ${kind} slots (limit: ${limit}). ` +
+          (capExtensionLimit !== undefined
+            ? `It has reached the maximum of ${capExtensionLimit} cap extensions. Split or revise the checklist item instead of extending its cap further.`
+            : grants.length === 0
+              ? `If rounds are making concrete progress without repeating errors, the active lead may self-extend once via ec_checklist(action: "extend_cap", checklistItemId: "${checklistItemId}", reason: "<progress summary>") before retrying delegate_task. Otherwise escalate to the user.`
+              : `Obtain explicit user authorization, then call ec_checklist(action: "extend_cap", checklistItemId: "${checklistItemId}", reason: "<user authorization>") before retrying delegate_task.`),
+      });
+    }
+    return isReview ? undefined : (fixes.fixForReviewTaskId ?? null);
   });
 
   const withReviewRetryAdmissionGuard = <A>(
@@ -4193,7 +4495,11 @@ const make = Effect.gen(function* () {
             const receipt =
               completionReceiptCacheByTaskId.get(candidate.id)?.receipt ??
               teamReceipts.find((entry) => entry.taskId === candidate.id);
-            const resolved = yield* resolveProjectedSubagentRetryOutcome(candidate, receipt);
+            const resolved = yield* resolveProjectedSubagentRetryOutcome(
+              candidate,
+              readChildReviewBestEffort,
+              receipt,
+            );
             const seq =
               dispatchedSequences?.runId === parentRunId
                 ? dispatchedSequences.sequences.get(candidate.id)
@@ -4219,15 +4525,13 @@ const make = Effect.gen(function* () {
             currentDiffFingerprint,
             checklistItemId: targetChecklistItemId,
             stalledLimit: MAX_STALLED_REVIEW_ATTEMPTS,
-            maxPasses: MAX_ITEM_REVIEW_PASSES,
+            enforcePassCap: false,
           });
           if (streak.trippedReason !== null) {
             return yield* failure(
               "invalid_request",
               formatReviewDelegationRetryCapMessage(streak, {
                 stalledLimit: MAX_STALLED_REVIEW_ATTEMPTS,
-                maxPasses: MAX_ITEM_REVIEW_PASSES,
-                checklistItemId: targetChecklistItemId,
               }),
             );
           }
@@ -4457,6 +4761,92 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError(threadManagementFailure));
     const target = { ...records, providerTurns, contextTransfers: [] };
     return { parent, target, shell, runCount } as const;
+  });
+
+  const readRunReports = (threadId: ThreadId, runIds: ReadonlyArray<RunId>) =>
+    threadManagement.getThreadRecords(threadId, ["runs", "messages", "turnItems"], {
+      runIds,
+      messageRoles: ["assistant"],
+      messageRunIds: runIds,
+      turnItemRunIds: runIds,
+      turnItemTypes: subagentResultTurnItemTypes,
+      turnItemOrdinalTypes: subagentReportToolTypes,
+    });
+
+  const readCompletedRunResult = Effect.fn("OrchestratorMcpService.readCompletedRunResult")(
+    function* (threadId: ThreadId, runId: RunId) {
+      const records = yield* readRunReports(threadId, [runId]);
+      const run = records.runs.find((candidate) => candidate.id === runId);
+      if (run?.status !== "completed") return undefined;
+      const { providerTurns } = yield* threadManagement.getThreadRecords(
+        threadId,
+        ["providerTurns"],
+        {
+          providerTurnAttemptIds: run.activeAttemptId === null ? [] : [run.activeAttemptId],
+        },
+      );
+      const projection = { ...records, providerTurns };
+      let result = subagentResultForRun(projection, run);
+      if (result.messageId === null && result.turnItemId === null) {
+        const controls = yield* threadManagement.getThreadRecords(threadId, ["runs", "messages"], {
+          messageRoles: ["user"],
+          delegatedTaskMessagesOnly: true,
+        });
+        const wakeParents = new Map(
+          controls.messages.flatMap((message) =>
+            message.runId !== null && message.delegatedCompletion !== undefined
+              ? [[message.runId, message.delegatedCompletion.parentRunId] as const]
+              : [],
+          ),
+        );
+        // A linked thread can serve multiple untagged tasks. Only persisted continuation
+        // or completion-wake ancestry proves which earlier untagged run belongs to this one.
+        let ancestor = run;
+        const earlier = delegatedTaskReportRuns(controls, run).filter((candidate) => {
+          if (candidate.ordinal >= run.ordinal) return false;
+          if (run.delegatedTaskId !== undefined) return true;
+          const parentId =
+            ancestor.restartContinuationOfRunId ??
+            ancestor.manualContinuationOfRunId ??
+            ancestor.usageLimitContinuationOfRunId ??
+            wakeParents.get(ancestor.id);
+          if (candidate.id !== parentId) return false;
+          ancestor = candidate;
+          return true;
+        });
+        if (earlier.length > 0) {
+          const reports = yield* readRunReports(threadId, [runId, ...earlier.map((row) => row.id)]);
+          const turns = yield* threadManagement.getThreadRecords(threadId, ["providerTurns"], {
+            providerTurnAttemptIds: earlier.flatMap((row) => row.activeAttemptId ?? []),
+          });
+          result = subagentResultForRun(
+            {
+              ...reports,
+              runs: earlier,
+              providerTurns: [...providerTurns, ...turns.providerTurns],
+            },
+            run,
+          );
+        }
+      }
+      const timeline = yield* threadManagement.getTimelinePage(threadId, {
+        limit: 1,
+        view: "messages",
+      });
+      return {
+        ...result,
+        executedModel: runExecutedModel(projection, run),
+        itemCount: timeline.totalItems,
+      };
+    },
+    Effect.mapError(threadManagementFailure),
+  );
+
+  class ReportKey extends Data.Class<{ threadId: ThreadId; runId: RunId }> {}
+  const completedReports = yield* Cache.make({
+    capacity: 16,
+    timeToLive: "1 minute",
+    lookup: (key: ReportKey) => readCompletedRunResult(key.threadId, key.runId),
   });
 
   const loadProviders = providerRegistry.getProviders;
@@ -4731,7 +5121,6 @@ const make = Effect.gen(function* () {
   const readTask = Effect.fn("OrchestratorMcpService.readTask")(function* (
     scope: McpThreadInvocationScope,
     taskId: NodeId,
-    waitTimedOut = false,
     acknowledgeTerminal = false,
     acknowledgementOperation = "task-status-acknowledge",
     suppressDeliveredResult = false,
@@ -4779,13 +5168,7 @@ const make = Effect.gen(function* () {
       );
     }
     if (task.childThreadId === null) {
-      return yield* readRemoteTask(
-        scope,
-        task,
-        waitTimedOut,
-        acknowledgeTerminal,
-        suppressDeliveredResult,
-      );
+      return yield* readRemoteTask(scope, task, acknowledgeTerminal, suppressDeliveredResult);
     }
     const childControls = yield* threadManagement
       .getThreadRecords(
@@ -4905,13 +5288,14 @@ const make = Effect.gen(function* () {
         ? resultRunIds
         : [...new Set([...resultRunIds, ...failedChildRuns.map((run) => run.id)])];
     const resultRecords = alreadyDelivered
-      ? { messages: [], turnItems: [] }
+      ? emptySubagentResultRecords
       : yield* threadManagement
           .getThreadRecords(task.childThreadId, ["messages", "turnItems"], {
             messageRoles: ["assistant"],
             messageRunIds: resultRunIds,
             turnItemRunIds,
-            turnItemTypes: ["assistant_message", "error", "system_notice"],
+            turnItemTypes: subagentResultTurnItemTypes,
+            turnItemOrdinalTypes: subagentReportToolTypes,
           })
           .pipe(Effect.mapError(threadManagementFailure));
     if (failedChildRuns.length > 0 && resultRecords.turnItems.length > 0) {
@@ -4932,6 +5316,7 @@ const make = Effect.gen(function* () {
       ...childControls,
       messages: [...childControls.messages, ...resultRecords.messages],
       turnItems: resultRecords.turnItems,
+      lastTurnItemOrdinals: resultRecords.lastTurnItemOrdinals,
     };
     const resultText = (run: OrchestrationV2Run) =>
       subagentResultForRun(
@@ -5104,7 +5489,7 @@ const make = Effect.gen(function* () {
         isTerminalTaskStatus(status) || task.completionDelivery?.state === "disposed"
           ? null
           : pendingTaskApproval(childControls, task.id, childRun),
-      waitTimedOut,
+      waitTimedOut: false,
       ...(taskContext !== undefined
         ? { baseSha: taskContext.baseSha }
         : receipt !== undefined
@@ -5178,8 +5563,9 @@ const make = Effect.gen(function* () {
       acpWaitCapMs ?? maxWaitTimeoutMs,
       Math.max(1, requestedTimeoutMs ?? ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS),
     );
-    const delivered = (waited: Option.Option<OrchestratorMcpDelegateTaskResult>) =>
-      Option.isSome(waited) && isTerminalTaskStatus(waited.value.status);
+    const terminalResult = (
+      waited: Option.Option<Option.Option<OrchestratorMcpDelegateTaskResult>>,
+    ) => Option.filter(Option.flatten(waited), (result) => isTerminalTaskStatus(result.status));
     const shouldSkipWakeUpgrade = Effect.gen(function* () {
       const tasks = yield* loadTasks(scope.thread.threadId, [taskId]).pipe(Effect.option);
       const task = Option.getOrUndefined(tasks)?.find((candidate) => candidate.id === taskId);
@@ -5241,16 +5627,22 @@ const make = Effect.gen(function* () {
     // The finalizer runs uninterruptibly, so a cancel right after the wait returns still upgrades.
     const waited = yield* waitForTask(scope, taskId, timeoutMs).pipe(
       Effect.onExit((exit) =>
-        Exit.isSuccess(exit) && delivered(exit.value) ? Effect.void : upgradeWake,
+        Exit.isSuccess(exit) && Option.isSome(terminalResult(exit.value))
+          ? Effect.void
+          : upgradeWake,
       ),
     );
-    const result =
-      Option.isSome(waited) && delivered(waited)
-        ? waited.value
-        : yield* readTask(scope, taskId, Option.isNone(waited), true);
-    if (isTerminalTaskStatus(result.status) && !result.waitTimedOut) {
-      waitDeliveredTaskRunByTaskId.set(taskId, result.latestTerminalRunId ?? result.childRunId);
+    const delivered = terminalResult(waited);
+    const current = Option.isSome(delivered)
+      ? delivered.value
+      : yield* readTask(scope, taskId, true);
+    if (isTerminalTaskStatus(current.status)) {
+      waitDeliveredTaskRunByTaskId.set(taskId, current.latestTerminalRunId ?? current.childRunId);
     }
+    const result =
+      Option.isNone(waited) && (current.status === "queued" || current.status === "running")
+        ? { ...current, waitTimedOut: true }
+        : current;
     const inlineCapBytes = acpCallerInlineCapBytes({
       providerInstanceId: scope.thread.providerInstanceId,
       providers,
@@ -5789,21 +6181,17 @@ const make = Effect.gen(function* () {
           .getThreadRecords(sourceTask.childThreadId, ["messages", "turnItems"], {
             messageRoles: ["assistant"],
             ...(resultRunIds.length > 0 ? { messageRunIds: resultRunIds } : {}),
-            ...(resultRunIds.length > 0 ? { turnItemRunIds: resultRunIds } : {}),
-            turnItemTypes: ["assistant_message", "error", "system_notice"],
+            ...(resultRunIds.length > 0
+              ? { turnItemRunIds: resultRunIds, turnItemOrdinalTypes: subagentReportToolTypes }
+              : {}),
+            turnItemTypes: subagentResultTurnItemTypes,
           })
-          .pipe(
-            Effect.catchCause(() =>
-              Effect.succeed({
-                messages: [] as ReadonlyArray<OrchestrationV2ThreadProjection["messages"][number]>,
-                turnItems: [] as ReadonlyArray<OrchestrationV2TurnItem>,
-              }),
-            ),
-          );
+          .pipe(Effect.catchCause(() => Effect.succeed(emptySubagentResultRecords)));
         const childProjection = {
           ...sourceChildControls,
           messages: [...sourceChildControls.messages, ...resultRecords.messages],
           turnItems: resultRecords.turnItems,
+          lastTurnItemOrdinals: resultRecords.lastTurnItemOrdinals,
         };
         const targetRun = taskResultRun ?? terminalRun ?? childRun;
         const derived =
@@ -5882,6 +6270,7 @@ const make = Effect.gen(function* () {
         priorContext,
         priorSummary,
         priorWorktreePath,
+        literalWorktreePath: sourceChildControls.thread.worktreePath,
         priorBranch,
         hasPriorIsolatedWorktree,
         priorRoot,
@@ -6069,7 +6458,6 @@ const make = Effect.gen(function* () {
   const readRemoteTask = Effect.fn("OrchestratorMcpService.readRemoteTask")(function* (
     scope: McpThreadInvocationScope,
     task: OrchestrationV2Subagent,
-    waitTimedOut: boolean,
     acknowledgeTerminal: boolean,
     suppressDeliveredResult = false,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
@@ -6153,7 +6541,7 @@ const make = Effect.gen(function* () {
       // Its questions and approvals are answered in the environment it runs in.
       hasPendingQuestion: false,
       pendingApproval: null,
-      waitTimedOut,
+      waitTimedOut: false,
       durationMs: elapsedMs(task.startedAt, task.completedAt, !terminal, nowMs),
       activeDurationMs: null,
       usage: null,
@@ -6171,7 +6559,7 @@ const make = Effect.gen(function* () {
       const afterSequence = yield* threadManagement
         .getThreadEventSequence(scope.thread.threadId)
         .pipe(Effect.mapError(streamError));
-      const initial = yield* readTask(scope, taskId, false, true);
+      const initial = yield* readTask(scope, taskId, true);
       if (endsTaskWait(initial)) {
         return Option.some(initial);
       }
@@ -6205,13 +6593,13 @@ const make = Effect.gen(function* () {
         { concurrency: "unbounded" },
       ).pipe(
         Stream.mapError(streamError),
-        Stream.mapEffect(() => readTask(scope, taskId, false, true)),
+        Stream.mapEffect(() => readTask(scope, taskId, true)),
         Stream.filter(endsTaskWait),
         Stream.runHead,
       );
     },
     (effect, _scope, _taskId, timeoutMs) =>
-      effect.pipe(Effect.timeoutOption(Duration.millis(timeoutMs)), Effect.map(Option.flatten)),
+      effect.pipe(Effect.timeoutOption(Duration.millis(timeoutMs))),
   );
 
   const refExists = (cwd: string, revision: string) =>
@@ -7009,7 +7397,7 @@ const make = Effect.gen(function* () {
         },
       ) {
         if (options.checklistItemId === undefined || Option.isNone(store)) return;
-        const checklist = yield* store.value.provide(readTeamChecklist(store.value.scope));
+        const checklist = yield* readDelegationChecklist(store.value);
         const item = checklist.items.find((candidate) => candidate.id === options.checklistItemId);
         if (item === undefined) {
           return yield* failure(
@@ -7078,6 +7466,7 @@ const make = Effect.gen(function* () {
           readonly checklistItemId: string | undefined;
           readonly ownerRole: string | undefined;
           readonly isReviewAttachment?: boolean | undefined;
+          readonly fixForReviewTaskId?: TeamDelegatedTaskContext["fixForReviewTaskId"];
           readonly reviewDiffFingerprint?: string | undefined;
           readonly recordToScratchpad: OrchestratorMcpDelegateTaskInput["recordToScratchpad"];
           readonly handoffTaskIds: ReadonlyArray<NodeId> | undefined;
@@ -7106,9 +7495,7 @@ const make = Effect.gen(function* () {
         if (normalizedRoot === undefined && !hasLifecycle) return;
         if (registration.checklistItemId !== undefined && !isReviewAttach) {
           if (registration.allowFailedReassign === true) {
-            const currentChecklist = yield* store.value.provide(
-              readTeamChecklist(store.value.scope),
-            );
+            const currentChecklist = yield* readDelegationChecklist(store.value);
             const currentItem = currentChecklist.items.find(
               (candidate) => candidate.id === registration.checklistItemId,
             );
@@ -7203,6 +7590,7 @@ const make = Effect.gen(function* () {
             : { resumedFromTaskId: registration.resumedFromTaskId }),
           checklistItemId: registration.checklistItemId,
           ownerRole: registration.ownerRole,
+          fixForReviewTaskId: registration.fixForReviewTaskId,
           baseSha: effectiveBaseSha,
           ...(registration.reviewDiffFingerprint === undefined
             ? {}
@@ -7331,6 +7719,7 @@ const make = Effect.gen(function* () {
           readonly checklistItemId: string | undefined;
           readonly ownerRole: string | undefined;
           readonly isReviewAttachment?: boolean | undefined;
+          readonly fixForReviewTaskId?: TeamDelegatedTaskContext["fixForReviewTaskId"];
           readonly reviewDiffFingerprint?: string | undefined;
           readonly recordToScratchpad: OrchestratorMcpDelegateTaskInput["recordToScratchpad"];
           readonly handoffTaskIds: ReadonlyArray<NodeId> | undefined;
@@ -7482,6 +7871,10 @@ const make = Effect.gen(function* () {
           ...(mergedResumedFrom === undefined ? {} : { resumedFromTaskId: mergedResumedFrom }),
           checklistItemId: mergedChecklistItemId,
           ownerRole: effectiveOwnerRole,
+          fixForReviewTaskId:
+            existing?.fixForReviewTaskId === undefined
+              ? registration.fixForReviewTaskId
+              : existing.fixForReviewTaskId,
           baseSha: existing?.baseSha ?? registration.baseSha,
           ...(mergedReviewDiffFingerprint === undefined
             ? {}
@@ -7521,15 +7914,6 @@ const make = Effect.gen(function* () {
           requestedChecklistItemId !== undefined || input.recordToScratchpad !== undefined;
         // The task's child runs as an ordinary thread there; this thread keeps the task.
         const target = { ...input.target, environmentId };
-        const store = !remoteNeedsTeamLifecycle
-          ? Option.none()
-          : yield* resolveTeamScopeOption(scope.thread.threadId);
-        if (remoteNeedsTeamLifecycle && Option.isNone(store)) {
-          return yield* failure(
-            "invalid_request",
-            "checklistItemId and recordToScratchpad require a configured team scratchpad store.",
-          );
-        }
         const remoteKey = yield* requestKey(input.clientRequestId);
         const remoteCommandId = CommandId.make(
           `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(remoteKey)}`,
@@ -7540,6 +7924,20 @@ const make = Effect.gen(function* () {
         const isRetryOfAcceptedRemote =
           input.clientRequestId !== undefined &&
           (yield* threadManagement.hasReceipt(remoteCommandId));
+        const store =
+          remoteNeedsTeamLifecycle || requestedHandoffTaskIds !== undefined
+            ? yield* resolveDelegationTeamScope(
+                scope.thread.threadId,
+                !isRetryOfAcceptedRemote &&
+                  (requestedChecklistItemId !== undefined || requestedHandoffTaskIds !== undefined),
+              )
+            : Option.none();
+        if (remoteNeedsTeamLifecycle && Option.isNone(store)) {
+          return yield* failure(
+            "invalid_request",
+            "checklistItemId and recordToScratchpad require a configured team scratchpad store.",
+          );
+        }
         const remoteIndependentReviewer = isIndependentReviewerRole(
           input.role,
           input.task,
@@ -7571,6 +7969,17 @@ const make = Effect.gen(function* () {
         const remoteIsReviewAttachment =
           isReviewRoundRole(input.role, input.task, input.title) ||
           requestedOwnerRole?.trim().toLowerCase() === "audit";
+        const remoteBudgetClassification = classifyChecklistReview({
+          ownerRole: requestedOwnerRole,
+          task: input.task,
+          title: input.title,
+        });
+        const resolveRemoteBudgetItemId = () =>
+          resolveDelegationBudgetItemId(scope.thread.threadId, store, {
+            checklistItemId: requestedChecklistItemId,
+            handoffTaskIds: requestedHandoffTaskIds,
+            classification: remoteBudgetClassification,
+          });
         const remoteAdmission = (
           precomputedRemoteFingerprint:
             | { readonly computed: true; readonly value: string | undefined }
@@ -7583,11 +7992,22 @@ const make = Effect.gen(function* () {
               (input.clientRequestId !== undefined &&
                 Option.isSome(store) &&
                 (yield* threadManagement.hasReceipt(remoteCommandId)));
+            let fixForReviewTaskId: TeamDelegatedTaskContext["fixForReviewTaskId"];
             if (!acceptedRemote) {
+              const budgetItemId = yield* resolveRemoteBudgetItemId();
+              fixForReviewTaskId = yield* enforceChecklistDelegationBudget(
+                scope.thread.threadId,
+                store,
+                {
+                  checklistItemId: budgetItemId,
+                  classification: remoteBudgetClassification,
+                },
+              );
               yield* validateChecklistItem(store, {
-                checklistItemId: requestedChecklistItemId,
+                checklistItemId: budgetItemId,
                 claimToken: remoteCommandId,
-                isReviewAttachment: remoteIsReviewAttachment,
+                isReviewAttachment:
+                  remoteIsReviewAttachment || requestedChecklistItemId === undefined,
               });
               yield* preparePreDispatchTeamRegistration(store, {
                 plannedTaskId: plannedRemoteTaskId,
@@ -7597,6 +8017,7 @@ const make = Effect.gen(function* () {
                 checklistItemId: requestedChecklistItemId,
                 ownerRole: requestedOwnerRole,
                 isReviewAttachment: remoteIsReviewAttachment,
+                fixForReviewTaskId,
                 ...(remoteReviewDiffFingerprint === undefined
                   ? {}
                   : { reviewDiffFingerprint: remoteReviewDiffFingerprint }),
@@ -7609,7 +8030,7 @@ const make = Effect.gen(function* () {
               .delegate(scope, {
                 ...input,
                 ...(remoteTokenBudget === undefined ? {} : { tokenBudget: remoteTokenBudget }),
-                ...(remoteNeedsTeamLifecycle && input.clientRequestId === undefined
+                ...(Option.isSome(store) && input.clientRequestId === undefined
                   ? { clientRequestId: remoteKey }
                   : {}),
                 task:
@@ -7646,11 +8067,15 @@ const make = Effect.gen(function* () {
               checklistItemId: requestedChecklistItemId,
               ownerRole: requestedOwnerRole,
               isReviewAttachment: remoteIsReviewAttachment,
+              fixForReviewTaskId,
               ...(remoteReviewDiffFingerprint === undefined
                 ? {}
                 : { reviewDiffFingerprint: remoteReviewDiffFingerprint }),
               recordToScratchpad: input.recordToScratchpad,
-              handoffTaskIds: requestedHandoffTaskIds,
+              handoffTaskIds:
+                acceptedRemote && !remoteNeedsTeamLifecycle && Option.isSome(store)
+                  ? undefined
+                  : requestedHandoffTaskIds,
               baseSha: null,
             });
             if (!acceptedRemote) {
@@ -7683,18 +8108,18 @@ const make = Effect.gen(function* () {
                       : threadManagement.hasReceipt(remoteCommandId),
                   extractTaskId: (id) => id,
                   resolveFingerprintContext: () =>
-                    Effect.succeed({
+                    Effect.map(resolveRemoteBudgetItemId(), (checklistItemId) => ({
                       cwd: undefined,
                       baseSha: null,
-                      checklistItemId: requestedChecklistItemId,
-                    }),
+                      checklistItemId,
+                    })),
                 },
                 remoteAdmission,
               )
             : yield* remoteAdmission(undefined);
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
-          : readTask(scope, taskId, false, true);
+          : readTask(scope, taskId, true);
       }
       const key = yield* requestKey(input.clientRequestId);
       const commandId = stableCommandId({
@@ -7892,7 +8317,13 @@ const make = Effect.gen(function* () {
           }
           const parentNodeId = parentRun.rootNodeId;
           const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
-          const store = yield* resolveTeamScopeOption(scope.thread.threadId);
+          const store = yield* resolveDelegationTeamScope(
+            scope.thread.threadId,
+            !isRetryOfAcceptedDelegation &&
+              (requestedChecklistItemId !== undefined ||
+                requestedHandoffTaskIds !== undefined ||
+                resumeFromTaskId !== undefined),
+          );
           const independentReviewer = isIndependentReviewerRole(
             delegateInput.role,
             delegateInput.task,
@@ -8008,6 +8439,7 @@ const make = Effect.gen(function* () {
             }
             const priorClaimToken = resumeSource?.priorContext?.claimToken;
             const priorChildThreadId = resumeSource?.sourceChildThreadId ?? null;
+            let fixForReviewTaskId: TeamDelegatedTaskContext["fixForReviewTaskId"];
             let effectiveUsageSaver: UsageSaverSettings | undefined;
             let validatedContextWindowTokens: number | null | undefined;
             if (!accepted) {
@@ -8045,25 +8477,33 @@ const make = Effect.gen(function* () {
               const activePeerSubagents = peerAppOwnedSubagents.filter((candidate) =>
                 isOrchestrationV2WorkActive(candidate.status),
               );
-              const readDelegatedTaskContextUnlocked = Effect.fn(
-                "OrchestratorMcpService.readDelegatedTaskContextUnlocked",
-              )(function* (candidateTaskId: NodeId) {
-                const cached = delegatedTaskContextByTaskId.get(candidateTaskId);
-                if (cached !== undefined) return cached;
-                if (Option.isNone(store)) return undefined;
-                const persisted = yield* store.value
-                  .provide(readTeamDelegatedTaskContext(store.value.scope, candidateTaskId))
-                  .pipe(Effect.catchCause(() => Effect.undefined));
-                if (persisted !== undefined) {
-                  delegatedTaskContextByTaskId.set(candidateTaskId, persisted);
-                }
-                return persisted;
+              const classification = classifyChecklistReview({
+                ownerRole: effectiveOwnerRole,
+                task: delegateInput.task,
+                title: delegateInput.title,
               });
+              const budgetItemId = yield* resolveDelegationBudgetItemId(
+                scope.thread.threadId,
+                store,
+                {
+                  checklistItemId: effectiveChecklistItemId,
+                  handoffTaskIds: effectiveHandoffTaskIds,
+                  classification,
+                  subagents: parentSubagents,
+                },
+              );
+              fixForReviewTaskId = yield* enforceChecklistDelegationBudget(
+                scope.thread.threadId,
+                store,
+                {
+                  checklistItemId: budgetItemId,
+                  classification,
+                  subagents: parentSubagents,
+                },
+              );
               if (effectiveChecklistItemId !== undefined && !isReviewAttachment) {
                 const checklistSnapshot = Option.isSome(store)
-                  ? yield* store.value
-                      .provide(readTeamChecklist(store.value.scope))
-                      .pipe(Effect.catchCause(() => Effect.undefined))
+                  ? yield* readDelegationChecklist(store.value)
                   : undefined;
                 const currentChecklistItem = checklistSnapshot?.items.find(
                   (candidate) => candidate.id === effectiveChecklistItemId,
@@ -8074,8 +8514,9 @@ const make = Effect.gen(function* () {
                 if (itemClaimedOrUnknown) {
                   for (const activeCandidate of activePeerSubagents) {
                     const activeContext = yield* readDelegatedTaskContextUnlocked(
+                      store,
                       activeCandidate.id,
-                    );
+                    ).pipe(Effect.catchCause(() => Effect.undefined));
                     if (activeContext?.checklistItemId === effectiveChecklistItemId) {
                       return yield* failure(
                         "invalid_request",
@@ -8091,16 +8532,10 @@ const make = Effect.gen(function* () {
                   `Maximum parallel delegated agents (${effectiveMaxParallelAgents}) are already active on this thread. Wait for an active task to finish or cancel one before delegating another.`,
                 );
               }
-              if (isReviewRoundRole(delegateInput.role, delegateInput.task, delegateInput.title)) {
-                const peerSubagentsById = new Map<NodeId, OrchestrationV2Subagent>(
-                  parentSubagents.map((entry) => [entry.id, entry]),
-                );
-                const reviewRoundChecklistItemId =
-                  effectiveChecklistItemId ??
-                  (yield* resolveChecklistItemIdFromHandoffs(effectiveHandoffTaskIds, {
-                    readContext: readDelegatedTaskContextUnlocked,
-                    resolveSubagent: (id) => Effect.succeed(peerSubagentsById.get(id)),
-                  }));
+              if (
+                budgetItemId === undefined &&
+                isReviewRoundRole(delegateInput.role, delegateInput.task, delegateInput.title)
+              ) {
                 let priorReviewRounds = 0;
                 for (const candidate of peerAppOwnedSubagents) {
                   if (
@@ -8109,45 +8544,31 @@ const make = Effect.gen(function* () {
                   ) {
                     continue;
                   }
-                  const candidateContext = yield* readDelegatedTaskContextUnlocked(candidate.id);
+                  const candidateContext = yield* readDelegatedTaskContextUnlocked(
+                    store,
+                    candidate.id,
+                  ).pipe(Effect.catchCause(() => Effect.undefined));
                   const candidateIsReview = isReviewRoundRole(
                     candidateContext?.ownerRole,
                     candidate.prompt,
                     candidate.title ?? undefined,
                   );
-                  if (!candidateIsReview) continue;
-                  const candidateChecklistItemId =
-                    candidateContext?.checklistItemId ??
-                    (yield* resolveChecklistItemIdFromHandoffs(candidateContext?.handoffTaskIds, {
-                      readContext: readDelegatedTaskContextUnlocked,
-                      resolveSubagent: (id) => Effect.succeed(peerSubagentsById.get(id)),
-                      initialVisited: [candidate.id],
-                    }));
-                  if (
-                    reviewRoundChecklistItemId !== undefined &&
-                    candidateChecklistItemId !== reviewRoundChecklistItemId
-                  ) {
-                    continue;
-                  }
-                  priorReviewRounds += 1;
+                  if (candidateIsReview) priorReviewRounds += 1;
                 }
-                const effectiveMaxReviewRounds =
-                  reviewRoundChecklistItemId !== undefined
-                    ? Math.max(orchestrationPolicy.maxReviewRounds, MAX_ITEM_REVIEW_PASSES)
-                    : orchestrationPolicy.maxReviewRounds;
-                if (priorReviewRounds >= effectiveMaxReviewRounds) {
+                if (priorReviewRounds >= orchestrationPolicy.maxReviewRounds) {
                   return yield* failure(
                     "invalid_request",
-                    `Maximum review rounds (${effectiveMaxReviewRounds}) reached${reviewRoundChecklistItemId === undefined ? "" : ` for checklist item ${reviewRoundChecklistItemId}`}. Escalate remaining issues to the orchestrator or user instead of starting another review loop.`,
+                    `Maximum review rounds (${orchestrationPolicy.maxReviewRounds}) reached. Escalate remaining issues to the orchestrator or user instead of starting another review loop.`,
                   );
                 }
               }
               yield* validateChecklistItem(store, {
-                checklistItemId: effectiveChecklistItemId,
+                checklistItemId: budgetItemId,
                 claimToken: commandId,
                 expectedPreviousClaimToken: priorClaimToken,
                 allowFailedReassign: resumeSource !== undefined,
-                isReviewAttachment,
+                // An inferred budget item does not assign the task to the checklist.
+                isReviewAttachment: isReviewAttachment || effectiveChecklistItemId === undefined,
               });
             }
             let target = yield* resolveTargetRechecking({
@@ -8420,9 +8841,10 @@ const make = Effect.gen(function* () {
               accepted || workspaceStrategy?.type === "worktree"
                 ? undefined
                 : yield* loadChildRootContext(parent.thread, delegateInput.task, {
+                    resumed: resumeSource !== undefined,
                     pinnedRoot:
                       workspaceStrategy?.type === "existing_worktree"
-                        ? workspaceStrategy.worktreePath
+                        ? resumeSource?.literalWorktreePath
                         : undefined,
                     role: delegateInput.role ?? effectiveOwnerRole,
                     delegatedRole: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
@@ -8504,6 +8926,7 @@ const make = Effect.gen(function* () {
                     checklistItemId: effectiveChecklistItemId,
                     ownerRole: effectiveOwnerRole,
                     isReviewAttachment,
+                    fixForReviewTaskId,
                     ...(effectiveReviewDiffFingerprint === undefined
                       ? {}
                       : { reviewDiffFingerprint: effectiveReviewDiffFingerprint }),
@@ -8611,6 +9034,7 @@ const make = Effect.gen(function* () {
                   checklistItemId: effectiveChecklistItemId,
                   ownerRole: effectiveOwnerRole,
                   isReviewAttachment,
+                  fixForReviewTaskId,
                   ...(effectiveReviewDiffFingerprint === undefined
                     ? {}
                     : { reviewDiffFingerprint: effectiveReviewDiffFingerprint }),
@@ -8921,7 +9345,7 @@ const make = Effect.gen(function* () {
 
       return yield* delegateInput.mode === "wait"
         ? awaitTask(scope, taskId, key, delegateInput.timeoutMs)
-        : readTask(scope, taskId, false, true);
+        : readTask(scope, taskId, true);
     }),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
@@ -8929,7 +9353,6 @@ const make = Effect.gen(function* () {
       const result = yield* readTask(
         scope,
         taskId,
-        false,
         true,
         "task-status-acknowledge",
         true,
@@ -8948,7 +9371,6 @@ const make = Effect.gen(function* () {
       const current = yield* readTask(
         scope,
         input.taskId,
-        false,
         false,
         "task-status-acknowledge",
         false,
@@ -9518,21 +9940,35 @@ const make = Effect.gen(function* () {
       const view = input.view ?? "messages";
       const limit = input.limit ?? DEFAULT_THREAD_READ_LIMIT;
       const maxChars = input.maxCharsPerItem ?? DEFAULT_THREAD_ITEM_MAX_CHARS;
+      const reportKey =
+        scope.thread === undefined && input.resultRunId !== undefined
+          ? new ReportKey({ threadId: input.threadId, runId: input.resultRunId })
+          : undefined;
+      if (reportKey !== undefined && !input.textOffset) {
+        yield* Cache.invalidate(completedReports, reportKey);
+      }
+      const report =
+        reportKey === undefined ? undefined : yield* Cache.get(completedReports, reportKey);
       // Client callers (the CLI, older linked environments) page forward from a cursorless read.
       const newestFirst =
         input.beforePosition !== undefined ||
         (input.afterPosition === undefined && scope.thread !== undefined);
-      const rawTimeline = yield* threadManagement
-        .getTimelinePage(input.threadId, {
-          ...(input.afterPosition === undefined ? {} : { afterPosition: input.afterPosition }),
-          ...(newestFirst
-            ? { beforePosition: input.beforePosition ?? Number.POSITIVE_INFINITY }
-            : {}),
-          limit,
-          view,
-          ...(input.itemId === undefined ? {} : { itemId: input.itemId }),
-        })
-        .pipe(Effect.mapError(threadManagementFailure));
+      const rawTimeline =
+        report !== undefined
+          ? { totalItems: report.itemCount, items: [], hasMore: false, hasEarlier: false }
+          : yield* threadManagement
+              .getTimelinePage(input.threadId, {
+                ...(input.afterPosition === undefined
+                  ? {}
+                  : { afterPosition: input.afterPosition }),
+                ...(newestFirst
+                  ? { beforePosition: input.beforePosition ?? Number.POSITIVE_INFINITY }
+                  : {}),
+                limit,
+                view,
+                ...(input.itemId === undefined ? {} : { itemId: input.itemId }),
+              })
+              .pipe(Effect.mapError(threadManagementFailure));
       if (
         callerIsIndependentReviewer &&
         scope.thread !== undefined &&
@@ -9550,6 +9986,53 @@ const make = Effect.gen(function* () {
               ),
             }
           : rawTimeline;
+      const nowMs = yield* Clock.currentTimeMillis;
+      const thread = threadDetail(
+        scope,
+        target,
+        runCount,
+        timeline.totalItems,
+        shell,
+        nowMs,
+        report === undefined &&
+          input.afterPosition === undefined &&
+          input.beforePosition === undefined &&
+          input.itemId === undefined,
+      );
+      let recentRuns = target.runs
+        .toSorted((left, right) => right.ordinal - left.ordinal)
+        .slice(0, runLimit)
+        .map((run) => threadRun(target, run, nowMs));
+      if (report !== undefined) {
+        const offset = input.textOffset ?? 0;
+        const page = (chars: number) => {
+          const end = textPageEnd(report.text, offset, chars);
+          return {
+            thread,
+            recentRuns: recentRuns.slice(0, 1),
+            runResult: {
+              text: report.text.slice(offset, end),
+              messageId: report.messageId,
+              turnItemId: report.turnItemId,
+              executedModel: report.executedModel,
+              nextTextOffset: end < report.text.length ? end : null,
+            },
+            items: [],
+            nextPosition: null,
+            hasMore: false,
+          };
+        };
+        const fits = (chars: number) => linkedReadBytes(page(chars)) <= LINKED_READ_PAYLOAD_BYTES;
+        const chars = Math.min(maxChars, Math.max(1, report.text.length - offset));
+        if (fits(chars)) return page(chars);
+        const fittingChars = longestFitting(1, chars - 1, fits);
+        if (fittingChars === 0)
+          return yield* failure(
+            "orchestration_error",
+            "The linked report metadata exceeds the thread read budget.",
+          );
+        return page(fittingChars);
+      }
       const messageIdsByThread = new Map<ThreadId, Array<MessageId>>();
       for (const row of timeline.items) {
         if (row.item.type !== "user_message" && row.item.type !== "assistant_message") continue;
@@ -9567,22 +10050,14 @@ const make = Effect.gen(function* () {
         { concurrency: 1 },
       );
       const messagesByThreadId = new Map(sourceMessages);
-      const nowMs = yield* Clock.currentTimeMillis;
-      const thread = threadDetail(
-        scope,
-        target,
-        runCount,
-        timeline.totalItems,
-        shell,
-        nowMs,
-        input.afterPosition === undefined &&
-          input.beforePosition === undefined &&
-          input.itemId === undefined,
-      );
-      const recentRuns = target.runs
-        .toSorted((left, right) => right.ordinal - left.ordinal)
-        .slice(0, runLimit)
-        .map((run) => threadRun(target, run, nowMs));
+      const linked = scope.client?.linked === true;
+      if (linked) {
+        const fits = (count: number) =>
+          linkedReadBytes({ thread, recentRuns: recentRuns.slice(0, count), items: [] }) <=
+          LINKED_READ_PAYLOAD_BYTES / 2;
+        if (!fits(recentRuns.length))
+          recentRuns = recentRuns.slice(0, longestFitting(1, recentRuns.length, fits));
+      }
       const { items, start } = timelineItemsWithinBudget(
         { thread, recentRuns, nextPosition: null, hasMore: false, earlierPosition: null },
         timeline.items.map((row) => ({
@@ -9592,7 +10067,14 @@ const make = Effect.gen(function* () {
           ...(input.itemId === undefined ? {} : { textOffset: input.textOffset ?? 0 }),
         })),
         newestFirst,
+        linked,
       );
+      if (linked && linkedReadBytes({ thread, recentRuns, items }) > LINKED_READ_PAYLOAD_BYTES) {
+        return yield* failure(
+          "orchestration_error",
+          "The activity metadata exceeds the thread read budget.",
+        );
+      }
       const page = timeline.items.slice(start, start + items.length);
       const returnedRunIds = new Set(
         page.filter((row) => row.sourceThreadId === target.thread.id).map((row) => row.item.runId),
@@ -9623,7 +10105,8 @@ const make = Effect.gen(function* () {
               messageRoles: ["assistant"],
               messageRunIds: resultRunIds,
               turnItemRunIds: resultRunIds,
-              turnItemTypes: ["assistant_message", "error"],
+              turnItemTypes: subagentResultTurnItemTypes,
+              turnItemOrdinalTypes: subagentReportToolTypes,
             })
             .pipe(Effect.mapError(threadManagementFailure));
           if (
@@ -9637,7 +10120,6 @@ const make = Effect.gen(function* () {
             yield* readTask(
               scope as McpThreadInvocationScope,
               task.id,
-              false,
               true,
               "thread-read-acknowledge",
             );
@@ -9754,6 +10236,11 @@ const make = Effect.gen(function* () {
         runId: result.run?.id ?? null,
         status,
         timedOut: result.timedOut,
+        ...(scope.thread === undefined &&
+        input.untilDelegatedWorkSettled === true &&
+        !result.timedOut
+          ? { supportsRunResult: true as const }
+          : {}),
         ...(wakesCaller ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : {}),
         ...(result.resultRun === undefined
           ? {}

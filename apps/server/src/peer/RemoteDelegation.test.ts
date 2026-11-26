@@ -8,8 +8,11 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
   type OrchestratorMcpThreadReadInput,
+  type OrchestratorMcpThreadReadResult,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -95,10 +98,18 @@ interface TimelineEntry {
   readonly id: TurnItemId;
   readonly runId: RunId;
   readonly text: string;
-  readonly type: "assistant_message" | "error";
+  readonly type: "assistant_message" | "error" | "proposed_plan" | "user_input_request";
 }
 
+type ReportRun = Pick<
+  OrchestrationV2Run,
+  "id" | "ordinal" | "delegatedTaskId" | "manualContinuationOfRunId"
+>;
+
 interface BoxThread {
+  readonly reportBodyReads: Ref.Ref<number>;
+  readonly reportRuns: Ref.Ref<ReadonlyArray<ReportRun>>;
+  readonly reportMessages: Ref.Ref<ReadonlyArray<OrchestrationV2ConversationMessage>>;
   readonly timeline: Ref.Ref<ReadonlyArray<TimelineEntry> | null>;
   readonly pageSize: Ref.Ref<number>;
   readonly holdRefill: Ref.Ref<boolean>;
@@ -159,6 +170,9 @@ interface BoxThread {
 
 const makeBoxThread = Effect.gen(function* () {
   return {
+    reportBodyReads: yield* Ref.make(0),
+    reportRuns: yield* Ref.make<ReadonlyArray<ReportRun>>([]),
+    reportMessages: yield* Ref.make<ReadonlyArray<OrchestrationV2ConversationMessage>>([]),
     timeline: yield* Ref.make<ReadonlyArray<TimelineEntry> | null>(null),
     pageSize: yield* Ref.make(1),
     holdRefill: yield* Ref.make(false),
@@ -273,16 +287,127 @@ const boxToolkitLayer = (thread: BoxThread) => {
       const status = yield* Ref.get(thread.status);
       const runless = yield* Ref.get(thread.runless);
       const model = yield* Ref.get(thread.executedModel);
+      const history = yield* Ref.get(thread.reportRuns);
+      const messages = yield* Ref.get(thread.reportMessages);
       return shell === null
         ? (null as never)
         : {
             ...idleThreadProjection(shell),
-            runs: runless ? [] : [runOf(status)],
+            runs: runless
+              ? []
+              : history.length === 0
+                ? [runOf(status)]
+                : history.map((row) => ({
+                    ...runOf(row.id === runId ? status : "completed"),
+                    ...row,
+                  })),
+            messages,
             providerTurns: (model === null
               ? []
               : [{ runAttemptId: "attempt:box", ordinal: 1, model }]) as never,
           };
     });
+  const timelineRows = Effect.fn("RemoteDelegation.test.timelineRows")(function* (
+    threadId: ThreadId,
+  ) {
+    const reply = yield* Ref.get(thread.reply);
+    const later = yield* Ref.get(thread.laterReply);
+    const queued = yield* Ref.get(thread.queuedReply);
+    const error = yield* Ref.get(thread.error);
+    const laterError = yield* Ref.get(thread.laterError);
+    const restart = yield* Ref.get(thread.restart);
+    const replies = (
+      (yield* Ref.get(thread.timeline)) ?? [
+        ...(reply === null
+          ? []
+          : [
+              {
+                id: TurnItemId.make("item:reply"),
+                runId,
+                text: reply,
+                type: "assistant_message",
+              },
+            ]),
+        ...(error === null
+          ? []
+          : [{ id: TurnItemId.make("item:error"), runId, text: error, type: "error" }]),
+        ...(later === null
+          ? []
+          : [
+              {
+                id: TurnItemId.make("item:later-reply"),
+                runId: boxLaterRunId,
+                text: later,
+                type: "assistant_message",
+              },
+            ]),
+        ...(laterError === null
+          ? []
+          : [
+              {
+                id: TurnItemId.make("item:later-error"),
+                runId: boxLaterRunId,
+                text: laterError,
+                type: "error",
+              },
+            ]),
+        ...(queued === null
+          ? []
+          : [
+              {
+                id: TurnItemId.make("item:queued-reply"),
+                runId: boxQueuedRunId,
+                text: queued,
+                type: "assistant_message",
+              },
+            ]),
+        ...(restart === null
+          ? []
+          : [
+              {
+                id: TurnItemId.make("item:restarted-reply"),
+                runId: continuationOf(restart.of),
+                text: restart.reply,
+                type: "assistant_message",
+              },
+            ]),
+      ]
+    ).map((entry, position) => ({ ...entry, position }));
+    return replies.map(({ id, runId: itemRunId, text, position, type }) => ({
+      position,
+      visibility: "local" as const,
+      sourceThreadId: threadId,
+      sourceItemId: id,
+      item: {
+        id,
+        threadId,
+        runId: itemRunId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: position + 1,
+        status: "completed" as const,
+        title: null,
+        startedAt: DateTime.makeUnsafe(0),
+        completedAt: DateTime.makeUnsafe(0),
+        updatedAt: DateTime.makeUnsafe(0),
+        ...(type === "error"
+          ? { type, failure: { message: text } }
+          : type === "proposed_plan"
+            ? { type, markdown: text, streaming: false }
+            : type === "user_input_request"
+              ? { type, requestId: "request:report", questions: [] }
+              : {
+                  type,
+                  messageId: MessageId.make(`message:${id}`),
+                  text,
+                  streaming: false,
+                }),
+      } as OrchestrationV2TurnItem,
+    }));
+  });
   // One record per command id, as its receipt replays a repeat.
   const recordStop = (commandId: string, kind: "interrupt" | "thread.stop" | "delegated-tasks") =>
     Effect.gen(function* () {
@@ -297,7 +422,47 @@ const boxToolkitLayer = (thread: BoxThread) => {
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
     getThreadShell: shellOf,
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
-    getThreadRecords: (threadId) => projectionOf(threadId),
+    getThreadRecords: (threadId, _fields, filter) =>
+      Effect.gen(function* () {
+        const projection = yield* projectionOf(threadId);
+        if (filter?.delegatedTaskMessagesOnly || filter?.turnItemTypes !== undefined) {
+          yield* Ref.update(thread.reportBodyReads, (reads) => reads + 1);
+        }
+        if (filter?.runIds === undefined) {
+          return {
+            ...projection,
+            messages: filter?.delegatedTaskMessagesOnly ? projection.messages : [],
+          };
+        }
+        const selected = new Set(filter.runIds);
+        const items = (yield* timelineRows(threadId)).map((row) => row.item);
+        const runs = filter.runIds.flatMap((id) => {
+          const run = projection.runs.find((candidate) => candidate.id === id);
+          if (run !== undefined) return [run];
+          return items.some((item) => item.runId === id)
+            ? [{ ...runOf("completed"), id, activeAttemptId: null }]
+            : [];
+        });
+        const turnItems = items.filter((item) => item.runId !== null && selected.has(item.runId));
+        const lastTurnItemOrdinals = new Map<RunId, number>();
+        for (const item of turnItems) {
+          if (filter.turnItemOrdinalTypes?.includes(item.type) && item.runId !== null) {
+            lastTurnItemOrdinals.set(item.runId, item.ordinal);
+          }
+        }
+        return {
+          ...projection,
+          runs,
+          messages: projection.messages.filter(
+            (message) =>
+              message.runId !== null &&
+              selected.has(message.runId) &&
+              (filter.messageRoles?.includes(message.role) ?? true),
+          ),
+          turnItems: turnItems.filter((item) => filter.turnItemTypes?.includes(item.type) ?? true),
+          lastTurnItemOrdinals,
+        };
+      }),
     getRunCount: (threadId) =>
       projectionOf(threadId).pipe(Effect.map((projection) => projection.runs.length)),
     waitForThread: (input) =>
@@ -379,6 +544,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
       }),
     getTimelinePage: (threadId, options) =>
       Effect.gen(function* () {
+        yield* Ref.update(thread.reportBodyReads, (reads) => reads + 1);
         if (options.afterPosition === 299 && options.itemId === undefined) {
           yield* Ref.getAndSet(thread.beforeTail, Effect.void).pipe(Effect.flatten);
         }
@@ -389,110 +555,18 @@ const boxToolkitLayer = (thread: BoxThread) => {
           yield* Deferred.succeed(thread.readStarted, undefined);
           yield* Deferred.await(thread.releaseRead);
         }
-        const reply = yield* Ref.get(thread.reply);
-        const later = yield* Ref.get(thread.laterReply);
-        const queued = yield* Ref.get(thread.queuedReply);
-        const error = yield* Ref.get(thread.error);
-        const laterError = yield* Ref.get(thread.laterError);
-        const restart = yield* Ref.get(thread.restart);
-        // One item per page, with errors available only in the activity view.
-        const replies = (
-          (yield* Ref.get(thread.timeline)) ?? [
-            ...(reply === null
-              ? []
-              : [
-                  {
-                    id: TurnItemId.make("item:reply"),
-                    runId,
-                    text: reply,
-                    type: "assistant_message",
-                  },
-                ]),
-            ...(error === null
-              ? []
-              : [{ id: TurnItemId.make("item:error"), runId, text: error, type: "error" }]),
-            ...(later === null
-              ? []
-              : [
-                  {
-                    id: TurnItemId.make("item:later-reply"),
-                    runId: boxLaterRunId,
-                    text: later,
-                    type: "assistant_message",
-                  },
-                ]),
-            ...(laterError === null
-              ? []
-              : [
-                  {
-                    id: TurnItemId.make("item:later-error"),
-                    runId: boxLaterRunId,
-                    text: laterError,
-                    type: "error",
-                  },
-                ]),
-            ...(queued === null
-              ? []
-              : [
-                  {
-                    id: TurnItemId.make("item:queued-reply"),
-                    runId: boxQueuedRunId,
-                    text: queued,
-                    type: "assistant_message",
-                  },
-                ]),
-            ...(restart === null
-              ? []
-              : [
-                  {
-                    id: TurnItemId.make("item:restarted-reply"),
-                    runId: continuationOf(restart.of),
-                    text: restart.reply,
-                    type: "assistant_message",
-                  },
-                ]),
-          ]
-        ).map((entry, position) => ({ ...entry, position }));
+        const replies = yield* timelineRows(threadId);
         const visible =
           options.itemId === undefined
             ? replies.filter(
-                (entry) => options.view === "activity" || entry.type === "assistant_message",
+                (row) => options.view === "activity" || row.item.type === "assistant_message",
               )
-            : replies.filter((entry) => entry.id === options.itemId);
+            : replies.filter((row) => row.sourceItemId === options.itemId);
         const matching = visible
-          .filter((entry) => entry.position > (options.afterPosition ?? -1))
+          .filter((row) => row.position > (options.afterPosition ?? -1))
           .slice(0, yield* Ref.get(thread.pageSize));
         return {
-          items: matching.map(({ id, runId: itemRunId, text, position, type }) => ({
-            position,
-            visibility: "local" as const,
-            sourceThreadId: threadId,
-            sourceItemId: id,
-            item: {
-              id,
-              threadId,
-              runId: itemRunId,
-              nodeId: null,
-              providerThreadId: null,
-              providerTurnId: null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 1,
-              status: "completed" as const,
-              title: null,
-              startedAt: DateTime.makeUnsafe(0),
-              completedAt: DateTime.makeUnsafe(0),
-              updatedAt: DateTime.makeUnsafe(0),
-              ...(type === "error"
-                ? { type, failure: { message: text } }
-                : {
-                    type: "assistant_message" as const,
-                    messageId: MessageId.make(`message:${id}`),
-                    text,
-                    streaming: false,
-                  }),
-            } as never,
-          })),
+          items: matching,
           totalItems: replies.length,
           hasMore:
             options.itemId === undefined &&
@@ -781,6 +855,7 @@ const makeLaptop = (
       links: Context.get(linking, PeerLinks.PeerLinks),
       settings: Context.get(linking, ServerSettings.ServerSettingsService),
       orchestrator: Context.get(here, Orchestrator.OrchestratorV2),
+      forwarding: Context.get(here, PeerForwarding.PeerForwarding),
       remote: Context.get(here, RemoteDelegation.RemoteDelegation),
       threads: Context.get(here, ThreadManagement.ThreadManagementService),
       projections: Context.get(here, ProjectionStore.ProjectionStoreV2),
@@ -966,26 +1041,65 @@ const taskResult = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>, ta
       ),
     );
 
-const captureThreadReads = (nativeFetch: typeof globalThis.fetch) => {
+const captureThreadReads = (nativeFetch: typeof globalThis.fetch, legacy = false) => {
   const reads: Array<OrchestratorMcpThreadReadInput> = [];
-  const fetch: typeof globalThis.fetch = (input, init) => {
+  const responses = new Map<OrchestratorMcpThreadReadInput, OrchestratorMcpThreadReadResult>();
+  const fetch: typeof globalThis.fetch = async (input, init) => {
     const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
     if (body?.startsWith("{")) {
       const rpc: {
         method?: string;
-        params?: { name?: string; arguments?: OrchestratorMcpThreadReadInput };
+        params?: {
+          name?: string;
+          arguments?: OrchestratorMcpThreadReadInput & { untilDelegatedWorkSettled?: boolean };
+        };
       } = JSON.parse(body);
-      if (
-        rpc.method === "tools/call" &&
-        rpc.params?.name === "ec_thread_read" &&
-        rpc.params.arguments !== undefined
-      ) {
-        reads.push(rpc.params.arguments);
+      if (rpc.method === "tools/call" && rpc.params?.arguments !== undefined) {
+        if (rpc.params.name === "ec_thread_read") {
+          const read = rpc.params.arguments;
+          reads.push(read);
+          const response = await nativeFetch(input, init);
+          const rpcResponse = (await response.clone().json()) as {
+            result: { structuredContent: OrchestratorMcpThreadReadResult };
+          };
+          responses.set(read, rpcResponse.result.structuredContent);
+          return response;
+        }
+        if (legacy && rpc.params.name === "ec_thread_wait") {
+          // Simulate a peer that returns no report capability.
+          delete rpc.params.arguments.untilDelegatedWorkSettled;
+          return nativeFetch(input, {
+            ...init,
+            body: new TextEncoder().encode(JSON.stringify(rpc)),
+          });
+        }
       }
     }
     return nativeFetch(input, init);
   };
-  return { reads, fetch };
+  const expectRefills = (itemId: string, expectedText: string) => {
+    const refills = reads.filter((read) => read.itemId !== undefined);
+    expect(refills.length).toBeGreaterThan(0);
+    let item = reads
+      .slice(0, reads.indexOf(refills[0]!))
+      .flatMap(
+        (read) => responses.get(read)?.items.filter((entry) => entry.itemId === itemId) ?? [],
+      )
+      .at(-1)!;
+    let text = item.text ?? "";
+    let offset = 0;
+    for (const read of refills) {
+      expect(read).toMatchObject({ itemId, textOffset: item.nextTextOffset });
+      expect(read.textOffset).toBeGreaterThan(offset);
+      offset = read.textOffset!;
+      item = responses.get(read)!.items[0]!;
+      expect(item.itemId).toBe(itemId);
+      text += item.text ?? "";
+    }
+    expect(item.nextTextOffset ?? null).toBeNull();
+    expect(text).toBe(expectedText);
+  };
+  return { reads, fetch, expectRefills };
 };
 
 it.effect("a task delegated to the box wakes the laptop's parent when it ends there", () =>
@@ -1124,6 +1238,222 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect.each([
+  "structured plan",
+  "escaped plan",
+  "report before an acknowledgement",
+  "corrected plan",
+  "plan followed by an acknowledgement",
+  "earlier owned plan",
+  "untagged continuation",
+  "completion wake",
+  "different task",
+  "unowned history",
+] as const)("persists the linked run's canonical summary (%s)", (scenario) => {
+  const wireBytes: number[] = [];
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+
+      const timelineEntry = (
+        runId: RunId,
+        type: TimelineEntry["type"],
+        text: string,
+      ): TimelineEntry => ({
+        id: TurnItemId.make(`item:${text.slice(0, 16)}`),
+        runId,
+        type,
+        text,
+      });
+      const summary =
+        scenario === "escaped plan"
+          ? "Serialization budget sample\n" + "\u0001".repeat(12_000)
+          : scenario === "structured plan" || scenario === "earlier owned plan"
+            ? `## Plan\n${"Test the fallback, then switch to the new configuration.\n".repeat(90)}Verify the result.`
+            : "The fallback caused the regression. The updated configuration fixes the issue, and both scoped tests now pass.";
+      const silent =
+        scenario === "earlier owned plan" ||
+        scenario === "untagged continuation" ||
+        scenario === "completion wake" ||
+        scenario === "different task" ||
+        scenario === "unowned history";
+      if (scenario === "escaped plan") {
+        yield* Ref.set(thread.reportRuns, [
+          ...Array.from({ length: 49 }, (_, ordinal) => ({
+            id: RunId.make("run:older:" + ordinal),
+            ordinal: ordinal + 1,
+          })),
+          { id: boxRunId, ordinal: 50 },
+        ]);
+      }
+      const plan = timelineEntry(boxQueuedRunId, "proposed_plan", summary);
+      if (silent) {
+        const owner = scenario === "earlier owned plan" ? NodeId.make("task:owned") : undefined;
+        const monitor = RunId.make("run:monitor");
+        yield* Ref.set(thread.reportRuns, [
+          { id: boxQueuedRunId, ordinal: 1, delegatedTaskId: owner },
+          { id: monitor, ordinal: 2, delegatedTaskId: owner },
+          {
+            id: boxRunId,
+            ordinal: 3,
+            delegatedTaskId: scenario === "different task" ? NodeId.make("task:other") : owner,
+            ...(scenario === "untagged continuation"
+              ? { manualContinuationOfRunId: boxQueuedRunId }
+              : {}),
+          },
+          { id: boxLaterRunId, ordinal: 4, delegatedTaskId: owner },
+        ]);
+        const notice = (runId: RunId): OrchestrationV2ConversationMessage => ({
+          id: MessageId.make(`notice:${runId}`),
+          runId,
+          threadId: ThreadId.make("thread:box"),
+          nodeId: null,
+          role: "user",
+          text: "Work updated.",
+          streaming: false,
+          attachments: [],
+          createdBy: "system",
+          creationSource: "server",
+          createdAt: DateTime.makeUnsafe(0),
+          updatedAt: DateTime.makeUnsafe(0),
+        });
+        yield* Ref.set(thread.reportMessages, [
+          {
+            ...notice(monitor),
+            notification: { source: { kind: "monitor" }, outcome: "updated", summary: "Updated." },
+          },
+          ...(scenario === "completion wake"
+            ? [
+                {
+                  ...notice(boxRunId),
+                  delegatedCompletion: { parentRunId: boxQueuedRunId, generation: 1, taskIds: [] },
+                },
+              ]
+            : []),
+        ]);
+        yield* Ref.set(thread.timeline, [
+          plan,
+          timelineEntry(monitor, "assistant_message", "Monitor update."),
+          timelineEntry(boxLaterRunId, "assistant_message", "Unrelated later run."),
+        ]);
+      } else {
+        yield* Ref.set(thread.timeline, [
+          timelineEntry(boxRunId, "assistant_message", "I will inspect the configuration first."),
+          ...(scenario === "corrected plan"
+            ? [timelineEntry(boxRunId, "proposed_plan", "Use the original configuration.")]
+            : []),
+          ...(scenario === "plan followed by an acknowledgement"
+            ? [timelineEntry(boxRunId, "proposed_plan", summary)]
+            : []),
+          timelineEntry(boxRunId, "user_input_request", "Confirm the scope"),
+          ...(scenario === "structured plan" || scenario === "escaped plan"
+            ? [timelineEntry(boxRunId, "proposed_plan", summary)]
+            : [
+                ...(scenario === "plan followed by an acknowledgement"
+                  ? []
+                  : [timelineEntry(boxRunId, "assistant_message", summary)]),
+                timelineEntry(boxRunId, "assistant_message", "Done."),
+              ]),
+          timelineEntry(boxLaterRunId, "assistant_message", "Unrelated later run."),
+        ]);
+      }
+      const delegated = yield* delegateToBox(a);
+      yield* Ref.set(thread.status, "completed");
+      const report = yield* a.forwarding.readThread(parentScope, box.environmentId, {
+        threadId: delegated.remoteChild.threadId,
+        resultRunId: boxRunId,
+        maxCharsPerItem: 20,
+      });
+      const owned = scenario !== "unowned history" && scenario !== "different task";
+      const expected = owned ? summary : "Child task completed without an assistant result.";
+      expect(report).toMatchObject({
+        runResult: {
+          text: expected.slice(0, 20),
+          turnItemId: owned ? `item:${summary.slice(0, 16)}` : null,
+          nextTextOffset: 20,
+        },
+      });
+      if (scenario === "escaped plan" || scenario === "earlier owned plan") {
+        const reads = yield* Ref.get(thread.reportBodyReads);
+        const page = yield* a.forwarding.readThread(parentScope, box.environmentId, {
+          threadId: delegated.remoteChild.threadId,
+          resultRunId: boxRunId,
+          ...(scenario === "earlier owned plan" ? { textOffset: 20 } : {}),
+          runLimit: 50,
+          maxCharsPerItem: scenario === "escaped plan" ? 20_000 : 400,
+        });
+        if (scenario === "escaped plan") {
+          expect(page.runResult?.nextTextOffset).toBeGreaterThan(0);
+          expect(wireBytes.at(-1)).toBeLessThanOrEqual(30_000);
+          yield* a.forwarding.readThread(parentScope, box.environmentId, {
+            threadId: delegated.remoteChild.threadId,
+            view: "activity",
+            runLimit: 50,
+            maxCharsPerItem: 20_000,
+          });
+          expect(wireBytes.at(-1)).toBeLessThanOrEqual(30_000);
+          const continuation = yield* a.forwarding.readThread(parentScope, box.environmentId, {
+            threadId: delegated.remoteChild.threadId,
+            view: "activity",
+            afterPosition: 1,
+            maxCharsPerItem: 20_000,
+          });
+          expect(wireBytes.at(-1)).toBeLessThanOrEqual(30_000);
+          const item = continuation.items[0]!;
+          expect(item.nextTextOffset).toBeGreaterThan(0);
+          const refill = yield* a.forwarding.readThread(parentScope, box.environmentId, {
+            threadId: delegated.remoteChild.threadId,
+            itemId: item.itemId,
+            textOffset: item.nextTextOffset!,
+            maxCharsPerItem: 20_000,
+          });
+          expect(wireBytes.at(-1)).toBeLessThanOrEqual(30_000);
+          expect(refill.items[0]?.nextTextOffset).toBeGreaterThan(item.nextTextOffset!);
+        } else {
+          expect(page.runResult?.text).toBe(expected.slice(20, 420));
+          const next = yield* a.forwarding.readThread(parentScope, box.environmentId, {
+            threadId: delegated.remoteChild.threadId,
+            resultRunId: boxRunId,
+            textOffset: 420,
+            maxCharsPerItem: 400,
+          });
+          expect(next.runResult?.text).toBe(expected.slice(420, 820));
+          expect(yield* Ref.get(thread.reportBodyReads)).toBe(reads);
+        }
+      }
+      yield* Deferred.succeed(thread.finished, undefined);
+
+      expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
+        status: "completed",
+        result: expected,
+      });
+      const status = yield* a.call("task_status", { taskId: delegated.taskId });
+      expect(status.structuredContent).toMatchObject({ status: "completed", summary: expected });
+    }),
+  ).pipe(
+    Effect.provide(NodeHttpServer.layerTest),
+    Effect.updateService(FetchHttpClient.Fetch, (nativeFetch) => async (input, init) => {
+      const response = await nativeFetch(input, init);
+      if (
+        scenario === "escaped plan" &&
+        init?.body instanceof Uint8Array &&
+        new TextDecoder().decode(init.body).includes('"ec_thread_read"')
+      ) {
+        wireBytes.push((await response.clone().arrayBuffer()).byteLength);
+      }
+      return response;
+    }),
+  );
+});
 
 it.effect.each(["no active parent run", "a newer run owned by another provider"] as const)(
   "preserves remote observation guards with %s",
@@ -1692,7 +2022,7 @@ it.effect.each(["tail-error", "middle-error", "reply-fallback", "cancel-refill"]
   "reads a failed task through full activity pages (%s)",
   (scenario) =>
     Effect.gen(function* () {
-      const { reads, fetch } = captureThreadReads(yield* FetchHttpClient.Fetch);
+      const { reads, fetch, expectRefills } = captureThreadReads(yield* FetchHttpClient.Fetch);
       return yield* Effect.scoped(
         Effect.gen(function* () {
           const thread = yield* makeBoxThread;
@@ -1762,9 +2092,14 @@ it.effect.each(["tail-error", "middle-error", "reply-fallback", "cancel-refill"]
           const forwards = pages.slice(1).map((read) => read.afterPosition ?? -1);
           expect(forwards).toEqual([...forwards].sort((left, right) => left - right));
           expect(new Set(forwards).size).toBe(forwards.length);
-          const refills = reads.filter((read) => read.itemId !== undefined);
-          expect(refills[0]).toMatchObject({ itemId: "selected", textOffset: middle ? 1 : 20_000 });
-          if (scenario !== "cancel-refill") expect(refills).toHaveLength(middle ? 3 : 2);
+          if (scenario === "cancel-refill") {
+            expect(reads.find((read) => read.itemId !== undefined)).toMatchObject({
+              itemId: "selected",
+              textOffset: 1,
+            });
+          } else {
+            expectRefills("selected", result);
+          }
         }),
       ).pipe(
         Effect.provide(NodeHttpServer.layerTest),
@@ -1784,9 +2119,9 @@ it.effect.each([
   "no-run",
   "cancelled",
   "interrupted",
-] as const)("reads a successful task with an aligned tail probe (%s)", (scenario) =>
+] as const)("reads a successful task with an older peer's aligned tail probe (%s)", (scenario) =>
   Effect.gen(function* () {
-    const { reads, fetch } = captureThreadReads(yield* FetchHttpClient.Fetch);
+    const { reads, fetch, expectRefills } = captureThreadReads(yield* FetchHttpClient.Fetch, true);
     return yield* Effect.scoped(
       Effect.gen(function* () {
         const thread = yield* makeBoxThread;
@@ -1866,6 +2201,7 @@ it.effect.each([
               : result,
           });
         }
+        expect(reads.every((read) => read.resultRunId === undefined)).toBe(true);
         const pages = reads.filter((read) => read.itemId === undefined && read.limit === 100);
         // The thread's final page starts at its canonical 100-item boundary.
         const tailPosition = Math.floor((timeline.length - 1) / 100) * 100 - 1;
@@ -1896,10 +2232,8 @@ it.effect.each([
             expect(rest).toHaveLength(0);
           }
         }
-        const refills = reads.filter((read) => read.itemId !== undefined);
-        expect(refills).toHaveLength(scenario === "long" ? 4 : 0);
-        if (scenario === "long")
-          expect(refills.map((read) => read.textOffset)).toEqual([20_000, 40_000, 60_000, 80_000]);
+        if (scenario === "long") expectRefills("selected", result);
+        else expect(reads.every((read) => read.itemId === undefined)).toBe(true);
       }),
     ).pipe(
       Effect.provide(NodeHttpServer.layerTest),

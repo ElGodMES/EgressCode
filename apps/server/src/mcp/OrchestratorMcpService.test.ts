@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -8,9 +9,11 @@ import {
   DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
   DEFAULT_AGENT_ROLES,
   EnvironmentId,
+  EventId,
   GitCommandError,
   MessageId,
   NodeId,
+  PlanId,
   ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS,
   ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
@@ -60,6 +63,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
@@ -84,6 +88,8 @@ import { buildUnavailableProviderSnapshot } from "../provider/unavailableProvide
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerConfig from "../config.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { resolveRegisteredProjectLessonPath } from "./projectLessonStorage.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   claimChecklistItemForDelegation,
@@ -150,6 +156,32 @@ const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
 );
+
+const literalSeedRoot = "/fixture/seed ";
+
+function seedFilesystem(fs: FileSystem.FileSystem, literal: string, trimmed: string) {
+  const physical = (target: string) => {
+    for (const [virtual, directory] of [
+      [literalSeedRoot, literal],
+      [literalSeedRoot.trim(), trimmed],
+    ] as const) {
+      if (target.startsWith(virtual + "/")) return directory + target.slice(virtual.length);
+    }
+    return target;
+  };
+  return Layer.merge(
+    NodePath.layerPosix,
+    Layer.succeed(
+      FileSystem.FileSystem,
+      FileSystem.FileSystem.of({
+        ...fs,
+        stat: (target) => fs.stat(physical(target)),
+        readFileString: (target, encoding) => fs.readFileString(physical(target), encoding),
+        readDirectory: (target) => fs.readDirectory(physical(target)),
+      }),
+    ),
+  );
+}
 
 describe("OrchestratorMcpService", () => {
   it.effect("retries terminal acknowledgement with a fresh command id", () =>
@@ -1894,6 +1926,8 @@ describe("OrchestratorMcpService provider resolution", () => {
     "child question",
     "child approval",
     "Node fetch's 300 s idle timeout",
+    "wait timeout racing with completion",
+    "wait timeout racing with interruption",
   ] as const)("a task wait still returns on %s", (wake) =>
     Effect.gen(function* () {
       const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
@@ -1908,7 +1942,13 @@ describe("OrchestratorMcpService provider resolution", () => {
           : wake === "child question" || wake === "child approval"
             ? "runtime-request.updated"
             : "subagent.updated";
-      const terminal = wake.endsWith("completion");
+      const terminalRace =
+        wake === "wait timeout racing with completion"
+          ? "completed"
+          : wake === "wait timeout racing with interruption"
+            ? "interrupted"
+            : undefined;
+      const terminal = wake.endsWith("completion") || terminalRace !== undefined;
       let ready = false;
       const task = () => ({
         id: taskId,
@@ -1920,8 +1960,9 @@ describe("OrchestratorMcpService provider resolution", () => {
         driver: "codex",
         childThreadId,
         model: "gpt-5.4",
-        status: ready && terminal ? "completed" : "running",
-        result: ready && wake === "parent completion" ? "done" : null,
+        status: ready && terminal ? (terminalRace ?? "completed") : "running",
+        result:
+          ready && (wake === "parent completion" || terminalRace !== undefined) ? "done" : null,
       });
       const child = () =>
         ({
@@ -1931,7 +1972,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               id: childRunId,
               ordinal: 1,
               status:
-                wake === "nested child completion" || (ready && terminal) ? "completed" : "running",
+                wake === "nested child completion" || (ready && terminal)
+                  ? (terminalRace ?? "completed")
+                  : "running",
               startedAt: DateTime.makeUnsafe(0),
               completedAt: ready && terminal ? DateTime.makeUnsafe(1) : null,
             },
@@ -1971,6 +2014,11 @@ describe("OrchestratorMcpService provider resolution", () => {
               ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
                   Stream.drain,
                   Stream.concat(Stream.fromQueue(events)),
+                  Stream.ensuring(
+                    Effect.sync(() => {
+                      if (terminalRace !== undefined) ready = true;
+                    }),
+                  ),
                 )
               : Stream.never,
           dispatch: () =>
@@ -1999,6 +2047,19 @@ describe("OrchestratorMcpService provider resolution", () => {
           .delegateTask(scope, { task: "Review the change.", mode: "wait" })
           .pipe(Effect.forkChild);
         yield* Deferred.await(subscribed);
+        if (terminalRace !== undefined) {
+          // Persist the outcome as the timed-out subscription closes, without publishing a wake.
+          yield* TestClock.adjust(Duration.millis(ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS));
+          const result = yield* Fiber.join(waiting);
+          assert.equal(result.status, terminalRace);
+          assert.isFalse(result.waitTimedOut);
+          assert.equal(result.summary, "done");
+          const status = yield* service.taskStatus(scope, taskId);
+          assert.equal(status.status, terminalRace);
+          assert.isFalse(status.waitTimedOut);
+          assert.include(status.summary ?? "", "Result already returned by delegate_task");
+          return;
+        }
         if (wake === "Node fetch's 300 s idle timeout") {
           // Nothing is written during the wait, so undici drops the call at 300 s, before any handle.
           const beforeClientTimeout = yield* Fiber.join(waiting).pipe(
@@ -3391,6 +3452,9 @@ describe("OrchestratorMcpService provider resolution", () => {
           const dependencies = Layer.mergeAll(
             NodeServices.layer,
             NodeCrypto.layer,
+            ServerConfig.layerTest(primaryRoot, { prefix: "ec-delegate-context-state-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               hasReceipt: () => Effect.succeed(false),
               assertProviderInstanceEnabled: () => Effect.void,
@@ -3542,120 +3606,242 @@ describe("OrchestratorMcpService provider resolution", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("scopes pre-injected lessons to the requested delegate_task role", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-delegate-role-lessons-" });
-        yield* fs.writeFileString(path.join(root, "AGENTS.md"), "# Role Lessons Root\n");
-        yield* fs.makeDirectory(path.join(root, ".agents"), { recursive: true });
-        yield* fs.writeFileString(
-          path.join(root, ".agents", "lessons.md"),
-          [
-            "## 2026-11-22",
-            "- [coder-scoped] Keep durable queue order when editing.",
-            '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
-            "- [reviewer-scoped] Check receipts against the diff.",
-            '  <!-- ec_lesson: {"roles":["reviewer"],"severity":"high"} -->',
-          ].join("\n"),
-        );
+  it.effect.each([
+    "literal",
+    "default",
+    "explicit",
+    "legacy",
+    "wrong-project",
+    "wrong-root",
+    "later-run",
+    "shell",
+    "ancestor",
+    "retarget",
+  ] as const)(
+    "scopes pre-injected lessons to the requested delegate_task role with %s selection",
+    (selection) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-delegate-role-lessons-" });
+          const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-delegate-role-state-" });
+          const configLayer = ServerConfig.layerTest(root, baseDir).pipe(
+            Layer.provide(NodeServices.layer),
+          );
+          const secondary = yield* fs.makeTempDirectoryScoped();
+          yield* fs.writeFileString(path.join(secondary, "AGENTS.md"), "# Secondary Role Root");
+          if (selection === "literal") {
+            const skill = path.join(root, ".agents", "skills", "receipt-review");
+            yield* fs.makeDirectory(skill, { recursive: true });
+            yield* fs.writeFileString(path.join(skill, "SKILL.md"), "# Receipt review");
+          }
+          const restricted = "Validate queue receipts before publishing decisions.";
+          const registry = Layer.mock(ProjectStore.ProjectStoreV2)({
+            list: () =>
+              Effect.succeed([{ projectId, workspaceRoot: root } as ProjectStore.ProjectRow]),
+          });
+          const storedPath = (yield* Effect.gen(function* () {
+            const { stateDir } = yield* ServerConfig.ServerConfig;
+            return yield* resolveRegisteredProjectLessonPath(root, stateDir, projectId);
+          }).pipe(Effect.provide(Layer.merge(configLayer, registry))))!;
+          yield* fs.makeDirectory(path.dirname(storedPath), { recursive: true });
+          yield* fs.writeFileString(
+            storedPath,
+            [
+              "## 2026-11-22",
+              `- 33445566 ${restricted}`,
+              '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+            ].join("\n"),
+          );
+          yield* fs.writeFileString(path.join(root, "AGENTS.md"), "# Role Lessons Root\n");
+          yield* fs.makeDirectory(path.join(root, ".agents"), { recursive: true });
+          yield* fs.writeFileString(
+            path.join(root, ".agents", "lessons.md"),
+            [
+              "## 2026-11-22",
+              "- [coder-scoped] Keep durable queue order when editing.",
+              '  <!-- ec_lesson: {"roles":["coder"],"severity":"high"} -->',
+              "- [reviewer-scoped] Check receipts against the diff.",
+              '  <!-- ec_lesson: {"roles":["reviewer"],"severity":"high"} -->',
+              `- ${restricted}`,
+            ].join("\n"),
+          );
 
-        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
-        const recordedTasks = yield* Ref.make<ReadonlyArray<unknown>>([]);
-        const dependencies = Layer.mergeAll(
-          NodeServices.layer,
-          NodeCrypto.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
-            hasReceipt: () => Effect.succeed(false),
-            assertProviderInstanceEnabled: () => Effect.void,
-            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
-            getThreadRecords: (threadId) =>
-              Ref.get(recordedTasks).pipe(
-                Effect.map((tasks) =>
-                  threadId === parentThreadId ? parentProjection(tasks) : childProjection,
+          const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+          const recordedTasks = yield* Ref.make<ReadonlyArray<unknown>>([]);
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            registry,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getProjectThreadRecords: ({ threadId }) => {
+                const record = parentProjection([]);
+                const launch = {
+                  ...record.runs[0]!,
+                  workspacePreparation:
+                    selection === "default"
+                      ? { type: "root" as const }
+                      : {
+                          type: "root" as const,
+                          root: selection === "literal" ? literalSeedRoot : root,
+                        },
+                };
+                const proof = {
+                  projectId:
+                    selection === "wrong-project" ? ProjectId.make("another-project") : projectId,
+                  root: selection === "wrong-root" ? secondary : root,
+                };
+                const proven = { ...launch, lessonRootBinding: proof };
+                const runs =
+                  selection === "ancestor" && threadId === parentThreadId
+                    ? []
+                    : selection === "later-run"
+                      ? [{ ...proven, ordinal: 2 }, launch]
+                      : [selection === "legacy" || selection === "literal" ? launch : proven];
+                return Effect.succeed({ ...record, runs });
+              },
+              getThreadShell: () =>
+                Effect.succeed({ ...liveThreadShell(childThreadId), projectId }),
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              getThreadRecords: (threadId) =>
+                Ref.get(recordedTasks).pipe(
+                  Effect.map((tasks) =>
+                    threadId === parentThreadId
+                      ? {
+                          ...parentProjection(tasks),
+                          messages: [
+                            { ...childProjection.messages[0]!, text: "Check the queue receipts." },
+                          ],
+                          thread: {
+                            ...parentProjection(tasks).thread,
+                            ...(selection === "shell" ? { worktreePath: root } : {}),
+                            ...(selection === "ancestor"
+                              ? {
+                                  delegatedFrom: {
+                                    threadId: childThreadId,
+                                    environmentId: scope.environmentId,
+                                    title: "Ancestor",
+                                  },
+                                }
+                              : {}),
+                          },
+                        }
+                      : childProjection,
+                  ),
                 ),
-              ),
-            delegatedTaskResultPending: () => Effect.succeed(false),
-            dispatch: (command) =>
-              Effect.gen(function* () {
-                yield* Ref.update(dispatched, (prev) => [...prev, command]);
-                if (command.type === "delegated_task.request") {
-                  const current = yield* Ref.get(recordedTasks);
-                  const createdTask = {
-                    id: NodeId.make(`node:role-lessons-${current.length + 1}`),
-                    threadId: parentThreadId,
-                    origin: "app_owned" as const,
-                    childThreadId,
-                    providerInstanceId: codexInstanceId,
-                    driver: "codex",
-                    model: "gpt-5.4",
-                    prompt: command.task,
-                    status: "completed",
-                    result: "ok",
-                  };
-                  yield* Ref.set(recordedTasks, [...current, createdTask]);
-                  return {
-                    sequence: current.length + 1,
-                    storedEvents: [{ event: { type: "subagent.updated", payload: createdTask } }],
-                  } as never;
-                }
-                return { sequence: 99, storedEvents: [] } as never;
-              }),
-          }),
-          ServerSettings.layerTest({
-            agentRoleAssignments: {
-              reviewer: { instanceId: codexInstanceId, model: "gpt-5.4" },
-            },
-          }),
-          providerRegistryLayer([
-            providerSnapshot({
-              instanceId: codexInstanceId,
-              driver: ProviderDriverKind.make("codex"),
-              model: "gpt-5.4",
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  yield* Ref.update(dispatched, (prev) => [...prev, command]);
+                  if (command.type === "delegated_task.request") {
+                    const current = yield* Ref.get(recordedTasks);
+                    const createdTask = {
+                      id: NodeId.make(`node:role-lessons-${current.length + 1}`),
+                      threadId: parentThreadId,
+                      origin: "app_owned" as const,
+                      childThreadId,
+                      providerInstanceId: codexInstanceId,
+                      driver: "codex",
+                      model: "gpt-5.4",
+                      prompt: command.task,
+                      status: "completed",
+                      result: "ok",
+                    };
+                    yield* Ref.set(recordedTasks, [...current, createdTask]);
+                    return {
+                      sequence: current.length + 1,
+                      storedEvents: [{ event: { type: "subagent.updated", payload: createdTask } }],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
             }),
-          ]),
-          adapterRegistryLayer([codexInstanceId]),
-          Layer.mock(ProjectService.ProjectService)({
-            getById: (requestedId) =>
-              Effect.succeed(
-                requestedId === projectId
-                  ? Option.some({
-                      id: projectId,
-                      title: "Role Lessons",
-                      workspaceRoot: root,
-                    } as Project)
-                  : Option.none(),
-              ),
-          }),
-          Layer.mock(SecretRequests.SecretRequests)({}),
-          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-        );
+            ServerSettings.layerTest({
+              additionalWorkspaceRoots: [secondary],
+              agentRoleAssignments: {
+                reviewer: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              },
+            }),
+            providerRegistryLayer([
+              providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                model: "gpt-5.4",
+              }),
+            ]),
+            adapterRegistryLayer([codexInstanceId]),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (requestedId) =>
+                Effect.succeed(
+                  requestedId === projectId
+                    ? Option.some({
+                        id: projectId,
+                        title: "Role Lessons",
+                        workspaceRoot: root,
+                      } as Project)
+                    : Option.none(),
+                ),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
 
-        yield* Effect.gen(function* () {
-          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          yield* service.delegateTask(scope, {
-            task: "Check the queue receipts.",
-            clientRequestId: "role-lessons-omitted",
-          });
-          yield* service.delegateTask(scope, {
-            role: "review",
-            task: "Check the queue receipts.",
-            clientRequestId: "role-lessons-review",
-          });
-        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* service.delegateTask(scope, {
+              task:
+                selection === "retarget"
+                  ? `Check the queue receipts in ${secondary}`
+                  : "Check the queue receipts.",
+              clientRequestId: "role-lessons-omitted",
+            });
+            yield* service.delegateTask(scope, {
+              role: "review",
+              task: "Check the queue receipts.",
+              clientRequestId: "role-lessons-review",
+            });
+          }).pipe(
+            (effect) =>
+              selection === "literal"
+                ? Effect.provide(effect, seedFilesystem(fs, root, secondary))
+                : effect,
+            Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))),
+          );
 
-        const prompts = (yield* Ref.get(dispatched)).flatMap((cmd) =>
-          cmd.type === "delegated_task.request" ? [cmd.task] : [],
-        );
-        assert.lengthOf(prompts, 2);
-        assert.include(prompts[0], "[coder-scoped]");
-        assert.include(prompts[0], "[reviewer-scoped]");
-        assert.include(prompts[1], "[reviewer-scoped]");
-        assert.notInclude(prompts[1], "[coder-scoped]");
-      }),
-    ).pipe(Effect.provide(NodeServices.layer)),
+          const prompts = (yield* Ref.get(dispatched)).flatMap((cmd) =>
+            cmd.type === "delegated_task.request" ? [cmd.task] : [],
+          );
+          assert.lengthOf(prompts, 2);
+          if (selection === "retarget") {
+            assert.include(prompts[0], "# Secondary Role Root");
+            assert.notInclude(prompts[0], restricted);
+            return;
+          }
+          assert.include(prompts[0], "# Role Lessons Root");
+          assert.notInclude(prompts[0], "# Secondary Role Root");
+          if (selection === "literal") {
+            assert.include(prompts[0], "receipt-review (.agents/skills/receipt-review/SKILL.md)");
+            assert.include(prompts[0], "[reviewer-scoped]");
+          }
+          if (selection !== "default" && selection !== "explicit") {
+            assert.notInclude(prompts[0], `[33445566] ${restricted}`);
+            assert.include(prompts[1], restricted);
+            return;
+          }
+          assert.include(prompts[0], "[coder-scoped]");
+          assert.include(prompts[0], "[reviewer-scoped]");
+          assert.include(prompts[0], `[33445566] ${restricted}`);
+          assert.include(prompts[1], "# Role Lessons Root");
+          assert.notInclude(prompts[1], restricted);
+          assert.include(prompts[1], "[reviewer-scoped]");
+          assert.notInclude(prompts[1], "[coder-scoped]");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
@@ -5593,8 +5779,8 @@ describe("OrchestratorMcpService provider resolution", () => {
       }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
-  it.effect.each(["local", "remote"] as const)(
-    "a blocking %s delegation cancelled mid-wait wakes its parent like an async task",
+  it.effect.each(["local", "remote", "planner"] as const)(
+    "blocking %s delegation persists the Plan Mode summary or preserves the wake on cancellation",
     (placement) =>
       Effect.gen(function* () {
         const driver = ProviderDriverKind.make("codex");
@@ -5677,6 +5863,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         ).pipe(Layer.provide(layerWatchedThreads));
         const layerTest = layerOrchestratorService.pipe(
           Layer.provideMerge(layerWatchedThreads),
+          Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-wait-" })),
           Layer.provide(
             Layer.mergeAll(
               NodeServices.layer,
@@ -5722,7 +5909,10 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
           const call = yield* service
             .delegateTask(scope, {
-              task: "Review the change.",
+              task: placement === "planner" ? "Plan the routing change." : "Review the change.",
+              ...(placement === "planner"
+                ? { role: "planner", recordToScratchpad: { heading: "Routing plan" } }
+                : {}),
               ...(placement === "remote"
                 ? { target: { environmentId: remoteChild.environmentId } }
                 : {}),
@@ -5731,6 +5921,98 @@ describe("OrchestratorMcpService provider resolution", () => {
             })
             .pipe(Effect.forkChild);
           yield* Deferred.await(waiting);
+          if (placement === "planner") {
+            const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+            const childId = task.childThreadId!;
+            const child = yield* orchestrator.getThreadProjection(childId);
+            const run = child.runs[0]!;
+            assert.equal(child.thread.interactionMode, "plan");
+            assert.include(
+              child.messages.find((message) => message.id === run.userMessageId)?.text ?? "",
+              "[[egresscode:planner:v1]]",
+            );
+            const now = yield* DateTime.now;
+            const markdown =
+              "## Routing plan\n\n1. Reproduce the fallback.\n2. Update and verify the routing.";
+            const item = (ordinal: number, id: string) => ({
+              id: TurnItemId.make(id),
+              threadId: childId,
+              runId: run.id,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal,
+              status: "completed" as const,
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            });
+            const planItem = {
+              ...item(3, "item:planner-plan"),
+              type: "proposed_plan",
+              planId: PlanId.make("plan:routing"),
+              markdown,
+              streaming: false,
+            } as const;
+            const turnItems = [
+              {
+                ...item(1, "item:planner-commentary"),
+                type: "assistant_message",
+                phase: "commentary",
+                messageId: MessageId.make("message:planner-commentary"),
+                text: "I'll inspect the routing before proposing a plan.",
+                streaming: false,
+              },
+              {
+                ...item(2, "item:planner-tool"),
+                type: "command_execution",
+                input: "rg routing",
+              },
+              planItem,
+            ] as const;
+            const eventSink = yield* EventSink.EventSinkV2;
+            yield* eventSink.write({
+              commandId: CommandId.make("command:planner:complete"),
+              events: [
+                ...turnItems.map((turnItem) => ({
+                  id: EventId.make(`event:${turnItem.id}`),
+                  type: "turn-item.updated" as const,
+                  threadId: childId,
+                  runId: run.id,
+                  occurredAt: now,
+                  payload: turnItem,
+                })),
+                {
+                  id: EventId.make("event:planner:completed-run"),
+                  type: "run.updated",
+                  threadId: childId,
+                  runId: run.id,
+                  occurredAt: now,
+                  payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+                },
+              ],
+            });
+            yield* orchestrator.recoverDelegatedTask(childId);
+            const waited = yield* Fiber.join(call);
+            const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+            const transfer = parent.contextTransfers.find(
+              (entry) => entry.type === "subagent_result",
+            );
+            const recorded = (yield* readTeamScratchpad(parentThreadId)).entries.find(
+              (entry) => entry.heading === "Routing plan",
+            );
+            assert.equal(parent.subagents.find((entry) => entry.id === task.id)?.result, markdown);
+            assert.equal(transfer?.sourcePoint.turnItemId, planItem.id);
+            assert.equal(waited.status, "completed");
+            assert.equal(waited.summary, markdown);
+            assert.equal(waited.resultContextTransferId, transfer?.id);
+            assert.isFalse(waited.waitTimedOut);
+            assert.isTrue(recorded?.text.endsWith(`\n${markdown}`));
+            return;
+          }
           // A steered Claude parent cancels the tools/call, which interrupts this fiber.
           yield* Fiber.interrupt(call);
           const parent = yield* orchestrator.getThreadProjection(parentThreadId);
@@ -10111,7 +10393,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
     "removed",
     "manually completed",
     "record only",
-  ] as const)("settles delegated team metadata and preserves completion receipts (%s)", (outcome) =>
+  ] as const)("settles delegated summary and completion receipts (%s)", (outcome) =>
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -10141,7 +10423,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               : "failed";
         const summary =
           terminalStatus === "completed"
-            ? "Implemented feature.\n\nRan the route tests."
+            ? "Implemented the routing change.\n\nThe focused route regression passed, including the fallback case."
             : "Provider reported a terminal error.\nRetry after restoring the fixture.";
         const checklistItemId =
           outcome === "opt-out" || outcome === "record only" ? undefined : "item-feature";
@@ -10178,9 +10460,10 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           delegatedTaskResultPending: () => Effect.succeed(false),
           cancelDelegatedTask: () => Ref.set(settledRef, true),
+          getThreadEventSequence: () => Effect.succeed(0),
           listAppOwnedChildThreadIds: () => Effect.succeed([]),
           getThreadShell: (id) => Effect.succeed(shells[id] ?? null),
-          getThreadRecords: (threadId) =>
+          getThreadRecords: (threadId, _fields, filter) =>
             Effect.all([Ref.get(recordedTaskRef), Ref.get(settledRef)]).pipe(
               Effect.map(([recordedTask, isSettled]) => {
                 if (threadId === parentThreadId) {
@@ -10200,7 +10483,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                             model: "gpt-5.4",
                             prompt: recordedTask.prompt,
                             status: isSettled ? terminalStatus : ("running" as const),
-                            result: isSettled ? summary : null,
+                            result: isSettled && outcome !== "record only" ? summary : null,
                             completionDelivery: isSettled
                               ? { state: "acknowledged" as const }
                               : undefined,
@@ -10260,6 +10543,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                     ? [
                         {
                           id: "turn-item:test-cmd",
+                          runId: childRunId,
+                          ordinal: 1,
                           type: "command_execution",
                           status: "completed",
                           input: "vp test run src/feature.test.ts",
@@ -10270,6 +10555,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                         },
                         {
                           id: "turn-item:custom-verify",
+                          runId: childRunId,
+                          ordinal: 2,
                           type: "command_execution",
                           status: "completed",
                           input: "node scripts/custom-verify.mjs",
@@ -10278,8 +10565,27 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                           startedAt: DateTime.makeUnsafe(225),
                           completedAt: DateTime.makeUnsafe(245),
                         },
-                      ]
+                        ...(outcome === "record only"
+                          ? [summary, "Done."].map((body, index) => ({
+                              id: TurnItemId.make(`turn-item:summary-${index}`),
+                              messageId: MessageId.make(`message:summary-${index}`),
+                              runId: childRunId,
+                              ordinal: 3 + index,
+                              type: "assistant_message",
+                              text: body,
+                            }))
+                          : []),
+                      ].filter(
+                        (item) =>
+                          outcome !== "record only" ||
+                          (filter?.turnItemTypes?.some((type) => type === item.type) ?? true),
+                      )
                     : [],
+                  ...(isSettled &&
+                  outcome === "record only" &&
+                  filter?.turnItemOrdinalTypes?.includes("command_execution")
+                    ? { lastTurnItemOrdinals: new Map([[childRunId, 2]]) }
+                    : {}),
                 } as unknown as OrchestrationV2ThreadProjection;
               }),
             ),
@@ -10288,6 +10594,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               if (command.type === "delegated_task.request") {
                 const id = NodeId.make("node:mcp-receipts-task-1");
                 yield* Ref.set(recordedTaskRef, { id, prompt: command.task });
+                if (outcome === "record only") yield* Ref.set(settledRef, true);
                 return {
                   sequence: 1,
                   storedEvents: [
@@ -10414,11 +10721,29 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                   recordToScratchpad: { heading: "Route report", author: "Coder" },
                 }),
             task: "Implement src/feature.ts and verify.",
-            mode: "async",
+            mode: outcome === "record only" ? "wait" : "async",
             clientRequestId: "delegate-shared-receipt",
           });
+          if (outcome === "record only") {
+            assert.equal(delegated.status, "completed");
+            assert.isNull(delegated.baseSha ?? null);
+            assert.equal(delegated.summary, summary);
+            yield* Effect.all(
+              [
+                service.taskStatus(scope, delegated.taskId),
+                service.taskStatus(scope, delegated.taskId),
+              ],
+              { concurrency: 2 },
+            );
+            const entries = (yield* readTeamScratchpad(parentThreadId)).entries;
+            const recorded = entries.filter((entry) => entry.heading === "Route report");
+            assert.lengthOf(recorded, 1);
+            assert.equal(recorded[0]?.author, "Coder");
+            assert.isTrue(recorded[0]?.text.endsWith(`\n${delegated.summary}`));
+            return;
+          }
           assert.equal(delegated.status, "running");
-          assert.equal(delegated.baseSha ?? null, outcome === "record only" ? null : baseSha);
+          assert.equal(delegated.baseSha ?? null, baseSha);
           assert.isUndefined(delegated.receipt);
           assert.equal((yield* listTeamReservations(scratchpadScope)).length, 2);
 
@@ -10495,7 +10820,6 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             return;
           }
           assert.include(notes, "[Coder] Route report");
-          if (outcome === "record only") return;
           assert.equal(settled.baseSha, baseSha);
           assert.isDefined(settled.receipt);
           assert.equal(settled.receipt?.taskId, delegated.taskId);
@@ -12677,6 +13001,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             prefix: "ec-resume-worktree-iso-",
           });
           const path = yield* Path.Path;
+          yield* baseFs.writeFileString(path.join(workspaceRoot, "AGENTS.md"), "# Parent Rules");
           yield* baseFs.writeFileString(
             path.join(isolatedWorktreePath, "AGENTS.md"),
             "# Isolated Worktree Rules\nStay inside the resumed checkout.\n",
@@ -12708,7 +13033,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
             ...liveThreadShell(threadId),
             projectId: testProjectId,
-            worktreePath: threadId === testParentThreadId ? workspaceRoot : isolatedWorktreePath,
+            worktreePath: threadId === testParentThreadId ? workspaceRoot : literalSeedRoot,
             branch: threadId === testParentThreadId ? "main" : isolatedBranch,
             ...(threadId !== testParentThreadId
               ? {
@@ -12898,7 +13223,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               childThreadId: child1Id,
               registrationState: "bound",
               baseSha: originalBaseSha,
-              root: isolatedWorktreePath,
+              root: literalSeedRoot.trim(),
             });
 
             const resume1 = yield* service.delegateTask(resumeScope, {
@@ -12928,22 +13253,25 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             for (const cmd of commands) {
               assert.deepEqual(cmd.workspaceStrategy, {
                 type: "existing_worktree",
-                worktreePath: isolatedWorktreePath,
+                worktreePath: literalSeedRoot.trim(),
                 branch: isolatedBranch,
               });
-              assert.include(
-                cmd.task,
-                `<preinjected_workspace_context root="${isolatedWorktreePath}">`,
-              );
+              assert.include(cmd.task, `<preinjected_workspace_context root="${literalSeedRoot}">`);
               assert.include(cmd.task, "# Isolated Worktree Rules");
+              assert.notInclude(cmd.task, "# Parent Rules");
               assert.include(cmd.task, "- worktreeReused: true");
               assert.include(cmd.task, `- originalBaseSha: ${originalBaseSha}`);
             }
             const cwds = yield* Ref.get(gitCwdsRef);
             assert.isTrue(cwds.length >= 2);
-            assert.isTrue(cwds.every((cwd) => cwd === isolatedWorktreePath));
+            assert.isTrue(cwds.every((cwd) => cwd === literalSeedRoot.trim()));
           }).pipe(
-            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+            Effect.provide(
+              Layer.merge(
+                OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies)),
+                seedFilesystem(baseFs, isolatedWorktreePath, workspaceRoot),
+              ),
+            ),
           );
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
