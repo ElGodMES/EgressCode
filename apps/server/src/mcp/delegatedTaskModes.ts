@@ -38,6 +38,7 @@ const READ_ONLY_SPECIALIST_ROLE_IDS = new Set<SpecialistAgentRoleId>([
   "researcher",
   "reviewer",
   "security-reviewer",
+  "performance-specialist",
 ]);
 const INDEPENDENT_REVIEWER_ROLE_IDS = new Set<string>([
   "review",
@@ -56,7 +57,7 @@ const VERIFICATION_ROLE_IDS = new Set<string>([
 const REVIEW_ROUND_ROLE_IDS = new Set<string>(["review", "reviewer", "security-reviewer"]);
 
 const SPECIALIST_TOKEN_GROUP =
-  "security[-_ ]reviewer|test[-_ ]engineer|performance[-_ ]specialist|integration[-_ ]specialist|architect|researcher|implementer|debugger|reviewer";
+  "security[-_ ]reviewer|test[-_ ]engineer|performance[-_ ](?:specialist|inspector)|integration[-_ ]specialist|architect|researcher|implementer|debugger|reviewer";
 const SPECIALIST_HEADER_RE = new RegExp(
   `^(?:#+\\s*)?(?:team\\s+)?(${SPECIALIST_TOKEN_GROUP})\\b(?:\\s*\\([^)]*\\))?(?:\\s*[:.\\-\\u2014]|\\s*$)`,
   "i",
@@ -78,6 +79,7 @@ function normalizeSpecialistRoleToken(
     .trim()
     .toLowerCase()
     .replace(/[\s_]+/g, "-");
+  if (normalized === "performance-inspector") return "performance-specialist";
   return SPECIALIST_ROLE_ID_SET.has(normalized) ? (normalized as SpecialistAgentRoleId) : undefined;
 }
 
@@ -92,9 +94,10 @@ function inferSpecialistRoleFromHeader(
     if (fromTitle !== undefined) return fromTitle;
   }
   if (prompt === undefined || prompt === null || prompt.length === 0) return undefined;
-  const fromPromptRole = normalizeSpecialistRoleToken(delegatedRoleFromPrompt(prompt));
+  const withoutBrief = prompt.replace(/<role_brief>[\s\S]*?<\/role_brief>/g, "");
+  const fromPromptRole = normalizeSpecialistRoleToken(delegatedRoleFromPrompt(withoutBrief));
   if (fromPromptRole !== undefined) return fromPromptRole;
-  const cleaned = stripDelegatedPromptMarker(promptStart(prompt)).trimStart();
+  const cleaned = stripDelegatedPromptMarker(promptStart(withoutBrief)).trimStart();
   const firstLine = cleaned.split(/\r?\n/, 1)[0]?.trim() ?? "";
   if (firstLine.length === 0) return undefined;
   const headerMatch =
@@ -124,6 +127,16 @@ export function resolveSpecialistRoleId(
     default:
       return undefined;
   }
+}
+
+export function isReadOnlySpecialistRole(
+  role: string | null | undefined,
+  prompt?: string | null | undefined,
+  title?: string | null | undefined,
+): boolean {
+  const specialist =
+    normalizeSpecialistRoleToken(role) ?? inferSpecialistRoleFromHeader(prompt, title);
+  return specialist !== undefined && READ_ONLY_SPECIALIST_ROLE_IDS.has(specialist);
 }
 
 export function isIndependentReviewerRole(
@@ -391,6 +404,7 @@ export interface DelegatedTaskPromptOptions {
   readonly preinjectedRootContext?: string | undefined;
   readonly handoffContext?: string | undefined;
   readonly roles?: ReadonlyArray<AgentRole> | undefined;
+  readonly configuredRoleBrief?: string | undefined;
 }
 
 export function leafInspectorLimitMessage(maxActiveLeafInspectors: number): string {
@@ -604,16 +618,7 @@ export function reconcilePreinjectedStandingPreamble(
     .replaceAll(INSPECTOR_PREINJECTED_STANDING_PREAMBLE, INSPECTOR_STANDING_PREAMBLE);
 }
 
-const READ_ONLY_DELEGATED_ROLES = new Set([
-  "inspector",
-  "planner",
-  "review",
-  "reviewer",
-  "research",
-  "researcher",
-  "architect",
-  "security-reviewer",
-]);
+const READ_ONLY_DELEGATED_ROLES = new Set(["inspector", "planner", "review", "research"]);
 
 export function isReadOnlyDelegatedRole(
   role: string | null | undefined,
@@ -624,25 +629,10 @@ export function isReadOnlyDelegatedRole(
     ?.trim()
     .toLowerCase()
     .replace(/[\s_]+/g, "-");
-  if (normalizedRole !== undefined && normalizedRole.length > 0) {
-    if (READ_ONLY_DELEGATED_ROLES.has(normalizedRole)) {
-      return true;
-    }
-    const headerSpecialist = inferSpecialistRoleFromHeader(prompt, title);
-    return headerSpecialist !== undefined && READ_ONLY_SPECIALIST_ROLE_IDS.has(headerSpecialist);
-  }
-  const headerSpecialist = inferSpecialistRoleFromHeader(prompt, title);
-  if (headerSpecialist !== undefined) {
-    return READ_ONLY_SPECIALIST_ROLE_IDS.has(headerSpecialist);
-  }
-  if (prompt === undefined || prompt === null || prompt.length === 0) {
-    return false;
-  }
-  const inferred = delegatedRoleFromPrompt(prompt)
-    ?.trim()
-    .toLowerCase()
-    .replace(/[\s_]+/g, "-");
-  return inferred !== undefined && READ_ONLY_DELEGATED_ROLES.has(inferred);
+  return (
+    isReadOnlySpecialistRole(role, prompt, title) ||
+    READ_ONLY_DELEGATED_ROLES.has(normalizedRole || delegatedRoleFromPrompt(prompt) || "")
+  );
 }
 
 function hasDelegatedTurnItemEdits(
@@ -733,6 +723,7 @@ function resolveDelegatedRoleBrief(
   if (role === undefined || role === "general") {
     return undefined;
   }
+  if (options?.configuredRoleBrief?.trim()) return undefined;
   const configuredRoles = options?.roles;
   const specialistToken = normalizeSpecialistRoleToken(role);
   if (configuredRoles === undefined && specialistToken === undefined) {
@@ -744,6 +735,14 @@ function resolveDelegatedRoleBrief(
   return task.includes(prompt) ? undefined : prompt;
 }
 
+function formatConfiguredRoleBrief(
+  task: string,
+  options: DelegatedTaskPromptOptions | undefined,
+): string {
+  const brief = options?.configuredRoleBrief?.trim();
+  return !brief || task.includes(brief) ? "" : `\n\n<role_brief>\n${brief}\n</role_brief>`;
+}
+
 function roleToolMap(role: string | undefined): string | undefined {
   switch (role?.toLowerCase()) {
     case "coder":
@@ -751,7 +750,6 @@ function roleToolMap(role: string | undefined): string | undefined {
     case "implementer":
     case "debugger":
     case "test-engineer":
-    case "performance-specialist":
     case "integration-specialist":
       return CODER_TOOL_MAP;
     case "reviewer":
@@ -760,6 +758,7 @@ function roleToolMap(role: string | undefined): string | undefined {
       return REVIEWER_TOOL_MAP;
     case "architect":
     case "researcher":
+    case "performance-specialist":
       return INSPECTOR_TOOL_MAP;
     default:
       return undefined;
@@ -782,7 +781,7 @@ Act as the Inspector leaf sub-agent for this task.${briefSection}
 
 ${LEAF_INSPECTOR_TOOL_GUARDRAIL}
 
-${preamble}
+${preamble}${formatConfiguredRoleBrief(task, options)}
 
 ${INSPECTOR_TOOL_MAP}
 
@@ -796,9 +795,10 @@ function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): 
     resolveDelegatedRoleBrief("planner", task, options) ??
     'Plan read-only: ground in AGENTS.md, ec_ws_map, and ec_ws_symbols (or delegate_task with role: "inspector") to verify signatures/callers, then record scoped atomic ec_checklist specs (files, acceptanceCriteria, verifyCmd) without exploratory dead-ends.';
   const preinjected = hasActualPreinjectedWorkspaceContext(task, options);
+  const configuredBrief = formatConfiguredRoleBrief(task, options);
   const body = preinjected
-    ? `${PLANNER_TOOL_MAP}\n\n${preinjectedPromptHead(options)}${task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`
-    : `${STANDING_CHILD_PREAMBLE}\n\n${PLANNER_TOOL_MAP}${formatDelegatedPromptContext(options)}\n\n${task}`;
+    ? `${PLANNER_TOOL_MAP}\n\n${preinjectedPromptHead(options)}${task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`
+    : `${STANDING_CHILD_PREAMBLE}${configuredBrief}\n\n${PLANNER_TOOL_MAP}${formatDelegatedPromptContext(options)}\n\n${task}`;
   return `${PLANNER_PROMPT_MARKER}
 
 Act as the planner sub-agent for this task.
@@ -810,14 +810,15 @@ ${PLANNER_TOOL_SURFACE_GUARDRAIL}
 ${body}`;
 }
 
-/** The task as its child receives it, with the role the caller asked for. */
+/** The task as its child receives it, with the resolved role in the launch header. */
 export function taskPrompt(
-  input: OrchestratorMcpDelegateTaskInput,
+  input: Pick<OrchestratorMcpDelegateTaskInput, "task" | "role" | "isolation" | "title">,
   options?: DelegatedTaskPromptOptions,
 ): string {
   if (input.role === "inspector") return leafInspectorTaskPrompt(input.task, options);
   if (input.role === "planner") return plannerTaskPrompt(input.task, options);
   const preinjected = hasActualPreinjectedWorkspaceContext(input.task, options);
+  const configuredBrief = formatConfiguredRoleBrief(input.task, options);
   const explicitRole = input.role as string | undefined;
   const headerSpecialist = inferSpecialistRoleFromHeader(input.task, input.title);
   const effectiveSpecialist =
@@ -833,8 +834,8 @@ export function taskPrompt(
     effectiveSpecialist === undefined
   ) {
     return preinjected
-      ? `${preinjectedPromptHead(options)}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`
-      : `${STANDING_CHILD_PREAMBLE}${formatDelegatedPromptContext(options)}\n\n${input.task}`;
+      ? `${preinjectedPromptHead(options)}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`
+      : `${STANDING_CHILD_PREAMBLE}${configuredBrief}${formatDelegatedPromptContext(options)}\n\n${input.task}`;
   }
   const roleLabel =
     explicitRole !== undefined && explicitRole !== "general" ? explicitRole : effectiveSpecialist!;
@@ -842,26 +843,25 @@ export function taskPrompt(
     headerSpecialist !== undefined || normalizeSpecialistRoleToken(explicitRole) !== undefined
       ? (effectiveSpecialist ?? roleLabel)
       : roleLabel;
-  const normalizedRoleLabel = roleLabel.toLowerCase();
+  const isReadOnlySpecialist =
+    effectiveSpecialist !== undefined && READ_ONLY_SPECIALIST_ROLE_IDS.has(effectiveSpecialist);
+  const promptRole = isReadOnlySpecialist ? effectiveSpecialist : roleLabel;
+  const normalizedPromptRole = promptRole.toLowerCase();
   const roleBrief =
     resolveDelegatedRoleBrief(briefLookupRole, input.task, options) ??
-    ((normalizedRoleLabel === "review" || normalizedRoleLabel === "reviewer") &&
+    ((normalizedPromptRole === "review" || normalizedPromptRole === "reviewer") &&
     !input.task.includes(REVIEWER_FALLBACK_BRIEF)
       ? REVIEWER_FALLBACK_BRIEF
       : undefined);
   const roleBriefSection = roleBrief === undefined ? "" : `${roleBrief}\n\n`;
-  const isReadOnlyNonDefaultSpecialist =
-    effectiveSpecialist !== undefined &&
-    READ_ONLY_SPECIALIST_ROLE_IDS.has(effectiveSpecialist) &&
-    !(explicitRole === "review" && headerSpecialist === undefined);
-  const readOnlyGuardrailSection = isReadOnlyNonDefaultSpecialist
+  const readOnlyGuardrailSection = isReadOnlySpecialist
     ? `${READ_ONLY_SPECIALIST_TOOL_GUARDRAIL}\n\n`
     : "";
   const toolMap = roleToolMap(effectiveSpecialist ?? roleLabel);
   const toolMapSection = toolMap === undefined ? "" : `\n\n${toolMap}`;
   if (!preinjected) {
-    return `Act as the ${roleLabel} sub-agent for this task.\n\n${roleBriefSection}${readOnlyGuardrailSection}${STANDING_CHILD_PREAMBLE}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`;
+    return `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${readOnlyGuardrailSection}${STANDING_CHILD_PREAMBLE}${configuredBrief}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`;
   }
   const head = preinjectedPromptHead(options);
-  return `Act as the ${roleLabel} sub-agent for this task.\n\n${roleBriefSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}`;
+  return `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`;
 }

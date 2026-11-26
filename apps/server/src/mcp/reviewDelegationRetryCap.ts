@@ -300,7 +300,6 @@ function isImplementationDelegationRole(role: string | undefined): boolean {
     role === "implementation" ||
     role === "implementer" ||
     role === "debugger" ||
-    role === "performance-specialist" ||
     role === "integration-specialist"
   );
 }

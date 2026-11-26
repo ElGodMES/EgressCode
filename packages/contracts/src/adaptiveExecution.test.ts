@@ -500,6 +500,28 @@ describe("SPECIALIST_AGENT_ROLES, ServerSettings, and UsageProviderKind", () => 
     }
   });
 
+  it("updates the persisted Performance Inspector preset without replacing custom briefs", () => {
+    const legacy = {
+      id: "performance-specialist",
+      label: "Performance Specialist",
+      prompt:
+        "Team Performance Specialist. Analyze hot paths, algorithmic complexity, memory churn, token overhead, and unnecessary I/O or renders. Propose or implement measured optimizations with before/after evidence and scoped eccode.ec_verify checks.",
+    };
+    const saved = { ...legacy, routineModelSelection: null };
+    const custom = { ...legacy, label: "Custom Profiler", prompt: "Profile only the renderer." };
+    const preset = SPECIALIST_AGENT_ROLES.find((role) => role.id === legacy.id);
+
+    expect(preset).toMatchObject({
+      id: legacy.id,
+      label: "Performance Inspector",
+      prompt: expect.stringMatching(/read-only.*Profile.*Never edit source files\./),
+    });
+    expect(decodeServerSettings({ agentRoles: [saved] }).agentRoles).toEqual([
+      { ...preset, routineModelSelection: null },
+    ]);
+    expect(decodeServerSettings({ agentRoles: [custom] }).agentRoles).toEqual([custom]);
+  });
+
   it("decodes legacy ServerSettings without adaptive fields and round-trips project overrides", () => {
     const legacy = decodeServerSettings({});
     expect(legacy.adaptiveExecution).toEqual(DEFAULT_ADAPTIVE_EXECUTION_SETTINGS);

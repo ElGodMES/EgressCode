@@ -322,6 +322,17 @@ describe("reviewDelegationRetryCap", () => {
     });
   });
 
+  it.each([
+    { ownerRole: "performance-specialist", fixForReviewTaskId: NodeId.make("node:failed-review") },
+    { task: "Act as the performance-specialist sub-agent for this task." },
+  ])("does not count Performance Inspector dispatches as fixes %j", (input) => {
+    assert.deepEqual(classifyChecklistReview(input), {
+      countsAsReview: false,
+      suppliesVerdict: false,
+      isImplementation: false,
+    });
+  });
+
   const legacyHeaderClassifications = {
     review: { countsAsReview: true, suppliesVerdict: true, isImplementation: false },
     audit: { countsAsReview: true, suppliesVerdict: false, isImplementation: false },
@@ -334,7 +345,8 @@ describe("reviewDelegationRetryCap", () => {
     ["  bRiEf : [iMpLeMeNtEr]  apply the patch  ", "implementation"],
     ["[Team Debugger]: isolate the fault", "implementation"],
     ["## Implementer (parser): fix the crash", "implementation"],
-    ["Performance_Specialist - measure allocations", "implementation"],
+    ["Performance_Specialist - measure allocations", "neutral"],
+    ["Performance Inspector: measure allocations", "neutral"],
     ["[Integration Specialist] verify callbacks", "implementation"],
     ["Team Coder. Apply the patch", "implementation"],
     ["Implementation — patch parser", "implementation"],

@@ -146,57 +146,43 @@ describe("buildAgentTeamLeadPrompt", () => {
       /first cap hit.*concrete progress.*without repeating errors.*self-extend once/,
     );
     expect(leadPrompt).toMatch(/later extensions or stalled rounds.*explicit user approval/);
+    expect(leadPrompt).toContain("Transient disconnect: retry once with same `clientRequestId`");
     expect(leadPrompt).toContain(
-      "On transient MCP disconnect from `delegate_task`, immediately retry once with the exact same `clientRequestId`.",
-    );
-    expect(leadPrompt).toContain(
-      "Call `ec_build_hint` per root (`path` + read/written `files`) before build/release",
+      "Before build/release: `ec_build_hint` per root (`path` + read/written `files`)",
     );
     const executionLoop = leadPrompt.split("12. Execution loop:")[1];
-    expect(executionLoop).toContain('Use the returned `summary` after `mode: "wait"`');
-    expect(executionLoop).toContain('For `mode: "async"` wakeups, call `task_status` only');
+    expect(executionLoop).toContain('`mode: "wait"`: use `summary`, no poll');
+    expect(executionLoop).toContain("Async wake: `task_status` only");
     expect(executionLoop?.match(/task_status/g)).toHaveLength(1);
     expect(leadPrompt).not.toContain("\u2014");
-    expect(leadPrompt).toContain("Omit the id when Planner creates a multi-item checklist.");
+    expect(leadPrompt).toContain(
+      "`checklistItemId` unless Planner creates a multi-item checklist.",
+    );
     for (const routingRule of [
-      "fast path (<=2 files",
+      "Fast path (<=2 files",
       "skip Planner",
       'isolation: "shared"',
       'isolation: "worktree"',
-      "land verified worktree Coder diffs into parent checkout",
-      "auto-injected summaries",
-      "never duplicate or leak Coder prose to Reviewer",
-      "zero-chat/zero-scratchpad Reviewer",
+      "Land verified worktree diffs in parent",
+      "auto-injects summaries",
+      "never Coder prose to Reviewer",
+      "Zero-chat/zero-scratchpad Reviewer",
       "handoffTaskIds: [coderTaskId]",
       'Route Reviewer FAIL findings back to Coder (`role: "implementation"`) instead of editing directly',
-      "Orchestrator marks ec_checklist completed with verificationEvidence only after Reviewer PASS.",
-      "ALL checklist items are completed and verified by Reviewer",
+      "Lead completes items with verificationEvidence only on Reviewer PASS.",
+      "All items must pass.",
     ]) {
       expect(leadPrompt).toContain(routingRule);
     }
-    for (const capability of [
-      'role "planner"; read-only planning in ec_checklist and ec_scratchpad',
-      'role "implementation"; scoped implementation, targeted tests, and verification',
-      'role "design"; UI/UX layout, state, and visual acceptance specs',
-      'role "review"; independent diff and test verification (read-only)',
-      'role "inspector"; fast read-only bounded ec_ws_* workspace probes (<=3 active/thread)',
-    ]) {
-      expect(leadPrompt).toContain(capability);
-    }
-    expect(leadPrompt).not.toContain("Brief:");
-    expect(leadPrompt).toContain(
-      'Planner (Claude): providerInstanceId "claude", model "claude-opus-4-6", options [{"id":"effort","value":"medium"}].',
-    );
-    expect(leadPrompt).toContain(
-      'Coder (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"high"}].',
-    );
-    expect(leadPrompt).toContain(
-      'Designer (Antigravity): providerInstanceId "antigravity", model "gemini-3.1-pro".',
-    );
-    expect(leadPrompt).toContain("(provider unavailable, report it instead of delegating to it)");
-    expect(leadPrompt).toContain(
-      'Inspector (Codex): providerInstanceId "codex", model "gpt-5.4-mini".',
-    );
+    const roster = leadPrompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n");
+    expect(roster).toEqual([
+      '- Planner (Claude): providerInstanceId "claude", model "claude-opus-4-6", options [{"id":"effort","value":"medium"}]. role "planner". Use for: read-only checklist planning.',
+      '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"high"}]. role "implementation". Use for: scoped edits and targeted tests.',
+      '- Designer (Antigravity): providerInstanceId "antigravity", model "gemini-3.1-pro". role "design". Use for: UI/UX specs and visual acceptance.',
+      "  (provider unavailable, report it instead of delegating to it)",
+      '- Reviewer (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"high"}]. role "review". Use for: independent read-only verification.',
+      '- Inspector (Codex): providerInstanceId "codex", model "gpt-5.4-mini". role "inspector". Use for: bounded read-only workspace probes.',
+    ]);
     expect(leadPrompt).toContain("User request:");
   });
 
@@ -259,26 +245,39 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(stripped).not.toContain('"mode"');
   });
 
-  it("preserves custom lead and teammate prompts", () => {
+  it("preserves the custom lead prompt and bounds multiline teammate summaries", () => {
     const orchestrator = { instanceId: claudeId, model: "claude-opus-4-6" };
     const coder = { instanceId: codexId, model: "gpt-5.4" };
+    const customPrompt = `Custom\tcoder brief\n\nCheck the parser. ${"Review the fixtures. ".repeat(10)}Private tail.`;
     const result = buildAgentTeamLeadPrompt({
       selections: [orchestrator, coder],
-      roleAssignments: { orchestrator, coder },
+      roleAssignments: { orchestrator, coder, auditor: coder },
       roles: [
         { id: "orchestrator", label: "Orchestrator", prompt: "Custom lead brief" },
-        { id: "coder", label: "Coder", prompt: "Custom coder brief" },
+        { id: "coder", label: "Coder", prompt: customPrompt },
+        { id: "auditor", label: "Auditor", prompt: "Audit the docs.\nUse local evidence." },
       ],
       isFollowUp: false,
       providerFor,
     });
 
-    expect(result?.leadPrompt).toContain("Custom lead brief\n\nYou are leading an agent team.");
-    expect(result?.leadPrompt).toContain("Brief: Custom coder brief");
-    expect(hasAgentTeamLeadPreamble(result?.leadPrompt ?? "")).toBe(true);
+    const leadPrompt = result!.leadPrompt;
+    expect(leadPrompt).toContain("Custom lead brief\n\nYou are leading an agent team.");
+    const [coderRow, auditorRow] = leadPrompt.split("\n\nTeammates:\n")[1]!.split("\n");
+    const coderPrefix =
+      '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: ';
+    expect(coderRow).toMatch(/^.*Use for: Custom coder brief Check the parser\..*\.$/);
+    expect(coderRow?.startsWith(coderPrefix)).toBe(true);
+    expect(coderRow!.slice(coderPrefix.length, -1).length).toBeLessThanOrEqual(140);
+    expect(auditorRow).toBe(
+      '- Auditor (Codex): providerInstanceId "codex", model "gpt-5.4". role "general". Use for: Audit the docs. Use local evidence.',
+    );
+    expect(leadPrompt).not.toContain("Private tail.");
+    expect(leadPrompt).not.toContain("Brief:");
+    expect(hasAgentTeamLeadPreamble(leadPrompt)).toBe(true);
   });
 
-  it("emits exact delegate_task role capability lines for specialist roles and preserves custom prompts", () => {
+  it("advertises specialist lanes and preserves the lane when a brief is customized", () => {
     const orchestrator: ModelSelection = { instanceId: claudeId, model: "claude-opus-4-6" };
     const claudeSpecialist: ModelSelection = { instanceId: claudeId, model: "claude-sonnet-4-6" };
     const codexSpecialist: ModelSelection = { instanceId: codexId, model: "gpt-5.4" };
@@ -306,14 +305,14 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(leadPrompt).not.toContain("\u2014");
     expect(leadPrompt).not.toContain("Brief:");
     for (const capability of [
-      'role "planner"; read-only system boundaries, contracts, and workstream splits',
-      'role "research"; read-only codebase evidence and symbol verification',
-      'role "implementation"; scoped edits and targeted ec_verify',
-      'role "implementation"; deterministic reproduction, failing test first, minimal fix',
-      'role "review"; independent zero-context security and boundary audit',
-      'role "test"; deterministic behavior tests and verification',
-      'role "implementation"; measured hot-path optimization and ec_verify',
-      'role "implementation"; cross-surface wiring and parity verification',
+      'role "planner". Use for: read-only system boundaries, contracts, and workstream splits.',
+      'role "research". Use for: read-only codebase research.',
+      'role "implementation". Use for: scoped edits and targeted ec_verify.',
+      'role "implementation". Use for: deterministic reproduction, failing test first, minimal fix.',
+      'role "review". Use for: independent zero-context security and boundary audit.',
+      'role "test". Use for: deterministic behavior tests.',
+      '- Performance Inspector (Codex): providerInstanceId "codex", model "gpt-5.4". role "inspector". Use for: read-only hot-path, render, query, and bundle bottleneck evidence.',
+      'role "implementation". Use for: cross-surface wiring and parity verification.',
     ]) {
       expect(leadPrompt).toContain(capability);
     }
@@ -328,8 +327,10 @@ describe("buildAgentTeamLeadPrompt", () => {
       providerFor,
     });
 
-    expect(customOverride?.leadPrompt).toContain("Brief: Custom architect brief");
-    expect(customOverride?.leadPrompt).not.toContain('role "planner"; read-only system boundaries');
+    expect(customOverride?.leadPrompt).toContain(
+      'role "planner". Use for: Custom architect brief.',
+    );
+    expect(customOverride?.leadPrompt).not.toContain("Use for: read-only system boundaries");
   });
 
   it("preserves updated orchestratorSelection and concise follow-up instructions on existing team threads", () => {
@@ -402,6 +403,109 @@ describe("buildAgentTeamLeadPrompt", () => {
     ).toBeNull();
   });
 
+  it.each([
+    { header: "default", prefix: "", options: { hasLaunchAssignments: true } },
+    {
+      header: "custom",
+      prefix: "Custom Lead Header.\n\n",
+      options: { customOrchestratorPrompt: "Custom Lead Header." },
+    },
+    {
+      header: "custom ending in a newline without launch assignments",
+      prefix: "Custom Lead Header.\n\n\n",
+      options: {
+        customOrchestratorPrompt: "Custom Lead Header.\n",
+        hasLaunchAssignments: false,
+      },
+    },
+    {
+      header: "custom ending in a newline with launch assignments",
+      prefix: "Custom Lead Header.\n\n\n",
+      options: {
+        customOrchestratorPrompt: "Custom Lead Header.\n",
+        hasLaunchAssignments: true,
+      },
+    },
+    {
+      header: "previous custom",
+      prefix: "Previous Custom Lead Header.\n\n",
+      options: { hasLaunchAssignments: true },
+    },
+  ])(
+    "extracts the request from a base-revision wrapper with a $header lead header",
+    ({ prefix, options }) => {
+      // Captured from 3e8315b9bc, not from the current formatter.
+      const instructions = `You are leading an agent team. Use \`eccode.delegate_task\`, never native subagents.
+Rules:
+1. Init: Use Turn 1; fill gaps only. Pass providerInstanceId, model, title, \`target.options\`; skip orchestrator_capabilities. Q&A direct (1 Inspector if needed). For fast path (<=2 files, 1 root, known single-surface scope), skip Planner: 1 item -> Coder shared/wait -> Reviewer wait. Else Inspector/Designer -> Planner -> Coder waves -> land -> Reviewer. \`tier: "routine"\` sweeps; \`tier: "complex"\` arch/security/multi-file. Sequential/dirty: \`isolation: "shared"\`+wait (\`timeoutMs <= 150000\` ACP, default 120000). Parallel: \`isolation: "worktree"\`+async. waitTimedOut: true -> end turn (no poll). On transient MCP disconnect from \`delegate_task\`, immediately retry once with the exact same \`clientRequestId\`. Recover via \`resumeFromTaskId\`.
+2. Read-only probes: Inspector (role: "inspector"), wait 1 or async <=3 disjoint; bounded ec_ws_*.
+3. Uninjected Roots: Read ec_lesson_read + bounded AGENTS/SKILL; name paths.
+4. Builds: Call \`ec_build_hint\` per root (\`path\` + read/written \`files\`) before build/release; wait if clear is false.
+5. Checklist: Atomic items (files, acceptanceCriteria, verifyCmd), \`checklistItemId\`, 1 active/assignee, clean baseSha. Omit the id when Planner creates a multi-item checklist.
+6. \`recordToScratchpad\`: {heading,author}, <=64 KiB, <50 lines. Dedupe ec_lesson_add after >1 constraint retry.
+7. Overlap probes/planning; defer dependents.
+8. Retry Coder verify <3 same errors; >=3 (\`circuitBreakerTripped\`): rollback to baseSha -> Planner revises. Below cap: Route Reviewer FAIL findings back to Coder (\`role: "implementation"\`) instead of editing directly.
+   At item cap, never relabel/repurpose/add items to bypass. For advisory-only findings on verified patches, record waivers + rationale in ec_scratchpad.
+   On first cap hit with concrete progress without repeating errors, self-extend once. For later extensions or stalled rounds, pause dependents and get explicit user approval (<=6 lines).
+   Extend via \`ec_checklist\` (\`action: "extend_cap"\`, original \`checklistItemId\`, \`reason\`). Set needed or approved \`additionalReviewRounds\`/\`additionalFixRounds\` (0 if excluded). Breakers and Reviewer PASS still apply.
+9. Approvals: User approval before commit/merge/push/release/irreversible ops. Respect BLOCKED_*.
+10. \`handoffTaskIds\` for auto-injected summaries; paste uncovered evidence only (never duplicate or leak Coder prose to Reviewer).
+11. Coder gets 1 clarification via Orchestrator.
+12. Execution loop:
+    - Run disjoint slices in parallel; land verified worktree Coder diffs into parent checkout before dependents/final verify.
+    - Use the returned \`summary\` after \`mode: "wait"\`. For \`mode: "async"\` wakeups, call \`task_status\` only if no recordToScratchpad or details needed.
+    - Dispatch zero-chat/zero-scratchpad Reviewer (role: "review", omit recordToScratchpad; pass checklistItemId + \`handoffTaskIds: [coderTaskId]\`; ec_diff+ec_verify). Orchestrator marks ec_checklist completed with verificationEvidence only after Reviewer PASS. Finish when ALL checklist items are completed and verified by Reviewer.`;
+      const planner = `Multi-step: Planner first (role: "planner"); reuse Inspector \`handoffTaskIds\`.`;
+      const roster =
+        'Teammates:\n- Planner (Codex): providerInstanceId "codex", model "gpt-5.4". role "planner"; read-only planning in ec_checklist and ec_scratchpad.';
+      const request = "Build the feature.\n\nUser request:\nKeep this example intact.";
+      const text = [prefix + instructions, planner, roster, "User request:", request].join("\n\n");
+
+      expect(initialAgentTeamRequest(text, options)).toBe(request);
+    },
+  );
+
+  it.each([
+    { hasLaunchAssignments: false, matchCustom: true },
+    { hasLaunchAssignments: true, matchCustom: true },
+    { hasLaunchAssignments: true, matchCustom: false },
+  ])(
+    "extracts the request after a custom rules block (assignments: $hasLaunchAssignments, configured: $matchCustom)",
+    ({ hasLaunchAssignments, matchCustom }) => {
+      const customOrchestratorPrompt =
+        "You are leading an agent team. Use `eccode.delegate_task`, never native subagents.\nRules:\n1. Custom rule.";
+      const orchestrator: ModelSelection = { instanceId: claudeId, model: "claude-sonnet-4-6" };
+      const turn1 = buildAgentTeamLeadPrompt({
+        selections: [orchestrator],
+        roleAssignments: { orchestrator },
+        roles: DEFAULT_AGENT_ROLES.map((role) =>
+          role.id === "orchestrator" ? { ...role, prompt: customOrchestratorPrompt } : role,
+        ),
+        isFollowUp: false,
+        providerFor,
+      });
+
+      expect(
+        initialAgentTeamRequest(`${turn1!.leadPrompt}\n\nShip feature`, {
+          hasLaunchAssignments,
+          customOrchestratorPrompt: matchCustom ? customOrchestratorPrompt : undefined,
+        }),
+      ).toBe("Ship feature");
+    },
+  );
+
+  it.each([false, true])(
+    "rejects example rules with launch assignments set to %s",
+    (hasLaunchAssignments) => {
+      const header =
+        "You are leading an agent team. Use `eccode.delegate_task`, never native subagents.\nRules:";
+      const rules = Array.from({ length: 12 }, (_, index) => `${index + 1}. Example rule.`);
+      const text = `${[header, ...rules].join("\n")}\n\nUser request:\n\nQuoted example`;
+
+      expect(initialAgentTeamRequest(text, { hasLaunchAssignments })).toBeUndefined();
+    },
+  );
+
   it("extracts initialAgentTeamRequest structurally without false positives or follow-up truncation", () => {
     const orchestrator: ModelSelection = { instanceId: claudeId, model: "claude-sonnet-4-6" };
     const coder: ModelSelection = { instanceId: codexId, model: "gpt-5.4" };
@@ -419,7 +523,7 @@ describe("buildAgentTeamLeadPrompt", () => {
       selections: [orchestrator, coder],
       roleAssignments: { orchestrator, coder },
       roles: DEFAULT_AGENT_ROLES.map((role) =>
-        role.id === "orchestrator" ? { ...role, prompt: "Custom Lead Header." } : role,
+        role.id === "orchestrator" ? { ...role, prompt: "  Custom Lead Header.\n" } : role,
       ),
       isFollowUp: false,
       providerFor,
@@ -449,7 +553,7 @@ describe("buildAgentTeamLeadPrompt", () => {
     ).toBeUndefined();
     expect(
       initialAgentTeamRequest(
-        "Here is an excerpt:\nYou are leading an agent team.\n\nUser request:\nPlain user note",
+        "Here is an excerpt:\n\nYou are leading an agent team. Use `eccode.delegate_task`, never native subagents.\nRules:\n1. Example rule.\n\nUser request:\nPlain user note",
         { hasLaunchAssignments: true },
       ),
     ).toBeUndefined();

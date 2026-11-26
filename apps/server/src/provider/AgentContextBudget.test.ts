@@ -1,7 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { DEFAULT_AGENT_ROLES, ProviderInstanceId } from "@egresscode/contracts";
+import { ALL_BUILT_IN_AGENT_ROLES, ProviderInstanceId } from "@egresscode/contracts";
 import { acpInstructionStateForTurn } from "@egresscode/provider-acp/server/adapter";
 import { McpProviderSessions } from "@egresscode/provider-core/server/McpProviderSessions";
 import {
@@ -71,7 +71,7 @@ import { EnvironmentThemeService } from "../environmentTheme.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
 
-it("keeps the default five-teammate first-turn lead prompt within 4,200 UTF-8 bytes", () => {
+const leadPromptMeasurement = (mixed: boolean) => {
   const instanceId = ProviderInstanceId.make("codex");
   const orchestrator = { instanceId, model: "gpt-5.4" };
   const planner = { instanceId, model: "gpt-5.4" };
@@ -87,24 +87,66 @@ it("keeps the default five-teammate first-turn lead prompt within 4,200 UTF-8 by
   };
   const designer = { instanceId, model: "gpt-5.4" };
   const inspector = { instanceId, model: "gpt-5.4-mini" };
-  const roleAssignments = { orchestrator, planner, coder, reviewer, designer, inspector };
+  const claudeId = ProviderInstanceId.make("claude");
+  const roleAssignments = {
+    orchestrator,
+    planner,
+    coder,
+    reviewer,
+    designer,
+    inspector,
+    ...(mixed
+      ? {
+          researcher: {
+            instanceId: claudeId,
+            model: "claude-sonnet-4-6",
+            options: [{ id: "effort", value: "medium" }],
+          },
+          "test-engineer": {
+            instanceId,
+            model: "gpt-5.4-mini",
+            options: [{ id: "reasoningEffort", value: "medium" }],
+          },
+          "performance-specialist": {
+            instanceId: claudeId,
+            model: "claude-opus-4-6",
+            options: [{ id: "effort", value: "high" }],
+          },
+        }
+      : {}),
+  };
   const result = buildAgentTeamLeadPrompt({
     selections: Object.values(roleAssignments),
     roleAssignments,
-    roles: DEFAULT_AGENT_ROLES,
+    roles: ALL_BUILT_IN_AGENT_ROLES,
     isFollowUp: false,
-    providerFor: () => ({
-      instanceId,
-      displayName: "Codex",
+    providerFor: (id) => ({
+      instanceId: id,
+      displayName: id === claudeId ? "Claude" : "Codex",
       enabled: true,
       isAvailable: true,
       status: "ready",
     }),
   });
 
-  expect(result?.leadPrompt).toContain("Inspector");
-  expect(Buffer.byteLength(result!.leadPrompt)).toBeLessThanOrEqual(4_200);
-});
+  return result!.leadPrompt;
+};
+
+it.each([
+  { count: 5, mixed: false, budgetKey: "defaultTeamLeadPromptBytes" },
+  { count: 8, mixed: true, budgetKey: "mixedTeamLeadPromptBytes" },
+] as const)(
+  "keeps the $count-teammate first-turn lead prompt within 4,200 UTF-8 bytes",
+  ({ count, mixed, budgetKey }) => {
+    const leadPrompt = leadPromptMeasurement(mixed);
+    const roster = leadPrompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n");
+    const bytes = utf8Bytes(leadPrompt);
+    expect(roster).toHaveLength(count);
+    expect(leadPrompt).not.toContain("\u2014");
+    expect(bytes).toBeLessThanOrEqual(4_200);
+    expect(bytes).toBe(budget[budgetKey]);
+  },
+);
 
 // Registration only stores tool definitions, so the handlers' services are never called.
 const toolHandlerServices = Layer.mergeAll(
@@ -274,6 +316,8 @@ it.effect("agent context matches the committed budget", () =>
       ),
       ...acpContextMeasurements(),
       hostEnvironmentGuidanceBytes: utf8Bytes(HOST_ENVIRONMENT_GUIDANCE),
+      defaultTeamLeadPromptBytes: utf8Bytes(leadPromptMeasurement(false)),
+      mixedTeamLeadPromptBytes: utf8Bytes(leadPromptMeasurement(true)),
     };
 
     expect(measured.mcpToolListJsonBytes).toBeLessThanOrEqual(75_100);

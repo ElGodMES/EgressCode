@@ -1267,9 +1267,9 @@ export const SPECIALIST_AGENT_ROLES: ReadonlyArray<AgentRole> = [
   },
   {
     id: "performance-specialist",
-    label: "Performance Specialist",
+    label: "Performance Inspector",
     prompt:
-      "Team Performance Specialist. Analyze hot paths, algorithmic complexity, memory churn, token overhead, and unnecessary I/O or renders. Propose or implement measured optimizations with before/after evidence and scoped eccode.ec_verify checks.",
+      "Team Performance Inspector (read-only). Profile hot paths, renders, queries, and bundles. Report measured bottlenecks, reproduction steps, and recommended fixes. Never edit source files.",
   },
   {
     id: "integration-specialist",
@@ -1292,7 +1292,10 @@ const LEGACY_BUILTIN_ROLE_IDS = [
   "reviewer",
 ] as const;
 
-const LEGACY_DEFAULT_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>> = {
+const LEGACY_BUILT_IN_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "performance-specialist": new Set([
+    "Team Performance Specialist. Analyze hot paths, algorithmic complexity, memory churn, token overhead, and unnecessary I/O or renders. Propose or implement measured optimizations with before/after evidence and scoped eccode.ec_verify checks.",
+  ]),
   orchestrator: new Set([
     (DEFAULT_AGENT_ROLES[0]?.prompt ?? "").replace(
       "pass handoffTaskIds to Planner; never duplicate surveys.",
@@ -1389,11 +1392,15 @@ const LEGACY_DEFAULT_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>>
 
 export function normalizeAgentRoles(roles: ReadonlyArray<AgentRole>): ReadonlyArray<AgentRole> {
   const synced = roles.map((role) => {
-    const legacySet = LEGACY_DEFAULT_ROLE_PROMPTS[role.id];
+    const legacySet = LEGACY_BUILT_IN_ROLE_PROMPTS[role.id];
     if (role.prompt !== undefined && legacySet?.has(role.prompt)) {
-      const currentDefault = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === role.id);
+      const currentDefault = ALL_BUILT_IN_AGENT_ROLES.find((candidate) => candidate.id === role.id);
       if (currentDefault?.prompt !== undefined) {
-        return { ...role, prompt: currentDefault.prompt };
+        const label =
+          role.id === "performance-specialist" && role.label === "Performance Specialist"
+            ? currentDefault.label
+            : role.label;
+        return { ...role, label, prompt: currentDefault.prompt };
       }
     }
     return role;

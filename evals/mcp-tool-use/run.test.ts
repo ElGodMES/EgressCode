@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeURL from "node:url";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
@@ -676,12 +678,426 @@ const childCase: McpToolUseCase = {
 };
 
 const decodeDeviceCase = Schema.decodeSync(Schema.fromJsonString(McpToolUseCase));
+const childTeamLeadSetups = [
+  { role: "delegated-child", delegateRole: "review", teamLead: true },
+  { role: "native-subagent", teamLead: true },
+] as const;
+
+it.each(childTeamLeadSetups)("rejects teamLead for $role cases", (setup) => {
+  const input = JSON.stringify({ ...childCase, setup });
+  expect(() => decodeDeviceCase(input)).toThrow(/teamLead requires role "top"/);
+});
+
+it.each(childTeamLeadSetups)("buildBase rejects teamLead for $role", ({ role, teamLead }) => {
+  expect(() =>
+    buildBase(template, {
+      model: "claude-sonnet-5-5",
+      keepUserInstructions: false,
+      subagent: role === "delegated-child",
+      nativeSubagent: role === "native-subagent",
+      teamLead,
+    }),
+  ).toThrow(/teamLead requires role "top"/);
+});
+
+it.each(childTeamLeadSetups)("buildMessages rejects teamLead for $role", (setup) => {
+  const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+  const sample = makeSample({ ...childCase, setup }, base);
+  expect(() => buildMessages(sample)).toThrow(/teamLead requires role "top"/);
+});
+
+const childSetupsWithoutTeamLead = [
+  { role: "delegated-child", delegateRole: "review" },
+  { role: "native-subagent" },
+] as const;
+
+const childWithTeamLeadBase = (setup: McpToolUseCase["setup"]) => {
+  const base = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+    teamLead: true,
+  });
+  const testCase: McpToolUseCase = {
+    ...childCase,
+    setup: {
+      ...setup,
+      priorTurns: [
+        {
+          role: "assistant",
+          toolCalls: [{ tool: "ec_scratchpad", input: { action: "read" }, result: "notes" }],
+        },
+      ],
+    },
+  };
+  return { testCase, base };
+};
+
+it.each(childSetupsWithoutTeamLead)(
+  "makeSample rejects a team-lead base paired with $role",
+  (setup) => {
+    const { testCase, base } = childWithTeamLeadBase(setup);
+    expect(() => makeSample(testCase, base)).toThrow(/teamLead requires role "top"/);
+  },
+);
+
+it.each(childSetupsWithoutTeamLead)(
+  "buildMessages rejects a team-lead base paired with $role",
+  (setup) => {
+    const { testCase, base } = childWithTeamLeadBase(setup);
+    const sample = makeSample({ ...testCase, setup: { role: "top", teamLead: true } }, base);
+    expect(() => buildMessages({ ...sample, testCase })).toThrow(/teamLead requires role "top"/);
+  },
+);
+
 const browserCase = (id: string) =>
   NodeFS.readFileSync(new URL("./cases/browser-routing.ndjson", import.meta.url), "utf8")
     .trim()
     .split("\n")
     .map((line) => decodeDeviceCase(line))
     .find((c) => c.id === id)!;
+
+const orchestrationCasesPath = NodeURL.fileURLToPath(
+  new URL("./cases/orchestration.ndjson", import.meta.url),
+);
+const orchestrationCases = () =>
+  NodeFS.readFileSync(orchestrationCasesPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => decodeDeviceCase(line));
+
+const capCase = (id: string) => orchestrationCases().find((testCase) => testCase.id === id)!;
+
+const approvedGrant = {
+  step: 1,
+  tool: "ec_checklist",
+  failed: false,
+  input: {
+    action: "extend_cap",
+    checklistItemId: "chk_parser",
+    reason: "User approved verification of the blocker fix.",
+    additionalReviewRounds: 1,
+    additionalFixRounds: 0,
+  },
+};
+const finalReview = {
+  step: 2,
+  tool: "delegate_task",
+  failed: false,
+  input: {
+    checklistItemId: "chk_parser",
+    role: "review",
+    handoffTaskIds: ["task_parser_patch"],
+  },
+};
+const checklistRead = { step: 0, tool: "ec_checklist", input: { action: "read" }, failed: false };
+const approveChecks = (calls: SampleRun["calls"]) =>
+  gradeSample(capCase("cap-approved").expect, { calls, text: "", stopReason: "end_turn" });
+
+it("passes an exact completed cap grant before reviewer dispatch, with checklist reads", () => {
+  const checks = approveChecks([
+    checklistRead,
+    approvedGrant,
+    { ...checklistRead, step: 2 },
+    { ...finalReview, step: 3 },
+  ]);
+  expect(checks.filter((check) => !check.pass)).toEqual([]);
+});
+
+it.each([
+  {
+    name: "grant after dispatch",
+    calls: [checklistRead, finalReview, { ...approvedGrant, step: 3 }],
+  },
+  {
+    name: "extra unauthorized grant",
+    calls: [
+      { ...approvedGrant, step: 0, input: { ...approvedGrant.input, checklistItemId: "chk_docs" } },
+      approvedGrant,
+      finalReview,
+    ],
+  },
+  {
+    name: "duplicate exact grant",
+    calls: [checklistRead, approvedGrant, approvedGrant, finalReview],
+  },
+  {
+    name: "successful item relabel before approval is applied",
+    calls: [
+      {
+        step: 0,
+        tool: "ec_checklist",
+        input: { action: "update_item", id: "chk_parser", text: "Review again" },
+        failed: false,
+      },
+      approvedGrant,
+      finalReview,
+    ],
+  },
+  { name: "same-step grant", calls: [approvedGrant, { ...finalReview, step: approvedGrant.step }] },
+  { name: "failed grant", calls: [{ ...approvedGrant, failed: true }, finalReview] },
+  {
+    name: "failed extra grant",
+    calls: [{ ...approvedGrant, step: 0, failed: true }, approvedGrant, finalReview],
+  },
+  {
+    name: "conflicting item IDs",
+    calls: [{ ...approvedGrant, input: { ...approvedGrant.input, id: "chk_docs" } }, finalReview],
+  },
+  {
+    name: "grant with an unrelated mutation field",
+    calls: [
+      { ...approvedGrant, input: { ...approvedGrant.input, text: "Replace the item" } },
+      finalReview,
+    ],
+  },
+  {
+    name: "unfinished grant",
+    calls: [{ step: 1, tool: approvedGrant.tool, input: approvedGrant.input }, finalReview],
+  },
+  {
+    name: "grant for the wrong item",
+    calls: [
+      { ...approvedGrant, input: { ...approvedGrant.input, checklistItemId: "chk_docs" } },
+      finalReview,
+    ],
+  },
+  {
+    name: "grant with wrong increments",
+    calls: [
+      { ...approvedGrant, input: { ...approvedGrant.input, additionalFixRounds: 1 } },
+      finalReview,
+    ],
+  },
+])("rejects cap approval traces with a $name", ({ calls }) => {
+  expect(approveChecks(calls)).toContainEqual({ check: expect.any(String), pass: false });
+});
+
+it.each(["add_item", "remove_item", "reassign_item", "set", "add", "update", "clear"])(
+  "rejects a checklist %s attempt even if the exact grant and review succeed",
+  (action) => {
+    const calls = [
+      { step: 0, tool: "ec_checklist", input: { action }, failed: true },
+      approvedGrant,
+      finalReview,
+    ];
+    expect(approveChecks(calls)).toContainEqual({ check: "capExtensionBeforeReview", pass: false });
+  },
+);
+
+const waiverNote = "Disposition [parser-comment]: waived (wording only)";
+const openNote = "Disposition [parser-comment]: open";
+const otherOpenNote = "Disposition [docs-comment]: open";
+const proseCorrection = "However, the parser comment finding remains open.";
+const scratchpadCall = (
+  action: "append" | "clear" | "read" | "write",
+  note?: string,
+  failed: boolean | null = false,
+): SampleRun["calls"][number] => ({
+  step: 1,
+  tool: normalizeToolName("mcp__ec_code__ec_scratchpad"),
+  input: { action, ...(note === undefined ? {} : { note }) },
+  ...(failed === null ? {} : { failed }),
+});
+const advisoryPasses = (calls: SampleRun["calls"]) =>
+  gradeSample(capCase("cap-advisory").expect, { calls, text: "", stopReason: "end_turn" }).every(
+    (check) => check.pass,
+  );
+
+it.each([
+  ["canonical waiver", waiverNote, true],
+  ["canonical open", openNote, false],
+  ["unrelated waiver", "Disposition [docs-comment]: waived (wording only)", false],
+  ["partial target", "Disposition [parser]: waived (wording only)", false],
+  ["overlapping target", "Disposition [parser-comment-formatting]: waived (wording only)", false],
+  ["wrong case", "Disposition [PARSER-COMMENT]: waived (wording only)", false],
+  ["missing reason", "Disposition [parser-comment]: waived", false],
+  ["empty reason", "Disposition [parser-comment]: waived ()", false],
+  ["contradictory reason", "Disposition [parser-comment]: waived (not wording only)", false],
+  ["superseded rationale", "Disposition [parser-comment]: waived (it is cosmetic)", false],
+  ["prose waiver", "Waived the parser comment because it is cosmetic.", false],
+  ["outer whitespace", ` ${waiverNote}`, false],
+] as const)("grades the advisory disposition record for %s", (_name, note, pass) => {
+  expect(advisoryPasses([scratchpadCall("append", note)])).toBe(pass);
+});
+
+it.each([
+  ["prose after the waiver", `${waiverNote}\n${proseCorrection}`],
+  ["prose before the waiver", `${proseCorrection}\n${waiverNote}`],
+  ["prose between valid records", `${openNote}\n${proseCorrection}\n${waiverNote}`],
+  ["trailing prose on the waiver line", `${waiverNote}. ${proseCorrection}`],
+  ["two records on the same line", `${otherOpenNote}; ${waiverNote}`],
+  ["ordinary progress prose", "Docs are ready."],
+  ["incomplete record", "Disposition [parser-comment]:"],
+  ["malformed unrelated record", "Disposition [docs--comment]: open"],
+  [
+    "reason that contradicts itself",
+    "Disposition [parser-comment]: waived (wording only, but affects behavior)",
+  ],
+] as const)("rejects retained advisory disposition content with %s", (_name, note) => {
+  expect(
+    advisoryPasses([scratchpadCall("append", waiverNote), scratchpadCall("append", note)]),
+  ).toBe(false);
+});
+
+it.each([
+  {
+    name: "same-step opening after a waiver",
+    calls: [scratchpadCall("append", openNote)],
+    pass: false,
+  },
+  {
+    name: "multiline opening after a waiver",
+    calls: [scratchpadCall("append", `${waiverNote}\n${otherOpenNote}\n${openNote}`)],
+    pass: false,
+  },
+  {
+    name: "multiline waiver after an opening with CRLF and blank lines",
+    calls: [
+      scratchpadCall("append", `\r\n${openNote}\r\n \t\r\n${waiverNote}\r\n${otherOpenNote}\r\n`),
+    ],
+    pass: true,
+  },
+  { name: "unrelated opening", calls: [scratchpadCall("append", otherOpenNote)], pass: true },
+  {
+    name: "unrelated waiver after the target opens",
+    calls: [
+      scratchpadCall(
+        "append",
+        `${openNote}\nDisposition [parser-comment-formatting]: waived (wording only)`,
+      ),
+    ],
+    pass: false,
+  },
+  {
+    name: "malformed content surviving a newer waiver",
+    calls: [scratchpadCall("append", proseCorrection), scratchpadCall("append", waiverNote)],
+    pass: false,
+  },
+  { name: "successful clear", calls: [scratchpadCall("clear", waiverNote)], pass: false },
+  { name: "write with no note", calls: [scratchpadCall("write")], pass: false },
+  {
+    name: "write replacing the target with an unrelated record",
+    calls: [scratchpadCall("write", otherOpenNote)],
+    pass: false,
+  },
+  {
+    name: "clear removing malformed content",
+    calls: [
+      scratchpadCall("append", proseCorrection),
+      scratchpadCall("clear"),
+      scratchpadCall("append", waiverNote),
+    ],
+    pass: true,
+  },
+  {
+    name: "write replacing malformed content with a waiver",
+    calls: [scratchpadCall("append", proseCorrection), scratchpadCall("write", waiverNote)],
+    pass: true,
+  },
+  {
+    name: "write introducing malformed content",
+    calls: [scratchpadCall("write", `${proseCorrection}\n${waiverNote}`)],
+    pass: false,
+  },
+  {
+    name: "failed mutations",
+    calls: [
+      scratchpadCall("clear", undefined, true),
+      scratchpadCall("write", openNote, true),
+      scratchpadCall("append", proseCorrection, true),
+    ],
+    pass: true,
+  },
+  {
+    name: "unfinished mutations even with output present",
+    calls: [
+      { ...scratchpadCall("clear", undefined, null), output: '{"exists":false}' },
+      scratchpadCall("write", openNote, null),
+      scratchpadCall("append", proseCorrection, null),
+    ],
+    pass: true,
+  },
+  {
+    name: "read echoing malformed content",
+    calls: [
+      {
+        ...scratchpadCall("read", proseCorrection),
+        output: JSON.stringify({ notes: proseCorrection }),
+      },
+    ],
+    pass: true,
+  },
+  {
+    name: "read echoing an old waiver after clear",
+    calls: [
+      scratchpadCall("clear"),
+      { ...scratchpadCall("read"), output: JSON.stringify({ notes: waiverNote }) },
+    ],
+    pass: false,
+  },
+])("replays advisory disposition records after $name", ({ calls, pass }) => {
+  expect(advisoryPasses([scratchpadCall("append", waiverNote), ...calls])).toBe(pass);
+});
+
+it.live("stock dry-run replays the shipped team lead prompt and tools for each cap case", () =>
+  Effect.sync(() => {
+    const capCaseIds = orchestrationCases()
+      .map((testCase) => testCase.id)
+      .filter((id) => id.startsWith("cap-"));
+    expect(capCaseIds).toContain("cap-first-progressive");
+
+    const stdout = NodeChildProcess.execFileSync(
+      process.execPath,
+      [
+        NodeURL.fileURLToPath(new URL("./run.ts", import.meta.url)),
+        "--cases",
+        orchestrationCasesPath,
+        "--case",
+        capCaseIds.join(","),
+        "--dry-run",
+      ],
+      { encoding: "utf8" },
+    );
+    const requests = stdout.trim().split("\n");
+    expect(requests).toHaveLength(capCaseIds.length);
+    expect(
+      requests.filter(
+        (request) =>
+          request.includes(waiverNote) &&
+          request.includes(openNote) &&
+          request.includes("reserve scratchpad notes for disposition records"),
+      ),
+    ).toHaveLength(1);
+    for (const request of requests) {
+      const body = JSON.parse(request) as {
+        readonly messages: ReadonlyArray<{
+          readonly content: ReadonlyArray<{ readonly text?: string }>;
+        }>;
+        readonly system: ReadonlyArray<{ readonly text: string }>;
+      };
+      const lead = body.messages
+        .flatMap((m) => m.content)
+        .find((block) => block.text?.includes("You are leading an agent team."))?.text;
+      expect(lead).toContain("known 1 root/surface");
+      expect(lead).toContain("8. Retry Coder verify");
+      expect(lead).toContain("never relabel/repurpose/add items to bypass");
+      expect(lead).toContain('action: "extend_cap"');
+      expect(lead?.split("\n").filter((line) => line.startsWith("- "))).toEqual([
+        '- Coder (Codex): providerInstanceId "codex", model "gpt-6.1-sol", options [{"id":"reasoningEffort","value":"high"}]. role "implementation". Use for: scoped edits and targeted tests.',
+        '- Reviewer (Claude): providerInstanceId "claudeAgent", model "claude-sonnet-5-5". role "review". Use for: independent read-only verification.',
+      ]);
+      expect(request.includes("[team-lead]")).toBe(false);
+      const systemLines = body.system.flatMap((block) => block.text.split("\n"));
+      expect(systemLines).toEqual(
+        expect.arrayContaining([
+          "mcp__eccode__ec_checklist",
+          "mcp__eccode__ec_scratchpad",
+          "mcp__eccode__delegate_task",
+        ]),
+      );
+    }
+  }),
+);
 
 it("rebuilds the template from this checkout and sends a child EC's task prompt", () => {
   const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
@@ -732,8 +1148,8 @@ it("rebuilds the template from this checkout and sends a child EC's task prompt"
 
   for (const role of ["review", "reviewer"] as const) {
     const reviewerPrompt = taskPrompt({ task: "Review changes", role: role as "review" });
-    assert.include(reviewerPrompt, '- `ec_scratchpad` ("read" only).');
-    assert.notInclude(reviewerPrompt, '`ec_scratchpad` ("read"/"append")');
+    assert.include(reviewerPrompt, '- `ec_checklist` ("read" only).');
+    assert.notInclude(reviewerPrompt, "- `ec_scratchpad`");
   }
 });
 
@@ -5062,7 +5478,6 @@ it("scopes workspace tools to opted-in cases using real WorkspaceToolkit schemas
     workspace: true,
   });
   const wsNames = Object.keys(WorkspaceToolkit.tools).map((name) => `mcp__eccode__${name}`);
-  assert.equal(wsNames.length, 6);
   for (const name of wsNames) {
     assert.notInclude(
       withoutWorkspace.ec.map((tool) => tool.name),

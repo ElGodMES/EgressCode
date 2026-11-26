@@ -6,6 +6,7 @@ import * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as ErrorReporter from "effect/ErrorReporter";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -67,7 +68,13 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as McpWebhookTransport from "./McpWebhookTransport.ts";
-import { resolveCallerDelegatedRole, type DelegatedLineageRole } from "./delegatedRoleLineage.ts";
+import {
+  resolveCallerDelegatedRole,
+  resolveDelegatedToolAccessRoles,
+  type DelegatedLineageRole,
+  type DelegatedToolAccessRole,
+} from "./delegatedRoleLineage.ts";
+import { isReadOnlySpecialistRole } from "./delegatedTaskModes.ts";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@egresscode/provider-core/server/mcpSession";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
@@ -2432,15 +2439,82 @@ export const layerTools = Layer.mergeAll(
   layerMessageToolkit,
 );
 
+type ToolDiscoveryRoles = readonly DelegatedToolAccessRole[] | undefined;
+
+const resolveToolDiscoveryRoles = Effect.fn("McpHttpServer.resolveToolDiscoveryRoles")(function* (
+  scope: McpInvocationContext.McpInvocationScope,
+  threadsAtRegistration: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
+): Effect.fn.Return<ToolDiscoveryRoles> {
+  const threadsAtCall = yield* Effect.serviceOption(
+    ThreadManagementService.ThreadManagementService,
+  );
+  const threads = Option.orElse(threadsAtCall, () => threadsAtRegistration);
+  if (Option.isNone(threads)) return undefined;
+  return yield* resolveDelegatedToolAccessRoles(scope, threads.value).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+});
+
+// An unresolved lineage can introspect the workspace, but cannot discover the scratchpad.
+const unresolvedCatalogRoles = ["inspector", "reviewer"] as const;
+
+const isToolListedForLineage = (roles: ToolDiscoveryRoles, tool: string) =>
+  (roles ?? unresolvedCatalogRoles).every((role) =>
+    McpToolAccess.isToolListedForDelegatedRole(role, tool),
+  );
+
+const toolExposureRoles = (
+  roles: ToolDiscoveryRoles,
+): readonly (DelegatedLineageRole | undefined)[] => {
+  if (roles === undefined) return ["inspector"];
+  const restricted = roles.flatMap((role): DelegatedLineageRole[] => {
+    if (role === "inspector" || role === "planner" || role === "reviewer") return [role];
+    if (role === "security-reviewer") return ["reviewer"];
+    return isReadOnlySpecialistRole(role) ? ["inspector"] : [];
+  });
+  if (restricted.length > 0) return restricted;
+  const role = roles[0];
+  return [role === "coder" || role === "designer" ? role : undefined];
+};
+
+const ToolSearchCatalogFilter = Context.Service<(tool: string) => boolean>(
+  "ec/mcp/ToolSearchCatalogFilter",
+);
+
 const layerToolExposure = Layer.effect(
   McpToolExposure.McpToolExposure,
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
-    return McpToolExposure.make(
-      () =>
-        server.tools.map(({ tool }) => ({ name: tool.name, description: tool.description ?? "" })),
+    const threadsAtRegistration = yield* Effect.serviceOption(
+      ThreadManagementService.ThreadManagementService,
+    );
+    const exposure = McpToolExposure.make(
+      () => {
+        // The synchronous catalog callback runs in the search fiber before ranking or loading.
+        const fiber = Fiber.getCurrent();
+        const allows = fiber && Context.getOrUndefined(fiber.context, ToolSearchCatalogFilter);
+        if (allows === undefined) return [];
+        return server.tools
+          .filter(({ tool }) => allows(tool.name))
+          .map(({ tool }) => ({ name: tool.name, description: tool.description ?? "" }));
+      },
       () => server.notifications["notifications/tools/list_changed"]({}),
     );
+    return McpToolExposure.McpToolExposure.of({
+      ...exposure,
+      search: Effect.fn("McpHttpServer.searchTools")(function* (providerSessionId, query) {
+        const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+        if (Option.isNone(scope) || scope.value.thread === undefined) return [];
+        const roles = yield* resolveToolDiscoveryRoles(scope.value, threadsAtRegistration);
+        return yield* exposure
+          .search(providerSessionId, query, toolExposureRoles(roles))
+          .pipe(
+            Effect.provideService(ToolSearchCatalogFilter, (tool) =>
+              isToolListedForLineage(roles, tool),
+            ),
+          );
+      }),
+    });
   }),
 );
 
@@ -2455,9 +2529,12 @@ const layerDeferredListing = McpServer.visibility(
     const threadsAtRegistration = yield* Effect.serviceOption(
       ThreadManagementService.ThreadManagementService,
     );
-    const roleByScope = new WeakMap<
+    const catalogRolesByScope = new WeakMap<
       McpInvocationContext.McpInvocationScope,
-      Effect.Effect<DelegatedLineageRole | undefined>
+      Effect.Effect<{
+        readonly roles: ToolDiscoveryRoles;
+        readonly exposureRoles: ReturnType<typeof toolExposureRoles>;
+      }>
     >();
     // Untraced: it runs once per tool on every list request.
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
@@ -2465,37 +2542,29 @@ const layerDeferredListing = McpServer.visibility(
       const scope = Option.getOrUndefined(
         yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
       );
-      let role: DelegatedLineageRole | undefined;
-      if (scope?.thread !== undefined) {
-        let cachedRole = roleByScope.get(scope);
-        if (cachedRole === undefined) {
-          cachedRole = yield* Effect.cached(
-            Effect.gen(function* () {
-              const threadsAtCall = yield* Effect.serviceOption(
-                ThreadManagementService.ThreadManagementService,
-              );
-              const threads = Option.orElse(threadsAtCall, () => threadsAtRegistration);
-              if (Option.isNone(threads)) return "inspector" as const;
-              return yield* resolveCallerDelegatedRole(scope, threads.value).pipe(
-                Effect.orElseSucceed(() => "inspector" as const),
-              );
-            }),
-          );
-          roleByScope.set(scope, cachedRole);
-        }
-        role = yield* cachedRole;
+      // Outside clients keep the full catalog; only thread callers get the role trim.
+      if (scope?.thread === undefined) return target !== McpToolExposure.TOOL_SEARCH;
+      let cachedCatalogRoles = catalogRolesByScope.get(scope);
+      if (cachedCatalogRoles === undefined) {
+        cachedCatalogRoles = yield* Effect.cached(
+          resolveToolDiscoveryRoles(scope, threadsAtRegistration).pipe(
+            Effect.map((roles) => ({ roles, exposureRoles: toolExposureRoles(roles) })),
+          ),
+        );
+        catalogRolesByScope.set(scope, cachedCatalogRoles);
       }
-      if (!McpToolAccess.isToolListedForDelegatedRole(role, target)) return false;
-      const providerSessionId = scope?.thread?.providerSessionId;
+      const { roles, exposureRoles } = yield* cachedCatalogRoles;
+      if (!isToolListedForLineage(roles, target)) return false;
+      const providerSessionId = scope.thread.providerSessionId;
       if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
-        // Outside clients keep the full catalog; only thread callers get the role trim.
-        if (scope?.thread === undefined) return target !== McpToolExposure.TOOL_SEARCH;
         return (
           target !== McpToolExposure.TOOL_SEARCH &&
-          McpToolAccess.isToolEagerlyListedForDelegatedRole(role, target)
+          exposureRoles.every((role) =>
+            McpToolAccess.isToolEagerlyListedForDelegatedRole(role, target),
+          )
         );
       }
-      return exposure.isListed(providerSessionId, target, role);
+      return exposureRoles.every((role) => exposure.isListed(providerSessionId, target, role));
     });
   }),
   { global: true },

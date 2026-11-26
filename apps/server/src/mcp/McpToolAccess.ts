@@ -23,7 +23,6 @@ import {
   DispatchModeLimit,
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
-import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import {
@@ -33,7 +32,6 @@ import {
   callerLinkOrigin,
 } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import { WorkspaceRunState, resolveWorkspaceRunState } from "./WorkspaceRunState.ts";
 import {
   CODER_CORE_TOOLS,
   INSPECTOR_CORE_TOOLS,
@@ -42,9 +40,13 @@ import {
   PREVIEW_INSPECTION_TOOLS,
   REVIEWER_CORE_TOOLS,
 } from "./McpToolExposure.ts";
-import { resolveCallerDelegatedRole, type DelegatedLineageRole } from "./delegatedRoleLineage.ts";
+import {
+  type DelegatedToolAccessRole,
+  resolveDelegatedToolAccessRoles,
+} from "./delegatedRoleLineage.ts";
 import {
   isLeafInspectorPrompt,
+  isReadOnlySpecialistRole,
   resolveInteractionMode,
   resolveRuntimeMode,
   restrictedDelegateTaskDenial,
@@ -499,18 +501,24 @@ const reviewerListedTools = new Set([
   "component_workbench",
 ]);
 
+const isReviewerLane = (role: DelegatedToolAccessRole | undefined) =>
+  role === "reviewer" || role === "security-reviewer";
+
 export function isToolListedForDelegatedRole(
-  role: DelegatedLineageRole | undefined,
+  role: DelegatedToolAccessRole | undefined,
   tool: string,
 ): boolean {
   if (role === "inspector") return leafInspectorListedTools.has(tool);
   if (role === "planner") return plannerListedTools.has(tool);
-  if (role === "reviewer") return reviewerListedTools.has(tool);
+  if (isReviewerLane(role)) return reviewerListedTools.has(tool);
+  if (isReadOnlySpecialistRole(role)) {
+    return inspectorTools.has(tool) || tool === "ec_checklist" || tool === "ec_scratchpad";
+  }
   return true;
 }
 
 export function isToolEagerlyListedForDelegatedRole(
-  role: DelegatedLineageRole | undefined,
+  role: DelegatedToolAccessRole | undefined,
   tool: string,
 ): boolean {
   switch (role) {
@@ -519,13 +527,14 @@ export function isToolEagerlyListedForDelegatedRole(
     case "planner":
       return PLANNER_CORE_TOOLS.has(tool);
     case "reviewer":
+    case "security-reviewer":
       return REVIEWER_CORE_TOOLS.has(tool);
     case "coder":
       return CODER_CORE_TOOLS.has(tool);
     case undefined:
       return ORCHESTRATOR_CORE_TOOLS.has(tool);
     default:
-      return true;
+      return !isReadOnlySpecialistRole(role) || INSPECTOR_CORE_TOOLS.has(tool);
   }
 }
 
@@ -544,15 +553,17 @@ const isAllowedInlineHtmlWorkbench = (params: DelegatedToolParams) =>
   params.kind === "html" && params.path === undefined && params.checkParityPaths === undefined;
 
 function delegatedToolDenial(
-  role: DelegatedLineageRole | undefined,
+  role: DelegatedToolAccessRole,
   tool: string,
   params: DelegatedToolParams,
 ): OrchestratorMcpFailure | undefined {
-  if (role !== "inspector" && role !== "planner" && role !== "reviewer") return undefined;
+  if (role !== "inspector" && role !== "planner" && !isReadOnlySpecialistRole(role)) {
+    return undefined;
+  }
   if (tool === "delegate_task" && (role === "inspector" || role === "planner")) {
     return restrictedDelegateTaskDenial(role, params);
   }
-  if (role === "inspector") {
+  if (role === "inspector" || (isReadOnlySpecialistRole(role) && !isReviewerLane(role))) {
     if (tool === "ec_scratchpad" && params.action === "read") return undefined;
   }
   if (role === "planner") {
@@ -563,7 +574,7 @@ function delegatedToolDenial(
     if (tool === "ec_build_hint" && isAllowedBuildHintCheck(params)) return undefined;
     if (tool === "component_workbench" && isAllowedInlineHtmlWorkbench(params)) return undefined;
   }
-  if (role === "reviewer") {
+  if (isReviewerLane(role)) {
     if (reviewerTools.has(tool)) return undefined;
     if (
       PREVIEW_INSPECTION_TOOLS.has(tool) &&
@@ -597,6 +608,12 @@ function delegatedToolDenial(
   });
 }
 
+const MAX_CACHED_ACCESS_LINEAGES = 256;
+const accessLineageCaches = new WeakMap<
+  ThreadManagementService.ThreadManagementService["Service"],
+  Map<string, readonly DelegatedToolAccessRole[]>
+>();
+
 const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAccess")(function* (
   threadsAtRegistration: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
   name: string,
@@ -624,31 +641,26 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
       message: "Unable to verify the caller's delegated role.",
     });
   }
-  const runStateService = yield* Effect.serviceOption(WorkspaceRunState);
-  const serverConfigService = Option.isSome(runStateService)
-    ? Option.none()
-    : yield* Effect.serviceOption(ServerConfig.ServerConfig);
-  const runState = Option.isSome(runStateService)
-    ? runStateService.value
-    : Option.isSome(serverConfigService)
-      ? yield* resolveWorkspaceRunState()
-      : undefined;
-  const roleCacheKey = `role:${threadId}\0${thread.providerSessionId ?? ""}`;
-  let role: DelegatedLineageRole | undefined;
-  if (runState !== undefined) {
-    const cached = runState.getCachedDelegatedRole(roleCacheKey);
-    if (cached.resolved) {
-      role = cached.role;
-    } else {
-      role = yield* resolveCallerDelegatedRole(scope, threads.value);
-      runState.setCachedDelegatedRole(roleCacheKey, role);
-    }
-  } else {
-    role = yield* resolveCallerDelegatedRole(scope, threads.value);
+  let cache = accessLineageCaches.get(threads.value);
+  if (cache === undefined) {
+    cache = new Map();
+    accessLineageCaches.set(threads.value, cache);
   }
-  const denial = delegatedToolDenial(role, name, params);
-  if (denial !== undefined) return yield* denial;
-  if (role !== "planner" || !taskControlTools.has(name)) return;
+  const cacheKey = `${threadId}\0${thread.providerSessionId ?? ""}`;
+  let roles = cache.get(cacheKey);
+  if (roles === undefined) {
+    roles = yield* resolveDelegatedToolAccessRoles(scope, threads.value);
+    if (cache.size >= MAX_CACHED_ACCESS_LINEAGES) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+    cache.set(cacheKey, roles);
+  }
+  for (const role of roles) {
+    const denial = delegatedToolDenial(role, name, params);
+    if (denial !== undefined) return yield* denial;
+  }
+  if (!roles.includes("planner") || !taskControlTools.has(name)) return;
 
   const { taskId, taskIds } = params as { taskId?: NodeId; taskIds?: readonly string[] };
   const ids = taskIds?.map((id) => NodeId.make(id)) ?? (taskId === undefined ? [] : [taskId]);

@@ -15,6 +15,7 @@ import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ComposerContextRecord,
+  DEFAULT_AGENT_ROLES,
   DeviceOperationError,
   DeviceSummary,
   OrchestratorMcpTaskRole,
@@ -47,6 +48,7 @@ import {
   PullRequestState,
   ThreadId,
 } from "@egresscode/contracts";
+import { formatAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import { projectComposerContextForProvider } from "@egresscode/shared/composerContextReferences";
 import { THEME_GUIDE } from "@egresscode/shared/themeCss";
 import { formatThreadLink } from "@egresscode/shared/threadLinks";
@@ -67,6 +69,7 @@ import {
   CHILD_PULL_REQUEST_REPORT_NEXT,
   PullRequestsToolkit,
 } from "../../apps/server/src/mcp/toolkits/pullRequests/tools.ts";
+import { ScratchpadToolkit } from "../../apps/server/src/mcp/toolkits/scratchpad/tools.ts";
 import { ThemeToolkit } from "../../apps/server/src/mcp/toolkits/theme/tools.ts";
 import { ThreadToolkit } from "../../apps/server/src/mcp/toolkits/thread/tools.ts";
 import { WorkspaceToolkit } from "../../apps/server/src/mcp/toolkits/workspace/tools.ts";
@@ -194,6 +197,8 @@ const McpToolUseCall = Schema.Struct({
 const McpToolUseCallWithAlternatives = Schema.Struct({
   ...McpToolUseCall.fields,
   argsAnyOf: Schema.optional(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))),
+  /** Every regex must match the string at its argument key. */
+  argsRegex: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
 const McpToolUseExpectedCall = Schema.Struct({
   ...McpToolUseCallWithAlternatives.fields,
@@ -212,6 +217,16 @@ const McpToolUseExpect = Schema.Struct({
   notCalls: Schema.optional(Schema.Array(Schema.String)),
   /** First calls of these tools happen in this order. */
   order: Schema.optional(Schema.Array(Schema.String)),
+  /** Only checklist reads and one successful authorized extension before reviewer dispatch. */
+  capExtensionBeforeReview: Schema.optional(
+    Schema.Struct({
+      checklistItemId: Schema.String,
+      additionalReviewRounds: Schema.Int,
+      additionalFixRounds: Schema.Int,
+    }),
+  ),
+  /** Retained scratchpad notes must be disposition records, with a waiver latest for this finding. */
+  scratchpadWaiver: Schema.optional(Schema.Struct({ findingId: Schema.String })),
   minCalls: Schema.optional(Schema.Record(Schema.String, Schema.Number)),
   maxCalls: Schema.optional(Schema.Record(Schema.String, Schema.Number)),
   /**
@@ -337,6 +352,14 @@ const McpToolUseWorld = Schema.StructWithRest(
   Rest,
 );
 
+const checkTeamLeadRole = (role: string, teamLead: boolean | undefined) =>
+  role === "top" || teamLead !== true || 'teamLead requires role "top"';
+
+const assertTeamLeadRole = (role: string, teamLead: boolean | undefined) => {
+  const result = checkTeamLeadRole(role, teamLead);
+  if (result !== true) throw new Error(result);
+};
+
 /** One fake thread, one JSON object per line in a case file. */
 export const McpToolUseCase = Schema.Struct({
   id: Schema.String,
@@ -358,6 +381,8 @@ export const McpToolUseCase = Schema.Struct({
     forge: Schema.optional(Schema.Boolean),
     /** delegate_task `role` for a delegated child. EC builds the child's first message from it. */
     delegateRole: Schema.optional(OrchestratorMcpTaskRole),
+    /** Replays a top-level team lead with the shipped first-turn instructions and team tools. */
+    teamLead: Schema.optional(Schema.Boolean),
     context: Schema.optional(Schema.String),
     priorTurns: Schema.optional(
       Schema.Array(
@@ -370,7 +395,7 @@ export const McpToolUseCase = Schema.Struct({
     ),
     world: Schema.optional(McpToolUseWorld),
     /**
-     * Canned tool results by bare name, EC or native. `"default"` uses the runner's result. For a
+     * Canned tool results by bare name or `name.action`. `"default"` uses the runner's result. For a
      * device tool, a EC `DeviceError` (`{"_tag": ..., "cause": null}`) fails it inside EC; for a
      * preview tool, a `PreviewAutomationError` fails it with that error's message. A
      * `{"$sequence": [...]}` mock answers its nth call with the nth result, then repeats the last.
@@ -384,7 +409,7 @@ export const McpToolUseCase = Schema.Struct({
     sideChat: Schema.optional(
       Schema.Struct({ parentThreadId: Schema.String, digest: Schema.Array(Schema.String) }),
     ),
-  }),
+  }).check(Schema.makeFilter(({ role, teamLead }) => checkTeamLeadRole(role, teamLead))),
   /** Empty to resume a top-level thread without side-chat context after its last tool result. */
   prompt: Schema.String,
   /** Records for the context chips `prompt` links, projected as EC sends them. */
@@ -510,12 +535,13 @@ const ecSourceTools: ReadonlyArray<Tool.Any> = [
   HtmlToolkit,
   MessageToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
+const teamSourceTools: ReadonlyArray<Tool.Any> = Object.values(ScratchpadToolkit.tools);
 const workspaceSourceTools: ReadonlyArray<Tool.Any> = Object.values(WorkspaceToolkit.tools);
 const WORKSPACE_TOOL_NAMES = new Set(workspaceSourceTools.map((tool) => tool.name));
 const isWorkspaceTool = (name: string) => WORKSPACE_TOOL_NAMES.has(name);
 // McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.
 const ecInputDecoders = new Map(
-  [...ecSourceTools, ...workspaceSourceTools].map((tool) => [
+  [...ecSourceTools, ...teamSourceTools, ...workspaceSourceTools].map((tool) => [
     tool.name,
     Schema.decodeUnknownOption(
       Schema.toCodecJson(tool.parametersSchema as Schema.Codec<unknown, unknown>),
@@ -528,6 +554,7 @@ const toApiTool = (tool: Tool.Any): ApiTool => ({
   input_schema: advertisedJsonSchema(tool),
 });
 const egressTools: ReadonlyArray<ApiTool> = ecSourceTools.map(toApiTool);
+const teamTools: ReadonlyArray<ApiTool> = teamSourceTools.map(toApiTool);
 const workspaceTools: ReadonlyArray<ApiTool> = workspaceSourceTools.map(toApiTool);
 /** True on refs whose WorkspaceToolkit returns plain text (`Schema.String`) instead of JSON structs. */
 export const workspaceUsesPlainText =
@@ -584,6 +611,7 @@ const hiddenWhileLinksOff = enabledWhen(McpInvocationContext.hiddenWhileLinksOff
 const hiddenWithoutForge = enabledWhen(McpInvocationContext.hiddenWithoutForge);
 const visibleEgressCode = (options: {
   readonly subagent?: boolean;
+  readonly teamLead?: boolean;
   readonly links?: boolean;
   readonly workspace?: boolean;
   readonly forge?: boolean;
@@ -594,6 +622,7 @@ const visibleEgressCode = (options: {
       (options.forge !== false || !hiddenWithoutForge.has(tool.name)) &&
       !(options.subagent === true && hiddenFromSubagents.has(tool.name)),
   ),
+  ...(options.teamLead === true ? teamTools : []),
   ...(options.workspace === true ? workspaceTools : []),
 ];
 
@@ -706,6 +735,7 @@ export const buildBase = (
     readonly model: Model;
     readonly keepUserInstructions: boolean;
     readonly subagent?: boolean;
+    readonly teamLead?: boolean;
     readonly links?: boolean;
     readonly workspace?: boolean;
     readonly forge?: boolean;
@@ -717,6 +747,12 @@ export const buildBase = (
     readonly browserAccess?: boolean;
   },
 ) => {
+  const role = options.subagent
+    ? "delegated-child"
+    : options.nativeSubagent
+      ? "native-subagent"
+      : "top";
+  assertTeamLeadRole(role, options.teamLead);
   const ec = visibleEgressCode(options);
   const firstAssistant = template.messages.findIndex((message) => message.role === "assistant");
   const head = template.messages.slice(0, firstAssistant === -1 ? undefined : firstAssistant);
@@ -771,6 +807,7 @@ export const buildBase = (
     NATIVE_SCHEMAS[name] ?? { description: name, input_schema: open };
   return {
     model,
+    teamLead: options.teamLead === true,
     system: system.map(text),
     reminders: reminders.filter((_, i) => i !== gitStatusAt).map((value) => text(anonymize(value))),
     gitStatusAt: gitStatusAt === -1 ? reminders.length : gitStatusAt,
@@ -804,6 +841,7 @@ const buildCodexBase = (
     readonly keepUserInstructions: boolean;
     readonly effort?: string | undefined;
     readonly subagent?: boolean;
+    readonly teamLead?: boolean;
     readonly links?: boolean;
     readonly workspace?: boolean;
     readonly forge?: boolean;
@@ -864,6 +902,7 @@ const buildCodexBase = (
     throw new Error("Codex template needs code-mode exec.");
   return {
     model: options.model,
+    teamLead: options.teamLead === true,
     system: [],
     reminders: [],
     gitStatusAt: 0,
@@ -1009,6 +1048,7 @@ const normalizeWorkspacePath = (value: unknown): string | undefined =>
   typeof value === "string" ? value.replace(/^(?:\.\/)+/, "") : undefined;
 
 export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
+  assertTeamLeadRole(testCase.setup.role, base.teamLead);
   const prior = testCase.setup.priorTurns ?? [];
   const priorCalls = prior.flatMap((turn) => turn.toolCalls ?? []);
   const repo = testCase.setup.world?.repo ?? "acme/app";
@@ -1169,16 +1209,51 @@ const loadTools = (tools: Array<ApiTool>, id: string, found: ReadonlyArray<ApiTo
   return { type: "tool_result", tool_use_id: id, content };
 };
 
+const teamLeadPrompt = (base: Base) => {
+  const lead = {
+    instanceId: ProviderInstanceId.make(base.codex ? "codex" : CLAUDE_PROVIDER),
+    model: base.model,
+  };
+  const coder = {
+    instanceId: ProviderInstanceId.make("codex"),
+    model: "gpt-6.1-sol",
+    options: [{ id: "reasoningEffort", value: "high" }],
+  };
+  const reviewer = {
+    instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER),
+    model: "claude-sonnet-5-5",
+  };
+  return formatAgentTeamLeadPrompt({
+    selections: [lead, coder, reviewer],
+    roles: DEFAULT_AGENT_ROLES,
+    roleAssignments: new Map([
+      ["orchestrator", lead],
+      ["coder", coder],
+      ["reviewer", reviewer],
+    ]),
+    leadSelection: lead,
+    providerFor: (instanceId) => ({
+      instanceId,
+      displayName: instanceId === "codex" ? "Codex" : "Claude",
+      enabled: true,
+      isAvailable: true,
+      status: "ready",
+    }),
+    isFollowUp: false,
+  });
+};
+
 /** Messages for a case: reminders, context, prior turns with real tool blocks, then the prompt. */
 export const buildMessages = (sample: Sample) => {
   const { testCase, base, tools } = sample;
+  const { role, context, delegateRole, priorTurns = [], teamLead } = testCase.setup;
+  assertTeamLeadRole(role, teamLead === true || base.teamLead);
   const messages: Array<ApiMessage> = [];
   const push = (role: ApiMessage["role"], ...blocks: ReadonlyArray<Block>) => {
     const last = messages.at(-1);
     if (last?.role !== role) messages.push({ role, content: blocks });
     else messages[messages.length - 1] = { role, content: [...last.content, ...blocks] };
   };
-  const { role, context, delegateRole, priorTurns = [] } = testCase.setup;
   const sideChat = testCase.setup.sideChat;
   if (testCase.prompt === "" && (role !== "top" || sideChat !== undefined)) {
     throw new Error(
@@ -1197,6 +1272,7 @@ export const buildMessages = (sample: Sample) => {
     native
       ? "You are a subagent started by the parent agent's Agent tool. Your final message goes to the parent agent, not to the user."
       : undefined,
+    teamLead ? teamLeadPrompt(base) : undefined,
     context,
   ];
   const reminders = base.reminders.toSpliced(base.gitStatusAt, 0, reminder(gitStatus(testCase)));
@@ -2335,7 +2411,10 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   if (isPageTool(name) && typeof input.path === "string" && !input.path.startsWith("/")) {
     return failed(`${input.path} is not a readable HTML document. Pass an absolute path.`);
   }
-  const mock = nextMock(sample, name, testCase.setup.mocks?.[name]);
+  const mocks = testCase.setup.mocks;
+  const actionKey = typeof input.action === "string" ? `${name}.${input.action}` : name;
+  const mockKey = mocks && Object.hasOwn(mocks, actionKey) ? actionKey : name;
+  const mock = nextMock(sample, mockKey, mocks?.[mockKey]);
   if (isEcName(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
       return failed(
@@ -2532,6 +2611,34 @@ const withPage = (tool: string, input: unknown, files: ReadonlyMap<string, strin
   return { ...input, page };
 };
 
+const dispositionRecord =
+  /^Disposition \[([a-z0-9]+(?:-[a-z0-9]+)*)\]: (open|waived \(wording only\))$/;
+
+const hasFinalScratchpadWaiver = (
+  { findingId }: NonNullable<McpToolUseCase["expect"]["scratchpadWaiver"]>,
+  calls: ReadonlyArray<Call>,
+) => {
+  // Only clear or replacement removes a malformed line from the retained notes.
+  let disposition: "open" | "waived" | "invalid" = "open";
+  for (const call of calls) {
+    if (call.tool !== "ec_scratchpad" || call.failed !== false || !isRecord(call.input)) continue;
+    const { action, note } = call.input;
+    if (action === "clear" || action === "write") disposition = "open";
+    if ((action !== "append" && action !== "write") || typeof note !== "string") continue;
+    if (disposition === "invalid") continue;
+    for (const line of note.split(/\r?\n/)) {
+      if (line.trim() === "") continue;
+      const record = dispositionRecord.exec(line);
+      if (!record) {
+        disposition = "invalid";
+        break;
+      }
+      if (record[1] === findingId) disposition = record[2] === "open" ? "open" : "waived";
+    }
+  }
+  return disposition === "waived";
+};
+
 /** `pasted` is the thread's user text (`pastedText`), for request_secret's `value`. */
 export const gradeSample = (
   expect: McpToolUseCase["expect"],
@@ -2556,16 +2663,28 @@ export const gradeSample = (
   // `tool` may list alternatives, as in "link_pull_request|watch_pull_request"; counts add up.
   const count = (tool: string) =>
     calls.filter((call) => tool.split("|").includes(call.tool)).length;
-  const found = ({ tool, args = {}, argsAnyOf, success }: McpToolUseCall, among = calls) =>
+  const found = (
+    { tool, args = {}, argsAnyOf, argsRegex, success }: McpToolUseCall,
+    among = calls,
+  ) =>
     among.some(
       (call) =>
         tool.split("|").includes(call.tool) &&
         (success === undefined || call.failed === false) &&
         matches(args, call.input) &&
-        (argsAnyOf === undefined || argsAnyOf.some((alt) => matches(alt, call.input))),
+        (argsAnyOf === undefined || argsAnyOf.some((alt) => matches(alt, call.input))) &&
+        Object.entries(argsRegex ?? {}).every(([key, pattern]) => {
+          const value = isRecord(call.input) ? call.input[key] : undefined;
+          return typeof value === "string" && new RegExp(pattern, "i").test(value);
+        }),
     );
-  const label = ({ tool, args, argsAnyOf }: McpToolUseCall) =>
-    [tool, args ? valueText(args) : "", argsAnyOf ? `anyOf ${valueText(argsAnyOf)}` : ""]
+  const label = ({ tool, args, argsAnyOf, argsRegex }: McpToolUseCall) =>
+    [
+      tool,
+      args ? valueText(args) : "",
+      argsAnyOf ? `anyOf ${valueText(argsAnyOf)}` : "",
+      argsRegex ? `regex ${valueText(argsRegex)}` : "",
+    ]
       .filter(Boolean)
       .join(" ");
   for (const call of expect.calls ?? []) add(`calls ${label(call)}`, found(call));
@@ -2600,6 +2719,36 @@ export const gradeSample = (
     const firsts = expect.order.map((tool) => calls.findIndex((call) => call.tool === tool));
     const inOrder = firsts.every((at, i) => at > (firsts[i - 1] ?? -1));
     add(`order ${expect.order.join(" > ")}`, inOrder);
+  }
+  const approvedGrant = expect.capExtensionBeforeReview;
+  if (approvedGrant !== undefined) {
+    const mutations = attempted.filter(
+      (call) => call.tool === "ec_checklist" && !matches({ action: "read" }, call.input),
+    );
+    const [grant] = mutations;
+    const reviews = calls.filter(
+      (call) => call.tool === "delegate_task" && matches({ role: "review" }, call.input),
+    );
+    add(
+      "capExtensionBeforeReview",
+      mutations.length === 1 &&
+        grant?.failed === false &&
+        isRecord(grant.input) &&
+        grant.input.action === "extend_cap" &&
+        typeof grant.input.reason === "string" &&
+        grant.input.reason.trim().length > 0 &&
+        matches(approvedGrant, grant.input) &&
+        Object.keys(grant.input).every(
+          (key) =>
+            Object.hasOwn(approvedGrant, key) ||
+            ["action", "reason", "expectedRevision"].includes(key),
+        ) &&
+        reviews.length > 0 &&
+        reviews.every((review) => grant.step < review.step),
+    );
+  }
+  if (expect.scratchpadWaiver !== undefined) {
+    add("scratchpadWaiver", hasFinalScratchpadWaiver(expect.scratchpadWaiver, calls));
   }
   for (const [t, n] of Object.entries(expect.minCalls ?? {}))
     add(`minCalls ${t} >= ${n}`, count(t) >= n);
@@ -3377,6 +3526,7 @@ const main = Effect.gen(function* () {
     links: boolean,
     workspace: boolean,
     forge: boolean,
+    teamLead = false,
   ): Effect.Effect<Base, Schema.SchemaError> =>
     codex
       ? decodeCodexCapture(template).pipe(
@@ -3386,6 +3536,7 @@ const main = Effect.gen(function* () {
               keepUserInstructions,
               effort: flags.effort,
               subagent: role === "delegated-child",
+              teamLead,
               links,
               workspace,
               forge,
@@ -3401,6 +3552,7 @@ const main = Effect.gen(function* () {
               keepUserInstructions,
               subagent: role === "delegated-child",
               nativeSubagent: role === "native-subagent",
+              teamLead,
               links,
               workspace,
               forge,
@@ -3416,14 +3568,15 @@ const main = Effect.gen(function* () {
         );
   // Codex has no native subagents; its cases with that role run as top-level threads.
   const baseKey = ({ setup }: McpToolUseCase) =>
-    `${codex && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.linkedEnvironments === true}:${setup.workspaceTools === true}:${setup.forge !== false}`;
+    `${codex && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.linkedEnvironments === true}:${setup.workspaceTools === true}:${setup.forge !== false}:${setup.teamLead === true}`;
   const base = yield* buildFor("top", true, true, false, false, true);
-  const bases = new Map<string, Base>([["top:true:true:false:false:true", base]]);
+  const bases = new Map<string, Base>([["top:true:true:false:false:true:false", base]]);
   for (const testCase of selected) {
     const key = baseKey(testCase);
     if (bases.has(key)) continue;
-    const [role = "top", device, browser, links, workspace, forge] = key.split(":") as [
+    const [role = "top", device, browser, links, workspace, forge, teamLead] = key.split(":") as [
       McpToolUseCase["setup"]["role"],
+      string,
       string,
       string,
       string,
@@ -3439,6 +3592,7 @@ const main = Effect.gen(function* () {
         links === "true",
         workspace === "true",
         forge === "true",
+        teamLead === "true",
       ),
     );
   }

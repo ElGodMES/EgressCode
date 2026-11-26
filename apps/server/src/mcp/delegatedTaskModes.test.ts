@@ -73,6 +73,43 @@ it("puts sibling handoffs between workspace context and the task for each role",
   }
 });
 
+it.each(["general", "implementation", "planner", "inspector"] as const)(
+  "adds the full configured brief after the standing preamble for %s",
+  (role) => {
+    const task = "Inspect the queue.";
+    const brief = "Keep the investigation bounded.\n\nReport evidence separately from hypotheses.";
+    const block = `<role_brief>\n${brief}\n</role_brief>`;
+    const workspace =
+      '<preinjected_workspace_context root="/repo">rules</preinjected_workspace_context>';
+
+    for (const preinjectedRootContext of [undefined, workspace]) {
+      const options = { preinjectedRootContext };
+      const baseline = taskPrompt({ role, task }, options);
+      const prompt = taskPrompt(
+        { role, task },
+        { ...options, configuredRoleBrief: `  ${brief}\n` },
+      );
+      expect(prompt).toContain(block);
+      expect(prompt.replace(`\n\n${block}`, "")).toBe(baseline);
+      const marker = role === "planner" ? PLANNER_PROMPT_MARKER : LEAF_INSPECTOR_PROMPT_MARKER;
+      if (role === "planner" || role === "inspector") {
+        expect(prompt.startsWith(marker)).toBe(true);
+      }
+      const preamble =
+        role === "inspector"
+          ? "Do not edit files or start builds."
+          : preinjectedRootContext === undefined
+            ? STANDING_CHILD_PREAMBLE
+            : PREINJECTED_STANDING_CHILD_PREAMBLE;
+      expect(prompt).toContain(`${preamble}\n\n${block}`);
+      const taskWithBrief = { role, task: `${task}\n\n${brief}` };
+      expect(taskPrompt(taskWithBrief, { ...options, configuredRoleBrief: brief })).toBe(
+        taskPrompt(taskWithBrief, options),
+      );
+    }
+  },
+);
+
 it("infers a fallback role from the new task after skipping the sibling report", () => {
   const firstUserPrompt = taskPrompt(
     { task: "Team Coder: implement the route" },
@@ -973,15 +1010,62 @@ describe("specialist agent roles and read-only guardrails", () => {
     ).toBeUndefined();
   });
 
+  it.each(["Performance Inspector", "performance-inspector", "performance-specialist"])(
+    "recognizes %s only as an explicit role or anchored header",
+    (name) => {
+      expect(isReadOnlyDelegatedRole(name, undefined)).toBe(true);
+      expect(isReadOnlyDelegatedRole(undefined, `[${name}] Profile the queue.`)).toBe(true);
+      expect(isReadOnlyDelegatedRole("general", "Profile the queue.", `${name}: Queue`)).toBe(true);
+      expect(isReadOnlyDelegatedRole(undefined, `Ask the ${name} later.`)).toBe(false);
+      expect(isReadOnlyDelegatedRole(undefined, `Check the queue.\n${name}: follow-up`)).toBe(
+        false,
+      );
+    },
+  );
+
+  it("advertises inspection tools instead of edit tools for the Performance Inspector", () => {
+    const prompt = taskPrompt({ task: "Performance Inspector: Profile the queue." });
+    expect(prompt).toContain("Read-only specialist");
+    expect(prompt).toContain("Search -> `eccode.ec_ws_search`");
+    expect(prompt).not.toContain("- `ec_ws_replace`:");
+    expect(prompt).not.toContain('action: "append"');
+  });
+
+  it.each(["review", "research"] as const)(
+    "persists the Performance Inspector role instead of the requested %s mode",
+    (role) => {
+      const prompt = taskPrompt({
+        role,
+        title: "Performance Inspector: Inspect the queue",
+        task: "Look around.",
+      });
+      expect(delegatedRoleFromPrompt(prompt)).toBe("performance-specialist");
+      expect(prompt).not.toContain("zero chat/scratchpad context");
+    },
+  );
+
+  it("ignores role headers inside an injected brief when resolving the task header", () => {
+    const brief = "<role_brief>\nImplementer: an example of what not to do.\n</role_brief>";
+    expect(resolveSpecialistRoleId(undefined, `${brief}\n\nPerformance Inspector: Profile.`)).toBe(
+      "performance-specialist",
+    );
+    expect(resolveSpecialistRoleId(undefined, `${brief}\n\nProfile the queue.`)).toBeUndefined();
+  });
+
   it("enforces read-only guardrails and independent reviewer / verification role classification", () => {
-    for (const readOnlyRole of ["architect", "researcher", "reviewer", "security-reviewer"]) {
+    for (const readOnlyRole of [
+      "architect",
+      "researcher",
+      "reviewer",
+      "security-reviewer",
+      "performance-specialist",
+    ]) {
       expect(isReadOnlyDelegatedRole(readOnlyRole, undefined)).toBe(true);
     }
     for (const writableRole of [
       "implementer",
       "debugger",
       "test-engineer",
-      "performance-specialist",
       "integration-specialist",
     ]) {
       expect(isReadOnlyDelegatedRole(writableRole, undefined)).toBe(false);

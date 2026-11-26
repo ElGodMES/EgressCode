@@ -4,7 +4,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  MessageId,
   NodeId,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2Subagent,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
@@ -48,6 +50,7 @@ import * as McpToolExposure from "./McpToolExposure.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
+import { resolveCallerDelegatedRole } from "./delegatedRoleLineage.ts";
 import { taskPrompt } from "./delegatedTaskModes.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
@@ -483,9 +486,70 @@ const probeTasks: ReadonlyArray<{
   { threadId: plannerThreadId, id: inspectorTaskId, role: "inspector" },
   { threadId: plannerThreadId, id: coderTaskId, role: "implementation" },
 ];
+const specialistDelegates = [
+  ["architect", "Architect: Inspect the queue", "general"],
+  ["architect", "Architect: Inspect the queue", "review"],
+  ["researcher", "Researcher: Inspect the queue", "general"],
+  ["researcher", "Researcher: Inspect the queue", "review"],
+  ["reviewer", "Reviewer: Inspect the queue", "general"],
+  ["security-reviewer", "Security Reviewer: Inspect the queue", "general"],
+  ["performance-specialist", "Performance Inspector: Inspect the queue", "review"],
+  ["performance-specialist", "Performance Inspector: Inspect the queue", "research"],
+  ["performance-specialist", "Performance Inspector: Inspect the queue", "review", "legacy"],
+] as const;
+
+const specialistProbeTasks = specialistDelegates.map(([role, title, requestedRole, format]) => ({
+  role,
+  title,
+  requestedRole: format === "legacy" ? "legacy review" : requestedRole,
+  local: ThreadId.make(`thread:local-${role}-${requestedRole}-${format ?? "current"}`),
+  linked: format === "legacy" ? undefined : ThreadId.make(`thread:linked-${role}-${requestedRole}`),
+  prompt: taskPrompt({
+    role: requestedRole,
+    task: "Look around.",
+    ...(format === "legacy" ? {} : { title }),
+  }),
+}));
+
+const nestedRoleProbes = specialistProbeTasks.flatMap(({ role, requestedRole, local, linked }) => {
+  if (
+    linked === undefined ||
+    (role !== "reviewer" && !(role === "performance-specialist" && requestedRole === "review"))
+  ) {
+    return [];
+  }
+  const title = role === "reviewer" ? "Performance Inspector: Inspect" : "Reviewer: Inspect";
+  return (["local", "linked"] as const).map((surface) => ({
+    surface,
+    parentRole: role,
+    parentThreadId: surface === "local" ? local : linked,
+    childThreadId: ThreadId.make(`thread:nested-${surface}-under-${role}`),
+    title,
+    prompt: taskPrompt({ role: "review", title, task: "Look around." }),
+  }));
+});
+
 const probeShell = (threadId: ThreadId) => {
   const shell = liveThreadShell(threadId);
-  return delegatedChildIds.has(threadId)
+  const nested = nestedRoleProbes.find(({ childThreadId }) => childThreadId === threadId);
+  if (nested !== undefined) {
+    return {
+      ...shell,
+      lineage: {
+        rootThreadId: nested.surface === "linked" ? nested.parentThreadId : fullAccessThreadId,
+        parentThreadId: nested.parentThreadId,
+        relationshipToParent: "subagent" as const,
+      },
+    };
+  }
+  if (specialistProbeTasks.some(({ linked }) => linked === threadId)) {
+    return {
+      ...shell,
+      delegatedFrom: { threadId: fullAccessThreadId, environmentId: box, title: "Lead" },
+    };
+  }
+  return delegatedChildIds.has(threadId) ||
+    specialistProbeTasks.some(({ local }) => local === threadId)
     ? {
         ...shell,
         lineage: {
@@ -606,7 +670,43 @@ const delegatedProbeThreads = Layer.mock(ThreadManagement.ThreadManagementServic
   getThreadRecords: (threadId, _fields, filter) =>
     Effect.succeed({
       ...idleThreadProjection(probeShell(threadId)),
-      subagents: probeTasks.flatMap(({ threadId: owner, childThreadId, id, role }) =>
+      messages: specialistProbeTasks
+        .filter(({ linked }) => filter?.messageRoles?.includes("user") && linked === threadId)
+        .map(({ prompt }): OrchestrationV2ConversationMessage => ({
+          id: MessageId.make("launch"),
+          threadId,
+          runId: null,
+          nodeId: null,
+          role: "user",
+          createdBy: "agent",
+          creationSource: "mcp",
+          text: prompt,
+          attachments: [],
+          streaming: false,
+          createdAt: probeShell(threadId).createdAt,
+          updatedAt: probeShell(threadId).updatedAt,
+        })),
+      subagents: [
+        ...probeTasks.map((task) => ({
+          ...task,
+          prompt: taskPrompt({ role: task.role, task: "Look around." }),
+          title: null,
+        })),
+        ...specialistProbeTasks.map(({ local, prompt, title }) => ({
+          threadId: fullAccessThreadId,
+          childThreadId: local,
+          id: NodeId.make(`task:${local}`),
+          prompt,
+          title,
+        })),
+        ...nestedRoleProbes.map(({ parentThreadId, childThreadId, title, prompt }) => ({
+          threadId: parentThreadId,
+          childThreadId,
+          id: NodeId.make(`task:${childThreadId}`),
+          title,
+          prompt,
+        })),
+      ].flatMap(({ threadId: owner, childThreadId, id, prompt, title }) =>
         owner === threadId &&
         ((childThreadId !== undefined && filter?.subagentChildThreadIds?.includes(childThreadId)) ||
           (id !== undefined && filter?.subagentIds?.includes(id)))
@@ -616,7 +716,8 @@ const delegatedProbeThreads = Layer.mock(ThreadManagement.ThreadManagementServic
                 threadId: owner,
                 childThreadId,
                 origin: "app_owned",
-                prompt: taskPrompt({ role, task: "Look around." }),
+                prompt,
+                title,
               } as OrchestrationV2Subagent,
             ]
           : [],
@@ -805,6 +906,55 @@ it.effect.each([
   Effect.gen(function* () {
     expect(yield* call(tool, threadCaller(threadId), params)).toBe(expected);
   }).pipe(Effect.provide(linkedProbeServer)),
+);
+
+it.effect.each(
+  specialistProbeTasks.flatMap(({ role, requestedRole, local, linked }) => [
+    { role, requestedRole, surface: "local", threadId: local },
+    ...(linked === undefined ? [] : [{ role, requestedRole, surface: "linked", threadId: linked }]),
+  ]),
+)(
+  "keeps $surface $role delegates read-only when requested as $requestedRole",
+  ({ role, threadId }) =>
+    Effect.gen(function* () {
+      const scope = threadCaller(threadId);
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const isReviewer = role === "reviewer" || role === "security-reviewer";
+      expect(yield* resolveCallerDelegatedRole(scope, threads)).toBe(
+        isReviewer ? "reviewer" : "inspector",
+      );
+      const verification = isReviewer ? "here" : "capability_denied";
+      expect([
+        yield* call("ec_verify", scope, {}),
+        yield* call("ec_verify_diff", scope, {}),
+      ]).toEqual([verification, verification]);
+      expect(yield* call("ec_ws_replace", scope, {})).toBe("capability_denied");
+      expect(yield* call("ec_checklist", scope, { action: "update_item" })).toBe(
+        "capability_denied",
+      );
+      expect(yield* call("ec_scratchpad", scope, { action: "append" })).toBe("capability_denied");
+      expect(yield* call("ec_ws_read", scope, {})).toBe("here");
+      expect(yield* call("ec_checklist", scope, { action: "read" })).toBe("here");
+    }).pipe(Effect.provide(linkedProbeServer)),
+);
+
+it.effect.each(nestedRoleProbes)(
+  "intersects nested delegated tool access under a $surface $parentRole",
+  ({ childThreadId }) =>
+    Effect.gen(function* () {
+      const scope = threadCaller(childThreadId);
+      expect({
+        verify: yield* call("ec_verify", scope, {}),
+        verifyDiff: yield* call("ec_verify_diff", scope, {}),
+        scratchpad: yield* call("ec_scratchpad", scope, { action: "read" }),
+        read: yield* call("ec_ws_read", scope, {}),
+      }).toEqual({
+        verify: "capability_denied",
+        verifyDiff: "capability_denied",
+        scratchpad: "capability_denied",
+        read: "here",
+      });
+    }).pipe(Effect.provide(linkedProbeServer)),
 );
 
 const delegatedPreviewServices = Layer.mergeAll(
@@ -1451,7 +1601,7 @@ it.effect(
 );
 
 it.effect(
-  "caches delegated role lookups across guarded MCP calls in WorkspaceRunState and fast-paths omitted checklist action",
+  "caches full delegated lineage across guarded MCP calls without rereading thread records",
   () =>
     Effect.gen(function* () {
       const parentId = ThreadId.make("thread:cache-parent");

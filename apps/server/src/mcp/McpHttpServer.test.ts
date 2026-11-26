@@ -2155,16 +2155,42 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         ["inspectorToken", scopeFor("inspectorToken")],
         ["plannerToken", scopeFor("plannerToken")],
         ["reviewerToken", scopeFor("reviewerToken")],
+        ["performanceToken", scopeFor("performanceToken")],
+        ["performanceUnderReviewerToken", scopeFor("performanceUnderReviewerToken")],
+        ["reviewerUnderPerformanceToken", scopeFor("reviewerUnderPerformanceToken")],
         ["coderToken", scopeFor("coderToken")],
         ["unknownRoleToken", scopeFor("unknownRoleToken")],
       ]);
       const parentId = ThreadId.make("thread-parent");
-      const delegatedRoles = {
-        "thread-inspectorToken": "inspector",
-        "thread-plannerToken": "planner",
-        "thread-reviewerToken": "review",
-        "thread-coderToken": "implementation",
-      } as const;
+      const survey = "Survey the workspace.";
+      const reviewerPrompt = taskPrompt({ role: "review", task: survey });
+      const performancePrompt = taskPrompt({
+        role: "implementation",
+        title: "Performance Inspector",
+        task: survey,
+      });
+      const delegatedTask = (token: string, prompt: string, parent = parentId) => ({
+        child: ThreadId.make(`thread-${token}`),
+        parent,
+        prompt,
+      });
+      const delegatedTasks = [
+        delegatedTask("inspectorToken", taskPrompt({ role: "inspector", task: survey })),
+        delegatedTask("plannerToken", taskPrompt({ role: "planner", task: survey })),
+        delegatedTask("reviewerToken", reviewerPrompt),
+        delegatedTask("performanceToken", performancePrompt),
+        delegatedTask(
+          "performanceUnderReviewerToken",
+          performancePrompt,
+          ThreadId.make("thread-reviewerToken"),
+        ),
+        delegatedTask(
+          "reviewerUnderPerformanceToken",
+          reviewerPrompt,
+          ThreadId.make("thread-performanceToken"),
+        ),
+        delegatedTask("coderToken", taskPrompt({ role: "implementation", task: survey })),
+      ];
       const lineageReads: ThreadId[] = [];
       const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
         getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
@@ -2172,29 +2198,26 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           Effect.sync(() => {
             lineageReads.push(id);
             const shell = McpToolAccessTestkit.liveThreadShell(id);
-            const delegated = Object.hasOwn(delegatedRoles, id) || id === "thread-unknownRoleToken";
+            const parent =
+              delegatedTasks.find(({ child }) => child === id)?.parent ??
+              (id === "thread-unknownRoleToken" ? parentId : undefined);
             const projection = McpToolAccessTestkit.idleThreadProjection(
-              delegated
-                ? {
+              parent === undefined
+                ? shell
+                : {
                     ...shell,
                     lineage: {
                       rootThreadId: parentId,
-                      parentThreadId: parentId,
+                      parentThreadId: parent,
                       relationshipToParent: "subagent",
                     },
-                  }
-                : shell,
+                  },
             );
             return {
               ...projection,
-              subagents: Object.entries(delegatedRoles).flatMap(([child, role]) =>
-                id === parentId && filter?.subagentChildThreadIds?.includes(ThreadId.make(child))
-                  ? [
-                      {
-                        childThreadId: ThreadId.make(child),
-                        prompt: taskPrompt({ role, task: "Survey the workspace." }),
-                      } as OrchestrationV2Subagent,
-                    ]
+              subagents: delegatedTasks.flatMap(({ child, parent, prompt }) =>
+                id === parent && filter?.subagentChildThreadIds?.includes(child)
+                  ? [{ childThreadId: child, prompt } as OrchestrationV2Subagent]
                   : [],
               ),
             };
@@ -2496,7 +2519,14 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           ).toEqual({});
         }
         if (deferred) {
-          yield* reviewer.call("tool_search", { query: "browser workbench ec_thread_search" });
+          const search = yield* reviewer.call("tool_search", {
+            query: "browser workbench ec_thread_search",
+          });
+          expect(search.structuredContent).toEqual({
+            tools: [
+              { name: "component_workbench", description: "Renders an inline HTML workbench." },
+            ],
+          });
           expect(yield* reviewer.listed).toEqual(
             [...reviewerDeferred, "component_workbench"].sort(),
           );
@@ -2529,6 +2559,52 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         }
         const outside = yield* session("outsideToken", deferred);
         expect(yield* outside.listed).toEqual(fullEager);
+      }
+
+      const restrictedTools = new Set(["ec_verify", "ec_verify_diff", "ec_scratchpad"]);
+      const discoveryQuery = "ec_diff ec_verify ec_verify_diff ec_scratchpad ec_ws_read";
+      const nestedCatalogs = [];
+      for (const token of ["performanceUnderReviewerToken", "reviewerUnderPerformanceToken"]) {
+        const eager = yield* session(token, false);
+        const deferred = yield* session(token, true);
+        const initial = yield* deferred.listed;
+        const searched = yield* deferred.call("tool_search", { query: discoveryQuery });
+        const afterSearch = yield* deferred.listed;
+        const { tools: searchResults } = searched.structuredContent as {
+          tools: ReadonlyArray<{ name: string }>;
+        };
+        nestedCatalogs.push({
+          token,
+          missingSchemas: searchResults
+            .map(({ name }) => name)
+            .filter((name) => !afterSearch.includes(name)),
+          eager: (yield* eager.listed).filter((name) => restrictedTools.has(name)),
+          initial: initial.filter((name) => restrictedTools.has(name)),
+          searched: searched.structuredContent,
+          afterSearch: afterSearch.filter((name) => restrictedTools.has(name)),
+        });
+      }
+      expect(nestedCatalogs).toEqual(
+        ["performanceUnderReviewerToken", "reviewerUnderPerformanceToken"].map((token) => ({
+          token,
+          missingSchemas: [],
+          eager: [],
+          initial: [],
+          searched: { tools: [{ name: "ec_ws_read", description: "ec_ws_read" }] },
+          afterSearch: [],
+        })),
+      );
+      for (const deferred of [false, true]) {
+        const performance = yield* session("performanceToken", deferred);
+        expect(yield* performance.listed).toEqual(inspectorTools);
+        if (deferred) {
+          const search = yield* performance.call("tool_search", {
+            query: "ec_scratchpad ec_verify ec_verify_diff",
+          });
+          expect(search.structuredContent).toEqual({
+            tools: [{ name: "ec_scratchpad", description: "ec_scratchpad" }],
+          });
+        }
       }
 
       // AcpMcpStdioBridge relays the reviewer eager tools/list (including ec_verify & ec_build_hint)
@@ -2592,7 +2668,13 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       });
 
       const unresolved = yield* session("unknownRoleToken", false);
-      expect(yield* unresolved.listed).toEqual(inspectorTools);
+      expect(yield* unresolved.listed).toEqual(
+        inspectorTools.filter((tool) => tool !== "ec_scratchpad"),
+      );
+      const unresolvedSearch = yield* unresolved.call("tool_search", { query: discoveryQuery });
+      expect(unresolvedSearch.structuredContent).toEqual({
+        tools: [{ name: "ec_ws_read", description: "ec_ws_read" }],
+      });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

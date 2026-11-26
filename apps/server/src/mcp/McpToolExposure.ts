@@ -129,6 +129,17 @@ function isDirectToolForRole(role: DelegatedLineageRole | undefined, tool: strin
   }
 }
 
+function isListedForRole(
+  tool: string,
+  role: DelegatedLineageRole | undefined,
+  loaded: boolean,
+): boolean {
+  return (
+    !(role === "reviewer" && REVIEWER_HIDDEN_TOOLS.has(tool)) &&
+    (isDirectToolForRole(role, tool) || (role !== "inspector" && loaded))
+  );
+}
+
 const MAX_RESULTS = 10;
 // Sessions that ended are never reported here, so keep only the newest.
 const MAX_SESSIONS = 256;
@@ -145,6 +156,7 @@ export class McpToolExposure extends Context.Service<
     readonly search: (
       providerSessionId: string,
       query: string,
+      roles?: readonly (DelegatedLineageRole | undefined)[],
     ) => Effect.Effect<ReadonlyArray<ListedTool>>;
     readonly isListed: (
       providerSessionId: string,
@@ -182,13 +194,17 @@ export const make = (
     }
   };
   return McpToolExposure.of({
-    search: Effect.fn("McpToolExposure.search")(function* (providerSessionId, query) {
+    search: Effect.fn("McpToolExposure.search")(function* (providerSessionId, query, roles) {
       const terms = query
         .toLowerCase()
         .split(/[^a-z0-9_]+/u)
         .filter(Boolean);
       const found = tools()
-        .filter((tool) => tool.name !== TOOL_SEARCH)
+        .filter(
+          ({ name }) =>
+            name !== TOOL_SEARCH &&
+            (roles === undefined || roles.every((role) => isListedForRole(name, role, true))),
+        )
         .map((tool) => ({ tool, score: score(tool, terms) }))
         .filter((match) => match.score > 0)
         .sort((a, b) => b.score - a.score)
@@ -204,8 +220,6 @@ export const make = (
       return found;
     }),
     isListed: (providerSessionId, tool, role) =>
-      !(role === "reviewer" && REVIEWER_HIDDEN_TOOLS.has(tool)) &&
-      (isDirectToolForRole(role, tool) ||
-        (role !== "inspector" && loaded.get(providerSessionId)?.has(tool) === true)),
+      isListedForRole(tool, role, loaded.get(providerSessionId)?.has(tool) === true),
   });
 };
