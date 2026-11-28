@@ -19,6 +19,7 @@ const BOT_FORBIDDEN_RPC_METHODS = [
   ORCHESTRATION_V2_WS_METHODS.launchThread,
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
   ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+  ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension,
   WS_METHODS.reviewVerifyDiff,
   WS_METHODS.reviewCancelVerifyDiff,
 ] as const;

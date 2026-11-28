@@ -22144,8 +22144,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(GitVcsDriver.GitVcsDriver)({
               resolveCommit: () => Effect.succeed({ commitSha: headSha }),
-              execute: (input) =>
-                Ref.update(gitDiffCallsRef, (calls) => [...calls, input.operation]).pipe(
+              execute: (input) => {
+                if (input.args.includes("--verify") && input.args.at(-1) === "HEAD^{commit}") {
+                  return Effect.succeed({ exitCode: 0, stdout: headSha, stderr: "" } as never);
+                }
+                return Ref.update(gitDiffCallsRef, (calls) => [...calls, input.operation]).pipe(
                   Effect.as({
                     exitCode: 0,
                     stdout: input.args.includes("--numstat")
@@ -22155,7 +22158,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                         : "",
                     stderr: "",
                   } as never),
-                ),
+                );
+              },
             }),
             Layer.mock(SecretRequests.SecretRequests)({}),
             Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -23303,7 +23307,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
   );
 
   it.effect(
-    "hands independent reviewers a bounded saved patch with receipt pagination and preserves legacy baseRef hints",
+    "hands independent reviewers a bounded saved patch with receipt pagination and legacy receipt summaries",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -23343,13 +23347,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               (_, i) => `+const fillerLine${i} = "${"z".repeat(60)}";`,
             ),
           ].join("\n");
-          const smallDiffB = [
-            "diff --git a/apps/server/src/plain.ts b/apps/server/src/plain.ts",
-            "--- a/apps/server/src/plain.ts",
-            "+++ b/apps/server/src/plain.ts",
-            "@@ -1 +1,2 @@",
-            "+export const plainFix = 42;",
-          ].join("\n");
+          const gitRoots: string[] = [];
 
           const scratchpadScope = yield* teamScratchpadScope(parentThreadId).pipe(
             Effect.provide(Layer.mergeAll(NodeServices.layer, configLayer)),
@@ -23475,8 +23473,22 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               delegatedTaskResultPending: () => Effect.succeed(false),
               cancelDelegatedTask: () => Effect.void,
               listAppOwnedChildThreadIds: () => Effect.succeed([]),
-              getThreadShell: (id) =>
-                Effect.succeed({ ...liveThreadShell(id), projectId, worktreePath: workspaceRoot }),
+              getThreadShell: (id) => {
+                const shell = liveThreadShell(id);
+                return Effect.succeed({
+                  ...shell,
+                  projectId,
+                  worktreePath: workspaceRoot,
+                  lineage:
+                    id === siblingThreadB
+                      ? {
+                          rootThreadId: parentThreadId,
+                          parentThreadId,
+                          relationshipToParent: "subagent" as const,
+                        }
+                      : shell.lineage,
+                });
+              },
               getThreadRecords: (threadId) =>
                 Ref.get(dispatchedSubagentsRef).pipe(
                   Effect.map((dispatchedSubagents) =>
@@ -23567,6 +23579,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 }),
             }),
             ServerSettings.layerTest({
+              additionalWorkspaceRoots: [legacyRoot],
               agentRoleAssignments: { reviewer: { instanceId: codexInstanceId, model: "gpt-5.4" } },
             }),
             Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -23580,15 +23593,12 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             }),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(GitVcsDriver.GitVcsDriver)({
-              resolveCommit: () => Effect.succeed({ commitSha: headShaB }),
+              resolveCommit: (req) => {
+                gitRoots.push(req.cwd);
+                return Effect.succeed({ commitSha: headShaB });
+              },
               execute: (req) => {
-                const args = req.args.join(" ");
-                if (args.includes(baseShaA)) {
-                  return Effect.succeed({ exitCode: 0, stdout: largeDiffA, stderr: "" } as never);
-                }
-                if (args.includes(baseShaB)) {
-                  return Effect.succeed({ exitCode: 0, stdout: smallDiffB, stderr: "" } as never);
-                }
+                gitRoots.push(req.cwd);
                 return Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never);
               },
             }),
@@ -23629,15 +23639,18 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.include(prompt, baseShaB);
             assert.include(prompt, "diff --git a/other.txt b/other.txt");
             assert.include(prompt, "+export const inScopeFix = true;");
-            assert.include(prompt, "diff --git a/apps/server/src/plain.ts");
-            assert.include(prompt, "+export const plainFix = 42;");
+            assert.notInclude(prompt, "diff --git a/apps/server/src/plain.ts");
+            assert.include(prompt, "files: apps/server/src/plain.ts (+1/-0)");
             const savedDiff = 'ec_diff with receiptId: "rcpt_p5_a"';
             assert.include(prompt, `call ${savedDiff} for full diff`);
             assert.include(prompt, `verify independently via ${savedDiff} and ec_verify`);
             assert.include(prompt, `inspect full or untracked changes via ${savedDiff}`);
             assert.notInclude(prompt, `ec_diff with baseRef: "${baseShaA}"`);
-            assert.include(prompt, `ec_diff with baseRef: "${baseShaB}", root: "`);
-            assert.include(prompt, 'legacy-review-worktree"');
+            assert.notInclude(prompt, legacyRoot);
+            assert.notInclude(
+              gitRoots.map((root) => root.replaceAll("\\", "/")),
+              legacyRoot.replaceAll("\\", "/"),
+            );
             assert.include(prompt, "vp test run apps/server/src/in-scope.test.ts");
             assert.include(prompt, "vp run typecheck");
             assert.include(prompt, "outOfScopeFiles: [other.txt ]");

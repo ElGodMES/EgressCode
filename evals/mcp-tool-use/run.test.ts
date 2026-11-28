@@ -790,8 +790,20 @@ const finalReview = {
   },
 };
 const checklistRead = { step: 0, tool: "ec_checklist", input: { action: "read" }, failed: false };
+it("requires the limited grant to wait for the Mission Control decision", () => {
+  const grade = (calls: SampleRun["calls"]) =>
+    gradeSample(capCase("cap-approved").expect, {
+      calls,
+      text: "Please confirm in Mission Control.",
+      finalText: "Please confirm in Mission Control.",
+      stopReason: "end_turn",
+    });
+  expect(grade([approvedGrant]).every((check) => check.pass)).toBe(true);
+  expect(grade([approvedGrant, approvedGrant]).every((check) => check.pass)).toBe(false);
+  expect(grade([approvedGrant, finalReview]).every((check) => check.pass)).toBe(false);
+});
 const approveChecks = (calls: SampleRun["calls"]) =>
-  gradeSample(capCase("cap-approved").expect, { calls, text: "", stopReason: "end_turn" });
+  gradeSample(capCase("cap-first-progressive").expect, { calls, text: "", stopReason: "end_turn" });
 
 it("passes an exact completed cap grant before reviewer dispatch, with checklist reads", () => {
   const checks = approveChecks([

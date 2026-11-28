@@ -9713,5 +9713,11 @@
   "24303a7d08e18647": "Issues",
   "7d160729d1afcd58": "Link pull request",
   "f31a95961de19433": "Issue {key}: {title}, {state}",
-  "2dd9d295c882ef65": "{count, plural, one {{count} linked issue} other {{count} linked issues}}"
+  "2dd9d295c882ef65": "{count, plural, one {{count} linked issue} other {{count} linked issues}}",
+  "c8e587e4afcc78bb": "Additional reviews: {reviews}. Additional fixes: {fixes}.",
+  "901e31add5842c65": "Approved",
+  "d3972aa9e699337c": "Fixes at request: {used}/{limit} used. Proposed limit: {proposed}.",
+  "2e5e851c500aa7d8": "Extensions at request: {used}/{limit} used. Proposed limit: {proposed}.",
+  "33e64dbb079a0d29": "Reviews at request: {used}/{limit} used. Proposed limit: {proposed}.",
+  "63505f517af0f8f2": "Decline"
 }

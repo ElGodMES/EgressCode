@@ -2209,7 +2209,10 @@ const layerComputerToolkit = Layer.mergeAll(
   imageToolRegistration(registerComputerScreenshot(), ComputerHandlers.layerScreenshot),
 );
 
-const layerScratchpadToolkit = toolkitRegistration(ScratchpadToolkit, ScratchpadHandlers.layer);
+const layerScratchpadToolkit = toolkitRegistration(
+  ScratchpadToolkit,
+  ScratchpadHandlers.layer,
+).pipe(Layer.provide(OrchestratorMcpService.layer));
 
 const layerLessonToolkit = toolkitRegistration(LessonToolkit, LessonHandlers.layer);
 

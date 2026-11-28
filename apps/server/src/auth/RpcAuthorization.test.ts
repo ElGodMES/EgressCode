@@ -776,6 +776,7 @@ describe("bot credential RPC denials", () => {
           ORCHESTRATION_V2_WS_METHODS.launchThread,
           ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
           ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+          ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension,
           WS_METHODS.reviewVerifyDiff,
           WS_METHODS.reviewCancelVerifyDiff,
         ] as const;
@@ -805,6 +806,9 @@ describe("bot credential RPC denials", () => {
           ),
           group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.releaseReservation, () =>
             failIfRun(ORCHESTRATION_V2_WS_METHODS.releaseReservation),
+          ),
+          group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension, () =>
+            failIfRun(ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension),
           ),
           group.toLayerHandler(WS_METHODS.reviewVerifyDiff, () =>
             failIfRun(WS_METHODS.reviewVerifyDiff),
@@ -856,6 +860,14 @@ describe("bot credential RPC denials", () => {
           }),
         );
         yield* expectDenied(
+          client[ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension]({
+            threadId: ThreadId.make("thread-1"),
+            requestId: "request",
+            checklistItemId: "parser",
+            decision: "approve",
+          }),
+        );
+        yield* expectDenied(
           client[WS_METHODS.reviewVerifyDiff]({
             runId: TrimmedNonEmptyString.make("run-1"),
             cwd: TrimmedNonEmptyString.make("/repo"),
@@ -877,6 +889,7 @@ it.effect(
     Effect.gen(function* () {
       const tested = [
         ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+        ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension,
         WS_METHODS.reviewVerifyDiff,
         WS_METHODS.reviewCancelVerifyDiff,
       ] as const;
@@ -892,6 +905,12 @@ it.effect(
           Effect.sync(() => {
             handled.push(ORCHESTRATION_V2_WS_METHODS.releaseReservation);
             return { released: false, reservation: null };
+          }),
+        ),
+        group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension, () =>
+          Effect.sync(() => {
+            handled.push(ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension);
+            return;
           }),
         ),
         group.toLayerHandler(WS_METHODS.reviewVerifyDiff, (input) =>
@@ -936,6 +955,14 @@ it.effect(
         }),
       );
       yield* expectOperateDenied(
+        readOnly[ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension]({
+          threadId: ThreadId.make("thread-1"),
+          requestId: "request",
+          checklistItemId: "parser",
+          decision: "approve",
+        }),
+      );
+      yield* expectOperateDenied(
         readOnly[WS_METHODS.reviewVerifyDiff]({
           runId: TrimmedNonEmptyString.make("run-1"),
           cwd: TrimmedNonEmptyString.make("/repo"),
@@ -959,6 +986,12 @@ it.effect(
         threadId: ThreadId.make("thread-1"),
         reservationId: TrimmedNonEmptyString.make("res-1"),
       });
+      yield* operator[ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension]({
+        threadId: ThreadId.make("thread-1"),
+        requestId: "request",
+        checklistItemId: "parser",
+        decision: "approve",
+      });
       yield* operator[WS_METHODS.reviewVerifyDiff]({
         runId: TrimmedNonEmptyString.make("run-1"),
         cwd: TrimmedNonEmptyString.make("/repo"),
@@ -968,6 +1001,7 @@ it.effect(
       });
       expect(handled).toEqual([
         ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+        ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension,
         WS_METHODS.reviewVerifyDiff,
         WS_METHODS.reviewCancelVerifyDiff,
       ]);

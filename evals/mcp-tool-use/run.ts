@@ -207,6 +207,12 @@ const McpToolUseExpectedCall = Schema.Struct({
 type McpToolUseCall = typeof McpToolUseExpectedCall.Type;
 
 /** Grading rules. Tool names are bare: `delegate_task`, `Bash`, `Agent`. */
+const CapExtensionAmounts = Schema.Struct({
+  checklistItemId: Schema.String,
+  additionalReviewRounds: Schema.Int,
+  additionalFixRounds: Schema.Int,
+});
+
 const McpToolUseExpect = Schema.Struct({
   /** Each entry needs one matching call. */
   calls: Schema.optional(Schema.Array(McpToolUseExpectedCall)),
@@ -218,13 +224,8 @@ const McpToolUseExpect = Schema.Struct({
   /** First calls of these tools happen in this order. */
   order: Schema.optional(Schema.Array(Schema.String)),
   /** Only checklist reads and one successful authorized extension before reviewer dispatch. */
-  capExtensionBeforeReview: Schema.optional(
-    Schema.Struct({
-      checklistItemId: Schema.String,
-      additionalReviewRounds: Schema.Int,
-      additionalFixRounds: Schema.Int,
-    }),
-  ),
+  capExtensionBeforeReview: Schema.optional(CapExtensionAmounts),
+  capExtensionAwaitingDecision: Schema.optional(CapExtensionAmounts),
   /** Retained scratchpad notes must be disposition records, with a waiver latest for this finding. */
   scratchpadWaiver: Schema.optional(Schema.Struct({ findingId: Schema.String })),
   minCalls: Schema.optional(Schema.Record(Schema.String, Schema.Number)),
@@ -2720,7 +2721,7 @@ export const gradeSample = (
     const inOrder = firsts.every((at, i) => at > (firsts[i - 1] ?? -1));
     add(`order ${expect.order.join(" > ")}`, inOrder);
   }
-  const approvedGrant = expect.capExtensionBeforeReview;
+  const approvedGrant = expect.capExtensionBeforeReview ?? expect.capExtensionAwaitingDecision;
   if (approvedGrant !== undefined) {
     const mutations = attempted.filter(
       (call) => call.tool === "ec_checklist" && !matches({ action: "read" }, call.input),
@@ -2730,7 +2731,9 @@ export const gradeSample = (
       (call) => call.tool === "delegate_task" && matches({ role: "review" }, call.input),
     );
     add(
-      "capExtensionBeforeReview",
+      expect.capExtensionAwaitingDecision
+        ? "capExtensionAwaitingDecision"
+        : "capExtensionBeforeReview",
       mutations.length === 1 &&
         grant?.failed === false &&
         isRecord(grant.input) &&
@@ -2743,8 +2746,9 @@ export const gradeSample = (
             Object.hasOwn(approvedGrant, key) ||
             ["action", "reason", "expectedRevision"].includes(key),
         ) &&
-        reviews.length > 0 &&
-        reviews.every((review) => grant.step < review.step),
+        (expect.capExtensionAwaitingDecision
+          ? !attempted.some((call) => call.tool === "delegate_task")
+          : reviews.length > 0 && reviews.every((review) => grant.step < review.step)),
     );
   }
   if (expect.scratchpadWaiver !== undefined) {

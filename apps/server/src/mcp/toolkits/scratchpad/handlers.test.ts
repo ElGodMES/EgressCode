@@ -1,3 +1,4 @@
+import { OrchestratorMcpService } from "../../OrchestratorMcpService.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "@effect/vitest";
 import {
@@ -49,6 +50,8 @@ import {
   findOverlappingTeamReservations,
   listTeamCompletionReceipts,
   listTeamReservations,
+  requestChecklistCapExtension,
+  decideChecklistCapExtension,
   mutateTeamChecklist,
   mutateTeamScratchpad,
   readFullTeamScratchpad,
@@ -169,6 +172,13 @@ const makeCallerLayer = (
     const baseServices = Layer.mergeAll(
       NodeServices.layer,
       configLayer,
+      Layer.mock(OrchestratorMcpService)({
+        requestChecklistCapExtension: (invocation, input) =>
+          Effect.gen(function* () {
+            const scope = yield* teamScratchpadScope(invocation.thread!.threadId);
+            return yield* requestChecklistCapExtension(scope, input, false);
+          }).pipe(Effect.provide(Layer.merge(configLayer, NodeServices.layer))),
+      }),
       Layer.succeed(McpInvocationContext.McpInvocationContext, {
         environmentId,
         requestNamespace: `provider:${callerId}`,
@@ -3468,7 +3478,18 @@ const checklistCapFixture = Effect.fn("ScratchpadTest.checklistCapFixture")(func
     passed: false,
     rootErrorSignature: "Parser test failed",
   }).pipe(Effect.provide(configLayer));
-  return { asLead, makeLayer, leadId, idleId, coderId, reviewerId, plannerId, nestedId, read };
+  return {
+    asLead,
+    makeLayer,
+    leadId,
+    idleId,
+    coderId,
+    reviewerId,
+    plannerId,
+    nestedId,
+    read,
+    configLayer,
+  };
 });
 
 const extendCapInput = {
@@ -3480,48 +3501,47 @@ const extendCapInput = {
 it.effect("extends only the named checklist item's cap and keeps its verification history", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { asLead, read } = yield* checklistCapFixture();
-      const before = (yield* read)!;
-      expect(before.items[0]?.verificationRetryCount).toBe(1);
-      const result = yield* Effect.gen(function* () {
-        const toolkit = yield* ScratchpadToolkit;
-        const granted = yield* lastResult(
-          toolkit.handle("ec_checklist", { ...extendCapInput, expectedRevision: before.revision }),
-        );
-        expect(granted?.revision).not.toBe(before.revision);
-        expect(granted).toEqual({
-          revision: granted?.revision,
-          items: [
-            {
-              ...before.items[0],
-              capExtensions: [
-                {
-                  recordedAt: isoAtOffsetMs(0),
-                  reason: extendCapInput.reason,
-                  reviewIncrement: 8,
-                  fixIncrement: 6,
-                },
-              ],
-            },
-            before.items[1],
-          ],
-        });
-        return yield* lastResult(
-          toolkit.handle("ec_checklist", {
-            ...extendCapInput,
-            additionalReviewRounds: 8,
-            additionalFixRounds: 6,
-          }),
-        );
-      }).pipe(Effect.provide(asLead));
-      expect(result?.items[0]?.capExtensions).toHaveLength(2);
-      expect(result?.items[0]?.capExtensions?.[1]).toEqual({
+      const { asLead, read, configLayer, leadId } = yield* checklistCapFixture();
+      const request = (amounts: {
+        additionalReviewRounds?: number;
+        additionalFixRounds?: number;
+      }) =>
+        Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return (yield* lastResult(
+            toolkit.handle("ec_checklist", { ...extendCapInput, ...amounts }),
+          ))!;
+        }).pipe(Effect.provide(asLead));
+      const approve = (requestId: string) =>
+        decideChecklistCapExtension({
+          threadId: leadId,
+          checklistItemId: "target",
+          requestId,
+          decision: "approve",
+        }).pipe(Effect.provide(configLayer));
+      const first = yield* request({});
+      expect(first.items[0]?.capRequest?.grant).toMatchObject({
+        reviewIncrement: 8,
+        fixIncrement: 6,
+      });
+      yield* approve(first.items[0]!.capRequest!.requestId);
+      const result = yield* request({ additionalReviewRounds: 8, additionalFixRounds: 6 });
+      expect(result.extension).toBe("awaiting_user");
+      expect(result.items[0]?.capExtensions).toHaveLength(1);
+      const pending = (yield* read)!.items[0]!.capRequest!;
+      yield* Effect.all([approve(pending.requestId), approve(pending.requestId)], {
+        concurrency: 2,
+      });
+      const stored = (yield* read)!.items;
+      expect(stored[0]?.capExtensions).toHaveLength(2);
+      expect(stored[0]?.capExtensions?.[1]).toEqual({
         recordedAt: isoAtOffsetMs(0),
         reason: extendCapInput.reason,
         reviewIncrement: 8,
         fixIncrement: 6,
       });
-      expect(yield* read).toEqual(result);
+      expect(stored[0]?.verificationRetryCount).toBe(1);
+      expect(stored[1]).toEqual(first.items[1]);
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -3576,6 +3596,8 @@ it.effect("rejects stale or malformed checklist cap grants without mutation", ()
         }
         for (const invalid of [
           { additionalReviewRounds: 9 },
+          { additionalReviewRounds: -1 },
+          { additionalReviewRounds: 1.5 },
           { additionalFixRounds: 7 },
           { additionalFixRounds: -1 },
           { additionalFixRounds: 1.5 },
@@ -3631,14 +3653,13 @@ it.effect("rejects unknown checklist cap grant fields before they can trigger de
           }),
         );
       }).pipe(Effect.provide(asLead));
-      expect(result?.items[0]?.capExtensions).toEqual([
-        {
-          recordedAt: isoAtOffsetMs(0),
-          reason: extendCapInput.reason,
-          reviewIncrement: 0,
-          fixIncrement: 1,
-        },
-      ]);
+      expect(result?.items[0]?.capExtensions).toBeUndefined();
+      expect(result?.items[0]?.capRequest?.grant).toEqual({
+        recordedAt: isoAtOffsetMs(0),
+        reason: extendCapInput.reason,
+        reviewIncrement: 0,
+        fixIncrement: 1,
+      });
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
 );

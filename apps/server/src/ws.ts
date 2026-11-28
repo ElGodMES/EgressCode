@@ -65,6 +65,7 @@ import {
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2ReleaseReservationError,
+  OrchestrationV2DecideChecklistCapExtensionError,
   OrchestrationV2ThreadLaunchError,
   type OrchestrationProjectShell,
   type OrchestrationV2ShellSnapshot,
@@ -121,6 +122,7 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import * as OrchestratorMcpService from "./mcp/OrchestratorMcpService.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
@@ -1445,6 +1447,7 @@ export const layerWsRpc = (
       const currentSessionId = currentSession.sessionId;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const orchestratorMcp = yield* OrchestratorMcpService.OrchestratorMcpService;
       const intakeContext = yield* Effect.context<
         | ThreadManagementService.ThreadManagementService
         | ThreadLaunchService.ThreadLaunchService
@@ -2134,6 +2137,17 @@ export const layerWsRpc = (
             Effect.mapError(
               (cause) =>
                 new OrchestrationV2ReleaseReservationError({
+                  threadId: input.threadId,
+                  message: cause.message,
+                  cause,
+                }),
+            ),
+          ),
+        [ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension]: (input) =>
+          orchestratorMcp.decideChecklistCapExtension(input).pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestrationV2DecideChecklistCapExtensionError({
                   threadId: input.threadId,
                   message: cause.message,
                   cause,

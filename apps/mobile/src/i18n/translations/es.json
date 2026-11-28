@@ -5484,5 +5484,13 @@
   "8d545d54c0a9e950": "Oculta los comandos, ediciones y búsquedas que ejecutan los agentes. Ocultar las correctas mantiene los fallos. Zen solo muestra las respuestas finales. Las aprobaciones, preguntas y errores siempre se muestran.",
   "2025fc2a5f89a7fb": "Abrir el hilo {title}",
   "f7068768fdf3e96b": "Hilos vinculados",
-  "0cfebee8b40cdf6e": "Hilo archivado"
+  "0cfebee8b40cdf6e": "Hilo archivado",
+  "c8e587e4afcc78bb": "Revisiones adicionales: {reviews}. Correcciones adicionales: {fixes}.",
+  "f2258e0b7c98d61e": "Pendiente de aprobación",
+  "43821aa7ab710301": "Caducada",
+  "901e31add5842c65": "Aprobada",
+  "d3972aa9e699337c": "Correcciones al solicitar: {used}/{limit} usadas. Límite propuesto: {proposed}.",
+  "2e5e851c500aa7d8": "Ampliaciones al solicitar: {used}/{limit} usadas. Límite propuesto: {proposed}.",
+  "33e64dbb079a0d29": "Revisiones al solicitar: {used}/{limit} usadas. Límite propuesto: {proposed}.",
+  "63505f517af0f8f2": "Rechazar"
 }

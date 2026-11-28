@@ -613,6 +613,7 @@ const discoverTrackedCandidates = Effect.fn(
   rootIdentity: string,
   trustFileMode: boolean,
   captureFiltered: boolean,
+  pathspecs: ReadonlyArray<string>,
 ) {
   const indexPath = (yield* readGit(execute, root, [
     "rev-parse",
@@ -631,7 +632,7 @@ const discoverTrackedCandidates = Effect.fn(
   const cached = yield* readGit(
     execute,
     root,
-    ["ls-files", "--cached", "--stage", "--debug", "-t", "-z", "--", ...receiptPathspecs],
+    ["ls-files", "--cached", "--stage", "--debug", "-t", "-z", "--", ...pathspecs],
     MAX_INDEX_METADATA_BYTES,
   );
   const record =
@@ -770,6 +771,7 @@ const readIndexDiff = Effect.fn("DelegatedTaskReceiptGitState.readIndexDiff")(fu
   execute: Execute,
   root: string,
   commit: string,
+  pathspecs: ReadonlyArray<string>,
 ) {
   if (!gitCommitIdPattern.test(commit)) {
     return yield* new GitReceiptError({
@@ -787,7 +789,7 @@ const readIndexDiff = Effect.fn("DelegatedTaskReceiptGitState.readIndexDiff")(fu
     "-z",
     commit,
     "--",
-    ...receiptPathspecs,
+    ...pathspecs,
   ]);
   const entries = new Map<string, string>();
   const fields = output.split("\0");
@@ -841,6 +843,7 @@ const discoverChanges = Effect.fn("DelegatedTaskReceiptGitState.discoverChanges"
   head: string,
   captureFiltered = false,
   currentHead = head,
+  pathspecs: ReadonlyArray<string> = receiptPathspecs,
 ) {
   if (!gitCommitIdPattern.test(head) || !gitCommitIdPattern.test(currentHead)) {
     return yield* new GitReceiptError({
@@ -871,6 +874,7 @@ const discoverChanges = Effect.fn("DelegatedTaskReceiptGitState.discoverChanges"
     rootIdentity,
     trustFileMode,
     captureFiltered,
+    pathspecs,
   );
   const untrackedOutput = yield* readGit(execute, root, [
     "ls-files",
@@ -878,7 +882,7 @@ const discoverChanges = Effect.fn("DelegatedTaskReceiptGitState.discoverChanges"
     "--others",
     "--exclude-standard",
     "--",
-    ...receiptPathspecs,
+    ...pathspecs,
   ]);
   const untrackedFiles = untrackedOutput.split("\0");
   if (untrackedFiles.pop() !== "" || untrackedFiles.includes("")) {
@@ -891,8 +895,9 @@ const discoverChanges = Effect.fn("DelegatedTaskReceiptGitState.discoverChanges"
     if (pathError !== undefined) return yield* pathError;
     untracked.add(file);
   }
-  const index = yield* readIndexDiff(execute, root, head);
-  const staged = currentHead === head ? index : yield* readIndexDiff(execute, root, currentHead);
+  const index = yield* readIndexDiff(execute, root, head, pathspecs);
+  const staged =
+    currentHead === head ? index : yield* readIndexDiff(execute, root, currentHead, pathspecs);
   return {
     index,
     staged,
@@ -1709,20 +1714,27 @@ async function matchesIgnoredAtLaunch(
   return false;
 }
 
-export const captureDelegatedTaskGitBaseline = Effect.fn(
-  "DelegatedTaskReceiptGitState.captureBaseline",
-)(function* (
+const captureGitBaseline = Effect.fn("DelegatedTaskReceiptGitState.captureBaseline")(function* (
   execute: Execute,
   cwd: string,
   expected?: DelegatedTaskExistingWorktree,
   captureFiltered = true,
+  pathspecs: ReadonlyArray<string> = receiptPathspecs,
 ): Effect.fn.Return<DelegatedTaskGitBaseline, GitReceiptError> {
   const { root, gitDir, commonDir, directoryIdentity } = yield* expected === undefined
     ? resolveDelegatedTaskGitWorktree(execute, cwd)
     : verifyDelegatedTaskExistingWorktree(execute, cwd, expected);
   const head = (yield* readGit(execute, root, ["rev-parse", "--verify", "HEAD"])).trim();
   const rootIdentity = directoryIdentity.split("/", 1)[0]!;
-  const discovery = yield* discoverChanges(execute, root, rootIdentity, head, captureFiltered);
+  const discovery = yield* discoverChanges(
+    execute,
+    root,
+    rootIdentity,
+    head,
+    captureFiltered,
+    head,
+    pathspecs,
+  );
   const entries: Array<DelegatedTaskGitBaseline["entries"][number]> = [];
   let remaining = MAX_PREIMAGE_BYTES;
   for (const file of [...discovery.files].toSorted()) {
@@ -1779,6 +1791,61 @@ export const captureDelegatedTaskGitBaseline = Effect.fn(
     ...(ignoredState.ignoredTruncated ? { ignoredTruncated: true as const } : {}),
     entries,
   };
+});
+
+export const captureDelegatedTaskGitBaseline = (
+  execute: Execute,
+  cwd: string,
+  expected?: DelegatedTaskExistingWorktree,
+  captureFiltered = true,
+) => captureGitBaseline(execute, cwd, expected, captureFiltered);
+
+export const reviewWorkspaceSnapshotParts = Effect.fn(
+  "DelegatedTaskReceiptGitState.reviewWorkspaceSnapshotParts",
+)(function* (
+  execute: Execute,
+  checkout: DelegatedTaskExistingWorktree,
+  directory?: Effect.Success<ReturnType<typeof readGitReceiptDirectoryIdentity>>,
+) {
+  const relative = directory ? NodePath.relative(checkout.root, directory.root) : "";
+  if (
+    relative === ".." ||
+    relative.startsWith(".." + NodePath.sep) ||
+    NodePath.isAbsolute(relative)
+  )
+    return undefined;
+  if (
+    directory &&
+    !relative &&
+    !checkout.directoryIdentity.startsWith(directory.directoryIdentity + "/")
+  )
+    return undefined;
+  const subtree = relative.split(NodePath.sep).join("/");
+  const pathspec = `:(top,literal)${subtree}`;
+  const snapshot = yield* captureGitBaseline(
+    execute,
+    checkout.root,
+    checkout,
+    false,
+    subtree ? [pathspec, receiptPathspecs[1]] : receiptPathspecs,
+  );
+  const parts = [snapshot.root, checkout.directoryIdentity];
+  if (subtree && directory) {
+    const tree = yield* readGit(execute, checkout.root, [
+      "ls-tree",
+      "-z",
+      "--full-tree",
+      snapshot.head,
+      "--",
+      pathspec,
+    ]);
+    parts.push(subtree, directory.directoryIdentity, tree);
+    if (!(yield* matchesGitReceiptRootDirectory(directory.root, directory))) return undefined;
+  } else {
+    parts.push(snapshot.head);
+  }
+  for (const entry of snapshot.entries) parts.push(entry.path, entry.fingerprint);
+  return parts;
 });
 
 const readHeadEntry = Effect.fn("DelegatedTaskReceiptGitState.readHeadEntry")(function* (

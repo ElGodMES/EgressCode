@@ -82,6 +82,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: AuthOrchestrationOperateScope,
   // Releasing a reservation lets another owner write its files, as a teammate action does.
   [ORCHESTRATION_V2_WS_METHODS.releaseReservation]: AuthOrchestrationOperateScope,
+  [ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension]: AuthOrchestrationOperateScope,
   // Verification runs repository commands, as an agent's own checks do.
   [WS_METHODS.reviewVerifyDiff]: AuthOrchestrationOperateScope,
   [WS_METHODS.reviewCancelVerifyDiff]: AuthOrchestrationOperateScope,

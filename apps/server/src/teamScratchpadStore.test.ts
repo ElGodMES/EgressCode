@@ -1,3 +1,4 @@
+import { approveChecklistCap } from "./testUtils/checklistCap.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
@@ -42,6 +43,8 @@ import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts
 import * as ProjectService from "./project/ProjectService.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import {
+  requestChecklistCapExtension,
+  decideChecklistCapExtension,
   claimChecklistItemForDelegation,
   findOverlappingTeamReservations,
   findTeamDelegatedTaskContextByChildThread,
@@ -1171,8 +1174,7 @@ it.effect("appends item cap grants and keeps them through later writes", () =>
       });
       const reason = "  User authorized another review and fix.  ";
       const recordedAt = DateTime.formatIso(yield* DateTime.now);
-      const first = yield* mutateTeamChecklist(scope, {
-        action: "extend_cap",
+      const first = yield* approveChecklistCap(scope, {
         checklistItemId: "target",
         expectedRevision: attempt.revision,
         reason,
@@ -1180,6 +1182,7 @@ it.effect("appends item cap grants and keeps them through later writes", () =>
       expect(first.revision).not.toBe(attempt.revision);
       expect(first.items[0]).toEqual({
         ...attempt.item,
+        capRequest: expect.objectContaining({ status: "approved" }),
         capExtensions: [
           {
             recordedAt,
@@ -1192,22 +1195,20 @@ it.effect("appends item cap grants and keeps them through later writes", () =>
 
       yield* Effect.all(
         [
-          mutateTeamChecklist(scope, {
-            action: "extend_cap",
+          approveChecklistCap(scope, {
             checklistItemId: "target",
             reason: "User approved review only.",
             reviewIncrement: 1,
             fixIncrement: 0,
           }),
-          mutateTeamChecklist(scope, {
-            action: "extend_cap",
+          approveChecklistCap(scope, {
             checklistItemId: "target",
             reason: "User approved fixes only.",
             reviewIncrement: 0,
             fixIncrement: 3,
           }),
         ],
-        { concurrency: 2 },
+        { concurrency: 1 },
       );
       const stored = yield* readTeamChecklist(scope);
       const extensions = stored.items[0]?.capExtensions;
@@ -1241,8 +1242,7 @@ it.effect("appends item cap grants and keeps them through later writes", () =>
         passed: false,
         rootErrorSignature: "Verification failed",
       });
-      const updated = yield* mutateTeamChecklist(scope, {
-        action: "extend_cap",
+      const updated = yield* approveChecklistCap(scope, {
         checklistItemId: "other",
         reason: "User approved an extension for unrelated work.",
       });
@@ -1275,7 +1275,7 @@ it.effect("appends item cap grants and keeps them through later writes", () =>
       expect(afterSet.items.target.reassignmentHistory).toEqual(
         beforeSet.items.target.reassignmentHistory,
       );
-      expect(afterSet.items).not.toHaveProperty("other");
+      expect(afterSet.items.other.capExtensions).toEqual(updated.items[1]?.capExtensions);
 
       yield* mutateTeamChecklist(scope, {
         action: "set",
@@ -1315,7 +1315,156 @@ it.effect("appends item cap grants and keeps them through later writes", () =>
   ),
 );
 
-it.effect("admits only eight cap extensions per item, including concurrent requests", () =>
+it.effect.each(["self_granted", "declined"] as const)(
+  "preserves %s cap authority across checklist ID restoration",
+  (history) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(teamThreadId);
+        const item = { id: "target", text: "Review parser" };
+        yield* mutateTeamChecklist(scope, { action: "set", items: [item] });
+        const input = { checklistItemId: item.id, reason: "Verify the parser" };
+        const first = yield* requestChecklistCapExtension(scope, input, () =>
+          Effect.succeed(history === "self_granted"),
+        );
+        const request = first.items[0]!.capRequest!;
+        const decision = {
+          threadId: teamThreadId,
+          checklistItemId: item.id,
+          requestId: request.requestId,
+          decision: "decline" as const,
+        };
+        if (history === "declined") yield* decideChecklistCapExtension(decision);
+
+        for (const remove of ["remove_item", "clear", "set"] as const) {
+          yield* mutateTeamChecklist(scope, {
+            action: remove,
+            id: item.id,
+            items: [],
+            expectedRevision: (yield* readTeamChecklist(scope)).revision,
+          });
+          expect((yield* readTeamChecklist(scope)).items).toEqual([]);
+          const interim = yield* mutateTeamChecklist(scope, {
+            action: "add",
+            items: [{ id: "other", text: "Other" }],
+          });
+          yield* mutateTeamChecklist(scope, {
+            action: remove === "remove_item" ? "add" : "set",
+            items: [item],
+            expectedRevision: interim.revision,
+          });
+          const restored = (yield* readTeamChecklist(scope)).items.find(
+            (entry) => entry.id === item.id,
+          );
+          expect(restored?.capRequest?.status).toBe(history);
+          expect(restored?.capExtensions ?? []).toEqual(
+            history === "self_granted" ? [request.grant] : [],
+          );
+          if (history === "declined") yield* decideChecklistCapExtension(decision);
+        }
+        const repeat = yield* requestChecklistCapExtension(
+          scope,
+          { ...input, reviewIncrement: 8 },
+          () => Effect.succeed(true),
+        );
+        expect(repeat.extension).toBe("awaiting_user");
+      }).pipe(
+        Effect.provide(
+          ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-cap-restore-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+    ),
+);
+
+it.effect.each(["origin revision", "no revision"] as const)(
+  "replays the first self-grant after a sibling edit with %s",
+  (retry) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(teamThreadId);
+        const initial = yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            { id: "target", text: "Review parser" },
+            { id: "sibling", text: "Review scanner" },
+          ],
+        });
+        let reviewsUsed = 100;
+        let fixesUsed = 1;
+        const usage = (item: (typeof initial.items)[number]) =>
+          Effect.succeed({
+            reviews: {
+              used: reviewsUsed,
+              limit:
+                100 +
+                (item.capExtensions ?? []).reduce((sum, grant) => sum + grant.reviewIncrement, 0),
+            },
+            fixes: { used: fixesUsed, limit: 12 },
+          });
+        const input = {
+          checklistItemId: "target",
+          reason: "Finish parser review",
+          reviewIncrement: 1,
+          fixIncrement: 0,
+        };
+        const proposal = {
+          ...input,
+          ...(retry === "origin revision" ? { expectedRevision: initial.revision } : {}),
+        };
+        const first = yield* requestChecklistCapExtension(
+          scope,
+          proposal,
+          () => Effect.succeed(true),
+          usage,
+        );
+        expect(first.extension).toBe("granted");
+        const edited = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "sibling",
+          text: "Review scanner separately",
+          expectedRevision: first.revision,
+        });
+        expect(edited.revision).not.toBe(first.revision);
+        const replay = yield* requestChecklistCapExtension(scope, proposal, false, usage);
+        expect(replay).toEqual({ ...edited, extension: "granted" });
+
+        fixesUsed += 1;
+        const unrelatedUsageReplay = yield* requestChecklistCapExtension(
+          scope,
+          input,
+          false,
+          usage,
+        );
+        expect(unrelatedUsageReplay).toEqual(replay);
+
+        reviewsUsed += 1;
+        const pending = yield* requestChecklistCapExtension(scope, input, false, usage);
+        expect(pending.extension).toBe("awaiting_user");
+        expect(pending.items[0]?.capExtensions).toEqual(first.items[0]?.capExtensions);
+        expect(pending.items[0]?.capRequest?.requestId).not.toBe(
+          first.items[0]?.capRequest?.requestId,
+        );
+        expect(yield* requestChecklistCapExtension(scope, input, false, usage)).toEqual(pending);
+        const historicalReplay = yield* requestChecklistCapExtension(
+          scope,
+          { ...input, expectedRevision: initial.revision },
+          false,
+          usage,
+        );
+        expect(historicalReplay).toEqual({ ...pending, extension: "granted" });
+      }).pipe(
+        Effect.provide(
+          ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-cap-replay-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+    ),
+);
+
+it.effect("raises a full item ceiling only by an approved one-fix proposal", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const scope = yield* teamScratchpadScope(teamThreadId);
@@ -1326,35 +1475,261 @@ it.effect("admits only eight cap extensions per item, including concurrent reque
           { id: "other", text: "Review changes" },
         ],
       });
-      const extend = (checklistItemId: string) =>
-        mutateTeamChecklist(scope, {
-          action: "extend_cap",
+      let requestNumber = 0;
+      const extend = (checklistItemId: string, expectedRevision?: string) =>
+        approveChecklistCap(scope, {
           checklistItemId,
-          reason: "Progress on review findings.",
+          reason: `Progress on review finding ${++requestNumber}.`,
+          reviewIncrement: 0,
+          fixIncrement: requestNumber === 1 ? 6 : requestNumber === 2 ? 2 : 1,
+          expectedRevision,
         });
       for (let i = 0; i < 7; i++) {
         yield* extend("target");
       }
+      const { revision } = yield* readTeamChecklist(scope);
       const results = yield* Effect.all(
-        [extend("target").pipe(Effect.result), extend("target").pipe(Effect.result)],
+        [
+          extend("target", revision).pipe(Effect.result),
+          extend("target", revision).pipe(Effect.result),
+        ],
         { concurrency: 2 },
       );
       expect(results.map((result) => result._tag).sort()).toEqual(["Failure", "Success"]);
       const failure = results.find((result) => result._tag === "Failure");
-      expect(failure?.failure).toMatchObject({
-        code: "invalid_request",
-        message:
-          "Checklist item 'target' has reached the maximum of 8 cap extensions. Split or revise the checklist item instead of extending its cap further.",
-      });
+      expect(failure?.failure.code).toBe("invalid_request");
+      const overage = yield* requestChecklistCapExtension(
+        scope,
+        { checklistItemId: "target", reason: "Request two more fixes", fixIncrement: 2 },
+        false,
+      ).pipe(Effect.flip);
+      expect(overage.message).toContain("maximum of 8 cap extensions");
       const persisted = yield* readTeamChecklist(scope);
       expect(persisted).toEqual(results.find((result) => result._tag === "Success")?.success);
       expect(persisted.items[0]?.capExtensions).toHaveLength(8);
-      const other = yield* extend("other");
-      expect(other.items[0]).toEqual(persisted.items[0]);
-      expect(other.items[1]?.capExtensions).toHaveLength(1);
+      const input = {
+        checklistItemId: "target",
+        reason: "Apply one remaining parser fix",
+        reviewIncrement: 0,
+        fixIncrement: 1,
+        expectedRevision: persisted.revision,
+      };
+      let fixesUsed = 26;
+      const usage = (item: (typeof persisted.items)[number]) =>
+        Effect.succeed({
+          reviews: { used: 11, limit: 100 },
+          fixes: {
+            used: fixesUsed,
+            limit:
+              12 + (item.capExtensions ?? []).reduce((sum, grant) => sum + grant.fixIncrement, 0),
+          },
+        });
+      const propose = requestChecklistCapExtension(scope, input, () => Effect.succeed(true), usage);
+      const retryWithoutRevision = requestChecklistCapExtension(
+        scope,
+        { ...input, expectedRevision: undefined },
+        false,
+        usage,
+      );
+      const [pending, duplicate] = yield* Effect.all([propose, propose], { concurrency: 2 });
+      expect(duplicate).toEqual(pending);
+      const request = pending.items[0]!.capRequest!;
+      expect(request.status).toBe("pending");
+      expect(request.allowance?.extensions).toEqual({ used: 8, limit: 8, proposedLimit: 9 });
+      expect(pending.items[0]?.capExtensionLimit).toBeUndefined();
+      expect(pending.items[0]?.capExtensions).toEqual(persisted.items[0]?.capExtensions);
+      const approve = {
+        threadId: scope.teamThreadId,
+        checklistItemId: "target",
+        requestId: request.requestId,
+        decision: "approve" as const,
+      };
+      yield* Effect.all(
+        [decideChecklistCapExtension(approve, usage), decideChecklistCapExtension(approve, usage)],
+        { concurrency: 2 },
+      );
+      const approved = yield* readTeamChecklist(scope);
+      expect(approved.items[0]?.capExtensions).toEqual([
+        ...persisted.items[0]!.capExtensions!,
+        request.grant,
+      ]);
+      expect(yield* propose).toMatchObject({ extension: "granted" });
+      expect(yield* readTeamChecklist(scope)).toEqual(approved);
+      expect(yield* retryWithoutRevision).toMatchObject({ extension: "granted" });
+      expect(yield* readTeamChecklist(scope)).toEqual(approved);
+      fixesUsed = 27;
+      const next = yield* retryWithoutRevision;
+      expect(next.extension).toBe("awaiting_user");
+      expect(yield* retryWithoutRevision).toEqual(next);
+      const nextRequest = next.items[0]!.capRequest!;
+      expect(nextRequest.requestId).not.toBe(request.requestId);
+      expect(nextRequest.status).toBe("pending");
+      expect(nextRequest.allowance).toEqual({
+        extensions: { used: 9, limit: 9, proposedLimit: 10 },
+        reviews: { used: 11, limit: 100, proposedLimit: 100 },
+        fixes: { used: 27, limit: 27, proposedLimit: 28 },
+      });
+      expect(next.items[0]?.capExtensionLimit).toBe(9);
+      expect(next.items[0]?.capExtensions).toHaveLength(9);
+      const decline = {
+        ...approve,
+        requestId: nextRequest.requestId,
+        decision: "decline" as const,
+      };
+      yield* decideChecklistCapExtension(decline);
+      yield* decideChecklistCapExtension(decline);
+      const declined = yield* readTeamChecklist(scope);
+      expect(declined.items[0]?.capExtensionLimit).toBe(9);
+      expect(declined.items[0]?.capExtensions).toEqual(approved.items[0]?.capExtensions);
+
+      const stale = yield* requestChecklistCapExtension(
+        scope,
+        { ...input, expectedRevision: declined.revision, reason: "Fix on previous scope" },
+        false,
+      );
+      yield* mutateTeamChecklist(scope, {
+        action: "update_item",
+        id: "other",
+        status: "blocked",
+        blockedReason: "Waiting for the parser fix",
+      });
+      yield* decideChecklistCapExtension({
+        ...approve,
+        requestId: stale.items[0]!.capRequest!.requestId,
+      }).pipe(Effect.flip);
+      const afterEdit = yield* readTeamChecklist(scope);
+      expect(afterEdit.items[0]?.capRequest?.status).toBe("stale");
+      expect(afterEdit.items[0]?.capExtensionLimit).toBe(9);
+      expect(afterEdit.items[0]?.capExtensions).toEqual(approved.items[0]?.capExtensions);
+      expect(yield* propose).toMatchObject({ extension: "granted" });
+      yield* decideChecklistCapExtension(approve);
+      expect(yield* readTeamChecklist(scope)).toEqual(afterEdit);
+      const renewed = yield* requestChecklistCapExtension(
+        scope,
+        { ...input, expectedRevision: afterEdit.revision, reason: "Fix on revised scope" },
+        false,
+      );
+      yield* decideChecklistCapExtension({
+        ...approve,
+        requestId: renewed.items[0]!.capRequest!.requestId,
+      });
+      const extendedAgain = yield* readTeamChecklist(scope);
+      expect(extendedAgain.items[0]?.capExtensionLimit).toBe(10);
+      expect(extendedAgain.items[0]?.capExtensions).toHaveLength(10);
+      expect(extendedAgain.items[1]).toEqual(afterEdit.items[1]);
     }).pipe(
       Effect.provide(
         ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-team-store-test-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  ),
+);
+
+it.effect("binds decisions to the proposed item, amounts and state across replays", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [
+          { id: "target", text: "Verify parser" },
+          { id: "other", text: "Other" },
+        ],
+      });
+      const input = {
+        checklistItemId: "target",
+        reviewIncrement: 1,
+        fixIncrement: 0,
+        reason: "Verify final patch",
+      };
+      const before = yield* readTeamChecklist(scope);
+      const propose = requestChecklistCapExtension(
+        scope,
+        { ...input, expectedRevision: before.revision },
+        false,
+      );
+      const [a, b] = yield* Effect.all([propose, propose], { concurrency: 2 });
+      expect(a).toEqual(b);
+      const request = a.items[0]!.capRequest!;
+      const approve = {
+        threadId: teamThreadId,
+        checklistItemId: "target",
+        requestId: request.requestId,
+        decision: "approve" as const,
+      };
+      for (const wrong of [
+        { ...approve, threadId: ownerA },
+        { ...approve, checklistItemId: "other" },
+        { ...approve, requestId: "absent" },
+      ]) {
+        expect((yield* decideChecklistCapExtension(wrong).pipe(Effect.result))._tag).toBe(
+          "Failure",
+        );
+      }
+      expect(
+        (yield* requestChecklistCapExtension(scope, { ...input, reviewIncrement: 8 }, false).pipe(
+          Effect.result,
+        ))._tag,
+      ).toBe("Failure");
+      const conflict = yield* Effect.all(
+        [
+          decideChecklistCapExtension(approve).pipe(Effect.result),
+          decideChecklistCapExtension({ ...approve, decision: "decline" }).pipe(Effect.result),
+        ],
+        { concurrency: 2 },
+      );
+      expect(conflict.map((result) => result._tag).sort()).toEqual(["Failure", "Success"]);
+      const settled = (yield* readTeamChecklist(scope)).items[0]!;
+      const accepted = settled.capRequest!.status === "approved";
+      expect(settled.capExtensions ?? []).toEqual(accepted ? [request.grant] : []);
+      const second = yield* requestChecklistCapExtension(
+        scope,
+        { ...input, reason: "Verify a new patch" },
+        false,
+      );
+      yield* decideChecklistCapExtension({
+        ...approve,
+        decision: accepted ? "approve" : "decline",
+      });
+      const decision = { ...approve, requestId: second.items[0]!.capRequest!.requestId };
+      yield* mutateTeamChecklist(scope, {
+        action: "update_item",
+        id: "other",
+        text: "Scope changed",
+      });
+      expect((yield* decideChecklistCapExtension(decision).pipe(Effect.result))._tag).toBe(
+        "Failure",
+      );
+      expect((yield* readTeamChecklist(scope)).items[0]?.capRequest?.status).toBe("stale");
+      const third = yield* requestChecklistCapExtension(
+        scope,
+        { ...input, reason: "Verify the revised patch" },
+        false,
+      );
+      const thirdDecision = {
+        ...approve,
+        requestId: third.items[0]!.capRequest!.requestId,
+        decision: "decline" as const,
+      };
+      yield* decideChecklistCapExtension(thirdDecision);
+      yield* decideChecklistCapExtension(thirdDecision);
+      expect((yield* readTeamChecklist(scope)).items[0]?.capExtensions ?? []).toEqual(
+        accepted ? [request.grant] : [],
+      );
+      yield* mutateTeamChecklist(scope, { action: "remove_item", id: "target" });
+      yield* mutateTeamChecklist(scope, {
+        action: "add_item",
+        id: "target",
+        text: "New parser task",
+      });
+      expect((yield* decideChecklistCapExtension(thirdDecision).pipe(Effect.result))._tag).toBe(
+        "Failure",
+      );
+    }).pipe(
+      Effect.provide(
+        ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-cap-decisions-" }).pipe(
           Layer.provideMerge(NodeServices.layer),
         ),
       ),
@@ -1373,7 +1748,7 @@ it.effect("rejects a malformed recorded cap grant without rewriting the sidecar"
         items: [{ id: "target", text: "Apply review feedback" }],
       });
       const extend = (reason: string) =>
-        mutateTeamChecklist(scope, { action: "extend_cap", checklistItemId: "target", reason });
+        approveChecklistCap(scope, { checklistItemId: "target", reason });
       for (let i = 0; i < 8; i++) {
         yield* extend(`Review finding ${i} resolved.`);
       }
@@ -1427,18 +1802,19 @@ it.effect("rejects invalid cap grants without changing the checklist or its revi
       } as const;
       const results = yield* Effect.forEach(
         [
-          mutateTeamChecklist(scope, { ...grant, reason: " \t " }),
-          mutateTeamChecklist(scope, { ...grant, checklistItemId: "missing" }),
-          mutateTeamChecklist(scope, { ...grant, expectedRevision: "stale" }),
-          mutateTeamChecklist(scope, { ...grant, reviewIncrement: 1.5 }),
-          mutateTeamChecklist(scope, { ...grant, fixIncrement: -1 }),
-          mutateTeamChecklist(scope, { ...grant, reviewIncrement: 9 }),
-          mutateTeamChecklist(scope, { ...grant, fixIncrement: 7 }),
-          mutateTeamChecklist(scope, { ...grant, reviewIncrement: 0, fixIncrement: 0 }),
+          approveChecklistCap(scope, { ...grant, reason: " \t " }),
+          approveChecklistCap(scope, { ...grant, checklistItemId: "missing" }),
+          approveChecklistCap(scope, { ...grant, expectedRevision: "stale" }),
+          approveChecklistCap(scope, { ...grant, reviewIncrement: 1.5 }),
+          approveChecklistCap(scope, { ...grant, fixIncrement: -1 }),
+          approveChecklistCap(scope, { ...grant, reviewIncrement: 9 }),
+          approveChecklistCap(scope, { ...grant, reviewIncrement: -1 }),
+          approveChecklistCap(scope, { ...grant, fixIncrement: 7 }),
+          approveChecklistCap(scope, { ...grant, reviewIncrement: 0, fixIncrement: 0 }),
         ],
         Effect.exit,
       );
-      expect(results.map(Exit.isFailure)).toEqual([true, true, true, true, true, true, true, true]);
+      expect(results.every(Exit.isFailure)).toBe(true);
       expect(yield* readTeamChecklist(scope)).toEqual(before);
     }).pipe(
       Effect.provide(

@@ -9713,5 +9713,11 @@
   "24303a7d08e18647": "이슈",
   "7d160729d1afcd58": "풀 리퀘스트 연결",
   "f31a95961de19433": "이슈 {key}: {title}, {state}",
-  "2dd9d295c882ef65": "{count, plural, other {연결된 이슈 {count}개}}"
+  "2dd9d295c882ef65": "{count, plural, other {연결된 이슈 {count}개}}",
+  "c8e587e4afcc78bb": "추가 검토: {reviews}회. 추가 수정: {fixes}회.",
+  "901e31add5842c65": "승인됨",
+  "d3972aa9e699337c": "수정 (요청 시): {used}/{limit} 사용. 제안된 한도: {proposed}.",
+  "2e5e851c500aa7d8": "연장 (요청 시): {used}/{limit} 사용. 제안된 한도: {proposed}.",
+  "33e64dbb079a0d29": "검토 (요청 시): {used}/{limit} 사용. 제안된 한도: {proposed}.",
+  "63505f517af0f8f2": "거절"
 }

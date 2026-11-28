@@ -247,6 +247,16 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
           ),
         ),
     }),
+    decideChecklistCapExtension: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:orchestration:decide-checklist-cap-extension",
+      tag: ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension,
+      onSettled: ({ environmentId, input }, registry) =>
+        Effect.sync(() =>
+          registry.refresh(
+            threadScratchpad({ environmentId, input: { threadId: input.threadId } }),
+          ),
+        ),
+    }),
     turnItem: (target: {
       readonly environmentId: EnvironmentId;
       readonly input: OrchestrationV2GetTurnItemInput;

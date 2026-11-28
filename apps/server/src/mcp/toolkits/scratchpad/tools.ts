@@ -140,7 +140,7 @@ export const ScratchpadToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_checklist", {
     description:
-      "Read or update checklist. Only the active lead may extend_cap. Self-extend once if rounds make concrete progress without repeating errors. Otherwise get explicit user approval. Pass checklistItemId and reason. Defaults: +8 review rounds, +6 fix rounds. At least one increment must be positive.",
+      "Read/update checklist. Lead: extend_cap needs checklistItemId, reason, positive total (defaults +8 reviews/+6 fixes). First self-grant needs exhaustion and progress. At ceiling request +1 fix/+0 reviews explicitly. On awaiting_user wait for Mission Control approval.",
     parameters: Schema.Struct({
       ...ChecklistMetadataParams,
       action: Schema.Literals([
@@ -184,6 +184,7 @@ export const ScratchpadToolkit = Toolkit.make(
         .pipe(Schema.decodeTo(parameters)),
     ),
     success: Schema.Struct({
+      extension: Schema.optionalKey(Schema.Literals(["awaiting_user", "granted"])),
       revision: Schema.String,
       items: Schema.Array(OrchestrationV2ThreadScratchpadItem),
     }),

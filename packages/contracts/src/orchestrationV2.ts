@@ -3997,6 +3997,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getNativeChildWork: "orchestration.getNativeChildWork",
   stopWorkflow: "orchestration.stopWorkflow",
   forceStopThread: "orchestration.forceStopThread",
+  decideChecklistCapExtension: "orchestration.decideChecklistCapExtension",
   releaseReservation: "orchestration.releaseReservation",
   getTurnItem: "orchestration.getTurnItem",
   launchThread: "orchestration.launchThread",
@@ -4168,6 +4169,39 @@ export const OrchestrationV2ChecklistCapExtension = Schema.Struct({
 );
 export type OrchestrationV2ChecklistCapExtension = typeof OrchestrationV2ChecklistCapExtension.Type;
 
+const ChecklistCapSlotAllowance = Schema.Struct({
+  used: NonNegativeInt,
+  limit: NonNegativeInt,
+  proposedLimit: NonNegativeInt,
+});
+
+export const ChecklistCapAllowance = Schema.Struct({
+  extensions: ChecklistCapSlotAllowance,
+  reviews: Schema.optionalKey(ChecklistCapSlotAllowance),
+  fixes: Schema.optionalKey(ChecklistCapSlotAllowance),
+});
+export type ChecklistCapAllowance = typeof ChecklistCapAllowance.Type;
+
+export const ChecklistCapRequest = Schema.Struct({
+  requestId: Schema.String,
+  threadId: ThreadId,
+  checklistItemId: ChecklistItemIdRef,
+  originRevision: Schema.String,
+  stateDigest: Schema.String,
+  grant: OrchestrationV2ChecklistCapExtension,
+  allowance: Schema.optionalKey(ChecklistCapAllowance),
+  status: Schema.Literals(["pending", "approved", "declined", "self_granted", "stale"]),
+});
+export type ChecklistCapRequest = typeof ChecklistCapRequest.Type;
+
+export const DecideChecklistCapExtensionInput = Schema.Struct({
+  threadId: ThreadId,
+  checklistItemId: ChecklistItemIdRef,
+  requestId: Schema.String,
+  decision: Schema.Literals(["approve", "decline"]),
+});
+export type DecideChecklistCapExtensionInput = typeof DecideChecklistCapExtensionInput.Type;
+
 export const MAX_VERIFICATION_EVIDENCE_PER_ITEM = 100;
 
 export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
@@ -4194,7 +4228,9 @@ export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
       Schema.isMaxLength(MAX_VERIFICATION_EVIDENCE_PER_ITEM),
     ),
   ),
+  capRequest: Schema.optionalKey(ChecklistCapRequest),
   capExtensions: Schema.optionalKey(Schema.Array(OrchestrationV2ChecklistCapExtension)),
+  capExtensionLimit: Schema.optionalKey(NonNegativeInt),
   verificationRetryCount: Schema.optional(NonNegativeInt),
   consecutiveSameRootErrorCount: Schema.optional(NonNegativeInt),
   lastRootErrorSignature: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
@@ -4318,6 +4354,15 @@ export const OrchestrationV2ReleaseReservationOutput = Schema.Struct({
 });
 export type OrchestrationV2ReleaseReservationOutput =
   typeof OrchestrationV2ReleaseReservationOutput.Type;
+
+export class OrchestrationV2DecideChecklistCapExtensionError extends Schema.TaggedError<OrchestrationV2DecideChecklistCapExtensionError>()(
+  "OrchestrationV2DecideChecklistCapExtensionError",
+  {
+    threadId: ThreadId,
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
 
 export class OrchestrationV2ReleaseReservationError extends Schema.TaggedError<OrchestrationV2ReleaseReservationError>()(
   "OrchestrationV2ReleaseReservationError",
@@ -4868,6 +4913,7 @@ export const OrchestrationV2RpcSchemas = {
     input: OrchestrationV2GetThreadScratchpadInput,
     output: OrchestrationV2ThreadScratchpad,
   },
+  decideChecklistCapExtension: { input: DecideChecklistCapExtensionInput, output: Schema.Void },
   releaseReservation: {
     input: OrchestrationV2ReleaseReservationInput,
     output: OrchestrationV2ReleaseReservationOutput,

@@ -265,6 +265,7 @@ import {
   OrchestrationV2CommandOutputError,
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2ReleaseReservationError,
+  OrchestrationV2DecideChecklistCapExtensionError,
   OrchestrationV2RpcSchemas,
   OrchestrationV2ThreadLaunchError,
 } from "./orchestrationV2.ts";
@@ -2118,6 +2119,17 @@ const WsOrchestrationV2ReleaseReservationRpc = Rpc.make(
     error: Schema.Union([OrchestrationV2ReleaseReservationError, EnvironmentAuthorizationError]),
   },
 );
+const WsOrchestrationV2DecideChecklistCapExtensionRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension,
+  {
+    payload: OrchestrationV2RpcSchemas.decideChecklistCapExtension.input,
+    success: OrchestrationV2RpcSchemas.decideChecklistCapExtension.output,
+    error: Schema.Union([
+      OrchestrationV2DecideChecklistCapExtensionError,
+      EnvironmentAuthorizationError,
+    ]),
+  },
+);
 
 const WsOrchestrationV2GetWorkflowScriptRpc = Rpc.make(
   ORCHESTRATION_V2_WS_METHODS.getWorkflowScript,
@@ -2532,6 +2544,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2StopWorkflowRpc,
   WsOrchestrationV2ForceStopThreadRpc,
   WsOrchestrationV2ReleaseReservationRpc,
+  WsOrchestrationV2DecideChecklistCapExtensionRpc,
   WsOrchestrationV2GetTurnItemRpc,
   WsOrchestrationV2GetTurnDiffRpc,
   WsOrchestrationV2GetFullThreadDiffRpc,

@@ -1,3 +1,6 @@
+import { orchestrationEnvironment } from "~/state/orchestration";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { useAtomCommand } from "~/state/use-atom-command";
 import {
   buildChecklistHierarchyTree,
   deriveAdaptiveDecisionViewModel,
@@ -16,6 +19,7 @@ import {
 import { scopeThreadRef } from "@egresscode/client-runtime/environment";
 import type {
   AdaptiveExecutionDecision,
+  ChecklistCapRequest,
   CompletionReceiptSummary,
   EnvironmentId,
   ExecutionModeTransitionDirection,
@@ -59,6 +63,114 @@ import { Button } from "../../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../ui/collapsible";
 import { MiddleTruncate } from "../../ui/middle-truncate";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
+
+function ChecklistCapDecision({
+  request,
+  itemText,
+  environmentId,
+  threadId,
+}: {
+  readonly request: ChecklistCapRequest;
+  readonly itemText: string;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+}) {
+  const gt = useGT();
+  const command = orchestrationEnvironment.decideChecklistCapExtension;
+  const canDecide = useAtomValue(command.permissionAtom(environmentId));
+  const decide = useAtomCommand(command);
+  const refresh = useAtomRefresh(
+    orchestrationEnvironment.threadScratchpad({ environmentId, input: { threadId } }),
+  );
+  const [busy, setBusy] = useState(false);
+  const [decisionFailed, setDecisionFailed] = useState(false);
+  async function submit(decision: "approve" | "decline") {
+    setBusy(true);
+    setDecisionFailed(false);
+    try {
+      const result = await decide({
+        environmentId,
+        input: {
+          threadId: request.threadId,
+          checklistItemId: request.checklistItemId,
+          requestId: request.requestId,
+          decision,
+        },
+      });
+      setDecisionFailed(result._tag === "Failure");
+    } catch {
+      setDecisionFailed(true);
+    }
+    if (request.threadId !== threadId) refresh();
+    setBusy(false);
+  }
+  const amounts = gt("Additional reviews: {reviews}. Additional fixes: {fixes}.", {
+    reviews: String(request.grant.reviewIncrement),
+    fixes: String(request.grant.fixIncrement),
+  });
+  const status =
+    request.status === "pending"
+      ? gt("Awaiting approval")
+      : request.status === "declined"
+        ? gt("Declined")
+        : request.status === "stale"
+          ? gt("Expired")
+          : gt("Approved");
+  return (
+    <div className="space-y-1 rounded-md border p-2 text-xs">
+      <p className="font-medium">
+        {itemText} ({request.checklistItemId}) · {status}
+      </p>
+      <p>{amounts}</p>
+      {request.allowance?.fixes && (
+        <p>
+          {gt("Fixes at request: {used}/{limit} used. Proposed limit: {proposed}.", {
+            used: String(request.allowance.fixes.used),
+            limit: String(request.allowance.fixes.limit),
+            proposed: String(request.allowance.fixes.proposedLimit),
+          })}
+        </p>
+      )}
+      {request.allowance?.extensions && (
+        <p>
+          {gt("Extensions at request: {used}/{limit} used. Proposed limit: {proposed}.", {
+            used: String(request.allowance.extensions.used),
+            limit: String(request.allowance.extensions.limit),
+            proposed: String(request.allowance.extensions.proposedLimit),
+          })}
+        </p>
+      )}
+      {request.allowance?.reviews && (
+        <p>
+          {gt("Reviews at request: {used}/{limit} used. Proposed limit: {proposed}.", {
+            used: String(request.allowance.reviews.used),
+            limit: String(request.allowance.reviews.limit),
+            proposed: String(request.allowance.reviews.proposedLimit),
+          })}
+        </p>
+      )}
+      <p>{request.grant.reason}</p>
+      {request.status === "pending" && decisionFailed && (
+        <p role="alert">{gt("Failed to submit approval decision.")}</p>
+      )}
+      {request.status === "pending" && canDecide ? (
+        <div className="flex gap-2">
+          <Button size="xs" disabled={busy} onClick={() => void submit("approve")}>
+            {gt("Approve")}
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void submit("decline")}
+          >
+            {gt("Decline")}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 export interface MissionControlChecklistDagProps {
   readonly environmentId: EnvironmentId;
@@ -1252,6 +1364,18 @@ export function MissionControlChecklistDag({
             </div>
           </div>
 
+          {checklist.map(
+            (item) =>
+              item.capRequest && (
+                <ChecklistCapDecision
+                  key={item.capRequest.requestId}
+                  request={item.capRequest}
+                  itemText={item.text}
+                  environmentId={environmentId}
+                  threadId={threadId}
+                />
+              ),
+          )}
           <ul aria-label={gt("Thread checklist")} className="min-w-0 max-w-full space-y-1">
             {visibleNodes.map((treeNode) => (
               <ChecklistDagItemRow

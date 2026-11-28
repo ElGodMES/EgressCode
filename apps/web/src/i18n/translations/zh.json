@@ -9713,5 +9713,11 @@
   "24303a7d08e18647": "issue",
   "7d160729d1afcd58": "关联 PR",
   "f31a95961de19433": "议题 {key}：{title}，{state}",
-  "2dd9d295c882ef65": "{count, plural, other {{count} 个关联议题}}"
+  "2dd9d295c882ef65": "{count, plural, other {{count} 个关联议题}}",
+  "c8e587e4afcc78bb": "额外审查轮数：{reviews}。额外修复轮数：{fixes}。",
+  "901e31add5842c65": "已批准",
+  "d3972aa9e699337c": "修复（申请时）：已使用 {used}/{limit}。拟议上限：{proposed}。",
+  "2e5e851c500aa7d8": "扩展（申请时）：已使用 {used}/{limit}。拟议上限：{proposed}。",
+  "33e64dbb079a0d29": "审查（申请时）：已使用 {used}/{limit}。拟议上限：{proposed}。",
+  "63505f517af0f8f2": "拒绝"
 }

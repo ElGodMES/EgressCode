@@ -9712,5 +9712,11 @@
   "24303a7d08e18647": "Ärenden",
   "7d160729d1afcd58": "Länka pull request",
   "f31a95961de19433": "Ärende {key}: {title}, {state}",
-  "2dd9d295c882ef65": "{count, plural, one {{count} länkat ärende} other {{count} länkade ärenden}}"
+  "2dd9d295c882ef65": "{count, plural, one {{count} länkat ärende} other {{count} länkade ärenden}}",
+  "c8e587e4afcc78bb": "Ytterligare granskningar: {reviews}. Ytterligare rättningar: {fixes}.",
+  "901e31add5842c65": "Godkänd",
+  "d3972aa9e699337c": "Rättningar vid begäran: {used}/{limit} använda. Föreslagen gräns: {proposed}.",
+  "2e5e851c500aa7d8": "Utökningar vid begäran: {used}/{limit} använda. Föreslagen gräns: {proposed}.",
+  "33e64dbb079a0d29": "Granskningar vid begäran: {used}/{limit} använda. Föreslagen gräns: {proposed}.",
+  "63505f517af0f8f2": "Avslå"
 }

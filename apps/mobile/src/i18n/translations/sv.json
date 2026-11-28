@@ -5490,5 +5490,13 @@
   "8d545d54c0a9e950": "Dölj kommandon, redigeringar och sökningar som agenter kör. Dölj lyckade behåller misslyckanden. Zen visar bara slutliga svar. Godkännanden, frågor och fel visas alltid.",
   "2025fc2a5f89a7fb": "Öppna tråden {title}",
   "f7068768fdf3e96b": "Länkade trådar",
-  "0cfebee8b40cdf6e": "Arkiverad tråd"
+  "0cfebee8b40cdf6e": "Arkiverad tråd",
+  "c8e587e4afcc78bb": "Ytterligare granskningar: {reviews}. Ytterligare rättningar: {fixes}.",
+  "f2258e0b7c98d61e": "Väntar på godkännande",
+  "43821aa7ab710301": "Utgången",
+  "901e31add5842c65": "Godkänd",
+  "d3972aa9e699337c": "Rättningar vid begäran: {used}/{limit} använda. Föreslagen gräns: {proposed}.",
+  "2e5e851c500aa7d8": "Utökningar vid begäran: {used}/{limit} använda. Föreslagen gräns: {proposed}.",
+  "33e64dbb079a0d29": "Granskningar vid begäran: {used}/{limit} använda. Föreslagen gräns: {proposed}.",
+  "63505f517af0f8f2": "Avslå"
 }

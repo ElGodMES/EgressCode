@@ -14,6 +14,9 @@ import {
   OrchestrationV2FileReservation,
   type OrchestrationV2FileReservationMode,
   type OrchestrationV2GetThreadScratchpadInput,
+  type ChecklistCapAllowance,
+  ChecklistCapRequest,
+  type DecideChecklistCapExtensionInput,
   type OrchestrationV2ReleaseReservationInput,
   type OrchestrationV2ReleaseReservationOutput,
   type OrchestrationV2ScratchpadEntry,
@@ -571,7 +574,9 @@ export interface TeamScratchpadChecklistItem extends Omit<ChecklistItem, "owner"
   readonly blockedReason?: string;
   readonly failureReason?: string;
   readonly verificationEvidence?: ReadonlyArray<VerificationEvidence>;
+  readonly capRequest?: ChecklistCapRequest;
   readonly capExtensions?: ReadonlyArray<OrchestrationV2ChecklistCapExtension>;
+  readonly capExtensionLimit?: number;
   readonly verificationRetryCount?: number;
   readonly consecutiveSameRootErrorCount?: number;
   readonly lastRootErrorSignature?: string;
@@ -599,7 +604,21 @@ interface ChecklistReassignmentRecord {
   readonly reassignedAt: string;
 }
 
+const CapDecisionStatus = Schema.Literals(["approved", "declined"]);
+const CapDecisionReceipts = Schema.Record(
+  Schema.String,
+  Schema.Union([
+    CapDecisionStatus,
+    Schema.Struct({
+      ...ChecklistCapRequest.fields,
+      status: Schema.Literals(["approved", "declined", "self_granted"]),
+    }),
+  ]),
+);
+const decodeCapDecisionReceipts = Schema.decodeUnknownOption(CapDecisionReceipts);
+
 interface ChecklistItemSidecarMeta {
+  readonly capDecisionReceipts?: typeof CapDecisionReceipts.Type;
   readonly status?: "blocked" | "failed" | undefined;
   readonly parentId?: string | undefined;
   readonly discoveredFromId?: string | undefined;
@@ -607,6 +626,7 @@ interface ChecklistItemSidecarMeta {
   readonly failureReason?: string | undefined;
   readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
   readonly reassignmentHistory?: ReadonlyArray<ChecklistReassignmentRecord> | undefined;
+  readonly capRequest?: ChecklistCapRequest;
   readonly capExtensions?: ReadonlyArray<OrchestrationV2ChecklistCapExtension>;
   readonly verificationRetryCount?: number | undefined;
   readonly consecutiveSameRootErrorCount?: number | undefined;
@@ -623,8 +643,21 @@ const CIRCUIT_BREAKER_ERROR_STREAK_THRESHOLD = 3;
 const MAX_ITEM_CAP_EXTENSIONS = 8;
 const ANSI_ESCAPE_REGEX = /\u001b\[[0-9;]*[A-Za-z]/gu;
 
-export function reachedChecklistCapExtensionLimit(grantCount: number): number | undefined {
-  return grantCount >= MAX_ITEM_CAP_EXTENSIONS ? MAX_ITEM_CAP_EXTENSIONS : undefined;
+export function reachedChecklistCapExtensionLimit(
+  grantCount: number,
+  limit = MAX_ITEM_CAP_EXTENSIONS,
+): number | undefined {
+  return grantCount >= limit ? limit : undefined;
+}
+
+function approvedChecklistCapExtensionLimit(entry: ChecklistItemSidecarMeta | undefined) {
+  let limit = MAX_ITEM_CAP_EXTENSIONS;
+  for (const receipt of Object.values(entry?.capDecisionReceipts ?? {})) {
+    if (typeof receipt !== "string" && receipt.status === "approved") {
+      limit = Math.max(limit, receipt.allowance?.extensions.proposedLimit ?? limit);
+    }
+  }
+  return limit;
 }
 
 export function normalizeRootErrorSignature(raw: string): string {
@@ -713,6 +746,7 @@ const checklistRevision = (content: string, metaRaw: string): string =>
     ? scratchpadRevision(content)
     : scratchpadContentHash(`${content}\0${metaRaw}`);
 
+const decodeCapRequest = Schema.decodeUnknownOption(ChecklistCapRequest);
 const decodeCapExtension = Schema.decodeUnknownOption(OrchestrationV2ChecklistCapExtension);
 
 function decodeChecklistMetaJson(
@@ -836,6 +870,8 @@ function decodeChecklistMetaJson(
       typeof record.distilledLessonId === "string" && record.distilledLessonId.trim().length > 0
         ? record.distilledLessonId.trim().slice(0, 64)
         : undefined;
+    const receipts = decodeCapDecisionReceipts(record.capDecisionReceipts);
+    const request = decodeCapRequest(record.capRequest);
     const capExtensions: Array<OrchestrationV2ChecklistCapExtension> = [];
     if (Array.isArray(record.capExtensions)) {
       for (const candidate of record.capExtensions) {
@@ -846,9 +882,11 @@ function decodeChecklistMetaJson(
     // Admission must not silently discard the fields that decide whether work can start.
     if (
       strict &&
-      ((record.capExtensions !== undefined &&
-        (!Array.isArray(record.capExtensions) ||
-          record.capExtensions.length !== capExtensions.length)) ||
+      ((record.capDecisionReceipts !== undefined && Option.isNone(receipts)) ||
+        (record.capRequest !== undefined && Option.isNone(request)) ||
+        (record.capExtensions !== undefined &&
+          (!Array.isArray(record.capExtensions) ||
+            record.capExtensions.length !== capExtensions.length)) ||
         (record.status !== undefined && status === undefined) ||
         (record.circuitBreakerTripped !== undefined && circuitBreakerTripped === undefined))
     ) {
@@ -856,6 +894,8 @@ function decodeChecklistMetaJson(
     }
     const entry: ChecklistItemSidecarMeta = {
       ...(status !== undefined ? { status } : {}),
+      ...(Option.isSome(receipts) ? { capDecisionReceipts: receipts.value } : {}),
+      ...(Option.isSome(request) ? { capRequest: request.value } : {}),
       ...(capExtensions.length > 0 ? { capExtensions } : {}),
       ...(parentId !== undefined ? { parentId } : {}),
       ...(discoveredFromId !== undefined ? { discoveredFromId } : {}),
@@ -885,6 +925,10 @@ function encodeChecklistMetaJson(meta: ReadonlyMap<string, ChecklistItemSidecarM
   for (const [id, entry] of meta) {
     const cleaned: ChecklistItemSidecarMeta = {
       ...(entry.status !== undefined ? { status: entry.status } : {}),
+      ...(entry.capDecisionReceipts !== undefined
+        ? { capDecisionReceipts: entry.capDecisionReceipts }
+        : {}),
+      ...(entry.capRequest !== undefined ? { capRequest: entry.capRequest } : {}),
       ...(entry.capExtensions !== undefined ? { capExtensions: entry.capExtensions } : {}),
       ...(entry.parentId !== undefined ? { parentId: entry.parentId } : {}),
       ...(entry.discoveredFromId !== undefined ? { discoveredFromId: entry.discoveredFromId } : {}),
@@ -939,6 +983,7 @@ const mergeChecklistWithSidecar = (
 ): ReadonlyArray<TeamScratchpadChecklistItem> =>
   items.map(({ owner, status, ...item }) => {
     const meta = sidecar.get(item.id);
+    const capExtensionLimit = approvedChecklistCapExtensionLimit(meta);
     const effectiveStatus: ChecklistItemStatus =
       status === "pending" && (meta?.status === "blocked" || meta?.status === "failed")
         ? meta.status
@@ -954,7 +999,9 @@ const mergeChecklistWithSidecar = (
       ...(meta?.verificationEvidence !== undefined && meta.verificationEvidence.length > 0
         ? { verificationEvidence: meta.verificationEvidence }
         : {}),
+      ...(meta?.capRequest !== undefined ? { capRequest: meta.capRequest } : {}),
       ...(meta?.capExtensions !== undefined ? { capExtensions: meta.capExtensions } : {}),
+      ...(capExtensionLimit !== MAX_ITEM_CAP_EXTENSIONS ? { capExtensionLimit } : {}),
       ...(meta?.verificationRetryCount !== undefined
         ? { verificationRetryCount: meta.verificationRetryCount }
         : {}),
@@ -1136,7 +1183,6 @@ interface TeamChecklistMutationInput extends ChecklistItemMetadata {
     | "update_item"
     | "remove_item"
     | "reassign_item"
-    | "extend_cap"
     | "set"
     | "add"
     | "update"
@@ -1158,8 +1204,6 @@ interface TeamChecklistMutationInput extends ChecklistItemMetadata {
   readonly enforceEvidenceGate?: boolean | undefined;
   readonly reason?: string | undefined;
   readonly checklistItemId?: string | undefined;
-  readonly reviewIncrement?: number | undefined;
-  readonly fixIncrement?: number | undefined;
   readonly onlyCompleted?: boolean | undefined;
   readonly expectedRevision?: string | undefined;
 }
@@ -1423,6 +1467,10 @@ function buildSidecarMetaFromPatch(
     ...(previous?.reassignmentHistory !== undefined && previous.reassignmentHistory.length > 0
       ? { reassignmentHistory: previous.reassignmentHistory }
       : {}),
+    ...(previous?.capDecisionReceipts !== undefined
+      ? { capDecisionReceipts: previous.capDecisionReceipts }
+      : {}),
+    ...(previous?.capRequest !== undefined ? { capRequest: previous.capRequest } : {}),
     ...(previous?.capExtensions !== undefined ? { capExtensions: previous.capExtensions } : {}),
     ...(previous?.verificationRetryCount !== undefined
       ? { verificationRetryCount: previous.verificationRetryCount }
@@ -1745,6 +1793,377 @@ const linkMatchingCompletionReceipts = Effect.fn(
   return { linkedAny, verifiedReceiptStatusById };
 });
 
+export interface ChecklistCapExtensionInput {
+  readonly checklistItemId?: string | undefined;
+  readonly reason?: string | undefined;
+  readonly reviewIncrement?: number | undefined;
+  readonly fixIncrement?: number | undefined;
+  readonly expectedRevision?: string | undefined;
+}
+
+const invalidCapRequest = (message: string) =>
+  new OrchestratorMcpFailure({ code: "invalid_request", message });
+
+function capStateDigest(
+  content: string,
+  meta: ReadonlyMap<string, ChecklistItemSidecarMeta>,
+  request: ChecklistCapRequest,
+) {
+  const normalized = new Map(meta);
+  normalized.set(request.checklistItemId, {
+    ...normalized.get(request.checklistItemId),
+    capRequest: { ...request, stateDigest: "" },
+  });
+  return NodeCrypto.createHash("sha256")
+    .update(content)
+    .update("\0")
+    .update(encodeChecklistMetaJson(normalized))
+    .digest("hex");
+}
+
+function proposedChecklistCapExtensionLimit(
+  used: number,
+  limit: number,
+  grant: OrchestrationV2ChecklistCapExtension,
+) {
+  if (used < limit) return limit;
+  if (
+    used === limit &&
+    Number.isSafeInteger(limit + 1) &&
+    grant.fixIncrement === 1 &&
+    grant.reviewIncrement === 0
+  ) {
+    return limit + 1;
+  }
+  return undefined;
+}
+
+function expireChangedCapRequests(content: string, meta: Map<string, ChecklistItemSidecarMeta>) {
+  const expired = [...meta].filter(
+    ([, entry]) =>
+      entry.capRequest?.status === "pending" &&
+      entry.capRequest.stateDigest !== capStateDigest(content, meta, entry.capRequest),
+  );
+  for (const [id, entry] of expired) {
+    meta.set(id, { ...entry, capRequest: { ...entry.capRequest!, status: "stale" } });
+  }
+}
+
+type ChecklistCapSlotUsage = {
+  readonly reviews: Omit<NonNullable<ChecklistCapAllowance["reviews"]>, "proposedLimit">;
+  readonly fixes: Omit<NonNullable<ChecklistCapAllowance["fixes"]>, "proposedLimit">;
+};
+
+type ReadChecklistCapSlotUsage = (
+  item: TeamScratchpadChecklistItem,
+) => Effect.Effect<ChecklistCapSlotUsage, OrchestratorMcpFailure>;
+
+function matchesCapSlotUsage(
+  allowance: ChecklistCapAllowance | undefined,
+  usage: ChecklistCapSlotUsage | undefined,
+  limit: "limit" | "proposedLimit",
+  grant?: OrchestrationV2ChecklistCapExtension,
+) {
+  return (["reviews", "fixes"] as const).every((kind) => {
+    if (grant?.[kind === "reviews" ? "reviewIncrement" : "fixIncrement"] === 0) return true;
+    const snapshot = allowance?.[kind];
+    // A revisionless grant replay needs a snapshot for each slot it extended.
+    if (snapshot === undefined) return grant === undefined;
+    return (
+      usage !== undefined &&
+      snapshot.used === usage[kind].used &&
+      snapshot[limit] === usage[kind].limit
+    );
+  });
+}
+
+const staleChecklistCapRequest = Effect.fn("TeamScratchpadStore.staleChecklistCapRequest")(
+  function* (
+    scope: TeamScratchpadScope,
+    metaPath: string,
+    meta: Map<string, ChecklistItemSidecarMeta>,
+    request: ChecklistCapRequest,
+  ) {
+    const id = request.checklistItemId;
+    meta.set(id, { ...meta.get(id), capRequest: { ...request, status: "stale" } });
+    yield* publishTeamFile(scope.dir, metaPath, encodeChecklistMetaJson(meta));
+    return yield* invalidCapRequest(
+      "Checklist cap request is stale because delegation usage changed. Read the checklist and submit a new proposal if needed.",
+    );
+  },
+);
+
+export const requestChecklistCapExtension = Effect.fn(
+  "TeamScratchpadStore.requestChecklistCapExtension",
+)(function* (
+  scope: TeamScratchpadScope,
+  input: ChecklistCapExtensionInput,
+  verifyProgress: false | ((item: ChecklistItem) => Effect.Effect<boolean>),
+  readSlotUsage?: ReadChecklistCapSlotUsage,
+) {
+  return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
+    Effect.gen(function* () {
+      const sidecar = yield* readChecklistSidecar(scope, { strict: true });
+      const items = parseScratchpad(current.raw).checklist;
+      const id = input.checklistItemId?.trim();
+      const item = items.find((candidate) => candidate.id === id);
+      if (!id || !item)
+        return yield* invalidCapRequest("Pass an existing checklistItemId for 'extend_cap'.");
+      const grant = decodeCapExtension({
+        recordedAt: DateTime.formatIso(yield* DateTime.now),
+        reason: input.reason?.trim(),
+        reviewIncrement: input.reviewIncrement ?? 8,
+        fixIncrement: input.fixIncrement ?? 6,
+      });
+      if (Option.isNone(grant))
+        return yield* invalidCapRequest(
+          "'extend_cap' requires a non-blank reason and integer increments (reviews 0 to 8, fixes 0 to 6, at least one positive).",
+        );
+      const meta = new Map(sidecar.meta);
+      const entry = meta.get(id);
+      const prior = entry?.capRequest;
+      const revision = checklistRevision(current.raw, sidecar.raw);
+      const matchesGrant = (candidate: OrchestrationV2ChecklistCapExtension) =>
+        candidate.reason === grant.value.reason &&
+        candidate.reviewIncrement === grant.value.reviewIncrement &&
+        candidate.fixIncrement === grant.value.fixIncrement;
+      const result = (extension: "awaiting_user" | "granted", raw: string) => ({
+        extension,
+        ...buildChecklistResult(
+          scope.checklistPath,
+          current.raw,
+          mergeChecklistWithSidecar(items, meta),
+          raw,
+        ),
+      });
+      const readUsage = () =>
+        readSlotUsage?.(mergeChecklistWithSidecar([item], meta)[0]!) ?? Effect.undefined;
+      if (
+        input.expectedRevision !== undefined &&
+        ((prior?.status === "self_granted" &&
+          prior.originRevision === input.expectedRevision &&
+          matchesGrant(prior.grant)) ||
+          Object.values(entry?.capDecisionReceipts ?? {}).some(
+            (receipt) =>
+              typeof receipt !== "string" &&
+              (receipt.status === "approved" || receipt.status === "self_granted") &&
+              receipt.originRevision === input.expectedRevision &&
+              matchesGrant(receipt.grant),
+          ))
+      ) {
+        return { result: result("granted", sidecar.raw) };
+      }
+      const priorStateMatches =
+        prior?.status === "pending" &&
+        prior.stateDigest === capStateDigest(current.raw, meta, prior);
+      if (
+        prior?.status === "pending" &&
+        priorStateMatches &&
+        (input.expectedRevision === prior.originRevision ||
+          (input.expectedRevision ?? revision) === revision)
+      ) {
+        if (!matchesCapSlotUsage(prior.allowance, yield* readUsage(), "limit")) {
+          return yield* staleChecklistCapRequest(scope, sidecar.metaPath, meta, prior);
+        }
+        if (matchesGrant(prior.grant)) {
+          return { result: result("awaiting_user", sidecar.raw) };
+        }
+      }
+      const grants = entry?.capExtensions ?? [];
+      const latestGrant = grants.at(-1);
+      if (
+        input.expectedRevision === undefined &&
+        prior?.status === "self_granted" &&
+        grants.length === 1 &&
+        latestGrant?.recordedAt === prior.grant.recordedAt &&
+        matchesGrant(latestGrant) &&
+        matchesGrant(prior.grant) &&
+        matchesCapSlotUsage(prior.allowance, yield* readUsage(), "proposedLimit", prior.grant)
+      ) {
+        return { result: result("granted", sidecar.raw) };
+      }
+      if (input.expectedRevision !== undefined && input.expectedRevision !== revision)
+        return yield* invalidCapRequest(
+          "Checklist revision changed. Read the checklist and retry.",
+        );
+      if (prior?.status === "pending" && priorStateMatches) {
+        return yield* invalidCapRequest(
+          "A different cap request is awaiting a decision on this item.",
+        );
+      }
+      const limit = approvedChecklistCapExtensionLimit(entry);
+      // Without an origin revision, only replay the latest approval while its slot usage is unchanged.
+      const approvedAllowance =
+        input.expectedRevision === undefined &&
+        prior?.status === "approved" &&
+        matchesGrant(prior.grant)
+          ? prior.allowance
+          : undefined;
+      const retryUsage = approvedAllowance === undefined ? undefined : yield* readUsage();
+      if (
+        retryUsage !== undefined &&
+        approvedAllowance !== undefined &&
+        grants.length === approvedAllowance.extensions.used + 1 &&
+        (grant.value.reviewIncrement === 0 ||
+          (approvedAllowance.reviews?.used === retryUsage.reviews.used &&
+            approvedAllowance.reviews.proposedLimit === retryUsage.reviews.limit)) &&
+        (grant.value.fixIncrement === 0 ||
+          (approvedAllowance.fixes?.used === retryUsage.fixes.used &&
+            approvedAllowance.fixes.proposedLimit === retryUsage.fixes.limit))
+      ) {
+        return { result: result("granted", sidecar.raw) };
+      }
+      const proposedLimit = proposedChecklistCapExtensionLimit(grants.length, limit, grant.value);
+      if (proposedLimit === undefined)
+        return yield* invalidCapRequest(
+          `Checklist item '${id}' has reached the maximum of ${limit} cap extensions. Above that ceiling, Mission Control can only approve one fix and zero reviews per request. Split or revise the item if more is needed.`,
+        );
+      const usage = retryUsage ?? (yield* readUsage());
+      const selfGrant =
+        verifyProgress !== false &&
+        grants.length === 0 &&
+        prior === undefined &&
+        !entry?.circuitBreakerTripped &&
+        (entry?.consecutiveSameRootErrorCount ?? 0) < 2 &&
+        (yield* verifyProgress(item));
+      const request: ChecklistCapRequest = {
+        requestId: NodeCrypto.randomUUID(),
+        threadId: scope.teamThreadId,
+        checklistItemId: id,
+        originRevision: revision,
+        stateDigest: "",
+        grant: grant.value,
+        allowance: {
+          extensions: { used: grants.length, limit, proposedLimit },
+          ...(usage !== undefined
+            ? {
+                reviews: {
+                  ...usage.reviews,
+                  proposedLimit: usage.reviews.limit + grant.value.reviewIncrement,
+                },
+                fixes: {
+                  ...usage.fixes,
+                  proposedLimit: usage.fixes.limit + grant.value.fixIncrement,
+                },
+              }
+            : {}),
+        },
+        status: selfGrant ? "self_granted" : "pending",
+      };
+      const selfGrantReceipt = selfGrant
+        ? request
+        : prior?.status === "self_granted" &&
+            entry?.capDecisionReceipts?.[prior.requestId] === undefined
+          ? prior
+          : undefined;
+      meta.set(id, {
+        ...entry,
+        capRequest: request,
+        ...(selfGrant ? { capExtensions: [grant.value] } : {}),
+        ...(selfGrantReceipt !== undefined
+          ? {
+              capDecisionReceipts: {
+                ...entry?.capDecisionReceipts,
+                [selfGrantReceipt.requestId]: { ...selfGrantReceipt, status: "self_granted" },
+              },
+            }
+          : {}),
+      });
+      // A new proposal supersedes other pending decisions bound to the previous checklist revision.
+      for (const [otherId, other] of meta) {
+        if (otherId !== id && other.capRequest?.status === "pending")
+          meta.set(otherId, { ...other, capRequest: { ...other.capRequest, status: "stale" } });
+      }
+      meta.set(id, {
+        ...meta.get(id),
+        capRequest: { ...request, stateDigest: capStateDigest(current.raw, meta, request) },
+      });
+      const raw = encodeChecklistMetaJson(meta);
+      yield* publishTeamFile(scope.dir, sidecar.metaPath, raw);
+      return { result: result(selfGrant ? "granted" : "awaiting_user", raw) };
+    }),
+  );
+});
+
+export const decideChecklistCapExtension = Effect.fn(
+  "TeamScratchpadStore.decideChecklistCapExtension",
+)(function* (input: DecideChecklistCapExtensionInput, readSlotUsage?: ReadChecklistCapSlotUsage) {
+  const scope = yield* teamScratchpadScope(input.threadId);
+  const decide = withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
+    Effect.gen(function* () {
+      const sidecar = yield* readChecklistSidecar(scope, { strict: true });
+      const meta = new Map(sidecar.meta);
+      const entry = meta.get(input.checklistItemId);
+      const status = input.decision === "approve" ? "approved" : "declined";
+      const item = parseScratchpad(current.raw).checklist.find(
+        (candidate) => candidate.id === input.checklistItemId,
+      );
+      if (item === undefined) {
+        return yield* invalidCapRequest("Checklist cap request no longer exists.");
+      }
+      const receipt = entry?.capDecisionReceipts?.[input.requestId];
+      if ((typeof receipt === "string" ? receipt : receipt?.status) === status) {
+        return { result: undefined };
+      }
+      const request = entry?.capRequest;
+      if (
+        !entry ||
+        !request ||
+        request.requestId !== input.requestId ||
+        request.threadId !== input.threadId ||
+        request.checklistItemId !== input.checklistItemId
+      ) {
+        return yield* invalidCapRequest("Checklist cap request no longer exists.");
+      }
+
+      if (
+        request.status !== "pending" ||
+        request.stateDigest !== capStateDigest(current.raw, meta, request)
+      )
+        return yield* invalidCapRequest("Checklist cap request is stale or already decided.");
+      const grants = entry.capExtensions ?? [];
+      if (status === "approved") {
+        const limit = approvedChecklistCapExtensionLimit(entry);
+        const proposedLimit = proposedChecklistCapExtensionLimit(
+          grants.length,
+          limit,
+          request.grant,
+        );
+        const allowance = request.allowance?.extensions;
+        if (
+          proposedLimit === undefined ||
+          (allowance === undefined
+            ? proposedLimit !== limit
+            : allowance.used !== grants.length ||
+              allowance.limit !== limit ||
+              allowance.proposedLimit !== proposedLimit)
+        ) {
+          return yield* invalidCapRequest("Checklist cap extension allowance changed.");
+        }
+        if (request.allowance?.reviews !== undefined || request.allowance?.fixes !== undefined) {
+          if (readSlotUsage === undefined) {
+            return yield* invalidCapRequest("Unable to verify current checklist delegation usage.");
+          }
+          const usage = yield* readSlotUsage(mergeChecklistWithSidecar([item], meta)[0]!);
+          if (!matchesCapSlotUsage(request.allowance, usage, "limit")) {
+            return yield* staleChecklistCapRequest(scope, sidecar.metaPath, meta, request);
+          }
+        }
+      }
+      const settled = { ...request, status } as const;
+      meta.set(input.checklistItemId, {
+        ...entry,
+        capRequest: settled,
+        capDecisionReceipts: { ...entry.capDecisionReceipts, [input.requestId]: settled },
+        ...(status === "approved" ? { capExtensions: [...grants, request.grant] } : {}),
+      });
+      yield* publishTeamFile(scope.dir, sidecar.metaPath, encodeChecklistMetaJson(meta));
+      return { result: undefined };
+    }),
+  );
+  yield* withTeamDelegatedTaskRegistration(scope, decide);
+});
+
 export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChecklist")(function* (
   scope: TeamScratchpadScope,
   rawInput: TeamChecklistMutationInput,
@@ -1797,53 +2216,6 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
 
       let nextChecklist: ReadonlyArray<ChecklistItem> = existing.checklist;
       const nextSidecar = new Map<string, ChecklistItemSidecarMeta>(sidecar.meta);
-      if (input.action === "extend_cap") {
-        const targetId = input.checklistItemId?.trim();
-        if (targetId === undefined || !previousMerged.some((item) => item.id === targetId)) {
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: "Pass an existing checklistItemId for 'extend_cap'.",
-          });
-        }
-        const meta = nextSidecar.get(targetId);
-        const capExtensionLimit = reachedChecklistCapExtensionLimit(
-          meta?.capExtensions?.length ?? 0,
-        );
-        if (capExtensionLimit !== undefined) {
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: `Checklist item '${targetId}' has reached the maximum of ${capExtensionLimit} cap extensions. Split or revise the checklist item instead of extending its cap further.`,
-          });
-        }
-        const grant = decodeCapExtension({
-          recordedAt: DateTime.formatIso(yield* DateTime.now),
-          reason: input.reason?.trim(),
-          reviewIncrement: input.reviewIncrement === undefined ? 8 : input.reviewIncrement,
-          fixIncrement: input.fixIncrement === undefined ? 6 : input.fixIncrement,
-        });
-        if (Option.isNone(grant)) {
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message:
-              "'extend_cap' requires a non-blank reason and integer increments (reviews 0–8, fixes 0–6, at least one positive).",
-          });
-        }
-        nextSidecar.set(targetId, {
-          ...meta,
-          capExtensions: [...(meta?.capExtensions ?? []), grant.value],
-        });
-        const nextMetaRaw = encodeChecklistMetaJson(nextSidecar);
-        yield* publishTeamFile(scope.dir, sidecar.metaPath, nextMetaRaw);
-        return {
-          result: buildChecklistResult(
-            scope.checklistPath,
-            current.raw,
-            mergeChecklistWithSidecar(existing.checklist, nextSidecar),
-            nextMetaRaw,
-          ),
-        };
-      }
-
       const explicitEvidenceItemIds = new Set<string>();
       const mdStatus =
         input.status !== undefined ? toMarkdownChecklistStatus(input.status) : undefined;
@@ -1980,6 +2352,10 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           ...(prevMeta?.distilledLessonId !== undefined
             ? { distilledLessonId: prevMeta.distilledLessonId }
             : {}),
+          ...(prevMeta?.capDecisionReceipts !== undefined
+            ? { capDecisionReceipts: prevMeta.capDecisionReceipts }
+            : {}),
+          ...(prevMeta?.capRequest !== undefined ? { capRequest: prevMeta.capRequest } : {}),
           ...(prevMeta?.capExtensions !== undefined
             ? { capExtensions: prevMeta.capExtensions }
             : {}),
@@ -2000,7 +2376,6 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           });
         }
         nextChecklist = removed.items;
-        nextSidecar.delete(input.id.trim());
       } else if (input.action === "set") {
         const built = buildItemsWithStableIds(input.items ?? [], input.reason);
         if (!built.ok) return yield* failFromMetaError(built);
@@ -2018,6 +2393,10 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           const submitted = nextSidecar.get(id);
           nextSidecar.set(id, {
             ...submitted,
+            ...(previous.capDecisionReceipts !== undefined
+              ? { capDecisionReceipts: previous.capDecisionReceipts }
+              : {}),
+            ...(previous.capRequest !== undefined ? { capRequest: previous.capRequest } : {}),
             ...(previous.capExtensions !== undefined
               ? { capExtensions: previous.capExtensions }
               : {}),
@@ -2110,8 +2489,18 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
       }
 
       const survivingIds = new Set(nextChecklist.map((item) => item.id));
-      for (const id of nextSidecar.keys()) {
-        if (!survivingIds.has(id)) nextSidecar.delete(id);
+      // Review history is keyed by ID even while an item is absent. Keep only its cap authority.
+      for (const [id, { capExtensions, capRequest, capDecisionReceipts }] of sidecar.meta) {
+        if (survivingIds.has(id)) continue;
+        if (capExtensions || capRequest || capDecisionReceipts) {
+          nextSidecar.set(id, {
+            ...(capExtensions && { capExtensions }),
+            ...(capRequest && { capRequest }),
+            ...(capDecisionReceipts && { capDecisionReceipts }),
+          });
+        } else {
+          nextSidecar.delete(id);
+        }
       }
 
       const prevById = new Map(previousMerged.map((item) => [item.id, item]));
@@ -2190,6 +2579,8 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         });
       }
 
+      expireChangedCapRequests(content, nextSidecar);
+      mergedNext = mergeChecklistWithSidecar(nextChecklist, nextSidecar);
       const nextMetaRaw = encodeChecklistMetaJson(nextSidecar);
       if (nextMetaRaw !== sidecar.raw) {
         yield* publishTeamFile(scope.dir, sidecar.metaPath, nextMetaRaw);
@@ -2347,6 +2738,10 @@ export const recordChecklistVerificationAttempt = Effect.fn(
         ...(prevMeta?.reassignmentHistory !== undefined && prevMeta.reassignmentHistory.length > 0
           ? { reassignmentHistory: prevMeta.reassignmentHistory }
           : {}),
+        ...(prevMeta?.capDecisionReceipts !== undefined
+          ? { capDecisionReceipts: prevMeta.capDecisionReceipts }
+          : {}),
+        ...(prevMeta?.capRequest !== undefined ? { capRequest: prevMeta.capRequest } : {}),
         ...(prevMeta?.capExtensions !== undefined ? { capExtensions: prevMeta.capExtensions } : {}),
         verificationRetryCount: nextRetryCount,
         consecutiveSameRootErrorCount: nextStreak,
@@ -2382,6 +2777,7 @@ export const recordChecklistVerificationAttempt = Effect.fn(
         });
       }
 
+      expireChangedCapRequests(content, nextSidecar);
       const nextMetaRaw = encodeChecklistMetaJson(nextSidecar);
       if (nextMetaRaw !== sidecar.raw) {
         yield* publishTeamFile(scope.dir, sidecar.metaPath, nextMetaRaw);
@@ -2528,10 +2924,14 @@ export const claimChecklistItemForDelegation = Effect.fn(
           message: "Checklist serialization round-trip verification failed; aborted write.",
         });
       }
-      const mergedNext = mergeChecklistWithSidecar(patched.items, sidecar.meta);
+      const nextSidecar = new Map(sidecar.meta);
+      expireChangedCapRequests(content, nextSidecar);
+      const raw = encodeChecklistMetaJson(nextSidecar);
+      if (raw !== sidecar.raw) yield* publishTeamFile(scope.dir, sidecar.metaPath, raw);
+      const mergedNext = mergeChecklistWithSidecar(patched.items, nextSidecar);
       return {
         nextContent: content,
-        result: buildChecklistResult(scope.checklistPath, content, mergedNext, sidecar.raw),
+        result: buildChecklistResult(scope.checklistPath, content, mergedNext, raw),
       };
     }),
   );
@@ -2548,7 +2948,7 @@ export const releaseChecklistItemClaim = Effect.fn("TeamScratchpadStore.releaseC
     return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
       Effect.gen(function* () {
         const existing = parseScratchpad(current.raw);
-        const sidecar = yield* readChecklistSidecar(scope);
+        const sidecar = yield* readChecklistSidecar(scope, { strict: true });
         const mergedExisting = mergeChecklistWithSidecar(existing.checklist, sidecar.meta);
         const item = existing.checklist.find((candidate) => candidate.id === input.id);
         if (
@@ -2590,10 +2990,14 @@ export const releaseChecklistItemClaim = Effect.fn("TeamScratchpadStore.releaseC
             message: "Checklist serialization round-trip verification failed; aborted write.",
           });
         }
-        const mergedNext = mergeChecklistWithSidecar(patched.items, sidecar.meta);
+        const nextSidecar = new Map(sidecar.meta);
+        expireChangedCapRequests(content, nextSidecar);
+        const raw = encodeChecklistMetaJson(nextSidecar);
+        if (raw !== sidecar.raw) yield* publishTeamFile(scope.dir, sidecar.metaPath, raw);
+        const mergedNext = mergeChecklistWithSidecar(patched.items, nextSidecar);
         return {
           nextContent: content,
-          result: buildChecklistResult(scope.checklistPath, content, mergedNext, sidecar.raw),
+          result: buildChecklistResult(scope.checklistPath, content, mergedNext, raw),
         };
       }),
     );
@@ -5799,7 +6203,12 @@ export const readTeamCompletionReceiptPatch = Effect.fn(
   const patch = yield* readVerifiedReceiptPatch(scope, record);
   return patch === undefined
     ? undefined
-    : { receipt: record.receipt, patch, exactFiles: record.exactFiles };
+    : {
+        receipt: record.receipt,
+        patch,
+        exactFiles: record.exactFiles,
+        verifiedPatchSha256: record.patchFile === undefined ? undefined : record.patchSha256,
+      };
 });
 
 export const listTeamCompletionReceipts = (scope: TeamScratchpadScope) =>

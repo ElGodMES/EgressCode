@@ -215,6 +215,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.vcsSwitchRef]: "vcs",
   [WS_METHODS.vcsInit]: "vcs",
   [ORCHESTRATION_V2_WS_METHODS.releaseReservation]: "orchestration",
+  [ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension]: "orchestration",
   [WS_METHODS.reviewGetBranchCommits]: "review",
   [WS_METHODS.reviewGetDiffPreview]: "review",
   [WS_METHODS.reviewGetDiffFileContents]: "review",

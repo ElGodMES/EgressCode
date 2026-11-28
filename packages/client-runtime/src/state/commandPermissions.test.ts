@@ -225,6 +225,7 @@ describe("command permissions", () => {
     WS_METHODS.scheduledTasksDelete,
     ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
     ORCHESTRATION_V2_WS_METHODS.releaseReservation,
+    ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension,
     WS_METHODS.reviewVerifyDiff,
     WS_METHODS.reviewCancelVerifyDiff,
   ])("uses the target grant for both availability and execution of %s", (method) =>

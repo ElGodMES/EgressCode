@@ -5491,5 +5491,13 @@
   "8d545d54c0a9e950": "Hide the commands, edits, and searches agents run. Hide successful keeps failures. Zen shows only final answers. Approvals, questions, and errors always show.",
   "2025fc2a5f89a7fb": "Open thread {title}",
   "f7068768fdf3e96b": "Linked threads",
-  "0cfebee8b40cdf6e": "Archived thread"
+  "0cfebee8b40cdf6e": "Archived thread",
+  "c8e587e4afcc78bb": "Additional reviews: {reviews}. Additional fixes: {fixes}.",
+  "f2258e0b7c98d61e": "Awaiting approval",
+  "43821aa7ab710301": "Expired",
+  "901e31add5842c65": "Approved",
+  "d3972aa9e699337c": "Fixes at request: {used}/{limit} used. Proposed limit: {proposed}.",
+  "2e5e851c500aa7d8": "Extensions at request: {used}/{limit} used. Proposed limit: {proposed}.",
+  "33e64dbb079a0d29": "Reviews at request: {used}/{limit} used. Proposed limit: {proposed}.",
+  "63505f517af0f8f2": "Decline"
 }

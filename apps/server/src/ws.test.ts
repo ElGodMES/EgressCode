@@ -12,6 +12,7 @@ import {
   AuthOrchestrationReadScope,
   AuthSessionId,
   AuthSourceControlWriteScope,
+  BOT_CREDENTIAL_SUBJECT_PREFIX,
   ORCHESTRATION_V2_WS_METHODS,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
@@ -20,6 +21,7 @@ import {
   GitManagerError,
   VcsProcessSpawnError,
   MessageId,
+  NodeId,
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
@@ -95,6 +97,10 @@ import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import * as ScratchThreadPromotion from "./project/ScratchThreadPromotion.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
+import * as OrchestratorMcpService from "./mcp/OrchestratorMcpService.ts";
+import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
+import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
+import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as ModelManifest from "./provider/ModelManifest.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as OtlpEndpointCheck from "./observability/OtlpEndpointCheck.ts";
@@ -128,6 +134,7 @@ import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as ReviewService from "./review/ReviewService.ts";
 import * as ReviewVerificationService from "./review/ReviewVerificationService.ts";
 import * as TeamScratchpadStore from "./teamScratchpadStore.ts";
+import { approveChecklistCap } from "./testUtils/checklistCap.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -845,6 +852,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ModelManifest.ModelManifest)({}),
   Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({}),
   Layer.mock(Orchestrator.OrchestratorV2)({}),
+  Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({}),
   Layer.mock(OtlpEndpointCheck.OtlpEndpointCheck)({}),
   Layer.mock(PairingGrantStore.PairingGrantStore)({}),
   Layer.mock(PeerLinks.PeerLinks)({}),
@@ -2375,7 +2383,12 @@ const acpStores = Layer.mergeAll(EventStore.layer, ProjectionStore.layer).pipe(
 
 const seedAcpThread = Effect.fn(function* (
   sessionId: string,
-  state: { readonly imported: boolean; readonly ran: boolean; readonly nativeId?: string },
+  state: {
+    readonly imported: boolean;
+    readonly ran: boolean;
+    readonly nativeId?: string;
+    readonly active?: boolean;
+  },
 ) {
   const sink = yield* EventSink.EventSinkV2;
   const now = DateTime.makeUnsafe("2026-10-23T00:00:00.000Z");
@@ -2455,10 +2468,10 @@ const seedAcpThread = Effect.fn(function* (
         userMessageId: MessageId.make(`${threadId}:prompt`),
         rootNodeId: null,
         activeAttemptId: null,
-        status: "completed",
+        status: state.active ? "running" : "completed",
         requestedAt: now,
         startedAt: now,
-        completedAt: now,
+        completedAt: state.active ? null : now,
         checkpointId: null,
         contextHandoffId: null,
       },
@@ -2633,7 +2646,72 @@ it.effect("ACP session RPCs list a thread missing its history and repair it on i
   ),
 );
 
+const seedChecklistFixUsage = Effect.fn("test.seedChecklistFixUsage")(function* (
+  scope: TeamScratchpadStore.TeamScratchpadScope,
+  checklistItemId: string,
+  fixes: number,
+) {
+  const sink = yield* EventSink.EventSinkV2;
+  const threadId = scope.teamThreadId;
+  const runId = RunId.make(`${threadId}:run`);
+  const parentNodeId = NodeId.make(`${threadId}:root`);
+  const now = DateTime.makeUnsafe("2026-10-23T00:01:00.000Z");
+  const reviewTaskId = NodeId.make(`${threadId}:review`);
+  const tasks = [
+    { id: reviewTaskId, role: "review", result: "FAIL\n- Missing parser case" },
+    ...Array.from({ length: fixes }, (_, index) => ({
+      id: NodeId.make(`${threadId}:fix-${index + 1}`),
+      role: "implementation",
+      result: "Implemented.",
+    })),
+  ];
+  yield* sink.write({
+    events: tasks.map(({ id, role, result }) => ({
+      id: EventId.make(`${id}:completed`),
+      type: "subagent.updated",
+      threadId,
+      runId,
+      nodeId: id,
+      occurredAt: now,
+      payload: {
+        id,
+        threadId,
+        runId,
+        parentNodeId,
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: acpDriver,
+        providerInstanceId: acpInstanceId,
+        providerThreadId: null,
+        childThreadId: null,
+        nativeTaskRef: null,
+        prompt: role === "review" ? "Review the parser" : "Fix the missing parser case",
+        title: null,
+        model: null,
+        status: "completed",
+        result,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      },
+    })),
+  });
+  for (const { id, role } of tasks) {
+    yield* TeamScratchpadStore.recordTeamDelegatedTaskContext(scope, {
+      taskId: id,
+      childThreadId: null,
+      registrationState: "bound",
+      checklistItemId,
+      ownerRole: role,
+      baseSha: null,
+      ...(role === "implementation" ? { fixForReviewTaskId: reviewTaskId } : {}),
+    });
+  }
+});
+
 const phase3RpcTags = [
+  ORCHESTRATION_V2_WS_METHODS.getThreadScratchpad,
+  ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension,
   ORCHESTRATION_V2_WS_METHODS.releaseReservation,
   WS_METHODS.reviewVerifyDiff,
   WS_METHODS.reviewCancelVerifyDiff,
@@ -2650,9 +2728,9 @@ const phase3Rpcs = WsRpcGroup.omit(
   ),
 );
 
-it.effect(
-  "routes review.verifyDiff, review.cancelVerifyDiff, and orchestration.releaseReservation through layerWsRpc",
-  () =>
+it.effect.each(["read-only", "bot", "operator"] as const)(
+  "routes guarded cap approval through layerWsRpc for the %s identity",
+  (identity) =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const sql = yield* SqlClient.SqlClient;
@@ -2660,7 +2738,29 @@ it.effect(
       const workspaceDir = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "ec-ws-phase3-rpc-",
       });
-      const teamThreadId = yield* seedAcpThread("phase3-team", { imported: false, ran: true });
+      const teamThreadId = yield* seedAcpThread(`phase3-team-${identity}`, {
+        imported: false,
+        ran: true,
+        active: true,
+      });
+      const lead = {
+        environmentId: EnvironmentId.make("phase3"),
+        requestNamespace: teamThreadId,
+        thread: {
+          threadId: teamThreadId,
+          providerSessionId: `phase3-team-${identity}`,
+          providerInstanceId: acpInstanceId,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"] as const),
+        issuedAt: 1,
+      };
+      const proposal = {
+        checklistItemId: "S2",
+        reason: "Address the remaining parser finding",
+        reviewIncrement: 0,
+        fixIncrement: 1,
+      };
 
       const verifyCalls: Array<string> = [];
       const cancelCalls: Array<string> = [];
@@ -2689,7 +2789,18 @@ it.effect(
                     (cause) => new Orchestrator.OrchestratorProjectionError({ threadId, cause }),
                   ),
                 ),
+            getThreadRecords: (threadId, fields, filter) =>
+              projections
+                .getThreadRecords(threadId, fields, filter)
+                .pipe(
+                  Effect.mapError(
+                    (cause) => new Orchestrator.OrchestratorProjectionError({ threadId, cause }),
+                  ),
+                ),
           }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({}),
           Layer.mock(ReviewVerificationService.ReviewVerificationService)({
             verifyDiff: (input) =>
               Effect.sync(() => {
@@ -2714,40 +2825,107 @@ it.effect(
           Layer.succeed(SqlClient.SqlClient, sql),
         ),
       );
-      const services = Layer.succeedContext(servicesContext);
+      const context = yield* Layer.build(
+        OrchestratorMcpService.layer.pipe(
+          Layer.provideMerge(Layer.succeedContext(servicesContext)),
+        ),
+      );
+      const services = Layer.succeedContext(context);
+      const requestCap = Context.get(
+        context,
+        OrchestratorMcpService.OrchestratorMcpService,
+      ).requestChecklistCapExtension(lead, proposal);
 
-      const reservationId = yield* Effect.gen(function* () {
+      const { reservationId, request, baseline } = yield* Effect.gen(function* () {
         const scope = yield* TeamScratchpadStore.teamScratchpadScope(teamThreadId);
+        yield* TeamScratchpadStore.mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            { id: "S2", text: "Fix parser" },
+            { id: "S3", text: "Review final patch", dependsOn: ["S2"] },
+          ],
+        });
+        for (const [index, fixIncrement] of [6, 2, 1, 1, 1, 1, 1, 1].entries()) {
+          yield* approveChecklistCap(scope, {
+            checklistItemId: proposal.checklistItemId,
+            reason: `Earlier parser grant ${index + 1}`,
+            reviewIncrement: 0,
+            fixIncrement,
+          });
+        }
+        yield* seedChecklistFixUsage(scope, proposal.checklistItemId, 26);
+        const baseline = yield* TeamScratchpadStore.readTeamChecklist(scope);
+        const pending = yield* requestCap;
+        assert.equal(pending.extension, "awaiting_user");
         const reserved = yield* TeamScratchpadStore.reserveTeamFiles(scope, {
           ownerThreadId: teamThreadId,
           root: workspaceDir,
           files: ["src/index.ts"],
           mode: "block",
         });
-        return reserved.reservation.id;
-      }).pipe(Effect.provideContext(servicesContext));
+        return {
+          reservationId: reserved.reservation.id,
+          request: pending.items[0]!.capRequest!,
+          baseline,
+        };
+      }).pipe(Effect.provideContext(context));
 
+      const browser = yield* ServerBrowser.ServerBrowser;
+      const subject =
+        identity === "bot" ? `${BOT_CREDENTIAL_SUBJECT_PREFIX}phase3` : `phase3-${identity}`;
+      const scopes =
+        identity === "read-only"
+          ? [AuthOrchestrationReadScope]
+          : [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
       const client = yield* RpcTest.makeClient(phase3Rpcs).pipe(
         Effect.provide(
           layerWsRpc(
             {
-              sessionId: AuthSessionId.make("phase3-test"),
-              subject: "phase3-test",
-              method: "browser-session-cookie",
-              scopes: [],
+              sessionId: AuthSessionId.make(subject),
+              subject,
+              method: identity === "bot" ? "bearer-access-token" : "browser-session-cookie",
+              scopes,
             },
             {},
-            yield* ServerBrowser.ServerBrowser,
+            browser,
             () => Effect.void,
             { secretReferences: true },
           ).pipe(
             Layer.provide(services),
-            Layer.merge(
-              RpcAuthorization.layer([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]),
-            ),
+            Layer.merge(RpcAuthorization.layer(scopes, undefined, subject)),
           ),
         ),
       );
+      const decision = {
+        threadId: teamThreadId,
+        checklistItemId: "S2",
+        requestId: request.requestId,
+        decision: "approve" as const,
+      };
+      const decide = client[ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension];
+      const getScratchpad = client[ORCHESTRATION_V2_WS_METHODS.getThreadScratchpad];
+      const beforeApproval = yield* getScratchpad({ threadId: teamThreadId });
+      assert.equal(beforeApproval.checklist[0]?.capRequest?.status, "pending");
+      assert.deepEqual(beforeApproval.checklist[0]?.capRequest?.allowance, {
+        extensions: { used: 8, limit: 8, proposedLimit: 9 },
+        reviews: { used: 1, limit: 16, proposedLimit: 16 },
+        fixes: { used: 26, limit: 26, proposedLimit: 27 },
+      });
+      assert.deepEqual(
+        beforeApproval.checklist[0]?.capExtensions,
+        baseline.items[0]?.capExtensions,
+      );
+      if (identity !== "operator") {
+        const denied = yield* Effect.result(decide(decision));
+        assert.equal(denied._tag, "Failure", `${identity} unexpectedly approved the cap`);
+        if (denied._tag === "Failure") {
+          assert.equal(denied.failure._tag, "EnvironmentAuthorizationError");
+          assert.propertyVal(denied.failure, "requiredPermission", AuthOrchestrationOperateScope);
+        }
+        assert.equal((yield* requestCap).extension, "awaiting_user");
+        assert.deepEqual(yield* getScratchpad({ threadId: teamThreadId }), beforeApproval);
+        return;
+      }
 
       const verified = yield* client[WS_METHODS.reviewVerifyDiff]({
         runId: TrimmedNonEmptyString.make("run-verify-1"),
@@ -2771,6 +2949,22 @@ it.effect(
       });
       assert.equal(released.released, true);
       assert.equal(released.reservation?.id, reservationId);
+      yield* decide(decision);
+      yield* decide(decision);
+      const approved = yield* getScratchpad({ threadId: teamThreadId });
+      assert.deepEqual(approved.checklist, [
+        {
+          ...beforeApproval.checklist[0]!,
+          capRequest: { ...request, status: "approved" },
+          capExtensions: [...baseline.items[0]!.capExtensions!, request.grant],
+          capExtensionLimit: 9,
+        },
+        beforeApproval.checklist[1]!,
+      ]);
+      // A no-revision retry reuses the approval only at the unchanged usage and effective limit.
+      const replay = yield* requestCap;
+      assert.equal(replay.extension, "granted");
+      assert.deepEqual(yield* getScratchpad({ threadId: teamThreadId }), approved);
     }).pipe(
       Effect.scoped,
       Effect.provide(

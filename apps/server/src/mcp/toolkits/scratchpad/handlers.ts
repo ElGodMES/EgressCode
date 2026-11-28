@@ -37,6 +37,7 @@ import {
   resolveWorkspaceRootsContext,
   type WorkspaceRootsContext,
 } from "../workspace/handlers.ts";
+import { OrchestratorMcpService } from "../../OrchestratorMcpService.ts";
 import { ScratchpadToolkit } from "./tools.ts";
 
 const LEAF_INSPECTOR_SCRATCHPAD_MUTATION_DENIED =
@@ -525,7 +526,7 @@ const applyChecklistMutation = Effect.fn("ScratchpadHandlers.applyChecklistMutat
 type ChecklistInput = Tool.Parameters<typeof ScratchpadToolkit.tools.ec_checklist>;
 
 const extendChecklistCap = Effect.fn("ScratchpadHandlers.extendChecklistCap")(function* ({
-  action,
+  action: _action,
   checklistItemId,
   reason,
   additionalReviewRounds,
@@ -555,14 +556,20 @@ const extendChecklistCap = Effect.fn("ScratchpadHandlers.extendChecklistCap")(fu
       message: "For 'extend_cap', use checklistItemId and omit other checklist mutation fields.",
     });
   }
-  return yield* applyChecklistMutation(yield* teamScratchpadScope(caller.id), {
-    action,
+  const service = yield* Effect.serviceOption(OrchestratorMcpService);
+  if (Option.isNone(service))
+    return yield* new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message: "Checklist cap admission is unavailable.",
+    });
+  const { revision, items, extension } = yield* service.value.requestChecklistCapExtension(scope, {
     checklistItemId,
     reason,
     reviewIncrement: additionalReviewRounds,
     fixIncrement: additionalFixRounds,
     expectedRevision,
   });
+  return { revision, items, extension };
 });
 
 const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input: ChecklistInput) {

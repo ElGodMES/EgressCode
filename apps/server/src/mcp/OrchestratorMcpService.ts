@@ -1,4 +1,5 @@
 import {
+  isDelegatedAppThread,
   type AgentRole,
   CommandId,
   type CompletionReceiptCheck,
@@ -249,6 +250,7 @@ import {
   isDelegatedReceiptExempt,
   matchesGitReceiptRootDirectory,
   readGitReceiptDirectoryIdentity,
+  reviewWorkspaceSnapshotParts,
   resolveDelegatedTaskGitWorktree,
   sameGitReceiptCheckout,
   sameGitReceiptDirectory,
@@ -273,6 +275,10 @@ import {
   listTeamCompletionReceiptRecords,
   listTeamCompletionReceipts,
   mutateTeamChecklist,
+  decideChecklistCapExtension,
+  requestChecklistCapExtension,
+  type ChecklistCapExtensionInput,
+  normalizeRootErrorSignature,
   reachedChecklistCapExtensionLimit,
   readFullTeamScratchpad,
   readTeamChecklist,
@@ -289,6 +295,7 @@ import {
   removeUncommittedTeamDelegatedTaskIntent,
   resolveTeamThreadId,
   type TeamDelegatedTaskContext,
+  type TeamScratchpadChecklistItem,
   type TeamScratchpadScope,
   settleTeamDelegatedTask,
   teamScratchpadScope,
@@ -303,59 +310,12 @@ import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 
 const FULL_HEX_SHA_RE = /^[0-9a-f]{40}$/i;
-const SAFE_GIT_BASE_REVISION_RE = /^[A-Za-z0-9][A-Za-z0-9._/@~^{}-]*$/;
 const REVIEWER_HANDOFF_DIFF_MAX_BYTES = 10_240;
 const INDEPENDENT_REVIEWER_THREAD_READ_DENIED =
   "Independent Reviewer threads cannot read sibling or Coder threads via ec_thread_read (zero-chat-context isolation policy). Use ec_checklist, ec_diff, and ec_verify instead.";
 
 function isFullHexSha(value: string | null | undefined): value is string {
   return value !== undefined && value !== null && FULL_HEX_SHA_RE.test(value.trim());
-}
-
-function sanitizeReviewBaseRevision(value: string | null | undefined): string | null {
-  const trimmed = value?.trim();
-  if (
-    trimmed === undefined ||
-    trimmed.length === 0 ||
-    trimmed.startsWith("-") ||
-    trimmed.includes("..") ||
-    !SAFE_GIT_BASE_REVISION_RE.test(trimmed)
-  ) {
-    return null;
-  }
-  return trimmed;
-}
-
-function extractDiffFilePaths(diffText: string): ReadonlyArray<string> {
-  const seen = new Set<string>();
-  const paths: Array<string> = [];
-  for (const line of diffText.split(/\r?\n/)) {
-    const match = /^diff --git a\/(.+?) b\/(.+?)$/.exec(line);
-    if (!match) continue;
-    const candidate = (match[2] ?? "")
-      .trim()
-      .replace(/^"+|"+$/g, "")
-      .replaceAll("\\", "/")
-      .replace(/^(?:\.\/)+/, "")
-      .replace(/\/+$/, "");
-    if (candidate.length === 0 || seen.has(candidate)) continue;
-    seen.add(candidate);
-    paths.push(candidate);
-  }
-  return paths;
-}
-
-function formatReviewerDiffCommand(
-  receiptId: string | undefined,
-  baseSha: string | null,
-  root: string | undefined,
-): string {
-  if (receiptId !== undefined) return `ec_diff with receiptId: ${JSON.stringify(receiptId)}`;
-  const args = [
-    ...(baseSha !== null ? [`baseRef: ${JSON.stringify(baseSha)}`] : []),
-    ...(root !== undefined ? [`root: ${JSON.stringify(root)}`] : []),
-  ];
-  return args.length === 0 ? "ec_diff" : `ec_diff with ${args.join(", ")}`;
 }
 
 function formatReviewerDiffTruncationHint(
@@ -999,21 +959,6 @@ function isFileEditTurnItem(item: OrchestrationV2TurnItem): boolean {
   return FILE_EDIT_TOOL_NAMES.some((name) => tail === name || tail.endsWith(`_${name}`));
 }
 
-async function sha256Hex(parts: ReadonlyArray<string | Uint8Array>): Promise<string> {
-  const chunks = parts.map((part) =>
-    typeof part === "string" ? new TextEncoder().encode(part) : part,
-  );
-  const totalLength = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-  const combined = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", combined);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 function extractChecksFromTurnItems(
   turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
   workspaceRoot: string,
@@ -1152,7 +1097,78 @@ type TerminalTaskStatus = Extract<
   "completed" | "failed" | "cancelled" | "interrupted"
 >;
 
+// Retry accounting also accepts historical, content-only fingerprints. A grant requires
+// two checkout-bound observations from the same environment and comparison commit.
+type CheckReviewRetry = (
+  itemId: string | undefined,
+  fingerprint?: string,
+) => Effect.Effect<void, OrchestratorMcpFailure>;
+
+interface ReviewCheckoutSource {
+  readonly itemId: string;
+  readonly itemRoot?: string | undefined;
+  readonly itemBase?: string | null | undefined;
+  readonly environmentId: string;
+  readonly handoffContext?: TeamDelegatedTaskContext | undefined;
+}
+
+const encodeReviewReceiptId = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
+const encodeReviewCheckout = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.Array(Schema.String)),
+);
+const verifiedReviewFingerprint =
+  /^review-v5:([a-f0-9]{64}):([a-f0-9]{40}|[a-f0-9]{64}):([a-f0-9]{64}):[a-f0-9]{64}$/;
+function reviewContentFingerprint(value: string | undefined) {
+  const receipt = verifiedReviewFingerprint.exec(value ?? "");
+  if (receipt) return `review-patch:${receipt[3]}`;
+  return value?.replace(/^review-v[34]:[a-f0-9]{64}:/, "review-v2:");
+}
+
+function advancingReview(attempts: ReadonlyArray<ReviewDelegationAttemptRecord>) {
+  const rounds = attempts
+    .filter((attempt) => attempt.outcome !== "active" && attempt.outcome !== "cancelled")
+    .sort((a, b) => a.timestampMs - b.timestampMs);
+  const previous = rounds.at(-2);
+  const latest = rounds.at(-1);
+  const before = verifiedReviewFingerprint.exec(previous?.diffFingerprint ?? "");
+  const after = verifiedReviewFingerprint.exec(latest?.diffFingerprint ?? "");
+  return previous !== undefined &&
+    latest !== undefined &&
+    latest.outcome !== "crashed" &&
+    previous.outcome === "completed_fail" &&
+    previous.timestampMs < latest.timestampMs &&
+    previous.timestampMs !== rounds.at(-3)?.timestampMs &&
+    before !== null &&
+    after !== null &&
+    before[1] === after[1] &&
+    before[2] === after[2] &&
+    before[3] !== after[3] &&
+    (latest.outcome === "completed_pass" ||
+      (!!latest.failureDetail &&
+        normalizeRootErrorSignature(latest.failureDetail) !==
+          normalizeRootErrorSignature(previous.failureDetail ?? ""))) &&
+    evaluateReviewDelegationRetryStreak(
+      attempts.map((a) => ({ ...a, diffFingerprint: reviewContentFingerprint(a.diffFingerprint) })),
+      {
+        currentDiffFingerprint: reviewContentFingerprint(latest.diffFingerprint),
+        enforcePassCap: false,
+      },
+    ).trippedReason === null
+    ? ([previous, latest] as const)
+    : undefined;
+}
+
 export interface OrchestratorMcpServiceShape {
+  readonly decideChecklistCapExtension: (
+    input: Parameters<typeof decideChecklistCapExtension>[0],
+  ) => Effect.Effect<void, OrchestratorMcpFailure>;
+  readonly requestChecklistCapExtension: (
+    scope: McpInvocationScope,
+    input: ChecklistCapExtensionInput,
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof requestChecklistCapExtension>>,
+    OrchestratorMcpFailure
+  >;
   readonly capabilities: (
     scope: McpInvocationScope,
     input?: OrchestratorMcpCapabilitiesInput,
@@ -1780,6 +1796,7 @@ function endsTaskWait(result: OrchestratorMcpDelegateTaskResult): boolean {
 }
 
 const isApprovalRequestKind = Schema.is(ProviderRequestKind);
+const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
 
 function pendingTaskApproval(
   child: Pick<OrchestrationV2ThreadProjection, "runs" | "nodes" | "runtimeRequests">,
@@ -2919,23 +2936,17 @@ const make = Effect.gen(function* () {
   >();
   const reviewRetryAdmissionLock = yield* KeyedLock.make<string>();
   let reviewAttemptSequence = 0;
-  const dispatchedReviewSequenceByThread = new Map<
+  const dispatchedReviewsByThread = new Map<
     ThreadId,
-    { readonly runId: RunId; readonly sequences: Map<NodeId, number> }
-  >();
-  const dispatchedReviewFingerprintByThread = new Map<
-    ThreadId,
-    { readonly runId: RunId; readonly fingerprints: Map<NodeId, string> }
-  >();
-
-  const pruneStaleReviewRetryState = (parentThreadId: ThreadId, activeRunId: RunId) => {
-    const dispatched = dispatchedReviewSequenceByThread.get(parentThreadId);
-    if (dispatched !== undefined && dispatched.runId !== activeRunId) {
-      dispatchedReviewSequenceByThread.delete(parentThreadId);
+    {
+      readonly runId: RunId;
+      readonly observations: Map<NodeId, { sequence: number; fingerprint: string | undefined }>;
     }
-    const fingerprints = dispatchedReviewFingerprintByThread.get(parentThreadId);
-    if (fingerprints !== undefined && fingerprints.runId !== activeRunId) {
-      dispatchedReviewFingerprintByThread.delete(parentThreadId);
+  >();
+  const pruneStaleReviewRetryState = (parentThreadId: ThreadId, activeRunId: RunId) => {
+    const dispatched = dispatchedReviewsByThread.get(parentThreadId);
+    if (dispatched !== undefined && dispatched.runId !== activeRunId) {
+      dispatchedReviewsByThread.delete(parentThreadId);
     }
   };
 
@@ -2943,123 +2954,124 @@ const make = Effect.gen(function* () {
     parentThreadId: ThreadId,
     parentRunId: RunId,
     taskId: NodeId,
-    diffFingerprint?: string,
+    fingerprint: string | undefined,
   ) => {
     pruneStaleReviewRetryState(parentThreadId, parentRunId);
-    let entry = dispatchedReviewSequenceByThread.get(parentThreadId);
+    let entry = dispatchedReviewsByThread.get(parentThreadId);
     if (entry === undefined) {
-      entry = { runId: parentRunId, sequences: new Map<NodeId, number>() };
-      dispatchedReviewSequenceByThread.set(parentThreadId, entry);
+      entry = { runId: parentRunId, observations: new Map() };
+      dispatchedReviewsByThread.set(parentThreadId, entry);
     }
     reviewAttemptSequence += 1;
-    entry.sequences.set(taskId, reviewAttemptSequence);
-    if (diffFingerprint !== undefined) {
-      let fpEntry = dispatchedReviewFingerprintByThread.get(parentThreadId);
-      if (fpEntry === undefined) {
-        fpEntry = { runId: parentRunId, fingerprints: new Map<NodeId, string>() };
-        dispatchedReviewFingerprintByThread.set(parentThreadId, fpEntry);
-      }
-      fpEntry.fingerprints.set(taskId, diffFingerprint);
-    }
+    entry.observations.set(taskId, { sequence: reviewAttemptSequence, fingerprint });
   };
 
-  const computeReviewDiffFingerprint = Effect.fn(
-    "OrchestratorMcpService.computeReviewDiffFingerprint",
-  )(function* (
-    cwd: string | undefined,
-    baseSha: string | null | undefined,
-  ): Effect.fn.Return<string | undefined> {
-    const trimmedCwd = cwd?.trim();
-    if (trimmedCwd === undefined || trimmedCwd.length === 0) return undefined;
-    const statusOut = yield* Effect.suspend(() =>
-      gitDriver.execute({
-        operation: "OrchestratorMcpService.reviewDiffFingerprintStatus",
-        cwd: trimmedCwd,
-        args: [
-          "-c",
-          "core.quotePath=false",
-          "--no-optional-locks",
-          "status",
-          "--porcelain=v1",
-          "-z",
-          "--untracked-files=all",
-        ],
-        allowNonZeroExit: true,
-      }),
-    ).pipe(Effect.catchCause(() => Effect.succeed(null)));
-    if (statusOut === null || Number(statusOut.exitCode) !== 0) {
-      return undefined;
-    }
-    const sanitizedBaseSha = sanitizeReviewBaseRevision(baseSha);
-    const effectiveBaseSha =
-      sanitizedBaseSha !== null
-        ? sanitizedBaseSha
-        : yield* Effect.suspend(() =>
-            gitDriver.resolveCommit({ cwd: trimmedCwd, revision: "HEAD" }),
-          ).pipe(
-            Effect.map((resolved) => sanitizeReviewBaseRevision(resolved.commitSha)),
-            Effect.catchCause(() => Effect.succeed(null)),
-          );
-    const diffOut = yield* Effect.suspend(() =>
-      gitDriver.execute({
-        operation: "OrchestratorMcpService.reviewDiffFingerprintDiff",
-        cwd: trimmedCwd,
-        args: [
-          "-c",
-          "core.quotePath=false",
-          "--no-optional-locks",
-          "diff",
-          "--no-ext-diff",
-          ...(effectiveBaseSha !== null ? [effectiveBaseSha] : []),
-          "--",
-        ],
-        allowNonZeroExit: true,
-      }),
-    ).pipe(Effect.catchCause(() => Effect.succeed(null)));
-    const diffStdout = diffOut !== null && Number(diffOut.exitCode) === 0 ? diffOut.stdout : "";
+  const executeReviewGit = (input: GitVcsDriver.ExecuteGitInput) =>
+    gitDriver.execute({
+      ...input,
+      args: ["-c", "core.hooksPath=/dev/null", ...input.args],
+      env: { ...input.env, GIT_NO_LAZY_FETCH: "1" },
+    });
 
-    const parts: Array<string | Uint8Array> = [
-      "base\0",
-      effectiveBaseSha ?? "",
-      "\0status\0",
-      statusOut.stdout,
-      "\0diff\0",
-      diffStdout,
-    ];
-    const untrackedPaths = statusOut.stdout
-      .split("\0")
-      .filter((entry) => entry.startsWith("?? "))
-      .map((entry) => entry.slice(3))
-      .filter((entry) => entry.length > 0)
-      .toSorted()
-      .slice(0, 200);
-    if (untrackedPaths.length > 0) {
-      const callFs = yield* Effect.serviceOption(FileSystem.FileSystem);
-      const callPath = yield* Effect.serviceOption(Path.Path);
-      const fsOpt = Option.orElse(callFs, () => layerFileSystem);
-      const pathOpt = Option.orElse(callPath, () => layerPath);
-      for (const relPath of untrackedPaths) {
-        parts.push("\0untracked\0", relPath, "\0");
-        if (Option.isSome(fsOpt) && Option.isSome(pathOpt)) {
-          const contentBytes = yield* fsOpt.value
-            .readFile(pathOpt.value.join(trimmedCwd, relPath))
-            .pipe(
-              Effect.map((bytes) => bytes.subarray(0, 262_144)),
-              Effect.catchCause(() => Effect.succeed(null)),
-            );
-          if (contentBytes !== null) {
-            parts.push(contentBytes);
-          }
-        }
-      }
-    }
-    return yield* Effect.promise(() => sha256Hex(parts)).pipe(
-      Effect.catchCause(() => Effect.undefined),
-    );
+  const resolveReviewCommit = Effect.fn("OrchestratorMcpService.resolveReviewCommit")(function* (
+    cwd: string,
+    revision: string,
+    operation = "OrchestratorMcpService.reviewCheckoutHead",
+  ) {
+    const out = yield* executeReviewGit({
+      operation,
+      allowNonZeroExit: true,
+      cwd,
+      args: ["rev-parse", "--verify", `${revision}^{commit}`],
+    });
+    const sha = out.stdout.trim();
+    return out.exitCode === 0 &&
+      !out.stdoutTruncated &&
+      !out.stderrTruncated &&
+      !out.stderr &&
+      /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)
+      ? sha
+      : undefined;
   });
 
+  const reviewGit = {
+    execute: executeReviewGit,
+    resolveCommit: Effect.fn("OrchestratorMcpService.resolveReviewDispatchCommit")(function* (
+      input: GitVcsDriver.GitResolveCommitInput,
+    ) {
+      const commitSha = yield* resolveReviewCommit(
+        input.cwd,
+        input.revision,
+        "OrchestratorMcpService.reviewDispatchCommit",
+      );
+      if (!commitSha)
+        return yield* new GitReceiptError({ message: "Review commit is unavailable locally." });
+      return { commitSha };
+    }),
+  };
+
+  const reviewCheckoutIdentity = Effect.fn("OrchestratorMcpService.reviewCheckoutIdentity")(
+    function* (source: ReviewCheckoutSource) {
+      const baseline = source.handoffContext?.receiptGitBaseline;
+      if (
+        baseline?.state !== "captured" ||
+        !baseline.directoryIdentity ||
+        !(yield* matchesGitReceiptRootDirectory(baseline.root, {
+          root: baseline.root,
+          directoryIdentity: baseline.directoryIdentity,
+        }))
+      )
+        return undefined;
+      const checkout = yield* resolveDelegatedTaskGitWorktree(executeReviewGit, baseline.root);
+      for (const expected of [baseline, source.handoffContext?.receiptWorktree]) {
+        if (
+          expected &&
+          (expected.directoryIdentity !== checkout.directoryIdentity ||
+            !sameGitReceiptDirectory(expected.root, checkout.root) ||
+            !sameGitReceiptDirectory(expected.gitDir, checkout.gitDir) ||
+            !sameGitReceiptDirectory(expected.commonDir, checkout.commonDir))
+        )
+          return undefined;
+      }
+      const origin = yield* executeReviewGit({
+        operation: "OrchestratorMcpService.reviewCheckoutOrigin",
+        cwd: checkout.root,
+        args: ["config", "--null", "--get-all", "remote.origin.url"],
+        allowNonZeroExit: true,
+      });
+      if (
+        origin.stdoutTruncated ||
+        origin.stderrTruncated ||
+        origin.stderr ||
+        origin.stdout.includes("\uFFFD") ||
+        (origin.exitCode !== 0 && !(origin.exitCode === 1 && origin.stdout === ""))
+      )
+        return undefined;
+      return yield* digest.digestHex(
+        Digest.sha256,
+        new TextEncoder().encode(
+          yield* encodeReviewCheckout([
+            source.environmentId,
+            source.itemId,
+            source.itemRoot ?? "",
+            source.itemBase ?? "",
+            checkout.root,
+            checkout.gitDir,
+            checkout.commonDir,
+            checkout.directoryIdentity,
+            origin.stdout,
+          ]),
+        ),
+      );
+    },
+    Effect.catchCause(() => Effect.undefined),
+  );
+
   const resolveTeamScopeResult = Effect.fn("OrchestratorMcpService.resolveTeamScopeResult")(
-    function* (threadId: ThreadId, options?: { readonly strict?: boolean }) {
+    function* (
+      threadId: ThreadId,
+      options?: { readonly strict?: boolean; readonly knownTeamThreadId?: ThreadId },
+    ) {
       const callServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
       const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
       const callPath = yield* Effect.serviceOption(Path.Path);
@@ -3099,7 +3111,8 @@ const make = Effect.gen(function* () {
         );
       return yield* provide(
         Effect.gen(function* () {
-          const teamThreadId = yield* resolveTeamThreadId(threadId, options);
+          const teamThreadId =
+            options?.knownTeamThreadId ?? (yield* resolveTeamThreadId(threadId, options));
           if (teamThreadId === null) return Option.none();
           const scope = yield* teamScratchpadScope(teamThreadId);
           return Option.some({ scope, provide });
@@ -4615,17 +4628,25 @@ const make = Effect.gen(function* () {
     return { outcome: "active", timestampMs: baseTimestampMs };
   });
 
+  const isOwnedTask = (
+    task: OrchestrationV2Subagent | undefined,
+    threadId: ThreadId,
+    taskId: NodeId,
+  ): task is OrchestrationV2Subagent =>
+    task?.id === taskId && task.threadId === threadId && task.origin === "app_owned";
+
   const resolveChecklistItemIdFromHandoffs = Effect.fn(
     "OrchestratorMcpService.resolveChecklistItemIdFromHandoffs",
   )(function* <E>(
     handoffIds: ReadonlyArray<NodeId> | undefined,
     options: {
+      readonly parentThreadId: ThreadId;
       readonly readContext: (
         taskId: NodeId,
       ) => Effect.Effect<TeamDelegatedTaskContext | undefined, E>;
       readonly resolveSubagent: (
         taskId: NodeId,
-      ) => Effect.Effect<OrchestrationV2Subagent | undefined>;
+      ) => Effect.Effect<OrchestrationV2Subagent | undefined, OrchestratorMcpFailure>;
       readonly receipts?: ReadonlyArray<CompletionReceiptSummary> | undefined;
       readonly initialVisited?: ReadonlyArray<NodeId> | undefined;
     },
@@ -4639,15 +4660,16 @@ const make = Effect.gen(function* () {
       const handoffId = queue.shift()!;
       if (visited.has(handoffId)) continue;
       visited.add(handoffId);
+      const handoffSubagent = yield* options.resolveSubagent(handoffId);
+      if (!isOwnedTask(handoffSubagent, options.parentThreadId, handoffId)) continue;
       const handoffCtx = yield* options.readContext(handoffId);
       const handoffReceipt = options.receipts?.find((entry) => entry.taskId === handoffId);
-      const handoffSubagent = yield* options.resolveSubagent(handoffId);
       const handoffBrief = yield* readDelegatedTaskBrief(handoffId);
       const handoffIdentity = historicalTaskIdentity(
         handoffBrief,
         handoffCtx?.ownerRole ?? handoffReceipt?.ownerRole,
-        handoffSubagent?.prompt,
-        handoffSubagent?.title,
+        handoffSubagent.prompt,
+        handoffSubagent.title,
       );
       const readOnlyOrReview = isReadOnlyOrReviewHandoff({
         ownerRole: handoffIdentity.role,
@@ -4728,6 +4750,7 @@ const make = Effect.gen(function* () {
     const { scope, provide } = store.value;
     const contexts = yield* loadDelegationBudgetContexts(store.value);
     return yield* resolveChecklistItemIdFromHandoffs(input.handoffTaskIds, {
+      parentThreadId,
       readContext: (id) => Effect.succeed(contexts.get(id)),
       resolveSubagent: (id) => Effect.succeed(tasks.get(id)),
       receipts: yield* provide(listTeamCompletionReceipts(scope)).pipe(
@@ -4744,40 +4767,28 @@ const make = Effect.gen(function* () {
       Effect.mapError(delegationBudgetReadFailure),
     );
 
-  // Runs inside the team registration lock, through dispatch and context binding.
-  const enforceChecklistDelegationBudget = Effect.fn(
-    "OrchestratorMcpService.enforceChecklistDelegationBudget",
-  )(function* (
+  const checklistBudgetUsage = Effect.fn("OrchestratorMcpService.checklistBudgetUsage")(function* (
     parentThreadId: ThreadId,
-    store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
-    input: {
-      readonly checklistItemId: string | undefined;
-      readonly classification: ReturnType<typeof classifyChecklistReview>;
-      readonly subagents?: ReadonlyArray<OrchestrationV2Subagent> | undefined;
-    },
+    store: Option.Option.Value<Effect.Success<ReturnType<typeof resolveTeamScopeOption>>>,
+    checklistItemId: string,
+    kind: "review" | "fix" | "extension",
+    providedSubagents?: ReadonlyArray<OrchestrationV2Subagent>,
   ) {
-    const { checklistItemId } = input;
-    const { countsAsReview: isReview, isImplementation: isFixCandidate } = input.classification;
-    if (checklistItemId === undefined || Option.isNone(store) || (!isReview && !isFixCandidate)) {
-      return undefined;
-    }
-    const { scope, provide } = store.value;
-    const checklist = yield* readDelegationChecklist(store.value);
-    const item = checklist.items.find((candidate) => candidate.id === checklistItemId);
-    if (item === undefined || item.circuitBreakerTripped === true) return undefined;
-
+    const isReview = kind === "review";
+    const { scope, provide } = store;
     const subagents =
-      input.subagents ?? (yield* loadThreadRecords(parentThreadId, ["subagents"])).subagents;
+      providedSubagents ?? (yield* loadThreadRecords(parentThreadId, ["subagents"])).subagents;
     const tasks = new Map(
       subagents
         .filter((task) => task.origin === "app_owned" && task.threadId === parentThreadId)
         .map((task) => [task.id, task]),
     );
-    const contexts = yield* loadDelegationBudgetContexts(store.value);
+    const contexts = yield* loadDelegationBudgetContexts(store);
     const readContext = (taskId: NodeId) => Effect.succeed(contexts.get(taskId));
     let receipts: ReadonlyArray<CompletionReceiptSummary> | undefined;
     const verdicts: Array<Parameters<typeof countImplementationFixes>[0][number]> = [];
     const implementations: Array<Parameters<typeof countImplementationFixes>[1][number]> = [];
+    const attempts: ReviewDelegationAttemptRecord[] = [];
     let reviewCount = 0;
     for (const task of tasks.values()) {
       const context = contexts.get(task.id);
@@ -4790,6 +4801,7 @@ const make = Effect.gen(function* () {
       const taskItemId =
         context.checklistItemId ??
         (yield* resolveChecklistItemIdFromHandoffs(context.handoffTaskIds, {
+          parentThreadId,
           readContext,
           resolveSubagent: (id) => Effect.succeed(tasks.get(id)),
           receipts,
@@ -4804,6 +4816,17 @@ const make = Effect.gen(function* () {
       });
       if (countsAsReview || (!isReview && suppliesVerdict)) {
         const result = yield* resolveProjectedSubagentRetryOutcome(task, readChildReviewForBudget);
+        if (kind === "extension" && countsAsReview) {
+          attempts.push({
+            ...result,
+            taskId: task.id,
+            diffFingerprint:
+              !suppliesVerdict || result.verdict === undefined || task.remoteChild !== undefined
+                ? undefined
+                : context.reviewDiffFingerprint,
+            projectionIndex: attempts.length,
+          });
+        }
         // Active reviews reserve a slot until they finish, crash, or are cancelled.
         if (countsAsReview && result.outcome !== "crashed" && result.outcome !== "cancelled") {
           reviewCount += 1;
@@ -4830,25 +4853,104 @@ const make = Effect.gen(function* () {
       }
     }
 
-    const grants = item.capExtensions ?? [];
-    const fixes = countImplementationFixes(verdicts, implementations);
+    return {
+      reviewCount,
+      fixes: countImplementationFixes(verdicts, implementations),
+      attempts,
+      tasks,
+      contexts,
+    };
+  });
+
+  function checklistDelegationLimits(item: Pick<TeamScratchpadChecklistItem, "capExtensions">) {
+    let review = MAX_ITEM_REVIEW_PASSES;
+    let fix = MAX_ITEM_IMPLEMENTATION_FIXES;
+    for (const grant of item.capExtensions ?? []) {
+      review += grant.reviewIncrement;
+      fix += grant.fixIncrement;
+    }
+    return { review, fix };
+  }
+
+  function checklistCapSlotUsage(
+    item: TeamScratchpadChecklistItem,
+    { reviewCount, fixes }: Effect.Success<ReturnType<typeof checklistBudgetUsage>>,
+  ) {
+    const limits = checklistDelegationLimits(item);
+    return {
+      reviews: { used: reviewCount, limit: limits.review },
+      fixes: { used: fixes.count, limit: limits.fix },
+    };
+  }
+
+  function checklistCapGuidance(item: TeamScratchpadChecklistItem, kind: "review" | "fix") {
+    if (item.capRequest?.status === "pending") {
+      return "A cap request is pending. Wait for the operator's decision in Mission Control before retrying delegate_task.";
+    }
+    if (item.capRequest?.status === "declined") {
+      return "The operator declined the request. Split or revise the checklist item with the operator.";
+    }
+    const used = item.capExtensions?.length ?? 0;
+    const ceiling = reachedChecklistCapExtensionLimit(used, item.capExtensionLimit);
+    const id = JSON.stringify(item.id);
+    const stale =
+      item.capRequest?.status === "stale" ? "Reread the checklist before proposing again. " : "";
+    if (ceiling !== undefined) {
+      if (kind === "fix" && used === ceiling && Number.isSafeInteger(ceiling + 1)) {
+        return (
+          stale +
+          `Only an operator can raise the extension limit (${used}/${ceiling}). The active lead may request one fix via ec_checklist(action: "extend_cap", checklistItemId: ${id}, additionalFixRounds: 1, additionalReviewRounds: 0, reason: "<remaining finding>"). Wait for approval in Mission Control before retrying delegate_task.`
+        );
+      }
+      return `It has reached the maximum of ${ceiling} cap extensions for this request. The active lead cannot override this limit. Split or revise the checklist item.`;
+    }
+    if (used === 0 && item.capRequest === undefined) {
+      return `If rounds are making concrete progress without repeating errors, the active lead may self-extend once via ec_checklist(action: "extend_cap", checklistItemId: ${id}, reason: "<progress summary>") before retrying delegate_task. Otherwise escalate to the user.`;
+    }
+    return (
+      stale +
+      `Obtain explicit user authorization in Mission Control. The active lead may request it via ec_checklist(action: "extend_cap", checklistItemId: ${id}, reason: "<reason>"). Wait for approval before retrying delegate_task.`
+    );
+  }
+
+  // Runs inside the team registration lock, through dispatch and context binding.
+  const enforceChecklistDelegationBudget = Effect.fn(
+    "OrchestratorMcpService.enforceChecklistDelegationBudget",
+  )(function* (
+    parentThreadId: ThreadId,
+    store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
+    input: {
+      readonly checklistItemId: string | undefined;
+      readonly classification: ReturnType<typeof classifyChecklistReview>;
+      readonly subagents?: ReadonlyArray<OrchestrationV2Subagent> | undefined;
+    },
+  ) {
+    const { checklistItemId } = input;
+    const { countsAsReview: isReview, isImplementation: isFixCandidate } = input.classification;
+    if (checklistItemId === undefined || Option.isNone(store) || (!isReview && !isFixCandidate)) {
+      return undefined;
+    }
+    const checklist = yield* readDelegationChecklist(store.value);
+    const item = checklist.items.find((candidate) => candidate.id === checklistItemId);
+    if (item === undefined || item.circuitBreakerTripped === true) return undefined;
+
+    const { reviewCount, fixes } = yield* checklistBudgetUsage(
+      parentThreadId,
+      store.value,
+      checklistItemId,
+      isReview ? "review" : "fix",
+      input.subagents,
+    );
     const kind = isReview ? "review" : "fix";
     const count = isReview ? reviewCount : fixes.count;
-    const limit = isReview
-      ? grants.reduce((total, grant) => total + grant.reviewIncrement, MAX_ITEM_REVIEW_PASSES)
-      : grants.reduce((total, grant) => total + grant.fixIncrement, MAX_ITEM_IMPLEMENTATION_FIXES);
+    const limit = checklistDelegationLimits(item)[kind];
     if (count >= limit && (isReview || fixes.fixForReviewTaskId !== undefined)) {
-      const capExtensionLimit = reachedChecklistCapExtensionLimit(grants.length);
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",
         cap: { kind, checklistItemId, count, limit },
         message:
           `Checklist item ${checklistItemId} has used ${count} ${kind} slots (limit: ${limit}). ` +
-          (capExtensionLimit !== undefined
-            ? `It has reached the maximum of ${capExtensionLimit} cap extensions. Split or revise the checklist item instead of extending its cap further.`
-            : grants.length === 0
-              ? `If rounds are making concrete progress without repeating errors, the active lead may self-extend once via ec_checklist(action: "extend_cap", checklistItemId: "${checklistItemId}", reason: "<progress summary>") before retrying delegate_task. Otherwise escalate to the user.`
-              : `Obtain explicit user authorization, then call ec_checklist(action: "extend_cap", checklistItemId: "${checklistItemId}", reason: "<user authorization>") before retrying delegate_task.`),
+          checklistCapGuidance(item, kind),
       });
     }
     return isReview ? undefined : (fixes.fixForReviewTaskId ?? null);
@@ -4867,19 +4969,9 @@ const make = Effect.gen(function* () {
     options: {
       readonly isAccepted: () => Effect.Effect<boolean, OrchestratorMcpFailure>;
       readonly extractTaskId: (value: A) => NodeId;
-      readonly resolveFingerprintContext?: () => Effect.Effect<
-        {
-          readonly cwd: string | undefined;
-          readonly baseSha: string | null | undefined;
-          readonly checklistItemId: string | undefined;
-        },
-        OrchestratorMcpFailure
-      >;
     },
     runAdmission: (
-      precomputedFingerprint:
-        | { readonly computed: true; readonly value: string | undefined }
-        | undefined,
+      checkRetry: CheckReviewRetry | undefined,
     ) => Effect.Effect<A, OrchestratorMcpFailure>,
   ): Effect.Effect<A, OrchestratorMcpFailure> =>
     reviewRetryAdmissionLock.withLock(
@@ -4921,6 +5013,7 @@ const make = Effect.gen(function* () {
         const briefById = new Map<NodeId, DelegatedTaskBrief | undefined>();
         const contextById = new Map<NodeId, TeamDelegatedTaskContext | undefined>();
         for (const taskId of relevantTaskIds) {
+          if (!isOwnedTask(subagentsById.get(taskId), parentThreadId, taskId)) continue;
           const [context, brief] = yield* Effect.all([
             loadDelegatedTaskContext(parentThreadId, taskId),
             readDelegatedTaskBrief(taskId),
@@ -4955,137 +5048,124 @@ const make = Effect.gen(function* () {
         if (!isReview) {
           return yield* runAdmission(undefined);
         }
-        let precomputedFingerprint:
-          | { readonly computed: true; readonly value: string | undefined }
-          | undefined;
-        if (!accepted) {
-          const fingerprintCtx =
-            options.resolveFingerprintContext === undefined
-              ? { cwd: undefined, baseSha: null, checklistItemId: undefined }
-              : yield* options.resolveFingerprintContext();
-          const targetChecklistItemId =
-            fingerprintCtx.checklistItemId ??
-            (input.checklistItemId?.trim() || undefined) ??
-            (input.resumeFromTaskId !== undefined
-              ? contextById.get(input.resumeFromTaskId)?.checklistItemId
-              : undefined);
-          const currentDiffFingerprint = yield* computeReviewDiffFingerprint(
-            fingerprintCtx.cwd,
-            fingerprintCtx.baseSha,
-          );
-          precomputedFingerprint = { computed: true, value: currentDiffFingerprint };
-          const store = yield* resolveTeamScopeOption(parentThreadId);
-          const teamReceipts = Option.isSome(store)
-            ? yield* store.value
-                .provide(listTeamCompletionReceipts(store.value.scope))
-                .pipe(
-                  Effect.catchCause(() =>
-                    Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
-                  ),
-                )
-            : ([] as ReadonlyArray<CompletionReceiptSummary>);
-          const attempts: Array<ReviewDelegationAttemptRecord> = [];
-          const dispatchedSequences = dispatchedReviewSequenceByThread.get(parentThreadId);
-          const dispatchedFingerprints = dispatchedReviewFingerprintByThread.get(parentThreadId);
-          for (let index = 0; index < parentSubagents.length; index += 1) {
-            const candidate = parentSubagents[index]!;
-            if (
-              candidate.origin !== "app_owned" ||
-              candidate.threadId !== parentThreadId ||
-              candidate.runId !== parentRunId
-            ) {
-              continue;
-            }
-            const candidateIdentity = historicalTaskIdentity(
-              briefById.get(candidate.id),
-              ownerRoleById.get(candidate.id),
-              candidate.prompt,
-              candidate.title,
-            );
-            if (
-              !isReviewOrAuditDelegation({
-                ownerRole: candidateIdentity.role,
-                task: candidateIdentity.prompt,
-                title: candidateIdentity.title,
-                resumeFromTaskId: candidate.resumedFromTaskId,
-                subagents: classificationSubagents,
-              })
-            ) {
-              continue;
-            }
-            if (targetChecklistItemId !== undefined) {
-              const candidateContext = contextById.get(candidate.id);
-              const candidateChecklistItemId =
-                candidateContext?.checklistItemId?.trim() ||
-                (yield* resolveChecklistItemIdFromHandoffs(candidateContext?.handoffTaskIds, {
-                  readContext: (taskId) => {
-                    if (contextById.has(taskId)) {
-                      return Effect.succeed(contextById.get(taskId));
-                    }
-                    return loadDelegatedTaskContext(parentThreadId, taskId).pipe(
-                      Effect.tap((ctx) => Effect.sync(() => contextById.set(taskId, ctx))),
-                      Effect.catchCause(() => Effect.undefined),
-                    );
-                  },
-                  resolveSubagent: (taskId) => Effect.succeed(subagentsById.get(taskId)),
-                  receipts: teamReceipts,
-                  initialVisited: [candidate.id],
-                }));
-              if (candidateChecklistItemId !== targetChecklistItemId) {
+        let admittedFingerprint: string | undefined;
+        const checkRetry: CheckReviewRetry = Effect.fn("OrchestratorMcpService.checkReviewRetry")(
+          function* (targetChecklistItemId, currentDiffFingerprint) {
+            admittedFingerprint = currentDiffFingerprint;
+            const store = yield* resolveTeamScopeOption(parentThreadId);
+            const history = Option.isSome(store)
+              ? yield* loadDelegationBudgetContexts(store.value)
+              : undefined;
+            const teamReceipts = Option.isSome(store)
+              ? yield* store.value
+                  .provide(listTeamCompletionReceipts(store.value.scope))
+                  .pipe(
+                    Effect.catchCause(() =>
+                      Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
+                    ),
+                  )
+              : ([] as ReadonlyArray<CompletionReceiptSummary>);
+            const attempts: Array<ReviewDelegationAttemptRecord> = [];
+            const dispatchedReviews = dispatchedReviewsByThread.get(parentThreadId);
+            for (let index = 0; index < parentSubagents.length; index += 1) {
+              const candidate = parentSubagents[index]!;
+              if (
+                candidate.origin !== "app_owned" ||
+                candidate.threadId !== parentThreadId ||
+                candidate.runId !== parentRunId
+              ) {
                 continue;
               }
+              const candidateIdentity = historicalTaskIdentity(
+                briefById.get(candidate.id),
+                ownerRoleById.get(candidate.id),
+                candidate.prompt,
+                candidate.title,
+              );
+              if (
+                !isReviewOrAuditDelegation({
+                  ownerRole: candidateIdentity.role,
+                  task: candidateIdentity.prompt,
+                  title: candidateIdentity.title,
+                  resumeFromTaskId: candidate.resumedFromTaskId,
+                  subagents: classificationSubagents,
+                })
+              ) {
+                continue;
+              }
+              if (targetChecklistItemId !== undefined) {
+                const candidateContext = contextById.get(candidate.id);
+                const candidateChecklistItemId =
+                  candidateContext?.checklistItemId?.trim() ||
+                  (yield* resolveChecklistItemIdFromHandoffs(candidateContext?.handoffTaskIds, {
+                    parentThreadId,
+                    readContext: (taskId) => {
+                      if (contextById.has(taskId)) {
+                        return Effect.succeed(contextById.get(taskId));
+                      }
+                      return readDelegatedTaskContextUnlocked(store, taskId).pipe(
+                        Effect.tap((ctx) => Effect.sync(() => contextById.set(taskId, ctx))),
+                        Effect.catchCause(() => Effect.undefined),
+                      );
+                    },
+                    resolveSubagent: (taskId) => Effect.succeed(subagentsById.get(taskId)),
+                    receipts: teamReceipts,
+                    initialVisited: [candidate.id],
+                  }));
+                if (candidateChecklistItemId !== targetChecklistItemId) {
+                  continue;
+                }
+              }
+              const receipt =
+                completionReceiptCacheByTaskId.get(candidate.id)?.receipt ??
+                teamReceipts.find((entry) => entry.taskId === candidate.id);
+              const resolved = yield* resolveProjectedSubagentRetryOutcome(
+                candidate,
+                readChildReviewBestEffort,
+                receipt,
+              );
+              const observation =
+                dispatchedReviews?.runId === parentRunId
+                  ? dispatchedReviews.observations.get(candidate.id)
+                  : undefined;
+              const diffFingerprint =
+                observation?.fingerprint ?? history?.get(candidate.id)?.reviewDiffFingerprint;
+              attempts.push({
+                outcome: resolved.outcome,
+                timestampMs: resolved.timestampMs,
+                ...(observation === undefined ? {} : { sequence: observation.sequence }),
+                projectionIndex: index,
+                taskId: candidate.id,
+                title: candidate.title,
+                diffFingerprint: reviewContentFingerprint(diffFingerprint),
+                ...(resolved.failureDetail === undefined
+                  ? {}
+                  : { failureDetail: resolved.failureDetail }),
+              });
             }
-            const receipt =
-              completionReceiptCacheByTaskId.get(candidate.id)?.receipt ??
-              teamReceipts.find((entry) => entry.taskId === candidate.id);
-            const resolved = yield* resolveProjectedSubagentRetryOutcome(
-              candidate,
-              readChildReviewBestEffort,
-              receipt,
-            );
-            const seq =
-              dispatchedSequences?.runId === parentRunId
-                ? dispatchedSequences.sequences.get(candidate.id)
-                : undefined;
-            const diffFingerprint =
-              (dispatchedFingerprints?.runId === parentRunId
-                ? dispatchedFingerprints.fingerprints.get(candidate.id)
-                : undefined) ?? contextById.get(candidate.id)?.reviewDiffFingerprint;
-            attempts.push({
-              outcome: resolved.outcome,
-              timestampMs: resolved.timestampMs,
-              ...(seq === undefined ? {} : { sequence: seq }),
-              projectionIndex: index,
-              taskId: candidate.id,
-              title: candidate.title,
-              ...(diffFingerprint === undefined ? {} : { diffFingerprint }),
-              ...(resolved.failureDetail === undefined
-                ? {}
-                : { failureDetail: resolved.failureDetail }),
+            const streak = evaluateReviewDelegationRetryStreak(attempts, {
+              currentDiffFingerprint: reviewContentFingerprint(currentDiffFingerprint),
+              checklistItemId: targetChecklistItemId,
+              stalledLimit: MAX_STALLED_REVIEW_ATTEMPTS,
+              enforcePassCap: false,
             });
-          }
-          const streak = evaluateReviewDelegationRetryStreak(attempts, {
-            currentDiffFingerprint,
-            checklistItemId: targetChecklistItemId,
-            stalledLimit: MAX_STALLED_REVIEW_ATTEMPTS,
-            enforcePassCap: false,
-          });
-          if (streak.trippedReason !== null) {
-            return yield* failure(
-              "invalid_request",
-              formatReviewDelegationRetryCapMessage(streak, {
-                stalledLimit: MAX_STALLED_REVIEW_ATTEMPTS,
-              }),
-            );
-          }
-        }
-        const admitted = yield* runAdmission(precomputedFingerprint);
+            if (streak.trippedReason !== null) {
+              return yield* failure(
+                "invalid_request",
+                formatReviewDelegationRetryCapMessage(streak, {
+                  stalledLimit: MAX_STALLED_REVIEW_ATTEMPTS,
+                }),
+              );
+            }
+          },
+        );
+        const admitted = yield* runAdmission(accepted ? undefined : checkRetry);
         if (!accepted) {
           recordDispatchedReviewTask(
             parentThreadId,
             parentRunId,
             options.extractTaskId(admitted),
-            precomputedFingerprint?.value,
+            admittedFingerprint,
           );
         }
         return admitted;
@@ -6222,10 +6302,191 @@ const make = Effect.gen(function* () {
     return capTaskStatusForInline(result, inlineCapBytes);
   });
 
+  type ReviewReceipt = Effect.Success<ReturnType<typeof listTeamCompletionReceiptRecords>>[number];
+  type ReviewItem = {
+    readonly id: string;
+    readonly root?: string | undefined;
+    readonly baseSha?: string | null | undefined;
+    readonly files?: readonly string[] | undefined;
+  };
+
+  const authorizedHandoffRoot = Effect.fn("OrchestratorMcpService.authorizedHandoffRoot")(
+    function* (
+      scope: McpInvocationScope,
+      task: OrchestrationV2Subagent | undefined,
+      context: TeamDelegatedTaskContext | undefined,
+      root: string | undefined,
+      item: ReviewItem | undefined,
+    ) {
+      if (
+        !root ||
+        !isAbsolutePath(root) ||
+        root.split(/[\\/]/u).includes("..") ||
+        !scope.thread ||
+        !task ||
+        task.status !== "completed" ||
+        task.threadId !== scope.thread.threadId ||
+        task.origin !== "app_owned" ||
+        task.remoteChild ||
+        (item?.root && !sameGitReceiptDirectory(root, item.root))
+      )
+        return false;
+      const parent = yield* threadManagement.getThreadShell(task.threadId);
+      if (
+        !parent ||
+        parent.deletedAt != null ||
+        !isLiveCallerShell(parent, scope.thread.providerInstanceId)
+      )
+        return false;
+      if (task.childThreadId) {
+        const child = yield* threadManagement.getThreadShell(task.childThreadId);
+        if (
+          !child ||
+          child.deletedAt != null ||
+          child.lineage?.parentThreadId !== parent.id ||
+          child.lineage.relationshipToParent !== "subagent"
+        )
+          return false;
+        if (
+          context?.registrationState === "bound" &&
+          context.taskId === task.id &&
+          context.childThreadId === child.id &&
+          classifyChecklistReview({
+            ownerRole: context.ownerRole,
+            task: task.prompt,
+            title: task.title,
+          }).isImplementation &&
+          context.receiptGitBaseline?.state === "captured" &&
+          child.worktreePath &&
+          sameGitReceiptDirectory(context.receiptGitBaseline.root, root) &&
+          sameGitReceiptDirectory(child.worktreePath, root)
+        )
+          return true;
+      }
+      const selected = yield* resolveDelegatedTaskTargetRoot(parent, root);
+      return !!selected && sameGitReceiptDirectory(selected, root);
+    },
+    Effect.catchCause(() => Effect.succeed(false)),
+  );
+
+  const executeRetryGit = (input: GitVcsDriver.ExecuteGitInput) =>
+    executeReviewGit({ ...input, operation: "OrchestratorMcpService.reviewDiffFingerprint" });
+
+  const checkoutRetryFingerprint = Effect.fn("OrchestratorMcpService.checkoutRetryFingerprint")(
+    function* (
+      checkout: Effect.Success<ReturnType<typeof resolveDelegatedTaskGitWorktree>>,
+      directory?: Effect.Success<ReturnType<typeof readGitReceiptDirectoryIdentity>>,
+    ) {
+      if (!(yield* matchesGitReceiptRootDirectory(checkout.root, checkout))) return undefined;
+      const parts = yield* reviewWorkspaceSnapshotParts(
+        executeRetryGit,
+        { kind: "inherited", ...checkout },
+        directory,
+      );
+      if (!parts) return undefined;
+      return (
+        "review-workspace:" +
+        (yield* digest.digestHex(
+          Digest.sha256,
+          new TextEncoder().encode(yield* encodeReviewCheckout(parts)),
+        ))
+      );
+    },
+    Effect.catchCause(() => Effect.undefined),
+  );
+
+  const workspaceRetryFingerprint = Effect.fn("OrchestratorMcpService.workspaceRetryFingerprint")(
+    function* (scope: McpThreadInvocationScope, task: string, dispatchRoot?: string) {
+      const parent = yield* threadManagement.getThreadShell(scope.thread.threadId);
+      if (
+        !parent ||
+        parent.deletedAt != null ||
+        !isLiveCallerShell(parent, scope.thread.providerInstanceId)
+      )
+        return undefined;
+      const selected = yield* resolveDelegatedTaskTargetRoot(parent, task);
+      if (!selected || (dispatchRoot && !sameGitReceiptDirectory(selected, dispatchRoot)))
+        return undefined;
+      const directory = yield* readGitReceiptDirectoryIdentity(selected);
+      if (!sameGitReceiptDirectory(directory.root, selected)) return undefined;
+      const checkout = yield* resolveDelegatedTaskGitWorktree(executeRetryGit, selected);
+      return yield* checkoutRetryFingerprint(checkout, directory);
+    },
+    Effect.catchCause(() => Effect.undefined),
+  );
+
+  const receiptFingerprint = Effect.fn("OrchestratorMcpService.receiptFingerprint")(
+    function* (
+      scope: McpInvocationScope,
+      item: ReviewItem,
+      record: ReviewReceipt,
+      task: OrchestrationV2Subagent | undefined,
+      context: TeamDelegatedTaskContext | undefined,
+    ) {
+      const { receipt, patchFile, patchSha256, terminalKey } = record;
+      const baseline = context?.receiptGitBaseline;
+      if (
+        !task?.childThreadId ||
+        task.id !== receipt.taskId ||
+        context?.registrationState !== "bound" ||
+        context.taskId !== task.id ||
+        context.childThreadId !== task.childThreadId ||
+        receipt.childThreadId !== task.childThreadId ||
+        context.checklistItemId !== item.id ||
+        receipt.checklistItemId !== item.id ||
+        !terminalKey ||
+        terminalKey !== context.receiptFinalizedKey ||
+        !patchFile ||
+        !patchSha256 ||
+        !record.exactFiles?.length ||
+        !record.exactFiles.some((file) => !isDelegatedReceiptExempt(file)) ||
+        findOutOfScopeReceiptFiles(
+          record.exactFiles.filter((file) => !isDelegatedReceiptExempt(file)),
+          item.files ?? [],
+          receipt.root,
+        ).length ||
+        !classifyChecklistReview({
+          ownerRole: context.ownerRole,
+          task: task.prompt,
+          title: task.title,
+        }).isImplementation ||
+        baseline?.state !== "captured" ||
+        !baseline.directoryIdentity ||
+        baseline.entries.length ||
+        baseline.ignoredTruncated ||
+        baseline.head !== receipt.baseSha ||
+        (item.baseSha && item.baseSha !== baseline.head) ||
+        !sameGitReceiptDirectory(receipt.root, baseline.root) ||
+        !(yield* authorizedHandoffRoot(scope, task, context, baseline.root, item))
+      )
+        return undefined;
+      const checkout = yield* reviewCheckoutIdentity({
+        environmentId: scope.environmentId,
+        itemId: item.id,
+        itemRoot: item.root,
+        itemBase: item.baseSha,
+        handoffContext: context,
+      });
+      if (
+        !checkout ||
+        (yield* resolveReviewCommit(baseline.root, item.baseSha ?? "HEAD")) !== baseline.head
+      )
+        return undefined;
+      const binding = yield* digest.digestHex(
+        Digest.sha256,
+        new TextEncoder().encode(yield* encodeReviewCheckout([task.id, receipt.id, terminalKey])),
+      );
+      return `review-v5:${checkout}:${baseline.head}:${patchSha256}:${binding}`;
+    },
+    Effect.catchCause(() => Effect.undefined),
+  );
+
   const loadHandoffContext = Effect.fn("OrchestratorMcpService.loadHandoffContext")(function* (
     scope: McpThreadInvocationScope,
     handoffTaskIds: ReadonlyArray<NodeId> | undefined,
-    options?: {
+    options: {
+      readonly checklistItemId?: string | undefined;
+      readonly dispatchTask: string;
       readonly independentReviewer?: boolean | undefined;
       readonly parentThread?:
         | Pick<OrchestrationV2ThreadShell, "worktreePath" | "projectId">
@@ -6268,10 +6529,21 @@ const make = Effect.gen(function* () {
               .pipe(Effect.catchCause(() => Effect.succeedNone)),
           )?.workspaceRoot)
         : undefined;
+    const reviewedFingerprints = new Set<string>();
+    let evidence:
+      | {
+          taskId: NodeId;
+          item: ReviewItem;
+          fingerprint: string;
+          diffCall: string;
+          dispatchRoot: string;
+          dispatchBase: string;
+        }
+      | undefined;
     const summaries: Array<{
       readonly id: NodeId;
       readonly summary: string;
-      readonly ecDiffCall?: string;
+      readonly ecDiffCall?: string | undefined;
     }> = [];
     for (const id of ids) {
       const task = tasks.find(
@@ -6280,23 +6552,6 @@ const make = Effect.gen(function* () {
           candidate.threadId === scope.thread.threadId &&
           candidate.origin === "app_owned",
       );
-      const summary =
-        task?.status === "completed"
-          ? (task.result ??
-            (yield* readTask(scope, id).pipe(
-              Effect.map((result) => result.summary),
-              Effect.catchIf(
-                (error) => error.code === "task_not_found" || error.code === "thread_not_found",
-                () => Effect.succeed(null),
-              ),
-            )))
-          : undefined;
-      if (!hasDelegatedFinalSummary(summary)) {
-        return yield* failure(
-          "invalid_request",
-          `Handoff task ${id} must be a completed sibling with a final summary.`,
-        );
-      }
       const taskContext = Option.isSome(store)
         ? independentReviewer
           ? yield* store.value.provide(readTeamDelegatedTaskBudgetHistory(store.value.scope)).pipe(
@@ -6312,27 +6567,38 @@ const make = Effect.gen(function* () {
               .provide(readTeamDelegatedTaskContext(store.value.scope, id))
               .pipe(Effect.catchCause(() => Effect.undefined))
         : undefined;
-      let receiptRecord = receiptRecords.find(({ receipt }) => receipt.taskId === id);
+      const receiptRecord = receiptRecords.find(({ receipt }) => receipt.taskId === id);
+      const linkedId = taskContext?.checklistItemId ?? receiptRecord?.receipt.checklistItemId;
+      const linkedItem = checklistItems.find((item) => item.id === linkedId);
+      const requestedItem = checklistItems.find((item) => item.id === options.checklistItemId);
+      const itemMatches =
+        (!options.checklistItemId ||
+          (!!requestedItem && (!linkedId || linkedId === requestedItem.id))) &&
+        (!linkedId || !!linkedItem);
       const managedReceipt =
         taskContext?.receiptGitBaseline !== undefined ||
         (receiptRecord !== undefined && hasSavedReceiptPatch(receiptRecord));
-      if (
-        receiptRecord === undefined &&
-        independentReviewer &&
-        managedReceipt &&
-        Option.isSome(store)
-      ) {
-        const result = yield* readTask(scope, id);
-        if (result.receiptError !== undefined) {
-          return yield* failure("orchestration_error", result.receiptError);
-        }
-        receiptRecord = yield* store.value
-          .provide(listTeamCompletionReceiptRecords(store.value.scope, { strict: true }))
-          .pipe(
-            Effect.map((records) => records.find(({ receipt }) => receipt.taskId === id)),
-            Effect.mapError(receiptReadFailure),
-          );
+      const summary =
+        task?.status === "completed"
+          ? (task.result ??
+            (task.childThreadId
+              ? yield* deriveCompletedChildAssistantSummary(task, task.childThreadId)
+              : !independentReviewer
+                ? (yield* readTask(scope, id)).summary
+                : null))
+          : undefined;
+      if (!hasDelegatedFinalSummary(summary)) {
+        return yield* failure(
+          "invalid_request",
+          `Handoff task ${id} must be a completed sibling with a final summary.`,
+        );
       }
+      if (
+        independentReviewer &&
+        !receiptRecord &&
+        (taskContext?.receiptFinalizedKey || taskContext?.receiptSealed)
+      )
+        return yield* receiptReadFailure();
       const receipt = receiptRecord?.receipt;
 
       if (independentReviewer) {
@@ -6405,45 +6671,46 @@ const make = Effect.gen(function* () {
         }
         diffRoot ??= fallbackProjectRoot;
 
-        const rawDiff = managedReceipt
-          ? !filteredReceipt.suppressed &&
-            receiptRecord !== undefined &&
-            hasSavedReceiptPatch(receiptRecord) &&
-            Option.isSome(store)
+        const savedPatch =
+          !filteredReceipt.suppressed &&
+          receiptRecord !== undefined &&
+          hasSavedReceiptPatch(receiptRecord) &&
+          Option.isSome(store)
             ? yield* store.value
                 .provide(
                   readTeamCompletionReceiptPatch(scope.thread.threadId, receiptRecord.receipt.id),
                 )
-                .pipe(
-                  Effect.map((saved) => saved?.patch.replace(/\n$/, "") ?? null),
-                  Effect.mapError(receiptReadFailure),
-                )
-            : null
-          : diffRoot !== undefined && fullBaseSha !== null
-            ? yield* gitDriver
-                .execute({
-                  operation: "OrchestratorMcpService.reviewerHandoffDiff",
-                  cwd: diffRoot,
-                  args: [
-                    "-c",
-                    "core.quotePath=false",
-                    "--no-optional-locks",
-                    "diff",
-                    "--no-color",
-                    "--no-renames",
-                    fullBaseSha,
-                    "--",
-                    ":(top,exclude).agents",
-                  ],
-                  allowNonZeroExit: true,
-                })
-                .pipe(
-                  Effect.map((result) =>
-                    Number(result.exitCode) === 0 ? result.stdout.trimEnd() : null,
-                  ),
-                  Effect.catchCause(() => Effect.succeed(null)),
-                )
-            : null;
+                .pipe(Effect.mapError(receiptReadFailure))
+            : undefined;
+        const rawDiff = savedPatch?.patch.replace(/\n$/, "");
+        const patchDigest = savedPatch?.verifiedPatchSha256;
+        const baseline = taskContext?.receiptGitBaseline;
+        if (rawDiff && savedPatch && !isReadOnlyDelegatedRole(receiptRole, task?.prompt)) {
+          reviewedFingerprints.add(
+            "review-patch:" +
+              (patchDigest ??
+                (yield* digest.digestHex(
+                  Digest.sha256,
+                  new TextEncoder().encode(savedPatch.patch),
+                ))),
+          );
+        } else if (
+          !rawDiff &&
+          itemMatches &&
+          task &&
+          taskContext &&
+          classifyChecklistReview({ ownerRole: receiptRole, task: task.prompt, title: task.title })
+            .isImplementation &&
+          baseline?.state === "captured" &&
+          baseline.directoryIdentity &&
+          (yield* authorizedHandoffRoot(scope, task, taskContext, baseline.root, checklistItem))
+        ) {
+          const observed = yield* checkoutRetryFingerprint({
+            ...baseline,
+            directoryIdentity: baseline.directoryIdentity,
+          });
+          if (observed) reviewedFingerprints.add(observed);
+        }
 
         const changedFiles = (
           managedReceipt
@@ -6456,9 +6723,8 @@ const make = Effect.gen(function* () {
                 filteredReceipt.suppressed ? undefined : receiptRecord?.exactFiles,
               )
             : [
-                ...new Set([
-                  ...extractDiffFilePaths(rawDiff ?? ""),
-                  ...receiptDiffFiles.map((file) =>
+                ...new Set(
+                  receiptDiffFiles.map((file) =>
                     file
                       .trim()
                       .replace(/^"+|"+$/g, "")
@@ -6466,7 +6732,7 @@ const make = Effect.gen(function* () {
                       .replace(/^(?:\.\/)+/, "")
                       .replace(/\/+$/, ""),
                   ),
-                ]),
+                ),
               ]
         )
           .filter((file) => file.length > 0 && !isDelegatedReceiptExempt(file))
@@ -6493,17 +6759,61 @@ const make = Effect.gen(function* () {
           2_048,
           Math.min(REVIEWER_HANDOFF_DIFF_MAX_BYTES, Math.floor(12_288 / Math.max(1, ids.length))),
         );
-        const ecDiffCall = formatReviewerDiffCommand(
-          managedReceipt ? receipt?.id : undefined,
-          fullBaseSha,
-          diffRoot !== undefined &&
-            (fallbackProjectRoot === undefined ||
-              !sameGitReceiptDirectory(diffRoot, fallbackProjectRoot))
-            ? diffRoot
-            : undefined,
-        );
+        const ecDiffCall =
+          rawDiff && receipt
+            ? `ec_diff with receiptId: ${yield* encodeReviewReceiptId(receipt.id).pipe(Effect.mapError(receiptReadFailure))}`
+            : undefined;
+        if (
+          itemMatches &&
+          ecDiffCall &&
+          ids.length === 1 &&
+          checklistItem &&
+          receiptRecord &&
+          rawDiff &&
+          changedFiles.length &&
+          !outOfScopeFiles.length &&
+          patchDigest &&
+          patchDigest === receiptRecord.patchSha256 &&
+          patchDigest ===
+            (yield* digest.digestHex(Digest.sha256, new TextEncoder().encode(savedPatch.patch))) &&
+          rawDiff.split("\n").some((line) => {
+            const file = delegatedReceiptPatchFile(line);
+            return file !== undefined && !isDelegatedReceiptExempt(file);
+          })
+        ) {
+          const fingerprint = yield* receiptFingerprint(
+            scope,
+            checklistItem,
+            receiptRecord,
+            task,
+            taskContext,
+          );
+          const lead =
+            fingerprint &&
+            (yield* threadManagement
+              .getThreadShell(scope.thread.threadId)
+              .pipe(Effect.catchCause(() => Effect.succeed(null))));
+          const dispatchRoot =
+            lead && !lead.deletedAt && isLiveCallerShell(lead, scope.thread.providerInstanceId)
+              ? yield* resolveDelegatedTaskTargetRoot(lead, options.dispatchTask)
+              : undefined;
+          const dispatchBase = dispatchRoot
+            ? yield* resolveReviewCommit(dispatchRoot, "HEAD").pipe(
+                Effect.catchCause(() => Effect.undefined),
+              )
+            : undefined;
+          if (fingerprint && dispatchRoot && dispatchBase)
+            evidence = {
+              taskId: id,
+              item: checklistItem,
+              fingerprint,
+              diffCall: ecDiffCall,
+              dispatchRoot,
+              dispatchBase,
+            };
+        }
         const diffSectionLines =
-          rawDiff !== null && rawDiff.length > 0
+          rawDiff && ecDiffCall
             ? [
                 `#### Raw git diff (vs ${fullBaseSha})`,
                 "```diff",
@@ -6513,7 +6823,7 @@ const make = Effect.gen(function* () {
               ]
             : [
                 `#### Raw git diff${fullBaseSha !== null ? ` (vs ${fullBaseSha})` : ""}`,
-                `- no tracked diff captured; inspect workspace changes via ${ecDiffCall}.`,
+                "- No saved patch is available for this handoff.",
               ];
 
         const checkLines =
@@ -6557,7 +6867,7 @@ const make = Effect.gen(function* () {
             : []),
           ...checkLines,
           ...evidenceLines,
-          `- verify independently via ${ecDiffCall} and ec_verify.`,
+          ...(ecDiffCall ? [`- verify independently via ${ecDiffCall} and ec_verify.`] : []),
         ];
 
         const reviewerSections = [
@@ -6656,7 +6966,13 @@ const make = Effect.gen(function* () {
       remaining -= Buffer.byteLength(bounded, "utf8");
       return headings[index] + bounded;
     });
-    return sections.join("\n\n");
+    return {
+      text: sections.join("\n\n"),
+      evidence,
+      retryFingerprint: reviewedFingerprints.size
+        ? [...reviewedFingerprints].sort().join(":")
+        : undefined,
+    };
   });
 
   const sealManagedCheckoutOwners = Effect.fn("OrchestratorMcpService.sealManagedCheckoutOwners")(
@@ -6801,6 +7117,7 @@ const make = Effect.gen(function* () {
     parent: Pick<OrchestrationV2ThreadShell, "id" | "projectId">,
     taskId: NodeId,
     store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
+    execute: typeof gitDriver.execute,
   ) {
     const { subagents } = yield* loadThreadRecords(parent.id, ["subagents"]);
     const task = subagents.find(
@@ -6861,12 +7178,11 @@ const make = Effect.gen(function* () {
       return yield* unavailableWorktree;
     }
     const project = yield* requireProject(parent.projectId);
-    const identity = yield* resolveDelegatedTaskGitWorktree(
-      gitDriver.execute,
-      childThread.worktreePath,
-    ).pipe(Effect.mapError(() => unavailableWorktree));
+    const identity = yield* resolveDelegatedTaskGitWorktree(execute, childThread.worktreePath).pipe(
+      Effect.mapError(() => unavailableWorktree),
+    );
     const projectIdentity = yield* resolveDelegatedTaskGitWorktree(
-      gitDriver.execute,
+      execute,
       project.workspaceRoot,
     ).pipe(Effect.mapError(() => unavailableWorktree));
     const matchesRoot = (candidate: string) => matchesGitReceiptRootDirectory(candidate, identity);
@@ -7688,6 +8004,130 @@ const make = Effect.gen(function* () {
   }
 
   return OrchestratorMcpService.of({
+    decideChecklistCapExtension: Effect.fn("OrchestratorMcpService.decideChecklistCapExtension")(
+      function* (input) {
+        const team = yield* resolveTeamScopeResult(input.threadId, {
+          knownTeamThreadId: input.threadId,
+        }).pipe(Effect.mapError(delegationBudgetReadFailure));
+        if (Option.isNone(team)) {
+          return yield* failure("orchestration_error", "Unable to read the checklist cap request.");
+        }
+        return yield* team.value
+          .provide(
+            decideChecklistCapExtension(input, (item) =>
+              checklistBudgetUsage(input.threadId, team.value, item.id, "fix").pipe(
+                Effect.map((usage) => checklistCapSlotUsage(item, usage)),
+              ),
+            ),
+          )
+          .pipe(
+            Effect.mapError((error) =>
+              isOrchestratorMcpFailure(error) ? error : delegationBudgetReadFailure(error),
+            ),
+          );
+      },
+    ),
+    requestChecklistCapExtension: Effect.fn("OrchestratorMcpService.requestChecklistCapExtension")(
+      function* (scope, input) {
+        const threadId = scope.thread?.threadId;
+        if (!threadId || scope.thread?.subagent || !scope.capabilities.has("orchestration"))
+          return yield* failure(
+            "capability_denied",
+            "Only the active lead may extend a checklist cap.",
+          );
+        const store = yield* resolveDelegationTeamScope(threadId, true);
+        if (Option.isNone(store) || store.value.scope.teamThreadId !== threadId)
+          return yield* failure(
+            "capability_denied",
+            "Only the active lead may extend a checklist cap.",
+          );
+        const team = store.value;
+        return yield* withTeamDelegatedTaskRegistration(
+          team.scope,
+          Effect.gen(function* () {
+            const shell = yield* threadManagement
+              .getThreadShell(threadId)
+              .pipe(Effect.mapError(threadManagementFailure));
+            if (
+              !isLiveCallerShell(shell, scope.thread?.providerInstanceId) ||
+              !shell?.activeRunId ||
+              isDelegatedAppThread(shell)
+            )
+              return yield* failure(
+                "parent_not_active",
+                "The calling lead no longer owns an active run.",
+              );
+            const budget = yield* Effect.cached(
+              checklistBudgetUsage(
+                threadId,
+                team,
+                input.checklistItemId?.trim() ?? "",
+                "extension",
+              ),
+            );
+            return yield* team.provide(
+              requestChecklistCapExtension(
+                team.scope,
+                input,
+                (item) =>
+                  Effect.gen(function* () {
+                    const { attempts, reviewCount, fixes, contexts, tasks } = yield* budget;
+                    const exhausted =
+                      ((input.reviewIncrement ?? 8) > 0 && reviewCount >= MAX_ITEM_REVIEW_PASSES) ||
+                      ((input.fixIncrement ?? 6) > 0 &&
+                        fixes.count >= MAX_ITEM_IMPLEMENTATION_FIXES &&
+                        fixes.fixForReviewTaskId !== undefined);
+                    const rounds = exhausted ? advancingReview(attempts) : undefined;
+                    if (!rounds) return false;
+                    const currentShell = yield* threadManagement.getThreadShell(threadId);
+                    if (
+                      !isLiveCallerShell(currentShell, scope.thread?.providerInstanceId) ||
+                      currentShell?.activeRunId !== shell.activeRunId
+                    )
+                      return false;
+                    const records = yield* team.provide(
+                      listTeamCompletionReceiptRecords(team.scope, { strict: true }),
+                    );
+                    for (const round of rounds) {
+                      const review = round.taskId && contexts.get(round.taskId);
+                      if (
+                        !review ||
+                        review.registrationState !== "bound" ||
+                        !review.childThreadId ||
+                        tasks.get(review.taskId)?.childThreadId !== review.childThreadId ||
+                        review.handoffTaskIds?.length !== 1
+                      )
+                        return false;
+                      const id = review.handoffTaskIds[0]!;
+                      const implementation = contexts.get(id);
+                      if (
+                        round === rounds[1] &&
+                        implementation?.fixForReviewTaskId !== rounds[0].taskId
+                      )
+                        return false;
+                      const record = records.find((entry) => entry.receipt.taskId === id);
+                      if (
+                        !record ||
+                        (yield* receiptFingerprint(
+                          scope,
+                          item,
+                          record,
+                          tasks.get(id),
+                          implementation,
+                        )) !== round.diffFingerprint
+                      )
+                        return false;
+                      yield* team.provide(verifyTeamCompletionReceiptPatch(team.scope, record));
+                    }
+                    return true;
+                  }).pipe(Effect.catchCause(() => Effect.succeed(false))),
+                (item) => Effect.map(budget, (usage) => checklistCapSlotUsage(item, usage)),
+              ),
+            );
+          }),
+        );
+      },
+    ),
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -8533,6 +8973,18 @@ const make = Effect.gen(function* () {
             `Checklist item ${options.checklistItemId} has its circuit breaker tripped. Escalate to Planner to revise text, acceptanceCriteria, verifyCmd, or files before retrying Coder.${summaryBlock}`,
           );
         }
+        const unfinished =
+          !options.isReviewAttachment &&
+          item.dependsOn?.find(
+            (id) =>
+              checklist.items.find((candidate) => candidate.id === id)?.status !== "completed",
+          );
+        if (unfinished) {
+          return yield* failure(
+            "invalid_request",
+            `Checklist item ${item.id} depends on ${unfinished}. Complete that item before dispatching this task.`,
+          );
+        }
         if (options.allowFailedReassign === true && item.status === "failed") {
           return;
         }
@@ -8656,7 +9108,7 @@ const make = Effect.gen(function* () {
               : null;
           if (registration.checklistItemId !== undefined) {
             if (!isFullHexSha(effectiveBaseSha) && normalizedRoot !== undefined) {
-              const resolvedHead = yield* gitDriver
+              const resolvedHead = yield* (isReviewAttach ? reviewGit : gitDriver)
                 .resolveCommit({ cwd: normalizedRoot, revision: "HEAD" })
                 .pipe(
                   Effect.map((resolved) => {
@@ -9322,12 +9774,15 @@ const make = Effect.gen(function* () {
           roleHeaderTask,
           roleHeaderTitle,
         );
-        const handoffContext = isRetryOfAcceptedRemote
+        const remoteHandoff = isRetryOfAcceptedRemote
           ? undefined
           : yield* loadHandoffContext(scope, input.handoffTaskIds, {
+              checklistItemId: requestedChecklistItemId,
+              dispatchTask: input.task,
               independentReviewer: remoteIndependentReviewer,
               parentThread: parent.thread,
             });
+        const handoffContext = remoteHandoff?.text;
         const remoteTokenBudget =
           input.tokenBudget !== undefined
             ? yield* validateAndNormalizeTokenBudget(input.tokenBudget)
@@ -9360,12 +9815,7 @@ const make = Effect.gen(function* () {
             handoffTaskIds: requestedHandoffTaskIds,
             classification: remoteBudgetClassification,
           });
-        const remoteAdmission = (
-          precomputedRemoteFingerprint:
-            | { readonly computed: true; readonly value: string | undefined }
-            | undefined,
-        ) => {
-          const remoteReviewDiffFingerprint = precomputedRemoteFingerprint?.value;
+        const remoteAdmission = (checkRetry: CheckReviewRetry | undefined) => {
           const dispatch = Effect.gen(function* () {
             const acceptedRemote = isRetryOfAcceptedRemote
               ? true
@@ -9373,8 +9823,15 @@ const make = Effect.gen(function* () {
                 ? yield* requireCommitState(remoteCommandId, plannedRemoteTaskId)
                 : false;
             let fixForReviewTaskId: TeamDelegatedTaskContext["fixForReviewTaskId"];
+            let reviewDiffFingerprint: string | undefined;
             if (!acceptedRemote) {
               const budgetItemId = yield* resolveRemoteBudgetItemId();
+              if (checkRetry) {
+                reviewDiffFingerprint =
+                  remoteHandoff?.retryFingerprint ??
+                  (yield* workspaceRetryFingerprint(scope, input.task));
+                yield* checkRetry(budgetItemId, reviewDiffFingerprint);
+              }
               fixForReviewTaskId = yield* enforceChecklistDelegationBudget(
                 scope.thread.threadId,
                 store,
@@ -9416,10 +9873,8 @@ const make = Effect.gen(function* () {
               checklistItemId: requestedChecklistItemId,
               ownerRole: requestedOwnerRole,
               isReviewAttachment: remoteIsReviewAttachment,
+              reviewDiffFingerprint,
               fixForReviewTaskId,
-              ...(remoteReviewDiffFingerprint === undefined
-                ? {}
-                : { reviewDiffFingerprint: remoteReviewDiffFingerprint }),
               recordToScratchpad: input.recordToScratchpad,
               handoffTaskIds: requestedHandoffTaskIds,
               baseSha: null,
@@ -9464,10 +9919,8 @@ const make = Effect.gen(function* () {
               checklistItemId: requestedChecklistItemId,
               ownerRole: requestedOwnerRole,
               isReviewAttachment: remoteIsReviewAttachment,
+              reviewDiffFingerprint,
               fixForReviewTaskId,
-              ...(remoteReviewDiffFingerprint === undefined
-                ? {}
-                : { reviewDiffFingerprint: remoteReviewDiffFingerprint }),
               recordToScratchpad: input.recordToScratchpad,
               handoffTaskIds:
                 acceptedRemote && !remoteNeedsTeamLifecycle && Option.isSome(store)
@@ -9507,12 +9960,6 @@ const make = Effect.gen(function* () {
                       ? Effect.succeed(false)
                       : requireCommitState(remoteCommandId, plannedRemoteTaskId),
                   extractTaskId: (id) => id,
-                  resolveFingerprintContext: () =>
-                    Effect.map(resolveRemoteBudgetItemId(), (checklistItemId) => ({
-                      cwd: undefined,
-                      baseSha: null,
-                      checklistItemId,
-                    })),
                 },
                 remoteAdmission,
               )
@@ -9522,11 +9969,7 @@ const make = Effect.gen(function* () {
           : readTask(scope, taskId, true);
       }
       const admitLocalDelegation = Effect.fn("OrchestratorMcpService.admitLocalDelegation")(
-        function* (
-          precomputedReviewDiffFingerprint:
-            | { readonly computed: true; readonly value: string | undefined }
-            | undefined,
-        ) {
+        function* (checkRetry: CheckReviewRetry | undefined) {
           const validatedTokenBudgetOverride = yield* validateAndNormalizeTokenBudget(
             input.tokenBudget,
           );
@@ -9705,12 +10148,15 @@ const make = Effect.gen(function* () {
             roleHeaderTask,
             roleHeaderTitle,
           );
-          const handoffContext = isRetryOfAcceptedDelegation
+          const handoff = isRetryOfAcceptedDelegation
             ? undefined
             : yield* loadHandoffContext(scope, delegateInput.handoffTaskIds, {
                 independentReviewer,
+                checklistItemId: requestedChecklistItemId,
+                dispatchTask: delegateInput.task,
                 parentThread: parent.thread,
               });
+          const handoffContext = handoff?.text;
           const dispatchDelegatedTask = Effect.gen(function* () {
             const plannedTaskId = plannedRequestTaskId;
             const plannedChildThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
@@ -9763,6 +10209,7 @@ const make = Effect.gen(function* () {
               ) ||
               isReviewRoundRole(effectiveOwnerRole) ||
               effectiveOwnerRole?.trim().toLowerCase() === "audit";
+            const dispatchGit = isReviewAttachment ? reviewGit : gitDriver;
             const mergedHandoffIds = [
               ...new Set([
                 ...(existingContext?.handoffTaskIds ?? []),
@@ -9819,6 +10266,7 @@ const make = Effect.gen(function* () {
             }
             const priorClaimToken = resumeSource?.priorContext?.claimToken;
             const priorChildThreadId = resumeSource?.sourceChildThreadId ?? null;
+            let reviewItemId: string | undefined;
             let fixForReviewTaskId: TeamDelegatedTaskContext["fixForReviewTaskId"];
             let effectiveUsageSaver: UsageSaverSettings | undefined;
             let validatedContextWindowTokens: number | null | undefined;
@@ -9851,6 +10299,7 @@ const make = Effect.gen(function* () {
               const peerAppOwnedSubagents = parentSubagents.filter(
                 (candidate) =>
                   candidate.origin === "app_owned" &&
+                  candidate.threadId === scope.thread.threadId &&
                   candidate.id !== plannedTaskId &&
                   candidate.id !== resumeSource?.sourceTask.id,
               );
@@ -9872,6 +10321,7 @@ const make = Effect.gen(function* () {
                   subagents: parentSubagents,
                 },
               );
+              reviewItemId = budgetItemId;
               fixForReviewTaskId = yield* enforceChecklistDelegationBudget(
                 scope.thread.threadId,
                 store,
@@ -10188,6 +10638,7 @@ const make = Effect.gen(function* () {
                 parent.thread,
                 reuseWorktreeFromTaskId,
                 store,
+                dispatchGit.execute,
               );
               receiptWorktree = source.receiptWorktree;
               capturedRoot = receiptWorktree.root;
@@ -10196,7 +10647,7 @@ const make = Effect.gen(function* () {
                 worktreePath: receiptWorktree.root,
                 ...(source.branch == null ? {} : { branch: source.branch }),
               };
-              const base = yield* gitDriver
+              const base = yield* dispatchGit
                 .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
                 .pipe(
                   Effect.mapError(() =>
@@ -10233,9 +10684,9 @@ const make = Effect.gen(function* () {
                   }
                   const identity = yield* (
                     receiptWorktree === undefined
-                      ? resolveDelegatedTaskGitWorktree(gitDriver.execute, capturedRoot)
+                      ? resolveDelegatedTaskGitWorktree(dispatchGit.execute, capturedRoot)
                       : verifyDelegatedTaskExistingWorktree(
-                          gitDriver.execute,
+                          dispatchGit.execute,
                           capturedRoot,
                           receiptWorktree,
                         )
@@ -10263,7 +10714,7 @@ const make = Effect.gen(function* () {
                 const project = yield* requireProject(parent.thread.projectId);
                 const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
                 capturedRoot = worktreeBaseCwd;
-                const base = yield* gitDriver
+                const base = yield* dispatchGit
                   .resolveCommit({
                     cwd: worktreeBaseCwd,
                     revision: "HEAD",
@@ -10274,7 +10725,7 @@ const make = Effect.gen(function* () {
                     ),
                   );
                 if (parent.thread.worktreePath !== null) {
-                  yield* gitDriver
+                  yield* dispatchGit
                     .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
                     .pipe(
                       Effect.mapError(() =>
@@ -10300,7 +10751,7 @@ const make = Effect.gen(function* () {
                 if (resumeSource.originalBaseSha !== null) {
                   capturedBaseSha = resumeSource.originalBaseSha;
                 } else if (capturedRoot !== undefined) {
-                  capturedBaseSha = yield* gitDriver
+                  capturedBaseSha = yield* dispatchGit
                     .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
                     .pipe(
                       Effect.map((resolved) => {
@@ -10315,7 +10766,7 @@ const make = Effect.gen(function* () {
               const project = yield* requireProject(parent.thread.projectId);
               const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
               capturedRoot = worktreeBaseCwd;
-              const base = yield* gitDriver
+              const base = yield* dispatchGit
                 .resolveCommit({
                   cwd: worktreeBaseCwd,
                   revision: "HEAD",
@@ -10330,7 +10781,7 @@ const make = Effect.gen(function* () {
               // parent checkout in another repository (such as a Git folder inside
               // Scratch) would hand it a commit it cannot find.
               if (parent.thread.worktreePath !== null) {
-                yield* gitDriver
+                yield* dispatchGit
                   .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
                   .pipe(
                     Effect.mapError(() =>
@@ -10357,7 +10808,7 @@ const make = Effect.gen(function* () {
                     )?.workspaceRoot)
                   : yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task);
               if (capturedRoot !== undefined) {
-                capturedBaseSha = yield* gitDriver
+                capturedBaseSha = yield* dispatchGit
                   .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
                   .pipe(
                     Effect.map((resolved) => {
@@ -10415,7 +10866,7 @@ const make = Effect.gen(function* () {
               }
               if (!matchesConfiguredProjectRoot) {
                 const identity = yield* resolveDelegatedTaskGitWorktree(
-                  gitDriver.execute,
+                  dispatchGit.execute,
                   parentWorktreePath,
                 ).pipe(
                   Effect.mapError(() =>
@@ -10441,7 +10892,7 @@ const make = Effect.gen(function* () {
                     capturedRoot !== undefined &&
                     !(yield* matchesGitReceiptRootDirectory(capturedRoot, identity))
                   ) {
-                    capturedBaseSha = yield* gitDriver
+                    capturedBaseSha = yield* dispatchGit
                       .resolveCommit({ cwd: identity.root, revision: "HEAD" })
                       .pipe(
                         Effect.map(({ commitSha }) => commitSha.trim() || null),
@@ -10599,12 +11050,46 @@ const make = Effect.gen(function* () {
                 configuredRoleBrief: taskBrief.configuredRoleBrief,
               },
             );
-            const effectiveReviewDiffFingerprint =
-              isReviewAttachment && !accepted
-                ? precomputedReviewDiffFingerprint !== undefined
-                  ? precomputedReviewDiffFingerprint.value
-                  : yield* computeReviewDiffFingerprint(capturedRoot, capturedBaseSha)
+            const evidence = handoff?.evidence;
+            let effectiveReviewDiffFingerprint =
+              !accepted &&
+              isReviewAttachment &&
+              evidence &&
+              !resumeSource &&
+              !reuseWorktreeFromTaskId &&
+              !workspaceStrategy &&
+              capturedRoot === evidence.dispatchRoot &&
+              capturedBaseSha === evidence.dispatchBase &&
+              reviewItemId === evidence.item.id &&
+              effectiveHandoffTaskIds?.length === 1 &&
+              effectiveHandoffTaskIds[0] === evidence.taskId &&
+              boundedHandoffContext?.includes(evidence.diffCall) &&
+              dispatchedPrompt.includes(evidence.diffCall)
+                ? evidence.fingerprint
                 : undefined;
+            if (effectiveReviewDiffFingerprint && evidence && Option.isSome(store)) {
+              const checklist = yield* readDelegationChecklist(store.value);
+              const current = checklist.items.find((item) => item.id === evidence.item.id);
+              if (
+                !current ||
+                current.root !== evidence.item.root ||
+                current.baseSha !== evidence.item.baseSha ||
+                current.files?.length !== evidence.item.files?.length ||
+                current.files?.some((file, index) => file !== evidence.item.files?.[index])
+              ) {
+                effectiveReviewDiffFingerprint = undefined;
+              }
+            }
+            if (!accepted && checkRetry) {
+              effectiveReviewDiffFingerprint ??=
+                handoff?.retryFingerprint ??
+                (yield* receiptWorktree &&
+                capturedRoot &&
+                sameGitReceiptDirectory(receiptWorktree.root, capturedRoot)
+                  ? checkoutRetryFingerprint(receiptWorktree)
+                  : workspaceRetryFingerprint(scope, delegateInput.task, capturedRoot));
+              yield* checkRetry(reviewItemId, effectiveReviewDiffFingerprint);
+            }
             return yield* Effect.uninterruptible(
               Effect.gen(function* () {
                 if (!accepted) {
@@ -10841,205 +11326,6 @@ const make = Effect.gen(function* () {
                   ? Effect.succeed(false)
                   : requireCommitState(commandId, plannedRequestTaskId),
               extractTaskId: (admitted) => admitted.taskId,
-              resolveFingerprintContext: Effect.fn(
-                "OrchestratorMcpService.resolveReviewDiffFingerprintContext",
-              )(function* () {
-                const priorContext =
-                  resumeFromTaskId === undefined
-                    ? undefined
-                    : yield* loadDelegatedTaskContext(scope.thread.threadId, resumeFromTaskId).pipe(
-                        Effect.catchCause(() => Effect.undefined),
-                      );
-                const targetChecklistItemId =
-                  requestedChecklistItemId ?? priorContext?.checklistItemId;
-                const priorChildShell =
-                  priorContext?.childThreadId == null
-                    ? null
-                    : yield* threadManagement
-                        .getThreadShell(priorContext.childThreadId)
-                        .pipe(Effect.catchCause(() => Effect.succeed(null)));
-                const effectiveHandoffIds = requestedHandoffTaskIds ?? priorContext?.handoffTaskIds;
-                const localStore =
-                  targetChecklistItemId !== undefined ||
-                  (effectiveHandoffIds !== undefined && effectiveHandoffIds.length > 0)
-                    ? yield* resolveTeamScopeOption(scope.thread.threadId)
-                    : undefined;
-                let primaryHandoffRoot: string | undefined;
-                let primaryHandoffBaseSha: string | undefined;
-                let fallbackHandoffRoot: string | undefined;
-                let fallbackHandoffBaseSha: string | undefined;
-                const primaryHandoffChecklistItemIds: Array<string> = [];
-                const fallbackHandoffChecklistItemIds: Array<string> = [];
-                let handoffTasks: ReadonlyArray<OrchestrationV2Subagent> = [];
-                let teamReceipts: ReadonlyArray<CompletionReceiptSummary> = [];
-                if (effectiveHandoffIds !== undefined && effectiveHandoffIds.length > 0) {
-                  handoffTasks = yield* loadTasks(scope.thread.threadId, effectiveHandoffIds).pipe(
-                    Effect.orElseSucceed(() => [] as ReadonlyArray<OrchestrationV2Subagent>),
-                  );
-                  teamReceipts =
-                    localStore !== undefined && Option.isSome(localStore)
-                      ? yield* localStore.value
-                          .provide(listTeamCompletionReceipts(localStore.value.scope))
-                          .pipe(
-                            Effect.catchCause(() =>
-                              Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
-                            ),
-                          )
-                      : ([] as ReadonlyArray<CompletionReceiptSummary>);
-                  const normalizedParentWorktree =
-                    parent.thread.worktreePath == null
-                      ? null
-                      : normalizeProjectPathForDispatch(parent.thread.worktreePath);
-                  for (let index = effectiveHandoffIds.length - 1; index >= 0; index -= 1) {
-                    const handoffId = effectiveHandoffIds[index]!;
-                    const handoffReceipt = teamReceipts.find((entry) => entry.taskId === handoffId);
-                    const handoffContext = yield* loadDelegatedTaskContext(
-                      scope.thread.threadId,
-                      handoffId,
-                    ).pipe(Effect.catchCause(() => Effect.undefined));
-                    const handoffSubagent = handoffTasks.find((entry) => entry.id === handoffId);
-                    const handoffBrief = yield* readDelegatedTaskBrief(handoffId);
-                    const handoffIdentity = historicalTaskIdentity(
-                      handoffBrief,
-                      handoffContext?.ownerRole ?? handoffReceipt?.ownerRole,
-                      handoffSubagent?.prompt,
-                      handoffSubagent?.title,
-                    );
-                    const readOnlyOrReview = isReadOnlyOrReviewHandoff({
-                      ownerRole: handoffIdentity.role,
-                      prompt: handoffIdentity.prompt,
-                      title: handoffIdentity.title,
-                    });
-                    const candidateChecklistItemId =
-                      handoffContext?.checklistItemId?.trim() ||
-                      handoffReceipt?.checklistItemId?.trim() ||
-                      undefined;
-                    const candidateBaseSha =
-                      handoffContext?.baseSha?.trim() ||
-                      handoffReceipt?.baseSha?.trim() ||
-                      undefined;
-                    const needRoot = readOnlyOrReview
-                      ? fallbackHandoffRoot === undefined
-                      : primaryHandoffRoot === undefined;
-                    let candidateRoot: string | undefined;
-                    if (needRoot) {
-                      candidateRoot = handoffReceipt?.root?.trim() || undefined;
-                      if (candidateRoot === undefined) {
-                        const handoffChildThreadId =
-                          handoffSubagent?.childThreadId ?? handoffContext?.childThreadId ?? null;
-                        const handoffChildShell =
-                          handoffChildThreadId === null
-                            ? null
-                            : yield* threadManagement
-                                .getThreadShell(handoffChildThreadId)
-                                .pipe(Effect.catchCause(() => Effect.succeed(null)));
-                        const childWorktree = handoffChildShell?.worktreePath?.trim() || undefined;
-                        const contextRoot = handoffContext?.root?.trim() || undefined;
-                        const hasIsolatedChildWorktree =
-                          childWorktree !== undefined &&
-                          (normalizedParentWorktree === null ||
-                            normalizeProjectPathForDispatch(childWorktree) !==
-                              normalizedParentWorktree);
-                        candidateRoot = hasIsolatedChildWorktree
-                          ? childWorktree
-                          : (contextRoot ?? childWorktree);
-                      }
-                    }
-                    if (!readOnlyOrReview) {
-                      if (candidateChecklistItemId !== undefined) {
-                        primaryHandoffChecklistItemIds.push(candidateChecklistItemId);
-                      }
-                      primaryHandoffRoot ??= candidateRoot;
-                      primaryHandoffBaseSha ??= candidateBaseSha;
-                    } else {
-                      if (candidateChecklistItemId !== undefined) {
-                        fallbackHandoffChecklistItemIds.push(candidateChecklistItemId);
-                      }
-                      fallbackHandoffRoot ??= candidateRoot;
-                      fallbackHandoffBaseSha ??= candidateBaseSha;
-                    }
-                  }
-                }
-                let uniqueHandoffChecklistItemId =
-                  primaryHandoffChecklistItemIds.length > 0
-                    ? resolveUniqueChecklistItemId(primaryHandoffChecklistItemIds)
-                    : resolveUniqueChecklistItemId(fallbackHandoffChecklistItemIds);
-                if (
-                  targetChecklistItemId === undefined &&
-                  uniqueHandoffChecklistItemId === undefined &&
-                  primaryHandoffChecklistItemIds.length === 0 &&
-                  fallbackHandoffChecklistItemIds.length === 0 &&
-                  effectiveHandoffIds !== undefined &&
-                  effectiveHandoffIds.length > 0
-                ) {
-                  uniqueHandoffChecklistItemId = yield* resolveChecklistItemIdFromHandoffs(
-                    effectiveHandoffIds,
-                    {
-                      readContext: (id) =>
-                        loadDelegatedTaskContext(scope.thread.threadId, id).pipe(
-                          Effect.catchCause(() => Effect.undefined),
-                        ),
-                      resolveSubagent: (id) => {
-                        const found = handoffTasks.find((entry) => entry.id === id);
-                        return found !== undefined
-                          ? Effect.succeed(found)
-                          : loadTasks(scope.thread.threadId, [id]).pipe(
-                              Effect.map((list) => list[0]),
-                              Effect.orElseSucceed(() => undefined),
-                            );
-                      },
-                      receipts: teamReceipts,
-                    },
-                  );
-                }
-                const resolvedChecklistItemId =
-                  targetChecklistItemId ?? uniqueHandoffChecklistItemId;
-                let checklistItemRoot: string | undefined;
-                let checklistItemBaseSha: string | null | undefined;
-                if (resolvedChecklistItemId !== undefined) {
-                  const checklistStore =
-                    localStore ?? (yield* resolveTeamScopeOption(scope.thread.threadId));
-                  if (Option.isSome(checklistStore)) {
-                    const checklist = yield* checklistStore.value
-                      .provide(readTeamChecklist(checklistStore.value.scope))
-                      .pipe(Effect.catchCause(() => Effect.undefined));
-                    const foundItem = checklist?.items.find(
-                      (item) => item.id === resolvedChecklistItemId,
-                    );
-                    checklistItemRoot = foundItem?.root?.trim() || undefined;
-                    checklistItemBaseSha = foundItem?.baseSha;
-                  }
-                }
-                const worktreeProjectRoot =
-                  input.isolation === "worktree" && parent.thread.worktreePath === null
-                    ? Option.getOrUndefined(
-                        yield* projects
-                          .getById(parent.thread.projectId)
-                          .pipe(Effect.catchCause(() => Effect.succeedNone)),
-                      )?.workspaceRoot
-                    : undefined;
-                const resolvedCwd =
-                  priorChildShell?.worktreePath?.trim() ||
-                  primaryHandoffRoot ||
-                  checklistItemRoot ||
-                  fallbackHandoffRoot ||
-                  (input.isolation === "worktree"
-                    ? (parent.thread.worktreePath ?? worktreeProjectRoot)
-                    : priorContext?.root?.trim() ||
-                      (yield* resolveDelegatedTaskTargetRoot(parent.thread, input.task).pipe(
-                        Effect.catchCause(() => Effect.undefined),
-                      )));
-                return {
-                  cwd: resolvedCwd,
-                  baseSha:
-                    checklistItemBaseSha ??
-                    primaryHandoffBaseSha ??
-                    fallbackHandoffBaseSha ??
-                    priorContext?.baseSha ??
-                    null,
-                  checklistItemId: resolvedChecklistItemId,
-                };
-              }),
             },
             admitLocalDelegation,
           )

@@ -11,6 +11,7 @@ import {
   type IssueListInput,
   type IssueListResult,
   ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2DecideChecklistCapExtensionError,
   type OrchestrationV2ArchivedShellSnapshot,
   type OrchestrationV2GetThreadScratchpadInput,
   ThreadId,
@@ -1609,6 +1610,13 @@ describe("mission control commands", () => {
                 };
               }),
             [ORCHESTRATION_V2_WS_METHODS.releaseReservation]: release,
+            [ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension]: () =>
+              Effect.fail(
+                new OrchestrationV2DecideChecklistCapExtensionError({
+                  threadId,
+                  message: "Stale request",
+                }),
+              ),
           },
         } as unknown as RpcSession.RpcSession,
       });
@@ -1634,6 +1642,14 @@ describe("mission control commands", () => {
       expect(exit._tag).toBe("Success");
       expect(release).toHaveBeenCalledWith({ threadId, reservationId: "res-1" });
       expect((yield* readEnvironmentQuery(registry, scratchpad)).notes).toBe("notes-2");
+      const rejected = yield* Effect.promise(() =>
+        atoms.decideChecklistCapExtension.run(registry, {
+          environmentId,
+          input: { threadId, checklistItemId: "parser", requestId: "stale", decision: "approve" },
+        }),
+      );
+      expect(rejected._tag).toBe("Failure");
+      expect((yield* readEnvironmentQuery(registry, scratchpad)).notes).toBe("notes-3");
     }),
   );
 
