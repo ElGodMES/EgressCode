@@ -127,6 +127,7 @@ import {
 } from "./toolkits/html/tools.ts";
 import * as ReviewHandlers from "./toolkits/review/handlers.ts";
 import { ReviewToolkit } from "./toolkits/review/tools.ts";
+import { MAX_READ_LINES } from "./toolkits/workspace/limits.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ComponentWorkbenchService from "../workbench/ComponentWorkbenchService.ts";
 import * as ComputerHandlers from "./toolkits/computer/handlers.ts";
@@ -1652,8 +1653,6 @@ const withToolAnalytics =
     return yield* registration.pipe(Effect.provideService(McpServer.McpServer, recordingServer));
   });
 
-const WORKSPACE_READ_MAX_LINES = 200;
-
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -1669,7 +1668,7 @@ const clampSliceMaxLines = (
   requireSynthesizedFromEndLine: boolean,
 ): { readonly slice: unknown; readonly clamped: boolean } => {
   if (!isPlainRecord(slice)) return { slice, clamped: false };
-  if (typeof slice.max_lines !== "number" || slice.max_lines <= WORKSPACE_READ_MAX_LINES) {
+  if (typeof slice.max_lines !== "number" || slice.max_lines <= MAX_READ_LINES) {
     return { slice, clamped: false };
   }
   if (requireSynthesizedFromEndLine) {
@@ -1681,11 +1680,11 @@ const clampSliceMaxLines = (
       return { slice, clamped: false };
     }
   }
-  const next: Record<string, unknown> = { ...slice, max_lines: WORKSPACE_READ_MAX_LINES };
+  const next: Record<string, unknown> = { ...slice, max_lines: MAX_READ_LINES };
   const rawStart = next.start_line ?? next.startLine ?? next.StartLine;
   const effectiveStart =
-    typeof rawStart === "number" && Number.isInteger(rawStart) && rawStart >= 1 ? rawStart : 1;
-  const clampedEnd = effectiveStart + WORKSPACE_READ_MAX_LINES - 1;
+    typeof rawStart === "number" && Number.isSafeInteger(rawStart) && rawStart >= 1 ? rawStart : 1;
+  const clampedEnd = effectiveStart + MAX_READ_LINES - 1;
   for (const endKey of ["end_line", "endLine", "EndLine"] as const) {
     if (typeof next[endKey] === "number" && next[endKey] > clampedEnd) {
       next[endKey] = clampedEnd;

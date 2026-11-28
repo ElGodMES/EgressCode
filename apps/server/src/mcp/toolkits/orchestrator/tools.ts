@@ -88,7 +88,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
-    "Start one child agent with only `task` (no history; no secrets); `'worktree'` = own checkout/PR.",
+    "Start one child agent with only `task` (no history/secrets). Worktree = own checkout. Shared can use `reuseWorktreeFromTaskId` for an owned local checkout.",
   parameters: OrchestratorMcpDelegateTaskInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,

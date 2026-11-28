@@ -7,8 +7,8 @@ import * as Path from "effect/Path";
 
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import { formatCappedDiffResult, splitSourceLines } from "./format.ts";
+import { DEFAULT_DIFF_MAX_LINES, MAX_DIFF_MAX_LINES } from "./limits.ts";
 
-const DEFAULT_DIFF_MAX_LINES = 200;
 const MAX_DIFF_PATHS = 200;
 const GIT_DIFF_TIMEOUT_MS = 15_000;
 const MAX_UNTRACKED_DIFF_BYTES = 1_000_000;
@@ -522,6 +522,18 @@ const collectUntrackedDiff = Effect.fn("WorkspaceDiff.collectUntrackedDiff")(fun
   };
 });
 
+const validateDiffMaxLines = Effect.fn("WorkspaceDiff.validateDiffMaxLines")(function* (
+  maxLines: number | undefined,
+) {
+  if (maxLines === undefined) return DEFAULT_DIFF_MAX_LINES;
+  if (!Number.isInteger(maxLines) || maxLines < 1 || maxLines > MAX_DIFF_MAX_LINES) {
+    return yield* invalidRequest(
+      `Invalid maxLines '${String(maxLines)}'. Expected an integer between 1 and ${MAX_DIFF_MAX_LINES}.`,
+    );
+  }
+  return maxLines;
+});
+
 export const runWorkspaceDiff = Effect.fn("WorkspaceDiff.runWorkspaceDiff")(function* (
   input: RunWorkspaceDiffInput,
 ) {
@@ -531,9 +543,9 @@ export const runWorkspaceDiff = Effect.fn("WorkspaceDiff.runWorkspaceDiff")(func
     return yield* invalidRequest("Cannot combine 'staged' with 'baseRef'.");
   }
   const offset = yield* parseDiffCursor(input.cursor);
+  const maxLines = yield* validateDiffMaxLines(input.maxLines);
   const paths = yield* validateDiffPaths(input.rootAbsolute, input.paths);
   const statOnly = input.statOnly === true;
-  const maxLines = input.maxLines ?? DEFAULT_DIFF_MAX_LINES;
 
   const args = [
     "-c",

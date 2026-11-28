@@ -8,6 +8,7 @@ import {
   ExecutionModeTransition,
   ExecutionTelemetrySnapshot,
   LessonDistillationStatus,
+  MAX_VERIFICATION_EVIDENCE_PER_ITEM,
   NodeId,
   OrchestrationV2ChecklistCapExtension,
   OrchestrationV2FileReservation,
@@ -44,6 +45,7 @@ import {
   DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
   DEFAULT_THREAD_SCRATCHPAD_WS_LIMIT,
   DEFAULT_THREAD_SCRATCHPAD_WS_MAX_BYTES,
+  MAX_LINEAGE_DEPTH,
   MAX_TEAM_SCRATCHPAD_FILE_BYTES,
   MAX_THREAD_SCRATCHPAD_WS_LIMIT,
   MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES,
@@ -84,6 +86,11 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "./config.ts";
+import {
+  DelegatedTaskExistingWorktree,
+  DelegatedTaskGitBaseline,
+  readConfinedRegularFileUtf8,
+} from "./mcp/delegatedTaskReceiptGitState.ts";
 import { sanitizeWinPath } from "./mcp/McpArgumentSanitizer.ts";
 import { parseReviewVerdict } from "./mcp/reviewDelegationRetryCap.ts";
 import { unavailable } from "./mcp/threadAccess.ts";
@@ -97,19 +104,17 @@ export const TEAM_RECEIPTS_FILE_NAME = "receipts.json";
 const TEAM_DELEGATED_TASKS_FILE_NAME = "delegated-tasks.json";
 const TEAM_SCRATCHPAD_INDEX_FILE_NAME = "scratchpad-index.json";
 const TEAM_CHECKLIST_META_FILE_NAME = "checklist-meta.json";
-const MAX_TEAM_RECEIPTS = 100;
-const MAX_TEAM_DELEGATED_TASKS = 200;
-const MAX_INDEXED_SCRATCHPAD_ENTRIES = 500;
-const MAX_INDEXED_MODE_TRANSITIONS = 50;
-const MAX_SCRATCHPAD_INDEX_BYTES = 512 * 1024;
-const MAX_HASHABLE_FILE_BYTES = 1_048_576;
-const MAX_HASHED_FILES_PER_ENTRY = 50;
-const MAX_VERIFICATION_EVIDENCE_PER_ITEM = 50;
+export const MAX_TEAM_RECEIPTS = 200;
+const MAX_TEAM_DELEGATED_TASKS = 400;
+const MAX_INDEXED_SCRATCHPAD_ENTRIES = 1000;
+const MAX_INDEXED_MODE_TRANSITIONS = 100;
+const MAX_SCRATCHPAD_INDEX_BYTES = 1024 * 1024;
+const MAX_HASHABLE_FILE_BYTES = 10_485_760;
+const MAX_HASHED_FILES_PER_ENTRY = 100;
 
-const MAX_LINEAGE_DEPTH = 8;
 const TEAM_DIR_SLUG_MAX = 48;
-const LOCKED_RENAME_RETRIES = 20;
-const LOCKED_RENAME_RETRY_DELAY = "100 millis";
+const LOCKED_RENAME_RETRIES = 40;
+const LOCKED_RENAME_RETRY_DELAY = "200 millis";
 
 interface FileLockState {
   readonly held: boolean;
@@ -301,11 +306,26 @@ const resolveCanonicalLockKey = Effect.fn("TeamScratchpadStore.resolveCanonicalL
   return platform === "win32" ? fallback.toLowerCase() : fallback;
 });
 
+const assertTeamPathNotSymlink = Effect.fn("TeamScratchpadStore.assertTeamPathNotSymlink")(
+  function* (resolvedPath: string) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const linkTarget = yield* fileSystem.readLink(resolvedPath).pipe(
+      Effect.asSome,
+      Effect.catch(() => Effect.succeedNone),
+    );
+    if (Option.isSome(linkTarget)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: `Team scratchpad path '${resolvedPath}' must not be a symbolic link.`,
+      });
+    }
+  },
+);
+
 const assertConfinedTeamFile = Effect.fn("TeamScratchpadStore.assertConfinedTeamFile")(function* (
   scopeDir: string,
   filePath: string,
 ) {
-  const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const resolvedDir = path.resolve(scopeDir);
   const resolvedFile = path.resolve(filePath);
@@ -316,16 +336,8 @@ const assertConfinedTeamFile = Effect.fn("TeamScratchpadStore.assertConfinedTeam
       message: `Team scratchpad path '${filePath}' escapes its team scope.`,
     });
   }
-  const linkTarget = yield* fileSystem.readLink(resolvedFile).pipe(
-    Effect.asSome,
-    Effect.catch(() => Effect.succeedNone),
-  );
-  if (Option.isSome(linkTarget)) {
-    return yield* new OrchestratorMcpFailure({
-      code: "orchestration_error",
-      message: `Team scratchpad path '${filePath}' must not be a symbolic link.`,
-    });
-  }
+  yield* assertTeamPathNotSymlink(resolvedDir);
+  yield* assertTeamPathNotSymlink(resolvedFile);
 });
 
 const releaseFileMutation = Effect.fn("TeamScratchpadStore.releaseFileMutation")(function* (
@@ -467,16 +479,17 @@ const renameWithWindowsRetry = Effect.fn("TeamScratchpadStore.renameWithWindowsR
 
 /**
  * Publishes a complete file via a same-directory temporary file and atomic
- * rename (with temp cleanup on error/interruption), or removes the file when
- * empty. Enforces team-scope path confinement.
+ * rename (with temp cleanup on error/interruption). Empty scratchpad documents
+ * are removed unless the caller explicitly keeps empty files.
  */
 const publishTeamFile = Effect.fn("TeamScratchpadStore.publishTeamFile")(function* (
   scopeDir: string,
   filePath: string,
   content: string,
+  options?: { readonly keepEmpty: boolean },
 ) {
   yield* assertConfinedTeamFile(scopeDir, filePath);
-  if (content.trim().length === 0) {
+  if (options?.keepEmpty !== true && content.trim().length === 0) {
     yield* removeScratchpadFileStrict(filePath);
     return;
   }
@@ -487,6 +500,10 @@ const publishTeamFile = Effect.fn("TeamScratchpadStore.publishTeamFile")(functio
   yield* fileSystem
     .makeDirectory(targetDir, { recursive: true })
     .pipe(Effect.mapError((cause) => toStoreFailure("prepare directory for", filePath, cause)));
+  yield* assertConfinedTeamFile(scopeDir, filePath);
+  if (path.resolve(targetDir) !== path.resolve(scopeDir)) {
+    yield* assertTeamPathNotSymlink(path.resolve(targetDir));
+  }
 
   yield* Effect.scoped(
     Effect.gen(function* () {
@@ -500,6 +517,7 @@ const publishTeamFile = Effect.fn("TeamScratchpadStore.publishTeamFile")(functio
       yield* fileSystem
         .writeFileString(tempPath, content)
         .pipe(Effect.mapError((cause) => toStoreFailure("write temp file for", filePath, cause)));
+      yield* assertConfinedTeamFile(scopeDir, filePath);
       yield* renameWithWindowsRetry(tempPath, filePath).pipe(
         Effect.mapError((cause) => toStoreFailure("publish", filePath, cause)),
       );
@@ -1320,6 +1338,7 @@ function buildSidecarMetaFromPatch(
     if (patch.verificationEvidence.length > MAX_VERIFICATION_EVIDENCE_PER_ITEM) {
       return {
         ok: false,
+        code: "invalid_request",
         error: `Checklist item 'verificationEvidence' must contain at most ${MAX_VERIFICATION_EVIDENCE_PER_ITEM} entries.`,
       };
     }
@@ -1458,10 +1477,18 @@ function validateExtendedChecklistDagAndGates(input: {
   readonly action: TeamChecklistMutationInput["action"];
   readonly requireEvidence: boolean;
   readonly explicitEvidenceItemIds: ReadonlySet<string>;
+  readonly verifiedReceiptStatusById: ReadonlyMap<string, CompletionReceiptSummary["status"]>;
   readonly reason?: string | undefined;
 }): string | null {
-  const { nextItems, previousItems, action, requireEvidence, explicitEvidenceItemIds, reason } =
-    input;
+  const {
+    nextItems,
+    previousItems,
+    action,
+    requireEvidence,
+    explicitEvidenceItemIds,
+    verifiedReceiptStatusById,
+    reason,
+  } = input;
   const byId = new Map(nextItems.map((item) => [item.id, item]));
   const prevById = new Map(previousItems.map((item) => [item.id, item]));
 
@@ -1557,7 +1584,18 @@ function validateExtendedChecklistDagAndGates(input: {
 
       if (statusChanged) {
         const evidence = item.verificationEvidence ?? [];
-        const hasPassingEvidence = evidence.some((entry) => entry.passed);
+        const hasPassingEvidence = evidence.some((entry) => {
+          if (entry.kind === "completion_receipt") {
+            return (
+              entry.receiptId !== undefined &&
+              verifiedReceiptStatusById.get(entry.receiptId) === "passed"
+            );
+          }
+          if (entry.receiptId !== undefined) {
+            return entry.passed && verifiedReceiptStatusById.get(entry.receiptId) === "passed";
+          }
+          return entry.passed;
+        });
         if (requireEvidence && !hasPassingEvidence) {
           return `Cannot complete checklist item '${item.id}' without passing verificationEvidence (or a passing CompletionReceipt).`;
         }
@@ -1630,36 +1668,81 @@ const linkMatchingCompletionReceipts = Effect.fn(
   newlyCompletedIds: ReadonlyArray<string>,
   nextSidecar: Map<string, ChecklistItemSidecarMeta>,
 ) {
-  if (newlyCompletedIds.length === 0) return false;
-  const receiptsFile = yield* readScratchpadFile(scope.receiptsPath).pipe(
-    Effect.orElseSucceed(
-      () =>
-        ({
-          exists: false,
-          raw: "",
-          byteLength: 0,
-          revision: "0",
-        }) satisfies AuthoritativeScratchpadFile,
-    ),
+  const verifiedReceiptStatusById = new Map<string, CompletionReceiptSummary["status"]>();
+  const result = { linkedAny: false, verifiedReceiptStatusById };
+  if (newlyCompletedIds.length === 0) return result;
+  const records = yield* Effect.result(listTeamCompletionReceiptRecords(scope, { strict: true }));
+  if (Result.isFailure(records)) return result;
+
+  const receiptIdCounts = new Map<string, number>();
+  for (const { receipt } of records.success) {
+    receiptIdCounts.set(receipt.id, (receiptIdCounts.get(receipt.id) ?? 0) + 1);
+  }
+  const completedIds = new Set(newlyCompletedIds);
+  const referencedReceiptIds = new Set<string>();
+  for (const id of completedIds) {
+    for (const entry of nextSidecar.get(id)?.verificationEvidence ?? []) {
+      if (entry.receiptId !== undefined) referencedReceiptIds.add(entry.receiptId);
+    }
+  }
+  const relevant = records.success.filter(
+    ({ receipt }) =>
+      (receipt.checklistItemId !== undefined && completedIds.has(receipt.checklistItemId)) ||
+      referencedReceiptIds.has(receipt.id),
   );
-  const receipts = decodeReceiptsJson(receiptsFile.raw);
-  if (receipts.length === 0) return false;
+  if (relevant.length === 0) return result;
+
+  const tasks = yield* Effect.result(readTeamDelegatedTaskBudgetHistory(scope));
+  const tasksById = new Map(
+    Result.isSuccess(tasks) ? tasks.success.map((task) => [task.taskId, task] as const) : [],
+  );
+  const verifiedRecordsById = new Map<string, TeamCompletionReceiptRecord>();
+  for (const record of relevant) {
+    const { id, taskId, status } = record.receipt;
+    if (receiptIdCounts.get(id) !== 1) continue;
+    if (record.patchFile !== undefined) {
+      if (Result.isFailure(yield* Effect.result(readVerifiedReceiptPatch(scope, record)))) continue;
+    } else if (!hasSavedReceiptPatch(record)) {
+      const task = tasksById.get(taskId);
+      if (
+        Result.isFailure(tasks) ||
+        task?.receiptGitBaseline !== undefined ||
+        task?.receiptWorktree !== undefined ||
+        task?.receiptSealed === true
+      ) {
+        continue;
+      }
+    }
+    verifiedRecordsById.set(id, record);
+    verifiedReceiptStatusById.set(id, status);
+  }
+
   const nowIso = DateTime.formatIso(yield* DateTime.now);
   let linkedAny = false;
-  for (const completedId of newlyCompletedIds) {
-    const matching = receipts.filter((receipt) => receipt.checklistItemId === completedId);
-    if (matching.length === 0) continue;
+  for (const completedId of completedIds) {
     const prevMeta = nextSidecar.get(completedId);
+    let reconciled = false;
+    const existing = prevMeta?.verificationEvidence?.map((entry) => {
+      if (entry.kind !== "completion_receipt" || entry.receiptId === undefined) return entry;
+      const verified = verifiedRecordsById.get(entry.receiptId);
+      if (verified === undefined) return entry;
+      reconciled = true;
+      return receiptToVerificationEvidence(verified.receipt, nowIso);
+    });
+    const matching = [...verifiedRecordsById.values()].filter(
+      ({ receipt }) => receipt.checklistItemId === completedId,
+    );
+    if (!reconciled && matching.length === 0) continue;
     const mergedEvidence = mergeVerificationEvidence(
-      prevMeta?.verificationEvidence,
-      matching.map((receipt) => receiptToVerificationEvidence(receipt, nowIso)),
+      existing,
+      matching.map(({ receipt }) => receiptToVerificationEvidence(receipt, nowIso)),
     );
     if (mergedEvidence !== undefined && mergedEvidence.length > 0) {
       nextSidecar.set(completedId, { ...prevMeta, verificationEvidence: mergedEvidence });
       linkedAny = true;
     }
   }
-  return linkedAny;
+  return { linkedAny, verifiedReceiptStatusById };
 });
 
 export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChecklist")(function* (
@@ -2072,7 +2155,12 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           return prev === undefined || prev.status !== "completed";
         })
         .map((item) => item.id);
-      if (yield* linkMatchingCompletionReceipts(scope, newlyCompletedIds, nextSidecar)) {
+      const { linkedAny, verifiedReceiptStatusById } = yield* linkMatchingCompletionReceipts(
+        scope,
+        newlyCompletedIds,
+        nextSidecar,
+      );
+      if (linkedAny) {
         mergedNext = mergeChecklistWithSidecar(nextChecklist, nextSidecar);
       }
 
@@ -2087,6 +2175,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         requireEvidence:
           input.requireVerificationEvidence === true || input.enforceEvidenceGate === true,
         explicitEvidenceItemIds,
+        verifiedReceiptStatusById,
         reason: input.reason,
       });
       if (extendedValidationError !== null) {
@@ -2518,6 +2607,7 @@ interface IndexedScratchpadEntry {
   readonly author?: string | undefined;
   readonly heading?: string | undefined;
   readonly text: string;
+  readonly textHash?: string | undefined;
   readonly body: string;
   readonly idempotencyKey?: string | undefined;
   readonly metadata: ScratchpadEntryMetadata;
@@ -2764,6 +2854,7 @@ function decodeScratchpadIndexJson(raw: string): TeamScratchpadIndexFile {
         ...(typeof rec.author === "string" ? { author: rec.author } : {}),
         ...(typeof rec.heading === "string" ? { heading: rec.heading } : {}),
         text: rec.text,
+        ...(typeof rec.textHash === "string" ? { textHash: rec.textHash } : {}),
         body: typeof rec.body === "string" ? rec.body : rec.text,
         ...(typeof rec.idempotencyKey === "string" ? { idempotencyKey: rec.idempotencyKey } : {}),
         metadata: metaOption.value,
@@ -2793,7 +2884,7 @@ function decodeScratchpadIndexJson(raw: string): TeamScratchpadIndexFile {
   }
   return {
     version: 1,
-    entries: entries.slice(-MAX_INDEXED_SCRATCHPAD_ENTRIES),
+    entries: trimEntriesToMaxCount(entries) ?? entries.slice(-MAX_INDEXED_SCRATCHPAD_ENTRIES),
     ...(Option.isSome(adaptiveDecisionOption)
       ? { adaptiveDecision: adaptiveDecisionOption.value }
       : {}),
@@ -2802,14 +2893,166 @@ function decodeScratchpadIndexJson(raw: string): TeamScratchpadIndexFile {
   };
 }
 
-function encodeScratchpadIndexJson(index: TeamScratchpadIndexFile): string {
+function jsonStringContentUtf8BytesUpTo(value: string, maxBytes: number): number {
+  if (maxBytes < 0) return maxBytes + 1;
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      code === 0x22 ||
+      code === 0x5c ||
+      code === 0x08 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0c ||
+      code === 0x0d
+    ) {
+      bytes += 2;
+    } else if (code < 0x20) {
+      bytes += 6;
+    } else if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      bytes += 6;
+    } else {
+      bytes += 3;
+    }
+    if (bytes > maxBytes) {
+      return maxBytes + 1;
+    }
+  }
+  return bytes;
+}
+
+function jsonStringPrefixByEncodedUtf8Bytes(value: string, maxJsonBytes: number): string {
+  if (maxJsonBytes <= 0 || value.length === 0) return "";
+  let bytes = 0;
+  let i = 0;
+  while (i < value.length) {
+    const code = value.charCodeAt(i);
+    let step = 1;
+    let charBytes: number;
+    if (
+      code === 0x22 ||
+      code === 0x5c ||
+      code === 0x08 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0c ||
+      code === 0x0d
+    ) {
+      charBytes = 2;
+    } else if (code < 0x20) {
+      charBytes = 6;
+    } else if (code <= 0x7f) {
+      charBytes = 1;
+    } else if (code <= 0x7ff) {
+      charBytes = 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        charBytes = 4;
+        step = 2;
+      } else {
+        charBytes = 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      charBytes = 6;
+    } else {
+      charBytes = 3;
+    }
+    if (bytes + charBytes > maxJsonBytes) {
+      break;
+    }
+    bytes += charBytes;
+    i += step;
+  }
+  return i === value.length ? value : value.slice(0, i);
+}
+
+function buildEvictionOrder(
+  entries: ReadonlyArray<IndexedScratchpadEntry>,
+  requiredEntry: IndexedScratchpadEntry | undefined,
+): Array<number> {
+  const ordinary: Array<number> = [];
+  const evictableCheckpoints: Array<number> = [];
+  let totalCheckpoints = 0;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    const isCheckpoint = entry.metadata.kind === "checkpoint";
+    if (isCheckpoint) {
+      totalCheckpoints += 1;
+    }
+    if (entry === requiredEntry) {
+      continue;
+    }
+    if (isCheckpoint) {
+      evictableCheckpoints.push(i);
+    } else {
+      ordinary.push(i);
+    }
+  }
+  const maxEvictableCheckpoints = Math.min(
+    evictableCheckpoints.length,
+    Math.max(0, totalCheckpoints - 1),
+  );
+  for (let i = 0; i < maxEvictableCheckpoints; i += 1) {
+    ordinary.push(evictableCheckpoints[i]!);
+  }
+  return ordinary;
+}
+
+function trimEntriesToMaxCount(
+  entries: ReadonlyArray<IndexedScratchpadEntry>,
+  requiredEntry?: IndexedScratchpadEntry,
+): Array<IndexedScratchpadEntry> | null {
+  if (entries.length <= MAX_INDEXED_SCRATCHPAD_ENTRIES) {
+    return [...entries];
+  }
+  const excess = entries.length - MAX_INDEXED_SCRATCHPAD_ENTRIES;
+  const evictionOrder = buildEvictionOrder(entries, requiredEntry);
+  if (evictionOrder.length < excess) {
+    return null;
+  }
+  const dropped = new Uint8Array(entries.length);
+  for (let i = 0; i < excess; i += 1) {
+    dropped[evictionOrder[i]!] = 1;
+  }
+  const trimmed: Array<IndexedScratchpadEntry> = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    if (dropped[i] === 0) {
+      trimmed.push(entries[i]!);
+    }
+  }
+  return trimmed;
+}
+
+function encodeScratchpadIndexJson(
+  index: TeamScratchpadIndexFile,
+  options?: { readonly requiredEntry?: IndexedScratchpadEntry },
+): string | null {
+  const requiredEntry = options?.requiredEntry;
   const hasAdaptiveState =
     index.adaptiveDecision !== undefined ||
     (index.modeTransitions !== undefined && index.modeTransitions.length > 0) ||
     index.telemetry !== undefined;
-  if (index.entries.length === 0 && !hasAdaptiveState) return "";
+  if (index.entries.length === 0 && !hasAdaptiveState) {
+    return requiredEntry !== undefined ? null : "";
+  }
 
-  let entries = index.entries.slice(-MAX_INDEXED_SCRATCHPAD_ENTRIES);
+  const hadCheckpoint = index.entries.some((entry) => entry.metadata.kind === "checkpoint");
+  let entries = trimEntriesToMaxCount(index.entries, requiredEntry);
+  if (entries === null) return null;
   const modeTransitions =
     index.modeTransitions !== undefined && index.modeTransitions.length > 0
       ? index.modeTransitions.slice(-MAX_INDEXED_MODE_TRANSITIONS)
@@ -2830,14 +3073,196 @@ function encodeScratchpadIndexJson(index: TeamScratchpadIndexFile): string {
       2,
     )}\n`;
 
-  let serialized = buildPayload(entries);
-  while (utf8ByteLength(serialized) > MAX_SCRATCHPAD_INDEX_BYTES && entries.length > 1) {
-    const dropIdx = entries.findIndex((entry) => entry.metadata.kind !== "checkpoint");
-    entries =
-      dropIdx >= 0
-        ? [...entries.slice(0, dropIdx), ...entries.slice(dropIdx + 1)]
-        : entries.slice(1);
+  const emptyPayload = buildPayload([]);
+  const baseBytes = Buffer.byteLength(emptyPayload, "utf8");
+  if (baseBytes > MAX_SCRATCHPAD_INDEX_BYTES) {
+    return null;
+  }
+  if (entries.length === 0) {
+    if (requiredEntry !== undefined || hadCheckpoint) {
+      return null;
+    }
+    return hasAdaptiveState ? emptyPayload : "";
+  }
+
+  const entryBytes = new Array<number>(entries.length);
+  let totalEntryBytes = 0;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    const shellRaw = JSON.stringify({ ...entry, text: "", body: "" }, null, 2);
+    let newlines = 0;
+    for (let pos = shellRaw.indexOf("\n"); pos !== -1; pos = shellRaw.indexOf("\n", pos + 1)) {
+      newlines += 1;
+    }
+    const shellBytes = Buffer.byteLength(shellRaw, "utf8") + 4 * (newlines + 1);
+    let bytes: number;
+    if (shellBytes > MAX_SCRATCHPAD_INDEX_BYTES) {
+      bytes = MAX_SCRATCHPAD_INDEX_BYTES + 1;
+    } else {
+      const textBytes = jsonStringContentUtf8BytesUpTo(
+        entry.text,
+        MAX_SCRATCHPAD_INDEX_BYTES - shellBytes,
+      );
+      if (shellBytes + textBytes > MAX_SCRATCHPAD_INDEX_BYTES) {
+        bytes = MAX_SCRATCHPAD_INDEX_BYTES + 1;
+      } else {
+        const bodyBytes = jsonStringContentUtf8BytesUpTo(
+          entry.body,
+          MAX_SCRATCHPAD_INDEX_BYTES - shellBytes - textBytes,
+        );
+        const sum = shellBytes + textBytes + bodyBytes;
+        bytes = sum > MAX_SCRATCHPAD_INDEX_BYTES ? MAX_SCRATCHPAD_INDEX_BYTES + 1 : sum;
+      }
+    }
+    entryBytes[i] = bytes;
+    totalEntryBytes += bytes;
+  }
+
+  let totalBytes = baseBytes + 4 + totalEntryBytes + 2 * (entries.length - 1);
+  let keptEntryBytes = entryBytes;
+  if (totalBytes > MAX_SCRATCHPAD_INDEX_BYTES && entries.length > 1) {
+    const evictionOrder = buildEvictionOrder(entries, requiredEntry);
+    const dropped = new Uint8Array(entries.length);
+    let keptCount = entries.length;
+    for (
+      let i = 0;
+      i < evictionOrder.length && totalBytes > MAX_SCRATCHPAD_INDEX_BYTES && keptCount > 1;
+      i += 1
+    ) {
+      const idx = evictionOrder[i]!;
+      dropped[idx] = 1;
+      keptCount -= 1;
+      totalBytes -= entryBytes[idx]! + 2;
+    }
+    if (keptCount < entries.length) {
+      const nextEntries: Array<IndexedScratchpadEntry> = [];
+      const nextEntryBytes: Array<number> = [];
+      for (let i = 0; i < entries.length; i += 1) {
+        if (dropped[i] === 0) {
+          nextEntries.push(entries[i]!);
+          nextEntryBytes.push(entryBytes[i]!);
+        }
+      }
+      entries = nextEntries;
+      keptEntryBytes = nextEntryBytes;
+    }
+  }
+
+  const needsCompaction =
+    keptEntryBytes.some((bytes) => bytes > MAX_SCRATCHPAD_INDEX_BYTES) ||
+    totalBytes > MAX_SCRATCHPAD_INDEX_BYTES;
+
+  let serialized = "";
+  let serializedBytes = 0;
+  if (!needsCompaction) {
     serialized = buildPayload(entries);
+    serializedBytes = Buffer.byteLength(serialized, "utf8");
+  }
+
+  if ((needsCompaction || serializedBytes > MAX_SCRATCHPAD_INDEX_BYTES) && entries.length >= 1) {
+    const prepared = entries.map((entry) => ({
+      entry,
+      preservedTextHash: entry.textHash ?? sha256Hex(entry.text),
+      textJsonBytes: jsonStringContentUtf8BytesUpTo(entry.text, Number.MAX_SAFE_INTEGER),
+      bodyJsonBytes: jsonStringContentUtf8BytesUpTo(entry.body, Number.MAX_SAFE_INTEGER),
+    }));
+    const emptiedEntries: ReadonlyArray<IndexedScratchpadEntry> = prepared.map(
+      ({ entry, preservedTextHash }) => ({
+        ...entry,
+        text: "",
+        textHash: preservedTextHash,
+        body: "",
+      }),
+    );
+    const emptiedSerialized = buildPayload(emptiedEntries);
+    const emptiedBytes = Buffer.byteLength(emptiedSerialized, "utf8");
+    if (emptiedBytes > MAX_SCRATCHPAD_INDEX_BYTES) {
+      if (
+        entries.length === 1 &&
+        entries[0]!.metadata.kind !== "checkpoint" &&
+        entries[0]! !== requiredEntry
+      ) {
+        entries = [];
+        serialized = hasAdaptiveState ? emptyPayload : "";
+        serializedBytes = hasAdaptiveState ? baseBytes : 0;
+      } else {
+        return null;
+      }
+    } else {
+      const totalSourceBytes = prepared.reduce(
+        (sum, item) => sum + item.textJsonBytes + item.bodyJsonBytes,
+        0,
+      );
+      const candidateForBudget = (budgetBytes: number): string => {
+        if (budgetBytes <= 0 || totalSourceBytes === 0) return emptiedSerialized;
+        let remainingBudget = budgetBytes;
+        let remainingSource = totalSourceBytes;
+        const compactedEntries = prepared.map((item) => {
+          const itemSourceBytes = item.textJsonBytes + item.bodyJsonBytes;
+          const itemBudget =
+            remainingSource <= 0
+              ? 0
+              : itemSourceBytes >= remainingSource
+                ? remainingBudget
+                : Math.floor((remainingBudget * itemSourceBytes) / remainingSource);
+          remainingBudget -= itemBudget;
+          remainingSource -= itemSourceBytes;
+          const textBudget =
+            itemSourceBytes === 0
+              ? 0
+              : Math.floor((itemBudget * item.textJsonBytes) / itemSourceBytes);
+          const bodyBudget = itemBudget - textBudget;
+          return {
+            ...item.entry,
+            text: jsonStringPrefixByEncodedUtf8Bytes(item.entry.text, textBudget),
+            textHash: item.preservedTextHash,
+            body: jsonStringPrefixByEncodedUtf8Bytes(item.entry.body, bodyBudget),
+          };
+        });
+        return buildPayload(compactedEntries);
+      };
+      const availableBytes = Math.max(0, MAX_SCRATCHPAD_INDEX_BYTES - emptiedBytes);
+      const maxContentBudget = Math.min(totalSourceBytes, availableBytes);
+      let best = emptiedSerialized;
+      let bestBytes = emptiedBytes;
+      if (maxContentBudget > 0) {
+        const directCandidate = candidateForBudget(maxContentBudget);
+        const directBytes = Buffer.byteLength(directCandidate, "utf8");
+        if (directBytes <= MAX_SCRATCHPAD_INDEX_BYTES) {
+          best = directCandidate;
+          bestBytes = directBytes;
+        } else {
+          let low = 0;
+          let high = maxContentBudget - 1;
+          while (low < high) {
+            const mid = Math.ceil((low + high) / 2);
+            const candidate = candidateForBudget(mid);
+            const candidateBytes = Buffer.byteLength(candidate, "utf8");
+            if (candidateBytes <= MAX_SCRATCHPAD_INDEX_BYTES) {
+              low = mid;
+              best = candidate;
+              bestBytes = candidateBytes;
+            } else {
+              high = mid - 1;
+            }
+          }
+        }
+      }
+      serialized = best;
+      serializedBytes = bestBytes;
+    }
+  }
+  if (entries.length > MAX_INDEXED_SCRATCHPAD_ENTRIES) {
+    return null;
+  }
+  if (serializedBytes > MAX_SCRATCHPAD_INDEX_BYTES) {
+    return null;
+  }
+  if (requiredEntry !== undefined && !entries.includes(requiredEntry)) {
+    return null;
+  }
+  if (hadCheckpoint && !entries.some((entry) => entry.metadata.kind === "checkpoint")) {
+    return null;
   }
   return serialized;
 }
@@ -3031,73 +3456,116 @@ function matchesScratchpadRootIsolation(
   return metadata.scope !== "project";
 }
 
-interface IndexedScratchpadLookup {
-  readonly indexed: ReadonlyArray<IndexedScratchpadEntry>;
-  readonly byIdempotencyKey: ReadonlyMap<string, ReadonlyArray<number>>;
-  readonly byText: ReadonlyMap<string, ReadonlyArray<number>>;
-  readonly usedIndices: Set<number>;
-}
+function matchIndexedScratchpadEntries(
+  parsedEntries: ReadonlyArray<ScratchpadNoteEntry>,
+  indexedEntries: ReadonlyArray<IndexedScratchpadEntry>,
+): ReadonlyArray<IndexedScratchpadEntry | undefined> {
+  const matches = new Array<IndexedScratchpadEntry | undefined>(parsedEntries.length);
+  if (parsedEntries.length === 0 || indexedEntries.length === 0) {
+    return matches;
+  }
 
-function createIndexedScratchpadLookup(
-  indexed: ReadonlyArray<IndexedScratchpadEntry>,
-): IndexedScratchpadLookup {
   const byIdempotencyKey = new Map<string, Array<number>>();
   const byText = new Map<string, Array<number>>();
-  for (let i = 0; i < indexed.length; i += 1) {
-    const entry = indexed[i]!;
+  const byTextHash = new Map<string, Array<number>>();
+  for (let i = 0; i < indexedEntries.length; i += 1) {
+    const entry = indexedEntries[i]!;
     if (entry.idempotencyKey !== undefined) {
       const bucket = byIdempotencyKey.get(entry.idempotencyKey);
       if (bucket === undefined) byIdempotencyKey.set(entry.idempotencyKey, [i]);
       else bucket.push(i);
     }
-    const textBucket = byText.get(entry.text);
-    if (textBucket === undefined) byText.set(entry.text, [i]);
-    else textBucket.push(i);
+    if (entry.textHash !== undefined) {
+      const hashBucket = byTextHash.get(entry.textHash);
+      if (hashBucket === undefined) byTextHash.set(entry.textHash, [i]);
+      else hashBucket.push(i);
+    } else {
+      const textBucket = byText.get(entry.text);
+      if (textBucket === undefined) byText.set(entry.text, [i]);
+      else textBucket.push(i);
+    }
   }
-  return {
-    indexed,
-    byIdempotencyKey,
-    byText,
-    usedIndices: new Set<number>(),
-  };
-}
 
-function findMatchingIndexedEntry(
-  source: ScratchpadNoteEntry,
-  lookup: IndexedScratchpadLookup,
-): IndexedScratchpadEntry | undefined {
-  if (source.idempotencyKey !== undefined) {
-    const bucket = lookup.byIdempotencyKey.get(source.idempotencyKey);
-    if (bucket !== undefined) {
+  const usedIndices = new Set<number>();
+  const sourceTextHashes =
+    byTextHash.size > 0 ? new Array<string | undefined>(parsedEntries.length) : undefined;
+  const getHashBucket = (sourceIndex: number): ReadonlyArray<number> | undefined => {
+    if (sourceTextHashes === undefined) return undefined;
+    let hash = sourceTextHashes[sourceIndex];
+    if (hash === undefined) {
+      hash = sha256Hex(parsedEntries[sourceIndex]!.text);
+      sourceTextHashes[sourceIndex] = hash;
+    }
+    return byTextHash.get(hash);
+  };
+
+  const claimFromBuckets = (
+    sourceIndex: number,
+    predicate: (candidate: IndexedScratchpadEntry) => boolean,
+  ): IndexedScratchpadEntry | undefined => {
+    const buckets = [
+      getHashBucket(sourceIndex),
+      byText.get(parsedEntries[sourceIndex]!.text),
+    ] as const;
+    let bestIdx = -1;
+    for (const bucket of buckets) {
+      if (bucket === undefined) continue;
       for (const idx of bucket) {
-        if (!lookup.usedIndices.has(idx)) {
-          lookup.usedIndices.add(idx);
-          return lookup.indexed[idx];
+        if (bestIdx !== -1 && idx >= bestIdx) break;
+        if (usedIndices.has(idx)) continue;
+        if (predicate(indexedEntries[idx]!)) {
+          bestIdx = idx;
+          break;
         }
       }
     }
-  }
-  const textBucket = lookup.byText.get(source.text);
-  if (textBucket === undefined) return undefined;
-  for (const idx of textBucket) {
-    if (lookup.usedIndices.has(idx)) continue;
-    const candidate = lookup.indexed[idx]!;
-    if (
-      source.timestamp === undefined ||
-      candidate.timestamp === undefined ||
-      candidate.timestamp === source.timestamp
-    ) {
-      lookup.usedIndices.add(idx);
-      return candidate;
+    if (bestIdx === -1) return undefined;
+    usedIndices.add(bestIdx);
+    return indexedEntries[bestIdx];
+  };
+
+  for (let i = 0; i < parsedEntries.length; i += 1) {
+    const idempotencyKey = parsedEntries[i]!.idempotencyKey;
+    if (idempotencyKey === undefined) continue;
+    const bucket = byIdempotencyKey.get(idempotencyKey);
+    if (bucket === undefined) continue;
+    for (const idx of bucket) {
+      if (!usedIndices.has(idx)) {
+        usedIndices.add(idx);
+        matches[i] = indexedEntries[idx];
+        break;
+      }
     }
   }
-  for (const idx of textBucket) {
-    if (!lookup.usedIndices.has(idx)) {
-      lookup.usedIndices.add(idx);
-      return lookup.indexed[idx];
-    }
+
+  for (let i = 0; i < parsedEntries.length; i += 1) {
+    if (matches[i] !== undefined) continue;
+    const timestamp = parsedEntries[i]!.timestamp;
+    if (timestamp === undefined) continue;
+    matches[i] = claimFromBuckets(i, (candidate) => candidate.timestamp === timestamp);
   }
-  return undefined;
+
+  for (let i = 0; i < parsedEntries.length; i += 1) {
+    if (matches[i] !== undefined) continue;
+    if (parsedEntries[i]!.timestamp !== undefined) continue;
+    matches[i] = claimFromBuckets(i, (candidate) => candidate.timestamp === undefined);
+  }
+
+  for (let i = 0; i < parsedEntries.length; i += 1) {
+    if (matches[i] !== undefined) continue;
+    const sourceTimestamp = parsedEntries[i]!.timestamp;
+    matches[i] = claimFromBuckets(
+      i,
+      (candidate) => sourceTimestamp === undefined || candidate.timestamp === undefined,
+    );
+  }
+
+  for (let i = 0; i < parsedEntries.length; i += 1) {
+    if (matches[i] !== undefined) continue;
+    matches[i] = claimFromBuckets(i, () => true);
+  }
+
+  return matches;
 }
 
 function tokenizeQuery(text: string): ReadonlyArray<string> {
@@ -3316,13 +3784,13 @@ const loadEvaluatedScratchpadCandidates = Effect.fn(
       ? normalizeProjectPathForComparison(queryRoot)
       : undefined;
   const normalizedAuthor = filters.author?.trim().toLowerCase();
-  const indexedLookup = createIndexedScratchpadLookup(index.entries);
+  const matchedIndexedEntries = matchIndexedScratchpadEntries(parsedEntries, index.entries);
   const fileHashCache = new Map<string, WorkspaceFileHashCacheEntry>();
   const candidates: Array<EvaluatedScratchpadCandidate> = [];
 
   for (let i = 0; i < parsedEntries.length; i += 1) {
     const source = parsedEntries[i]!;
-    const indexed = findMatchingIndexedEntry(source, indexedLookup);
+    const indexed = matchedIndexedEntries[i];
     const baseMetadata: ScratchpadEntryMetadata = indexed?.metadata ?? {
       id: `legacy_${i}`,
       kind: "note",
@@ -3820,6 +4288,7 @@ function tryMergeDuplicateScratchpadEntry(input: {
         ...(legacyMatch.timestampMs !== undefined ? { timestampMs: legacyMatch.timestampMs } : {}),
         ...(legacyMatch.author !== undefined ? { author: legacyMatch.author } : {}),
         text: legacyMatch.text,
+        textHash: sha256Hex(legacyMatch.text),
         body: input.note,
         metadata,
         updatedAt: input.timestamp,
@@ -3839,7 +4308,13 @@ function tryMergeDuplicateScratchpadEntry(input: {
 const scratchpadTooLarge = () =>
   new OrchestratorMcpFailure({
     code: "invalid_request",
-    message: "Scratchpad notes and checklist must fit within 1 MiB of UTF-8.",
+    message: "Scratchpad notes and checklist must fit within 10 MiB of UTF-8.",
+  });
+
+const scratchpadIndexTooLarge = () =>
+  new OrchestratorMcpFailure({
+    code: "invalid_request",
+    message: "Scratchpad index must fit within 1 MiB of UTF-8.",
   });
 
 function pruneOldScratchpadNotes(updated: ReturnType<typeof appendScratchpadNote>) {
@@ -3917,6 +4392,9 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
             ...sidecar.index,
             entries: [],
           });
+          if (nextIndexRaw === null) {
+            return yield* scratchpadIndexTooLarge();
+          }
           if (nextIndexRaw !== sidecar.raw) {
             yield* publishTeamFile(scope.dir, sidecar.indexPath, nextIndexRaw);
           }
@@ -4011,7 +4489,12 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
               nowMs,
             });
             if (merged !== null) {
-              const nextIndexRaw = encodeScratchpadIndexJson(merged.nextIndex);
+              const nextIndexRaw = encodeScratchpadIndexJson(merged.nextIndex, {
+                requiredEntry: merged.entry,
+              });
+              if (nextIndexRaw === null) {
+                return yield* scratchpadIndexTooLarge();
+              }
               if (nextIndexRaw !== sidecar.raw) {
                 yield* publishTeamFile(scope.dir, sidecar.indexPath, nextIndexRaw);
               }
@@ -4073,13 +4556,15 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
             ...(expiresAt !== undefined ? { expiresAt } : {}),
             contentHash,
           };
+          const renderedText = appendedRendered?.text ?? note;
           const newIndexedEntry: IndexedScratchpadEntry = {
             id: entryId,
             timestamp,
             timestampMs: nowMs,
             ...(input.author?.trim() ? { author: input.author.trim() } : {}),
             ...(input.heading?.trim() ? { heading: input.heading.trim() } : {}),
-            text: appendedRendered?.text ?? note,
+            text: renderedText,
+            textHash: sha256Hex(renderedText),
             body: note,
             ...(trimmedIdempotencyKey !== undefined
               ? { idempotencyKey: trimmedIdempotencyKey }
@@ -4099,10 +4584,16 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
                 }
               : entry,
           );
-          const nextIndexRaw = encodeScratchpadIndexJson({
-            ...sidecar.index,
-            entries: [...updatedEntries, newIndexedEntry],
-          });
+          const nextIndexRaw = encodeScratchpadIndexJson(
+            {
+              ...sidecar.index,
+              entries: [...updatedEntries, newIndexedEntry],
+            },
+            { requiredEntry: newIndexedEntry },
+          );
+          if (nextIndexRaw === null) {
+            return yield* scratchpadIndexTooLarge();
+          }
           if (nextIndexRaw !== sidecar.raw) {
             yield* publishTeamFile(scope.dir, sidecar.indexPath, nextIndexRaw);
           }
@@ -4132,6 +4623,9 @@ export const mutateTeamScratchpad = Effect.fn("TeamScratchpadStore.mutateTeamScr
           ...sidecar.index,
           entries: [],
         });
+        if (nextIndexRaw === null) {
+          return yield* scratchpadIndexTooLarge();
+        }
         if (nextIndexRaw !== sidecar.raw) {
           yield* publishTeamFile(scope.dir, sidecar.indexPath, nextIndexRaw);
         }
@@ -4172,6 +4666,7 @@ export const recordAdaptiveStateToScratchpadStore = Effect.fn(
       let nextContent: string | undefined;
       const nextEntries = [...sidecar.index.entries];
       let checkpointEntryId: string | undefined;
+      let createdCheckpointEntry: IndexedScratchpadEntry | undefined;
 
       if (input.checkpoint !== undefined) {
         const cleanedNote = stripPrivateThinkingBlocks(input.checkpoint.note).trim();
@@ -4207,13 +4702,15 @@ export const recordAdaptiveStateToScratchpadStore = Effect.fn(
               );
               checkpointEntryId = entryId;
               const rendered = updated.entries[updated.entries.length - 1];
-              nextEntries.push({
+              const renderedText = rendered?.text ?? cleanedNote;
+              const checkpointEntry: IndexedScratchpadEntry = {
                 id: entryId,
                 timestamp,
                 timestampMs: nowMs,
                 author: input.checkpoint.author ?? "system",
                 heading: input.checkpoint.heading ?? "Checkpoint",
-                text: rendered?.text ?? cleanedNote,
+                text: renderedText,
+                textHash: sha256Hex(renderedText),
                 body: cleanedNote,
                 ...(trimmedKey !== undefined ? { idempotencyKey: trimmedKey } : {}),
                 metadata: {
@@ -4228,7 +4725,9 @@ export const recordAdaptiveStateToScratchpadStore = Effect.fn(
                   version: 1,
                   contentHash,
                 },
-              });
+              };
+              createdCheckpointEntry = checkpointEntry;
+              nextEntries.push(checkpointEntry);
             }
           }
         }
@@ -4247,7 +4746,7 @@ export const recordAdaptiveStateToScratchpadStore = Effect.fn(
 
       const nextIndex: TeamScratchpadIndexFile = {
         version: 1,
-        entries: nextEntries.slice(-MAX_INDEXED_SCRATCHPAD_ENTRIES),
+        entries: nextEntries,
         ...(input.adaptiveDecision !== undefined
           ? { adaptiveDecision: input.adaptiveDecision }
           : sidecar.index.adaptiveDecision !== undefined
@@ -4263,7 +4762,15 @@ export const recordAdaptiveStateToScratchpadStore = Effect.fn(
             : {}),
       };
 
-      const nextIndexRaw = encodeScratchpadIndexJson(nextIndex);
+      const nextIndexRaw = encodeScratchpadIndexJson(
+        nextIndex,
+        createdCheckpointEntry !== undefined
+          ? { requiredEntry: createdCheckpointEntry }
+          : undefined,
+      );
+      if (nextIndexRaw === null) {
+        return yield* scratchpadIndexTooLarge();
+      }
       if (nextIndexRaw !== sidecar.raw) {
         yield* publishTeamFile(scope.dir, sidecar.indexPath, nextIndexRaw);
       }
@@ -4403,6 +4910,29 @@ function scratchpadPage(
 }
 
 const decodeReservationOption = Schema.decodeUnknownOption(OrchestrationV2FileReservation);
+const RECEIPT_PATCH_FILENAME = /^receipt-patch-[0-9a-f]{64}\.patch$/;
+const MAX_SAVED_RECEIPT_PATCH_BYTES = 2 * 1024 * 1024;
+const receiptPatchFile = (receiptId: string, patchSha256: string) =>
+  `receipt-patch-${sha256Hex(`${receiptId}\0${patchSha256}`)}.patch`;
+
+const TeamCompletionReceiptMetadata = Schema.Struct({
+  terminalKey: Schema.optionalKey(Schema.String),
+  patch: Schema.optionalKey(Schema.String),
+  patchFile: Schema.optionalKey(Schema.String.check(Schema.isPattern(RECEIPT_PATCH_FILENAME))),
+  patchSha256: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))),
+  exactFiles: Schema.optionalKey(Schema.Array(Schema.String)),
+  sealed: Schema.optionalKey(Schema.Boolean),
+});
+type TeamCompletionReceiptRecord = typeof TeamCompletionReceiptMetadata.Type & {
+  readonly receipt: CompletionReceiptSummary;
+};
+export const hasSavedReceiptPatch = (record: typeof TeamCompletionReceiptMetadata.Type) =>
+  typeof record.patch === "string" || typeof record.patchFile === "string";
+const isFinalizedWorktreeReceipt = (record: typeof TeamCompletionReceiptMetadata.Type) =>
+  typeof record.terminalKey === "string" &&
+  record.terminalKey.trim().length > 0 &&
+  hasSavedReceiptPatch(record);
+const decodeReceiptMetadataOption = Schema.decodeUnknownOption(TeamCompletionReceiptMetadata);
 const decodeReceiptOption = Schema.decodeUnknownOption(CompletionReceiptSummary);
 
 interface DecodedReservationsFile {
@@ -4466,12 +4996,16 @@ function encodeReservationsJson(
   )}\n`;
 }
 
-function decodeReceiptsJson(raw: string): ReadonlyArray<CompletionReceiptSummary> {
-  if (raw.trim().length === 0) return [];
+function decodeReceiptRecordsJson(
+  raw: string,
+  strict = false,
+): ReadonlyArray<TeamCompletionReceiptRecord> {
+  if (!strict && raw.trim().length === 0) return [];
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return [];
   }
   const candidates = Array.isArray(parsed)
@@ -4480,16 +5014,44 @@ function decodeReceiptsJson(raw: string): ReadonlyArray<CompletionReceiptSummary
         parsed !== null &&
         Array.isArray((parsed as { readonly receipts?: unknown }).receipts)
       ? (parsed as { readonly receipts: ReadonlyArray<unknown> }).receipts
-      : [];
-  const decoded: Array<CompletionReceiptSummary> = [];
-  for (const item of candidates) {
-    const option = decodeReceiptOption(item);
-    if (Option.isSome(option)) decoded.push(option.value);
+      : undefined;
+  if (candidates === undefined) {
+    if (strict) throw new Error("Expected a delegated receipt array.");
+    return [];
+  }
+  const decoded: TeamCompletionReceiptRecord[] = [];
+  for (const [index, item] of candidates.entries()) {
+    const receipt = decodeReceiptOption(item);
+    const metadata = decodeReceiptMetadataOption(item);
+    if (
+      Option.isSome(receipt) &&
+      Option.isSome(metadata) &&
+      (metadata.value.patchFile === undefined) === (metadata.value.patchSha256 === undefined) &&
+      (metadata.value.patchFile === undefined ||
+        (metadata.value.patchSha256 !== undefined &&
+          metadata.value.patchFile ===
+            receiptPatchFile(receipt.value.id, metadata.value.patchSha256))) &&
+      (metadata.value.exactFiles === undefined || hasSavedReceiptPatch(metadata.value)) &&
+      (metadata.value.sealed !== true || isFinalizedWorktreeReceipt(metadata.value))
+    ) {
+      decoded.push({ receipt: receipt.value, ...metadata.value });
+    } else if (strict) {
+      throw new Error(`Invalid delegated receipt record at index ${index}.`);
+    }
   }
   return decoded;
 }
 
-function encodeReceiptsJson(receipts: ReadonlyArray<CompletionReceiptSummary>): string {
+const decodeStrictReceiptRecords = (current: AuthoritativeScratchpadFile, filePath: string) =>
+  current.exists
+    ? Effect.try({
+        try: () => decodeReceiptRecordsJson(current.raw, true),
+        catch: (cause) => toStoreFailure("decode", filePath, cause),
+      })
+    : Effect.succeed([]);
+
+function encodeReceiptsJson(records: ReadonlyArray<TeamCompletionReceiptRecord>): string {
+  const receipts = records.map(({ receipt, ...metadata }) => ({ ...receipt, ...metadata }));
   return receipts.length === 0 ? "" : `${JSON.stringify({ version: 1, receipts }, null, 2)}\n`;
 }
 
@@ -5171,42 +5733,191 @@ export const transferTeamReservationsByOwner = Effect.fn(
   );
 });
 
-export const listTeamCompletionReceipts = Effect.fn(
-  "TeamScratchpadStore.listTeamCompletionReceipts",
-)(function* (scope: TeamScratchpadScope) {
+export const listTeamCompletionReceiptRecords = Effect.fn(
+  "TeamScratchpadStore.listTeamCompletionReceiptRecords",
+)(function* (scope: TeamScratchpadScope, options?: { readonly strict?: boolean }) {
   yield* assertConfinedTeamFile(scope.dir, scope.receiptsPath);
   const current = yield* readScratchpadFile(scope.receiptsPath).pipe(
     Effect.mapError((cause) => toStoreFailure("read", scope.receiptsPath, cause)),
   );
-  if (!current.exists || current.raw.trim().length === 0) return [];
-  return decodeReceiptsJson(current.raw);
+  if (options?.strict === true)
+    return yield* decodeStrictReceiptRecords(current, scope.receiptsPath);
+  return decodeReceiptRecordsJson(current.raw);
 });
+
+const confinedReceiptPatchPath = Effect.fn("TeamScratchpadStore.confinedReceiptPatchPath")(
+  function* (scope: TeamScratchpadScope, file: string) {
+    const path = yield* Path.Path;
+    const dir = path.resolve(scope.dir);
+    const filePath = path.resolve(dir, file);
+    if (!RECEIPT_PATCH_FILENAME.test(file) || path.relative(dir, filePath) !== file) {
+      return yield* toStoreFailure("decode", scope.receiptsPath);
+    }
+    yield* assertConfinedTeamFile(dir, filePath);
+    return filePath;
+  },
+);
+
+const readVerifiedReceiptPatch = Effect.fn("TeamScratchpadStore.readVerifiedReceiptPatch")(
+  function* (scope: TeamScratchpadScope, record: TeamCompletionReceiptRecord) {
+    const { patchFile, patchSha256 } = record;
+    if (patchFile === undefined) return record.patch;
+    if (
+      patchSha256 === undefined ||
+      !RECEIPT_PATCH_FILENAME.test(patchFile) ||
+      patchFile !== receiptPatchFile(record.receipt.id, patchSha256)
+    ) {
+      return yield* toStoreFailure("decode", scope.receiptsPath);
+    }
+    const path = yield* Path.Path;
+    const dir = path.resolve(scope.dir);
+    const requestedPath = path.join(dir, patchFile);
+    const patch = yield* Effect.tryPromise({
+      try: () =>
+        readConfinedRegularFileUtf8(dir, patchFile, MAX_SAVED_RECEIPT_PATCH_BYTES, patchSha256),
+      catch: (cause) => toStoreFailure("decode", requestedPath, cause),
+    });
+    if (patch === undefined) return yield* toStoreFailure("decode", requestedPath);
+    return patch;
+  },
+);
+
+export const verifyTeamCompletionReceiptPatch = (
+  scope: TeamScratchpadScope,
+  record: TeamCompletionReceiptRecord,
+) => readVerifiedReceiptPatch(scope, record).pipe(Effect.asVoid);
+
+export const readTeamCompletionReceiptPatch = Effect.fn(
+  "TeamScratchpadStore.readTeamCompletionReceiptPatch",
+)(function* (callerId: ThreadId, receiptId: string) {
+  const teamThreadId = yield* resolveTeamThreadId(callerId, { strict: true });
+  if (teamThreadId === null) return undefined;
+  const scope = yield* teamScratchpadScope(teamThreadId);
+  const records = yield* listTeamCompletionReceiptRecords(scope, { strict: true });
+  const record = records.find(({ receipt }) => receipt.id === receiptId);
+  if (record === undefined) return undefined;
+  const patch = yield* readVerifiedReceiptPatch(scope, record);
+  return patch === undefined
+    ? undefined
+    : { receipt: record.receipt, patch, exactFiles: record.exactFiles };
+});
+
+export const listTeamCompletionReceipts = (scope: TeamScratchpadScope) =>
+  listTeamCompletionReceiptRecords(scope).pipe(
+    Effect.map((records) => records.slice(0, MAX_TEAM_RECEIPTS).map(({ receipt }) => receipt)),
+  );
 
 export const recordTeamCompletionReceipt = Effect.fn(
   "TeamScratchpadStore.recordTeamCompletionReceipt",
-)(function* (scope: TeamScratchpadScope, receipt: CompletionReceiptSummary) {
+)(function* (
+  scope: TeamScratchpadScope,
+  receipt: CompletionReceiptSummary,
+  metadata?: Pick<typeof TeamCompletionReceiptMetadata.Type, "terminalKey" | "patch" | "sealed">,
+) {
   const canonicalRoot = canonicalizeTeamRootPath(receipt.root);
-  const normalizedReceipt: CompletionReceiptSummary =
-    canonicalRoot.length > 0 && canonicalRoot !== receipt.root
-      ? { ...receipt, root: TrimmedNonEmptyString.make(canonicalRoot) }
-      : receipt;
+  const exactFiles = metadata?.patch === undefined ? undefined : receipt.files;
+  const normalizedReceipt: CompletionReceiptSummary = {
+    ...receipt,
+    ...(canonicalRoot.length > 0 ? { root: TrimmedNonEmptyString.make(canonicalRoot) } : {}),
+    ...(exactFiles === undefined
+      ? {}
+      : { files: exactFiles.map((file) => file.trim()).filter((file) => file.length > 0) }),
+  };
   return yield* withTeamFileMutation(scope.dir, scope.receiptsPath, (current) =>
-    Effect.sync(() => {
-      const existing = decodeReceiptsJson(current.raw);
-      const next = [
-        normalizedReceipt,
-        ...existing.filter(
+    Effect.flatMap(decodeStrictReceiptRecords(current, scope.receiptsPath), (existing) =>
+      Effect.gen(function* () {
+        const alreadyFinalized = existing.find(
           (candidate) =>
-            candidate.taskId !== normalizedReceipt.taskId && candidate.id !== normalizedReceipt.id,
-        ),
-      ].slice(0, MAX_TEAM_RECEIPTS);
-      return {
-        nextContent: encodeReceiptsJson(next),
-        result: normalizedReceipt,
-      };
-    }),
+            candidate.receipt.taskId === normalizedReceipt.taskId &&
+            (candidate.sealed === true ||
+              (metadata?.terminalKey !== undefined &&
+                candidate.terminalKey === metadata.terminalKey) ||
+              (metadata?.patch === undefined && isFinalizedWorktreeReceipt(candidate))),
+        );
+        if (alreadyFinalized !== undefined) {
+          if (metadata?.patch !== undefined && !hasSavedReceiptPatch(alreadyFinalized)) {
+            return yield* toStoreFailure("decode", scope.receiptsPath);
+          }
+          if (alreadyFinalized.patchFile !== undefined) {
+            yield* readVerifiedReceiptPatch(scope, alreadyFinalized);
+          }
+          return { result: alreadyFinalized.receipt };
+        }
+
+        const { patch, ...receiptMetadata } = metadata ?? {};
+        let patchMetadata: Pick<TeamCompletionReceiptRecord, "patchFile" | "patchSha256"> = {};
+        if (patch !== undefined) {
+          if (Buffer.byteLength(patch, "utf8") > MAX_SAVED_RECEIPT_PATCH_BYTES) {
+            return yield* toStoreFailure("publish", scope.receiptsPath);
+          }
+          const patchSha256 = sha256Hex(patch);
+          const patchFile = receiptPatchFile(normalizedReceipt.id, patchSha256);
+          const filePath = yield* confinedReceiptPatchPath(scope, patchFile);
+          patchMetadata = { patchFile, patchSha256 };
+          const fs = yield* FileSystem.FileSystem;
+          const exists = yield* fs
+            .exists(filePath)
+            .pipe(Effect.mapError((cause) => toStoreFailure("read", filePath, cause)));
+          if (!exists) {
+            yield* publishTeamFile(scope.dir, filePath, patch, { keepEmpty: true });
+          }
+          yield* readVerifiedReceiptPatch(scope, {
+            receipt: normalizedReceipt,
+            ...patchMetadata,
+          });
+        }
+        const next = [
+          {
+            receipt: normalizedReceipt,
+            ...receiptMetadata,
+            ...patchMetadata,
+            ...(exactFiles === undefined ? {} : { exactFiles }),
+          },
+          ...existing.filter(
+            ({ receipt: candidate }) =>
+              candidate.taskId !== normalizedReceipt.taskId &&
+              candidate.id !== normalizedReceipt.id,
+          ),
+        ].filter(
+          (candidate, index) => index < MAX_TEAM_RECEIPTS || isFinalizedWorktreeReceipt(candidate),
+        );
+        return {
+          nextContent: encodeReceiptsJson(next),
+          result: normalizedReceipt,
+        };
+      }),
+    ),
   );
 });
+
+export const sealTeamWorktreeReceipt = Effect.fn("TeamScratchpadStore.sealTeamWorktreeReceipt")(
+  function* (scope: TeamScratchpadScope, taskId: NodeId, terminalKey: string) {
+    return yield* withTeamFileMutation(scope.dir, scope.receiptsPath, (current) =>
+      Effect.flatMap(decodeStrictReceiptRecords(current, scope.receiptsPath), (records) =>
+        Effect.gen(function* () {
+          const record = records.find(
+            (candidate) =>
+              candidate.receipt.taskId === taskId && isFinalizedWorktreeReceipt(candidate),
+          );
+          if (record === undefined || record.terminalKey !== terminalKey) return { result: false };
+          if (record.patchFile !== undefined) {
+            const verified = yield* readVerifiedReceiptPatch(scope, record).pipe(Effect.result);
+            if (Result.isFailure(verified)) return { result: false };
+          }
+          if (record.sealed === true) return { result: true };
+          return {
+            nextContent: encodeReceiptsJson(
+              records.map((candidate) =>
+                candidate === record ? { ...record, sealed: true } : candidate,
+              ),
+            ),
+            result: true,
+          };
+        }),
+      ),
+    );
+  },
+);
 
 export interface TeamDelegatedTaskContext {
   readonly taskId: NodeId;
@@ -5221,6 +5932,13 @@ export interface TeamDelegatedTaskContext {
   readonly ownerRole?: string | undefined;
   readonly baseSha: string | null;
   readonly reviewDiffFingerprint?: string | undefined;
+  readonly receiptGitBaseline?:
+    | DelegatedTaskGitBaseline
+    | { readonly state: "pending" }
+    | undefined;
+  readonly receiptWorktree?: DelegatedTaskExistingWorktree | undefined;
+  readonly receiptSealed?: boolean | undefined;
+  readonly receiptFinalizedKey?: string | undefined;
   readonly root?: string | undefined;
   readonly handoffTaskIds?: ReadonlyArray<NodeId> | undefined;
   readonly recordToScratchpad?:
@@ -5245,6 +5963,12 @@ const TeamDelegatedTaskContextSchema = Schema.Struct({
   ownerRole: Schema.optionalKey(Schema.String),
   baseSha: Schema.NullOr(Schema.String),
   reviewDiffFingerprint: Schema.optionalKey(Schema.String),
+  receiptGitBaseline: Schema.optionalKey(
+    Schema.Union([DelegatedTaskGitBaseline, Schema.Struct({ state: Schema.Literal("pending") })]),
+  ),
+  receiptWorktree: Schema.optionalKey(DelegatedTaskExistingWorktree),
+  receiptSealed: Schema.optionalKey(Schema.Boolean),
+  receiptFinalizedKey: Schema.optionalKey(Schema.String),
   root: Schema.optionalKey(Schema.String),
   handoffTaskIds: Schema.optionalKey(Schema.Array(Schema.String)),
   recordToScratchpad: Schema.optionalKey(
@@ -5290,12 +6014,32 @@ function decodeDelegatedTasksJson(
   return decoded;
 }
 
+const decodeStrictDelegatedTaskHistory = (
+  current: AuthoritativeScratchpadFile,
+  filePath: string,
+) =>
+  current.exists
+    ? Effect.try({
+        try: () => decodeDelegatedTasksJson(current.raw, true),
+        catch: (cause) => toStoreFailure("decode", filePath, cause),
+      })
+    : Effect.succeed([]);
+
 function encodeDelegatedTasksJson(tasks: ReadonlyArray<TeamDelegatedTaskContext>): string {
   return tasks.length === 0 ? "" : `${JSON.stringify({ version: 1, tasks }, null, 2)}\n`;
 }
 
-function isUnsettledDelegatedTaskContext(entry: TeamDelegatedTaskContext): boolean {
+function isUnsettledDelegatedTaskContext(
+  entry: TeamDelegatedTaskContext,
+  sealedReceipts?: ReadonlySet<NodeId>,
+): boolean {
   if (entry.registrationState === "intent") return true;
+  if (
+    sealedReceipts !== undefined &&
+    (entry.receiptGitBaseline !== undefined || entry.receiptWorktree !== undefined) &&
+    !sealedReceipts.has(entry.taskId)
+  )
+    return true;
   if (entry.checklistItemId === undefined && entry.recordToScratchpad === undefined) {
     return false;
   }
@@ -5311,10 +6055,25 @@ function isUnsettledDelegatedTaskContext(entry: TeamDelegatedTaskContext): boole
 
 function pruneDelegatedTaskContexts(
   entries: ReadonlyArray<TeamDelegatedTaskContext>,
+  sealedReceipts: ReadonlySet<NodeId>,
 ): ReadonlyArray<TeamDelegatedTaskContext> {
+  const byTaskId = new Map(entries.map((entry) => [entry.taskId, entry]));
+  const retained = new Set<NodeId>();
+  for (const entry of entries) {
+    if (entry.receiptSealed !== true && !isUnsettledDelegatedTaskContext(entry, sealedReceipts))
+      continue;
+    let ancestor: TeamDelegatedTaskContext | undefined = entry;
+    while (ancestor !== undefined && !retained.has(ancestor.taskId)) {
+      retained.add(ancestor.taskId);
+      ancestor =
+        ancestor.resumedFromTaskId === undefined
+          ? undefined
+          : byTaskId.get(ancestor.resumedFromTaskId);
+    }
+  }
   let settledCount = 0;
   return entries.filter((candidate) => {
-    if (isUnsettledDelegatedTaskContext(candidate)) return true;
+    if (retained.has(candidate.taskId)) return true;
     settledCount += 1;
     return settledCount <= MAX_TEAM_DELEGATED_TASKS;
   });
@@ -5330,21 +6089,49 @@ export const recordTeamDelegatedTaskContext = Effect.fn(
   const path = yield* Path.Path;
   const filePath = path.join(scope.dir, TEAM_DELEGATED_TASKS_FILE_NAME);
   return yield* withTeamFileMutation(scope.dir, filePath, (current) =>
-    Effect.sync(() => {
-      const existing = decodeDelegatedTasksJson(current.raw);
-      const next = pruneDelegatedTaskContexts([
-        entry,
-        ...existing.filter(
-          (candidate) =>
-            candidate.taskId !== entry.taskId &&
-            (entry.commandId === undefined || candidate.commandId !== entry.commandId),
-        ),
-      ]);
-      return {
-        nextContent: encodeDelegatedTasksJson(next),
-        result: entry,
-      };
-    }),
+    decodeStrictDelegatedTaskHistory(current, filePath).pipe(
+      Effect.flatMap(
+        Effect.fnUntraced(function* (existing) {
+          const previous = existing.find((candidate) => candidate.taskId === entry.taskId);
+          const recorded = {
+            ...entry,
+            receiptSealed:
+              previous?.receiptSealed === true || entry.receiptSealed === true ? true : undefined,
+            receiptFinalizedKey: entry.receiptFinalizedKey ?? previous?.receiptFinalizedKey,
+          } satisfies TeamDelegatedTaskContext;
+          const entries = [
+            recorded,
+            ...existing.filter(
+              (candidate) =>
+                candidate.taskId !== entry.taskId &&
+                (entry.commandId === undefined || candidate.commandId !== entry.commandId),
+            ),
+          ];
+          let next: ReadonlyArray<TeamDelegatedTaskContext> = entries;
+          if (entries.length > MAX_TEAM_DELEGATED_TASKS) {
+            const receipts = yield* Effect.result(
+              listTeamCompletionReceiptRecords(scope, { strict: true }),
+            );
+            if (Result.isSuccess(receipts)) {
+              next = pruneDelegatedTaskContexts(
+                entries,
+                new Set(
+                  receipts.success
+                    .filter(
+                      (record) => record.sealed === true && isFinalizedWorktreeReceipt(record),
+                    )
+                    .map(({ receipt }) => receipt.taskId),
+                ),
+              );
+            }
+          }
+          return {
+            nextContent: encodeDelegatedTasksJson(next),
+            result: recorded,
+          };
+        }),
+      ),
+    ),
   );
 });
 
@@ -5357,23 +6144,24 @@ export const removeUncommittedTeamDelegatedTaskIntent = Effect.fn(
   const path = yield* Path.Path;
   const filePath = path.join(scope.dir, TEAM_DELEGATED_TASKS_FILE_NAME);
   return yield* withTeamFileMutation(scope.dir, filePath, (current) =>
-    Effect.sync(() => {
-      const existing = decodeDelegatedTasksJson(current.raw);
-      const next = existing.filter(
-        (candidate) =>
-          !(
-            candidate.registrationState === "intent" &&
-            (candidate.taskId === input.taskId || candidate.commandId === input.commandId)
-          ),
-      );
-      if (next.length === existing.length) {
-        return { result: undefined };
-      }
-      return {
-        nextContent: encodeDelegatedTasksJson(next),
-        result: undefined,
-      };
-    }),
+    decodeStrictDelegatedTaskHistory(current, filePath).pipe(
+      Effect.map((existing) => {
+        const next = existing.filter(
+          (candidate) =>
+            !(
+              candidate.registrationState === "intent" &&
+              (candidate.taskId === input.taskId || candidate.commandId === input.commandId)
+            ),
+        );
+        if (next.length === existing.length) {
+          return { result: undefined };
+        }
+        return {
+          nextContent: encodeDelegatedTasksJson(next),
+          result: undefined,
+        };
+      }),
+    ),
   );
 });
 
@@ -5386,11 +6174,7 @@ export const readTeamDelegatedTaskBudgetHistory = Effect.fn(
   const current = yield* readScratchpadFile(filePath).pipe(
     Effect.mapError((cause) => toStoreFailure("read", filePath, cause)),
   );
-  if (!current.exists) return [];
-  return yield* Effect.try({
-    try: () => decodeDelegatedTasksJson(current.raw, true),
-    catch: (cause) => toStoreFailure("decode", filePath, cause),
-  });
+  return yield* decodeStrictDelegatedTaskHistory(current, filePath);
 });
 
 export const readTeamDelegatedTaskContext = Effect.fn(
@@ -5524,7 +6308,7 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
       readonly terminalRunId: RunId | null | undefined;
       readonly terminalStatus: NonNullable<ReturnType<typeof delegatedTaskTerminalStatus>>;
       readonly verbatimSummary?: string | null | undefined;
-      readonly receiptFinalized?: boolean | undefined;
+      readonly receiptFinalized?: boolean | "not_applicable" | undefined;
     },
   ) {
     const { taskId, terminalRunId, terminalStatus, verbatimSummary, receiptFinalized } = input;
@@ -5536,6 +6320,9 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
           readTeamDelegatedTaskContext(scope, taskId),
         );
         if (context === undefined) return;
+        // A settlement write can prune history, so it must not race receipt sealing at admission.
+        const recordSettlement = (entry: TeamDelegatedTaskContext) =>
+          withTeamDelegatedTaskRegistration(scope, recordTeamDelegatedTaskContext(scope, entry));
         const { checklistItemId, recordToScratchpad, ownerRole, claimToken } = context;
         if (checklistItemId === undefined && recordToScratchpad === undefined) return;
         const settlementKey = `${taskId}:${terminalRunId ?? "none"}:${terminalStatus}`;
@@ -5546,16 +6333,41 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
           const currentItem = checklistBefore.items.find((item) => item.id === checklistItemId);
           const blockedByDistillation =
             completed && currentItem !== undefined && isLessonDistillationPending(currentItem);
-          const persistedReceipt = yield* listTeamCompletionReceipts(scope).pipe(
-            Effect.map((receipts) => receipts.find((candidate) => candidate.taskId === taskId)),
-            Effect.catchCause(() => Effect.undefined),
+          const receipts = yield* Effect.result(
+            listTeamCompletionReceiptRecords(scope, { strict: true }),
           );
+          const requiresSavedPatch =
+            context.receiptGitBaseline !== undefined ||
+            context.receiptWorktree !== undefined ||
+            context.receiptSealed === true;
+          const persistedRecord = Result.isSuccess(receipts)
+            ? receipts.success.find(
+                (record) =>
+                  record.receipt.taskId === taskId &&
+                  (!requiresSavedPatch || hasSavedReceiptPatch(record)) &&
+                  (record.sealed === true ||
+                    record.terminalKey === undefined ||
+                    record.terminalKey === settlementKey),
+              )
+            : undefined;
+          const patchVerified =
+            persistedRecord?.patchFile === undefined ||
+            Result.isSuccess(
+              yield* Effect.result(readVerifiedReceiptPatch(scope, persistedRecord)),
+            );
+          const persistedReceipt = patchVerified ? persistedRecord?.receipt : undefined;
+          const requiresPersistedReceipt =
+            requiresSavedPatch ||
+            context.root !== undefined ||
+            context.receiptFinalizedKey !== undefined;
           const receiptReady =
-            receiptFinalized === false
-              ? false
-              : receiptFinalized === true ||
-                persistedReceipt !== undefined ||
-                context.childThreadId === null;
+            Result.isSuccess(receipts) &&
+            patchVerified &&
+            receiptFinalized !== false &&
+            (persistedReceipt !== undefined ||
+              (receiptFinalized !== true &&
+                !requiresPersistedReceipt &&
+                (context.childThreadId === null || receiptFinalized === "not_applicable")));
           let nextChecklistSettledKey: string | undefined = settlementKey;
           if (currentItem !== undefined && currentItem.circuitBreakerTripped !== true) {
             if (isReviewOwnerRole(ownerRole)) {
@@ -5564,7 +6376,9 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
               } else {
                 const verdict = parseReviewVerdict(verbatimSummary);
                 const reviewPassed =
-                  completed && verdict === "pass" && persistedReceipt?.status !== "failed";
+                  completed &&
+                  verdict === "pass" &&
+                  (persistedReceipt === undefined || persistedReceipt.status === "passed");
                 if (reviewPassed && !blockedByDistillation) {
                   const nowIso = DateTime.formatIso(yield* DateTime.now);
                   const verifierRole = ownerRole?.trim().toLowerCase();
@@ -5651,6 +6465,8 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
                   nextChecklistSettledKey = pendingReceiptKey;
                 }
               }
+            } else if (completed && !receiptReady) {
+              nextChecklistSettledKey = undefined;
             } else {
               const targetStatus: ChecklistItemStatus =
                 completed && !blockedByDistillation ? "completed" : "pending";
@@ -5681,7 +6497,7 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
             nextChecklistSettledKey !== undefined &&
             nextChecklistSettledKey !== context.checklistSettledKey
           ) {
-            context = yield* recordTeamDelegatedTaskContext(scope, {
+            context = yield* recordSettlement({
               ...context,
               checklistSettledKey: nextChecklistSettledKey,
             });
@@ -5690,7 +6506,7 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
         if (context.scratchpadRecordedKey === settlementKey) return;
         const summary = verbatimSummary ?? "";
         if (completed && (recordToScratchpad === undefined || !hasDelegatedFinalSummary(summary))) {
-          yield* recordTeamDelegatedTaskContext(scope, {
+          yield* recordSettlement({
             ...context,
             scratchpadRecordedKey: settlementKey,
           });
@@ -5720,7 +6536,7 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
             preserveVerbatim: true,
           }).pipe(
             Effect.andThen(
-              recordTeamDelegatedTaskContext(scope, {
+              recordSettlement({
                 ...context,
                 scratchpadRecordedKey: settlementKey,
               }),
@@ -5765,11 +6581,14 @@ export const readTeamScratchpad = Effect.fn("TeamScratchpadStore.readTeamScratch
   if (scratchpadIndex.entries.length > 0 && scratchpad.raw.trim().length > 0) {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const parsedEntries = parseScratchpad(scratchpad.raw).entries;
-    const indexedLookup = createIndexedScratchpadLookup(scratchpadIndex.entries);
+    const matchedIndexedEntries = matchIndexedScratchpadEntries(
+      parsedEntries,
+      scratchpadIndex.entries,
+    );
     const fileHashCache = new Map<string, WorkspaceFileHashCacheEntry>();
     metadataByEntryIndex = new Map();
     for (let i = 0; i < parsedEntries.length; i += 1) {
-      const indexed = findMatchingIndexedEntry(parsedEntries[i]!, indexedLookup);
+      const indexed = matchedIndexedEntries[i];
       if (indexed === undefined) continue;
       const staleness = yield* evaluateMetadataStaleness(
         indexed.metadata,

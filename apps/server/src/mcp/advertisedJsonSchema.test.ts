@@ -1,9 +1,27 @@
+import { MAX_VERIFICATION_EVIDENCE_PER_ITEM } from "@egresscode/contracts";
+import {
+  DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+  MAX_TEAM_SCRATCHPAD_FILE_BYTES,
+  MAX_THREAD_SCRATCHPAD_WS_LIMIT,
+} from "@egresscode/shared/scratchpad";
 import { expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import {
+  LessonToolkit,
+  MAX_READ_LIMIT,
+  MAX_READ_MAX_BYTES,
+  MIN_READ_MAX_BYTES,
+} from "./toolkits/lesson/tools.ts";
+import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
+import {
+  MAX_BATCH_READ_SLICES,
+  MAX_DIFF_MAX_LINES,
+  MAX_READ_LINES,
+} from "./toolkits/workspace/limits.ts";
 import { WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
 
 it("drops JSON noise, merges tagged unions, and keeps null where it is required", () => {
@@ -111,9 +129,17 @@ it("omits UnadvertisedAliases from top-level and nested object properties", () =
     ]),
   );
 
-  expect(topProperties.max_lines).toMatchObject({ type: "integer", minimum: 1, maximum: 200 });
-  expect(itemProperties.max_lines).toMatchObject({ type: "integer", minimum: 1, maximum: 200 });
-  expect(readsSchema.maxItems).toBe(6);
+  expect(topProperties.max_lines).toMatchObject({
+    type: "integer",
+    minimum: 1,
+    maximum: MAX_READ_LINES,
+  });
+  expect(itemProperties.max_lines).toMatchObject({
+    type: "integer",
+    minimum: 1,
+    maximum: MAX_READ_LINES,
+  });
+  expect(readsSchema.maxItems).toBe(MAX_BATCH_READ_SLICES);
   expect(topProperties.symbol).toMatchObject({ type: "string", minLength: 1, maxLength: 256 });
   expect(itemProperties.symbol).toMatchObject({ type: "string", minLength: 1, maxLength: 256 });
   expect(topProperties.context_lines).toMatchObject({ type: "integer", minimum: 0, maximum: 20 });
@@ -137,4 +163,77 @@ it("omits UnadvertisedAliases from top-level and nested object properties", () =
     force: true,
     reads: [{ path: "src/b.ts", symbol: "helper", contextLines: 2, force: false }],
   });
+});
+
+it("advertises aligned workspace, lesson, scratchpad, and checklist schema bounds", () => {
+  const propertiesOf = (tool: Parameters<typeof advertisedJsonSchema>[0]) =>
+    ((advertisedJsonSchema(tool) as { properties?: Record<string, Record<string, unknown>> })
+      .properties ?? {}) as Record<string, Record<string, unknown>>;
+
+  const diffProps = propertiesOf(WorkspaceToolkit.tools.ec_diff);
+  expect(diffProps.maxLines).toMatchObject({
+    type: "integer",
+    minimum: 1,
+    maximum: MAX_DIFF_MAX_LINES,
+  });
+  expect(diffProps.paths).toMatchObject({ maxItems: 200 });
+
+  const lessonReadProps = propertiesOf(LessonToolkit.tools.ec_lesson_read);
+  expect(lessonReadProps.limit).toMatchObject({
+    type: "integer",
+    minimum: 1,
+    maximum: MAX_READ_LIMIT,
+  });
+  expect(lessonReadProps.maxBytes).toMatchObject({
+    type: "integer",
+    minimum: MIN_READ_MAX_BYTES,
+    maximum: MAX_READ_MAX_BYTES,
+  });
+
+  const lessonAddProps = propertiesOf(LessonToolkit.tools.ec_lesson_add);
+  expect(lessonAddProps.text).toMatchObject({
+    type: "string",
+    minLength: 1,
+    maxLength: 500,
+  });
+
+  const scratchpadProps = propertiesOf(ScratchpadToolkit.tools.ec_scratchpad);
+  expect(scratchpadProps.maxBytes).toMatchObject({
+    type: "integer",
+    minimum: 1,
+    maximum: DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+  });
+  expect(scratchpadProps.limit).toMatchObject({
+    type: "integer",
+    minimum: 1,
+    maximum: MAX_THREAD_SCRATCHPAD_WS_LIMIT,
+  });
+  expect(scratchpadProps.tail).toMatchObject({
+    type: "integer",
+    minimum: 1,
+    maximum: MAX_THREAD_SCRATCHPAD_WS_LIMIT,
+  });
+  expect(scratchpadProps.files).toMatchObject({ maxItems: 100 });
+  expect(scratchpadProps.note).toMatchObject({
+    type: "string",
+    maxLength: MAX_TEAM_SCRATCHPAD_FILE_BYTES,
+  });
+
+  const checklistSchema = advertisedJsonSchema(ScratchpadToolkit.tools.ec_checklist) as {
+    properties?: Record<string, Record<string, unknown>>;
+    $defs?: Record<string, Record<string, unknown>>;
+  };
+  const checklistProps = checklistSchema.properties ?? {};
+  const resolveRef = (
+    node: Record<string, unknown> | undefined,
+    defs: Record<string, Record<string, unknown>> | undefined,
+  ) =>
+    typeof node?.$ref === "string" && node.$ref.startsWith("#/$defs/")
+      ? defs?.[node.$ref.slice("#/$defs/".length)]
+      : node;
+  expect(resolveRef(checklistProps.verificationEvidence, checklistSchema.$defs)).toMatchObject({
+    type: "array",
+    maxItems: MAX_VERIFICATION_EVIDENCE_PER_ITEM,
+  });
+  expect(checklistProps.files).toMatchObject({ maxItems: 100 });
 });

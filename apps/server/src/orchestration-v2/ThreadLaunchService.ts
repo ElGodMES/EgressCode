@@ -8,6 +8,7 @@ import {
   CommandId,
   type ChatAttachment,
   type MessageId,
+  type NodeId,
   type ModelSelection,
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
@@ -51,6 +52,14 @@ import {
 } from "@egresscode/shared/git";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as ServerConfig from "../config.ts";
+import {
+  captureDelegatedTaskGitBaseline,
+  DelegatedTaskGitBaseline,
+  GitReceiptError,
+  matchesGitReceiptRootDirectory,
+  verifyDelegatedTaskExistingWorktree,
+} from "../mcp/delegatedTaskReceiptGitState.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -58,6 +67,18 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  type TeamDelegatedTaskContext,
+  type TeamScratchpadScope,
+  hasSavedReceiptPatch,
+  listTeamCompletionReceiptRecords,
+  readTeamDelegatedTaskBudgetHistory,
+  readTeamDelegatedTaskContext,
+  recordTeamDelegatedTaskContext,
+  resolveTeamThreadId,
+  teamScratchpadScope,
+  withTeamDelegatedTaskRegistration,
+} from "../teamScratchpadStore.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { linkWorktreeNodeModules } from "../workspace/worktreeNodeModules.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
@@ -205,6 +226,11 @@ type PreparationInput = Pick<
   "commandId" | "projectId" | "workspaceStrategy" | "initialMessage"
 > & {
   readonly reusedWorktree?: { readonly baseRef: string; readonly sourceRoot?: string | undefined };
+  readonly receiptTask?: {
+    readonly id: NodeId;
+    readonly ownerThreadId: ThreadId;
+    readonly workspace: "root" | "worktree" | "existing_worktree";
+  };
   readonly worktreeBindingProjectId?: ProjectId;
 };
 
@@ -221,6 +247,15 @@ export interface ThreadLaunchResult {
   readonly resumed: boolean;
   readonly sequence?: number;
 }
+
+const sameReceiptBaselineEntries = Schema.toEquivalence(DelegatedTaskGitBaseline.fields.entries);
+const sameReceiptBaselineIgnored = (
+  left: DelegatedTaskGitBaseline["ignored"],
+  right: DelegatedTaskGitBaseline["ignored"],
+): boolean =>
+  left === undefined || right === undefined
+    ? left === right
+    : left.length === right.length && left.every((entry, index) => entry === right[index]);
 
 export class ThreadLaunchError extends Schema.TaggedError<ThreadLaunchError>()(
   "ThreadLaunchError",
@@ -359,6 +394,7 @@ const make = Effect.gen(function* () {
   const terminals = yield* TerminalManager.TerminalManager;
   const git = yield* GitWorkflow.GitWorkflowService;
   const worktrees = yield* GitVcsDriver.GitVcsDriver;
+  const configOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const checkpointStore = yield* CheckpointStore.CheckpointStore;
   const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
@@ -690,6 +726,115 @@ const make = Effect.gen(function* () {
     const project =
       workspaceRoot === projectBase.workspaceRoot ? projectBase : { ...projectBase, workspaceRoot };
 
+    const withReceiptContext = Effect.fn("ThreadLaunchService.withReceiptContext")(function* <
+      A,
+      E,
+      R,
+    >(
+      action: (
+        scope: TeamScratchpadScope,
+        context: TeamDelegatedTaskContext,
+      ) => Effect.Effect<A, E, R>,
+    ) {
+      const task = input.receiptTask;
+      if (task === undefined) return undefined;
+      const required = task.workspace !== "root";
+      const missing = new GitReceiptError({
+        message: "The delegated Git receipt context is missing or incomplete.",
+      });
+      if (Option.isNone(configOption)) {
+        if (required) return yield* missing;
+        return undefined;
+      }
+      const teamThreadId = yield* resolveTeamThreadId(task.ownerThreadId, { strict: true }).pipe(
+        Effect.provideService(ThreadManagement.ThreadManagementService, threads),
+      );
+      if (teamThreadId === null) {
+        if (required) return yield* missing;
+        return undefined;
+      }
+      return yield* Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(teamThreadId);
+        return yield* withTeamDelegatedTaskRegistration(
+          scope,
+          Effect.gen(function* () {
+            const history = required ? yield* readTeamDelegatedTaskBudgetHistory(scope) : undefined;
+            const context =
+              history !== undefined
+                ? history.find((candidate) => candidate.taskId === task.id)
+                : yield* readTeamDelegatedTaskContext(scope, task.id);
+            if (context?.childThreadId !== threadId) {
+              if (required) return yield* missing;
+              return undefined;
+            }
+            let needsBaseline = required;
+            if (context.resumedFromTaskId !== undefined) {
+              const source = (history ?? (yield* readTeamDelegatedTaskBudgetHistory(scope))).find(
+                (candidate) => candidate.taskId === context.resumedFromTaskId,
+              );
+              const sourceBaseline = source?.receiptGitBaseline;
+              const sourceIdentity = source?.receiptWorktree;
+              const receipts = yield* listTeamCompletionReceiptRecords(scope, {
+                strict: true,
+              }).pipe(Effect.mapError(() => missing));
+              const managedSource =
+                sourceBaseline !== undefined ||
+                sourceIdentity !== undefined ||
+                (source === undefined &&
+                  receipts.some(
+                    (record) =>
+                      record.receipt.taskId === context.resumedFromTaskId &&
+                      hasSavedReceiptPatch(record),
+                  ));
+              needsBaseline =
+                task.workspace === "worktree" ||
+                managedSource ||
+                context.receiptGitBaseline !== undefined ||
+                context.receiptWorktree !== undefined;
+              if (managedSource && task.workspace !== "worktree") {
+                const baseline = context.receiptGitBaseline;
+                const identity = context.receiptWorktree;
+                const expectedIdentity =
+                  sourceIdentity ??
+                  (sourceBaseline?.state === "captured" ? sourceBaseline : undefined);
+                if (
+                  task.workspace !== "existing_worktree" ||
+                  identity === undefined ||
+                  expectedIdentity === undefined ||
+                  identity.directoryIdentity !== expectedIdentity.directoryIdentity ||
+                  path.relative(identity.gitDir, expectedIdentity.gitDir) !== "" ||
+                  path.relative(identity.root, expectedIdentity.root) !== "" ||
+                  path.relative(identity.commonDir, expectedIdentity.commonDir) !== "" ||
+                  (sourceBaseline?.state === "captured" &&
+                    (baseline?.state !== "captured" ||
+                      baseline.directoryIdentity !== sourceBaseline.directoryIdentity ||
+                      baseline.head !== sourceBaseline.head ||
+                      baseline.ignoredTruncated !== sourceBaseline.ignoredTruncated ||
+                      !sameReceiptBaselineIgnored(baseline.ignored, sourceBaseline.ignored) ||
+                      !sameReceiptBaselineEntries(baseline.entries, sourceBaseline.entries) ||
+                      path.relative(baseline.root, sourceBaseline.root) !== "" ||
+                      path.relative(baseline.gitDir, sourceBaseline.gitDir) !== "" ||
+                      path.relative(baseline.commonDir, sourceBaseline.commonDir) !== ""))
+                )
+                  return yield* missing;
+              }
+            }
+            if (
+              needsBaseline &&
+              (context.receiptGitBaseline === undefined ||
+                (task.workspace === "existing_worktree" && context.receiptWorktree === undefined))
+            )
+              return yield* missing;
+            return yield* action(scope, context);
+          }),
+        );
+      }).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, configOption.value),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+    });
+
     const reused = input.reusedWorktree;
     const tracked = input.workspaceStrategy.type === "worktree" || reused !== undefined;
     let createdWorktreePath: string | null = null;
@@ -799,6 +944,21 @@ const make = Effect.gen(function* () {
     }
     yield* Effect.gen(function* () {
       const initialMessage = input.initialMessage;
+      const receiptWorktree = yield* withReceiptContext((_, context) =>
+        Effect.succeed(context.receiptWorktree),
+      ).pipe(Effect.mapError(mapError(input, "release-run", threadId)));
+      const existingReceiptWorktree =
+        input.workspaceStrategy.type === "existing_worktree" ? receiptWorktree : undefined;
+      if (
+        existingReceiptWorktree !== undefined &&
+        input.workspaceStrategy.type === "existing_worktree"
+      ) {
+        yield* verifyDelegatedTaskExistingWorktree(
+          worktrees.execute,
+          input.workspaceStrategy.worktreePath,
+          existingReceiptWorktree,
+        ).pipe(Effect.mapError(mapError(input, "release-run", threadId)));
+      }
       const generateBranchNameFor = Effect.fn("ThreadLaunchService.generateBranchNameFor")(
         function* (cwd: string, message: ThreadLaunchInitialMessage) {
           const settings = resolveProjectSettings(
@@ -1093,6 +1253,7 @@ const make = Effect.gen(function* () {
 
       if (
         reused === undefined &&
+        existingReceiptWorktree === undefined &&
         worktreePath !== null &&
         branch !== null &&
         initialMessage !== undefined &&
@@ -1228,7 +1389,7 @@ const make = Effect.gen(function* () {
         yield* verifyCheckout(run.preparedWorktreeRoot, run.preparedWorktreeBranch);
       }
       const setup =
-        worktreePath === null
+        worktreePath === null || existingReceiptWorktree !== undefined
           ? ({ status: "no-script" } as const)
           : yield* setupScripts
               .runForThread({
@@ -1305,7 +1466,11 @@ const make = Effect.gen(function* () {
       // A synchronous setup may already have installed dependencies, so only
       // link what is still absent; an async installer could still write into
       // a link's target, which is the source checkout's own node_modules.
-      if (worktreePath !== null && !(setup.status === "started" && setup.async)) {
+      if (
+        worktreePath !== null &&
+        existingReceiptWorktree === undefined &&
+        !(setup.status === "started" && setup.async)
+      ) {
         yield* linkWorktreeNodeModules({
           sourceRoot: project.workspaceRoot,
           worktreePath,
@@ -1323,6 +1488,82 @@ const make = Effect.gen(function* () {
       }
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);
+      yield* withReceiptContext((scope, context) =>
+        Effect.gen(function* () {
+          if (context.receiptGitBaseline?.state !== "pending") return;
+          if (worktreePath === null) {
+            return yield* new GitReceiptError({
+              message: "The delegated Git receipt has no prepared worktree.",
+            });
+          }
+          const receiptGitBaseline = yield* captureDelegatedTaskGitBaseline(
+            worktrees.execute,
+            worktreePath,
+            existingReceiptWorktree,
+          );
+          yield* recordTeamDelegatedTaskContext(scope, { ...context, receiptGitBaseline });
+        }),
+      ).pipe(Effect.mapError(mapError(input, "release-run", threadId)));
+      if (existingReceiptWorktree !== undefined && worktreePath !== null) {
+        const isRegisteredInRepository = (repository: string) =>
+          worktrees.listWorktreePaths(repository).pipe(
+            Effect.flatMap((listed) =>
+              Effect.findFirst(listed, (candidate) =>
+                matchesGitReceiptRootDirectory(candidate, existingReceiptWorktree),
+              ),
+            ),
+            Effect.map(Option.isSome),
+          );
+        const registered =
+          existingReceiptWorktree.kind === "reused"
+            ? yield* isRegisteredInRepository(workspaceRoot).pipe(
+                Effect.mapError(mapError(input, "release-run", threadId)),
+              )
+            : yield* Effect.gen(function* () {
+                if (
+                  yield* isRegisteredInRepository(workspaceRoot).pipe(
+                    Effect.orElseSucceed(() => false),
+                  )
+                ) {
+                  return true;
+                }
+                const settings = yield* serverSettings.getSettings.pipe(
+                  Effect.mapError(mapError(input, "release-run", threadId)),
+                );
+                const { additionalWorkspaceRoots } = resolveProjectSettings(
+                  settings,
+                  input.projectId,
+                  projectBase,
+                ).settings;
+                for (const root of additionalWorkspaceRoots) {
+                  if (!isAbsoluteLaunchDirectory(root, path.sep) || root === workspaceRoot) {
+                    continue;
+                  }
+                  if (
+                    yield* isRegisteredInRepository(root).pipe(Effect.orElseSucceed(() => false))
+                  ) {
+                    return true;
+                  }
+                }
+                return false;
+              });
+        if (!registered) {
+          return yield* mapError(
+            input,
+            "release-run",
+            threadId,
+          )(
+            new GitReceiptError({
+              message: "The delegated Git worktree is no longer registered to the project.",
+            }),
+          );
+        }
+        yield* verifyDelegatedTaskExistingWorktree(
+          worktrees.execute,
+          worktreePath,
+          existingReceiptWorktree,
+        ).pipe(Effect.mapError(mapError(input, "release-run", threadId)));
+      }
       yield* setupTracker.markUncancellable(threadId);
       yield* setupTracker.stageStatus(threadId, "agent", "running");
       if (runId !== null) {
@@ -2014,6 +2255,17 @@ const make = Effect.gen(function* () {
             ? { ...workspacePreparation, root: run.lessonRootBinding.root }
             : (reuse?.strategy ?? workspacePreparation),
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),
+        ...(thread.lineage.relationshipToParent === "subagent" &&
+        thread.lineage.parentThreadId !== null &&
+        thread.forkedFrom?.type === "node"
+          ? {
+              receiptTask: {
+                id: thread.forkedFrom.nodeId,
+                ownerThreadId: thread.lineage.parentThreadId,
+                workspace: workspacePreparation.type,
+              },
+            }
+          : {}),
         ...(message === undefined
           ? {}
           : {

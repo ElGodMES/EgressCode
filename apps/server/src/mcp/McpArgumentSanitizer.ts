@@ -3,6 +3,8 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 
+import { MAX_BATCH_READ_SLICES, MAX_READ_LINES } from "./toolkits/workspace/limits.ts";
+
 export type McpSanitizerCoercionKind =
   | "cursor_number_to_string"
   | "path_normalized"
@@ -67,8 +69,6 @@ const STRING_CURSOR_TOOLS = new Set([
   "pull_request_list",
   "pull_request_read",
 ]);
-
-const MAX_READ_LINES = 500;
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -579,41 +579,157 @@ const sanitizePathArray = (
   return { value: changed ? next : rawArray, changed };
 };
 
+const MAX_READ_PATH_CHARS = 1_000;
+const MAX_READ_SYMBOL_CHARS = 256;
+const MAX_READ_CONTEXT_LINES = 20;
+
 const isPositiveSafeInt = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+
+const READ_SINGLE_ONLY_KEYS = [
+  "path",
+  "symbol",
+  "start_line",
+  "startLine",
+  "StartLine",
+  "end_line",
+  "endLine",
+  "EndLine",
+  "max_lines",
+  "maxLines",
+  "MaxLines",
+] as const;
+
+const readAgreedPositiveSafeIntAliases = (
+  record: Record<string, unknown>,
+  keys: ReadonlyArray<string>,
+  maxValue?: number,
+): {
+  readonly keys: ReadonlyArray<string>;
+  readonly valid: boolean;
+  readonly value?: number;
+} => {
+  const suppliedKeys: Array<string> = [];
+  let value: number | undefined;
+  for (const key of keys) {
+    const raw = record[key];
+    if (raw === undefined) continue;
+    suppliedKeys.push(key);
+    if (
+      !isPositiveSafeInt(raw) ||
+      (maxValue !== undefined && raw > maxValue) ||
+      (value !== undefined && value !== raw)
+    ) {
+      return { keys: suppliedKeys, valid: false };
+    }
+    value = raw;
+  }
+  return { keys: suppliedKeys, valid: true, ...(value !== undefined ? { value } : {}) };
+};
+
+const hasValidAgreedContextAliases = (record: Record<string, unknown>): boolean => {
+  let value: number | undefined;
+  for (const key of ["context_lines", "contextLines"] as const) {
+    const raw = record[key];
+    if (raw === undefined) continue;
+    if (
+      typeof raw !== "number" ||
+      !Number.isSafeInteger(raw) ||
+      raw < 0 ||
+      raw > MAX_READ_CONTEXT_LINES ||
+      (value !== undefined && value !== raw)
+    ) {
+      return false;
+    }
+    value = raw;
+  }
+  return true;
+};
+
+const isValidOptionalBoolean = (value: unknown): boolean =>
+  value === undefined || typeof value === "boolean";
+
+const isValidReadSliceForRangeNormalization = (
+  entry: unknown,
+): entry is Record<string, unknown> => {
+  if (!isPlainRecord(entry)) return false;
+  if (
+    typeof entry.path !== "string" ||
+    entry.path.trim().length === 0 ||
+    entry.path.length > MAX_READ_PATH_CHARS
+  ) {
+    return false;
+  }
+  if (
+    entry.symbol !== undefined &&
+    (typeof entry.symbol !== "string" ||
+      entry.symbol.trim().length === 0 ||
+      entry.symbol.length > MAX_READ_SYMBOL_CHARS)
+  ) {
+    return false;
+  }
+  if (!isValidOptionalBoolean(entry.force) || !hasValidAgreedContextAliases(entry)) {
+    return false;
+  }
+  const startAliases = readAgreedPositiveSafeIntAliases(entry, [
+    "start_line",
+    "startLine",
+    "StartLine",
+  ]);
+  const endAliases = readAgreedPositiveSafeIntAliases(entry, ["end_line", "endLine", "EndLine"]);
+  const maxAliases = readAgreedPositiveSafeIntAliases(
+    entry,
+    ["max_lines", "maxLines", "MaxLines"],
+    MAX_READ_LINES,
+  );
+  if (!startAliases.valid || !endAliases.valid || !maxAliases.valid) {
+    return false;
+  }
+  if (entry.symbol !== undefined && (startAliases.keys.length > 0 || endAliases.keys.length > 0)) {
+    return false;
+  }
+  return true;
+};
 
 const normalizeReadRangeObject = (
   record: Record<string, unknown>,
   coercions: Set<McpSanitizerCoercionKind>,
 ): { record: Record<string, unknown>; changed: boolean } => {
-  const endKey =
-    record.end_line !== undefined
-      ? "end_line"
-      : record.endLine !== undefined
-        ? "endLine"
-        : record.EndLine !== undefined
-          ? "EndLine"
-          : undefined;
-  if (endKey === undefined) return { record, changed: false };
-
-  const explicitMax = record.max_lines ?? record.maxLines ?? record.MaxLines;
-  if (explicitMax !== undefined) return { record, changed: false };
-
-  const rawEnd = record[endKey];
-  if (!isPositiveSafeInt(rawEnd)) return { record, changed: false };
-
-  const rawStart = record.start_line ?? record.startLine ?? record.StartLine;
-  if (rawStart !== undefined && !isPositiveSafeInt(rawStart)) {
+  if (
+    record.max_lines !== undefined ||
+    record.maxLines !== undefined ||
+    record.MaxLines !== undefined
+  ) {
+    return { record, changed: false };
+  }
+  if (record.symbol !== undefined) {
     return { record, changed: false };
   }
 
-  const effectiveStart = rawStart ?? 1;
-  const rawSpan = rawEnd - effectiveStart + 1;
+  const endAliases = readAgreedPositiveSafeIntAliases(record, ["end_line", "endLine", "EndLine"]);
+  if (endAliases.keys.length === 0 || !endAliases.valid || endAliases.value === undefined) {
+    return { record, changed: false };
+  }
+
+  const startAliases = readAgreedPositiveSafeIntAliases(record, [
+    "start_line",
+    "startLine",
+    "StartLine",
+  ]);
+  if (!startAliases.valid) {
+    return { record, changed: false };
+  }
+
+  const effectiveStart = startAliases.value ?? 1;
+  const rawSpan = endAliases.value - effectiveStart + 1;
   const clampedMax = Math.min(Math.max(1, rawSpan), MAX_READ_LINES);
   const next: Record<string, unknown> = { ...record, max_lines: clampedMax };
 
   if (rawSpan > MAX_READ_LINES) {
-    next[endKey] = effectiveStart + MAX_READ_LINES - 1;
+    const clampedEnd = effectiveStart + MAX_READ_LINES - 1;
+    for (const key of endAliases.keys) {
+      next[key] = clampedEnd;
+    }
     coercions.add("read_end_line_clamped");
   } else if (rawSpan < 1) {
     coercions.add("read_end_line_clamped");
@@ -813,25 +929,41 @@ export const sanitizeToolArguments = <T = unknown>(
 
   // 3. ec_ws_read end_line / endLine / EndLine -> clamped max_lines on top-level and reads[].
   if (toolName === "ec_ws_read") {
-    const topRange = normalizeReadRangeObject(next, coercions);
-    if (topRange.changed) {
-      next = topRange.record;
-      mutated = true;
-    }
-    if (Array.isArray(next.reads)) {
-      let readsChanged = false;
-      const updatedReads = next.reads.map((entry) => {
-        if (!isPlainRecord(entry)) return entry;
-        const sliceRange = normalizeReadRangeObject(entry, coercions);
-        if (sliceRange.changed) {
-          readsChanged = true;
-          return sliceRange.record;
+    const validTopEnvelope =
+      (next.root === undefined ||
+        (typeof next.root === "string" && next.root.length <= MAX_READ_PATH_CHARS)) &&
+      isValidOptionalBoolean(next.force) &&
+      hasValidAgreedContextAliases(next);
+    if (validTopEnvelope) {
+      if (next.reads === undefined) {
+        if (isValidReadSliceForRangeNormalization(next)) {
+          const topRange = normalizeReadRangeObject(next, coercions);
+          if (topRange.changed) {
+            next = topRange.record;
+            mutated = true;
+          }
         }
-        return entry;
-      });
-      if (readsChanged) {
-        ensureCopy();
-        next.reads = updatedReads;
+      } else if (
+        Array.isArray(next.reads) &&
+        next.reads.length >= 1 &&
+        next.reads.length <= MAX_BATCH_READ_SLICES &&
+        !READ_SINGLE_ONLY_KEYS.some((key) => next[key] !== undefined) &&
+        next.reads.every((entry) => isValidReadSliceForRangeNormalization(entry))
+      ) {
+        let readsChanged = false;
+        const updatedReads = next.reads.map((entry) => {
+          if (!isPlainRecord(entry)) return entry;
+          const sliceRange = normalizeReadRangeObject(entry, coercions);
+          if (sliceRange.changed) {
+            readsChanged = true;
+            return sliceRange.record;
+          }
+          return entry;
+        });
+        if (readsChanged) {
+          ensureCopy();
+          next.reads = updatedReads;
+        }
       }
     }
   }
@@ -1184,7 +1316,7 @@ export const sanitizeToolArguments = <T = unknown>(
         }
       }
     }
-  } else if (toolName === "ec_diff") {
+  } else if (toolName === "ec_diff" && next.receiptId === undefined) {
     let subpath: string | undefined;
     let caseInsensitive = false;
 

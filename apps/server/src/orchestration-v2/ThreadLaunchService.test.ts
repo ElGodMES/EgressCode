@@ -15,6 +15,7 @@ import { assert, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   ChatAttachmentId,
+  CompletionReceiptSummary,
   ComposerContextId,
   type ChatAttachment,
   CommandId,
@@ -22,6 +23,7 @@ import {
   EnvironmentId,
   GitCommandError,
   MessageId,
+  NodeId,
   RunId,
   ProjectId,
   ProviderDriverKind,
@@ -74,6 +76,19 @@ import * as Recovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import { ChildProcessSpawner } from "effect/process";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import {
+  compareDelegatedTaskGitBaseline,
+  resolveDelegatedTaskGitWorktree,
+} from "../mcp/delegatedTaskReceiptGitState.ts";
+import {
+  readTeamDelegatedTaskContext,
+  recordTeamCompletionReceipt,
+  recordTeamDelegatedTaskContext,
+  removeUncommittedTeamDelegatedTaskIntent,
+  sealTeamWorktreeReceipt,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadTitleRegeneration from "./ThreadTitleRegenerationService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -86,6 +101,7 @@ import type * as ProviderAdapter from "@egresscode/provider-core/server/Provider
 const projectId = ProjectId.make("project:launch-test");
 const otherProjectId = ProjectId.make("project:launch-other");
 const encodeThreadProjection = Schema.encodeEffect(OrchestrationV2ThreadProjectionJson);
+const decodeCompletionReceiptSummary = Schema.decodeSync(CompletionReceiptSummary);
 const dispatchIntakeCommand = (
   command: Parameters<typeof ThreadMessageIntake.dispatchCommand>[0],
 ) => ThreadMessageIntake.dispatchCommand(command, { managesProviders: true });
@@ -159,6 +175,7 @@ interface HarnessOptions {
   ) => ReturnType<ThreadManagement.ThreadManagementService["Service"]["dispatch"]>;
   readonly isGitRepository?: CheckpointStore.CheckpointStore["Service"]["isGitRepository"];
   readonly listWorktreePaths?: GitVcsDriver.GitVcsDriver["Service"]["listWorktreePaths"];
+  readonly executeReceiptGit?: GitVcsDriver.GitVcsDriver["Service"]["execute"];
   readonly realPath?: FileSystem.FileSystem["realPath"];
   readonly topLevel?: string;
   readonly readBranch?: (cwd: string) => Effect.Effect<string | null, GitCommandError>;
@@ -269,24 +286,27 @@ function makeHarness(options: HarnessOptions = {}) {
       listShells: () => Effect.die("unused"),
     }),
     Layer.mock(GitVcsDriver.GitVcsDriver)({
-      execute: ({ cwd, args }) =>
-        Effect.gen(function* () {
-          const branch = args[0] === "symbolic-ref" ? yield* readBranch(cwd) : null;
-          return {
-            exitCode: ChildProcessSpawner.ExitCode(0),
-            stdout:
-              branch !== null
-                ? `refs/heads/${branch}\n`
-                : (checkouts.get(cwd)?.repository ?? cwd) +
-                  "/.git\n" +
-                  (args.includes("--show-toplevel")
-                    ? (options.topLevel ?? cwd.replaceAll("\\", "/")) + "\n"
-                    : ""),
-            stderr: "",
-            stdoutTruncated: false,
-            stderrTruncated: false,
-          };
-        }),
+      execute: (input) =>
+        input.operation === "DelegatedTaskReceiptGitState" && options.executeReceiptGit
+          ? options.executeReceiptGit(input)
+          : Effect.gen(function* () {
+              const { cwd, args } = input;
+              const branch = args[0] === "symbolic-ref" ? yield* readBranch(cwd) : null;
+              return {
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout:
+                  branch !== null
+                    ? `refs/heads/${branch}\n`
+                    : (checkouts.get(cwd)?.repository ?? cwd) +
+                      "/.git\n" +
+                      (args.includes("--show-toplevel")
+                        ? (options.topLevel ?? cwd.replaceAll("\\", "/")) + "\n"
+                        : ""),
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              };
+            }),
       listWorktreePaths:
         options.listWorktreePaths ??
         ((cwd) => {
@@ -1700,8 +1720,11 @@ it.effect("recovers a recorded checkout after release fails", () => {
       1,
     );
     yield* ProjectionReplay.ProjectionReplay.use((replay) => replay.rebuild).pipe(
-      Effect.provide(ProjectionReplay.layer),
-      Effect.provide(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+      Effect.provide(
+        ProjectionReplay.layer.pipe(
+          Layer.provide(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+        ),
+      ),
     );
     const recovered = yield* threads.getThreadProjection(input.threadId);
     assert.deepEqual(recovered.runs[0]?.lessonRootBinding, {
@@ -1711,6 +1734,659 @@ it.effect("recovers a recorded checkout after release fails", () => {
     assert.equal(harness.createWorktree.mock.calls.length, 1);
   }).pipe(Effect.provide(harness.layer));
 });
+
+it.live.each([
+  "unregistered",
+  "unregistered inherited",
+  "malformed",
+  "missing",
+  "resume without baseline",
+  "resume without identity",
+  "resume with missing entries",
+  "resume with altered preimage",
+  "resume with altered mode",
+  "resume with altered content digest",
+  "resume with cleared ignored inventory",
+  "resume with omitted ignored inventory",
+  "resume with altered ignored truncation",
+  "valid resume",
+  "valid inherited",
+  "resume with damaged receipt store after admission",
+  "resume after source history pressure",
+] as const)(
+  "captures the original launch baseline and checks release of a reused worktree with %s receipt context",
+  (reuseFailure) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const { execute, listWorktreePaths } = yield* GitVcsDriver.GitVcsDriver;
+      const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "ec-launch-receipt-" });
+      const root = path.join(tmp, "repo");
+      const linked = path.join(tmp, "linked");
+      const git = (cwd: string, ...args: ReadonlyArray<string>) =>
+        execute({ cwd, args, operation: "ThreadLaunchTest.git" });
+      yield* fs.makeDirectory(root);
+      yield* git(root, "init");
+      yield* git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Initial",
+      );
+      const revision = (yield* git(root, "rev-parse", "HEAD")).stdout.trim();
+      yield* git(root, "worktree", "add", "-b", "feature", linked, revision);
+
+      const owner = launchInput({
+        command: "receipt:owner",
+        thread: "receipt:owner",
+        message: "Start",
+      });
+      const commandId = CommandId.make("receipt:delegate");
+      const scratchpad = yield* teamScratchpadScope(owner.threadId);
+      const taskId = yield* Deferred.make<NodeId>();
+      const readBaseline = Effect.gen(function* () {
+        const task = yield* Deferred.await(taskId);
+        return (yield* readTeamDelegatedTaskContext(scratchpad, task))?.receiptGitBaseline;
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
+      const baselineAtRelease = yield* Deferred.make<Effect.Success<typeof readBaseline>>();
+      const releasedThreads = new Set<ThreadId>();
+      const harness = makeHarness({
+        workspaceRoot: root,
+        executeReceiptGit: execute,
+        listWorktreePaths,
+        createWorktree: () =>
+          Effect.succeed({ worktree: { path: linked, refName: "feature", headSha: revision } }),
+        runSetup: () =>
+          Effect.succeed({
+            status: "started" as const,
+            async: false,
+            scriptId: "setup",
+            scriptName: "Setup",
+            scriptCommand: "generate setup file",
+            terminalId: "setup",
+            cwd: linked,
+            completion: fs
+              .writeFileString(path.join(linked, "setup.txt"), "setup\n")
+              .pipe(Effect.orDie, Effect.as({ exitCode: 0, durationMs: 0 })),
+          }),
+        dispatch: (command, dispatch) => {
+          if (command.type === "prepared-run.release") {
+            releasedThreads.add(command.threadId);
+          }
+          return command.type === "prepared-run.release" && command.threadId !== owner.threadId
+            ? readBaseline.pipe(
+                Effect.orDie,
+                Effect.flatMap((baseline) => Deferred.succeed(baselineAtRelease, baseline)),
+                Effect.andThen(dispatch(command)),
+              )
+            : dispatch(command);
+        },
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        yield* launches.launch(owner);
+        const parent = yield* threads.getThreadProjection(owner.threadId);
+        const parentRun = parent.runs[0]!;
+        const request = {
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId,
+          parentThreadId: owner.threadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Edit the worktree",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "worktree", baseRef: "main", branch: "feature" },
+        } as const;
+        yield* threads.dispatch(request);
+        const task = (yield* threads.getThreadProjection(owner.threadId)).subagents[0]!;
+        const childThreadId = task.childThreadId!;
+        const child = yield* threads.getThreadProjection(childThreadId);
+        assert.equal(child.thread.lineage.parentThreadId, owner.threadId);
+        assert.equal(child.thread.forkedFrom?.type, "node");
+        const childRun = child.runs[0]!;
+        yield* recordTeamDelegatedTaskContext(scratchpad, {
+          taskId: task.id,
+          childThreadId,
+          baseSha: revision,
+          receiptGitBaseline: { state: "pending" },
+        });
+        yield* Deferred.succeed(taskId, task.id);
+        yield* launches.prepareRun({ commandId, threadId: childThreadId, runId: childRun.id });
+        const released = yield* preparationSettled(childThreadId);
+        assert.equal(released.runs[0]?.status, "starting");
+        const baseline = yield* Deferred.await(baselineAtRelease);
+        if (baseline?.state !== "captured") {
+          return assert.fail(`Expected a captured release baseline, got ${baseline?.state}`);
+        }
+        assert.deepEqual(
+          baseline.entries.map((entry) => entry.path),
+          ["setup.txt"],
+        );
+        yield* fs.writeFileString(path.join(linked, "child.txt"), "implementation\n");
+        const delta = yield* compareDelegatedTaskGitBaseline(execute, linked, baseline);
+        assert.deepEqual(delta.files, ["child.txt"]);
+
+        const reuseCommandId = CommandId.make("receipt:reused");
+        yield* threads.dispatch({
+          ...request,
+          commandId: reuseCommandId,
+          workspaceStrategy: { type: "existing_worktree", worktreePath: linked, branch: "feature" },
+        });
+        const reuseTask = (yield* threads.getThreadProjection(owner.threadId)).subagents.find(
+          (entry) => entry.id !== task.id,
+        )!;
+        const reuseChild = reuseTask.childThreadId!;
+        const reuseRun = (yield* threads.getThreadProjection(reuseChild)).runs[0]!;
+        const identity = yield* resolveDelegatedTaskGitWorktree(execute, linked);
+        const agedResume = reuseFailure === "resume after source history pressure";
+        const resume =
+          agedResume ||
+          reuseFailure === "resume without baseline" ||
+          reuseFailure === "resume without identity" ||
+          reuseFailure === "resume with missing entries" ||
+          reuseFailure === "resume with altered preimage" ||
+          reuseFailure === "resume with altered mode" ||
+          reuseFailure === "resume with altered content digest" ||
+          reuseFailure === "resume with cleared ignored inventory" ||
+          reuseFailure === "resume with omitted ignored inventory" ||
+          reuseFailure === "resume with altered ignored truncation" ||
+          reuseFailure === "resume with damaged receipt store after admission" ||
+          reuseFailure === "valid resume";
+        const { ignored: _, ...baselineWithoutIgnored } = baseline;
+        const sourceBaseline =
+          reuseFailure === "resume with cleared ignored inventory" ||
+          reuseFailure === "resume with omitted ignored inventory"
+            ? { ...baseline, ignored: ["preexisting-ignored.txt"] }
+            : reuseFailure === "resume with altered ignored truncation"
+              ? { ...baselineWithoutIgnored, ignoredTruncated: true }
+              : baseline;
+        const resumeBaseline =
+          reuseFailure === "resume with missing entries"
+            ? { ...baseline, entries: [] }
+            : reuseFailure === "resume with altered preimage"
+              ? {
+                  ...baseline,
+                  entries: baseline.entries.map((entry) => ({ ...entry, preimage: "wrong" })),
+                }
+              : reuseFailure === "resume with altered mode"
+                ? {
+                    ...baseline,
+                    entries: baseline.entries.map((entry) => ({
+                      ...entry,
+                      mode: "120000" as const,
+                    })),
+                  }
+                : reuseFailure === "resume with altered content digest"
+                  ? {
+                      ...baseline,
+                      entries: baseline.entries.map((entry) => ({
+                        ...entry,
+                        contentDigest: "a".repeat(64),
+                      })),
+                    }
+                  : reuseFailure === "resume with cleared ignored inventory" ||
+                      reuseFailure === "resume with altered ignored truncation"
+                    ? { ...baseline, ignored: [] }
+                    : reuseFailure === "resume with omitted ignored inventory"
+                      ? baselineWithoutIgnored
+                      : baseline;
+        const ancestorId = NodeId.make("node:resume-ancestor");
+        if (agedResume) {
+          yield* recordTeamDelegatedTaskContext(scratchpad, {
+            taskId: ancestorId,
+            childThreadId,
+            baseSha: null,
+          });
+        }
+        if (resume) {
+          yield* recordTeamDelegatedTaskContext(scratchpad, {
+            taskId: task.id,
+            childThreadId,
+            baseSha: revision,
+            ...(agedResume ? { resumedFromTaskId: ancestorId } : {}),
+            receiptGitBaseline: sourceBaseline,
+            receiptWorktree: { ...identity, kind: "reused" },
+          });
+        }
+        if (agedResume) {
+          const terminalKey = "source:failed";
+          yield* recordTeamCompletionReceipt(
+            scratchpad,
+            decodeCompletionReceiptSummary({
+              id: "receipt:source",
+              taskId: task.id,
+              childThreadId,
+              baseSha: revision,
+              headSha: revision,
+              root: linked,
+              files: delta.files,
+              additions: delta.additions,
+              deletions: delta.deletions,
+              status: "failed",
+              checks: [],
+              completedAt: "2026-11-23T00:00:00.000Z",
+            }),
+            { terminalKey, patch: delta.patch },
+          );
+          for (let index = 0; index < 200; index++) {
+            yield* recordTeamDelegatedTaskContext(scratchpad, {
+              taskId: NodeId.make(`node:newer-${index}`),
+              childThreadId,
+              baseSha: null,
+              registrationState: "bound",
+            });
+          }
+          assert.isDefined(yield* readTeamDelegatedTaskContext(scratchpad, task.id));
+          yield* recordTeamDelegatedTaskContext(scratchpad, {
+            taskId: reuseTask.id,
+            childThreadId: reuseChild,
+            baseSha: revision,
+            resumedFromTaskId: task.id,
+            registrationState: "intent",
+          });
+          assert.isTrue(yield* sealTeamWorktreeReceipt(scratchpad, task.id, terminalKey));
+        }
+        yield* recordTeamDelegatedTaskContext(scratchpad, {
+          taskId: reuseTask.id,
+          childThreadId: reuseChild,
+          baseSha: revision,
+          ...(resume ? { resumedFromTaskId: task.id, registrationState: "bound" as const } : {}),
+          ...(reuseFailure === "resume without baseline"
+            ? {}
+            : {
+                receiptGitBaseline: resume ? resumeBaseline : { state: "pending" },
+              }),
+          ...(reuseFailure === "resume without identity"
+            ? {}
+            : {
+                receiptWorktree: {
+                  ...identity,
+                  kind:
+                    reuseFailure === "unregistered inherited" || reuseFailure === "valid inherited"
+                      ? "inherited"
+                      : "reused",
+                },
+              }),
+        });
+        if (agedResume) {
+          yield* recordTeamDelegatedTaskContext(scratchpad, {
+            taskId: NodeId.make("node:intervening-settlement"),
+            childThreadId,
+            baseSha: null,
+          });
+        }
+        assert.include(
+          (yield* listWorktreePaths(root)).map((entry) => path.normalize(entry)),
+          linked,
+        );
+        const history = path.join(scratchpad.dir, "delegated-tasks.json");
+        const raw = yield* fs.readFileString(history);
+        const malformed = raw.replace('"state": "pending"', '"state": "invalid"');
+        if (reuseFailure === "resume with damaged receipt store after admission") {
+          yield* fs.writeFileString(scratchpad.receiptsPath, '{"receipts":[');
+        } else if (reuseFailure === "malformed") {
+          assert.notEqual(malformed, raw);
+          yield* fs.writeFileString(history, malformed);
+        } else if (reuseFailure === "missing") {
+          yield* fs.writeFileString(history, '{"tasks":[]}');
+        } else if (reuseFailure === "unregistered" || reuseFailure === "unregistered inherited") {
+          yield* fs.writeFileString(
+            path.join(identity.gitDir, "gitdir"),
+            path.join(tmp, "unregistered", ".git") + "\n",
+          );
+          assert.notInclude(
+            (yield* listWorktreePaths(root)).map((entry) => path.normalize(entry)),
+            linked,
+          );
+          assert.deepEqual(yield* resolveDelegatedTaskGitWorktree(execute, linked), identity);
+        }
+        yield* launches.prepareRun({
+          commandId: reuseCommandId,
+          threadId: reuseChild,
+          runId: reuseRun.id,
+        });
+        const prepared = yield* preparationSettled(reuseChild);
+        const expectedStarting =
+          reuseFailure === "valid resume" || reuseFailure === "valid inherited" || agedResume;
+        assert.equal(prepared.runs[0]?.status, expectedStarting ? "starting" : "failed");
+        assert.equal(releasedThreads.has(reuseChild), expectedStarting);
+        if (agedResume) {
+          assert.isDefined(yield* readTeamDelegatedTaskContext(scratchpad, ancestorId));
+        }
+        if (reuseFailure === "malformed") {
+          const mutation = yield* Effect.result(
+            recordTeamDelegatedTaskContext(scratchpad, {
+              taskId: task.id,
+              childThreadId,
+              baseSha: revision,
+              registrationState: "intent",
+            }),
+          );
+          assert.equal(mutation._tag, "Failure");
+          const removal = yield* Effect.result(
+            removeUncommittedTeamDelegatedTaskIntent(scratchpad, {
+              taskId: NodeId.make("node:unrelated"),
+              commandId: "unrelated",
+            }),
+          );
+          assert.equal(removal._tag, "Failure");
+          assert.equal(yield* fs.readFileString(history), malformed);
+        }
+      }).pipe(
+        Effect.provide(
+          harness.layer.pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                Layer.succeed(ServerConfig.ServerConfig, config),
+                Layer.mock(SecretRequests.SecretRequests)({}),
+              ),
+            ),
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        GitVcsDriver.layer.pipe(
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-launch-receipt-" }),
+          ),
+          Layer.provide(VcsProcess.layer),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
+it.live(
+  "checks project registration across additionalWorkspaceRoots before releasing an inherited worktree",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const { execute, listWorktreePaths } = yield* GitVcsDriver.GitVcsDriver;
+      const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "ec-launch-inherited-additional-" });
+      const primary = path.join(tmp, "primary");
+      const secondary = path.join(tmp, "secondary");
+      const linked = path.join(tmp, "secondary-linked");
+      const git = (cwd: string, ...args: ReadonlyArray<string>) =>
+        execute({ cwd, args, operation: "ThreadLaunchTest.git" });
+      for (const repo of [primary, secondary]) {
+        yield* fs.makeDirectory(repo);
+        yield* git(repo, "init");
+        yield* git(
+          repo,
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.com",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "Initial",
+        );
+      }
+      const revision = (yield* git(secondary, "rev-parse", "HEAD")).stdout.trim();
+      yield* git(secondary, "worktree", "add", "-b", "feature", linked, revision);
+      const identity = yield* resolveDelegatedTaskGitWorktree(execute, linked);
+
+      const owner = launchInput({
+        command: "receipt:additional:owner",
+        thread: "receipt:additional:owner",
+        message: "Start",
+      });
+      const scratchpad = yield* teamScratchpadScope(owner.threadId);
+      const releasedThreads = new Set<ThreadId>();
+      const harness = makeHarness({
+        workspaceRoot: primary,
+        serverSettings: {
+          projectSettingsFolded: true,
+          projectSettingsOverrides: {
+            [projectId]: { additionalWorkspaceRoots: [secondary] },
+          },
+        },
+        executeReceiptGit: execute,
+        listWorktreePaths,
+        dispatch: (command, dispatch) => {
+          if (command.type === "prepared-run.release") {
+            releasedThreads.add(command.threadId);
+          }
+          return dispatch(command);
+        },
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        yield* launches.launch(owner);
+        const parent = yield* threads.getThreadProjection(owner.threadId);
+        const parentRun = parent.runs[0]!;
+        const prepareInherited = (commandKey: string) =>
+          Effect.gen(function* () {
+            const commandId = CommandId.make(commandKey);
+            yield* threads.dispatch({
+              type: "delegated_task.request",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId,
+              parentThreadId: owner.threadId,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              task: "Inherit additional workspace root worktree",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspaceStrategy: {
+                type: "existing_worktree",
+                worktreePath: linked,
+                branch: "feature",
+              },
+            });
+            const task = (yield* threads.getThreadProjection(owner.threadId)).subagents.at(-1)!;
+            const childThreadId = task.childThreadId!;
+            const childRun = (yield* threads.getThreadProjection(childThreadId)).runs[0]!;
+            yield* recordTeamDelegatedTaskContext(scratchpad, {
+              taskId: task.id,
+              childThreadId,
+              baseSha: revision,
+              receiptGitBaseline: { state: "pending" },
+              receiptWorktree: { ...identity, kind: "inherited" },
+            });
+            yield* launches.prepareRun({ commandId, threadId: childThreadId, runId: childRun.id });
+            const settled = yield* preparationSettled(childThreadId);
+            return { childThreadId, settled };
+          });
+
+        const registeredRun = yield* prepareInherited("receipt:additional:registered");
+        assert.equal(registeredRun.settled.runs[0]?.status, "starting");
+        assert.isTrue(releasedThreads.has(registeredRun.childThreadId));
+
+        yield* fs.writeFileString(
+          path.join(identity.gitDir, "gitdir"),
+          path.join(tmp, "unregistered", ".git") + "\n",
+        );
+        assert.notInclude(
+          (yield* listWorktreePaths(secondary)).map((entry) => path.normalize(entry)),
+          linked,
+        );
+        assert.deepEqual(yield* resolveDelegatedTaskGitWorktree(execute, linked), identity);
+
+        const unregisteredRun = yield* prepareInherited("receipt:additional:unregistered");
+        assert.equal(unregisteredRun.settled.runs[0]?.status, "failed");
+        assert.isFalse(releasedThreads.has(unregisteredRun.childThreadId));
+      }).pipe(
+        Effect.provide(
+          harness.layer.pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                Layer.succeed(ServerConfig.ServerConfig, config),
+                Layer.mock(SecretRequests.SecretRequests)({}),
+              ),
+            ),
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        GitVcsDriver.layer.pipe(
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-launch-inherited-additional-" }),
+          ),
+          Layer.provide(VcsProcess.layer),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
+it.live(
+  "rejects a listed worktree path whose directory identity differs from the captured root",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const { execute, listWorktreePaths } = yield* GitVcsDriver.GitVcsDriver;
+      const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "ec-launch-listed-identity-" });
+      const primary = path.join(tmp, "primary");
+      const linked = path.join(tmp, "linked");
+      const backup = path.join(tmp, "backup");
+      const git = (cwd: string, ...args: ReadonlyArray<string>) =>
+        execute({ cwd, args, operation: "ThreadLaunchTest.git" });
+      yield* fs.makeDirectory(primary);
+      yield* git(primary, "init");
+      yield* git(
+        primary,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Initial",
+      );
+      const revision = (yield* git(primary, "rev-parse", "HEAD")).stdout.trim();
+      yield* git(primary, "worktree", "add", "-b", "feature", linked, revision);
+      const identity = yield* resolveDelegatedTaskGitWorktree(execute, linked);
+
+      let swapped = false;
+      let failedMessage: string | undefined;
+      const owner = launchInput({
+        command: "receipt:identity:owner",
+        thread: "receipt:identity:owner",
+        message: "Start",
+      });
+      const scratchpad = yield* teamScratchpadScope(owner.threadId);
+      const releasedThreads = new Set<ThreadId>();
+      const harness = makeHarness({
+        workspaceRoot: primary,
+        executeReceiptGit: (input) =>
+          swapped
+            ? Effect.gen(function* () {
+                swapped = false;
+                yield* fs.remove(linked, { recursive: true });
+                yield* fs.rename(backup, linked);
+              }).pipe(Effect.orDie, Effect.andThen(execute(input)))
+            : execute(input),
+        listWorktreePaths: (cwd) =>
+          !swapped
+            ? Effect.gen(function* () {
+                swapped = true;
+                yield* fs.rename(linked, backup);
+                yield* fs.makeDirectory(linked);
+                return [primary, linked];
+              }).pipe(Effect.orDie)
+            : listWorktreePaths(cwd),
+        dispatch: (command, dispatch) => {
+          if (command.type === "prepared-run.release") {
+            releasedThreads.add(command.threadId);
+          } else if (command.type === "prepared-run.fail") {
+            failedMessage = command.failure.message;
+          }
+          return dispatch(command);
+        },
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        yield* launches.launch(owner);
+        const parent = yield* threads.getThreadProjection(owner.threadId);
+        const parentRun = parent.runs[0]!;
+        const commandId = CommandId.make("receipt:identity:check");
+        yield* threads.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId,
+          parentThreadId: owner.threadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Verify listed worktree directory identity",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: {
+            type: "existing_worktree",
+            worktreePath: linked,
+            branch: "feature",
+          },
+        });
+        const task = (yield* threads.getThreadProjection(owner.threadId)).subagents.at(-1)!;
+        const childThreadId = task.childThreadId!;
+        const childRun = (yield* threads.getThreadProjection(childThreadId)).runs[0]!;
+        yield* recordTeamDelegatedTaskContext(scratchpad, {
+          taskId: task.id,
+          childThreadId,
+          baseSha: revision,
+          receiptGitBaseline: { state: "pending" },
+          receiptWorktree: { ...identity, kind: "inherited" },
+        });
+        yield* launches.prepareRun({ commandId, threadId: childThreadId, runId: childRun.id });
+        const settled = yield* preparationSettled(childThreadId);
+        assert.equal(settled.runs[0]?.status, "failed");
+        assert.isFalse(releasedThreads.has(childThreadId));
+        assert.include(failedMessage ?? "", "no longer registered to the project");
+      }).pipe(
+        Effect.provide(
+          harness.layer.pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                Layer.succeed(ServerConfig.ServerConfig, config),
+                Layer.mock(SecretRequests.SecretRequests)({}),
+              ),
+            ),
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        GitVcsDriver.layer.pipe(
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-launch-listed-identity-" }),
+          ),
+          Layer.provide(VcsProcess.layer),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
 
 it.effect("rejects a draft claim whose trusted project differs from the thread", () => {
   const harness = makeHarness({

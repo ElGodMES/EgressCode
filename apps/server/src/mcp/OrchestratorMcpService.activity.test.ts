@@ -293,11 +293,11 @@ it("readThread preserves caller access errors and prefers activity-run status ov
       .readThread({ ...makeScope(), capabilities: new Set() }, { threadId: parentThreadId })
       .pipe(Effect.flip);
     expect(denied.code).toBe("capability_denied");
-    const missingCaller = yield* service
-      .readThread(makeScope(), { threadId: parentThreadId })
-      .pipe(Effect.flip);
-    expect(missingCaller.code).toBe("orchestration_error");
-    expect(missingCaller.message).toContain(`Unable to read thread ${parentThreadId}:`);
+    for (const threadId of [parentThreadId, childThreadId]) {
+      const missingCaller = yield* service.readThread(makeScope(), { threadId }).pipe(Effect.flip);
+      expect(missingCaller.code).toBe("orchestration_error");
+      expect(missingCaller.message).toContain(`Unable to read thread ${parentThreadId}:`);
+    }
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });
 

@@ -4,6 +4,8 @@ import {
   addChecklistItem,
   appendScratchpadNote,
   DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+  MAX_LINEAGE_DEPTH,
+  MAX_TEAM_SCRATCHPAD_FILE_BYTES,
   parseScratchpad,
   patchChecklistItem,
   readScratchpadNotes,
@@ -301,8 +303,9 @@ describe("scratchpad", () => {
     });
     const defaultBounded = readScratchpadNotes(huge.content);
     expect(defaultBounded.truncated).toBe(true);
-    expect(utf8ByteLength(defaultBounded.notes)).toBe(32_768);
-    expect(DEFAULT_SCRATCHPAD_READ_MAX_BYTES).toBe(32_768);
+    expect(utf8ByteLength(defaultBounded.notes)).toBe(327_680);
+    expect(DEFAULT_SCRATCHPAD_READ_MAX_BYTES).toBe(327_680);
+    expect(MAX_LINEAGE_DEPTH).toBe(16);
   });
 
   it("round-trips delegation claim tokens and preserves claim only while in_progress", () => {
@@ -364,5 +367,27 @@ describe("scratchpad", () => {
     expect(second.entries).toHaveLength(2);
     expect(second.entries[0]?.text).toBe(`### [Coder] Verbatim report\n${verbatimBody}`);
     expect(second.entries[1]?.idempotencyKey).toBe("node:task-2:run:1:completed");
+  });
+
+  it("parses and tails a 150,000-entry legacy Markdown block under 10 MiB without overflowing call arguments", () => {
+    const trailingEntries = [
+      "### [A]\nx-149996",
+      "### [A]\nx-149997",
+      "### [A]\nx-149998",
+      "### [A]\nx-149999",
+      "### [A]\nx-150000",
+    ];
+    const raw = `${"### [A]\nx\n".repeat(149_995)}${trailingEntries.join("\n")}\n`;
+
+    expect(utf8ByteLength(raw)).toBeLessThan(MAX_TEAM_SCRATCHPAD_FILE_BYTES);
+
+    const parsed = parseScratchpad(raw);
+    expect(parsed.entries).toHaveLength(150_000);
+    expect(parsed.entries.slice(-5).map((entry) => entry.text)).toEqual(trailingEntries);
+
+    const read = readScratchpadNotes(raw, { limit: 5 });
+    expect(read.truncated).toBe(true);
+    expect(read.entries.map((entry) => entry.text)).toEqual(trailingEntries);
+    expect(read.notes).toBe(trailingEntries.join("\n\n"));
   });
 });

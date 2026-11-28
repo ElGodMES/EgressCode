@@ -18,11 +18,11 @@ interface DelegatedTaskDefaultsInput {
 const IMPLEMENTATION_ROLE_IDS = new Set(["implementation", "implementer", "coder"]);
 const READ_ONLY_ROLE_IDS = new Set(["inspector", "planner"]);
 
-const IMPLEMENTATION_COMPLEX_BUDGET: DelegatedTokenBudget = { soft: 180_000, hard: 280_000 };
-const IMPLEMENTATION_ROUTINE_BUDGET: DelegatedTokenBudget = { soft: 100_000, hard: 160_000 };
-const REVIEW_COMPLEX_BUDGET: DelegatedTokenBudget = { soft: 120_000, hard: 200_000 };
-const REVIEW_ROUTINE_BUDGET: DelegatedTokenBudget = { soft: 64_000, hard: 120_000 };
-const READ_ONLY_BUDGET: DelegatedTokenBudget = { soft: 64_000, hard: 120_000 };
+const IMPLEMENTATION_COMPLEX_BUDGET: DelegatedTokenBudget = { soft: 360_000, hard: 720_000 };
+const IMPLEMENTATION_ROUTINE_BUDGET: DelegatedTokenBudget = { soft: 200_000, hard: 400_000 };
+const REVIEW_COMPLEX_BUDGET: DelegatedTokenBudget = { soft: 240_000, hard: 480_000 };
+const REVIEW_ROUTINE_BUDGET: DelegatedTokenBudget = { soft: 128_000, hard: 256_000 };
+const READ_ONLY_BUDGET: DelegatedTokenBudget = { soft: 256_000, hard: 512_000 };
 
 function delegatedRoleGroup(
   role: string | null | undefined,

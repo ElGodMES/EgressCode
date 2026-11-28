@@ -41,6 +41,7 @@ it("exposes checklistItemId on delegate_task and decodes baseSha and completion 
     readonly properties: Readonly<Record<string, unknown>>;
   };
   expect(delegateTaskSchema.properties.checklistItemId).toBeDefined();
+  expect(delegateTaskSchema.properties.reuseWorktreeFromTaskId).toBeDefined();
   expect(OrchestratorToolkit.tools.task_cancel.description).toContain("reservations");
 
   const decodeInput = Schema.decodeUnknownExit(
@@ -51,8 +52,12 @@ it("exposes checklistItemId on delegate_task and decodes baseSha and completion 
       decodeInput({
         task: "Implement reservations",
         checklistItemId: "p3-4",
+        reuseWorktreeFromTaskId: "node:prior-task",
       }),
     ),
+  ).toBe(true);
+  expect(
+    Exit.isFailure(decodeInput({ task: "Implement reservations", reuseWorktreeFromTaskId: 42 })),
   ).toBe(true);
   expect(
     Exit.isFailure(decodeInput({ task: "Implement reservations", checklistItemId: "   " })),

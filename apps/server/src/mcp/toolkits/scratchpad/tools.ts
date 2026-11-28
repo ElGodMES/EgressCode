@@ -1,6 +1,7 @@
 import {
   ChecklistItemStatus,
   LessonDistillationStatus,
+  MAX_VERIFICATION_EVIDENCE_PER_ITEM,
   OrchestrationV2ScratchpadEntry,
   OrchestrationV2ThreadScratchpadItem,
   OrchestratorMcpFailure,
@@ -8,6 +9,11 @@ import {
   ScratchpadScope,
   VerificationEvidence,
 } from "@egresscode/contracts";
+import {
+  DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+  MAX_TEAM_SCRATCHPAD_FILE_BYTES,
+  MAX_THREAD_SCRATCHPAD_WS_LIMIT,
+} from "@egresscode/shared/scratchpad";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -43,7 +49,7 @@ const ChecklistMetadataParams = {
   baseSha: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
   verificationEvidence: Schema.optional(
     Schema.Array(VerificationEvidence)
-      .check(Schema.isMaxLength(50))
+      .check(Schema.isMaxLength(MAX_VERIFICATION_EVIDENCE_PER_ITEM))
       .annotate({ identifier: "ChecklistVerificationEvidence" }),
   ),
   lessonDistillationStatus: Schema.optional(LessonDistillationStatus),
@@ -65,19 +71,30 @@ export const ScratchpadToolkit = Toolkit.make(
     description: "Read or update team scratchpad.",
     parameters: Schema.Struct({
       action: Schema.Literals(["read", "append", "write", "clear"]),
-      note: Schema.optional(Schema.String.check(Schema.isMaxLength(1_048_576))),
+      note: Schema.optional(
+        Schema.String.check(Schema.isMaxLength(MAX_TEAM_SCRATCHPAD_FILE_BYTES)),
+      ),
       author: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
       heading: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
       expectedRevision: ExpectedRevisionParam,
       limit: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(100)),
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(1),
+          Schema.isLessThanOrEqualTo(MAX_THREAD_SCRATCHPAD_WS_LIMIT),
+        ),
       ),
       tail: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(100)),
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(1),
+          Schema.isLessThanOrEqualTo(MAX_THREAD_SCRATCHPAD_WS_LIMIT),
+        ),
       ),
       since: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
       maxBytes: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(32_768)),
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(1),
+          Schema.isLessThanOrEqualTo(DEFAULT_SCRATCHPAD_READ_MAX_BYTES),
+        ),
       ),
       id: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
       kind: Schema.optional(ScratchpadEntryKind),
@@ -87,7 +104,7 @@ export const ScratchpadToolkit = Toolkit.make(
         Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(1)),
       ),
       root: Schema.optional(ChecklistMetadataText),
-      files: Schema.optional(Schema.Array(ChecklistMetadataText).check(Schema.isMaxLength(50))),
+      files: Schema.optional(Schema.Array(ChecklistMetadataText).check(Schema.isMaxLength(100))),
       tags: Schema.optional(
         Schema.Array(Schema.String.check(Schema.isMaxLength(64))).check(Schema.isMaxLength(32)),
       ),

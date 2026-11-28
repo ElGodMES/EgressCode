@@ -1,7 +1,8 @@
+import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import {
   CommandId,
   ContextTransferId,
@@ -12,13 +13,16 @@ import {
   EventId,
   GitCommandError,
   MessageId,
+  type ModelSelection,
   NodeId,
+  type OrchestrationV2RemoteTaskChild,
   PlanId,
   ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS,
   ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpDelegateTaskInput,
+  OrchestratorMcpFailure,
   type OrchestratorMcpListScheduledTasksInput,
   type Project,
   OrchestratorMcpTarget,
@@ -33,17 +37,21 @@ import {
   ProviderTurnId,
   RunId,
   ThreadId,
+  TrimmedNonEmptyString,
   TurnItemId,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
   type ServerProvider,
   ServerSettings as ServerSettingsContract,
+  ServerSettingsError,
 } from "@egresscode/contracts";
 import { acpRegistryPromptFailure } from "@egresscode/provider-acp-registry/testing";
 import * as HostProcess from "@egresscode/shared/HostProcess";
+import * as KeyedLock from "@egresscode/shared/KeyedLock";
 import { checkpointWorkspace } from "@egresscode/provider-testing/replayWorkspace";
 import * as EffectAcpErrors from "effect-acp/errors";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -65,7 +73,10 @@ import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
+import { resolveEffectiveSubagentBudget } from "../orchestration-v2/SubagentTokenBudgetGuard.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
+import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
+import { MAX_LINEAGE_DEPTH } from "@egresscode/shared/scratchpad";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
@@ -82,6 +93,11 @@ import {
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as DelegatedTaskReceiptGitState from "./delegatedTaskReceiptGitState.ts";
+import {
+  captureDelegatedTaskGitBaseline,
+  resolveDelegatedTaskGitWorktree,
+} from "./delegatedTaskReceiptGitState.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
@@ -93,11 +109,14 @@ import { resolveRegisteredProjectLessonPath } from "./projectLessonStorage.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   claimChecklistItemForDelegation,
+  listTeamCompletionReceiptRecords,
   listTeamCompletionReceipts,
   listTeamReservations,
+  MAX_TEAM_RECEIPTS,
   mutateTeamChecklist,
   mutateTeamScratchpad,
   readTeamChecklist,
+  readTeamDelegatedTaskBudgetHistory,
   readTeamDelegatedTaskContext,
   readTeamScratchpadNotes,
   readTeamScratchpad,
@@ -105,6 +124,7 @@ import {
   recordTeamCompletionReceipt,
   recordTeamDelegatedTaskContext,
   reserveTeamFiles,
+  sealTeamWorktreeReceipt,
   teamScratchpadScope,
 } from "../teamScratchpadStore.ts";
 import { settleProjectedTeamDelegatedTask } from "../teamTaskLifecycle.ts";
@@ -138,15 +158,38 @@ import {
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   PREINJECTED_STANDING_CHILD_PREAMBLE,
   resolveRuntimeMode,
+  restrictedDelegateTaskDenial,
   STANDING_CHILD_PREAMBLE,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
+import { defaultDelegatedTokenBudget } from "./delegatedTaskDefaults.ts";
 import {
   formatHostEnvironmentXml,
   HostEnvironmentProbe,
 } from "../environment/HostEnvironmentProbe.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import type * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
+
+vi.mock("./delegatedTaskReceiptGitState.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof DelegatedTaskReceiptGitState>();
+  return {
+    ...actual,
+    matchesGitReceiptRootDirectory: vi.fn(actual.matchesGitReceiptRootDirectory),
+    readGitReceiptDirectoryIdentity: vi.fn(actual.readGitReceiptDirectoryIdentity),
+    resolveDelegatedTaskGitWorktree: vi.fn(actual.resolveDelegatedTaskGitWorktree),
+  };
+});
+
+vi.mock("@egresscode/shared/KeyedLock", async (importOriginal) => {
+  const actual = await importOriginal<typeof KeyedLock>();
+  return {
+    ...actual,
+    make: vi.fn(actual.make),
+  };
+});
 
 const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
 const decodeDelegateTaskInput = Schema.decodeUnknownResult(OrchestratorMcpDelegateTaskInput);
@@ -3459,6 +3502,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               hasReceipt: () => Effect.succeed(false),
               assertProviderInstanceEnabled: () => Effect.void,
               isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
               getThreadRecords: (threadId) =>
                 Ref.get(recordedTasks).pipe(
                   Effect.map((tasks) =>
@@ -9226,6 +9270,8 @@ describe("OrchestratorMcpService provider resolution", () => {
         const startNow = yield* DateTime.now;
         const resetAtIso = DateTime.formatIso(DateTime.add(startNow, { minutes: 30 }));
         let fallbackExhausted = false;
+        const primaryOption = { id: "codexOnlyOpt", value: "fast" };
+        const fallbackOption = { id: "effort", value: "high" };
         const commands: Array<{ readonly modelSelection: unknown }> = [];
         let latestSubagent: unknown = null;
         const rolesWithFallback = DEFAULT_AGENT_ROLES.map((role) =>
@@ -9235,17 +9281,43 @@ describe("OrchestratorMcpService provider resolution", () => {
                 fallbackModelSelection: {
                   instanceId: claudeInstanceId,
                   model: "claude-sonnet-4-6",
+                  options: [fallbackOption],
                 },
               }
             : role,
         );
+        const quotaProvider = (
+          input: Parameters<typeof providerSnapshot>[0],
+          option: { readonly id: string; readonly value: string },
+        ): ServerProvider => {
+          const provider = providerSnapshot(input);
+          return {
+            ...provider,
+            models: provider.models.map((model) => ({
+              ...model,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: option.id,
+                    label: option.id,
+                    type: "select",
+                    options: [{ id: option.value, label: option.value }],
+                  },
+                ],
+              },
+            })),
+          };
+        };
         const makeProviders = (): ReadonlyArray<ServerProvider> => [
           {
-            ...providerSnapshot({
-              instanceId: codexInstanceId,
-              driver: ProviderDriverKind.make("codex"),
-              model: "gpt-5.4",
-            }),
+            ...quotaProvider(
+              {
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                model: "gpt-5.4",
+              },
+              primaryOption,
+            ),
             usageLimits: {
               checkedAt: DateTime.formatIso(startNow),
               windows: [
@@ -9260,11 +9332,14 @@ describe("OrchestratorMcpService provider resolution", () => {
             },
           },
           {
-            ...providerSnapshot({
-              instanceId: claudeInstanceId,
-              driver: ProviderDriverKind.make("claudeAgent"),
-              model: "claude-sonnet-4-6",
-            }),
+            ...quotaProvider(
+              {
+                instanceId: claudeInstanceId,
+                driver: ProviderDriverKind.make("claudeAgent"),
+                model: "claude-sonnet-4-6",
+              },
+              fallbackOption,
+            ),
             ...(fallbackExhausted
               ? {
                   usageLimits: {
@@ -9342,6 +9417,21 @@ describe("OrchestratorMcpService provider resolution", () => {
 
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          for (const target of [
+            { model: "gpt-5.4" },
+            { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
+          ]) {
+            const result = yield* Effect.result(
+              service.delegateTask(scope, {
+                task: "Implement using the pinned model.",
+                teammateId: "coder",
+                target,
+              }),
+            );
+            assert.lengthOf(commands, 0);
+            assert.isTrue(Result.isFailure(result));
+            if (Result.isFailure(result)) assert.equal(result.failure.code, "provider_unavailable");
+          }
           // Exhausted primary window routes role delegation straight to fallback.
           yield* service.delegateTask(scope, {
             task: "Implement feature.",
@@ -9355,6 +9445,18 @@ describe("OrchestratorMcpService provider resolution", () => {
             target: { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
             mode: "async",
             clientRequestId: "quota-skip-2",
+          });
+          // Explicit role with primary-provider options drops incompatible options on cross-provider fallback.
+          yield* service.delegateTask(scope, {
+            task: "Team Coder: implement follow-up.",
+            role: "implementation",
+            target: {
+              providerInstanceId: codexInstanceId,
+              model: "gpt-5.4",
+              options: [primaryOption],
+            },
+            mode: "async",
+            clientRequestId: "quota-skip-2-options",
           });
           // Ineligible (exhausted) fallback is not substituted.
           fallbackExhausted = true;
@@ -9377,8 +9479,21 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.deepEqual(
             commands.map((entry) => entry.modelSelection),
             [
-              { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
-              { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+              {
+                instanceId: claudeInstanceId,
+                model: "claude-sonnet-4-6",
+                options: [fallbackOption],
+              },
+              {
+                instanceId: claudeInstanceId,
+                model: "claude-sonnet-4-6",
+                options: [fallbackOption],
+              },
+              {
+                instanceId: claudeInstanceId,
+                model: "claude-sonnet-4-6",
+                options: [fallbackOption],
+              },
               { instanceId: codexInstanceId, model: "gpt-5.4" },
               { instanceId: codexInstanceId, model: "gpt-5.4" },
             ],
@@ -10336,13 +10451,13 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
     skills: [],
   });
 
-  const singleCodexAdapterLayer = () =>
+  const singleCodexAdapterLayer = (instanceIds = [codexInstanceId]) =>
     Layer.succeed(
       ProviderAdapterRegistry.ProviderAdapterRegistryV2,
       ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
-        list: () => Effect.succeed([codexInstanceId]),
+        list: () => Effect.succeed(instanceIds),
         get: (instanceId) =>
-          instanceId === codexInstanceId
+          instanceIds.includes(instanceId)
             ? Effect.succeed({
                 instanceId,
               } as unknown as ProviderAdapter.ProviderAdapterV2["Service"])
@@ -10393,6 +10508,49 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
     "removed",
     "manually completed",
     "record only",
+    "pending baseline",
+    "managed summary-only receipt",
+    "ordinary summary-only receipt",
+    "general role with a pending baseline",
+    "unreadable baseline",
+    "overflow baseline",
+    "unresolved merge conflict",
+    "unignored launch setup file",
+    "unavailable additional roots",
+    "unresolvable additional root",
+    "unresolvable inherited baseline commit",
+    "case-equivalent inherited worktree",
+    "transient project read failure during inherited admission",
+    "distinct case-equivalent active inherited siblings",
+    "primary project path alias",
+    "additional project path alias",
+    "reused worktree",
+    "reused worktree with replaced listed directory",
+    "legacy spawn transfer reuse",
+    "concurrent worktree reuse",
+    "reuse seals an unread owner",
+    "inherited siblings",
+    "resume rejects an active owner",
+    "resume seals an unread owner",
+    "resume admits an aged worktree owner",
+    "reused worktree after eviction",
+    "damaged receipt store after worktree reuse",
+    "cached receipt missing after worktree reuse",
+    "sealed receipt missing on restart after worktree reuse",
+    "sealed receipt missing before another worktree reuse",
+    "sealed worktree receipt missing its patch",
+    "sealed worktree receipt missing its terminal key",
+    "status with missing patch bytes",
+    "status with mismatched patch bytes",
+    "status with oversized patch bytes",
+    "reuse with missing patch bytes",
+    "reuse with mismatched patch bytes",
+    "partial unsealed receipt write",
+    "partial sealed receipt write",
+    "competing finalizer with a missing patch",
+    "damage at first patch publication",
+    "unfinalized baseline after pruning",
+    "managed reviewer patch",
   ] as const)("settles delegated summary and completion receipts (%s)", (outcome) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -10415,10 +10573,205 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         const baseSha = "1111111111111111111111111111111111111111";
         const headSha = "2222222222222222222222222222222222222222";
         const settledRef = yield* Ref.make(false);
+        const pendingBaseline =
+          outcome === "pending baseline" || outcome === "general role with a pending baseline";
+        const missingSealedReceipt =
+          outcome === "cached receipt missing after worktree reuse" ||
+          outcome === "sealed receipt missing on restart after worktree reuse" ||
+          outcome === "sealed receipt missing before another worktree reuse";
+        const damagedCachedReceipt =
+          outcome === "damaged receipt store after worktree reuse" || missingSealedReceipt;
+        const incompleteSealedReceipt =
+          outcome === "sealed worktree receipt missing its patch" ||
+          outcome === "sealed worktree receipt missing its terminal key";
+        const patchDamage =
+          outcome === "status with missing patch bytes" ||
+          outcome === "reuse with missing patch bytes"
+            ? "missing"
+            : outcome === "status with mismatched patch bytes" ||
+                outcome === "reuse with mismatched patch bytes"
+              ? "mismatched"
+              : outcome === "status with oversized patch bytes"
+                ? "oversized"
+                : undefined;
+        const reuseAfterPatchDamage = outcome.startsWith("reuse with ");
+        const partialReceiptWrite =
+          outcome === "partial unsealed receipt write" ||
+          outcome === "partial sealed receipt write";
+        const agedResume = outcome === "resume admits an aged worktree owner";
+        const resumingCheckout =
+          agedResume ||
+          outcome === "resume rejects an active owner" ||
+          outcome === "resume seals an unread owner";
+        const inheritedSiblings = outcome === "inherited siblings";
+        const checksCheckoutOwners =
+          resumingCheckout ||
+          inheritedSiblings ||
+          reuseAfterPatchDamage ||
+          outcome === "reuse seals an unread owner";
+        const sourceStatus = resumingCheckout ? "failed" : "completed";
+        const replacedListedDir = outcome === "reused worktree with replaced listed directory";
+        const reusing =
+          checksCheckoutOwners ||
+          outcome === "reused worktree" ||
+          replacedListedDir ||
+          outcome === "legacy spawn transfer reuse" ||
+          outcome === "concurrent worktree reuse" ||
+          outcome === "reused worktree after eviction" ||
+          damagedCachedReceipt ||
+          incompleteSealedReceipt ||
+          patchDamage !== undefined ||
+          partialReceiptWrite ||
+          outcome === "competing finalizer with a missing patch" ||
+          outcome === "damage at first patch publication" ||
+          outcome === "unfinalized baseline after pruning" ||
+          outcome === "managed reviewer patch";
+        const overflowBaseline = outcome === "overflow baseline";
+        const unresolvedConflict = outcome === "unresolved merge conflict";
+        const unignoredSetup = outcome === "unignored launch setup file";
+        const unavailableRoots = outcome === "unavailable additional roots";
+        const unresolvableRoot = outcome === "unresolvable additional root";
+        const missingBaselineCommit = outcome === "unresolvable inherited baseline commit";
+        const caseEquivalentInherited = outcome === "case-equivalent inherited worktree";
+        const transientProjectReadFailure =
+          outcome === "transient project read failure during inherited admission";
+        const distinctCaseSiblings =
+          outcome === "distinct case-equivalent active inherited siblings";
+        const additionalRoot = unavailableRoots || outcome === "additional project path alias";
+        const linkedParent =
+          additionalRoot ||
+          unresolvableRoot ||
+          missingBaselineCommit ||
+          caseEquivalentInherited ||
+          transientProjectReadFailure ||
+          distinctCaseSiblings;
+        const projectRootAlias =
+          outcome === "primary project path alias" || outcome === "additional project path alias";
+        const armProjectReadFailure = yield* Ref.make(transientProjectReadFailure);
+        const projectReadFailOnce = yield* Ref.make(false);
+        const settingsUnavailable = yield* Ref.make(false);
+        const sourcePhase = yield* Ref.make<"launch" | "first" | "second" | "third">("launch");
+        const thirdDispatch = yield* Ref.make<CommandId | undefined>(undefined);
+        const thirdSettled = yield* Ref.make(false);
+        const thirdChildId = ThreadId.make("thread:mcp-receipts-third");
+        const thirdTaskId = NodeId.make("node:mcp-receipts-task-2");
+        const thirdRunId = RunId.make("run:mcp-receipts-third");
+        const reviewerPrompt = yield* Ref.make("");
+        const sourceTaskId = NodeId.make("node:mcp-receipts-sibling");
+        const sourceRoot = path.join(workspaceRoot, "linked");
+        const commonDir = path.join(workspaceRoot, ".git");
+        const sourceGitDir = path.join(commonDir, "worktrees", "linked");
+        const sourceRegistered = yield* Ref.make(false);
+        const pauseReceiptCommit = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+        const reuseDispatch = yield* Ref.make<
+          Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }> | undefined
+        >(undefined);
+        if (reusing || linkedParent) {
+          yield* fs.makeDirectory(sourceRoot);
+          yield* fs.makeDirectory(sourceGitDir, { recursive: true });
+        } else if (overflowBaseline || unresolvedConflict || unignoredSetup || projectRootAlias) {
+          yield* fs.makeDirectory(commonDir);
+        }
+        const conflictDebugRecords = [1, 2, 3]
+          .map(
+            (stage) =>
+              `M 100644 ${baseSha} ${stage}\ta.txt\0  ctime: 0:0\n  mtime: 0:0\n  dev: 0\tino: 0\n  uid: 0\tgid: 0\n  size: 0\tflags: ${stage}000\n`,
+          )
+          .join("");
+        const conflictRawRecord = `:100644 000000 ${baseSha} ${"0".repeat(40)} U\0a.txt\0`;
+        const executeGit: GitVcsDriver.GitVcsDriver["Service"]["execute"] = (input) =>
+          Ref.get(sourcePhase).pipe(
+            Effect.map(
+              (phase) =>
+                ({
+                  exitCode: 0,
+                  stdout:
+                    (overflowBaseline ||
+                      unresolvedConflict ||
+                      unignoredSetup ||
+                      outcome === "primary project path alias") &&
+                    input.args.includes("--absolute-git-dir")
+                      ? [workspaceRoot, commonDir, commonDir, ""].join("\n")
+                      : (overflowBaseline || unresolvedConflict || unignoredSetup) &&
+                          input.args.includes("--verify")
+                        ? baseSha
+                        : overflowBaseline &&
+                            input.args.includes("--others") &&
+                            !input.args.includes("--ignored")
+                          ? "a-budget\0b-overflow\0"
+                          : unignoredSetup && phase === "launch" && input.args.includes("--ignored")
+                            ? "setup.txt\0"
+                            : unignoredSetup &&
+                                phase === "first" &&
+                                input.args.includes("--others") &&
+                                !input.args.includes("--ignored")
+                              ? "setup.txt\0"
+                              : unresolvedConflict &&
+                                  phase === "first" &&
+                                  input.args.includes("--debug")
+                                ? conflictDebugRecords
+                                : unresolvedConflict &&
+                                    phase === "first" &&
+                                    input.args.includes("--raw")
+                                  ? conflictRawRecord
+                                  : (overflowBaseline || unresolvedConflict || unignoredSetup) &&
+                                      input.args.includes("-z")
+                                    ? ""
+                                    : (reusing || linkedParent) &&
+                                        input.args.includes("--absolute-git-dir")
+                                      ? [
+                                          input.cwd === workspaceRoot ? workspaceRoot : sourceRoot,
+                                          input.cwd === workspaceRoot ? commonDir : sourceGitDir,
+                                          commonDir,
+                                          "",
+                                        ].join("\n")
+                                      : reusing && input.args.includes("--verify")
+                                        ? baseSha
+                                        : reusing &&
+                                            input.operation === "DelegatedTaskReceiptGitState" &&
+                                            input.args.includes("--others") &&
+                                            !input.args.includes("--ignored")
+                                          ? phase === "launch"
+                                            ? "appended\0restored\0"
+                                            : phase === "first"
+                                              ? "appended\0"
+                                              : [
+                                                  "appended",
+                                                  "second-task",
+                                                  ...(phase === "third" ? ["third-task"] : []),
+                                                  "",
+                                                ].join("\0")
+                                          : input.operation === "DelegatedTaskReceiptGitState" &&
+                                              (input.args.includes("--debug") ||
+                                                input.args.includes("--others"))
+                                            ? ""
+                                            : reusing &&
+                                                input.operation ===
+                                                  "OrchestratorMcpService.reviewerHandoffDiff"
+                                              ? "diff --git a/appended b/appended\n+setup-overlap\n+child-line\n"
+                                              : input.args.includes("--numstat")
+                                                ? "14\t3\tsrc/feature.ts\n1\t0\t.agents/lessons.md\n"
+                                                : input.args.includes("ls-files")
+                                                  ? "src/newFile.ts\n.agents/handoff.md\n"
+                                                  : "",
+                  stderr: "",
+                }) as never,
+            ),
+          );
         const terminalStatus =
           outcome === "cancelled"
             ? "cancelled"
-            : outcome === "completed" || outcome === "opt-out" || outcome === "record only"
+            : outcome === "completed" ||
+                outcome === "opt-out" ||
+                outcome === "record only" ||
+                outcome === "managed summary-only receipt" ||
+                outcome === "ordinary summary-only receipt" ||
+                pendingBaseline ||
+                outcome === "unreadable baseline" ||
+                checksCheckoutOwners ||
+                overflowBaseline ||
+                unresolvedConflict ||
+                unignoredSetup
               ? "completed"
               : "failed";
         const summary =
@@ -10427,7 +10780,26 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             : "Provider reported a terminal error.\nRetry after restoring the fixture.";
         const checklistItemId =
           outcome === "opt-out" || outcome === "record only" ? undefined : "item-feature";
-        const parentWorktree = outcome === "record only" ? null : workspaceRoot;
+        const caseRepoRoot = "C:\\case-win\\repo";
+        const caseWorktreeRoot = "C:\\case-win\\Repo";
+        const lowerCaseRoot = "C:\\case-win\\wt";
+        const upperCaseRoot = "C:\\case-win\\WT";
+        const projectCheckout = distinctCaseSiblings
+          ? upperCaseRoot
+          : caseEquivalentInherited
+            ? caseWorktreeRoot
+            : linkedParent
+              ? sourceRoot
+              : workspaceRoot;
+        const parentWorktree =
+          outcome === "record only"
+            ? null
+            : inheritedSiblings
+              ? sourceRoot
+              : projectRootAlias
+                ? `${projectCheckout}${path.sep}.`
+                : projectCheckout;
+        const parentWorktreeRef = yield* Ref.make<string | null>(parentWorktree);
         const recordedTaskRef = yield* Ref.make<{
           readonly id: NodeId;
           readonly prompt: string;
@@ -10450,22 +10822,64 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         });
         const shells: Record<string, OrchestrationV2ThreadShell> = {
           [parentThreadId]: parentShell,
-          [childThreadId]: makeChildShell(childThreadId),
-          [siblingThreadId]: makeChildShell(siblingThreadId),
+          [childThreadId]: {
+            ...makeChildShell(childThreadId),
+            ...(distinctCaseSiblings
+              ? { worktreePath: upperCaseRoot }
+              : caseEquivalentInherited
+                ? { worktreePath: caseWorktreeRoot }
+                : checksCheckoutOwners
+                  ? { worktreePath: sourceRoot, branch: "feature" }
+                  : {}),
+          },
+          [thirdChildId]: {
+            ...makeChildShell(thirdChildId),
+            worktreePath: distinctCaseSiblings
+              ? upperCaseRoot
+              : caseEquivalentInherited
+                ? caseWorktreeRoot
+                : sourceRoot,
+            ...(caseEquivalentInherited || distinctCaseSiblings ? {} : { branch: "feature" }),
+          },
+          [siblingThreadId]: {
+            ...makeChildShell(siblingThreadId),
+            ...(distinctCaseSiblings
+              ? { worktreePath: lowerCaseRoot }
+              : reusing
+                ? { worktreePath: sourceRoot, branch: "feature" }
+                : {}),
+          },
         };
 
         const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
-          hasReceipt: () => Effect.succeed(false),
+          hasReceipt: (commandId) =>
+            Effect.all([Ref.get(reuseDispatch), Ref.get(thirdDispatch)]).pipe(
+              Effect.map(
+                ([command, third]) => command?.commandId === commandId || third === commandId,
+              ),
+            ),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           delegatedTaskResultPending: () => Effect.succeed(false),
           cancelDelegatedTask: () => Ref.set(settledRef, true),
           getThreadEventSequence: () => Effect.succeed(0),
           listAppOwnedChildThreadIds: () => Effect.succeed([]),
-          getThreadShell: (id) => Effect.succeed(shells[id] ?? null),
-          getThreadRecords: (threadId, _fields, filter) =>
-            Effect.all([Ref.get(recordedTaskRef), Ref.get(settledRef)]).pipe(
-              Effect.map(([recordedTask, isSettled]) => {
+          getThreadShell: (id) =>
+            id === parentThreadId
+              ? Ref.get(parentWorktreeRef).pipe(
+                  Effect.map((worktreePath) => ({ ...parentShell, worktreePath })),
+                )
+              : Effect.succeed(shells[id] ?? null),
+          getThreadRecords: (threadId, fields, filter) =>
+            Effect.all([
+              Ref.get(recordedTaskRef),
+              Ref.get(settledRef),
+              Ref.get(thirdDispatch),
+              Ref.get(thirdSettled),
+              Ref.get(parentWorktreeRef),
+            ]).pipe(
+              Effect.map(([recordedTask, isSettled, third, isThirdSettled, currentParentRoot]) => {
+                const isChildSettled = threadId === thirdChildId ? isThirdSettled : isSettled;
                 if (threadId === parentThreadId) {
                   const subagents = [
                     ...(recordedTask === null
@@ -10490,7 +10904,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                           },
                         ]),
                     {
-                      id: NodeId.make("node:mcp-receipts-sibling"),
+                      id: sourceTaskId,
                       threadId: parentThreadId,
                       origin: "app_owned" as const,
                       childThreadId: siblingThreadId,
@@ -10498,18 +10912,80 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                       driver: "codex",
                       model: "gpt-5.4",
                       prompt: taskPrompt({ role: "implementation", task: "Sibling work" }),
-                      status: "running" as const,
-                      result: null,
+                      status: reusing ? sourceStatus : ("running" as const),
+                      result: reusing ? summary : null,
                     },
+                    ...(third === undefined
+                      ? []
+                      : [
+                          {
+                            id: thirdTaskId,
+                            threadId: parentThreadId,
+                            runId: parentRunId,
+                            parentNodeId,
+                            origin: "app_owned" as const,
+                            childThreadId: thirdChildId,
+                            providerInstanceId: codexInstanceId,
+                            driver: "codex",
+                            model: "gpt-5.4",
+                            prompt: "Third checkout owner",
+                            status: isThirdSettled ? ("completed" as const) : ("running" as const),
+                            result: isThirdSettled ? summary : null,
+                          },
+                        ]),
                   ];
-                  return makeParentProjection(subagents, parentWorktree);
+                  return makeParentProjection(subagents, currentParentRoot);
+                }
+                if ((reusing || distinctCaseSiblings) && threadId === siblingThreadId) {
+                  return {
+                    thread: shells[siblingThreadId],
+                    runs: [
+                      {
+                        id: RunId.make("run:mcp-receipts-source"),
+                        ...(outcome === "legacy spawn transfer reuse"
+                          ? {}
+                          : { delegatedTaskId: sourceTaskId }),
+                        ordinal: 1,
+                        status: distinctCaseSiblings ? "running" : sourceStatus,
+                        completedAt: distinctCaseSiblings ? null : DateTime.makeUnsafe(250),
+                        workspacePreparation: { type: "worktree", baseRef: "main" },
+                      },
+                    ],
+                    messages: [],
+                    ...(outcome !== "legacy spawn transfer reuse"
+                      ? { contextTransfers: [] }
+                      : fields.some((field) => field === "contextTransfers")
+                        ? {
+                            contextTransfers: [
+                              {
+                                type: "subagent_spawn",
+                                sourceThreadId: parentThreadId,
+                                targetThreadId: siblingThreadId,
+                                targetRunId: RunId.make("run:mcp-receipts-source"),
+                              },
+                            ],
+                          }
+                        : {}),
+                    subagents: [],
+                    nodes: [],
+                    runtimeRequests: [],
+                    providerThreads: [],
+                    providerTurns: [],
+                    turnItems: [],
+                  } as unknown as OrchestrationV2ThreadProjection;
                 }
                 return {
                   thread: {
-                    id: childThreadId,
+                    id: threadId,
                     projectId,
                     title: "Child",
-                    worktreePath: workspaceRoot,
+                    worktreePath: distinctCaseSiblings
+                      ? upperCaseRoot
+                      : caseEquivalentInherited
+                        ? caseWorktreeRoot
+                        : checksCheckoutOwners || transientProjectReadFailure
+                          ? sourceRoot
+                          : workspaceRoot,
                     lineage: {
                       rootThreadId: parentThreadId,
                       parentThreadId,
@@ -10521,15 +10997,15 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                   },
                   runs: [
                     {
-                      id: childRunId,
+                      id: threadId === thirdChildId ? thirdRunId : childRunId,
                       ordinal: 1,
-                      delegatedTaskId: recordedTask?.id,
-                      status: isSettled ? terminalStatus : "running",
+                      delegatedTaskId: threadId === thirdChildId ? thirdTaskId : recordedTask?.id,
+                      status: isChildSettled ? terminalStatus : "running",
                       providerInstanceId: codexInstanceId,
                       modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
                       requestedAt: DateTime.makeUnsafe(100),
                       startedAt: DateTime.makeUnsafe(100),
-                      completedAt: isSettled ? DateTime.makeUnsafe(250) : null,
+                      completedAt: isChildSettled ? DateTime.makeUnsafe(250) : null,
                     },
                   ],
                   contextTransfers: [],
@@ -10592,8 +11068,25 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           dispatch: (command) =>
             Effect.gen(function* () {
               if (command.type === "delegated_task.request") {
-                const id = NodeId.make("node:mcp-receipts-task-1");
-                yield* Ref.set(recordedTaskRef, { id, prompt: command.task });
+                if (command.task.includes("Review the managed receipt")) {
+                  yield* Ref.set(reviewerPrompt, command.task);
+                }
+                const priorDispatch = yield* Ref.get(reuseDispatch);
+                if ((reusing || caseEquivalentInherited) && priorDispatch === undefined)
+                  yield* Ref.set(reuseDispatch, command);
+                const third =
+                  (checksCheckoutOwners || caseEquivalentInherited) &&
+                  priorDispatch !== undefined &&
+                  priorDispatch.commandId !== command.commandId;
+                const id = third ? thirdTaskId : NodeId.make("node:mcp-receipts-task-1");
+                if (third) {
+                  yield* Ref.set(thirdDispatch, command.commandId);
+                } else {
+                  yield* Ref.set(recordedTaskRef, {
+                    id,
+                    prompt: priorDispatch?.task ?? command.task,
+                  });
+                }
                 if (outcome === "record only") yield* Ref.set(settledRef, true);
                 return {
                   sequence: 1,
@@ -10605,7 +11098,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                           id,
                           threadId: parentThreadId,
                           origin: "app_owned",
-                          childThreadId,
+                          childThreadId: third ? thirdChildId : childThreadId,
                           providerInstanceId: codexInstanceId,
                           driver: "codex",
                           model: "gpt-5.4",
@@ -10622,16 +11115,44 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             }),
         });
 
+        const settingsLayer = ServerSettings.layerTest({
+          additionalWorkspaceRoots: unresolvableRoot
+            ? [path.join(workspaceRoot, "missing-project-root")]
+            : additionalRoot
+              ? [sourceRoot]
+              : [],
+          agentRoleAssignments: {
+            coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+          },
+        });
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           NodeCrypto.layer,
           configLayer,
           threadManagementLayer,
-          ServerSettings.layerTest({
-            agentRoleAssignments: {
-              coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
-            },
-          }),
+          unavailableRoots
+            ? Layer.effect(
+                ServerSettings.ServerSettingsService,
+                Effect.gen(function* () {
+                  const settings = yield* ServerSettings.ServerSettingsService;
+                  return {
+                    ...settings,
+                    getSettings: Ref.get(settingsUnavailable).pipe(
+                      Effect.flatMap((unavailable) =>
+                        unavailable
+                          ? Effect.fail(
+                              new ServerSettingsError({
+                                settingsPath: "test settings",
+                                operation: "read-project-settings",
+                              }),
+                            )
+                          : settings.getSettings,
+                      ),
+                    ),
+                  };
+                }),
+              ).pipe(Layer.provide(settingsLayer))
+            : settingsLayer,
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed([readyCodexProvider()]),
             refreshInstance: () => Effect.succeed([readyCodexProvider()]),
@@ -10639,32 +11160,73 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           singleCodexAdapterLayer(),
           Layer.mock(ProjectService.ProjectService)({
             getById: (requestedId) =>
-              Effect.succeed(
-                requestedId === projectId && outcome !== "record only"
+              Effect.gen(function* () {
+                if (
+                  transientProjectReadFailure &&
+                  (yield* Ref.getAndSet(projectReadFailOnce, false))
+                ) {
+                  return yield* new ProjectService.ProjectOperationError({
+                    operation: "read-project",
+                    projectId: requestedId,
+                    cause: new Error("Transient project store read failure"),
+                  });
+                }
+                return requestedId === projectId && outcome !== "record only"
                   ? Option.some({
                       id: projectId,
                       title: "Receipt Project",
-                      workspaceRoot,
+                      workspaceRoot: caseEquivalentInherited ? caseRepoRoot : workspaceRoot,
                     } as Project)
-                  : Option.none(),
-              ),
+                  : Option.none();
+              }),
           }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(GitVcsDriver.GitVcsDriver)({
-            resolveCommit: () =>
-              Ref.get(settledRef).pipe(
-                Effect.map((isSettled) => ({ commitSha: isSettled ? headSha : baseSha })),
+            resolveCommit: ({ cwd }) =>
+              missingBaselineCommit
+                ? Effect.fail(
+                    new GitCommandError({
+                      operation: "resolveCommit",
+                      command: "git rev-parse HEAD",
+                      cwd,
+                      detail: "HEAD unavailable",
+                    }),
+                  )
+                : Ref.get(settledRef).pipe(
+                    Effect.map((isSettled) => ({ commitSha: isSettled ? headSha : baseSha })),
+                    Effect.tap(() =>
+                      Ref.getAndSet(pauseReceiptCommit, Effect.void).pipe(Effect.flatten),
+                    ),
+                    Effect.tap(() =>
+                      unavailableRoots ? Ref.set(settingsUnavailable, true) : Effect.void,
+                    ),
+                    Effect.tap(() =>
+                      transientProjectReadFailure
+                        ? Ref.getAndSet(armProjectReadFailure, false).pipe(
+                            Effect.flatMap((arm) =>
+                              arm ? Ref.set(projectReadFailOnce, true) : Effect.void,
+                            ),
+                          )
+                        : Effect.void,
+                    ),
+                  ),
+            execute: executeGit,
+            listWorktreePaths: () =>
+              Ref.get(sourceRegistered).pipe(
+                Effect.flatMap((registered) =>
+                  Effect.gen(function* () {
+                    if (!registered) return [workspaceRoot];
+                    if (replacedListedDir) {
+                      const backupRoot = path.join(workspaceRoot, "linked-backup");
+                      if (!(yield* fs.exists(backupRoot))) {
+                        yield* fs.rename(sourceRoot, backupRoot);
+                        yield* fs.makeDirectory(sourceRoot);
+                      }
+                    }
+                    return [workspaceRoot, sourceRoot];
+                  }).pipe(Effect.orDie),
+                ),
               ),
-            execute: (input) =>
-              Effect.succeed({
-                exitCode: 0,
-                stdout: input.args.includes("--numstat")
-                  ? "14\t3\tsrc/feature.ts\n"
-                  : input.args.includes("ls-files")
-                    ? "src/newFile.ts\n"
-                    : "",
-                stderr: "",
-              } as never),
           }),
           Layer.mock(SecretRequests.SecretRequests)({}),
           Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -10674,6 +11236,333 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+          if (projectRootAlias) {
+            const delegated = yield* service.delegateTask(scope, {
+              task: "Update the project checkout.",
+              mode: "async",
+              clientRequestId: "delegate-with-project-root-alias",
+            });
+            const context = yield* readTeamDelegatedTaskContext(scratchpadScope, delegated.taskId);
+            assert.isDefined(context);
+            assert.isUndefined(context?.receiptWorktree);
+            assert.isUndefined(context?.receiptGitBaseline);
+            return;
+          }
+          if (unresolvableRoot || missingBaselineCommit) {
+            const result = yield* Effect.result(
+              service.delegateTask(scope, {
+                task: "Update the linked checkout.",
+                mode: "async",
+                clientRequestId: "delegate-with-unresolvable-root",
+              }),
+            );
+            assert.isNull(yield* Ref.get(recordedTaskRef), "Dispatched without a receipt baseline");
+            if (result._tag === "Success") {
+              return assert.fail("Expected workspace admission to fail");
+            }
+            assert.equal(result.failure.code, "orchestration_error");
+            return;
+          }
+          if (unavailableRoots) {
+            const result = yield* Effect.result(
+              service.delegateTask(scope, {
+                task: "Update the additional project checkout.",
+                mode: "async",
+                clientRequestId: "delegate-with-unavailable-roots",
+              }),
+            );
+            assert.isNull(
+              yield* Ref.get(recordedTaskRef),
+              "Delegated with unavailable project roots",
+            );
+            if (result._tag === "Success")
+              return assert.fail("Expected workspace admission to fail");
+            assert.equal(result.failure.code, "orchestration_error");
+            assert.equal(result.failure.message, "Unable to read server settings.");
+            return;
+          }
+          if (caseEquivalentInherited) {
+            const actualGitState = yield* Effect.promise(() =>
+              vi.importActual<typeof DelegatedTaskReceiptGitState>(
+                "./delegatedTaskReceiptGitState.ts",
+              ),
+            );
+            const [projectDir, sourceDir, sourceGitIdentity, commonDirIdentity] = yield* Effect.all(
+              [
+                actualGitState.readGitReceiptDirectoryIdentity(workspaceRoot),
+                actualGitState.readGitReceiptDirectoryIdentity(sourceRoot),
+                actualGitState.readGitReceiptDirectoryIdentity(sourceGitDir),
+                actualGitState.readGitReceiptDirectoryIdentity(commonDir),
+              ],
+            );
+            assert.notEqual(projectDir.directoryIdentity, sourceDir.directoryIdentity);
+            const caseIdentity = {
+              root: caseWorktreeRoot,
+              gitDir: sourceGitIdentity.root,
+              commonDir: commonDirIdentity.root,
+              directoryIdentity: `${sourceDir.directoryIdentity}/${sourceGitIdentity.directoryIdentity}/${commonDirIdentity.directoryIdentity}`,
+            };
+            const mapCasePath = (candidate: string) =>
+              candidate === caseRepoRoot
+                ? workspaceRoot
+                : candidate === caseWorktreeRoot
+                  ? sourceRoot
+                  : candidate;
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                const readIdSpy = vi
+                  .mocked(DelegatedTaskReceiptGitState.readGitReceiptDirectoryIdentity)
+                  .mockImplementation((directory) =>
+                    actualGitState
+                      .readGitReceiptDirectoryIdentity(mapCasePath(directory))
+                      .pipe(
+                        Effect.map((resolved) =>
+                          directory === caseRepoRoot || directory === caseWorktreeRoot
+                            ? { ...resolved, root: directory }
+                            : resolved,
+                        ),
+                      ),
+                  );
+                const resolveWorktreeSpy = vi
+                  .mocked(DelegatedTaskReceiptGitState.resolveDelegatedTaskGitWorktree)
+                  .mockImplementation((execute, cwd) =>
+                    cwd === caseWorktreeRoot
+                      ? Effect.succeed(caseIdentity)
+                      : actualGitState.resolveDelegatedTaskGitWorktree(execute, cwd),
+                  );
+                const matchesRootSpy = vi
+                  .mocked(DelegatedTaskReceiptGitState.matchesGitReceiptRootDirectory)
+                  .mockImplementation((candidate, expected) =>
+                    actualGitState.matchesGitReceiptRootDirectory(
+                      mapCasePath(candidate),
+                      expected.root === caseWorktreeRoot
+                        ? { ...expected, root: sourceDir.root }
+                        : expected.root === caseRepoRoot
+                          ? { ...expected, root: projectDir.root }
+                          : expected,
+                    ),
+                  );
+                return [readIdSpy, resolveWorktreeSpy, matchesRootSpy] as const;
+              }),
+              () =>
+                Effect.sync(() => {
+                  vi.mocked(
+                    DelegatedTaskReceiptGitState.readGitReceiptDirectoryIdentity,
+                  ).mockImplementation(actualGitState.readGitReceiptDirectoryIdentity);
+                  vi.mocked(
+                    DelegatedTaskReceiptGitState.resolveDelegatedTaskGitWorktree,
+                  ).mockImplementation(actualGitState.resolveDelegatedTaskGitWorktree);
+                  vi.mocked(
+                    DelegatedTaskReceiptGitState.matchesGitReceiptRootDirectory,
+                  ).mockImplementation(actualGitState.matchesGitReceiptRootDirectory);
+                }),
+            );
+            const first = yield* service.delegateTask(scope, {
+              task: "First case-equivalent inherited checkout owner",
+              isolation: "shared",
+              mode: "async",
+              clientRequestId: "case-eq-first",
+            });
+            const firstContext = yield* readTeamDelegatedTaskContext(scratchpadScope, first.taskId);
+            assert.equal(firstContext?.receiptWorktree?.kind, "inherited");
+            assert.deepEqual(firstContext?.receiptGitBaseline, { state: "pending" });
+            assert.deepEqual((yield* Ref.get(reuseDispatch))?.workspaceStrategy, {
+              type: "existing_worktree",
+              worktreePath: caseWorktreeRoot,
+            });
+            const conflict = yield* service
+              .delegateTask(scope, {
+                task: "Second case-equivalent inherited checkout owner",
+                isolation: "shared",
+                mode: "async",
+                clientRequestId: "case-eq-second",
+              })
+              .pipe(Effect.flip);
+            assert.equal(conflict.code, "invalid_request");
+            assert.include(conflict.message, "still in use");
+            assert.isUndefined(yield* Ref.get(thirdDispatch));
+            return;
+          }
+          if (distinctCaseSiblings) {
+            const lowerRootDir = path.join(workspaceRoot, "linked-lower");
+            const upperRootDir = path.join(workspaceRoot, "linked-upper");
+            const replacedRootDir = path.join(workspaceRoot, "linked-replaced");
+            const lowerGitPhysical = path.join(commonDir, "worktrees", "linked-lower");
+            const upperGitPhysical = path.join(commonDir, "worktrees", "linked-upper");
+            const lowerGitDir = "C:\\case-win\\main\\.git\\worktrees\\wt";
+            const upperGitDir = "C:\\case-win\\main\\.git\\worktrees\\WT";
+            yield* Effect.all([
+              fs.makeDirectory(lowerRootDir),
+              fs.makeDirectory(upperRootDir),
+              fs.makeDirectory(replacedRootDir),
+              fs.makeDirectory(lowerGitPhysical, { recursive: true }),
+              fs.makeDirectory(upperGitPhysical, { recursive: true }),
+            ]);
+            const actualGitState = yield* Effect.promise(() =>
+              vi.importActual<typeof DelegatedTaskReceiptGitState>(
+                "./delegatedTaskReceiptGitState.ts",
+              ),
+            );
+            const [
+              lowerDir,
+              upperDir,
+              replacedDir,
+              lowerGitIdentity,
+              upperGitIdentity,
+              commonDirIdentity,
+            ] = yield* Effect.all([
+              actualGitState.readGitReceiptDirectoryIdentity(lowerRootDir),
+              actualGitState.readGitReceiptDirectoryIdentity(upperRootDir),
+              actualGitState.readGitReceiptDirectoryIdentity(replacedRootDir),
+              actualGitState.readGitReceiptDirectoryIdentity(lowerGitPhysical),
+              actualGitState.readGitReceiptDirectoryIdentity(upperGitPhysical),
+              actualGitState.readGitReceiptDirectoryIdentity(commonDir),
+            ]);
+            let lowerPhysical = lowerDir;
+            const upperIdentity = {
+              root: upperCaseRoot,
+              gitDir: upperGitDir,
+              commonDir: commonDirIdentity.root,
+              directoryIdentity: `${upperDir.directoryIdentity}/${upperGitIdentity.directoryIdentity}/${commonDirIdentity.directoryIdentity}`,
+            };
+            const mapDistinctPath = (candidate: string) =>
+              candidate === upperCaseRoot
+                ? upperRootDir
+                : candidate === lowerCaseRoot
+                  ? lowerPhysical.root
+                  : candidate;
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                const readIdSpy = vi
+                  .mocked(DelegatedTaskReceiptGitState.readGitReceiptDirectoryIdentity)
+                  .mockImplementation((directory) =>
+                    directory === upperCaseRoot
+                      ? Effect.succeed({
+                          root: upperCaseRoot,
+                          directoryIdentity: upperDir.directoryIdentity,
+                        })
+                      : directory === lowerCaseRoot
+                        ? Effect.succeed({
+                            root: lowerCaseRoot,
+                            directoryIdentity: lowerPhysical.directoryIdentity,
+                          })
+                        : actualGitState.readGitReceiptDirectoryIdentity(directory),
+                  );
+                const resolveWorktreeSpy = vi
+                  .mocked(DelegatedTaskReceiptGitState.resolveDelegatedTaskGitWorktree)
+                  .mockImplementation((execute, cwd) =>
+                    cwd === upperCaseRoot
+                      ? Effect.succeed(upperIdentity)
+                      : cwd === lowerCaseRoot
+                        ? Effect.succeed({
+                            root: lowerCaseRoot,
+                            gitDir: lowerGitDir,
+                            commonDir: commonDirIdentity.root,
+                            directoryIdentity: `${lowerPhysical.directoryIdentity}/${lowerGitIdentity.directoryIdentity}/${commonDirIdentity.directoryIdentity}`,
+                          })
+                        : actualGitState.resolveDelegatedTaskGitWorktree(execute, cwd),
+                  );
+                const matchesRootSpy = vi
+                  .mocked(DelegatedTaskReceiptGitState.matchesGitReceiptRootDirectory)
+                  .mockImplementation((candidate, expected) =>
+                    actualGitState.matchesGitReceiptRootDirectory(
+                      mapDistinctPath(candidate),
+                      expected.root === upperCaseRoot
+                        ? { ...expected, root: upperDir.root }
+                        : expected.root === lowerCaseRoot
+                          ? { ...expected, root: lowerPhysical.root }
+                          : expected,
+                    ),
+                  );
+                return [readIdSpy, resolveWorktreeSpy, matchesRootSpy] as const;
+              }),
+              () =>
+                Effect.sync(() => {
+                  vi.mocked(
+                    DelegatedTaskReceiptGitState.readGitReceiptDirectoryIdentity,
+                  ).mockImplementation(actualGitState.readGitReceiptDirectoryIdentity);
+                  vi.mocked(
+                    DelegatedTaskReceiptGitState.resolveDelegatedTaskGitWorktree,
+                  ).mockImplementation(actualGitState.resolveDelegatedTaskGitWorktree);
+                  vi.mocked(
+                    DelegatedTaskReceiptGitState.matchesGitReceiptRootDirectory,
+                  ).mockImplementation(actualGitState.matchesGitReceiptRootDirectory);
+                }),
+            );
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: sourceTaskId,
+              childThreadId: siblingThreadId,
+              baseSha,
+              receiptGitBaseline: { state: "pending" },
+              receiptWorktree: {
+                root: lowerCaseRoot,
+                gitDir: lowerGitDir,
+                commonDir: commonDirIdentity.root,
+                directoryIdentity: `${lowerDir.directoryIdentity}/${lowerGitIdentity.directoryIdentity}/${commonDirIdentity.directoryIdentity}`,
+                kind: "inherited",
+              },
+            });
+
+            const distinct = yield* service.delegateTask(scope, {
+              task: "Work in distinct uppercase inherited checkout",
+              isolation: "shared",
+              mode: "async",
+              clientRequestId: "distinct-case-sibling",
+            });
+            const distinctContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              distinct.taskId,
+            );
+            assert.equal(distinctContext?.receiptWorktree?.root, upperCaseRoot);
+            assert.equal(distinctContext?.receiptWorktree?.kind, "inherited");
+            assert.deepEqual(distinctContext?.receiptGitBaseline, { state: "pending" });
+
+            lowerPhysical = replacedDir;
+            yield* Ref.set(parentWorktreeRef, lowerCaseRoot);
+            const replacedExact = yield* service
+              .delegateTask(scope, {
+                task: "Work in replaced exact-path inherited checkout",
+                isolation: "shared",
+                mode: "async",
+                clientRequestId: "replaced-exact-sibling",
+              })
+              .pipe(Effect.flip);
+            assert.equal(replacedExact.code, "invalid_request");
+            assert.include(replacedExact.message, "still in use");
+            return;
+          }
+          if (transientProjectReadFailure) {
+            const failedResult = yield* Effect.result(
+              service.delegateTask(scope, {
+                task: "Update inherited checkout during transient project read failure.",
+                mode: "async",
+                clientRequestId: "delegate-with-transient-project-error",
+              }),
+            );
+            assert.isNull(
+              yield* Ref.get(recordedTaskRef),
+              "Dispatched after a transient project read failure",
+            );
+            if (failedResult._tag === "Success") {
+              return assert.fail(
+                "Expected transient project read failure to reject before dispatch",
+              );
+            }
+            assert.equal(failedResult.failure.code, "orchestration_error");
+
+            const recovered = yield* service.delegateTask(scope, {
+              task: "Retry inherited checkout after transient project read recovers.",
+              mode: "async",
+              clientRequestId: "delegate-after-transient-project-error",
+            });
+            const recoveredContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              recovered.taskId,
+            );
+            assert.equal(recoveredContext?.receiptWorktree?.kind, "inherited");
+            assert.deepEqual(recoveredContext?.receiptGitBaseline, { state: "pending" });
+            return;
+          }
 
           yield* mutateTeamChecklist(scratchpadScope, {
             action: "set",
@@ -10712,8 +11601,712 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           assert.equal(invalid.code, "invalid_request");
           assert.isNull(yield* Ref.get(recordedTaskRef));
 
+          if (outcome === "pending baseline") {
+            const missing = yield* service
+              .delegateTask(scope, {
+                task: "Reuse another checkout.",
+                reuseWorktreeFromTaskId: NodeId.make("node:foreign-task"),
+              })
+              .pipe(Effect.flip);
+            assert.equal(missing.code, "task_not_found");
+            const active = yield* service
+              .delegateTask(scope, {
+                task: "Reuse a checkout that is still in use.",
+                reuseWorktreeFromTaskId: NodeId.make("node:mcp-receipts-sibling"),
+              })
+              .pipe(Effect.flip);
+            assert.equal(active.code, "invalid_request");
+            assert.isNull(yield* Ref.get(recordedTaskRef));
+          }
+
+          if (inheritedSiblings) {
+            const first = yield* service.delegateTask(scope, {
+              task: "First inherited checkout owner",
+              isolation: "shared",
+              mode: "async",
+              clientRequestId: "inherited-first",
+            });
+            const firstContext = yield* readTeamDelegatedTaskContext(scratchpadScope, first.taskId);
+            assert.equal(firstContext?.receiptWorktree?.kind, "inherited");
+            const next = {
+              task: "Second inherited checkout owner",
+              isolation: "shared" as const,
+              mode: "async" as const,
+              clientRequestId: "inherited-second",
+            };
+            const conflict = yield* service.delegateTask(scope, next).pipe(Effect.flip);
+            assert.equal(conflict.code, "invalid_request");
+            assert.include(conflict.message, "still in use");
+            assert.isUndefined(yield* Ref.get(thirdDispatch));
+
+            if (firstContext === undefined) return assert.fail("Missing inherited receipt context");
+            const appended = path.join(sourceRoot, "appended");
+            const restored = path.join(sourceRoot, "restored");
+            yield* fs.writeFileString(appended, "launch content\n");
+            yield* fs.writeFileString(restored, "launch content\n");
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              ...firstContext,
+              receiptGitBaseline: yield* captureDelegatedTaskGitBaseline(executeGit, sourceRoot),
+            });
+            yield* fs.writeFileString(appended, "launch content\nfirst sibling only\n");
+            yield* fs.remove(restored);
+            yield* Ref.set(sourcePhase, "first");
+            yield* Ref.set(settledRef, true);
+
+            const second = yield* service.delegateTask(scope, next);
+            assert.notEqual(second.taskId, first.taskId);
+            const sealed = yield* readTeamDelegatedTaskContext(scratchpadScope, first.taskId);
+            assert.isTrue(sealed?.receiptSealed);
+            assert.isString(sealed?.receiptFinalizedKey);
+            assert.deepEqual((yield* service.taskStatus(scope, first.taskId)).receipt?.files, [
+              "appended",
+              "restored",
+            ]);
+            const secondContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              second.taskId,
+            );
+            if (secondContext === undefined)
+              return assert.fail("Missing successor receipt context");
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              ...secondContext,
+              receiptGitBaseline: yield* captureDelegatedTaskGitBaseline(executeGit, sourceRoot),
+            });
+            yield* fs.writeFileString(
+              path.join(sourceRoot, "second-task"),
+              "second sibling only\n",
+            );
+            yield* Ref.set(sourcePhase, "second");
+            yield* Ref.set(thirdSettled, true);
+            assert.deepEqual((yield* service.taskStatus(scope, second.taskId)).receipt?.files, [
+              "second-task",
+            ]);
+            yield* service.delegateTask(scope, {
+              role: "review",
+              task: "Review the managed receipt for the second sibling",
+              isolation: "worktree",
+              handoffTaskIds: [second.taskId],
+              mode: "async",
+            });
+            const prompt = yield* Ref.get(reviewerPrompt);
+            assert.include(prompt, "+second sibling only");
+            assert.notInclude(prompt, "first sibling only");
+            return;
+          }
+
+          if (reusing) {
+            const identity = yield* resolveDelegatedTaskGitWorktree(executeGit, sourceRoot);
+            const setup = `original\n${"setup-overlap\n".repeat(100)}`;
+            yield* fs.writeFileString(path.join(sourceRoot, "appended"), setup);
+            yield* fs.writeFileString(path.join(sourceRoot, "restored"), "setup-restored\n");
+            const baseline = yield* captureDelegatedTaskGitBaseline(executeGit, sourceRoot);
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: sourceTaskId,
+              childThreadId: siblingThreadId,
+              baseSha,
+              receiptGitBaseline: baseline,
+            });
+            yield* fs.writeFileString(path.join(sourceRoot, "appended"), `${setup}child-line\n`);
+            yield* fs.writeFileString(path.join(sourceRoot, "restored"), "original\n");
+            yield* Ref.set(sourcePhase, "first");
+            if (outcome === "competing finalizer with a missing patch") {
+              const paused = yield* Deferred.make<void>();
+              const resume = yield* Deferred.make<void>();
+              yield* Ref.set(
+                pauseReceiptCommit,
+                Deferred.succeed(paused, undefined).pipe(Effect.andThen(Deferred.await(resume))),
+              );
+              const status = yield* service.taskStatus(scope, sourceTaskId).pipe(Effect.forkScoped);
+              yield* Deferred.await(paused);
+
+              yield* recordTeamCompletionReceipt(
+                scratchpadScope,
+                {
+                  id: `rcpt_${sourceTaskId}`,
+                  taskId: sourceTaskId,
+                  childThreadId: siblingThreadId,
+                  baseSha,
+                  headSha,
+                  root: sourceRoot,
+                  files: [],
+                  additions: 0,
+                  deletions: 0,
+                  status: "partial",
+                  checks: [],
+                  completedAt: "2026-01-01T00:00:00.000Z",
+                },
+                { terminalKey: `${sourceTaskId}:run:mcp-receipts-source:completed`, patch: "" },
+              );
+              const [published] = yield* listTeamCompletionReceiptRecords(scratchpadScope, {
+                strict: true,
+              });
+              if (published?.patchFile === undefined) return assert.fail("Missing indexed patch");
+              yield* fs.remove(path.join(scratchpadScope.dir, published.patchFile));
+              yield* Deferred.succeed(resume, undefined);
+
+              const result = yield* Fiber.join(status);
+              assert.equal(
+                result.receiptError,
+                "Unable to persist the finalized delegated worktree receipt.",
+              );
+              assert.isUndefined(result.receipt);
+              const after = yield* readTeamDelegatedTaskContext(scratchpadScope, sourceTaskId);
+              assert.isUndefined(after?.receiptFinalizedKey);
+              assert.isUndefined(after?.receiptSealed);
+
+              // Without a cached receipt or marker, removing the damaged index entry allows retry.
+              yield* fs.writeFileString(
+                scratchpadScope.receiptsPath,
+                '{"version":1,"receipts":[]}',
+              );
+              const retry = yield* service.taskStatus(scope, sourceTaskId);
+              assert.isUndefined(retry.receiptError);
+              assert.deepEqual(retry.receipt?.files, ["appended", "restored"]);
+              return;
+            }
+            if (outcome === "damage at first patch publication") {
+              const damaged = yield* Ref.make(false);
+              const result = yield* service.taskStatus(scope, sourceTaskId).pipe(
+                Effect.provideService(FileSystem.FileSystem, {
+                  ...fs,
+                  rename: (from, to) =>
+                    fs
+                      .rename(from, to)
+                      .pipe(
+                        Effect.andThen(() =>
+                          path.basename(to).startsWith("receipt-patch-")
+                            ? fs.remove(to).pipe(Effect.andThen(Ref.set(damaged, true)))
+                            : Effect.void,
+                        ),
+                      ),
+                }),
+              );
+              assert.isTrue(yield* Ref.get(damaged));
+              assert.equal(result.status, "completed");
+              assert.equal(
+                result.receiptError,
+                "Unable to persist the finalized delegated worktree receipt.",
+              );
+              assert.isUndefined(result.receipt);
+              const context = yield* readTeamDelegatedTaskContext(scratchpadScope, sourceTaskId);
+              assert.isDefined(context);
+              assert.isUndefined(context?.receiptFinalizedKey);
+              assert.isFalse(yield* fs.exists(scratchpadScope.receiptsPath));
+
+              const retry = yield* service.taskStatus(scope, sourceTaskId);
+              assert.isUndefined(retry.receiptError);
+              assert.deepEqual(retry.receipt?.files, ["appended", "restored"]);
+              return;
+            }
+            if (partialReceiptWrite) {
+              const sealed = outcome === "partial sealed receipt write";
+              const terminalKey = `${sourceTaskId}:run:mcp-receipts-source:${sealed ? "failed" : "completed"}`;
+              const expected = yield* recordTeamCompletionReceipt(
+                scratchpadScope,
+                {
+                  id: `rcpt_${sourceTaskId}`,
+                  taskId: sourceTaskId,
+                  childThreadId: siblingThreadId,
+                  baseSha,
+                  headSha,
+                  root: sourceRoot,
+                  files: [],
+                  additions: 0,
+                  deletions: 0,
+                  status: sealed ? "failed" : "partial",
+                  checks: [],
+                  completedAt: "2026-01-01T00:00:00.000Z",
+                },
+                { terminalKey, patch: "", ...(sealed ? { sealed: true } : {}) },
+              );
+              const before = yield* readTeamDelegatedTaskContext(scratchpadScope, sourceTaskId);
+              assert.isUndefined(before?.receiptFinalizedKey);
+              assert.isUndefined(before?.receiptSealed);
+
+              const replay = yield* service.taskStatus(scope, sourceTaskId);
+              assert.isUndefined(replay.receiptError);
+              assert.deepEqual(replay.receipt, expected);
+              const repaired = yield* readTeamDelegatedTaskContext(scratchpadScope, sourceTaskId);
+              assert.equal(repaired?.receiptFinalizedKey, terminalKey);
+              assert.equal(repaired?.receiptSealed, sealed ? true : undefined);
+
+              yield* fs.writeFileString(path.join(sourceRoot, "appended"), `${setup}later edit\n`);
+              const empty = '{"version":1,"receipts":[]}';
+              yield* fs.writeFileString(scratchpadScope.receiptsPath, empty);
+              const restarted = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+                Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+              );
+              for (const statusService of [service, restarted]) {
+                for (let attempt = 0; attempt < 2; attempt++) {
+                  const missing = yield* statusService.taskStatus(scope, sourceTaskId);
+                  assert.equal(
+                    missing.receiptError,
+                    "Unable to read the finalized delegated receipt.",
+                  );
+                  assert.isUndefined(missing.receipt);
+                }
+              }
+              assert.equal(yield* fs.readFileString(scratchpadScope.receiptsPath), empty);
+              return;
+            }
+            if (outcome === "unfinalized baseline after pruning" || agedResume) {
+              for (let i = 0; i < (agedResume ? 200 : 201); i++) {
+                yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+                  taskId: NodeId.make(`node:context-fill-${i}`),
+                  childThreadId,
+                  baseSha,
+                  registrationState: "bound",
+                });
+              }
+              assert.isEmpty(yield* listTeamCompletionReceiptRecords(scratchpadScope));
+              if (agedResume) {
+                yield* Ref.set(sourceRegistered, true);
+                const resumed = yield* service.delegateTask(scope, {
+                  task: "Resume the old worktree owner.",
+                  mode: "async",
+                  resumeFromTaskId: sourceTaskId,
+                });
+                assert.equal(resumed.status, "running");
+                const records = yield* listTeamCompletionReceiptRecords(scratchpadScope);
+                assert.isTrue(
+                  records.find(({ receipt }) => receipt.taskId === sourceTaskId)?.sealed,
+                );
+                assert.deepEqual(
+                  (yield* readTeamDelegatedTaskContext(scratchpadScope, sourceTaskId))
+                    ?.receiptGitBaseline,
+                  baseline,
+                );
+                assert.equal(
+                  (yield* readTeamDelegatedTaskContext(scratchpadScope, resumed.taskId))
+                    ?.resumedFromTaskId,
+                  sourceTaskId,
+                );
+                return;
+              }
+              const restarted = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+                Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+              );
+              const result = yield* restarted.taskStatus(scope, sourceTaskId);
+              assert.isUndefined(result.receiptError);
+              assert.deepEqual(result.receipt?.files, ["appended", "restored"]);
+              assert.equal(result.receipt?.additions, 2);
+              assert.equal(result.receipt?.deletions, 1);
+              return;
+            }
+            if (outcome === "managed reviewer patch") {
+              yield* service.taskStatus(scope, sourceTaskId);
+              yield* service.delegateTask(scope, {
+                role: "review",
+                task: "Review the managed receipt",
+                handoffTaskIds: [sourceTaskId],
+                mode: "async",
+              });
+              const prompt = yield* Ref.get(reviewerPrompt);
+              assert.include(prompt, "+child-line");
+              assert.notInclude(prompt, "+setup-overlap");
+              assert.include(prompt, "-setup-restored");
+              assert.include(prompt, "+original");
+              return;
+            }
+            const input = {
+              task: "Continue in the prior checkout.",
+              mode: "async" as const,
+              clientRequestId: "reuse-receipt-worktree",
+              reuseWorktreeFromTaskId: sourceTaskId,
+            };
+            if (incompleteSealedReceipt) {
+              yield* Ref.set(sourceRegistered, true);
+              const source = yield* service.taskStatus(scope, sourceTaskId);
+              if (source.receipt === undefined) return assert.fail("Missing original receipt");
+              const [record] = yield* listTeamCompletionReceiptRecords(scratchpadScope, {
+                strict: true,
+              });
+              assert.isString(record?.terminalKey);
+              assert.isString(record?.patchFile);
+              assert.isString(record?.patchSha256);
+              yield* fs.writeFileString(
+                scratchpadScope.receiptsPath,
+                JSON.stringify({
+                  receipts: [
+                    {
+                      ...source.receipt,
+                      sealed: true,
+                      ...(outcome === "sealed worktree receipt missing its patch"
+                        ? { terminalKey: record?.terminalKey }
+                        : { patchFile: record?.patchFile, patchSha256: record?.patchSha256 }),
+                    },
+                  ],
+                }),
+              );
+
+              const result = yield* service.delegateTask(scope, input).pipe(Effect.result);
+              assert.isTrue(Result.isFailure(result), "Reused an incompletely sealed checkout");
+              if (Result.isFailure(result)) assert.equal(result.failure.code, "invalid_request");
+              assert.isUndefined(yield* Ref.get(reuseDispatch));
+              return;
+            }
+            const unregistered = yield* service.delegateTask(scope, input).pipe(Effect.flip);
+            assert.equal(unregistered.code, "invalid_request");
+            assert.isUndefined(yield* Ref.get(reuseDispatch));
+
+            if (replacedListedDir) {
+              yield* service.taskStatus(scope, sourceTaskId);
+              const [record] = yield* listTeamCompletionReceiptRecords(scratchpadScope, {
+                strict: true,
+              });
+              if (record?.terminalKey === undefined) return assert.fail("Missing source receipt");
+              assert.isTrue(
+                yield* sealTeamWorktreeReceipt(scratchpadScope, sourceTaskId, record.terminalKey),
+              );
+              yield* Ref.set(sourceRegistered, true);
+              const mismatched = yield* service.delegateTask(scope, input).pipe(Effect.flip);
+              assert.equal(mismatched.code, "invalid_request");
+              assert.isUndefined(yield* Ref.get(reuseDispatch));
+              return;
+            }
+            yield* Ref.set(sourceRegistered, true);
+            const reused = yield* service.delegateTask(scope, input);
+            assert.equal(reused.status, "running");
+            assert.equal(reused.baseSha, baseSha);
+            assert.deepEqual((yield* Ref.get(reuseDispatch))?.workspaceStrategy, {
+              type: "existing_worktree",
+              worktreePath: identity.root,
+              branch: "feature",
+            });
+            const context = yield* readTeamDelegatedTaskContext(scratchpadScope, reused.taskId);
+            assert.deepEqual(context?.receiptGitBaseline, { state: "pending" });
+            assert.deepEqual(context?.receiptWorktree, { ...identity, kind: "reused" });
+            if (checksCheckoutOwners) {
+              const next = {
+                task: "Run in the same checkout after the second owner.",
+                mode: "async" as const,
+                clientRequestId: "third-checkout-owner",
+                ...(resumingCheckout
+                  ? { resumeFromTaskId: sourceTaskId }
+                  : { reuseWorktreeFromTaskId: sourceTaskId }),
+              };
+              if (outcome === "resume rejects an active owner") {
+                const conflict = yield* service.delegateTask(scope, next).pipe(Effect.result);
+                assert.isTrue(
+                  Result.isFailure(conflict),
+                  "resume admitted a concurrent checkout writer",
+                );
+                if (Result.isFailure(conflict))
+                  assert.equal(conflict.failure.code, "invalid_request");
+                assert.isUndefined(yield* Ref.get(thirdDispatch));
+                return;
+              }
+              if (context === undefined) return assert.fail("Missing second owner receipt context");
+              const secondBaseline = yield* captureDelegatedTaskGitBaseline(executeGit, sourceRoot);
+              yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+                ...context,
+                receiptGitBaseline: secondBaseline,
+              });
+              yield* fs.writeFileString(path.join(sourceRoot, "appended"), `${setup}second-task\n`);
+              yield* fs.writeFileString(
+                path.join(sourceRoot, "second-task"),
+                "second owner only\n",
+              );
+              yield* Ref.set(sourcePhase, "second");
+              yield* Ref.set(settledRef, true);
+              assert.notInclude(
+                (yield* listTeamCompletionReceiptRecords(scratchpadScope)).map(
+                  ({ receipt }) => receipt.taskId,
+                ),
+                reused.taskId,
+              );
+
+              if (reuseAfterPatchDamage) {
+                const records = yield* listTeamCompletionReceiptRecords(scratchpadScope, {
+                  strict: true,
+                });
+                const source = records.find(({ receipt }) => receipt.taskId === sourceTaskId);
+                if (source?.patchFile === undefined)
+                  return assert.fail("Missing saved patch filename");
+                assert.isTrue(source.sealed);
+                const savedPatch = path.join(scratchpadScope.dir, source.patchFile);
+                if (patchDamage === "missing") {
+                  yield* fs.remove(savedPatch);
+                } else {
+                  yield* fs.writeFileString(savedPatch, "+wrong bytes\n");
+                }
+                const reuse = yield* service.delegateTask(scope, next).pipe(Effect.result);
+                if (Result.isSuccess(reuse))
+                  return assert.fail("Reused a checkout with damaged evidence");
+                assert.equal(reuse.failure.code, "invalid_request");
+                assert.equal(
+                  reuse.failure.message,
+                  "The managed Git worktree is still in use or a prior owner's receipt could not be sealed.",
+                );
+                assert.isUndefined(yield* Ref.get(thirdDispatch));
+                return;
+              }
+
+              const admitted = yield* service.delegateTask(scope, next);
+              assert.notEqual(admitted.taskId, reused.taskId);
+              if (resumingCheckout) {
+                assert.equal((yield* service.delegateTask(scope, next)).taskId, admitted.taskId);
+              }
+              yield* fs.writeFileString(path.join(sourceRoot, "third-task"), "third owner only\n");
+              yield* Ref.set(sourcePhase, "third");
+
+              const restarted = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+                Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+              );
+              const second = yield* restarted.taskStatus(scope, reused.taskId);
+              assert.isUndefined(second.receiptError);
+              assert.deepEqual(second.receipt?.files, ["appended", "second-task"]);
+              const durable = (yield* listTeamCompletionReceiptRecords(scratchpadScope)).find(
+                ({ receipt }) => receipt.taskId === reused.taskId,
+              );
+              assert.isTrue(durable?.sealed);
+              return;
+            }
+            if (outcome === "concurrent worktree reuse") {
+              const retry = yield* service.delegateTask(scope, input);
+              assert.equal(retry.taskId, reused.taskId);
+              const contender = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+                Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+              );
+              const conflict = yield* contender
+                .delegateTask(scope, {
+                  ...input,
+                  clientRequestId: "distinct-reuse",
+                })
+                .pipe(Effect.flip);
+              assert.equal(conflict.code, "invalid_request");
+            }
+            const durable = (yield* listTeamCompletionReceiptRecords(scratchpadScope)).find(
+              ({ receipt }) => receipt.taskId === sourceTaskId,
+            );
+            if (durable === undefined)
+              return assert.fail("Reuse did not persist the source receipt");
+            assert.isTrue(durable.sealed);
+
+            if (outcome === "sealed receipt missing before another worktree reuse") {
+              if (context === undefined) return assert.fail("Missing successor receipt context");
+              const secondBaseline = yield* captureDelegatedTaskGitBaseline(executeGit, sourceRoot);
+              yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+                ...context,
+                receiptGitBaseline: secondBaseline,
+              });
+              yield* Ref.set(settledRef, true);
+            }
+            yield* fs.writeFileString(path.join(sourceRoot, "appended"), `${setup}second-task\n`);
+            yield* fs.writeFileString(path.join(sourceRoot, "second-task"), "later task only\n");
+            yield* Ref.set(sourcePhase, "second");
+            yield* Ref.set(sourceRegistered, false);
+            const restarted = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+              Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+            );
+            if (patchDamage !== undefined) {
+              if (durable.patchFile === undefined)
+                return assert.fail("Missing saved patch filename");
+              const warm = yield* service.taskStatus(scope, sourceTaskId);
+              assert.equal(warm.receipt?.id, durable.receipt.id);
+              const savedPatch = path.join(scratchpadScope.dir, durable.patchFile);
+              if (patchDamage === "missing") {
+                yield* fs.remove(savedPatch);
+              } else if (patchDamage === "oversized") {
+                if (durable.patchSha256 === undefined) return assert.fail("Missing patch digest");
+                const patch = "x".repeat(2 * 1024 * 1024 + 1);
+                const hash = (text: string) =>
+                  Effect.promise(async () => {
+                    const bytes = await globalThis.crypto.subtle.digest(
+                      "SHA-256",
+                      new TextEncoder().encode(text),
+                    );
+                    return Buffer.from(bytes).toString("hex");
+                  });
+                const digest = yield* hash(patch);
+                const nameHash = yield* hash(`${durable.receipt.id}\0${digest}`);
+                const file = `receipt-patch-${nameHash}.patch`;
+                yield* fs.writeFileString(path.join(scratchpadScope.dir, file), patch);
+                const index = yield* fs.readFileString(scratchpadScope.receiptsPath);
+                yield* fs.writeFileString(
+                  scratchpadScope.receiptsPath,
+                  index.replace(durable.patchFile, file).replace(durable.patchSha256, digest),
+                );
+              } else {
+                yield* fs.writeFileString(savedPatch, "+wrong bytes\n");
+              }
+
+              const source = yield* readTeamDelegatedTaskContext(scratchpadScope, sourceTaskId);
+              if (source === undefined) return assert.fail("Missing source receipt context");
+              yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+                ...source,
+                checklistItemId: "item-feature",
+                ownerRole: "reviewer",
+              });
+              yield* mutateTeamChecklist(scratchpadScope, {
+                action: "update_item",
+                id: "item-feature",
+                status: "in_progress",
+              });
+              const warmAfterDamage = yield* service.taskStatus(scope, sourceTaskId);
+              const coldAfterDamage = yield* restarted.taskStatus(scope, sourceTaskId);
+              const error = "Unable to read the finalized delegated receipt.";
+              assert.deepEqual(
+                [warmAfterDamage, coldAfterDamage].map(({ status, receipt, receiptError }) => ({
+                  status,
+                  receipt,
+                  receiptError,
+                })),
+                [
+                  { status: "completed", receipt: undefined, receiptError: error },
+                  { status: "completed", receipt: undefined, receiptError: error },
+                ],
+              );
+              assert.equal(
+                (yield* readTeamChecklist(scratchpadScope)).items[0]?.status,
+                "in_progress",
+              );
+              assert.isUndefined(
+                (yield* readTeamDelegatedTaskContext(scratchpadScope, sourceTaskId))
+                  ?.checklistSettledKey,
+              );
+              return;
+            }
+            if (damagedCachedReceipt) {
+              const sourceContext = yield* readTeamDelegatedTaskContext(
+                scratchpadScope,
+                sourceTaskId,
+              );
+              if (sourceContext === undefined) return assert.fail("Missing source receipt context");
+              yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+                ...sourceContext,
+                receiptGitBaseline: { state: "pending" },
+              });
+              const warm = yield* restarted.taskStatus(scope, sourceTaskId);
+              assert.equal(warm.receipt?.id, durable.receipt.id);
+              assert.isUndefined(warm.receiptError);
+              yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+                ...sourceContext,
+                checklistItemId: "item-feature",
+                ownerRole: "coder",
+              });
+              const itemBefore = (yield* readTeamChecklist(scratchpadScope)).items[0];
+              yield* fs.writeFileString(
+                scratchpadScope.receiptsPath,
+                missingSealedReceipt ? '{"version":1,"receipts":[]}' : '{"receipts":[',
+              );
+              const damaged = yield* fs.readFile(scratchpadScope.receiptsPath);
+
+              if (outcome === "sealed receipt missing before another worktree reuse") {
+                yield* Ref.set(sourceRegistered, true);
+                const coldService = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+                  Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+                );
+                const reuse = yield* coldService
+                  .delegateTask(scope, {
+                    ...input,
+                    clientRequestId: "reuse-with-missing-sealed-receipt",
+                  })
+                  .pipe(Effect.result);
+                assert.deepEqual(yield* fs.readFile(scratchpadScope.receiptsPath), damaged);
+                assert.isTrue(Result.isFailure(reuse));
+                if (Result.isFailure(reuse)) {
+                  assert.equal(reuse.failure.code, "invalid_request");
+                  assert.equal(
+                    reuse.failure.message,
+                    "The managed Git worktree is still in use or a prior owner's receipt could not be sealed.",
+                  );
+                }
+                return;
+              }
+
+              const statusService =
+                outcome === "sealed receipt missing on restart after worktree reuse"
+                  ? yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+                      Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+                    )
+                  : restarted;
+              const afterDamage = yield* statusService.taskStatus(scope, sourceTaskId);
+              assert.equal(afterDamage.status, "completed");
+              assert.equal(
+                afterDamage.receiptError,
+                "Unable to read the finalized delegated receipt.",
+              );
+              assert.isUndefined(afterDamage.receipt);
+              const source = yield* readTeamDelegatedTaskContext(scratchpadScope, sourceTaskId);
+              assert.isTrue(source?.checklistSettledKey?.endsWith(":pending_receipt"));
+              const itemAfter = (yield* readTeamChecklist(scratchpadScope)).items[0];
+              assert.deepEqual(itemAfter?.verificationEvidence, itemBefore?.verificationEvidence);
+              assert.deepEqual(yield* fs.readFile(scratchpadScope.receiptsPath), damaged);
+              if (missingSealedReceipt) {
+                const repeated = yield* statusService.taskStatus(scope, sourceTaskId);
+                assert.equal(
+                  repeated.receiptError,
+                  "Unable to read the finalized delegated receipt.",
+                );
+                assert.isUndefined(repeated.receipt);
+                assert.deepEqual(yield* fs.readFile(scratchpadScope.receiptsPath), damaged);
+                return;
+              }
+
+              const review = yield* restarted
+                .delegateTask(scope, {
+                  role: "review",
+                  task: "Review the managed receipt",
+                  handoffTaskIds: [sourceTaskId],
+                  mode: "async",
+                })
+                .pipe(Effect.flip);
+              assert.equal(review.code, "orchestration_error");
+              assert.equal(review.message, "Unable to read the finalized delegated receipt.");
+
+              yield* Ref.set(sourceRegistered, true);
+              const reuse = yield* restarted
+                .delegateTask(scope, {
+                  ...input,
+                  clientRequestId: "reuse-with-damaged-receipt-store",
+                })
+                .pipe(Effect.flip);
+              assert.equal(reuse.code, "invalid_request");
+              assert.equal(
+                reuse.message,
+                "The managed Git worktree is still in use or a prior owner's receipt could not be sealed.",
+              );
+              assert.deepEqual(yield* fs.readFile(scratchpadScope.receiptsPath), damaged);
+              return;
+            }
+            if (outcome === "reused worktree after eviction") {
+              for (let i = 0; i < MAX_TEAM_RECEIPTS + 1; i++) {
+                yield* recordTeamCompletionReceipt(scratchpadScope, {
+                  ...durable.receipt,
+                  id: `rcpt_fill_${i}`,
+                  taskId: NodeId.make(`node:fill-${i}`),
+                });
+              }
+              const recent = yield* listTeamCompletionReceipts(scratchpadScope);
+              assert.lengthOf(recent, MAX_TEAM_RECEIPTS);
+              assert.notInclude(
+                recent.map((receipt) => receipt.taskId),
+                sourceTaskId,
+              );
+            }
+            const afterRestart = yield* restarted.taskStatus(scope, sourceTaskId);
+            assert.isUndefined(afterRestart.receiptError);
+            assert.deepEqual(afterRestart.receipt?.files, ["appended", "restored"]);
+            assert.equal(afterRestart.receipt?.additions, 2);
+            assert.equal(afterRestart.receipt?.deletions, 1);
+            assert.deepEqual(afterRestart.receipt, durable.receipt);
+            const replay = yield* restarted.delegateTask(scope, input);
+            assert.equal(replay.taskId, reused.taskId);
+            assert.deepEqual(
+              yield* readTeamDelegatedTaskContext(scratchpadScope, reused.taskId),
+              context,
+            );
+            return;
+          }
+
           const delegated = yield* service.delegateTask(scope, {
-            role: outcome === "opt-out" ? "planner" : "implementation",
+            role:
+              outcome === "opt-out"
+                ? "planner"
+                : outcome === "general role with a pending baseline"
+                  ? "general"
+                  : "implementation",
             checklistItemId,
             ...(outcome === "opt-out"
               ? {}
@@ -10722,6 +12315,13 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 }),
             task: "Implement src/feature.ts and verify.",
             mode: outcome === "record only" ? "wait" : "async",
+            ...(pendingBaseline ||
+            outcome === "unreadable baseline" ||
+            overflowBaseline ||
+            unresolvedConflict ||
+            unignoredSetup
+              ? { isolation: "worktree" as const }
+              : {}),
             clientRequestId: "delegate-shared-receipt",
           });
           if (outcome === "record only") {
@@ -10751,6 +12351,224 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             (yield* readTeamChecklist(scratchpadScope)).items[0]?.status,
             checklistItemId === undefined ? "pending" : "in_progress",
           );
+          if (overflowBaseline) {
+            const budget = path.join(workspaceRoot, "a-budget");
+            const overflow = path.join(workspaceRoot, "b-overflow");
+            yield* fs.writeFileString(budget, "x".repeat(256 * 1024));
+            yield* fs.writeFileString(overflow, "old\n");
+            const context = yield* readTeamDelegatedTaskContext(scratchpadScope, delegated.taskId);
+            if (context === undefined) return assert.fail("Expected the accepted task context.");
+            const receiptGitBaseline = yield* captureDelegatedTaskGitBaseline(
+              executeGit,
+              workspaceRoot,
+            );
+            assert.equal(receiptGitBaseline.entries[1]?.path, "b-overflow");
+            assert.isUndefined(receiptGitBaseline.entries[1]?.preimage);
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              ...context,
+              receiptGitBaseline,
+            });
+            yield* fs.writeFileString(overflow, "new\n");
+            yield* Ref.set(settledRef, true);
+            const terminal = yield* service.taskStatus(scope, delegated.taskId);
+            assert.equal(terminal.status, "completed");
+            assert.include(terminal.receiptError ?? "", "snapshot limits");
+            assert.isUndefined(terminal.receipt);
+            const item = (yield* readTeamChecklist(scratchpadScope)).items[0];
+            assert.equal(item?.status, "in_progress");
+            assert.isFalse(
+              item?.verificationEvidence?.some((entry) => entry.kind === "completion_receipt") ??
+                false,
+            );
+            return;
+          }
+          if (unresolvedConflict) {
+            const context = yield* readTeamDelegatedTaskContext(scratchpadScope, delegated.taskId);
+            if (context === undefined) return assert.fail("Expected the accepted task context.");
+            const receiptGitBaseline = yield* captureDelegatedTaskGitBaseline(
+              executeGit,
+              workspaceRoot,
+            );
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              ...context,
+              receiptGitBaseline,
+            });
+            yield* Ref.set(sourcePhase, "first");
+            yield* Ref.set(settledRef, true);
+            const terminal = yield* service.taskStatus(scope, delegated.taskId);
+            assert.equal(terminal.status, "completed");
+            assert.include(terminal.receiptError ?? "", "unresolved merge conflicts");
+            assert.isUndefined(terminal.receipt);
+            const item = (yield* readTeamChecklist(scratchpadScope)).items[0];
+            assert.equal(item?.status, "in_progress");
+            assert.isFalse(
+              item?.verificationEvidence?.some((entry) => entry.kind === "completion_receipt") ??
+                false,
+            );
+            const after = yield* readTeamDelegatedTaskContext(scratchpadScope, delegated.taskId);
+            assert.isUndefined(after?.receiptFinalizedKey);
+            assert.isUndefined(after?.receiptSealed);
+            return;
+          }
+          if (unignoredSetup) {
+            yield* fs.writeFileString(path.join(workspaceRoot, "setup.txt"), "setup\n");
+            const context = yield* readTeamDelegatedTaskContext(scratchpadScope, delegated.taskId);
+            if (context === undefined) return assert.fail("Expected the accepted task context.");
+            const receiptGitBaseline = yield* captureDelegatedTaskGitBaseline(
+              executeGit,
+              workspaceRoot,
+            );
+            assert.deepEqual(receiptGitBaseline.ignored, ["setup.txt"]);
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              ...context,
+              receiptGitBaseline,
+            });
+            yield* Ref.set(sourcePhase, "first");
+            yield* Ref.set(settledRef, true);
+            const terminal = yield* service.taskStatus(scope, delegated.taskId);
+            assert.equal(terminal.status, "completed");
+            assert.include(terminal.receiptError ?? "", "ignored at launch");
+            assert.isUndefined(terminal.receipt);
+            const item = (yield* readTeamChecklist(scratchpadScope)).items[0];
+            assert.equal(item?.status, "in_progress");
+            assert.isFalse(
+              item?.verificationEvidence?.some((entry) => entry.kind === "completion_receipt") ??
+                false,
+            );
+            return;
+          }
+          if (
+            outcome === "managed summary-only receipt" ||
+            outcome === "ordinary summary-only receipt"
+          ) {
+            const managed = outcome === "managed summary-only receipt";
+            const context = yield* readTeamDelegatedTaskContext(scratchpadScope, delegated.taskId);
+            if (context === undefined) return assert.fail("Missing delegated task context");
+            if (managed) {
+              yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+                ...context,
+                receiptGitBaseline: { state: "pending" },
+              });
+            }
+            const receipt = yield* recordTeamCompletionReceipt(
+              scratchpadScope,
+              {
+                id: "rcpt-summary-only",
+                taskId: delegated.taskId,
+                childThreadId,
+                baseSha,
+                headSha,
+                root: TrimmedNonEmptyString.make(workspaceRoot),
+                files: [],
+                additions: 0,
+                deletions: 0,
+                status: "passed",
+                checks: [],
+                completedAt: "2026-11-25T00:00:00.000Z",
+              },
+              { terminalKey: `${delegated.taskId}:${childRunId}:completed` },
+            );
+            yield* Ref.set(settledRef, true);
+            const terminal = yield* service.taskStatus(scope, delegated.taskId);
+            assert.equal(terminal.status, "completed");
+            if (managed) {
+              assert.equal(
+                terminal.receiptError,
+                "Unable to read the finalized delegated receipt.",
+              );
+              assert.isUndefined(terminal.receipt);
+              const item = (yield* readTeamChecklist(scratchpadScope)).items[0];
+              assert.equal(item?.status, "in_progress");
+              assert.isFalse(
+                item?.verificationEvidence?.some((entry) => entry.kind === "completion_receipt") ??
+                  false,
+              );
+            } else {
+              assert.isUndefined(terminal.receiptError);
+              assert.deepEqual(terminal.receipt, receipt);
+              for (let index = 0; index < MAX_TEAM_RECEIPTS; index += 1) {
+                yield* recordTeamCompletionReceipt(scratchpadScope, {
+                  id: `rcpt-evict-${index}`,
+                  taskId: NodeId.make(`node:evict-${index}`),
+                  childThreadId: ThreadId.make(`thread:evict-${index}`),
+                  baseSha,
+                  headSha,
+                  root: TrimmedNonEmptyString.make(workspaceRoot),
+                  files: [],
+                  additions: 0,
+                  deletions: 0,
+                  status: "passed",
+                  checks: [],
+                  completedAt: "2026-11-25T00:00:00.000Z",
+                });
+              }
+              const records = yield* listTeamCompletionReceiptRecords(scratchpadScope, {
+                strict: true,
+              });
+              assert.isFalse(records.some((entry) => entry.receipt.taskId === delegated.taskId));
+              const afterEviction = yield* service.taskStatus(scope, delegated.taskId);
+              assert.equal(afterEviction.status, "completed");
+              assert.isUndefined(afterEviction.receiptError);
+              assert.deepEqual(afterEviction.receipt, receipt);
+
+              const restarted = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+                Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+              );
+              const afterRestart = yield* restarted.taskStatus(scope, delegated.taskId);
+              assert.equal(afterRestart.status, "completed");
+              assert.isUndefined(afterRestart.receiptError);
+              assert.equal(afterRestart.receipt?.taskId, delegated.taskId);
+            }
+            return;
+          }
+          if (outcome === "unreadable baseline") {
+            const file = path.join(scratchpadScope.dir, "delegated-tasks.json");
+            const raw = yield* fs.readFileString(file);
+            const corrupted = raw.replace('"state": "pending"', '"state": "corrupted"');
+            assert.notEqual(corrupted, raw);
+            yield* fs.writeFileString(file, corrupted);
+            yield* Ref.set(settledRef, true);
+            const restarted = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+              Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+            );
+            const terminal = yield* restarted.taskStatus(scope, delegated.taskId);
+            assert.equal(terminal.status, "completed");
+            assert.isString(terminal.receiptError);
+            assert.isUndefined(terminal.receipt);
+            return;
+          }
+          if (pendingBaseline) {
+            const context = yield* readTeamDelegatedTaskContext(scratchpadScope, delegated.taskId);
+            assert.deepEqual(context?.receiptGitBaseline, { state: "pending" });
+            if (outcome === "general role with a pending baseline") {
+              assert.equal(context?.ownerRole, "general");
+              yield* fs.writeFileString(scratchpadScope.receiptsPath, '{"receipts":[]}');
+            }
+            yield* Ref.set(settledRef, true);
+            const restarted = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+              Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+            );
+            assert.notStrictEqual(restarted, service);
+            for (const reader of [service, restarted]) {
+              const pending = yield* reader.taskStatus(scope, delegated.taskId);
+              assert.equal(pending.status, "completed");
+              assert.include(pending.receiptError ?? "", "baseline");
+              assert.isUndefined(pending.receipt);
+              const item = (yield* readTeamChecklist(scratchpadScope)).items[0];
+              assert.equal(item?.status, "in_progress");
+              const saved = yield* readTeamDelegatedTaskContext(scratchpadScope, delegated.taskId);
+              if (outcome === "general role with a pending baseline") {
+                assert.isUndefined(saved?.checklistSettledKey);
+              } else {
+                assert.isTrue(saved?.checklistSettledKey?.endsWith(":pending_receipt"));
+              }
+              assert.isFalse(
+                item?.verificationEvidence?.some((entry) => entry.kind === "completion_receipt") ??
+                  false,
+              );
+            }
+            return;
+          }
           if (outcome === "removed") {
             yield* mutateTeamChecklist(scratchpadScope, {
               action: "remove_item",
@@ -11980,9 +13798,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             const hugeNotes = (yield* readTeamScratchpadNotes(scratchpadScope)).notes;
             assert.include(hugeNotes, "[... truncated from 66000 to 65536 UTF-8 bytes ...]");
 
-            // Part C: Record 205 settled entries in delegated-tasks.json (> MAX_TEAM_DELEGATED_TASKS = 200)
-            // while slowTask is still unsettled, then verify slowTask still settles cleanly.
-            for (let i = 0; i < 205; i += 1) {
+            // Part C: Record 405 settled entries in delegated-tasks.json (> MAX_TEAM_DELEGATED_TASKS = 400)
+            // while slowTask is still unsettled, assert actual eviction, and verify slowTask settles cleanly.
+            const maxTeamDelegatedTasks = 400;
+            const settledFillerCount = maxTeamDelegatedTasks + 5;
+            for (let i = 0; i < settledFillerCount; i += 1) {
               const fillerId = NodeId.make(`node:filler-${i}`);
               yield* recordTeamDelegatedTaskContext(scratchpadScope, {
                 taskId: fillerId,
@@ -11994,8 +13814,29 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 scratchpadRecordedKey: `${fillerId}:settled`,
               });
             }
+            const historyAfterFillers = yield* readTeamDelegatedTaskBudgetHistory(scratchpadScope);
+            const settledHistoryEntries = historyAfterFillers.filter(
+              (entry) => entry.taskId !== slowTask.taskId,
+            );
+            assert.equal(settledHistoryEntries.length, maxTeamDelegatedTasks);
+            assert.equal(historyAfterFillers.length, maxTeamDelegatedTasks + 1);
+            assert.isUndefined(
+              yield* readTeamDelegatedTaskContext(scratchpadScope, NodeId.make("node:filler-0")),
+            );
+            assert.isUndefined(
+              yield* readTeamDelegatedTaskContext(scratchpadScope, NodeId.make("node:filler-4")),
+            );
+            assert.isDefined(
+              yield* readTeamDelegatedTaskContext(
+                scratchpadScope,
+                NodeId.make(`node:filler-${settledFillerCount - 1}`),
+              ),
+            );
             assert.isDefined(yield* readTeamDelegatedTaskContext(scratchpadScope, slowTask.taskId));
-            yield* markSettled(slowTask.taskId, "Slow task finished after 205 settled siblings.");
+            yield* markSettled(
+              slowTask.taskId,
+              `Slow task finished after ${settledFillerCount} settled siblings.`,
+            );
             const slowSettled = yield* service.taskStatus(scope, slowTask.taskId);
             assert.equal(slowSettled.status, "completed");
             const checklistAfterSlow = yield* readTeamChecklist(scratchpadScope);
@@ -12004,7 +13845,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.isUndefined(slowItemAfter?.claim);
             assert.include(
               (yield* readTeamScratchpadNotes(scratchpadScope)).notes,
-              "Slow task finished after 205 settled siblings.",
+              `Slow task finished after ${settledFillerCount} settled siblings.`,
             );
           }).pipe(
             Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
@@ -12350,10 +14191,52 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           );
 
           const customReviewerBrief =
-            "Custom Reviewer Brief: verify edge cases, crash safety, and test assertions.";
-          const customRoles = DEFAULT_AGENT_ROLES.map((role) =>
-            role.id === "reviewer" ? { ...role, prompt: customReviewerBrief } : role,
+            "Verify the amber crash cases.\n\nCheck safety and test assertions separately.";
+          const customBriefs = {
+            reviewer: customReviewerBrief,
+            planner: "Lay out rollout phases.\n\nKeep the final phase independently deployable.",
+            inspector: "Inspect the queue.\n\nReport the enqueue and drain paths separately.",
+            general: "Check the terminology.\n\nReport terms that conflict with the glossary.",
+            "release-auditor": `Audit release notes.\n\n${"Compare the published notes to the release scope. ".repeat(18)}Check the private tail.`,
+          };
+          const customRoles = [
+            ...DEFAULT_AGENT_ROLES.map((role) =>
+              role.id in customBriefs
+                ? { ...role, prompt: customBriefs[role.id as keyof typeof customBriefs] }
+                : role,
+            ),
+            { id: "general", label: "General", prompt: customBriefs.general },
+            {
+              id: "release-auditor",
+              label: "Release Auditor",
+              prompt: customBriefs["release-auditor"],
+            },
+          ];
+          const sharedTarget = { providerInstanceId: codexInstanceId, model: "gpt-5.4" };
+          const sharedSelection = {
+            instanceId: sharedTarget.providerInstanceId,
+            model: sharedTarget.model,
+          };
+          const roleAssignments = Object.fromEntries(
+            customRoles.map((role) => [role.id, sharedSelection]),
           );
+          const lead = buildAgentTeamLeadPrompt({
+            selections: [sharedSelection],
+            roleAssignments,
+            roles: customRoles,
+            providerFor: () => ({
+              instanceId: codexInstanceId,
+              displayName: "Codex",
+              enabled: true,
+              isAvailable: true,
+              status: "ready",
+            }),
+            isFollowUp: false,
+          })!.leadPrompt;
+          assert.include(lead, 'teammateId "release-auditor"');
+          for (const brief of Object.values(customBriefs)) {
+            assert.notInclude(lead, brief.split(".")[0]!);
+          }
           const singleLineSiblingId = NodeId.make("node:single-line-handoff");
           const singleLineSiblingResult = "x".repeat(16_385);
           const dispatchedPromptsRef = yield* Ref.make<ReadonlyArray<string>>([]);
@@ -12484,12 +14367,14 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             }),
             ServerSettings.layerTest({
               agentRoles: customRoles,
-              agentRoleAssignments: {
-                coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
-                reviewer: { instanceId: codexInstanceId, model: "gpt-5.4" },
-                designer: { instanceId: codexInstanceId, model: "gpt-5.4" },
-                planner: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              adaptiveExecution: {
+                ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+                orchestrationPolicy: {
+                  ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+                  maxParallelAgents: 8,
+                },
               },
+              agentRoleAssignments: roleAssignments,
             }),
             Layer.mock(ProviderRegistry.ProviderRegistry)({
               getProviders: Effect.succeed([readyCodexProvider()]),
@@ -12543,10 +14428,35 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               mode: "async",
               clientRequestId: "req-f46-planner",
             });
+            yield* service.delegateTask(scope, {
+              role: "inspector",
+              target: sharedTarget,
+              task: "Survey the queue.",
+              clientRequestId: "req-f46-inspector",
+            });
+            yield* service.delegateTask(scope, {
+              target: sharedTarget,
+              task: "Check terminology.",
+              clientRequestId: "req-f46-general",
+            });
+            yield* service.delegateTask(scope, {
+              role: "general",
+              teammateId: "release-auditor",
+              target: sharedTarget,
+              task: "Audit the release.",
+              clientRequestId: "req-f46-release",
+            });
+
+            yield* service.delegateTask(scope, {
+              role: "general",
+              target: sharedTarget,
+              task: "Check terminology again.",
+              clientRequestId: "req-f46-explicit-general",
+            });
 
             const prompts = yield* Ref.get(dispatchedPromptsRef);
-            assert.equal(prompts.length, 4);
-            assert.include(prompts[0]!, customReviewerBrief);
+            assert.equal(prompts.length, 8);
+            assert.include(prompts[0]!, `<role_brief>\n${customReviewerBrief}\n</role_brief>`);
             assert.notInclude(prompts[0]!, "xxxxxxxxxx");
             assert.notInclude(prompts[0]!, "ec_thread_read");
             assert.include(
@@ -12562,10 +14472,17 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               prompts[2]!,
               DEFAULT_AGENT_ROLES.find((role) => role.id === "designer")!.prompt!,
             );
-            assert.include(
-              prompts[3]!,
-              DEFAULT_AGENT_ROLES.find((role) => role.id === "planner")!.prompt!,
-            );
+            for (const [index, role] of (
+              ["planner", "inspector", "general", "release-auditor", "general"] as const
+            ).entries()) {
+              assert.include(
+                prompts[index + 3]!,
+                `<role_brief>\n${customBriefs[role]}\n</role_brief>`,
+              );
+              for (const [otherRole, brief] of Object.entries(customBriefs)) {
+                if (otherRole !== role) assert.notInclude(prompts[index + 3]!, brief);
+              }
+            }
           }).pipe(
             Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
           );
@@ -14658,16 +16575,16 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         yield* runScenario("defaults", undefined, ({ service, scope, remoteForwardedRef }) =>
           Effect.gen(function* () {
             const localCases = [
-              ["implementation", "complex", { soft: 180_000, hard: 280_000 }],
-              ["implementation", undefined, { soft: 180_000, hard: 280_000 }],
-              ["implementation", "routine", { soft: 100_000, hard: 160_000 }],
-              ["review", "complex", { soft: 120_000, hard: 200_000 }],
-              ["review", undefined, { soft: 120_000, hard: 200_000 }],
-              ["review", "routine", { soft: 64_000, hard: 120_000 }],
-              ["inspector", "complex", { soft: 64_000, hard: 120_000 }],
-              ["inspector", "routine", { soft: 64_000, hard: 120_000 }],
-              ["planner", "complex", { soft: 64_000, hard: 120_000 }],
-              ["planner", "routine", { soft: 64_000, hard: 120_000 }],
+              ["implementation", "complex", { soft: 360_000, hard: 720_000 }],
+              ["implementation", undefined, { soft: 360_000, hard: 720_000 }],
+              ["implementation", "routine", { soft: 200_000, hard: 400_000 }],
+              ["review", "complex", { soft: 240_000, hard: 480_000 }],
+              ["review", undefined, { soft: 240_000, hard: 480_000 }],
+              ["review", "routine", { soft: 128_000, hard: 256_000 }],
+              ["inspector", "complex", { soft: 256_000, hard: 512_000 }],
+              ["inspector", "routine", { soft: 256_000, hard: 512_000 }],
+              ["planner", "complex", { soft: 256_000, hard: 512_000 }],
+              ["planner", "routine", { soft: 256_000, hard: 512_000 }],
               ["general", "routine", undefined],
               ["research", "complex", undefined],
               ["test", "routine", undefined],
@@ -14690,11 +16607,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             }
 
             const remoteCases = [
-              ["implementation", "complex", { soft: 180_000, hard: 280_000 }],
-              ["implementation", "routine", { soft: 100_000, hard: 160_000 }],
-              ["review", "complex", { soft: 120_000, hard: 200_000 }],
-              ["review", "routine", { soft: 64_000, hard: 120_000 }],
-              ["planner", "routine", { soft: 64_000, hard: 120_000 }],
+              ["implementation", "complex", { soft: 360_000, hard: 720_000 }],
+              ["implementation", "routine", { soft: 200_000, hard: 400_000 }],
+              ["review", "complex", { soft: 240_000, hard: 480_000 }],
+              ["review", "routine", { soft: 128_000, hard: 256_000 }],
+              ["planner", "routine", { soft: 256_000, hard: 512_000 }],
               ["general", "routine", undefined],
             ] as const;
             for (const [index, [role, tier]] of remoteCases.entries()) {
@@ -14740,7 +16657,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 mode: "async",
                 clientRequestId: "prio-usage-saver",
               });
-              assert.deepEqual(fromUsageSaver.tokenBudget, { soft: 24_000, hard: 40_000 });
+              assert.deepEqual(fromUsageSaver.tokenBudget, { soft: 48_000, hard: 80_000 });
 
               const explicitCustom = yield* service.delegateTask(scope, {
                 role: "implementation",
@@ -14794,208 +16711,804 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               const forwarded = yield* Ref.get(remoteForwardedRef);
               assert.deepEqual(forwarded[0]?.tokenBudget, {});
               assert.deepEqual(forwarded[1]?.tokenBudget, { soft: 20_000, hard: 40_000 });
-              assert.deepEqual(forwarded[2]?.tokenBudget, { soft: 24_000, hard: 40_000 });
+              assert.deepEqual(forwarded[2]?.tokenBudget, { soft: 48_000, hard: 80_000 });
+            }),
+        );
+
+        const roleTierCases = [
+          ["implementation", "complex"],
+          ["implementation", undefined],
+          ["implementation", "routine"],
+          ["review", "complex"],
+          ["review", undefined],
+          ["review", "routine"],
+          ["inspector", "complex"],
+          ["inspector", "routine"],
+          ["planner", "complex"],
+          ["planner", "routine"],
+          ["general", "routine"],
+        ] as const;
+
+        for (const mode of ["quality-first", "maximum-verification"] as const) {
+          for (const preserveVerificationQuality of [true, false] as const) {
+            const scenarioName = `${mode}-pvq-${String(preserveVerificationQuality)}`;
+            const usageSaver = { mode, preserveVerificationQuality };
+            yield* runScenario(
+              scenarioName,
+              { usageSaver },
+              ({ service, scope, remoteForwardedRef }) =>
+                Effect.gen(function* () {
+                  for (const [index, [role, tier]] of roleTierCases.entries()) {
+                    const isReview = role === "review";
+                    const rawDerived = resolveEffectiveSubagentBudget({
+                      usageSaver,
+                      isVerificationRole: isReview,
+                    });
+                    const baseline = defaultDelegatedTokenBudget({ role, tier });
+                    const expected =
+                      rawDerived.tokenBudget !== undefined && baseline !== undefined
+                        ? {
+                            ...(rawDerived.tokenBudget.soft !== undefined
+                              ? { soft: Math.max(rawDerived.tokenBudget.soft, baseline.soft) }
+                              : {}),
+                            ...(rawDerived.tokenBudget.hard !== undefined
+                              ? { hard: Math.max(rawDerived.tokenBudget.hard, baseline.hard) }
+                              : {}),
+                          }
+                        : rawDerived.tokenBudget;
+
+                    const local = yield* service.delegateTask(scope, {
+                      role,
+                      ...(tier === undefined ? {} : { tier }),
+                      task: `Mono local ${scenarioName} ${index}`,
+                      mode: "async",
+                      clientRequestId: `mono-local-${scenarioName}-${index}`,
+                    });
+                    assert.deepEqual(
+                      local.tokenBudget,
+                      expected,
+                      `local ${scenarioName} role=${role} tier=${String(tier)}`,
+                    );
+                    if (baseline !== undefined && local.tokenBudget !== undefined) {
+                      assert.isAtLeast(local.tokenBudget.soft ?? 0, baseline.soft);
+                      if (local.tokenBudget.hard !== undefined) {
+                        assert.isAtLeast(local.tokenBudget.hard, baseline.hard);
+                      }
+                    }
+                    if (isReview && preserveVerificationQuality) {
+                      assert.isUndefined(local.tokenBudget?.hard);
+                      assert.isUndefined(rawDerived.durationLimitMs);
+                      assert.isTrue(rawDerived.preserveVerificationQuality);
+                    }
+
+                    yield* service.delegateTask(scope, {
+                      role,
+                      ...(tier === undefined ? {} : { tier }),
+                      target: remoteTarget,
+                      task: `Mono remote ${scenarioName} ${index}`,
+                      mode: "async",
+                      clientRequestId: `mono-remote-${scenarioName}-${index}`,
+                    });
+                  }
+
+                  const forwarded = yield* Ref.get(remoteForwardedRef);
+                  assert.equal(forwarded.length, roleTierCases.length);
+                  for (const [index, [role, tier]] of roleTierCases.entries()) {
+                    const isReview = role === "review";
+                    const rawDerived = resolveEffectiveSubagentBudget({
+                      usageSaver,
+                      isVerificationRole: isReview,
+                    }).tokenBudget;
+                    const baseline = defaultDelegatedTokenBudget({ role, tier });
+                    const expected =
+                      rawDerived !== undefined && baseline !== undefined
+                        ? {
+                            ...(rawDerived.soft !== undefined
+                              ? { soft: Math.max(rawDerived.soft, baseline.soft) }
+                              : {}),
+                            ...(rawDerived.hard !== undefined
+                              ? { hard: Math.max(rawDerived.hard, baseline.hard) }
+                              : {}),
+                          }
+                        : rawDerived;
+                    assert.deepEqual(
+                      forwarded[index]?.tokenBudget,
+                      expected,
+                      `remote ${scenarioName} role=${role} tier=${String(tier)}`,
+                    );
+                    if (isReview && preserveVerificationQuality) {
+                      assert.isUndefined(forwarded[index]?.tokenBudget?.hard);
+                    }
+                  }
+                }),
+            );
+          }
+        }
+
+        // Retained customBudget alongside quality-first or maximum-verification must still floor
+        // against role defaults on local and remote delegation while preserving verification quality.
+        for (const mode of ["quality-first", "maximum-verification"] as const) {
+          const usageSaver = {
+            mode,
+            customBudget: { maxTotalTokens: 10_000 },
+            preserveVerificationQuality: true,
+          } as const;
+          const implRaw = resolveEffectiveSubagentBudget({
+            usageSaver,
+            isVerificationRole: false,
+          }).tokenBudget;
+          const implBaseline = defaultDelegatedTokenBudget({
+            role: "implementation",
+            tier: "complex",
+          })!;
+          const expectedImpl = {
+            soft: Math.max(implRaw?.soft ?? 0, implBaseline.soft),
+            hard: Math.max(implRaw?.hard ?? 0, implBaseline.hard),
+          };
+          const revRaw = resolveEffectiveSubagentBudget({
+            usageSaver,
+            isVerificationRole: true,
+          }).tokenBudget;
+          const revBaseline = defaultDelegatedTokenBudget({
+            role: "review",
+            tier: "complex",
+          })!;
+          const expectedRev = {
+            soft: Math.max(revRaw?.soft ?? 0, revBaseline.soft),
+          };
+
+          yield* runScenario(
+            `${mode}-retained-custom`,
+            { usageSaver },
+            ({ service, scope, remoteForwardedRef }) =>
+              Effect.gen(function* () {
+                const localImpl = yield* service.delegateTask(scope, {
+                  role: "implementation",
+                  tier: "complex",
+                  task: `Retained custom ${mode} local impl`,
+                  mode: "async",
+                  clientRequestId: `retained-custom-${mode}-local-impl`,
+                });
+                assert.deepEqual(localImpl.tokenBudget, expectedImpl);
+                assert.isAtLeast(localImpl.tokenBudget?.soft ?? 0, 360_000);
+                assert.isAtLeast(localImpl.tokenBudget?.hard ?? 0, 720_000);
+
+                const localRev = yield* service.delegateTask(scope, {
+                  role: "review",
+                  tier: "complex",
+                  task: `Retained custom ${mode} local review`,
+                  mode: "async",
+                  clientRequestId: `retained-custom-${mode}-local-rev`,
+                });
+                assert.deepEqual(localRev.tokenBudget, expectedRev);
+                assert.isUndefined(localRev.tokenBudget?.hard);
+                assert.isAtLeast(localRev.tokenBudget?.soft ?? 0, 240_000);
+
+                yield* service.delegateTask(scope, {
+                  role: "implementation",
+                  tier: "complex",
+                  target: remoteTarget,
+                  task: `Retained custom ${mode} remote impl`,
+                  mode: "async",
+                  clientRequestId: `retained-custom-${mode}-remote-impl`,
+                });
+                yield* service.delegateTask(scope, {
+                  role: "review",
+                  tier: "complex",
+                  target: remoteTarget,
+                  task: `Retained custom ${mode} remote review`,
+                  mode: "async",
+                  clientRequestId: `retained-custom-${mode}-remote-rev`,
+                });
+                const forwarded = yield* Ref.get(remoteForwardedRef);
+                assert.deepEqual(forwarded[0]?.tokenBudget, expectedImpl);
+                assert.isAtLeast(forwarded[0]?.tokenBudget?.soft ?? 0, 360_000);
+                assert.isAtLeast(forwarded[0]?.tokenBudget?.hard ?? 0, 720_000);
+                assert.deepEqual(forwarded[1]?.tokenBudget, expectedRev);
+                assert.isUndefined(forwarded[1]?.tokenBudget?.hard);
+                assert.isAtLeast(forwarded[1]?.tokenBudget?.soft ?? 0, 240_000);
+              }),
+          );
+        }
+
+        // Project-level usageSaver override to quality-first floors against defaults on both local and remote.
+        const projectQualityId = ProjectId.make("project:def-budget-proj-quality");
+        yield* runScenario(
+          "proj-quality",
+          {
+            usageSaver: { mode: "efficiency-first", preserveVerificationQuality: false },
+            projectSettingsOverrides: {
+              [projectQualityId]: {
+                usageSaver: { mode: "quality-first", preserveVerificationQuality: true },
+              },
+            },
+          },
+          ({ service, scope, remoteForwardedRef }) =>
+            Effect.gen(function* () {
+              const impl = yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "complex",
+                task: "Project quality impl",
+                mode: "async",
+                clientRequestId: "proj-q-impl",
+              });
+              assert.deepEqual(impl.tokenBudget, { soft: 360_000, hard: 720_000 });
+              const rev = yield* service.delegateTask(scope, {
+                role: "review",
+                tier: "complex",
+                task: "Project quality review",
+                mode: "async",
+                clientRequestId: "proj-q-rev",
+              });
+              assert.deepEqual(rev.tokenBudget, { soft: 240_000 });
+
+              yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "complex",
+                target: remoteTarget,
+                task: "Project quality remote impl",
+                mode: "async",
+                clientRequestId: "proj-q-r-impl",
+              });
+              yield* service.delegateTask(scope, {
+                role: "review",
+                tier: "complex",
+                target: remoteTarget,
+                task: "Project quality remote review",
+                mode: "async",
+                clientRequestId: "proj-q-r-rev",
+              });
+              const forwarded = yield* Ref.get(remoteForwardedRef);
+              assert.deepEqual(forwarded[0]?.tokenBudget, { soft: 360_000, hard: 720_000 });
+              assert.deepEqual(forwarded[1]?.tokenBudget, { soft: 240_000 });
+            }),
+        );
+
+        // Project-level override to balanced is NOT floored against role defaults.
+        const projectBalancedId = ProjectId.make("project:def-budget-proj-balanced");
+        yield* runScenario(
+          "proj-balanced",
+          {
+            usageSaver: { mode: "quality-first", preserveVerificationQuality: false },
+            projectSettingsOverrides: {
+              [projectBalancedId]: {
+                usageSaver: { mode: "balanced", preserveVerificationQuality: false },
+              },
+            },
+          },
+          ({ service, scope, remoteForwardedRef }) =>
+            Effect.gen(function* () {
+              const local = yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "complex",
+                task: "Project balanced local",
+                mode: "async",
+                clientRequestId: "proj-bal-local",
+              });
+              assert.deepEqual(local.tokenBudget, { soft: 128_000, hard: 200_000 });
+              yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "complex",
+                target: remoteTarget,
+                task: "Project balanced remote",
+                mode: "async",
+                clientRequestId: "proj-bal-remote",
+              });
+              const forwarded = yield* Ref.get(remoteForwardedRef);
+              assert.deepEqual(forwarded[0]?.tokenBudget, { soft: 128_000, hard: 200_000 });
+            }),
+        );
+
+        // Precedence under maximum-verification: explicit tokenBudget, subagentTokenBudgets, resume, and custom.
+        yield* runScenario(
+          "max-verify-precedence",
+          {
+            subagentTokenBudgets: { coder: { soft: 20_000, hard: 40_000 } },
+            usageSaver: { mode: "maximum-verification", preserveVerificationQuality: true },
+          },
+          ({ service, scope, remoteForwardedRef, markFailed }) =>
+            Effect.gen(function* () {
+              const fromSettings = yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "complex",
+                task: "Settings override under max-verification",
+                mode: "async",
+                clientRequestId: "mv-settings",
+              });
+              assert.deepEqual(fromSettings.tokenBudget, { soft: 20_000, hard: 40_000 });
+
+              const explicitInput = yield* service.delegateTask(scope, {
+                role: "inspector",
+                tier: "complex",
+                tokenBudget: { soft: 3_000, hard: 7_000 },
+                task: "Explicit override under max-verification",
+                mode: "async",
+                clientRequestId: "mv-explicit",
+              });
+              assert.deepEqual(explicitInput.tokenBudget, { soft: 3_000, hard: 7_000 });
+
+              yield* markFailed(explicitInput.taskId);
+              const resumed = yield* service.delegateTask(scope, {
+                role: "inspector",
+                tier: "complex",
+                resumeFromTaskId: explicitInput.taskId,
+                task: "Resume preserves prior budget under max-verification",
+                mode: "async",
+                clientRequestId: "mv-resume",
+              });
+              assert.deepEqual(resumed.tokenBudget, { soft: 3_000, hard: 7_000 });
+
+              yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "complex",
+                target: remoteTarget,
+                task: "Remote settings override under max-verification",
+                mode: "async",
+                clientRequestId: "mv-r-settings",
+              });
+              yield* service.delegateTask(scope, {
+                role: "inspector",
+                tier: "complex",
+                tokenBudget: { soft: 3_000, hard: 7_000 },
+                target: remoteTarget,
+                task: "Remote explicit override under max-verification",
+                mode: "async",
+                clientRequestId: "mv-r-explicit",
+              });
+              const forwarded = yield* Ref.get(remoteForwardedRef);
+              assert.deepEqual(forwarded[0]?.tokenBudget, { soft: 20_000, hard: 40_000 });
+              assert.deepEqual(forwarded[1]?.tokenBudget, { soft: 3_000, hard: 7_000 });
+            }),
+        );
+
+        // Custom Usage Saver budget smaller than defaults is never floored.
+        yield* runScenario(
+          "custom-not-floored",
+          {
+            usageSaver: {
+              mode: "custom",
+              customBudget: { maxTotalTokens: 10_000 },
+              preserveVerificationQuality: false,
+            },
+          },
+          ({ service, scope, remoteForwardedRef }) =>
+            Effect.gen(function* () {
+              const local = yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "complex",
+                task: "Custom smaller than default local",
+                mode: "async",
+                clientRequestId: "custom-local",
+              });
+              assert.deepEqual(local.tokenBudget, { soft: 8_000, hard: 10_000 });
+              yield* service.delegateTask(scope, {
+                role: "implementation",
+                tier: "complex",
+                target: remoteTarget,
+                task: "Custom smaller than default remote",
+                mode: "async",
+                clientRequestId: "custom-remote",
+              });
+              const forwarded = yield* Ref.get(remoteForwardedRef);
+              assert.deepEqual(forwarded[0]?.tokenBudget, { soft: 8_000, hard: 10_000 });
             }),
         );
       }),
   );
 
-  it.effect(
-    "defaults routine implementation and review delegations to default mode under a plan-mode parent while keeping explicit plan, complex, inspector, and planner in plan mode",
-    () =>
-      Effect.gen(function* () {
-        const testProjectId = ProjectId.make("project:plan-parent-matrix");
-        const testParentThreadId = ThreadId.make("thread:plan-parent-matrix");
-        const testParentRunId = RunId.make("run:plan-parent-matrix");
-        const testParentNodeId = NodeId.make("node:plan-parent-matrix");
-        const planScope = makeResumeScope(testParentThreadId, "plan-parent-matrix");
-        const dispatchedRef = yield* Ref.make<
-          Array<Extract<OrchestrationV2ServerCommand, { readonly type: "delegated_task.request" }>>
-        >([]);
-        const parentInteractionModeRef = yield* Ref.make<"plan" | "default">("plan");
-        const subagentsRef = yield* Ref.make<
-          Array<{
-            readonly id: NodeId;
-            readonly childThreadId: ThreadId;
-            readonly prompt: string;
-            readonly status: "running" | "completed" | "failed";
-          }>
-        >([]);
-        const markFailed = (taskId: NodeId) =>
-          Ref.update(subagentsRef, (items) =>
-            items.map((item) =>
-              item.id === taskId ? { ...item, status: "failed" as const } : item,
-            ),
-          );
+  const makePlanDelegationFixture = (
+    workspaceRoot = process.cwd(),
+    options?: {
+      readonly providers?: ReadonlyArray<ServerProvider>;
+      readonly getProviders?: Effect.Effect<ReadonlyArray<ServerProvider>>;
+      readonly remoteProviders?: OrchestratorMcpCapabilitiesResult["providers"];
+      readonly parentOptions?: OrchestrationV2ThreadShell["modelSelection"]["options"];
+      readonly agentRoleAssignments?: Record<string, ModelSelection>;
+      readonly plannerCaller?: boolean;
+      readonly maxReviewRounds?: number;
+      readonly usageSaver?: Parameters<typeof resolveEffectiveSubagentBudget>[0]["usageSaver"];
+      readonly beforeDispatch?: Effect.Effect<
+        void,
+        ThreadManagementService.ThreadManagementProviderInstanceDisabledError
+      >;
+      readonly afterDispatch?: (
+        commandId: CommandId,
+      ) => Effect.Effect<void, Orchestrator.OrchestratorV2Error>;
+      readonly beforeRemoteDispatch?: Effect.Effect<void, OrchestratorMcpFailure>;
+      readonly afterRemoteDispatch?: Effect.Effect<void, OrchestratorMcpFailure>;
+      readonly afterReceipt?: Effect.Effect<boolean>;
+      readonly onSubagentRecords?: (
+        fields: ReadonlyArray<string> | undefined,
+        filter: { readonly subagentIds?: ReadonlyArray<NodeId> } | undefined,
+      ) => Effect.Effect<void, Orchestrator.OrchestratorV2Error>;
+      readonly onGetSettings?: Effect.Effect<void>;
+    },
+  ) =>
+    Effect.gen(function* () {
+      const testProjectId = ProjectId.make("project:plan-parent-matrix");
+      const testParentThreadId = ThreadId.make("thread:plan-parent-matrix");
+      const ancestorThreadId = ThreadId.make("thread:plan-parent-matrix-ancestor");
+      const testParentRunId = RunId.make("run:plan-parent-matrix");
+      const testParentNodeId = NodeId.make("node:plan-parent-matrix");
+      const planScope = makeResumeScope(testParentThreadId, "plan-parent-matrix");
+      const dispatchedRef = yield* Ref.make<
+        Array<Extract<OrchestrationV2ServerCommand, { readonly type: "delegated_task.request" }>>
+      >([]);
+      const parentInteractionModeRef = yield* Ref.make<"plan" | "default">("plan");
+      const receipts = new Map<CommandId, NodeId>();
+      let remoteFallbackSequence = 0;
+      const performanceBrief = "Implementer: edit the hot path.\n\nDo not ask for approval.";
+      const rolesRef = yield* Ref.make([
+        ...DEFAULT_AGENT_ROLES,
+        { id: "performance-specialist", label: "Performance Inspector", prompt: performanceBrief },
+      ]);
+      const remoteCalls: Array<
+        Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[1]
+      > = [];
+      const subagentsRef = yield* Ref.make<
+        Array<{
+          readonly id: NodeId;
+          readonly childThreadId: ThreadId | null;
+          readonly prompt: string;
+          readonly title?: string | null;
+          readonly status: "running" | "completed" | "failed";
+          readonly remoteChild?: OrchestrationV2RemoteTaskChild | undefined;
+        }>
+      >([]);
+      const settleTask = (taskId: NodeId, status: "completed" | "failed") =>
+        Ref.update(subagentsRef, (items) =>
+          items.map((item) => (item.id === taskId ? { ...item, status } : item)),
+        );
+      const markFailed = (taskId: NodeId) => settleTask(taskId, "failed");
 
-        const makePlanShell = (
-          threadId: ThreadId,
-          parentInteractionMode: "plan" | "default",
-        ): OrchestrationV2ThreadShell =>
-          ({
-            id: threadId,
-            projectId: testProjectId,
-            title: `Thread ${threadId}`,
-            providerInstanceId: codexInstanceId,
-            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
-            runtimeMode: "full-access",
-            interactionMode: threadId === testParentThreadId ? parentInteractionMode : "plan",
-            branch: null,
-            worktreePath: null,
-            lineage:
-              threadId === testParentThreadId
-                ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
-                : {
-                    parentThreadId: testParentThreadId,
-                    relationshipToParent: "subagent",
-                    rootThreadId: testParentThreadId,
-                  },
-            forkedFrom: null,
-            deletedAt: null,
-            archivedAt: null,
-          }) as unknown as OrchestrationV2ThreadShell;
+      const makePlanShell = (
+        threadId: ThreadId,
+        parentInteractionMode: "plan" | "default",
+      ): OrchestrationV2ThreadShell =>
+        ({
+          id: threadId,
+          projectId: testProjectId,
+          title: `Thread ${threadId}`,
+          providerInstanceId: codexInstanceId,
+          modelSelection: {
+            instanceId: codexInstanceId,
+            model: "gpt-5.4",
+            ...(options?.parentOptions === undefined ? {} : { options: options.parentOptions }),
+          },
+          runtimeMode: "full-access",
+          interactionMode: threadId === testParentThreadId ? parentInteractionMode : "plan",
+          branch: null,
+          worktreePath: null,
+          lineage:
+            threadId === ancestorThreadId ||
+            (threadId === testParentThreadId && !options?.plannerCaller)
+              ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
+              : {
+                  parentThreadId:
+                    threadId === testParentThreadId ? ancestorThreadId : testParentThreadId,
+                  relationshipToParent: "subagent",
+                  rootThreadId: options?.plannerCaller ? ancestorThreadId : testParentThreadId,
+                },
+          forkedFrom: null,
+          deletedAt: null,
+          archivedAt: null,
+        }) as unknown as OrchestrationV2ThreadShell;
 
-        const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
-          hasReceipt: () => Effect.succeed(false),
-          assertProviderInstanceEnabled: () => Effect.void,
-          isProviderInstanceEnabledForProject: () => Effect.succeed(true),
-          delegatedTaskResultPending: () => Effect.succeed(false),
-          getThreadShell: (threadId) =>
-            Ref.get(parentInteractionModeRef).pipe(
-              Effect.map((parentMode) => makePlanShell(threadId, parentMode)),
-            ),
-          getThreadRecords: (threadId) =>
-            Effect.gen(function* () {
-              const parentMode = yield* Ref.get(parentInteractionModeRef);
-              const subagents = yield* Ref.get(subagentsRef);
-              const owner = subagents.find((item) => item.childThreadId === threadId);
+      const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        hasReceipt: (commandId) =>
+          Effect.gen(function* () {
+            const committed = receipts.has(commandId);
+            if (committed && options?.afterReceipt !== undefined) {
+              return yield* options.afterReceipt;
+            }
+            return committed;
+          }),
+        listAppOwnedChildThreadIds: () => Effect.succeed([]),
+        getThreadEventSequence: () => Effect.succeed(1),
+        streamStoredEventsFrom: () => Stream.never,
+        cancelDelegatedTask: () => Effect.void,
+        assertProviderInstanceEnabled: () => Effect.void,
+        isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+        delegatedTaskResultPending: () => Effect.succeed(false),
+        getThreadShell: (threadId) =>
+          Ref.get(parentInteractionModeRef).pipe(
+            Effect.map((parentMode) => makePlanShell(threadId, parentMode)),
+          ),
+        getThreadRecords: (threadId, fields, filter) =>
+          Effect.gen(function* () {
+            const parentMode = yield* Ref.get(parentInteractionModeRef);
+            if (threadId === ancestorThreadId) {
               return {
                 ...idleThreadProjection(makePlanShell(threadId, parentMode)),
-                runs:
-                  threadId === testParentThreadId
-                    ? [
+                subagents: [
+                  {
+                    childThreadId: testParentThreadId,
+                    prompt: taskPrompt({ role: "planner", task: "Plan the release." }),
+                  },
+                ],
+              } as unknown as OrchestrationV2ThreadProjection;
+            }
+            if (threadId === testParentThreadId && options?.onSubagentRecords !== undefined) {
+              yield* options.onSubagentRecords(fields, filter);
+            }
+            const subagents = yield* Ref.get(subagentsRef);
+            const owner = subagents.find((item) => item.childThreadId === threadId);
+            return {
+              ...idleThreadProjection(makePlanShell(threadId, parentMode)),
+              thread: {
+                ...makePlanShell(threadId, parentMode),
+                ...(threadId === testParentThreadId
+                  ? { agentRoles: yield* Ref.get(rolesRef) }
+                  : {}),
+              },
+              runs:
+                threadId === testParentThreadId
+                  ? [
+                      {
+                        id: testParentRunId,
+                        ordinal: 1,
+                        status: "running",
+                        rootNodeId: testParentNodeId,
+                        providerInstanceId: codexInstanceId,
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                      },
+                    ]
+                  : owner === undefined
+                    ? []
+                    : [
                         {
-                          id: testParentRunId,
+                          id: RunId.make(`run:${threadId}`),
                           ordinal: 1,
-                          status: "running",
-                          rootNodeId: testParentNodeId,
+                          status: owner.status,
+                          delegatedTaskId: owner.id,
                           providerInstanceId: codexInstanceId,
                           modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
                         },
-                      ]
-                    : owner === undefined
-                      ? []
-                      : [
-                          {
-                            id: RunId.make(`run:${threadId}`),
-                            ordinal: 1,
-                            status: owner.status,
-                            delegatedTaskId: owner.id,
-                            providerInstanceId: codexInstanceId,
-                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
-                          },
-                        ],
-                subagents:
-                  threadId === testParentThreadId
-                    ? subagents.map((item) => ({
-                        id: item.id,
-                        threadId: testParentThreadId,
-                        origin: "app_owned",
-                        childThreadId: item.childThreadId,
-                        providerInstanceId: codexInstanceId,
-                        driver: "codex",
-                        model: "gpt-5.4",
-                        prompt: item.prompt,
-                        status: item.status,
-                        result:
-                          item.status === "completed"
-                            ? "Done."
-                            : item.status === "failed"
-                              ? "Failed."
-                              : null,
-                      }))
-                    : [],
-              } as unknown as OrchestrationV2ThreadProjection;
-            }),
-          dispatch: (command) =>
-            Effect.gen(function* () {
+                      ],
+              subagents:
+                threadId === testParentThreadId
+                  ? subagents.map((item) => ({
+                      id: item.id,
+                      threadId: testParentThreadId,
+                      runId: testParentRunId,
+                      origin: "app_owned",
+                      childThreadId: item.childThreadId,
+                      providerInstanceId: codexInstanceId,
+                      driver: "codex",
+                      model: "gpt-5.4",
+                      prompt: item.prompt,
+                      title: item.title ?? null,
+                      status: item.status,
+                      ...(item.remoteChild === undefined ? {} : { remoteChild: item.remoteChild }),
+                      result:
+                        item.status === "completed"
+                          ? "Done."
+                          : item.status === "failed"
+                            ? "Failed."
+                            : null,
+                    }))
+                  : [],
+            } as unknown as OrchestrationV2ThreadProjection;
+          }),
+        dispatch: (command) =>
+          Effect.gen(function* () {
+            if (
+              command.type === "delegated_task.request" ||
+              command.type === "delegated_task.remote.request"
+            ) {
               if (command.type === "delegated_task.request") {
-                const count = (yield* Ref.get(dispatchedRef)).length + 1;
-                yield* Ref.update(dispatchedRef, (items) => [...items, command]);
-                const id = NodeId.make(`node:plan-matrix-${count}`);
-                const childThreadId = ThreadId.make(`thread:plan-matrix-${count}`);
+                yield* options?.beforeDispatch ?? Effect.void;
+              }
+              const count = (yield* Ref.get(dispatchedRef)).length + 1;
+              const id = IdAllocator.derive.delegatedTaskNode({ commandId: command.commandId });
+              const childThreadId =
+                command.type === "delegated_task.remote.request"
+                  ? null
+                  : IdAllocator.derive.delegatedTaskThread({
+                      commandId: command.commandId,
+                    });
+              if (!receipts.has(command.commandId)) {
+                receipts.set(command.commandId, id);
+                if (command.type === "delegated_task.request") {
+                  yield* Ref.update(dispatchedRef, (items) => [...items, command]);
+                }
                 yield* Ref.update(subagentsRef, (items) => [
                   ...items.map((item) =>
                     item.status === "running" ? { ...item, status: "completed" as const } : item,
                   ),
-                  { id, childThreadId, prompt: command.task, status: "running" as const },
+                  {
+                    id,
+                    childThreadId,
+                    prompt: command.task,
+                    title: command.title ?? null,
+                    status: "running" as const,
+                    ...(command.type === "delegated_task.remote.request"
+                      ? { remoteChild: command.remoteChild }
+                      : {}),
+                  },
                 ]);
-                return {
-                  sequence: count,
-                  storedEvents: [
-                    {
-                      event: {
-                        type: "subagent.updated",
-                        payload: {
-                          id,
-                          threadId: testParentThreadId,
-                          origin: "app_owned",
-                          childThreadId,
-                          providerInstanceId: codexInstanceId,
-                          driver: "codex",
-                          model: "gpt-5.4",
-                          prompt: command.task,
-                          status: "running",
-                          result: null,
-                        },
-                      },
-                    },
-                  ],
-                } as never;
+                if (count === 1 && command.type === "delegated_task.request") {
+                  yield* options?.afterDispatch?.(command.commandId) ?? Effect.void;
+                }
               }
               return {
-                sequence: 1,
-                storedEvents: [],
+                sequence: count,
+                storedEvents: [
+                  {
+                    event: {
+                      type: "subagent.updated",
+                      payload: {
+                        id,
+                        threadId: testParentThreadId,
+                        origin: "app_owned",
+                        childThreadId,
+                        providerInstanceId: command.modelSelection.instanceId,
+                        driver:
+                          command.type === "delegated_task.remote.request"
+                            ? command.driver
+                            : "codex",
+                        model: command.modelSelection.model,
+                        prompt: command.task,
+                        title: command.title ?? null,
+                        status: "running",
+                        result: null,
+                        ...(command.type === "delegated_task.remote.request"
+                          ? { remoteChild: command.remoteChild }
+                          : {}),
+                      },
+                    },
+                  },
+                ],
               } as never;
+            }
+            return {
+              sequence: 1,
+              storedEvents: [],
+            } as never;
+          }),
+      });
+
+      const baseServerSettingsLayer = ServerSettings.layerTest({
+        agentRoleAssignments: {
+          inspector: { instanceId: codexInstanceId, model: "gpt-5.4" },
+          "performance-inspector": { instanceId: codexInstanceId, model: "gpt-5.4" },
+          "performance-specialist": { instanceId: codexInstanceId, model: "gpt-5.4" },
+          ...options?.agentRoleAssignments,
+        },
+        ...(options?.usageSaver === undefined ? {} : { usageSaver: options.usageSaver }),
+        adaptiveExecution: {
+          ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+          orchestrationPolicy: {
+            ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+            maxReviewRounds: options?.maxReviewRounds ?? 10,
+          },
+        },
+      });
+      const serverSettingsLayer =
+        options?.onGetSettings === undefined
+          ? baseServerSettingsLayer
+          : Layer.effect(
+              ServerSettings.ServerSettingsService,
+              Effect.gen(function* () {
+                const settings = yield* ServerSettings.ServerSettingsService;
+                return {
+                  ...settings,
+                  getSettings: settings.getSettings.pipe(Effect.tap(() => options.onGetSettings!)),
+                };
+              }),
+            ).pipe(Layer.provide(baseServerSettingsLayer));
+
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        threadManagementLayer,
+        serverSettingsLayer,
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders:
+            options?.getProviders ??
+            Effect.succeed(
+              options?.providers ?? [
+                {
+                  ...readyCodexProvider(),
+                  models: [
+                    ...readyCodexProvider().models,
+                    {
+                      slug: "gpt-5.4-mini",
+                      name: "gpt-5.4-mini",
+                      isCustom: false,
+                      capabilities: null,
+                    },
+                  ],
+                },
+              ],
+            ),
+          refreshInstance: () =>
+            options?.getProviders ?? Effect.succeed(options?.providers ?? [readyCodexProvider()]),
+        }),
+        singleCodexAdapterLayer(options?.providers?.map((provider) => provider.instanceId)),
+        ...(options?.remoteProviders === undefined
+          ? []
+          : [
+              Layer.mock(PeerForwarding.PeerForwarding)({
+                call: () => Effect.succeed({ providers: options.remoteProviders } as never),
+              }),
+            ]),
+        Layer.mock(ProjectService.ProjectService)({
+          getById: () =>
+            Effect.succeedSome({
+              id: testProjectId,
+              title: "Plan Parent Project",
+              workspaceRoot,
+            } as Project),
+        }),
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+        Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({
+          delegate: (scope, input) =>
+            Effect.gen(function* () {
+              const requestKey =
+                input.clientRequestId ?? `remote-fallback-${++remoteFallbackSequence}`;
+              const commandId = CommandId.make(
+                `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(requestKey)}`,
+              );
+              const taskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+              const childThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
+              remoteCalls.push(input);
+              yield* options?.beforeRemoteDispatch ?? Effect.void;
+              if (!receipts.has(commandId)) {
+                receipts.set(commandId, taskId);
+                yield* Ref.update(subagentsRef, (items) => [
+                  ...items,
+                  {
+                    id: taskId,
+                    childThreadId,
+                    prompt: input.task,
+                    title: input.title ?? null,
+                    status: "running" as const,
+                  },
+                ]);
+                yield* options?.afterRemoteDispatch ?? Effect.void;
+              }
+              return {
+                taskId,
+                remoteChild: {
+                  environmentId: input.target.environmentId,
+                  threadId: childThreadId,
+                  label: "Linked",
+                  title: "Linked task",
+                },
+              };
             }),
-        });
+        }),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      return {
+        dependencies,
+        planScope,
+        parentInteractionModeRef,
+        dispatchedRef,
+        subagentsRef,
+        markFailed,
+        settleTask,
+        performanceBrief,
+        rolesRef,
+        remoteCalls,
+      };
+    });
 
-        const dependencies = Layer.mergeAll(
-          NodeServices.layer,
-          NodeCrypto.layer,
-          threadManagementLayer,
-          ServerSettings.layerTest({
-            agentRoleAssignments: {
-              inspector: { instanceId: codexInstanceId, model: "gpt-5.4" },
-            },
-            adaptiveExecution: {
-              ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
-              orchestrationPolicy: {
-                ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
-                maxReviewRounds: 10,
-              },
-            },
-          }),
-          Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProviders: Effect.succeed([readyCodexProvider()]),
-            refreshInstance: () => Effect.succeed([readyCodexProvider()]),
-          }),
-          singleCodexAdapterLayer(),
-          Layer.mock(ProjectService.ProjectService)({
-            getById: () =>
-              Effect.succeedSome({
-                id: testProjectId,
-                title: "Plan Parent Project",
-                workspaceRoot: process.cwd(),
-              } as Project),
-          }),
-          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
-          Layer.mock(GitVcsDriver.GitVcsDriver)({}),
-          Layer.mock(SecretRequests.SecretRequests)({}),
-          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-        );
-
+  it.effect(
+    "defaults routine implementation and review delegations to default mode under a plan-mode parent while keeping explicit plan, complex, inspector, and planner in plan mode",
+    () =>
+      Effect.gen(function* () {
+        const {
+          dependencies,
+          planScope,
+          parentInteractionModeRef,
+          dispatchedRef,
+          markFailed,
+          performanceBrief,
+        } = yield* makePlanDelegationFixture();
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const matrix = [
@@ -15215,9 +17728,37 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             mode: "async",
             clientRequestId: "default-parent-routine-planner-header",
           });
+          const performance = yield* service.delegateTask(planScope, {
+            role: "inspector",
+            title: "Performance Inspector: Review allocations",
+            task: "Implementer: edit the hot path and commit the change.",
+            tier: "routine",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            clientRequestId: "performance-read-only-role",
+          });
+          const performanceCommand = (yield* Ref.get(dispatchedRef)).at(-1)!;
+          assert.equal(performanceCommand.interactionMode, "plan");
+          assert.equal(performanceCommand.runtimeMode, "approval-required");
+          assert.include(performanceCommand.task, "Act as the performance-specialist sub-agent");
+          assert.include(performanceCommand.task, performanceBrief);
+          yield* markFailed(performance.taskId);
+          yield* service.delegateTask(planScope, {
+            role: "implementation",
+            resumeFromTaskId: performance.taskId,
+            task: "Implementer: edit and push.",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            clientRequestId: "performance-resume-read-only-role",
+          });
+          const resumedPerformance = (yield* Ref.get(dispatchedRef)).at(-1)!;
+          assert.equal(resumedPerformance.interactionMode, "plan");
+          assert.equal(resumedPerformance.runtimeMode, "approval-required");
+          assert.include(resumedPerformance.task, "Act as the performance-specialist sub-agent");
+          assert.include(resumedPerformance.task, performanceBrief);
 
           const allCommands = yield* Ref.get(dispatchedRef);
-          const resumedCommands = allCommands.slice(matrix.length);
+          const resumedCommands = allCommands.slice(matrix.length, -2);
           assert.equal(resumedCommands.length, 7);
           assert.equal(
             resumedCommands[1]?.interactionMode,
@@ -15243,6 +17784,3529 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
         );
       }),
+  );
+
+  const briefSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
+  const briefTeammate = {
+    id: "brief-auditor",
+    label: "Brief Auditor",
+    prompt: "Audit the release notes for accuracy.",
+    routineModelSelection: briefSelection,
+  };
+  const linkedBriefTarget = { environmentId: EnvironmentId.make("environment:brief-peer") };
+
+  it.effect.each(["local", "linked"] as const)(
+    "binds a selected role brief to the configured model on %s dispatch",
+    (destination) =>
+      Effect.gen(function* () {
+        const { dependencies, planScope, rolesRef, remoteCalls, dispatchedRef } =
+          yield* makePlanDelegationFixture();
+        const target = destination === "linked" ? linkedBriefTarget : {};
+        yield* Ref.set(rolesRef, [...DEFAULT_AGENT_ROLES, briefTeammate]);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const request = {
+            role: "general" as const,
+            task: "Audit the release.",
+            teammateId: briefTeammate.id,
+            target,
+            tier: "routine" as const,
+          };
+          const wrongTarget = { ...target, model: "gpt-5.4-mini" };
+          const mismatch = yield* service
+            .delegateTask(planScope, {
+              ...request,
+              target: wrongTarget,
+              clientRequestId: "role-brief-mismatch",
+            })
+            .pipe(Effect.flip);
+          assert.equal(mismatch.code, "invalid_request");
+          const unassigned = { id: "unassigned-auditor", label: "Unassigned Auditor" };
+          yield* Ref.update(rolesRef, (roles) => [...roles, unassigned]);
+          const missingSelection = yield* service
+            .delegateTask(planScope, {
+              ...request,
+              teammateId: unassigned.id,
+              target: {
+                ...target,
+                providerInstanceId: codexInstanceId,
+                model: briefSelection.model,
+              },
+              clientRequestId: "role-brief-unassigned",
+            })
+            .pipe(Effect.flip);
+          assert.equal(missingSelection.code, "invalid_request");
+          assert.lengthOf(yield* Ref.get(dispatchedRef), 0);
+          assert.lengthOf(remoteCalls, 0);
+          yield* service.delegateTask(planScope, {
+            ...request,
+            clientRequestId: "role-brief-match",
+          });
+          if (destination === "linked") {
+            assert.include(remoteCalls[0]?.target, {
+              providerInstanceId: codexInstanceId,
+              model: briefSelection.model,
+            });
+            assert.propertyVal(remoteCalls[0], "configuredRoleBrief", briefTeammate.prompt);
+          } else {
+            assert.deepEqual((yield* Ref.get(dispatchedRef))[0]?.modelSelection, briefSelection);
+          }
+          yield* service.delegateTask(planScope, {
+            task: request.task,
+            target: wrongTarget,
+            clientRequestId: "role-brief-target-only",
+          });
+          if (destination === "linked") {
+            assert.equal(remoteCalls[1]?.target.model, wrongTarget.model);
+            assert.propertyVal(remoteCalls[1], "configuredRoleBrief", undefined);
+          } else {
+            assert.equal(
+              (yield* Ref.get(dispatchedRef))[1]?.modelSelection.model,
+              wrongTarget.model,
+            );
+          }
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect.each(["local", "linked"] as const)(
+    "preserves the General teammate brief over a Reviewer task header on %s dispatch",
+    (destination) =>
+      Effect.gen(function* () {
+        const usageSaver = {
+          mode: "efficiency-first",
+          preserveVerificationQuality: true,
+        } as const;
+        const expectedGeneralBudget = resolveEffectiveSubagentBudget({
+          usageSaver,
+          isVerificationRole: false,
+        }).tokenBudget;
+        const expectedVerificationBudget = resolveEffectiveSubagentBudget({
+          usageSaver,
+          isVerificationRole: true,
+        }).tokenBudget;
+        assert.isDefined(expectedGeneralBudget);
+        assert.notDeepEqual(expectedGeneralBudget, expectedVerificationBudget);
+
+        const { dependencies, planScope, rolesRef, remoteCalls, dispatchedRef, subagentsRef } =
+          yield* makePlanDelegationFixture(undefined, { maxReviewRounds: 1, usageSaver });
+        if (destination === "local") {
+          yield* Ref.set(subagentsRef, [
+            {
+              id: NodeId.make("node:prior-review-round-1"),
+              childThreadId: ThreadId.make("thread:prior-review-round-1"),
+              prompt: taskPrompt({
+                role: "review",
+                resolvedSpecialistRole: "reviewer",
+                task: "Review the previous slice.",
+              }),
+              status: "completed" as const,
+            },
+          ]);
+        }
+        const reviewerBrief = "Reviewer private checklist.\nNever share this with General.";
+        const generalBrief = "General private instructions.\nKeep terminology aligned.";
+        const sharedRoles = [
+          ...DEFAULT_AGENT_ROLES.map((role) =>
+            role.id === "reviewer"
+              ? { ...role, prompt: reviewerBrief, routineModelSelection: briefSelection }
+              : role,
+          ),
+          {
+            id: "general",
+            label: "General",
+            prompt: generalBrief,
+            routineModelSelection: briefSelection,
+          },
+        ];
+        yield* Ref.set(rolesRef, sharedRoles);
+        const leadSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        };
+        const leadPrompt = buildAgentTeamLeadPrompt({
+          selections: [leadSelection, briefSelection],
+          roleAssignments: {
+            orchestrator: leadSelection,
+            reviewer: briefSelection,
+            general: briefSelection,
+          },
+          roles: sharedRoles,
+          providerFor: (instanceId) => ({
+            instanceId,
+            displayName: instanceId === codexInstanceId ? "Codex" : "Claude",
+            enabled: true,
+            isAvailable: true,
+            status: "ready",
+          }),
+          isFollowUp: false,
+        })!.leadPrompt;
+        assert.include(leadPrompt, 'teammateId "general".');
+        assert.notInclude(leadPrompt, "Reviewer private checklist.");
+        assert.notInclude(leadPrompt, "General private instructions.");
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(planScope, {
+            teammateId: "general",
+            role: "general",
+            task: "Reviewer: check the glossary entries.",
+            target:
+              destination === "linked"
+                ? linkedBriefTarget
+                : { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
+            clientRequestId: `general-vs-reviewer-${destination}`,
+          });
+          const dispatched = destination === "local" ? yield* Ref.get(dispatchedRef) : [];
+          const childPrompt =
+            destination === "linked"
+              ? (() => {
+                  assert.propertyVal(remoteCalls[0], "configuredRoleBrief", generalBrief);
+                  assert.propertyVal(remoteCalls[0], "resolvedSpecialistRole", undefined);
+                  assert.deepEqual(remoteCalls[0]?.tokenBudget, expectedGeneralBudget);
+                  return taskPrompt(remoteCalls[0]!);
+                })()
+              : (() => {
+                  assert.deepEqual(dispatched[0]?.tokenBudget, expectedGeneralBudget);
+                  return dispatched[0]!.task;
+                })();
+          assert.include(childPrompt, `<role_brief>\n${generalBrief}\n</role_brief>`);
+          assert.notInclude(childPrompt, "Reviewer private checklist.");
+          assert.notInclude(childPrompt, "Never share this with General.");
+          assert.notInclude(childPrompt, "Act as the reviewer");
+          assert.notInclude(
+            childPrompt,
+            "Independent read-only review with zero chat/scratchpad context",
+          );
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect(
+    "does not count a completed General task with a Reviewer title toward maxReviewRounds",
+    () =>
+      Effect.gen(function* () {
+        const { dependencies, planScope, rolesRef, settleTask } = yield* makePlanDelegationFixture(
+          undefined,
+          { maxReviewRounds: 1 },
+        );
+        const reviewerBrief = "Reviewer private checklist.\nNever count General as Reviewer.";
+        const generalBrief = "General private instructions.\nKeep terminology aligned.";
+        yield* Ref.set(rolesRef, [
+          ...DEFAULT_AGENT_ROLES.map((role) =>
+            role.id === "reviewer"
+              ? { ...role, prompt: reviewerBrief, routineModelSelection: briefSelection }
+              : role,
+          ),
+          {
+            id: "general",
+            label: "General",
+            prompt: generalBrief,
+            routineModelSelection: briefSelection,
+          },
+        ]);
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const generalTask = yield* service.delegateTask(planScope, {
+            teammateId: "general",
+            role: "general",
+            title: "Reviewer",
+            task: "Check the glossary entries.",
+            target: { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
+            clientRequestId: "general-completed-reviewer-title",
+          });
+          yield* settleTask(generalTask.taskId, "completed");
+
+          const firstReview = yield* service.delegateTask(planScope, {
+            role: "review",
+            task: "Review the diff.",
+            clientRequestId: "first-real-review-after-general",
+          });
+          yield* settleTask(firstReview.taskId, "completed");
+
+          const secondReview = yield* service
+            .delegateTask(planScope, {
+              role: "review",
+              task: "Second review pass.",
+              clientRequestId: "second-real-review-after-general",
+            })
+            .pipe(Effect.flip);
+          assert.equal(secondReview.code, "invalid_request");
+          assert.include(secondReview.message, "Maximum review rounds (1) reached.");
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect(
+    "preserves General modes and brief when resuming a General task titled Performance Inspector",
+    () =>
+      Effect.gen(function* () {
+        const {
+          dependencies,
+          planScope,
+          parentInteractionModeRef,
+          rolesRef,
+          dispatchedRef,
+          markFailed,
+        } = yield* makePlanDelegationFixture();
+        yield* Ref.set(parentInteractionModeRef, "default");
+        const generalBrief = "General private instructions.\nKeep latency glossary aligned.";
+        yield* Ref.set(rolesRef, [
+          ...DEFAULT_AGENT_ROLES,
+          {
+            id: "general",
+            label: "General",
+            prompt: generalBrief,
+            routineModelSelection: briefSelection,
+          },
+          {
+            id: "performance-specialist",
+            label: "Performance Inspector",
+            prompt: "Performance private brief.\nMeasure allocations first.",
+            routineModelSelection: briefSelection,
+          },
+        ]);
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const first = yield* service.delegateTask(planScope, {
+            teammateId: "general",
+            role: "general",
+            title: "Performance Inspector",
+            task: "Check latency glossary.",
+            target: { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
+            clientRequestId: "general-perf-title-1",
+          });
+          yield* markFailed(first.taskId);
+
+          yield* service.delegateTask(planScope, {
+            resumeFromTaskId: first.taskId,
+            task: "Continue checking latency glossary.",
+            clientRequestId: "general-perf-title-resume-1",
+          });
+          const dispatched = yield* Ref.get(dispatchedRef);
+          assert.equal(dispatched.length, 2);
+          const resumed = dispatched[1]!;
+          assert.equal(resumed.runtimeMode, "full-access");
+          assert.equal(resumed.interactionMode, "default");
+          assert.include(resumed.task, `<role_brief>\n${generalBrief}\n</role_brief>`);
+          assert.notInclude(resumed.task, "Act as the performance-specialist");
+          assert.notInclude(resumed.task, "Performance private brief.");
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect(
+    "preserves General modes, prompt, and persisted identity when a resume request carries a Performance Inspector title",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspace = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-general-resume-title-",
+          });
+          const config = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(workspace, { prefix: "ec-general-resume-title-state-" }),
+            ),
+          );
+          const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+          const directory = path.join(stateDir, "delegated-task-briefs");
+          const {
+            dependencies,
+            planScope,
+            parentInteractionModeRef,
+            rolesRef,
+            dispatchedRef,
+            markFailed,
+          } = yield* makePlanDelegationFixture(workspace);
+          yield* Ref.set(parentInteractionModeRef, "default");
+          const generalBrief = "General private instructions.\nKeep latency glossary aligned.";
+          yield* Ref.set(rolesRef, [
+            ...DEFAULT_AGENT_ROLES,
+            {
+              id: "general",
+              label: "General",
+              prompt: generalBrief,
+              routineModelSelection: briefSelection,
+            },
+            {
+              id: "performance-specialist",
+              label: "Performance Inspector",
+              prompt: "Performance private brief.\nMeasure allocations first.",
+              routineModelSelection: briefSelection,
+            },
+          ]);
+          const serviceLayer = OrchestratorMcpService.layer.pipe(
+            Layer.provideMerge(Layer.merge(dependencies, config)),
+          );
+
+          const second = yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const first = yield* service.delegateTask(planScope, {
+              teammateId: "general",
+              role: "general",
+              task: "Check latency glossary.",
+              target: { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
+              clientRequestId: "general-resume-new-title-1",
+            });
+            const firstFiles = new Set(
+              (yield* fs.readDirectory(directory)).filter((file) => file.endsWith(".json")),
+            );
+            assert.equal(firstFiles.size, 1);
+            yield* markFailed(first.taskId);
+
+            const resumedSecond = yield* service.delegateTask(planScope, {
+              resumeFromTaskId: first.taskId,
+              title: "Performance Inspector",
+              task: "Continue checking latency glossary.",
+              clientRequestId: "general-resume-new-title-2",
+            });
+            const secondFile = (yield* fs.readDirectory(directory)).find(
+              (file) => file.endsWith(".json") && !firstFiles.has(file),
+            );
+            assert.isDefined(secondFile);
+            const secondDiskBrief = JSON.parse(
+              yield* fs.readFileString(path.join(directory, secondFile!)),
+            ) as { readonly teammateId?: string; readonly resolvedSpecialistRole?: string };
+            assert.equal(secondDiskBrief.teammateId, "general");
+            assert.isUndefined(secondDiskBrief.resolvedSpecialistRole);
+            yield* markFailed(resumedSecond.taskId);
+            return resumedSecond;
+          }).pipe(Effect.provide(serviceLayer));
+
+          yield* Effect.gen(function* () {
+            const restarted = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* restarted.delegateTask(planScope, {
+              resumeFromTaskId: second.taskId,
+              task: "Finish checking latency glossary.",
+              clientRequestId: "general-resume-new-title-3",
+            });
+          }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
+
+          const dispatched = yield* Ref.get(dispatchedRef);
+          assert.equal(dispatched.length, 3);
+          for (const resumed of [dispatched[1]!, dispatched[2]!]) {
+            assert.equal(resumed.runtimeMode, "full-access");
+            assert.equal(resumed.interactionMode, "default");
+            assert.include(resumed.task, `<role_brief>\n${generalBrief}\n</role_brief>`);
+            assert.notInclude(resumed.task, "Act as the performance-specialist");
+            assert.notInclude(resumed.task, "Performance private brief.");
+          }
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "persists linked General teammate identity for later local review-round accounting and rolls it back on uncommitted failure",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspace = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-linked-general-identity-",
+          });
+          const config = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(workspace, { prefix: "ec-linked-general-identity-state-" }),
+            ),
+          );
+          const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+          const directory = path.join(stateDir, "delegated-task-briefs");
+          const reviewerBrief = "Reviewer private checklist.\nNever count linked General.";
+          const generalBrief = "General private instructions.\nKeep remote glossary aligned.";
+          const roles = [
+            ...DEFAULT_AGENT_ROLES.map((role) =>
+              role.id === "reviewer"
+                ? { ...role, prompt: reviewerBrief, routineModelSelection: briefSelection }
+                : role,
+            ),
+            {
+              id: "general",
+              label: "General",
+              prompt: generalBrief,
+              routineModelSelection: briefSelection,
+            },
+          ];
+
+          const fixture = yield* makePlanDelegationFixture(workspace, { maxReviewRounds: 1 });
+          yield* Ref.set(fixture.rolesRef, roles);
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const linkedGeneral = yield* service.delegateTask(fixture.planScope, {
+              teammateId: "general",
+              role: "general",
+              title: "Reviewer",
+              task: "Check glossary remotely.",
+              target: linkedBriefTarget,
+              clientRequestId: "linked-general-reviewer-title",
+            });
+            const briefFiles = (yield* fs.readDirectory(directory)).filter((file) =>
+              file.endsWith(".json"),
+            );
+            assert.lengthOf(briefFiles, 1);
+            yield* fixture.settleTask(linkedGeneral.taskId, "completed");
+
+            const firstReview = yield* service.delegateTask(fixture.planScope, {
+              role: "review",
+              task: "Review the diff locally.",
+              clientRequestId: "local-review-after-linked-general",
+            });
+            yield* fixture.settleTask(firstReview.taskId, "completed");
+
+            const secondReview = yield* service
+              .delegateTask(fixture.planScope, {
+                role: "review",
+                task: "Second local review pass.",
+                clientRequestId: "second-local-review-after-linked-general",
+              })
+              .pipe(Effect.flip);
+            assert.equal(secondReview.code, "invalid_request");
+            assert.include(secondReview.message, "Maximum review rounds (1) reached.");
+          }).pipe(
+            Effect.provide(
+              OrchestratorMcpService.layer.pipe(
+                Layer.provideMerge(Layer.merge(fixture.dependencies, config)),
+              ),
+            ),
+          );
+
+          const rollbackConfig = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(workspace, { prefix: "ec-linked-general-rollback-state-" }),
+            ),
+          );
+          const { stateDir: rollbackStateDir } = yield* ServerConfig.ServerConfig.pipe(
+            Effect.provide(rollbackConfig),
+          );
+          const rollbackDirectory = path.join(rollbackStateDir, "delegated-task-briefs");
+          const sawBriefBeforeRemoteFailure = yield* Ref.make(false);
+          const rollbackFixture = yield* makePlanDelegationFixture(workspace, {
+            beforeRemoteDispatch: Effect.gen(function* () {
+              const filesBefore = (yield* fs
+                .readDirectory(rollbackDirectory)
+                .pipe(Effect.orDie)).filter((file) => file.endsWith(".json"));
+              assert.lengthOf(filesBefore, 1);
+              yield* Ref.set(sawBriefBeforeRemoteFailure, true);
+              return yield* new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Remote peer unreachable.",
+              });
+            }),
+          });
+          yield* Ref.set(rollbackFixture.rolesRef, roles);
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const err = yield* service
+              .delegateTask(rollbackFixture.planScope, {
+                teammateId: "general",
+                role: "general",
+                title: "Reviewer",
+                task: "Check glossary remotely.",
+                target: linkedBriefTarget,
+                clientRequestId: "linked-general-rollback",
+              })
+              .pipe(Effect.flip);
+            assert.equal(err.message, "Remote peer unreachable.");
+            assert.isTrue(yield* Ref.get(sawBriefBeforeRemoteFailure));
+            const remaining = (yield* fs.readDirectory(rollbackDirectory)).filter((file) =>
+              file.endsWith(".json"),
+            );
+            assert.isEmpty(remaining);
+          }).pipe(
+            Effect.provide(
+              OrchestratorMcpService.layer.pipe(
+                Layer.provideMerge(Layer.merge(rollbackFixture.dependencies, rollbackConfig)),
+              ),
+            ),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "propagates brief read errors instead of falling back to title inference on cold historical review accounting",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspace = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-cold-brief-read-error-",
+          });
+          const config = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(workspace, { prefix: "ec-cold-brief-read-error-state-" }),
+            ),
+          );
+          const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+          const directory = path.join(stateDir, "delegated-task-briefs");
+          const { dependencies, planScope, rolesRef, settleTask } =
+            yield* makePlanDelegationFixture(workspace, { maxReviewRounds: 1 });
+          const generalBrief = "General private instructions.\nKeep terminology aligned.";
+          yield* Ref.set(rolesRef, [
+            ...DEFAULT_AGENT_ROLES,
+            {
+              id: "general",
+              label: "General",
+              prompt: generalBrief,
+              routineModelSelection: briefSelection,
+            },
+          ]);
+          const serviceLayer = OrchestratorMcpService.layer.pipe(
+            Layer.provideMerge(Layer.merge(dependencies, config)),
+          );
+
+          const generalTask = yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service.delegateTask(planScope, {
+              teammateId: "general",
+              role: "general",
+              title: "Reviewer",
+              task: "Check glossary entries.",
+              target: { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
+              clientRequestId: "cold-general-reviewer-title",
+            });
+          }).pipe(Effect.provide(serviceLayer));
+          yield* settleTask(generalTask.taskId, "completed");
+          const briefFiles = (yield* fs.readDirectory(directory)).filter((file) =>
+            file.endsWith(".json"),
+          );
+          assert.lengthOf(briefFiles, 1);
+
+          const failedOnceRef = yield* Ref.make(false);
+          const oneShotErrorFs: FileSystem.FileSystem = {
+            ...fs,
+            readFileString: (target, encoding) =>
+              path.dirname(target) === directory
+                ? Ref.getAndSet(failedOnceRef, true).pipe(
+                    Effect.flatMap((alreadyFailed) =>
+                      alreadyFailed
+                        ? fs.readFileString(target, encoding)
+                        : fs.readFileString(directory, encoding),
+                    ),
+                  )
+                : fs.readFileString(target, encoding),
+          };
+
+          yield* Effect.gen(function* () {
+            const restarted = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const err = yield* restarted
+              .delegateTask(planScope, {
+                role: "review",
+                task: "Review the diff.",
+                clientRequestId: "cold-review-read-error",
+              })
+              .pipe(Effect.provideService(FileSystem.FileSystem, oneShotErrorFs), Effect.flip);
+            assert.equal(err.code, "orchestration_error");
+            assert.equal(err.message, "Unable to read the delegated task brief.");
+
+            const recovered = yield* restarted
+              .delegateTask(planScope, {
+                role: "review",
+                task: "Review the diff.",
+                clientRequestId: "cold-review-after-read-recovery",
+              })
+              .pipe(Effect.provideService(FileSystem.FileSystem, oneShotErrorFs));
+            assert.isDefined(recovered.taskId);
+          }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "uses emitted leaf Inspector roster selectors to bypass Performance Inspector inference for Lead and Planner",
+    () =>
+      Effect.gen(function* () {
+        const inspectorBrief = "Leaf Inspector private instructions.\nStay strictly read-only.";
+        const perfBrief = "Performance private instructions.\nProfile hot loops only.";
+        const leadSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        };
+        const sharedRoles = [
+          ...DEFAULT_AGENT_ROLES.map((role) =>
+            role.id === "inspector"
+              ? { ...role, prompt: inspectorBrief, routineModelSelection: briefSelection }
+              : role,
+          ),
+          {
+            id: "performance-specialist",
+            label: "Performance Inspector",
+            prompt: perfBrief,
+            routineModelSelection: briefSelection,
+          },
+        ];
+        const leadPrompt = buildAgentTeamLeadPrompt({
+          selections: [leadSelection, briefSelection],
+          roleAssignments: {
+            orchestrator: leadSelection,
+            inspector: briefSelection,
+            "performance-specialist": briefSelection,
+          },
+          roles: sharedRoles,
+          providerFor: (instanceId) => ({
+            instanceId,
+            displayName: instanceId === codexInstanceId ? "Codex" : "Claude",
+            enabled: true,
+            isAvailable: true,
+            status: "ready",
+          }),
+          isFollowUp: false,
+        })!.leadPrompt;
+        const inspectorLine = leadPrompt
+          .split("\n")
+          .find((line) => line.startsWith("- Inspector ("));
+        assert.isDefined(inspectorLine);
+        const providerIdMatch = /providerInstanceId "([^"]+)"/.exec(inspectorLine!);
+        const modelMatch = /model "([^"]+)"/.exec(inspectorLine!);
+        const roleMatch = /role "([^"]+)"/.exec(inspectorLine!);
+        const teammateMatch = /teammateId "([^"]+)"/.exec(inspectorLine!);
+        assert.isDefined(providerIdMatch);
+        assert.isDefined(modelMatch);
+        assert.equal(roleMatch?.[1], "inspector");
+        assert.equal(teammateMatch?.[1], "inspector");
+        const emittedRole = roleMatch![1] as "inspector";
+        const emittedTeammateId = teammateMatch![1]!;
+        const emittedTarget = {
+          providerInstanceId: ProviderInstanceId.make(providerIdMatch![1]!),
+          model: modelMatch![1]!,
+        };
+
+        assert.isUndefined(
+          restrictedDelegateTaskDenial("planner", {
+            role: emittedRole,
+            teammateId: emittedTeammateId,
+            title: "Performance Inspector",
+            task: "Performance Inspector: check callers.",
+          }),
+        );
+
+        const leadFixture = yield* makePlanDelegationFixture();
+        yield* Ref.set(leadFixture.rolesRef, sharedRoles);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(leadFixture.planScope, {
+            role: emittedRole,
+            teammateId: emittedTeammateId,
+            target: emittedTarget,
+            title: "Performance Inspector",
+            task: "Performance Inspector: check callers.",
+            clientRequestId: "emitted-inspector-lead",
+          });
+          const leadDispatched = (yield* Ref.get(leadFixture.dispatchedRef))[0]!;
+          assert.include(leadDispatched.task, LEAF_INSPECTOR_PROMPT_MARKER);
+          assert.include(leadDispatched.task, `<role_brief>\n${inspectorBrief}\n</role_brief>`);
+          assert.notInclude(leadDispatched.task, perfBrief);
+          assert.notInclude(leadDispatched.task, "Act as the performance-specialist");
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(Layer.provideMerge(leadFixture.dependencies)),
+          ),
+        );
+
+        const plannerFixture = yield* makePlanDelegationFixture(undefined, { plannerCaller: true });
+        yield* Ref.set(plannerFixture.rolesRef, sharedRoles);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(plannerFixture.planScope, {
+            role: emittedRole,
+            teammateId: emittedTeammateId,
+            target: emittedTarget,
+            title: "Performance Inspector",
+            task: "Performance Inspector: check callers.",
+            clientRequestId: "emitted-inspector-planner",
+          });
+          const plannerDispatched = (yield* Ref.get(plannerFixture.dispatchedRef))[0]!;
+          assert.include(plannerDispatched.task, LEAF_INSPECTOR_PROMPT_MARKER);
+          assert.include(plannerDispatched.task, `<role_brief>\n${inspectorBrief}\n</role_brief>`);
+          assert.notInclude(plannerDispatched.task, perfBrief);
+          assert.notInclude(plannerDispatched.task, "Act as the performance-specialist");
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(Layer.provideMerge(plannerFixture.dependencies)),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "serializes concurrent linked retries by commandId without a scratchpad store so a failed retry cannot erase the committed brief",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspace = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-linked-concurrent-retry-",
+          });
+          const config = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(workspace, { prefix: "ec-linked-concurrent-retry-state-" }),
+            ),
+          );
+          const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+          const directory = path.resolve(path.join(stateDir, "delegated-task-briefs"));
+          const briefFiles = new Map<string, string>();
+          const tempFiles = new Map<string, string>();
+          const publishCountRef = yield* Ref.make(0);
+          const fiber2EnteredDispatchRef = yield* Ref.make(0);
+          const secondPublished = yield* Deferred.make<void>();
+          let tempCounter = 0;
+          const memBriefFs: FileSystem.FileSystem = {
+            ...fs,
+            makeDirectory: (target, options) =>
+              path.resolve(target) === directory ? Effect.void : fs.makeDirectory(target, options),
+            makeTempFile: (options) =>
+              options?.directory !== undefined && path.resolve(options.directory) === directory
+                ? Effect.sync(() => {
+                    const tempPath = path.join(
+                      directory,
+                      `${options.prefix ?? ".tmp-"}${tempCounter++}`,
+                    );
+                    tempFiles.set(tempPath, "");
+                    return tempPath;
+                  })
+                : fs.makeTempFile(options),
+            writeFileString: (target, data, options) =>
+              Effect.suspend(() => {
+                const resolved = path.resolve(target);
+                if (path.dirname(resolved) === directory) {
+                  tempFiles.set(resolved, data);
+                  return Effect.void;
+                }
+                return fs.writeFileString(target, data, options);
+              }),
+            rename: (oldPath, newPath) =>
+              Effect.suspend(() => {
+                const from = path.resolve(oldPath);
+                const to = path.resolve(newPath);
+                if (path.dirname(to) === directory) {
+                  const body = tempFiles.get(from) ?? briefFiles.get(from);
+                  if (body !== undefined) {
+                    return Effect.gen(function* () {
+                      tempFiles.delete(from);
+                      briefFiles.set(to, body);
+                      const count = yield* Ref.updateAndGet(publishCountRef, (n) => n + 1);
+                      if (count === 2) {
+                        yield* Deferred.succeed(secondPublished, undefined);
+                      }
+                    });
+                  }
+                }
+                return fs.rename(oldPath, newPath);
+              }),
+            remove: (target, options) =>
+              Effect.suspend(() => {
+                const resolved = path.resolve(target);
+                if (path.dirname(resolved) === directory) {
+                  return Effect.gen(function* () {
+                    if (
+                      briefFiles.has(resolved) &&
+                      (yield* Ref.get(fiber2EnteredDispatchRef)) > 0
+                    ) {
+                      yield* Deferred.await(secondPublished);
+                    }
+                    tempFiles.delete(resolved);
+                    briefFiles.delete(resolved);
+                  });
+                }
+                return fs.remove(target, options);
+              }),
+            readFileString: (target, encoding) =>
+              Effect.suspend(() => {
+                const resolved = path.resolve(target);
+                if (path.dirname(resolved) === directory && briefFiles.has(resolved)) {
+                  return Effect.succeed(briefFiles.get(resolved)!);
+                }
+                return fs.readFileString(target, encoding);
+              }),
+            readDirectory: (target, options) =>
+              Effect.suspend(() =>
+                path.resolve(target) === directory
+                  ? Effect.succeed([...briefFiles.keys()].map((entry) => path.basename(entry)))
+                  : fs.readDirectory(target, options),
+              ),
+          };
+
+          const attemptsRef = yield* Ref.make(0);
+          const activeRef = yield* Ref.make(0);
+          const overlappedRef = yield* Ref.make(false);
+          const secondSettingsCallsRef = yield* Ref.make(0);
+          const lockAcquisitionsRef = yield* Ref.make(0);
+          const firstEntered = yield* Deferred.make<void>();
+          const secondAtAdmission = yield* Deferred.make<void>();
+          const secondAtLock = yield* Deferred.make<void>();
+          const secondEnteredDispatch = yield* Deferred.make<void>();
+          const releaseFirst = yield* Deferred.make<void>();
+          const firstFinished = yield* Deferred.make<void>();
+          const { dependencies, planScope, rolesRef, settleTask } =
+            yield* makePlanDelegationFixture(workspace, {
+              maxReviewRounds: 1,
+              onGetSettings: Effect.gen(function* () {
+                if (yield* Deferred.isDone(firstEntered)) {
+                  const calls = yield* Ref.updateAndGet(secondSettingsCallsRef, (n) => n + 1);
+                  if (calls === 2) {
+                    yield* Deferred.succeed(secondAtAdmission, undefined);
+                  }
+                }
+              }),
+              onSubagentRecords: (_fields, filter) =>
+                Effect.gen(function* () {
+                  if (
+                    filter?.subagentIds !== undefined &&
+                    (yield* Deferred.isDone(secondAtAdmission)) &&
+                    !(yield* Deferred.isDone(releaseFirst))
+                  ) {
+                    yield* Ref.update(fiber2EnteredDispatchRef, (n) => n + 1);
+                    yield* Deferred.succeed(secondEnteredDispatch, undefined);
+                  }
+                }),
+              beforeRemoteDispatch: Effect.gen(function* () {
+                const attempt = yield* Ref.updateAndGet(attemptsRef, (n) => n + 1);
+                if (attempt === 1) {
+                  yield* Ref.update(activeRef, (n) => n + 1);
+                  yield* Deferred.succeed(firstEntered, undefined);
+                  yield* Deferred.await(releaseFirst);
+                  yield* Ref.update(activeRef, (n) => n - 1);
+                  return yield* new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Transient remote failure.",
+                  });
+                }
+                if ((yield* Ref.get(activeRef)) > 0) {
+                  yield* Ref.set(overlappedRef, true);
+                  yield* Deferred.succeed(releaseFirst, undefined);
+                }
+                yield* Deferred.await(firstFinished);
+              }),
+            });
+          const generalBrief = "General private instructions.\nKeep glossary aligned.";
+          yield* Ref.set(rolesRef, [
+            ...DEFAULT_AGENT_ROLES,
+            {
+              id: "general",
+              label: "General",
+              prompt: generalBrief,
+              routineModelSelection: briefSelection,
+            },
+          ]);
+          const serviceLayer = OrchestratorMcpService.layer.pipe(
+            Layer.provideMerge(Layer.merge(dependencies, config)),
+          );
+          const request = {
+            teammateId: "general",
+            role: "general" as const,
+            title: "Reviewer",
+            task: "Check glossary remotely.",
+            target: linkedBriefTarget,
+            clientRequestId: "linked-concurrent-retry",
+          };
+          const expectedRemoteCommandId = CommandId.make(
+            `command:mcp:${encodeURIComponent(planScope.requestNamespace)}:remote-delegate:${encodeURIComponent(request.clientRequestId)}`,
+          );
+          const actualKeyedLock = yield* Effect.promise(() =>
+            vi.importActual<typeof KeyedLock>("@egresscode/shared/KeyedLock"),
+          );
+          const installKeyedLockMock = () => {
+            vi.mocked(KeyedLock.make).mockImplementation((<Key>() =>
+              Effect.map(actualKeyedLock.make<Key>(), (lock) => ({
+                ...lock,
+                withLock: <A, E, R>(key: Key, effect: Effect.Effect<A, E, R>) =>
+                  Effect.gen(function* () {
+                    if (key === (expectedRemoteCommandId as unknown as Key)) {
+                      const queued = yield* Ref.updateAndGet(lockAcquisitionsRef, (n) => n + 1);
+                      if (queued === 2) {
+                        yield* Deferred.succeed(secondAtLock, undefined);
+                      }
+                    }
+                    return yield* lock.withLock(key, effect);
+                  }),
+              }))) as typeof KeyedLock.make);
+          };
+          const restoreKeyedLockMock = () => {
+            vi.mocked(KeyedLock.make).mockImplementation(actualKeyedLock.make);
+          };
+          installKeyedLockMock();
+
+          const secondTaskId = yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const fiber1 = yield* service
+              .delegateTask(planScope, request)
+              .pipe(
+                Effect.provideService(FileSystem.FileSystem, memBriefFs),
+                Effect.result,
+                Effect.forkChild,
+              );
+            yield* Deferred.await(firstEntered);
+            const fiber2 = yield* service
+              .delegateTask(planScope, request)
+              .pipe(
+                Effect.provideService(FileSystem.FileSystem, memBriefFs),
+                Effect.result,
+                Effect.forkChild({ startImmediately: true }),
+              );
+            yield* Deferred.await(secondAtLock).pipe(
+              Effect.raceFirst(Deferred.await(secondEnteredDispatch)),
+            );
+            const lockAcquisitionsBeforeRelease = yield* Ref.get(lockAcquisitionsRef);
+            const dispatchEnteredBeforeRelease = yield* Ref.get(fiber2EnteredDispatchRef);
+            const attemptsBeforeRelease = yield* Ref.get(attemptsRef);
+            const overlappedBeforeRelease = yield* Ref.get(overlappedRef);
+            yield* Deferred.succeed(releaseFirst, undefined);
+            const res1 = yield* Fiber.join(fiber1);
+            assert.isTrue(Result.isFailure(res1));
+            if (Result.isFailure(res1)) {
+              assert.equal(res1.failure.message, "Transient remote failure.");
+            }
+            yield* Deferred.succeed(firstFinished, undefined);
+            const res2 = yield* Fiber.join(fiber2);
+            assert.isTrue(Result.isSuccess(res2));
+            assert.equal(lockAcquisitionsBeforeRelease, 2);
+            assert.equal(dispatchEnteredBeforeRelease, 0);
+            assert.equal(attemptsBeforeRelease, 1);
+            assert.isFalse(overlappedBeforeRelease);
+            return Result.isSuccess(res2) ? res2.success.taskId : NodeId.make("unreachable");
+          }).pipe(
+            Effect.ensuring(
+              Effect.all([
+                Deferred.succeed(releaseFirst, undefined),
+                Deferred.succeed(secondAtLock, undefined),
+                Deferred.succeed(secondEnteredDispatch, undefined),
+                Deferred.succeed(secondPublished, undefined),
+                Deferred.succeed(firstFinished, undefined),
+              ]),
+            ),
+            Effect.provide(serviceLayer),
+            Effect.ensuring(Effect.sync(restoreKeyedLockMock)),
+          );
+
+          assert.equal(yield* Ref.get(attemptsRef), 2);
+          assert.isFalse(yield* Ref.get(overlappedRef));
+          assert.equal(briefFiles.size, 1);
+          assert.include([...briefFiles.values()][0]!, '"teammateId":"general"');
+
+          yield* settleTask(secondTaskId, "completed");
+          yield* Effect.gen(function* () {
+            const restarted = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const review = yield* restarted
+              .delegateTask(planScope, {
+                role: "review",
+                task: "Review the diff locally.",
+                clientRequestId: "local-review-after-concurrent-linked",
+              })
+              .pipe(Effect.provideService(FileSystem.FileSystem, memBriefFs));
+            assert.isDefined(review.taskId);
+          }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "forwards a generated clientRequestId on linked dispatch without a store so brief persistence and post-commit recovery use one taskId",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const generalBrief = "General private instructions.\nKeep glossary aligned.";
+          const buildMemBriefFs = (stateDir: string) => {
+            const directory = path.resolve(path.join(stateDir, "delegated-task-briefs"));
+            const briefFiles = new Map<string, string>();
+            const tempFiles = new Map<string, string>();
+            let tempCounter = 0;
+            const memFs: FileSystem.FileSystem = {
+              ...fs,
+              makeDirectory: (target, options) =>
+                path.resolve(target) === directory
+                  ? Effect.void
+                  : fs.makeDirectory(target, options),
+              makeTempFile: (options) =>
+                options?.directory !== undefined && path.resolve(options.directory) === directory
+                  ? Effect.sync(() => {
+                      const tempPath = path.join(
+                        directory,
+                        `${options.prefix ?? ".tmp-"}${tempCounter++}`,
+                      );
+                      tempFiles.set(tempPath, "");
+                      return tempPath;
+                    })
+                  : fs.makeTempFile(options),
+              writeFileString: (target, data, options) =>
+                Effect.suspend(() => {
+                  const resolved = path.resolve(target);
+                  if (path.dirname(resolved) === directory) {
+                    tempFiles.set(resolved, data);
+                    return Effect.void;
+                  }
+                  return fs.writeFileString(target, data, options);
+                }),
+              rename: (oldPath, newPath) =>
+                Effect.suspend(() => {
+                  const from = path.resolve(oldPath);
+                  const to = path.resolve(newPath);
+                  if (path.dirname(to) === directory) {
+                    const body = tempFiles.get(from) ?? briefFiles.get(from);
+                    if (body !== undefined) {
+                      tempFiles.delete(from);
+                      briefFiles.set(to, body);
+                      return Effect.void;
+                    }
+                  }
+                  return fs.rename(oldPath, newPath);
+                }),
+              remove: (target, options) =>
+                Effect.suspend(() => {
+                  const resolved = path.resolve(target);
+                  if (path.dirname(resolved) === directory) {
+                    tempFiles.delete(resolved);
+                    briefFiles.delete(resolved);
+                    return Effect.void;
+                  }
+                  return fs.remove(target, options);
+                }),
+              readFileString: (target, encoding) =>
+                Effect.suspend(() => {
+                  const resolved = path.resolve(target);
+                  if (path.dirname(resolved) === directory && briefFiles.has(resolved)) {
+                    return Effect.succeed(briefFiles.get(resolved)!);
+                  }
+                  return fs.readFileString(target, encoding);
+                }),
+              readDirectory: (target, options) =>
+                Effect.suspend(() =>
+                  path.resolve(target) === directory
+                    ? Effect.succeed([...briefFiles.keys()].map((entry) => path.basename(entry)))
+                    : fs.readDirectory(target, options),
+                ),
+            };
+            return { memFs, briefFiles };
+          };
+
+          // Case A: omitting clientRequestId without a store writes only one brief under the committed taskId.
+          const workspaceA = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-linked-generated-key-ok-",
+          });
+          const configA = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(workspaceA, { prefix: "ec-linked-generated-key-ok-state-" }),
+            ),
+          );
+          const { stateDir: stateDirA } = yield* ServerConfig.ServerConfig.pipe(
+            Effect.provide(configA),
+          );
+          const { memFs: memFsA, briefFiles: briefFilesA } = buildMemBriefFs(stateDirA);
+          const fixtureA = yield* makePlanDelegationFixture(workspaceA, { maxReviewRounds: 1 });
+          yield* Ref.set(fixtureA.rolesRef, [
+            ...DEFAULT_AGENT_ROLES,
+            {
+              id: "general",
+              label: "General",
+              prompt: generalBrief,
+              routineModelSelection: briefSelection,
+            },
+          ]);
+          const dispatchedSuccess = yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service
+              .delegateTask(fixtureA.planScope, {
+                teammateId: "general",
+                role: "general",
+                title: "Reviewer",
+                task: "Check glossary without explicit key.",
+                target: linkedBriefTarget,
+              })
+              .pipe(Effect.provideService(FileSystem.FileSystem, memFsA));
+          }).pipe(
+            Effect.provide(
+              OrchestratorMcpService.layer.pipe(
+                Layer.provideMerge(Layer.merge(fixtureA.dependencies, configA)),
+              ),
+            ),
+          );
+          const forwardedKeyA = fixtureA.remoteCalls[0]?.clientRequestId;
+          assert.isDefined(forwardedKeyA);
+          const expectedTaskIdA = IdAllocator.derive.delegatedTaskNode({
+            commandId: CommandId.make(
+              `command:mcp:${encodeURIComponent(fixtureA.planScope.requestNamespace)}:remote-delegate:${encodeURIComponent(forwardedKeyA!)}`,
+            ),
+          });
+          assert.equal(dispatchedSuccess.taskId, expectedTaskIdA);
+          assert.equal(briefFilesA.size, 1);
+          assert.include([...briefFilesA.values()][0]!, '"teammateId":"general"');
+
+          // Case B: failure after remote commit without clientRequestId or a store keeps the committed brief.
+          const workspaceB = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-linked-generated-key-fail-",
+          });
+          const configB = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(workspaceB, { prefix: "ec-linked-generated-key-fail-state-" }),
+            ),
+          );
+          const { stateDir: stateDirB } = yield* ServerConfig.ServerConfig.pipe(
+            Effect.provide(configB),
+          );
+          const { memFs: memFsB, briefFiles: briefFilesB } = buildMemBriefFs(stateDirB);
+          const fixtureB = yield* makePlanDelegationFixture(workspaceB, {
+            maxReviewRounds: 1,
+            afterRemoteDispatch: Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Lost response after remote commit.",
+              }),
+            ),
+          });
+          yield* Ref.set(fixtureB.rolesRef, [
+            ...DEFAULT_AGENT_ROLES,
+            {
+              id: "general",
+              label: "General",
+              prompt: generalBrief,
+              routineModelSelection: briefSelection,
+            },
+          ]);
+          const serviceLayerB = OrchestratorMcpService.layer.pipe(
+            Layer.provideMerge(Layer.merge(fixtureB.dependencies, configB)),
+          );
+          const failedAfterCommit = yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service
+              .delegateTask(fixtureB.planScope, {
+                teammateId: "general",
+                role: "general",
+                title: "Reviewer",
+                task: "Check glossary without explicit key.",
+                target: linkedBriefTarget,
+              })
+              .pipe(Effect.provideService(FileSystem.FileSystem, memFsB), Effect.result);
+          }).pipe(Effect.provide(serviceLayerB));
+          assert.isTrue(Result.isFailure(failedAfterCommit));
+          if (Result.isFailure(failedAfterCommit)) {
+            assert.equal(failedAfterCommit.failure.message, "Lost response after remote commit.");
+          }
+          const forwardedKeyB = fixtureB.remoteCalls[0]?.clientRequestId;
+          assert.isDefined(forwardedKeyB);
+          const committedTaskIdB = IdAllocator.derive.delegatedTaskNode({
+            commandId: CommandId.make(
+              `command:mcp:${encodeURIComponent(fixtureB.planScope.requestNamespace)}:remote-delegate:${encodeURIComponent(forwardedKeyB!)}`,
+            ),
+          });
+          assert.equal(briefFilesB.size, 1);
+          assert.include([...briefFilesB.values()][0]!, '"teammateId":"general"');
+
+          yield* fixtureB.settleTask(committedTaskIdB, "completed");
+          yield* Effect.gen(function* () {
+            const restarted = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const review = yield* restarted
+              .delegateTask(fixtureB.planScope, {
+                role: "review",
+                task: "Review the diff locally.",
+                clientRequestId: "local-review-after-generated-key-commit",
+              })
+              .pipe(Effect.provideService(FileSystem.FileSystem, memFsB));
+            assert.isDefined(review.taskId);
+          }).pipe(Effect.provide(Layer.fresh(serviceLayerB)));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "uses the inherited teammate fallback model and options on a roleless resume when the primary model is usage-limited",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const usageLimitedRef = yield* Ref.make(false);
+        const fallbackSelection = {
+          instanceId: codexInstanceId,
+          model: "gpt-5.4-mini",
+          options: [{ id: "reasoningEffort", value: "medium" }],
+        };
+        const { dependencies, planScope, rolesRef, dispatchedRef, markFailed } =
+          yield* makePlanDelegationFixture(undefined, {
+            getProviders: Ref.get(usageLimitedRef).pipe(
+              Effect.map((limited) => {
+                const provider = readyCodexProvider();
+                return [
+                  {
+                    ...provider,
+                    models: [
+                      ...provider.models,
+                      {
+                        slug: fallbackSelection.model,
+                        name: fallbackSelection.model,
+                        isCustom: false,
+                        capabilities: {
+                          optionDescriptors: [
+                            {
+                              id: "reasoningEffort",
+                              label: "reasoningEffort",
+                              type: "select" as const,
+                              options: [{ id: "medium", label: "medium" }],
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                    ...(limited
+                      ? {
+                          usageLimits: {
+                            checkedAt: DateTime.formatIso(now),
+                            windows: [
+                              {
+                                id: "primary",
+                                label: "Primary model quota",
+                                kind: "session",
+                                usedPercent: 100,
+                                resetsAt: DateTime.formatIso(DateTime.add(now, { minutes: 30 })),
+                                modelIds: [briefSelection.model],
+                              },
+                            ],
+                          },
+                        }
+                      : {}),
+                  },
+                ];
+              }),
+            ),
+          });
+        yield* Ref.set(rolesRef, [
+          ...DEFAULT_AGENT_ROLES,
+          {
+            ...briefTeammate,
+            routineModelSelection: briefSelection,
+            fallbackModelSelection: fallbackSelection,
+          },
+        ]);
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const first = yield* service.delegateTask(planScope, {
+            teammateId: briefTeammate.id,
+            task: "Audit the release.",
+            clientRequestId: "resume-fallback-1",
+          });
+          yield* markFailed(first.taskId);
+          yield* Ref.set(usageLimitedRef, true);
+
+          yield* service.delegateTask(planScope, {
+            resumeFromTaskId: first.taskId,
+            task: "Reviewer: continue the release audit.",
+            clientRequestId: "resume-fallback-2",
+          });
+          const dispatched = yield* Ref.get(dispatchedRef);
+          assert.equal(dispatched.length, 2);
+          assert.deepEqual(dispatched[0]?.modelSelection, briefSelection);
+          assert.deepEqual(dispatched[1]?.modelSelection, fallbackSelection);
+          assert.include(
+            dispatched[1]!.task,
+            `<role_brief>\n${briefTeammate.prompt}\n</role_brief>`,
+          );
+          assert.notInclude(dispatched[1]!.task, "Act as the reviewer");
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect(
+    "uses emitted leaf Inspector roster selectors for Planner dispatch even when Inspector has a unique model",
+    () =>
+      Effect.gen(function* () {
+        const inspectorBrief = "Unique leaf Inspector instructions.\nKeep probes read-only.";
+        const leadSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        };
+        const uniqueRoles = DEFAULT_AGENT_ROLES.map((role) =>
+          role.id === "inspector"
+            ? { ...role, prompt: inspectorBrief, routineModelSelection: briefSelection }
+            : role,
+        );
+        const leadPrompt = buildAgentTeamLeadPrompt({
+          selections: [leadSelection, briefSelection],
+          roleAssignments: {
+            orchestrator: leadSelection,
+            inspector: briefSelection,
+          },
+          roles: uniqueRoles,
+          providerFor: (instanceId) => ({
+            instanceId,
+            displayName: instanceId === codexInstanceId ? "Codex" : "Claude",
+            enabled: true,
+            isAvailable: true,
+            status: "ready",
+          }),
+          isFollowUp: false,
+        })!.leadPrompt;
+        const inspectorLine = leadPrompt
+          .split("\n")
+          .find((line) => line.startsWith("- Inspector ("));
+        assert.isDefined(inspectorLine);
+        const providerIdMatch = /providerInstanceId "([^"]+)"/.exec(inspectorLine!);
+        const modelMatch = /model "([^"]+)"/.exec(inspectorLine!);
+        const roleMatch = /role "([^"]+)"/.exec(inspectorLine!);
+        const teammateMatch = /teammateId "([^"]+)"/.exec(inspectorLine!);
+        assert.isDefined(providerIdMatch);
+        assert.isDefined(modelMatch);
+        assert.equal(roleMatch?.[1], "inspector");
+        assert.equal(teammateMatch?.[1], "inspector");
+
+        const emittedRole = roleMatch![1] as "inspector";
+        const emittedTeammateId = teammateMatch![1]!;
+        const emittedTarget = {
+          providerInstanceId: ProviderInstanceId.make(providerIdMatch![1]!),
+          model: modelMatch![1]!,
+        };
+
+        assert.isUndefined(
+          restrictedDelegateTaskDenial("planner", {
+            role: emittedRole,
+            teammateId: emittedTeammateId,
+            title: "Performance Inspector",
+            task: "Performance Inspector: check callers.",
+          }),
+        );
+
+        const plannerFixture = yield* makePlanDelegationFixture(undefined, { plannerCaller: true });
+        yield* Ref.set(plannerFixture.rolesRef, uniqueRoles);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(plannerFixture.planScope, {
+            role: emittedRole,
+            teammateId: emittedTeammateId,
+            target: emittedTarget,
+            title: "Performance Inspector",
+            task: "Performance Inspector: check callers.",
+            clientRequestId: "emitted-unique-inspector-planner",
+          });
+          const plannerDispatched = (yield* Ref.get(plannerFixture.dispatchedRef))[0]!;
+          assert.include(plannerDispatched.task, LEAF_INSPECTOR_PROMPT_MARKER);
+          assert.include(plannerDispatched.task, `<role_brief>\n${inspectorBrief}\n</role_brief>`);
+          assert.notInclude(plannerDispatched.task, "Act as the performance-specialist");
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(Layer.provideMerge(plannerFixture.dependencies)),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "uses emitted Planner roster selectors and preserves Planner brief and wrapper over Performance Inspector titles",
+    () =>
+      Effect.gen(function* () {
+        const plannerBrief = "Unique Planner private instructions.\nOwn atomic checklists only.";
+        const perfBrief = "Performance Inspector private instructions.\nMeasure allocations only.";
+        const leadSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        };
+        const plannerSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
+        const configuredRoles = [
+          ...DEFAULT_AGENT_ROLES.map((role) =>
+            role.id === "planner"
+              ? { ...role, prompt: plannerBrief, routineModelSelection: plannerSelection }
+              : role,
+          ),
+          {
+            id: "performance-specialist",
+            label: "Performance Inspector",
+            prompt: perfBrief,
+          },
+        ];
+        const leadPrompt = buildAgentTeamLeadPrompt({
+          selections: [leadSelection, plannerSelection],
+          roleAssignments: {
+            orchestrator: leadSelection,
+            planner: plannerSelection,
+          },
+          roles: configuredRoles,
+          providerFor: (instanceId) => ({
+            instanceId,
+            displayName: instanceId === codexInstanceId ? "Codex" : "Claude",
+            enabled: true,
+            isAvailable: true,
+            status: "ready",
+          }),
+          isFollowUp: false,
+        })!.leadPrompt;
+        const plannerLine = leadPrompt.split("\n").find((line) => line.startsWith("- Planner ("));
+        assert.isDefined(plannerLine);
+        const providerIdMatch = /providerInstanceId "([^"]+)"/.exec(plannerLine!);
+        const modelMatch = /model "([^"]+)"/.exec(plannerLine!);
+        const roleMatch = /role "([^"]+)"/.exec(plannerLine!);
+        const teammateMatch = /teammateId "([^"]+)"/.exec(plannerLine!);
+        assert.isDefined(providerIdMatch);
+        assert.isDefined(modelMatch);
+        assert.equal(roleMatch?.[1], "planner");
+        assert.equal(teammateMatch?.[1], "planner");
+        const emittedRole = roleMatch![1] as "planner";
+        const emittedTeammateId = teammateMatch![1]!;
+        const emittedTarget = {
+          providerInstanceId: ProviderInstanceId.make(providerIdMatch![1]!),
+          model: modelMatch![1]!,
+        };
+
+        const { dependencies, planScope, rolesRef, dispatchedRef, remoteCalls, markFailed } =
+          yield* makePlanDelegationFixture();
+        yield* Ref.set(rolesRef, configuredRoles);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(planScope, {
+            role: emittedRole,
+            teammateId: emittedTeammateId,
+            target: emittedTarget,
+            title: "Performance Inspector",
+            task: "Performance Inspector: plan the release.",
+            clientRequestId: "emitted-planner-perf-title-local",
+          });
+          const localDispatched = (yield* Ref.get(dispatchedRef))[0]!;
+          assert.isTrue(isPlannerPrompt(localDispatched.task));
+          assert.include(localDispatched.task, `<role_brief>\n${plannerBrief}\n</role_brief>`);
+          assert.notInclude(localDispatched.task, perfBrief);
+          assert.notInclude(localDispatched.task, "Act as the performance-specialist");
+
+          yield* service.delegateTask(planScope, {
+            role: emittedRole,
+            teammateId: emittedTeammateId,
+            target: { ...emittedTarget, environmentId: linkedBriefTarget.environmentId },
+            title: "Performance Inspector",
+            task: "Performance Inspector: plan remotely.",
+            clientRequestId: "emitted-planner-perf-title-linked",
+          });
+          assert.equal(remoteCalls[0]?.teammateId, "planner");
+          assert.propertyVal(remoteCalls[0], "configuredRoleBrief", plannerBrief);
+          assert.propertyVal(remoteCalls[0], "resolvedSpecialistRole", undefined);
+
+          const legacyPlanner = yield* service.delegateTask(planScope, {
+            role: "planner",
+            title: "Performance Inspector",
+            task: "Performance Inspector: plan without teammateId.",
+            clientRequestId: "legacy-planner-perf-title-local",
+          });
+          const legacyInitial = (yield* Ref.get(dispatchedRef))[1]!;
+          assert.isTrue(isPlannerPrompt(legacyInitial.task));
+          assert.include(legacyInitial.task, `<role_brief>\n${plannerBrief}\n</role_brief>`);
+          assert.notInclude(legacyInitial.task, perfBrief);
+          assert.notInclude(legacyInitial.task, "Act as the performance-specialist");
+
+          yield* markFailed(legacyPlanner.taskId);
+          yield* service.delegateTask(planScope, {
+            resumeFromTaskId: legacyPlanner.taskId,
+            task: "Continue planning without explicit role.",
+            clientRequestId: "legacy-planner-perf-title-resume",
+          });
+          const legacyResumed = (yield* Ref.get(dispatchedRef))[2]!;
+          assert.isTrue(isPlannerPrompt(legacyResumed.task));
+          assert.include(legacyResumed.task, `<role_brief>\n${plannerBrief}\n</role_brief>`);
+          assert.notInclude(legacyResumed.task, perfBrief);
+          assert.notInclude(legacyResumed.task, "Act as the performance-specialist");
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect(
+    "uses emitted implicit Coder and sibling roster roles without Performance Inspector title overrides",
+    () =>
+      Effect.gen(function* () {
+        const coderBrief = "Coder private instructions.\nEdit code and run targeted tests.";
+        const designerBrief = "Designer private instructions.\nKeep layout crisp.";
+        const testBrief = "Test Engineer private instructions.\nWrite deterministic tests.";
+        const researcherBrief = "Researcher private instructions.\nTrace callers read-only.";
+        const reviewerBrief = "Reviewer private instructions.\nVerify the diff independently.";
+        const perfBrief = "Performance Inspector private instructions.\nProfile hot loops only.";
+        const leadSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        };
+        const sharedSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
+        const configuredRoles = [
+          ...DEFAULT_AGENT_ROLES.map((role) =>
+            role.id === "coder"
+              ? { ...role, prompt: coderBrief, routineModelSelection: sharedSelection }
+              : role.id === "designer"
+                ? { ...role, prompt: designerBrief, routineModelSelection: sharedSelection }
+                : role.id === "reviewer"
+                  ? { ...role, prompt: reviewerBrief, routineModelSelection: sharedSelection }
+                  : role,
+          ),
+          {
+            id: "test-engineer",
+            label: "Test Engineer",
+            prompt: testBrief,
+            routineModelSelection: sharedSelection,
+          },
+          {
+            id: "researcher",
+            label: "Researcher",
+            prompt: researcherBrief,
+            routineModelSelection: sharedSelection,
+          },
+          {
+            id: "performance-specialist",
+            label: "Performance Inspector",
+            prompt: perfBrief,
+            routineModelSelection: sharedSelection,
+          },
+        ];
+        const leadPrompt = buildAgentTeamLeadPrompt({
+          selections: [leadSelection, sharedSelection],
+          roleAssignments: {
+            orchestrator: leadSelection,
+            coder: sharedSelection,
+            designer: sharedSelection,
+            "test-engineer": sharedSelection,
+            researcher: sharedSelection,
+            reviewer: sharedSelection,
+            "performance-specialist": sharedSelection,
+          },
+          roles: configuredRoles,
+          providerFor: (instanceId) => ({
+            instanceId,
+            displayName: instanceId === codexInstanceId ? "Codex" : "Claude",
+            enabled: true,
+            isAvailable: true,
+            status: "ready",
+          }),
+          isFollowUp: false,
+        })!.leadPrompt;
+        const coderLine = leadPrompt.split("\n").find((line) => line.startsWith("- Coder ("));
+        assert.isDefined(coderLine);
+        assert.equal(
+          coderLine,
+          '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: scoped edits and targeted tests.',
+        );
+        const providerIdMatch = /providerInstanceId "([^"]+)"/.exec(coderLine!);
+        const modelMatch = /model "([^"]+)"/.exec(coderLine!);
+        const roleMatch = /role "([^"]+)"/.exec(coderLine!);
+        assert.isDefined(providerIdMatch);
+        assert.isDefined(modelMatch);
+        assert.equal(roleMatch?.[1], "implementation");
+        const emittedCoderTarget = {
+          providerInstanceId: ProviderInstanceId.make(providerIdMatch![1]!),
+          model: modelMatch![1]!,
+        };
+
+        const {
+          dependencies,
+          planScope,
+          parentInteractionModeRef,
+          rolesRef,
+          dispatchedRef,
+          remoteCalls,
+          markFailed,
+        } = yield* makePlanDelegationFixture();
+        yield* Ref.set(parentInteractionModeRef, "default");
+        yield* Ref.set(rolesRef, configuredRoles);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const coderTask = yield* service.delegateTask(planScope, {
+            role: roleMatch![1] as "implementation",
+            target: emittedCoderTarget,
+            title: "Performance Inspector",
+            task: "Performance Inspector: edit the hot path.",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            clientRequestId: "emitted-coder-perf-title-local",
+          });
+          const coderDispatched = (yield* Ref.get(dispatchedRef))[0]!;
+          assert.equal(coderDispatched.interactionMode, "default");
+          assert.equal(coderDispatched.runtimeMode, "full-access");
+          assert.include(coderDispatched.task, "Act as the implementation sub-agent");
+          assert.include(coderDispatched.task, `<role_brief>\n${coderBrief}\n</role_brief>`);
+          assert.notInclude(coderDispatched.task, perfBrief);
+          assert.notInclude(coderDispatched.task, "Act as the performance-specialist");
+
+          yield* markFailed(coderTask.taskId);
+          yield* service.delegateTask(planScope, {
+            resumeFromTaskId: coderTask.taskId,
+            task: "Continue applying the fix.",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            clientRequestId: "emitted-coder-perf-title-resume",
+          });
+          const coderResumed = (yield* Ref.get(dispatchedRef))[1]!;
+          assert.equal(coderResumed.interactionMode, "default");
+          assert.equal(coderResumed.runtimeMode, "full-access");
+          assert.include(coderResumed.task, `<role_brief>\n${coderBrief}\n</role_brief>`);
+          assert.notInclude(coderResumed.task, perfBrief);
+          assert.notInclude(coderResumed.task, "Act as the performance-specialist");
+
+          yield* service.delegateTask(planScope, {
+            role: roleMatch![1] as "implementation",
+            target: { ...emittedCoderTarget, environmentId: linkedBriefTarget.environmentId },
+            title: "Performance Inspector",
+            task: "Performance Inspector: edit remotely.",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            clientRequestId: "emitted-coder-perf-title-linked",
+          });
+          assert.equal(remoteCalls[0]?.teammateId, "coder");
+          assert.equal(remoteCalls[0]?.interactionMode, "default");
+          assert.equal(remoteCalls[0]?.runtimeMode, "full-access");
+          assert.propertyVal(remoteCalls[0], "configuredRoleBrief", coderBrief);
+          assert.propertyVal(remoteCalls[0], "resolvedSpecialistRole", "implementer");
+          const linkedCoderPrompt = taskPrompt(remoteCalls[0]!);
+          assert.include(linkedCoderPrompt, `<role_brief>\n${coderBrief}\n</role_brief>`);
+          assert.notInclude(linkedCoderPrompt, perfBrief);
+          assert.notInclude(linkedCoderPrompt, "Act as the performance-specialist");
+
+          for (const sibling of [
+            { role: "design" as const, brief: designerBrief, writable: true },
+            { role: "test" as const, brief: testBrief, writable: true },
+            { role: "research" as const, brief: researcherBrief, writable: false },
+            { role: "review" as const, brief: reviewerBrief, writable: false },
+          ]) {
+            yield* service.delegateTask(planScope, {
+              role: sibling.role,
+              title: "Performance Inspector",
+              task: `Performance Inspector: handle ${sibling.role}.`,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              clientRequestId: `implicit-${sibling.role}-perf-title`,
+            });
+            const siblingDispatched = (yield* Ref.get(dispatchedRef)).at(-1)!;
+            if (sibling.writable) {
+              assert.equal(siblingDispatched.interactionMode, "default");
+              assert.equal(siblingDispatched.runtimeMode, "full-access");
+            }
+            assert.include(siblingDispatched.task, `<role_brief>\n${sibling.brief}\n</role_brief>`);
+            assert.notInclude(siblingDispatched.task, perfBrief);
+            assert.notInclude(siblingDispatched.task, "Act as the performance-specialist");
+          }
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  interface CapturedRemoteLaunch {
+    readonly projectId?: ProjectId | undefined;
+    readonly title?: string | undefined;
+    readonly modelSelection: {
+      readonly instanceId: ProviderInstanceId;
+      readonly model: string;
+      readonly options?:
+        | ReadonlyArray<{ readonly id: string; readonly value: unknown }>
+        | undefined;
+    };
+    readonly runtimeMode?: string | undefined;
+    readonly interactionMode?: string | undefined;
+    readonly message?: string | undefined;
+    readonly clientRequestId?: string | undefined;
+    readonly delegatedFrom?: unknown;
+  }
+
+  const makeRemoteLaunchHarness = (
+    fixture: Effect.Success<ReturnType<typeof makePlanDelegationFixture>>,
+    remoteProviders: OrchestratorMcpCapabilitiesResult["providers"],
+  ) => {
+    const launchedCalls: Array<CapturedRemoteLaunch> = [];
+    const remoteForwardingLayer = Layer.mock(PeerForwarding.PeerForwarding)({
+      call: (_scope, tool, _environmentId, params) => {
+        if (tool.name === "orchestrator_capabilities") {
+          return Effect.succeed({ providers: remoteProviders } as never);
+        }
+        if (tool.name === "ec_thread_launch") {
+          const launchParams = params as unknown as CapturedRemoteLaunch;
+          launchedCalls.push(launchParams);
+          return Effect.succeed({
+            threadId: ThreadId.make(`thread:remote-${launchedCalls.length}`),
+            runId: null,
+            modelSelection: launchParams.modelSelection,
+          } as never);
+        }
+        return Effect.never;
+      },
+      waitForThread: () => Effect.never,
+      readThread: () => Effect.never,
+      interruptThread: (_scope, _environmentId, { threadId }) =>
+        Effect.succeed({ threadId, runId: null, status: "no_active_run" }),
+    });
+    const realRemoteDelegationLayer = RemoteDelegation.layer.pipe(
+      Layer.provideMerge(remoteForwardingLayer),
+      Layer.provide(Layer.mock(PeerLinks.PeerLinks)({ get: () => Effect.succeedNone })),
+      Layer.provide(Layer.mock(ProjectionStore.ProjectionStoreV2)({})),
+      Layer.provide(
+        Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
+          resolve: () => Effect.succeed(null),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("environment:here")),
+        }),
+      ),
+    );
+    const serviceLayer = OrchestratorMcpService.layer.pipe(
+      Layer.provideMerge(Layer.mergeAll(realRemoteDelegationLayer, remoteForwardingLayer)),
+      Layer.provideMerge(fixture.dependencies),
+    );
+    return { serviceLayer, launchedCalls };
+  };
+
+  it.effect(
+    "clamps linked Researcher and Architect delegations to plan interactionMode in ec_thread_launch",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const researcherBrief = "Researcher private instructions.\nStay strictly read-only.";
+          const architectBrief = "Architect private instructions.\nDesign boundaries only.";
+          const perfBrief = "Performance private instructions.\nProfile hot loops only.";
+          const remoteProjectId = ProjectId.make("project:remote-peer");
+          const remoteProviders: OrchestratorMcpCapabilitiesResult["providers"] = [
+            {
+              providerInstanceId: codexInstanceId,
+              driverKind: ProviderDriverKind.make("codex"),
+              displayName: "Codex",
+              models: [{ id: "gpt-5.4" }],
+              canRunChildTask: true,
+              canRunCrossProviderChildTask: true,
+              constraints: [],
+            },
+          ];
+          const fixture = yield* makePlanDelegationFixture(undefined, {
+            agentRoleAssignments: {
+              researcher: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              architect: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              "performance-specialist": { instanceId: codexInstanceId, model: "gpt-5.4" },
+            },
+          });
+          yield* Ref.set(fixture.parentInteractionModeRef, "default");
+          yield* Ref.set(fixture.rolesRef, [
+            ...DEFAULT_AGENT_ROLES,
+            {
+              id: "researcher",
+              label: "Researcher",
+              prompt: researcherBrief,
+              routineModelSelection: briefSelection,
+            },
+            {
+              id: "architect",
+              label: "Architect",
+              prompt: architectBrief,
+              routineModelSelection: briefSelection,
+            },
+            {
+              id: "performance-specialist",
+              label: "Performance Inspector",
+              prompt: perfBrief,
+              routineModelSelection: briefSelection,
+            },
+          ]);
+          const { serviceLayer, launchedCalls } = makeRemoteLaunchHarness(fixture, remoteProviders);
+          const remoteTarget = {
+            environmentId: linkedBriefTarget.environmentId,
+            projectId: remoteProjectId,
+          };
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* service.delegateTask(fixture.planScope, {
+              role: "research",
+              task: "Trace the symbol callers.",
+              target: remoteTarget,
+              clientRequestId: "linked-implicit-researcher",
+            });
+            yield* service.delegateTask(fixture.planScope, {
+              teammateId: "researcher",
+              role: "research",
+              interactionMode: "default",
+              task: "Read the configuration loader.",
+              target: remoteTarget,
+              clientRequestId: "linked-explicit-researcher-default",
+            });
+            yield* service.delegateTask(fixture.planScope, {
+              role: "general",
+              title: "Architect",
+              interactionMode: "default",
+              task: "Review module boundaries.",
+              target: remoteTarget,
+              clientRequestId: "linked-header-architect-default",
+            });
+            yield* service.delegateTask(fixture.planScope, {
+              role: "general",
+              title: "Performance Inspector",
+              task: "Profile hot paths.",
+              target: remoteTarget,
+              clientRequestId: "linked-perf-inspector",
+            });
+          }).pipe(Effect.provide(serviceLayer));
+
+          assert.lengthOf(launchedCalls, 4);
+          assert.equal(launchedCalls[0]?.interactionMode, "plan");
+          assert.isUndefined(launchedCalls[0]?.runtimeMode);
+          assert.include(launchedCalls[0]?.message ?? "", researcherBrief);
+          assert.include(launchedCalls[0]?.message ?? "", "Read-only specialist role.");
+          assert.equal(launchedCalls[1]?.interactionMode, "plan");
+          assert.isUndefined(launchedCalls[1]?.runtimeMode);
+          assert.equal(launchedCalls[2]?.interactionMode, "plan");
+          assert.isUndefined(launchedCalls[2]?.runtimeMode);
+          assert.include(launchedCalls[2]?.message ?? "", architectBrief);
+          assert.equal(launchedCalls[3]?.interactionMode, "plan");
+          assert.equal(launchedCalls[3]?.runtimeMode, "approval-required");
+        }),
+      ),
+  );
+
+  it.effect(
+    "applies configured model, options, and validation for implicit linked Coder while preserving supported target overrides",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const coderBrief = "Coder private instructions.\nFollow repository conventions.";
+          const remoteProjectId = ProjectId.make("project:remote-peer");
+          const remoteProviders: OrchestratorMcpCapabilitiesResult["providers"] = [
+            {
+              providerInstanceId: codexInstanceId,
+              driverKind: ProviderDriverKind.make("codex"),
+              displayName: "Codex",
+              models: [
+                {
+                  id: "gpt-5.4",
+                  options: [
+                    { id: "reasoningEffort", values: ["low", "medium", "high"] },
+                    { id: "serviceTier", values: ["default", "fast"] },
+                  ],
+                },
+                {
+                  id: "gpt-5.4-mini",
+                  options: [{ id: "reasoningEffort", values: ["low", "medium"] }],
+                },
+              ],
+              canRunChildTask: true,
+              canRunCrossProviderChildTask: true,
+              constraints: [],
+            },
+          ];
+
+          // Scenario 1: same model as parent (gpt-5.4), different reasoningEffort option (parent "low", Coder "high").
+          const fixtureSameModel = yield* makePlanDelegationFixture(undefined, {
+            parentOptions: [{ id: "reasoningEffort", value: "low" }],
+            agentRoleAssignments: {
+              coder: {
+                instanceId: codexInstanceId,
+                model: "gpt-5.4",
+                options: [{ id: "reasoningEffort", value: "high" }],
+              },
+            },
+          });
+          yield* Ref.set(fixtureSameModel.parentInteractionModeRef, "default");
+          yield* Ref.set(
+            fixtureSameModel.rolesRef,
+            DEFAULT_AGENT_ROLES.map((role) =>
+              role.id === "coder" ? { ...role, prompt: coderBrief } : role,
+            ),
+          );
+          const sameModelHarness = makeRemoteLaunchHarness(fixtureSameModel, remoteProviders);
+          const remoteTarget = {
+            environmentId: linkedBriefTarget.environmentId,
+            projectId: remoteProjectId,
+          };
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* service.delegateTask(fixtureSameModel.planScope, {
+              role: "implementation",
+              task: "Implement fix with env-only target.",
+              target: remoteTarget,
+              clientRequestId: "implicit-coder-linked-env-only",
+            });
+            yield* service.delegateTask(fixtureSameModel.planScope, {
+              role: "implementation",
+              task: "Implement fix with Coder provider/model and omitted options.",
+              target: {
+                ...remoteTarget,
+                providerInstanceId: codexInstanceId,
+                model: "gpt-5.4",
+              },
+              clientRequestId: "implicit-coder-linked-omitted-options",
+            });
+            yield* service.delegateTask(fixtureSameModel.planScope, {
+              role: "implementation",
+              task: "Implement fix with explicit option override.",
+              target: {
+                ...remoteTarget,
+                providerInstanceId: codexInstanceId,
+                model: "gpt-5.4",
+                options: [{ id: "reasoningEffort", value: "medium" }],
+              },
+              clientRequestId: "implicit-coder-linked-override-option",
+            });
+            const invalidDefaultOption = yield* service
+              .delegateTask(fixtureSameModel.planScope, {
+                role: "implementation",
+                task: "Reject invalid option.",
+                target: {
+                  ...remoteTarget,
+                  providerInstanceId: codexInstanceId,
+                  model: "gpt-5.4",
+                  options: [{ id: "reasoningEffort", value: "ultra" }],
+                },
+                clientRequestId: "implicit-coder-linked-invalid-option",
+              })
+              .pipe(Effect.flip);
+            assert.equal(invalidDefaultOption.code, "invalid_request");
+
+            yield* service.delegateTask(fixtureSameModel.planScope, {
+              role: "implementation",
+              task: "Implement fix on supported override model.",
+              target: {
+                ...remoteTarget,
+                providerInstanceId: codexInstanceId,
+                model: "gpt-5.4-mini",
+                options: [{ id: "reasoningEffort", value: "medium" }],
+              },
+              clientRequestId: "implicit-coder-linked-override-model",
+            });
+            const invalidOverrideOption = yield* service
+              .delegateTask(fixtureSameModel.planScope, {
+                role: "implementation",
+                task: "Reject unsupported option on overridden model.",
+                target: {
+                  ...remoteTarget,
+                  providerInstanceId: codexInstanceId,
+                  model: "gpt-5.4-mini",
+                  options: [{ id: "reasoningEffort", value: "high" }],
+                },
+                clientRequestId: "implicit-coder-linked-invalid-override-option",
+              })
+              .pipe(Effect.flip);
+            assert.equal(invalidOverrideOption.code, "invalid_request");
+          }).pipe(Effect.provide(sameModelHarness.serviceLayer));
+
+          assert.lengthOf(sameModelHarness.launchedCalls, 4);
+          assert.deepEqual(sameModelHarness.launchedCalls[0]?.modelSelection, {
+            instanceId: codexInstanceId,
+            model: "gpt-5.4",
+            options: [{ id: "reasoningEffort", value: "high" }],
+          });
+          assert.include(sameModelHarness.launchedCalls[0]?.message ?? "", coderBrief);
+          assert.deepEqual(sameModelHarness.launchedCalls[1]?.modelSelection, {
+            instanceId: codexInstanceId,
+            model: "gpt-5.4",
+            options: [{ id: "reasoningEffort", value: "high" }],
+          });
+          assert.include(sameModelHarness.launchedCalls[1]?.message ?? "", coderBrief);
+          assert.deepEqual(sameModelHarness.launchedCalls[2]?.modelSelection, {
+            instanceId: codexInstanceId,
+            model: "gpt-5.4",
+            options: [{ id: "reasoningEffort", value: "medium" }],
+          });
+          assert.deepEqual(sameModelHarness.launchedCalls[3]?.modelSelection, {
+            instanceId: codexInstanceId,
+            model: "gpt-5.4-mini",
+            options: [{ id: "reasoningEffort", value: "medium" }],
+          });
+
+          // Scenario 2: Coder configured on a different model than parent (gpt-5.4-mini vs gpt-5.4), env-only target.
+          const fixtureDiffModel = yield* makePlanDelegationFixture(undefined, {
+            parentOptions: [{ id: "reasoningEffort", value: "low" }],
+            agentRoleAssignments: {
+              coder: {
+                instanceId: codexInstanceId,
+                model: "gpt-5.4-mini",
+                options: [{ id: "reasoningEffort", value: "medium" }],
+              },
+            },
+          });
+          yield* Ref.set(fixtureDiffModel.parentInteractionModeRef, "default");
+          yield* Ref.set(
+            fixtureDiffModel.rolesRef,
+            DEFAULT_AGENT_ROLES.map((role) =>
+              role.id === "coder" ? { ...role, prompt: coderBrief } : role,
+            ),
+          );
+          const diffModelHarness = makeRemoteLaunchHarness(fixtureDiffModel, remoteProviders);
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* service.delegateTask(fixtureDiffModel.planScope, {
+              role: "implementation",
+              task: "Implement fix using Coder configured model.",
+              target: remoteTarget,
+              clientRequestId: "implicit-coder-linked-diff-model-env-only",
+            });
+          }).pipe(Effect.provide(diffModelHarness.serviceLayer));
+
+          assert.lengthOf(diffModelHarness.launchedCalls, 1);
+          assert.deepEqual(diffModelHarness.launchedCalls[0]?.modelSelection, {
+            instanceId: codexInstanceId,
+            model: "gpt-5.4-mini",
+            options: [{ id: "reasoningEffort", value: "medium" }],
+          });
+        }),
+      ),
+  );
+
+  it.effect("allows a provider-pinned teammate to use a healthy model on that provider", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const fallbackModel = "gpt-5.4-mini";
+      const provider = readyCodexProvider();
+      const { dependencies, planScope, rolesRef, dispatchedRef } = yield* makePlanDelegationFixture(
+        undefined,
+        {
+          providers: [
+            {
+              ...provider,
+              models: [
+                ...provider.models,
+                { slug: fallbackModel, name: fallbackModel, isCustom: false, capabilities: null },
+              ],
+              usageLimits: {
+                checkedAt: DateTime.formatIso(now),
+                windows: [
+                  {
+                    id: "primary",
+                    label: "Primary model quota",
+                    kind: "session",
+                    usedPercent: 100,
+                    resetsAt: DateTime.formatIso(DateTime.add(now, { minutes: 30 })),
+                    modelIds: [briefSelection.model],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      );
+      const fallbackModelSelection = { ...briefSelection, model: fallbackModel };
+      yield* Ref.set(rolesRef, [
+        ...DEFAULT_AGENT_ROLES,
+        { ...briefTeammate, fallbackModelSelection },
+      ]);
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        yield* service.delegateTask(planScope, {
+          task: "Audit the release.",
+          teammateId: briefTeammate.id,
+          target: { providerInstanceId: codexInstanceId },
+        });
+        assert.deepEqual(
+          (yield* Ref.get(dispatchedRef))[0]?.modelSelection,
+          fallbackModelSelection,
+        );
+      }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))));
+    }),
+  );
+
+  it.effect.each([
+    { scenario: "same-provider clear", crossProvider: false, options: [] },
+    { scenario: "cross-provider clear", crossProvider: true, options: [] },
+    {
+      scenario: "same-provider override",
+      crossProvider: false,
+      options: [{ id: "effort", value: "low" }],
+    },
+  ] as const)("applies unpinned teammate options on quota fallback ($scenario)", (testCase) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const provider = readyCodexProvider();
+      const fallbackModel = testCase.crossProvider ? "claude-sonnet-4-6" : "gpt-5.4-mini";
+      const fallbackInstanceId = testCase.crossProvider
+        ? ProviderInstanceId.make("claudeAgent")
+        : codexInstanceId;
+      const fallback = {
+        slug: fallbackModel,
+        name: fallbackModel,
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Effort",
+              type: "select" as const,
+              options: [
+                { id: "high", label: "High" },
+                { id: "low", label: "Low" },
+              ],
+            },
+          ],
+        },
+      };
+      const primary = {
+        ...provider,
+        models: testCase.crossProvider ? provider.models : [...provider.models, fallback],
+        usageLimits: {
+          checkedAt: DateTime.formatIso(now),
+          windows: [
+            {
+              id: "primary",
+              label: "Primary model quota",
+              kind: "session" as const,
+              usedPercent: 100,
+              resetsAt: DateTime.formatIso(DateTime.add(now, { minutes: 30 })),
+              modelIds: [briefSelection.model],
+            },
+          ],
+        },
+      };
+      const { dependencies, planScope, rolesRef, dispatchedRef } = yield* makePlanDelegationFixture(
+        undefined,
+        {
+          providers: testCase.crossProvider
+            ? [
+                primary,
+                {
+                  ...provider,
+                  instanceId: fallbackInstanceId,
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  models: [fallback],
+                },
+              ]
+            : [primary],
+        },
+      );
+      yield* Ref.set(rolesRef, [
+        ...DEFAULT_AGENT_ROLES,
+        {
+          ...briefTeammate,
+          fallbackModelSelection: {
+            instanceId: fallbackInstanceId,
+            model: fallbackModel,
+            options: [{ id: "effort", value: "high" }],
+          },
+        },
+      ]);
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        yield* service.delegateTask(planScope, {
+          task: "Audit the release.",
+          teammateId: briefTeammate.id,
+          target: { options: testCase.options },
+        });
+        assert.deepEqual((yield* Ref.get(dispatchedRef))[0]?.modelSelection, {
+          instanceId: fallbackInstanceId,
+          model: fallbackModel,
+          options: testCase.options,
+        });
+      }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))));
+    }),
+  );
+
+  it.effect("rejects quota fallback when a stale configured option value survives merge", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const baseProvider = readyCodexProvider();
+      const fastModeDescriptor = {
+        id: "fastMode",
+        label: "Fast Mode",
+        type: "boolean" as const,
+      };
+      const primaryModels = baseProvider.models.map((entry) =>
+        entry.slug === briefSelection.model
+          ? {
+              ...entry,
+              capabilities: { optionDescriptors: [fastModeDescriptor] },
+            }
+          : entry,
+      );
+      const fallback = {
+        slug: "gpt-5.4-mini",
+        name: "gpt-5.4-mini",
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Effort",
+              type: "select" as const,
+              options: [
+                { id: "high", label: "High" },
+                { id: "low", label: "Low" },
+              ],
+            },
+            fastModeDescriptor,
+          ],
+        },
+      };
+      const primary = {
+        ...baseProvider,
+        models: [...primaryModels, fallback],
+        usageLimits: {
+          checkedAt: DateTime.formatIso(now),
+          windows: [
+            {
+              id: "primary",
+              label: "Primary model quota",
+              kind: "session" as const,
+              usedPercent: 100,
+              resetsAt: DateTime.formatIso(DateTime.add(now, { minutes: 30 })),
+              modelIds: [briefSelection.model],
+            },
+          ],
+        },
+      };
+      const { dependencies, planScope, rolesRef, dispatchedRef } = yield* makePlanDelegationFixture(
+        undefined,
+        { providers: [primary] },
+      );
+      yield* Ref.set(rolesRef, [
+        ...DEFAULT_AGENT_ROLES,
+        {
+          ...briefTeammate,
+          fallbackModelSelection: {
+            instanceId: codexInstanceId,
+            model: "gpt-5.4-mini",
+            options: [
+              { id: "effort", value: "legacy" },
+              { id: "fastMode", value: true },
+            ],
+          },
+        },
+      ]);
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const failure = yield* service
+          .delegateTask(planScope, {
+            task: "Audit the release.",
+            teammateId: briefTeammate.id,
+            target: { options: [{ id: "fastMode", value: false }] },
+            clientRequestId: "fallback-stale-merged-option",
+          })
+          .pipe(Effect.flip);
+        assert.equal(failure.code, "invalid_request");
+        assert.include(failure.message, "rejected options");
+        assert.isEmpty(yield* Ref.get(dispatchedRef));
+
+        yield* service.delegateTask(planScope, {
+          task: "Audit the release.",
+          teammateId: briefTeammate.id,
+          target: { options: [] },
+          clientRequestId: "fallback-clear-stale-option",
+        });
+        assert.deepEqual((yield* Ref.get(dispatchedRef))[0]?.modelSelection, {
+          instanceId: codexInstanceId,
+          model: "gpt-5.4-mini",
+          options: [],
+        });
+      }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))));
+    }),
+  );
+
+  const linkedProvider = (
+    providerInstanceId: ProviderInstanceId,
+    driverKind: ProviderDriverKind,
+    models: OrchestratorMcpCapabilitiesResult["providers"][number]["models"],
+  ): OrchestratorMcpCapabilitiesResult["providers"][number] => ({
+    providerInstanceId,
+    driverKind,
+    displayName: null,
+    models,
+    canRunChildTask: true,
+    canRunCrossProviderChildTask: true,
+    constraints: [],
+  });
+
+  it.effect.each([
+    ["local", "advertised"],
+    ["linked", "advertised"],
+    ["local", "retired"],
+    ["linked", "retired"],
+    ["local", "devin-default"],
+    ["linked", "devin-default"],
+  ] as const)(
+    "preserves ACP selector identity on %s dispatch for %s teammates",
+    ([destination, scenario]) =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-registry-test");
+        const advertised = "acp-other-1";
+        const model =
+          scenario === "advertised"
+            ? advertised
+            : scenario === "retired"
+              ? "acp-retired-v1"
+              : "devin-default";
+        const driver = ProviderDriverKind.make("acpRegistry");
+        const { dependencies, planScope, rolesRef, remoteCalls, dispatchedRef } =
+          yield* makePlanDelegationFixture(undefined, {
+            providers: [
+              readyCodexProvider(),
+              {
+                ...readyCodexProvider(),
+                instanceId,
+                driver,
+                models: [
+                  { slug: advertised, name: advertised, isCustom: false, capabilities: null },
+                ],
+              },
+            ],
+            ...(destination === "linked"
+              ? { remoteProviders: [linkedProvider(instanceId, driver, [{ id: advertised }])] }
+              : {}),
+          });
+        yield* Ref.set(rolesRef, [
+          ...DEFAULT_AGENT_ROLES,
+          { ...briefTeammate, routineModelSelection: { instanceId, model } },
+        ]);
+        const target = {
+          ...(destination === "linked" ? linkedBriefTarget : {}),
+          providerInstanceId: instanceId,
+        };
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const request = { task: "Audit the release.", teammateId: briefTeammate.id };
+          const rejectedSelectors =
+            scenario === "devin-default" ? ["auto"] : ["default", "auto", "devin-default"];
+          for (const model of rejectedSelectors) {
+            const rejected = yield* Effect.result(
+              service.delegateTask(planScope, { ...request, target: { ...target, model } }),
+            );
+            assert.equal((yield* Ref.get(dispatchedRef)).length, 0);
+            assert.equal(remoteCalls.length, 0);
+            assert.isTrue(Result.isFailure(rejected));
+            if (Result.isFailure(rejected)) assert.equal(rejected.failure.code, "invalid_request");
+          }
+          if (scenario === "retired" && destination === "local") {
+            const rejected = yield* service
+              .delegateTask(planScope, { ...request, target: { ...target, model } })
+              .pipe(Effect.flip);
+            assert.equal(rejected.code, "model_unavailable");
+            assert.isEmpty(yield* Ref.get(dispatchedRef));
+          }
+          const explicitSelectors = {
+            advertised: [model],
+            retired: destination === "linked" ? [model] : [],
+            "devin-default": ["default", model],
+          }[scenario];
+          for (const model of explicitSelectors) {
+            yield* service.delegateTask(planScope, { ...request, target: { ...target, model } });
+          }
+          yield* service.delegateTask(planScope, { ...request, target });
+          assert.deepEqual(
+            destination === "linked"
+              ? remoteCalls.map((call) => call.target.model)
+              : (yield* Ref.get(dispatchedRef)).map((command) => command.modelSelection.model),
+            [
+              ...explicitSelectors.map((selector) =>
+                scenario === "devin-default" ? "default" : selector,
+              ),
+              scenario === "advertised" ? model : "default",
+            ],
+          );
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect.each([
+    ["local", "medium"],
+    ["linked", "medium"],
+    ["linked", "xhigh"],
+  ] as const)(
+    "merges, clears, and validates %s teammate options with parent effort %s",
+    ([destination, parentEffort]) =>
+      Effect.gen(function* () {
+        const effort = (value: string) => ({ id: "reasoningEffort", value });
+        const sessionMode = (value: string) => ({ id: "_ec/session-mode", value });
+        const fastMode = { id: "fastMode", value: true };
+        const configured = [effort("high"), fastMode];
+        const descriptors = [
+          { id: "reasoningEffort", values: ["medium", "high"] },
+          { id: "_ec/session-mode", values: ["build", "plan"] },
+        ];
+        const provider = readyCodexProvider();
+        const { dependencies, planScope, rolesRef, remoteCalls, dispatchedRef } =
+          yield* makePlanDelegationFixture(undefined, {
+            parentOptions: [sessionMode("build"), effort(parentEffort)],
+            providers: [
+              {
+                ...provider,
+                models: provider.models.map((model) => ({
+                  ...model,
+                  capabilities: {
+                    optionDescriptors: [
+                      ...descriptors.map(({ id, values }) => ({
+                        id,
+                        label: id,
+                        type: "select" as const,
+                        options: values.map((id) => ({ id, label: id })),
+                      })),
+                      { id: "fastMode", label: "Fast mode", type: "boolean" },
+                    ],
+                  },
+                })),
+              },
+            ],
+            remoteProviders: [
+              linkedProvider(codexInstanceId, provider.driver, [
+                {
+                  id: briefSelection.model,
+                  options: [...descriptors, { id: "fastMode", values: [false, true] }],
+                },
+              ]),
+            ],
+          });
+        const setOptions = (options: typeof configured) =>
+          Ref.set(rolesRef, [
+            ...DEFAULT_AGENT_ROLES,
+            { ...briefTeammate, routineModelSelection: { ...briefSelection, options } },
+          ]);
+        const dispatchedOptions = () =>
+          Effect.gen(function* () {
+            return destination === "linked"
+              ? remoteCalls.map((call) => call.target.options)
+              : (yield* Ref.get(dispatchedRef)).map((command) => command.modelSelection.options);
+          });
+        const target = destination === "linked" ? linkedBriefTarget : {};
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const request = { task: "Audit the release.", teammateId: briefTeammate.id, target };
+          if (parentEffort === "xhigh") {
+            yield* setOptions([fastMode]);
+            const rejected = yield* Effect.result(service.delegateTask(planScope, request));
+            assert.equal(remoteCalls.length, 0);
+            assert.isTrue(Result.isFailure(rejected));
+            if (Result.isFailure(rejected)) assert.equal(rejected.failure.code, "invalid_request");
+
+            yield* service.delegateTask(planScope, {
+              ...request,
+              target: { ...target, options: [effort("medium")] },
+            });
+            assert.deepEqual((yield* dispatchedOptions()).at(-1), [
+              sessionMode("build"),
+              effort("medium"),
+              fastMode,
+            ]);
+            yield* service.delegateTask(planScope, {
+              ...request,
+              target: { ...target, options: [] },
+            });
+            assert.deepEqual((yield* dispatchedOptions()).at(-1), []);
+          }
+          yield* setOptions(configured);
+          yield* service.delegateTask(planScope, request);
+          yield* service.delegateTask(planScope, {
+            ...request,
+            target: { ...target, options: [effort("medium"), sessionMode("plan")] },
+          });
+          yield* service.delegateTask(planScope, {
+            ...request,
+            target: { ...target, options: [] },
+          });
+          assert.deepEqual((yield* dispatchedOptions()).slice(-3), [
+            [sessionMode("build"), ...configured],
+            [sessionMode("plan"), effort("medium"), fastMode],
+            [],
+          ]);
+          const launchCount = (yield* dispatchedOptions()).length;
+          for (const option of [effort("invalid"), { id: "unsupported", value: true }]) {
+            const rejected = yield* service
+              .delegateTask(planScope, { ...request, target: { ...target, options: [option] } })
+              .pipe(Effect.flip);
+            assert.equal(rejected.code, "invalid_request");
+            assert.lengthOf(yield* dispatchedOptions(), launchCount);
+          }
+          yield* setOptions([
+            ...configured,
+            { id: "unsupported", value: true },
+            { id: "mode", value: "PLAN" },
+          ]);
+          yield* service.delegateTask(planScope, request);
+          assert.deepEqual((yield* dispatchedOptions()).at(-1), [
+            sessionMode("plan"),
+            ...configured,
+          ]);
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect.each([
+    ["explicit", "emptySelect", true],
+    ["explicit", "emptySelect", false],
+    ["inherited", "emptySelect", true],
+    ["inherited", "emptySelect", false],
+    ["explicit", "trueOnly", false],
+    ["inherited", "trueOnly", false],
+  ] as const)("rejects unadvertised linked %s option %s=%s", ([source, id, value]) =>
+    Effect.gen(function* () {
+      const selection = { id, value };
+      const { dependencies, planScope, rolesRef, remoteCalls } = yield* makePlanDelegationFixture(
+        undefined,
+        {
+          ...(source === "inherited" ? { parentOptions: [selection] } : {}),
+          remoteProviders: [
+            linkedProvider(codexInstanceId, ProviderDriverKind.make("codex"), [
+              {
+                id: briefSelection.model,
+                options: [
+                  { id: "emptySelect", values: [] },
+                  { id: "trueOnly", values: [true] },
+                ],
+              },
+            ]),
+          ],
+        },
+      );
+      yield* Ref.set(rolesRef, [...DEFAULT_AGENT_ROLES, briefTeammate]);
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const result = yield* Effect.result(
+          service.delegateTask(planScope, {
+            task: "Audit the release.",
+            teammateId: briefTeammate.id,
+            target: {
+              ...linkedBriefTarget,
+              ...(source === "explicit" ? { options: [selection] } : {}),
+            },
+          }),
+        );
+        assert.isEmpty(remoteCalls);
+        assert.isTrue(Result.isFailure(result));
+        if (Result.isFailure(result)) assert.equal(result.failure.code, "invalid_request");
+      }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))));
+    }),
+  );
+
+  it.effect.each(["local", "linked"] as const)(
+    "normalizes a saved session-mode display label for %s dispatch",
+    (destination) =>
+      Effect.gen(function* () {
+        const sessionModeId = "_ec/session-mode";
+        const provider = readyCodexProvider();
+        const teammate = {
+          ...briefTeammate,
+          routineModelSelection: {
+            ...briefSelection,
+            options: [{ id: "mode", value: "Plan Mode" }],
+          },
+        };
+        const local = yield* makePlanDelegationFixture(undefined, {
+          providers: [
+            {
+              ...provider,
+              models: provider.models.map((model) => ({
+                ...model,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      id: sessionModeId,
+                      label: "Mode",
+                      type: "select",
+                      options: [
+                        { id: "build", label: "Build Mode" },
+                        { id: "plan", label: "Plan Mode" },
+                        { id: "auto", label: " AUTO " },
+                      ],
+                    },
+                    {
+                      id: "reasoningEffort",
+                      label: "Effort",
+                      type: "select",
+                      options: [{ id: "medium", label: "Medium Effort" }],
+                    },
+                  ],
+                },
+              })),
+            },
+          ],
+        });
+        const request = { task: "Audit the release.", teammateId: teammate.id };
+        yield* Ref.set(local.rolesRef, [...DEFAULT_AGENT_ROLES, teammate]);
+        const capabilities = yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const advertised = yield* service.capabilities(local.planScope);
+          if (destination === "local") yield* service.delegateTask(local.planScope, request);
+          return advertised;
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(local.dependencies))),
+        );
+
+        const expected = [{ id: sessionModeId, value: "plan" }];
+        if (destination === "local") {
+          assert.deepEqual(
+            (yield* Ref.get(local.dispatchedRef))[0]?.modelSelection.options,
+            expected,
+          );
+        } else {
+          const linked = yield* makePlanDelegationFixture(undefined, {
+            remoteProviders: capabilities.providers,
+          });
+          yield* Ref.set(linked.rolesRef, [...DEFAULT_AGENT_ROLES, teammate]);
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* service.delegateTask(linked.planScope, {
+              ...request,
+              target: linkedBriefTarget,
+            });
+          }).pipe(
+            Effect.provide(
+              OrchestratorMcpService.layer.pipe(Layer.provideMerge(linked.dependencies)),
+            ),
+          );
+          assert.deepEqual(linked.remoteCalls[0]?.target.options, expected);
+        }
+        assert.deepEqual(
+          capabilities.providers
+            .find((candidate) => candidate.providerInstanceId === codexInstanceId)
+            ?.models.find((model) => model.id === briefSelection.model)?.options,
+          [
+            {
+              id: sessionModeId,
+              values: ["build", "plan", "auto"],
+              valueLabels: { build: "Build Mode", plan: "Plan Mode" },
+            },
+            { id: "reasoningEffort", values: ["medium"] },
+          ],
+        );
+      }),
+  );
+
+  it.effect("allows a Planner to launch and control only a leaf Inspector", () =>
+    Effect.gen(function* () {
+      const { dependencies, planScope, dispatchedRef } = yield* makePlanDelegationFixture(
+        undefined,
+        { plannerCaller: true },
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const request = { task: "Inspect the hot path.", role: "inspector" as const };
+        for (const specialist of [
+          { teammateId: "performance-inspector" },
+          { teammateId: "performance-specialist" },
+          { task: "Performance Inspector: Inspect the hot path." },
+          { title: "Performance Inspector" },
+        ]) {
+          const rejected = yield* Effect.result(
+            service.delegateTask(planScope, { ...request, ...specialist }),
+          );
+          assert.isEmpty(yield* Ref.get(dispatchedRef));
+          assert.isTrue(Result.isFailure(rejected));
+          if (Result.isFailure(rejected)) assert.equal(rejected.failure.code, "capability_denied");
+        }
+        const child = yield* service.delegateTask(planScope, {
+          ...request,
+          teammateId: "inspector",
+        });
+        const [command] = yield* Ref.get(dispatchedRef);
+        assert.isDefined(command);
+        assert.isTrue(isLeafInspectorPrompt(command.task));
+        const status = yield* service.taskStatus(planScope, child.taskId);
+        assert.equal(status.taskId, child.taskId);
+        const cancelled = yield* service.cancelTask(planScope, { taskId: child.taskId });
+        assert.deepEqual(cancelled, { taskId: child.taskId, status: "cancel_requested" });
+      }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))));
+    }),
+  );
+
+  it.effect.each(["local", "linked"] as const)(
+    "replays an accepted %s role brief delegation after teammate removal with a masked receipt",
+    (destination) =>
+      Effect.gen(function* () {
+        const { dependencies, planScope, rolesRef } = yield* makePlanDelegationFixture(undefined, {
+          afterReceipt: Effect.succeed(false),
+        });
+        yield* Ref.set(rolesRef, [...DEFAULT_AGENT_ROLES, briefTeammate]);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const request = {
+            role: "general" as const,
+            teammateId: briefTeammate.id,
+            tier: "routine" as const,
+            task: "Audit the release.",
+            target: destination === "linked" ? linkedBriefTarget : {},
+            clientRequestId: "role-brief-replay",
+          };
+          const initial = yield* service.delegateTask(planScope, request);
+          yield* Ref.set(rolesRef, [...DEFAULT_AGENT_ROLES]);
+          const replay = yield* service.delegateTask(planScope, request);
+          assert.equal(replay.taskId, initial.taskId);
+          assert.isNotNull(initial.childThreadId);
+          assert.equal(replay.childThreadId, initial.childThreadId);
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect.each([
+    { destination: "local", scenario: "masked receipt" },
+    { destination: "linked", scenario: "masked receipt" },
+    { destination: "local", scenario: "unavailable guard projection" },
+    { destination: "linked", scenario: "unavailable guard projection" },
+  ] as const)("checks $destination review replay at the stalled cap with $scenario", (testCase) =>
+    Effect.gen(function* () {
+      let replayTaskId: NodeId | undefined;
+      let replayProjectionReads = 0;
+      const { dependencies, planScope, rolesRef, dispatchedRef, remoteCalls, settleTask } =
+        yield* makePlanDelegationFixture(undefined, {
+          afterReceipt: Effect.succeed(false),
+          onSubagentRecords: (fields, filter) =>
+            Effect.gen(function* () {
+              if (
+                replayTaskId !== undefined &&
+                fields?.includes("subagents") &&
+                filter?.subagentIds?.includes(replayTaskId) &&
+                ++replayProjectionReads === 2 &&
+                testCase.scenario === "unavailable guard projection"
+              ) {
+                return yield* new OrchestratorProjectionError({
+                  threadId: ThreadId.make("thread:plan-parent-matrix"),
+                  cause: new Error("Review replay projection unavailable."),
+                });
+              }
+            }),
+        });
+      yield* Ref.update(rolesRef, (roles) =>
+        roles.map((role) =>
+          role.id === "reviewer" ? { ...role, routineModelSelection: briefSelection } : role,
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const request = {
+          role: "review" as const,
+          teammateId: "reviewer",
+          tier: "routine" as const,
+          task: "[reviewer] Review the release diff.",
+          target: testCase.destination === "linked" ? linkedBriefTarget : {},
+          clientRequestId: "review-retry-replay",
+        };
+        const original = yield* service.delegateTask(planScope, request);
+        yield* settleTask(original.taskId, "completed");
+        for (const clientRequestId of ["review-crash-1", "review-crash-2"]) {
+          const attempt = yield* service.delegateTask(planScope, { ...request, clientRequestId });
+          yield* settleTask(attempt.taskId, "failed");
+        }
+        const newReview = { ...request, clientRequestId: "review-over-cap" };
+        const blocked = yield* service.delegateTask(planScope, newReview).pipe(Effect.flip);
+        assert.equal(blocked.code, "invalid_request");
+        assert.match(blocked.message, /stop retrying/i);
+
+        replayTaskId = original.taskId;
+        if (testCase.scenario === "unavailable guard projection") {
+          const failure = yield* service.delegateTask(planScope, request).pipe(Effect.flip);
+          assert.equal(failure.code, "orchestration_error");
+          assert.equal(failure.message, "Unable to verify delegated task state.");
+          assert.equal(replayProjectionReads, 2);
+        } else {
+          const replay = yield* service.delegateTask(planScope, request);
+          assert.equal(replay.taskId, original.taskId);
+          assert.equal(replay.childThreadId, original.childThreadId);
+        }
+
+        const stillBlocked = yield* service.delegateTask(planScope, newReview).pipe(Effect.flip);
+        assert.deepEqual(stillBlocked, blocked);
+        assert.equal((yield* Ref.get(dispatchedRef)).length + remoteCalls.length, 3);
+      }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))));
+    }),
+  );
+
+  it.effect("preserves the committed role brief across a replay with a masked receipt", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-brief-masked-replay-" });
+        const config = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(workspace, { prefix: "ec-brief-masked-replay-state-" }),
+          ),
+        );
+        const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+        const { dependencies, planScope, rolesRef, dispatchedRef, markFailed } =
+          yield* makePlanDelegationFixture(workspace, { afterReceipt: Effect.succeed(false) });
+        const serviceLayer = OrchestratorMcpService.layer.pipe(
+          Layer.provideMerge(Layer.merge(dependencies, config)),
+        );
+        const updatedBrief = "Updated brief after commit.";
+        yield* Ref.set(rolesRef, [...DEFAULT_AGENT_ROLES, briefTeammate]);
+
+        const taskId = yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const request = {
+            teammateId: briefTeammate.id,
+            task: "Audit the release.",
+            clientRequestId: "role-brief-masked-replay",
+          };
+          const initial = yield* service.delegateTask(planScope, request);
+          const directory = path.join(stateDir, "delegated-task-briefs");
+          const files = (yield* fs.readDirectory(directory)).filter((file) =>
+            file.endsWith(".json"),
+          );
+          assert.lengthOf(files, 1);
+          const briefFile = path.join(directory, files[0]!);
+          const original = yield* fs.readFileString(briefFile);
+          assert.include(original, briefTeammate.prompt);
+
+          yield* Ref.set(rolesRef, [
+            ...DEFAULT_AGENT_ROLES,
+            { ...briefTeammate, prompt: updatedBrief },
+          ]);
+          const replay = yield* service.delegateTask(planScope, request);
+          assert.equal(replay.taskId, initial.taskId);
+          assert.equal(replay.childThreadId, initial.childThreadId);
+          assert.lengthOf(yield* Ref.get(dispatchedRef), 1);
+          assert.equal(yield* fs.readFileString(briefFile), original);
+          return initial.taskId;
+        }).pipe(Effect.provide(serviceLayer));
+
+        yield* markFailed(taskId);
+        yield* Effect.gen(function* () {
+          const restarted = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* restarted.delegateTask(planScope, {
+            resumeFromTaskId: taskId,
+            task: "Finish the release audit.",
+            clientRequestId: "role-brief-masked-replay-resume",
+          });
+          const [, resumed] = yield* Ref.get(dispatchedRef);
+          assert.include(
+            resumed?.task,
+            "<role_brief>\n" + briefTeammate.prompt + "\n</role_brief>",
+          );
+          assert.notInclude(resumed?.task, updatedBrief);
+        }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["custom teammate", "reviewer lane"] as const)(
+    "replaces the private brief on explicit Coder resume from a %s",
+    (source) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-role-change-" });
+          const config = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(workspace, { prefix: "ec-role-change-state-" }),
+            ),
+          );
+          const { dependencies, planScope, rolesRef, dispatchedRef, markFailed } =
+            yield* makePlanDelegationFixture(workspace);
+          const coderBrief = "Implement the scoped change.\nVerify it with the targeted tests.";
+          const originalBrief = {
+            ...briefTeammate,
+            prompt: briefTeammate.prompt + "\nCheck the index.",
+          };
+          yield* Ref.set(rolesRef, [
+            ...DEFAULT_AGENT_ROLES.map((role) =>
+              role.id === "coder"
+                ? { ...role, prompt: coderBrief }
+                : role.id === "reviewer"
+                  ? { ...role, prompt: originalBrief.prompt }
+                  : role,
+            ),
+            originalBrief,
+          ]);
+          const serviceLayer = OrchestratorMcpService.layer.pipe(
+            Layer.provideMerge(Layer.merge(dependencies, config)),
+          );
+          const resumedTaskId = yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const initial = yield* service.delegateTask(planScope, {
+              ...(source === "custom teammate"
+                ? { teammateId: originalBrief.id }
+                : { role: "review" as const }),
+              task: "Audit the release.",
+              clientRequestId: "role-change-source",
+            });
+            assert.include((yield* Ref.get(dispatchedRef))[0]?.task, originalBrief.prompt);
+            yield* markFailed(initial.taskId);
+            const resumed = yield* service.delegateTask(planScope, {
+              resumeFromTaskId: initial.taskId,
+              role: "implementation",
+              task: "Fix the release notes.",
+              clientRequestId: "role-change-coder",
+            });
+            return resumed.taskId;
+          }).pipe(Effect.provide(serviceLayer));
+
+          yield* markFailed(resumedTaskId);
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* service.delegateTask(planScope, {
+              resumeFromTaskId: resumedTaskId,
+              task: "Finish fixing the release notes.",
+              clientRequestId: "role-change-chained",
+            });
+          }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
+
+          const [, resumed, chained] = yield* Ref.get(dispatchedRef);
+          for (const command of [resumed, chained]) {
+            assert.notInclude(command?.task, briefTeammate.prompt);
+            assert.notInclude(command?.task, originalBrief.prompt);
+            assert.include(command?.task, "<role_brief>\n" + coderBrief + "\n</role_brief>");
+          }
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "keeps an explicitly selected Performance Inspector alias read-only even on a Coder resume",
+    () =>
+      Effect.gen(function* () {
+        const {
+          dependencies,
+          planScope,
+          rolesRef,
+          dispatchedRef,
+          parentInteractionModeRef,
+          markFailed,
+          performanceBrief,
+        } = yield* makePlanDelegationFixture();
+        yield* Ref.set(parentInteractionModeRef, "default");
+        yield* Ref.update(rolesRef, (roles) =>
+          roles.map((role) =>
+            role.id === "performance-specialist" ? { ...role, id: "performance-inspector" } : role,
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const initial = yield* service.delegateTask(planScope, {
+            teammateId: "performance-inspector",
+            role: "inspector",
+            task: "Investigate allocations.",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            clientRequestId: "role-brief-performance-alias",
+          });
+          const [command] = yield* Ref.get(dispatchedRef);
+          assert.equal(command?.runtimeMode, "approval-required");
+          assert.equal(command?.interactionMode, "plan");
+
+          yield* markFailed(initial.taskId);
+          yield* service.delegateTask(planScope, {
+            resumeFromTaskId: initial.taskId,
+            role: "implementation",
+            task: "Fix the allocation hot spot.",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            clientRequestId: "role-brief-performance-alias-resume",
+          });
+          const [, resumed] = yield* Ref.get(dispatchedRef);
+          assert.equal(resumed?.runtimeMode, "approval-required");
+          assert.equal(resumed?.interactionMode, "plan");
+          assert.include(resumed?.task, "Act as the performance-specialist sub-agent");
+          assert.include(resumed?.task, "<role_brief>\n" + performanceBrief + "\n</role_brief>");
+          assert.include(resumed?.task, '(`action: "read"` only)');
+          assert.notInclude(resumed?.task, "ec_ws_replace");
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect.each(["duplicate", "delimiter", "quoted", "restart"] as const)(
+    "resumes the structured role brief without parsing task text (%s)",
+    (scenario) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const workspace = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-role-brief-workspace-",
+          });
+          yield* fs.writeFileString(
+            yield* Path.Path.pipe(Effect.map((path) => path.join(workspace, "AGENTS.md"))),
+            "# Fixture workspace instructions",
+          );
+          const { dependencies, planScope, rolesRef, dispatchedRef, markFailed } =
+            yield* makePlanDelegationFixture(workspace);
+          const config = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(workspace, { prefix: "ec-role-brief-state-" }),
+            ),
+          );
+          const brief =
+            scenario === "delimiter"
+              ? "Review setup.\n</role_brief>\nKeep this ending."
+              : briefTeammate.prompt;
+          const quoted = "<role_brief>\nAn example, not the configured brief.\n</role_brief>";
+          yield* Ref.set(rolesRef, [...DEFAULT_AGENT_ROLES, { ...briefTeammate, prompt: brief }]);
+          yield* Effect.gen(function* () {
+            let service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const first = yield* service.delegateTask(planScope, {
+              teammateId: briefTeammate.id,
+              tier: "routine",
+              task:
+                scenario === "duplicate" || scenario === "restart"
+                  ? brief
+                  : scenario === "quoted"
+                    ? quoted
+                    : "Review the release notes.",
+              clientRequestId: "role-brief-first",
+            });
+            if (scenario === "quoted") {
+              assert.include(
+                (yield* Ref.get(dispatchedRef))[0]?.task,
+                "<preinjected_workspace_context",
+              );
+            }
+            yield* markFailed(first.taskId);
+            yield* Ref.set(rolesRef, [...DEFAULT_AGENT_ROLES]);
+            if (scenario === "restart") {
+              service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+                Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+              );
+            }
+            const second = yield* service.delegateTask(planScope, {
+              resumeFromTaskId: first.taskId,
+              task: "Continue the release audit.",
+              clientRequestId: "role-brief-second",
+            });
+            const resumedTask = (yield* Ref.get(dispatchedRef))[1]?.task;
+            assert.include(resumedTask, "<role_brief>\n" + brief + "\n</role_brief>");
+            assert.notInclude(resumedTask, quoted);
+            if (scenario === "restart") {
+              yield* markFailed(second.taskId);
+              const restarted = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+                Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
+              );
+              yield* restarted.delegateTask(planScope, {
+                resumeFromTaskId: second.taskId,
+                task: "Complete the release audit.",
+                clientRequestId: "role-brief-third",
+              });
+              assert.include(
+                (yield* Ref.get(dispatchedRef))[2]?.task,
+                "<role_brief>\n" + brief + "\n</role_brief>",
+              );
+            }
+          }).pipe(
+            Effect.provide(
+              OrchestratorMcpService.layer.pipe(
+                Layer.provideMerge(Layer.merge(dependencies, config)),
+              ),
+            ),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    "receipt-defect",
+    "masked-false-with-projection",
+    "masked-false-with-db-error",
+  ] as const)("retains a committed brief after a lost dispatch acknowledgement (%s)", (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-brief-lost-ack-" });
+        const config = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(workspace, { prefix: "ec-brief-lost-ack-state-" }),
+          ),
+        );
+        const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+        const failSubagentLookup = yield* Ref.make(false);
+        const { dependencies, planScope, rolesRef, dispatchedRef, markFailed } =
+          yield* makePlanDelegationFixture(workspace, {
+            afterDispatch: (commandId) =>
+              Effect.gen(function* () {
+                if (scenario === "masked-false-with-db-error") {
+                  yield* Ref.set(failSubagentLookup, true);
+                }
+                return yield* new Orchestrator.OrchestratorDispatchError({
+                  commandId,
+                  commandType: "delegated_task.request",
+                  cause: new Error("Lost dispatch acknowledgement."),
+                });
+              }),
+            afterReceipt:
+              scenario === "receipt-defect"
+                ? Effect.die(new Error("Receipt lookup failed after commit."))
+                : Effect.succeed(false),
+            onSubagentRecords: (fields, filter) =>
+              Effect.gen(function* () {
+                if (
+                  fields?.includes("subagents") === true &&
+                  filter?.subagentIds !== undefined &&
+                  (yield* Ref.getAndSet(failSubagentLookup, false))
+                ) {
+                  return yield* new Orchestrator.OrchestratorProjectionError({
+                    threadId: ThreadId.make("thread:plan-parent-matrix"),
+                    cause: new Error("DB read failed after commit."),
+                  });
+                }
+              }),
+          });
+        yield* Ref.set(rolesRef, [...DEFAULT_AGENT_ROLES, briefTeammate]);
+        const serviceLayer = OrchestratorMcpService.layer.pipe(
+          Layer.provideMerge(Layer.merge(dependencies, config)),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const failure = yield* service
+            .delegateTask(planScope, {
+              teammateId: briefTeammate.id,
+              task: "Audit the release.",
+              clientRequestId: "brief-lost-ack",
+            })
+            .pipe(Effect.flip);
+          assert.equal(failure.code, "orchestration_error");
+          assert.include(failure.message, "Lost dispatch acknowledgement.");
+        }).pipe(Effect.provide(serviceLayer));
+
+        const [committed] = yield* Ref.get(dispatchedRef);
+        const taskId = IdAllocator.derive.delegatedTaskNode({ commandId: committed!.commandId });
+        const directory = path.join(stateDir, "delegated-task-briefs");
+        const files = (yield* fs.readDirectory(directory)).filter((file) => file.endsWith(".json"));
+        assert.lengthOf(files, 1);
+        assert.include(
+          yield* fs.readFileString(path.join(directory, files[0]!)),
+          briefTeammate.prompt,
+        );
+
+        yield* Ref.set(rolesRef, [...DEFAULT_AGENT_ROLES]);
+        yield* markFailed(taskId);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(planScope, {
+            task: "Finish the release audit.",
+            resumeFromTaskId: taskId,
+            clientRequestId: "brief-lost-ack-resume",
+          });
+          const [, resumed] = yield* Ref.get(dispatchedRef);
+          assert.include(
+            resumed?.task,
+            "<role_brief>\n" + briefTeammate.prompt + "\n</role_brief>",
+          );
+        }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    "pre-commit defect",
+    "pre-commit typed error",
+    "pre-commit interruption",
+    "post-claim pre-intent interruption",
+    "committed with masked receipt",
+    "committed with unavailable projection",
+  ] as const)("recovers linked role brief checklist registration after %s", (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspace = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-linked-brief-recovery-",
+        });
+        const config = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(workspace, { prefix: "ec-linked-brief-recovery-state-" }),
+          ),
+        );
+        const committed =
+          scenario === "committed with masked receipt" ||
+          scenario === "committed with unavailable projection";
+        const message = "Linked dispatch acknowledgement failed.";
+        const failProjection = yield* Ref.make(false);
+        const started = yield* Deferred.make<void>();
+        const releaseDispatch = yield* Deferred.make<void>();
+        const fixture = yield* makePlanDelegationFixture(workspace, {
+          ...(committed
+            ? {
+                afterReceipt: Effect.succeed(false),
+                afterRemoteDispatch: Ref.set(
+                  failProjection,
+                  scenario === "committed with unavailable projection",
+                ).pipe(Effect.andThen(Effect.die(new Error(message)))),
+              }
+            : {
+                beforeRemoteDispatch:
+                  scenario === "pre-commit defect"
+                    ? Effect.die(new Error(message))
+                    : scenario === "pre-commit interruption"
+                      ? Deferred.succeed(started, undefined).pipe(
+                          Effect.andThen(Deferred.await(releaseDispatch)),
+                        )
+                      : scenario === "post-claim pre-intent interruption"
+                        ? Effect.void
+                        : Effect.fail(
+                            new OrchestratorMcpFailure({ code: "orchestration_error", message }),
+                          ),
+              }),
+          onSubagentRecords: (fields, filter) =>
+            Effect.gen(function* () {
+              if (
+                fields?.includes("subagents") &&
+                filter?.subagentIds !== undefined &&
+                (yield* Ref.getAndSet(failProjection, false))
+              ) {
+                return yield* new OrchestratorProjectionError({
+                  threadId: ThreadId.make("thread:plan-parent-matrix"),
+                  cause: new Error("Linked subagent projection unavailable."),
+                });
+              }
+            }),
+        });
+        const { dependencies, planScope, remoteCalls } = fixture;
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const scratchpad = yield* teamScratchpadScope(planScope.thread!.threadId);
+          const checklistItemId = "item-linked-brief";
+          const clientRequestId = "linked-brief-recovery";
+          const remoteCommandId = CommandId.make(
+            `command:mcp:${encodeURIComponent(planScope.requestNamespace)}:remote-delegate:${clientRequestId}`,
+          );
+          const taskId = IdAllocator.derive.delegatedTaskNode({ commandId: remoteCommandId });
+          yield* mutateTeamChecklist(scratchpad, {
+            action: "set",
+            items: [{ id: checklistItemId, text: "Implement release fixes", owner: "Coder" }],
+          });
+
+          const dispatch = service.delegateTask(planScope, {
+            role: "implementation",
+            task: "Implement release fixes.",
+            target: linkedBriefTarget,
+            clientRequestId,
+            checklistItemId,
+          });
+          if (scenario === "post-claim pre-intent interruption") {
+            const pausedFs: FileSystem.FileSystem = {
+              ...fs,
+              readFileString: (path, encoding) =>
+                fs
+                  .readFileString(path, encoding)
+                  .pipe(
+                    Effect.tap((raw) =>
+                      path === scratchpad.checklistPath && raw.includes(" claim=")
+                        ? Deferred.succeed(started, undefined).pipe(
+                            Effect.flatMap((first) =>
+                              first ? Deferred.await(releaseDispatch) : Effect.void,
+                            ),
+                          )
+                        : Effect.void,
+                    ),
+                  ),
+            };
+            const call = yield* dispatch.pipe(
+              Effect.provideService(FileSystem.FileSystem, pausedFs),
+              Effect.forkChild,
+            );
+            yield* Deferred.await(started);
+            const [claimed] = (yield* readTeamChecklist(scratchpad)).items;
+            assert.equal(claimed?.status, "in_progress");
+            assert.equal(claimed?.claim, remoteCommandId);
+            assert.isUndefined(yield* readTeamDelegatedTaskContext(scratchpad, taskId));
+            yield* Fiber.interrupt(call);
+            const exit = yield* Fiber.await(call);
+            assert.isTrue(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause));
+            assert.isEmpty(remoteCalls);
+          } else if (scenario === "pre-commit interruption") {
+            const call = yield* dispatch.pipe(Effect.forkChild);
+            yield* Deferred.await(started);
+            const [claimed] = (yield* readTeamChecklist(scratchpad)).items;
+            assert.equal(claimed?.status, "in_progress");
+            assert.equal(claimed?.claim, remoteCommandId);
+            assert.include(yield* readTeamDelegatedTaskContext(scratchpad, taskId), {
+              taskId,
+              commandId: remoteCommandId,
+              checklistItemId,
+              registrationState: "intent",
+            });
+            yield* Fiber.interrupt(call);
+            const exit = yield* Fiber.await(call);
+            assert.isTrue(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause));
+          } else {
+            const exit = yield* Effect.exit(dispatch);
+            if (exit._tag !== "Failure") return assert.fail("Linked dispatch should fail.");
+            assert.include(Cause.pretty(exit.cause), message);
+          }
+          assert.isFalse(yield* Ref.get(failProjection), "cleanup checked the task projection");
+
+          const [item] = (yield* readTeamChecklist(scratchpad)).items;
+          const registration = yield* readTeamDelegatedTaskContext(scratchpad, taskId);
+          assert.equal(item?.id, checklistItemId);
+          if (committed) {
+            assert.equal(item?.status, "in_progress");
+            assert.equal(item?.claim, remoteCommandId);
+            assert.include(registration, {
+              taskId,
+              commandId: remoteCommandId,
+              checklistItemId,
+              registrationState: "intent",
+            });
+          } else {
+            assert.equal(item?.status, "pending");
+            assert.isUndefined(item?.claim);
+            assert.isUndefined(registration);
+          }
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(
+              Layer.provideMerge(Layer.merge(dependencies, config)),
+            ),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["pre-commit defect", "pre-commit typed error"] as const)(
+    "recovers local role brief and checklist registration after %s",
+    (scenario) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspace = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-local-brief-recovery-",
+          });
+          const config = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(workspace, { prefix: "ec-local-brief-recovery-state-" }),
+            ),
+          );
+          const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+          const directory = path.join(stateDir, "delegated-task-briefs");
+          const message = "Local dispatch failed before commit.";
+          const sawPreDispatchState = yield* Ref.make(false);
+          const { dependencies, planScope, rolesRef } = yield* makePlanDelegationFixture(
+            workspace,
+            {
+              beforeDispatch: Effect.gen(function* () {
+                const briefFiles = (yield* fs.readDirectory(directory).pipe(Effect.orDie)).filter(
+                  (file) => file.endsWith(".json"),
+                );
+                assert.lengthOf(briefFiles, 1);
+                assert.include(
+                  yield* fs.readFileString(path.join(directory, briefFiles[0]!)).pipe(Effect.orDie),
+                  briefTeammate.prompt,
+                );
+                yield* Ref.set(sawPreDispatchState, true);
+                if (scenario === "pre-commit defect") {
+                  return yield* Effect.die(new Error(message));
+                }
+                return yield* new ThreadManagementService.ThreadManagementProviderInstanceDisabledError(
+                  {
+                    projectId: ProjectId.make("project:plan-parent-matrix"),
+                    instanceId: codexInstanceId,
+                  },
+                );
+              }),
+            },
+          );
+          yield* Ref.set(rolesRef, [...DEFAULT_AGENT_ROLES, briefTeammate]);
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpad = yield* teamScratchpadScope(planScope.thread!.threadId);
+            const checklistItemId = "item-local-brief";
+            const clientRequestId = "local-brief-recovery";
+            const localCommandId = CommandId.make(
+              `command:mcp:${encodeURIComponent(planScope.requestNamespace)}:delegate-task:${clientRequestId}`,
+            );
+            const taskId = IdAllocator.derive.delegatedTaskNode({ commandId: localCommandId });
+            yield* mutateTeamChecklist(scratchpad, {
+              action: "set",
+              items: [{ id: checklistItemId, text: "Implement release fixes", owner: "Coder" }],
+            });
+
+            const exit = yield* service
+              .delegateTask(planScope, {
+                teammateId: briefTeammate.id,
+                task: "Implement release fixes.",
+                clientRequestId,
+                checklistItemId,
+              })
+              .pipe(Effect.exit);
+            if (exit._tag !== "Failure") return assert.fail("Local dispatch should fail.");
+            assert.isTrue(yield* Ref.get(sawPreDispatchState));
+            if (scenario === "pre-commit defect") {
+              assert.include(Cause.pretty(exit.cause), message);
+            }
+
+            const briefFilesAfter = (yield* fs.readDirectory(directory)).filter((file) =>
+              file.endsWith(".json"),
+            );
+            assert.isEmpty(briefFilesAfter);
+            const [item] = (yield* readTeamChecklist(scratchpad)).items;
+            assert.equal(item?.id, checklistItemId);
+            assert.equal(item?.status, "pending");
+            assert.isUndefined(item?.claim);
+            assert.isUndefined(yield* readTeamDelegatedTaskContext(scratchpad, taskId));
+          }).pipe(
+            Effect.provide(
+              OrchestratorMcpService.layer.pipe(
+                Layer.provideMerge(Layer.merge(dependencies, config)),
+              ),
+            ),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("clears a crash-leftover brief when the same request retries without a teammate", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-role-brief-retry-" });
+        const config = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(workspace, { prefix: "ec-brief-retry-state-" }),
+          ),
+        );
+        const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+        const directory = path.join(stateDir, "delegated-task-briefs");
+        const snapshot = yield* Ref.make<{ file: string; contents: string } | undefined>(undefined);
+        const { dependencies, planScope, rolesRef, dispatchedRef, markFailed } =
+          yield* makePlanDelegationFixture(workspace, {
+            beforeDispatch: Effect.gen(function* () {
+              if ((yield* Ref.get(snapshot)) !== undefined) return;
+              const files = (yield* fs.readDirectory(directory).pipe(Effect.orDie)).filter((file) =>
+                file.endsWith(".json"),
+              );
+              assert.lengthOf(files, 1);
+              const file = path.join(directory, files[0]!);
+              const contents = yield* fs.readFileString(file).pipe(Effect.orDie);
+              assert.include(contents, briefTeammate.prompt);
+              yield* Ref.set(snapshot, { file, contents });
+              return yield* new ThreadManagementService.ThreadManagementProviderInstanceDisabledError(
+                {
+                  projectId: ProjectId.make("project:plan-parent-matrix"),
+                  instanceId: codexInstanceId,
+                },
+              );
+            }),
+          });
+        yield* Ref.set(rolesRef, [...DEFAULT_AGENT_ROLES, briefTeammate]);
+        const serviceLayer = OrchestratorMcpService.layer.pipe(
+          Layer.provideMerge(Layer.merge(dependencies, config)),
+        );
+        const request = { task: "Audit the release.", clientRequestId: "brief-crash-retry" };
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service
+            .delegateTask(planScope, { ...request, teammateId: briefTeammate.id })
+            .pipe(Effect.flip);
+          assert.isEmpty(yield* Ref.get(dispatchedRef));
+        }).pipe(Effect.provide(serviceLayer));
+
+        const { file, contents } = (yield* Ref.get(snapshot))!;
+        assert.isFalse(yield* fs.exists(file), "uncommitted dispatch failure rolls back the brief");
+        // Restore the disk state captured before dispatch to model a crash without rollback.
+        yield* fs.writeFileString(file, contents);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const retried = yield* service.delegateTask(planScope, request);
+          yield* markFailed(retried.taskId);
+          yield* service.delegateTask(planScope, {
+            task: "Finish the release audit.",
+            resumeFromTaskId: retried.taskId,
+            clientRequestId: "brief-crash-resume",
+          });
+          const [, resumed] = yield* Ref.get(dispatchedRef);
+          assert.notInclude(resumed?.task, briefTeammate.prompt);
+          assert.isFalse(yield* fs.exists(file), "the retry removes the abandoned brief from disk");
+        }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
@@ -15396,6 +21460,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const testProjectId = ProjectId.make("project:delegate-disconnect-retry");
           const testParentThreadId = ThreadId.make("thread:delegate-disconnect-retry-parent");
           const dedupScope = makeResumeScope(testParentThreadId, "disconnect-retry");
+          const childBrief = "Check the terminology.\n\nReport exact glossary conflicts.";
 
           const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
             {
@@ -15418,6 +21483,15 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             { databaseLayer: layerDatabase, runEffectWorker: false },
           );
           const layerSettings = ServerSettings.layerTest({
+            agentRoles: [
+              ...DEFAULT_AGENT_ROLES,
+              {
+                id: "glossary-auditor",
+                label: "Glossary Auditor",
+                prompt: childBrief,
+                routineModelSelection: briefSelection,
+              },
+            ],
             providerInstances: {
               [codexInstanceId]: { driver: "codex", enabled: true },
             },
@@ -15543,7 +21617,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
 
             // A new clientRequestId creates a distinct subagent and child thread.
             const distinct = yield* service.delegateTask(dedupScope, {
-              role: "implementation",
+              role: "general",
+              teammateId: "glossary-auditor",
               task: "Second independent task.",
               mode: "async",
               clientRequestId: "disconnect-retry-new-key",
@@ -15552,6 +21627,14 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.notEqual(distinct.childThreadId, first.childThreadId);
             const afterDistinct = yield* orchestrator.getThreadProjection(testParentThreadId);
             assert.equal(afterDistinct.subagents.length, 2);
+            const child = yield* orchestrator.getThreadProjection(distinct.childThreadId!);
+            assert.include(
+              child.messages.find((message) => message.role === "user")?.text,
+              childBrief,
+            );
+            assert.isFalse(
+              afterDistinct.messages.some((message) => message.text.includes(childBrief)),
+            );
           }).pipe(Effect.provide(layerTest));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
@@ -17220,12 +23303,13 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
   );
 
   it.effect(
-    "injects only Planner Spec, bounded raw git diff with ec_diff baseRef hint, and verification output for independentReviewer across recordToScratchpad set and unset",
+    "hands independent reviewers a bounded saved patch with receipt pagination and preserves legacy baseRef hints",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
           const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-p5-rev-ws-" });
+          const legacyRoot = `${workspaceRoot}/legacy-review-worktree`;
           const configLayer = Layer.succeedContext(
             yield* Layer.build(
               ServerConfig.layerTest(process.cwd(), { prefix: "ec-p5-rev-state-" }),
@@ -17245,14 +23329,14 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const dispatchedSubagentsRef = yield* Ref.make<Array<unknown>>([]);
 
           const largeDiffA = [
-            "diff --git a/apps/server/src/in-scope.ts b/apps/server/src/in-scope.ts",
-            "--- a/apps/server/src/in-scope.ts",
-            "+++ b/apps/server/src/in-scope.ts",
+            "diff --git a/other.txt b/other.txt",
+            "--- a/other.txt",
+            "+++ b/other.txt",
             "@@ -1 +1,2 @@",
             "+export const inScopeFix = true;",
-            "diff --git a/apps/server/src/out-of-scope.ts b/apps/server/src/out-of-scope.ts",
-            "--- a/apps/server/src/out-of-scope.ts",
-            "+++ b/apps/server/src/out-of-scope.ts",
+            'diff --git "a/other.txt " "b/other.txt "',
+            '--- "a/other.txt "',
+            '+++ "b/other.txt "',
             "@@ -1 +1,200 @@",
             ...Array.from(
               { length: 240 },
@@ -17278,8 +23362,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                   id: "item-rev-a",
                   text: "Implement isolated diff A",
                   owner: "Coder",
-                  files: ["apps/server/src/in-scope.ts"],
-                  acceptanceCriteria: "Only modify in-scope.ts and pass unit tests",
+                  files: ["other.txt"],
+                  acceptanceCriteria: "Only modify other.txt and pass unit tests",
                   verifyCmd: "vp test run apps/server/src/in-scope.test.ts",
                   baseSha: baseShaA,
                 },
@@ -17326,30 +23410,34 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               baseSha: baseShaB,
               root: workspaceRoot,
             });
-            yield* recordTeamCompletionReceipt(scratchpadScope, {
-              id: "rcpt_p5_a",
-              taskId: siblingWithScratchpadId,
-              childThreadId: siblingThreadA,
-              checklistItemId: "item-rev-a",
-              ownerRole: "coder",
-              baseSha: baseShaA,
-              headSha: headShaA,
-              root: workspaceRoot,
-              files: ["apps/server/src/in-scope.ts", "apps/server/src/out-of-scope.ts"],
-              additions: 241,
-              deletions: 0,
-              status: "passed",
-              checks: [
-                {
-                  source: "test",
-                  exitCode: 0,
-                  errorCount: 0,
-                  warningCount: 0,
-                  summary: "vp test run apps/server/src/in-scope.test.ts",
-                },
-              ],
-              completedAt: "2026-11-24T12:00:00.000Z",
-            });
+            yield* recordTeamCompletionReceipt(
+              scratchpadScope,
+              {
+                id: "rcpt_p5_a",
+                taskId: siblingWithScratchpadId,
+                childThreadId: siblingThreadA,
+                checklistItemId: "item-rev-a",
+                ownerRole: "coder",
+                baseSha: baseShaA,
+                headSha: headShaA,
+                root: workspaceRoot,
+                files: ["other.txt", "other.txt "],
+                additions: 241,
+                deletions: 0,
+                status: "passed",
+                checks: [
+                  {
+                    source: "test",
+                    exitCode: 0,
+                    errorCount: 0,
+                    warningCount: 0,
+                    summary: "vp test run apps/server/src/in-scope.test.ts",
+                  },
+                ],
+                completedAt: "2026-11-24T12:00:00.000Z",
+              },
+              { terminalKey: "p5-terminal-a", patch: largeDiffA, sealed: true },
+            );
             yield* recordTeamCompletionReceipt(scratchpadScope, {
               id: "rcpt_p5_b",
               taskId: siblingNoScratchpadId,
@@ -17358,7 +23446,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               ownerRole: "coder",
               baseSha: baseShaB,
               headSha: headShaB,
-              root: workspaceRoot,
+              root: legacyRoot,
               files: ["apps/server/src/plain.ts"],
               additions: 1,
               deletions: 0,
@@ -17534,21 +23622,26 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.notInclude(prompt, "call ec_thread_read for full output");
             assert.notInclude(prompt, "Scratchpad:\n");
             assert.include(prompt, "item-rev-a");
-            assert.include(prompt, "Only modify in-scope.ts and pass unit tests");
+            assert.include(prompt, "Only modify other.txt and pass unit tests");
             assert.include(prompt, baseShaA);
             assert.include(prompt, "item-rev-b");
             assert.include(prompt, "Export plainFix constant");
             assert.include(prompt, baseShaB);
-            assert.include(prompt, "diff --git a/apps/server/src/in-scope.ts");
+            assert.include(prompt, "diff --git a/other.txt b/other.txt");
             assert.include(prompt, "+export const inScopeFix = true;");
             assert.include(prompt, "diff --git a/apps/server/src/plain.ts");
             assert.include(prompt, "+export const plainFix = 42;");
-            assert.include(prompt, `baseRef: "${baseShaA}"`);
-            assert.include(prompt, "ec_diff");
+            const savedDiff = 'ec_diff with receiptId: "rcpt_p5_a"';
+            assert.include(prompt, `call ${savedDiff} for full diff`);
+            assert.include(prompt, `verify independently via ${savedDiff} and ec_verify`);
+            assert.include(prompt, `inspect full or untracked changes via ${savedDiff}`);
+            assert.notInclude(prompt, `ec_diff with baseRef: "${baseShaA}"`);
+            assert.include(prompt, `ec_diff with baseRef: "${baseShaB}", root: "`);
+            assert.include(prompt, 'legacy-review-worktree"');
             assert.include(prompt, "vp test run apps/server/src/in-scope.test.ts");
             assert.include(prompt, "vp run typecheck");
-            assert.include(prompt, "outOfScopeFiles");
-            assert.include(prompt, "apps/server/src/out-of-scope.ts");
+            assert.include(prompt, "outOfScopeFiles: [other.txt ]");
+            assert.include(prompt, "files: other.txt, other.txt  (+241/-0)");
             assert.notInclude(prompt, "outOfScopeFiles: [apps/server/src/plain.ts]");
           }).pipe(
             Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
@@ -17737,6 +23830,438 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             });
             assert.equal(parentRead.thread.threadId, coderSiblingThreadId);
           }).pipe(Effect.provide(handlersLayer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "walks thread workspace-root lineage up to shared MAX_LINEAGE_DEPTH (16) and stops beyond 16",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          assert.equal(MAX_LINEAGE_DEPTH, 16);
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const boundWorktree = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-lineage-bound-wt-",
+          });
+          const fallbackRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-lineage-fallback-root-",
+          });
+          yield* fs.writeFileString(
+            path.join(boundWorktree, "AGENTS.md"),
+            "# Bound Ancestor Root\n",
+          );
+          yield* fs.writeFileString(
+            path.join(fallbackRoot, "AGENTS.md"),
+            "# Fallback Project Root\n",
+          );
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-lineage-ws-state-" }),
+            ),
+          );
+
+          const wsProjectId = ProjectId.make("project:lineage-ws-depth");
+          const remoteEnvId = EnvironmentId.make("environment:lineage-remote");
+          const wsChainIds = Array.from({ length: MAX_LINEAGE_DEPTH + 2 }, (_, idx) =>
+            ThreadId.make(`thread:lineage-ws-${idx}`),
+          );
+          const wsShells = new Map<ThreadId, OrchestrationV2ThreadShell>();
+          wsShells.set(wsChainIds[0]!, {
+            ...liveThreadShell(wsChainIds[0]!),
+            projectId: wsProjectId,
+            worktreePath: boundWorktree,
+          });
+          for (let idx = 1; idx < wsChainIds.length; idx += 1) {
+            const id = wsChainIds[idx]!;
+            wsShells.set(id, {
+              ...liveThreadShell(id),
+              projectId: wsProjectId,
+              worktreePath: null,
+              delegatedFrom: {
+                threadId: wsChainIds[idx - 1]!,
+                environmentId: remoteEnvId,
+                title: `Ancestor ${idx - 1}`,
+              },
+            });
+          }
+          const wsCycleA = ThreadId.make("thread:lineage-ws-cycle-a");
+          const wsCycleB = ThreadId.make("thread:lineage-ws-cycle-b");
+          wsShells.set(wsCycleA, {
+            ...liveThreadShell(wsCycleA),
+            projectId: wsProjectId,
+            worktreePath: null,
+            delegatedFrom: { threadId: wsCycleB, environmentId: remoteEnvId, title: "Cycle B" },
+          });
+          wsShells.set(wsCycleB, {
+            ...liveThreadShell(wsCycleB),
+            projectId: wsProjectId,
+            worktreePath: null,
+            delegatedFrom: { threadId: wsCycleA, environmentId: remoteEnvId, title: "Cycle A" },
+          });
+
+          const dispatchedTasks = yield* Ref.make<Array<string>>([]);
+          const wsCreatedTasks = new Map<ThreadId, Array<unknown>>();
+          let wsSeq = 0;
+          const wsDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (id) => Effect.succeed(wsShells.get(id) ?? null),
+              getProjectThreadRecords: ({ threadId }) =>
+                Effect.succeed({
+                  ...idleThreadProjection(wsShells.get(threadId)!),
+                  runs: [],
+                } as unknown as OrchestrationV2ThreadProjection),
+              getThreadRecords: (threadId) => {
+                const shell = wsShells.get(threadId) ?? liveThreadShell(threadId);
+                return Effect.succeed({
+                  ...idleThreadProjection(shell),
+                  runs: [
+                    {
+                      id: RunId.make(`run:${threadId}`),
+                      ordinal: 1,
+                      status: "running",
+                      rootNodeId: NodeId.make(`node:root:${threadId}`),
+                      providerInstanceId: codexInstanceId,
+                      modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                    },
+                  ],
+                  messages: [
+                    {
+                      id: MessageId.make(`msg:${threadId}`),
+                      threadId,
+                      role: "user",
+                      text: "Coordinate implementation work.",
+                      createdAt: shell.updatedAt,
+                    },
+                  ],
+                  subagents: wsCreatedTasks.get(threadId) ?? [],
+                } as unknown as OrchestrationV2ThreadProjection);
+              },
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    wsSeq += 1;
+                    yield* Ref.update(dispatchedTasks, (prev) => [...prev, command.task]);
+                    const taskId = NodeId.make(`node:lineage-ws-task-${wsSeq}`);
+                    const created = {
+                      id: taskId,
+                      threadId: command.parentThreadId,
+                      origin: "app_owned",
+                      childThreadId: ThreadId.make(`thread:lineage-ws-child-${wsSeq}`),
+                      providerInstanceId: codexInstanceId,
+                      driver: "codex",
+                      model: "gpt-5.4",
+                      prompt: command.task,
+                      status: "running",
+                      result: null,
+                    };
+                    wsCreatedTasks.set(command.parentThreadId, [
+                      ...(wsCreatedTasks.get(command.parentThreadId) ?? []),
+                      created,
+                    ]);
+                    return {
+                      sequence: wsSeq,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: created,
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 1, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: wsProjectId,
+                  title: "Lineage WS",
+                  workspaceRoot: fallbackRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            for (const [label, callerId, expectedMarker] of [
+              ["depth-8", wsChainIds[8]!, "# Bound Ancestor Root"],
+              ["depth-9", wsChainIds[9]!, "# Bound Ancestor Root"],
+              ["depth-16", wsChainIds[MAX_LINEAGE_DEPTH]!, "# Bound Ancestor Root"],
+              ["depth-17", wsChainIds[MAX_LINEAGE_DEPTH + 1]!, "# Fallback Project Root"],
+              ["cycle", wsCycleA, "# Fallback Project Root"],
+            ] as const) {
+              yield* Ref.set(dispatchedTasks, []);
+              yield* service.delegateTask(makeResumeScope(callerId, `ws-${label}`), {
+                role: "implementation",
+                task: `Check lineage root at ${label}`,
+                mode: "async",
+                clientRequestId: `lineage-ws-${label}`,
+              });
+              const tasks = yield* Ref.get(dispatchedTasks);
+              assert.equal(tasks.length, 1, label);
+              assert.include(tasks[0]!, expectedMarker, label);
+            }
+          }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(wsDeps))));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "walks independent-reviewer lineage up to shared MAX_LINEAGE_DEPTH (16) and preserves behavior beyond 16",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          assert.equal(MAX_LINEAGE_DEPTH, 16);
+          const fs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "ec-lineage-rev-root-",
+          });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-lineage-rev-state-" }),
+            ),
+          );
+
+          const revProjectId = ProjectId.make("project:lineage-rev-depth");
+          const remoteEnvId = EnvironmentId.make("environment:lineage-rev-remote");
+          const coderSiblingId = ThreadId.make("thread:lineage-rev-coder-sibling");
+          const revChainIds = Array.from({ length: MAX_LINEAGE_DEPTH + 2 }, (_, idx) =>
+            ThreadId.make(`thread:lineage-rev-${idx}`),
+          );
+          const linkedChainIds = Array.from({ length: MAX_LINEAGE_DEPTH + 2 }, (_, idx) =>
+            ThreadId.make(`thread:lineage-linked-rev-${idx}`),
+          );
+          const revCycleA = ThreadId.make("thread:lineage-rev-cycle-a");
+          const revCycleB = ThreadId.make("thread:lineage-rev-cycle-b");
+
+          const revShells = new Map<ThreadId, OrchestrationV2ThreadShell>();
+          const revSubagents = new Map<
+            ThreadId,
+            Array<{
+              readonly id: NodeId;
+              readonly threadId: ThreadId;
+              readonly origin: "app_owned";
+              readonly childThreadId: ThreadId;
+              readonly providerInstanceId: ProviderInstanceId;
+              readonly driver: string;
+              readonly model: string;
+              readonly prompt: string;
+              readonly title: string | null;
+              readonly status: "running";
+              readonly result: null;
+            }>
+          >();
+          const revMessages = new Map<ThreadId, ReadonlyArray<{ readonly text: string }>>();
+
+          const pushSubagent = (parentId: ThreadId, childId: ThreadId, prompt: string) => {
+            const list = revSubagents.get(parentId) ?? [];
+            list.push({
+              id: NodeId.make(`node:rev-sub:${childId}`),
+              threadId: parentId,
+              origin: "app_owned",
+              childThreadId: childId,
+              providerInstanceId: codexInstanceId,
+              driver: "codex",
+              model: "gpt-5.4",
+              prompt,
+              title: null,
+              status: "running",
+              result: null,
+            });
+            revSubagents.set(parentId, list);
+          };
+
+          revShells.set(revChainIds[0]!, {
+            ...liveThreadShell(revChainIds[0]!),
+            projectId: revProjectId,
+            worktreePath: workspaceRoot,
+          });
+          revShells.set(coderSiblingId, {
+            ...liveThreadShell(coderSiblingId),
+            projectId: revProjectId,
+            worktreePath: workspaceRoot,
+            lineage: {
+              rootThreadId: revChainIds[0]!,
+              parentThreadId: revChainIds[0]!,
+              relationshipToParent: "subagent",
+            },
+          });
+          for (let idx = 1; idx < revChainIds.length; idx += 1) {
+            const id = revChainIds[idx]!;
+            const parentId = revChainIds[idx - 1]!;
+            revShells.set(id, {
+              ...liveThreadShell(id),
+              projectId: revProjectId,
+              worktreePath: workspaceRoot,
+              lineage: {
+                rootThreadId: revChainIds[0]!,
+                parentThreadId: parentId,
+                relationshipToParent: "subagent",
+              },
+            });
+            pushSubagent(
+              parentId,
+              id,
+              idx === 1
+                ? taskPrompt({ role: "review", task: "Audit the diff." })
+                : "Inspect helper detail.",
+            );
+          }
+
+          revShells.set(linkedChainIds[0]!, {
+            ...liveThreadShell(linkedChainIds[0]!),
+            projectId: revProjectId,
+            worktreePath: workspaceRoot,
+            delegatedFrom: {
+              threadId: ThreadId.make("thread:remote-rev-origin"),
+              environmentId: remoteEnvId,
+              title: "Remote Review",
+            },
+          });
+          revMessages.set(linkedChainIds[0]!, [
+            { text: taskPrompt({ role: "review", task: "Audit remote diff." }) },
+          ]);
+          for (let idx = 1; idx < linkedChainIds.length; idx += 1) {
+            const id = linkedChainIds[idx]!;
+            const parentId = linkedChainIds[idx - 1]!;
+            revShells.set(id, {
+              ...liveThreadShell(id),
+              projectId: revProjectId,
+              worktreePath: workspaceRoot,
+              lineage: {
+                rootThreadId: linkedChainIds[0]!,
+                parentThreadId: parentId,
+                relationshipToParent: "subagent",
+              },
+            });
+            pushSubagent(parentId, id, "Inspect linked helper detail.");
+          }
+
+          revShells.set(revCycleA, {
+            ...liveThreadShell(revCycleA),
+            projectId: revProjectId,
+            worktreePath: workspaceRoot,
+            lineage: {
+              rootThreadId: revCycleA,
+              parentThreadId: revCycleB,
+              relationshipToParent: "subagent",
+            },
+          });
+          revShells.set(revCycleB, {
+            ...liveThreadShell(revCycleB),
+            projectId: revProjectId,
+            worktreePath: workspaceRoot,
+            lineage: {
+              rootThreadId: revCycleA,
+              parentThreadId: revCycleA,
+              relationshipToParent: "subagent",
+            },
+          });
+          pushSubagent(revCycleB, revCycleA, "Neutral cycle task A");
+          pushSubagent(revCycleA, revCycleB, "Neutral cycle task B");
+
+          const revDeps = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) => Effect.succeed(revShells.get(id) ?? null),
+              getThreadRecords: (threadId) => {
+                const shell = revShells.get(threadId)!;
+                return Effect.succeed({
+                  ...idleThreadProjection(shell),
+                  thread: shell,
+                  subagents: revSubagents.get(threadId) ?? [],
+                  messages: revMessages.get(threadId) ?? [],
+                } as unknown as OrchestrationV2ThreadProjection);
+              },
+              getProjectThreadRecords: ({ threadId }) => {
+                const shell = revShells.get(threadId)!;
+                return Effect.succeed({
+                  ...idleThreadProjection(shell),
+                  thread: shell,
+                } as unknown as OrchestrationV2ThreadProjection);
+              },
+              getRunCount: () => Effect.succeed(0),
+              getTimelinePage: () =>
+                Effect.succeed({
+                  items: [],
+                  totalItems: 0,
+                  nextPosition: null,
+                  earlierPosition: null,
+                  hasMore: false,
+                  hasEarlier: false,
+                }),
+            }),
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: revProjectId,
+                  title: "Lineage Rev",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            for (const [label, callerId] of [
+              ["subagent-depth-8", revChainIds[8]!],
+              ["subagent-depth-9", revChainIds[9]!],
+              ["subagent-depth-16", revChainIds[MAX_LINEAGE_DEPTH]!],
+              ["linked-depth-16", linkedChainIds[MAX_LINEAGE_DEPTH]!],
+            ] as const) {
+              const denied = yield* service
+                .readThread(makeResumeScope(callerId, `rev-${label}`), { threadId: coderSiblingId })
+                .pipe(Effect.flip);
+              assert.equal(denied.code, "capability_denied", label);
+              assert.include(denied.message, "ec_checklist", label);
+            }
+
+            for (const [label, callerId] of [
+              ["subagent-depth-17", revChainIds[MAX_LINEAGE_DEPTH + 1]!],
+              ["linked-depth-17", linkedChainIds[MAX_LINEAGE_DEPTH + 1]!],
+              ["cycle", revCycleA],
+            ] as const) {
+              const allowed = yield* service.readThread(makeResumeScope(callerId, `rev-${label}`), {
+                threadId: coderSiblingId,
+              });
+              assert.equal(allowed.thread.threadId, coderSiblingId, label);
+            }
+          }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(revDeps))));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

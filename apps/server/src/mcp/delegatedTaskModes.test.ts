@@ -50,11 +50,18 @@ import {
   resolveInteractionMode,
   resolveRuntimeMode,
   resolveSpecialistRoleId,
+  restrictedDelegateTaskDenial,
   reviewerDelegationModes,
   STANDING_CHILD_PREAMBLE,
   stripLeadingHostEnvironment,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
+import {
+  DEFAULT_READ_LINES,
+  MAX_BATCH_READ_LINES,
+  MAX_BATCH_READ_SLICES,
+  MAX_READ_LINES,
+} from "./toolkits/workspace/limits.ts";
 import * as WorkspaceRunState from "./WorkspaceRunState.ts";
 
 it("puts sibling handoffs between workspace context and the task for each role", () => {
@@ -443,6 +450,28 @@ describe("delegatedTaskModes leaf Inspector", () => {
   });
 });
 
+it.each([
+  { teammateId: "performance-inspector" },
+  { teammateId: "performance-specialist" },
+  { task: "Performance Inspector: Inspect the hot path." },
+  { title: "Performance Inspector" },
+])("denies Planner delegation to a Performance Inspector (%j)", (request) => {
+  expect(restrictedDelegateTaskDenial("planner", { ...request, role: "inspector" })?.code).toBe(
+    "capability_denied",
+  );
+});
+
+it("allows Planner delegation to an explicitly selected leaf Inspector even with a Performance Inspector header", () => {
+  expect(
+    restrictedDelegateTaskDenial("planner", {
+      role: "inspector",
+      teammateId: "inspector",
+      task: "Performance Inspector: Inspect the hot path.",
+      title: "Performance Inspector",
+    }),
+  ).toBeUndefined();
+});
+
 it("marks Planner prompts and anchors both restricted role markers to the first line", () => {
   const planner = taskPrompt({ task: "Plan the work", role: "planner" });
   expect(isPlannerPrompt(planner)).toBe(true);
@@ -537,6 +566,20 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     '<preinjected_workspace_context root="/repo">\n### AGENTS.md\n# Rules\n</preinjected_workspace_context>';
   const countOccurrences = (text: string, needle: string) => text.split(needle).length - 1;
 
+  const staleWorkspaceReadLimits = [
+    "<=6 slices/call",
+    "max_lines<=200",
+    "default 120",
+    "120 def",
+    "600-line batch",
+    "600 batch",
+  ];
+  const expectNoStaleWorkspaceReadLimits = (prompt: string) => {
+    for (const stale of staleWorkspaceReadLimits) {
+      expect(prompt).not.toContain(stale);
+    }
+  };
+
   const inspector = taskPrompt(
     { role: "inspector", task: "Find callers." },
     { preinjectedRootContext: sampleContext },
@@ -546,7 +589,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   for (const snippet of [
     "soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines",
     "`eccode.ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend] spans)",
-    "`eccode.ec_ws_read` (<=6 slices/call, max_lines<=200 (default 120, 600-line batch cap), { path, symbol, context_lines? }, force: true bypasses dedup, omit `<line>| `)",
+    `\`eccode.ec_ws_read\` (<=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (default ${DEFAULT_READ_LINES}, ${MAX_BATCH_READ_LINES}-line batch cap), { path, symbol, context_lines? }, force: true bypasses dedup, omit \`<line>| \`)`,
     "`eccode.ec_ws_map`",
     "`eccode.ec_ws_symbols`",
     "`eccode.ec_ws_recent`",
@@ -554,6 +597,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   ]) {
     expect(inspector).toContain(snippet);
   }
+  expectNoStaleWorkspaceReadLimits(inspector);
   expect(inspector).not.toContain("`ec_ws_replace`");
   expect(inspector).not.toContain("`eccode.ec_ws_replace`");
 
@@ -572,10 +616,11 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     "`ec_ws_map`",
     "`ec_ws_symbols`",
     "`ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend])",
-    "`ec_ws_read` (<=6 slices/call, max_lines<=200 (120 def, 600 batch), { path, symbol, context_lines? }, force: true)",
+    `\`ec_ws_read\` (<=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def, ${MAX_BATCH_READ_LINES} batch), { path, symbol, context_lines? }, force: true)`,
   ]) {
     expect(planner).toContain(snippet);
   }
+  expectNoStaleWorkspaceReadLimits(planner);
   expect(planner).toContain("ec_ws_symbols");
   expect(planner).toContain("exploratory dead-ends");
 
@@ -589,7 +634,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
     for (const snippet of [
       "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]",
-      "`ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true",
+      `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force: true`,
       "`ec_ws_replace`: multi-line, omit `<line>| `",
       "`ec_verify`",
       "`ec_diff` (paths, cursor: string)",
@@ -599,6 +644,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     ]) {
       expect(prompt).toContain(snippet);
     }
+    expectNoStaleWorkspaceReadLimits(prompt);
   }
 
   for (const role of ["review", "reviewer"] as const) {
@@ -613,11 +659,12 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
       "`ec_diff` (paths, cursor: string), `ec_verify`, `ec_verify_diff`",
       '`ec_checklist` ("read" only)',
       "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]",
-      "`ec_ws_read`: <=6 slices/call, max_lines<=200 (120 def/600 batch), {path,symbol,context_lines?}, force: true",
+      `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force: true`,
       "zero chat/scratchpad context",
     ]) {
       expect(prompt).toContain(snippet);
     }
+    expectNoStaleWorkspaceReadLimits(prompt);
     expect(prompt).not.toContain("ec_scratchpad");
     expect(prompt).not.toContain("`ec_ws_replace`");
     expect(prompt).not.toContain("`eccode.ec_ws_replace`");
@@ -635,6 +682,92 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
       expect(prompt.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)).toBe(true);
     }
   }
+});
+
+it("aligns DEFAULT_AGENT_ROLES workspace read limits across all roles and preserves custom briefs verbatim", () => {
+  const sampleContext =
+    '<preinjected_workspace_context root="/repo">\n### AGENTS.md\n# Rules\n</preinjected_workspace_context>';
+  const staleWorkspaceReadLimits = [
+    "<=6 slices/call",
+    "max_lines <= 200",
+    "max_lines<=200",
+    "default 120",
+    "120 def",
+    "600-line batch",
+    "600 batch",
+  ];
+  const expectedRoleBriefLimits = `<=${MAX_BATCH_READ_SLICES} slices/call, max_lines <= ${MAX_READ_LINES} / default ${DEFAULT_READ_LINES}, ${MAX_BATCH_READ_LINES}-line batch cap`;
+  const roles = [
+    "inspector",
+    "planner",
+    "implementation",
+    "coder",
+    "design",
+    "designer",
+    "review",
+    "reviewer",
+  ] as const;
+  const rolesWithBriefLimits = new Set<string>([
+    "inspector",
+    "planner",
+    "implementation",
+    "coder",
+    "design",
+    "designer",
+  ]);
+
+  for (const preinjectedRootContext of [undefined, sampleContext]) {
+    for (const role of roles) {
+      const prompt = taskPrompt(
+        {
+          role: role as NonNullable<Parameters<typeof taskPrompt>[0]["role"]>,
+          task: `Execute ${role} check.`,
+        },
+        {
+          roles: DEFAULT_AGENT_ROLES,
+          ...(preinjectedRootContext === undefined ? {} : { preinjectedRootContext }),
+        },
+      );
+      for (const stale of staleWorkspaceReadLimits) {
+        expect(prompt).not.toContain(stale);
+      }
+      if (rolesWithBriefLimits.has(role)) {
+        expect(prompt).toContain(expectedRoleBriefLimits);
+      }
+    }
+  }
+
+  const customRolesBrief =
+    "Custom user brief: keep <=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap unchanged.";
+  const customRoles = DEFAULT_AGENT_ROLES.map((entry) =>
+    entry.id === "designer" || entry.id === "coder"
+      ? { ...entry, prompt: `${entry.label}: ${customRolesBrief}` }
+      : entry,
+  );
+  expect(taskPrompt({ role: "design", task: "Review layout." }, { roles: customRoles })).toContain(
+    `Designer: ${customRolesBrief}`,
+  );
+  expect(
+    taskPrompt(
+      { role: "implementation", task: "Implement view." },
+      { roles: customRoles, preinjectedRootContext: sampleContext },
+    ),
+  ).toContain(`Coder: ${customRolesBrief}`);
+
+  const customConfiguredBrief =
+    "Configured verbatim brief: <=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap.";
+  expect(
+    taskPrompt(
+      { role: "design", task: "Review layout." },
+      { roles: DEFAULT_AGENT_ROLES, configuredRoleBrief: customConfiguredBrief },
+    ),
+  ).toContain(`<role_brief>\n${customConfiguredBrief}\n</role_brief>`);
+  expect(
+    taskPrompt(
+      { role: "inspector", task: "Inspect callers.", configuredRoleBrief: customConfiguredBrief },
+      { roles: DEFAULT_AGENT_ROLES, preinjectedRootContext: sampleContext },
+    ),
+  ).toContain(`<role_brief>\n${customConfiguredBrief}\n</role_brief>`);
 });
 
 it("preserves leading role-header inference safety across updated Planner, Coder, and Reviewer default briefs", () => {
@@ -995,6 +1128,14 @@ describe("specialist agent roles and read-only guardrails", () => {
       "gpt-5.4-mini",
     );
 
+    const coder = configuredRoles.find((role) => role.id === "coder")!;
+    expect(
+      findDelegatedRole(
+        [{ ...coder, id: "implementer", label: "Implementer", prompt: "Different brief" }, coder],
+        "implementation",
+      ),
+    ).toBe(coder);
+
     // Body prose mentioning a specialist role must never hijack an unspecified or general role.
     expect(
       resolveSpecialistRoleId(
@@ -1029,6 +1170,8 @@ describe("specialist agent roles and read-only guardrails", () => {
     expect(prompt).toContain("Search -> `eccode.ec_ws_search`");
     expect(prompt).not.toContain("- `ec_ws_replace`:");
     expect(prompt).not.toContain('action: "append"');
+    expect(prompt).not.toContain("call ec_lesson_add");
+    expect(prompt).not.toContain("call ec_build_hint");
   });
 
   it.each(["review", "research"] as const)(
@@ -1101,6 +1244,74 @@ describe("specialist agent roles and read-only guardrails", () => {
       task: "[security-reviewer] Audit auth token handling.",
     });
     expect(securityReviewerPrompt).toContain("Read-only specialist");
+  });
+
+  it("explicit teammateId suppresses task-header role inference while keeping specialist guardrails", () => {
+    const generalBrief = "General private instructions.\nKeep terminology aligned.";
+    const reviewerDefaultBrief = DEFAULT_AGENT_ROLES.find(
+      (role) => role.id === "reviewer",
+    )!.prompt!;
+    const generalPrompt = taskPrompt(
+      {
+        teammateId: "general",
+        role: "general",
+        task: "Reviewer: check the terminology.",
+      },
+      {
+        roles: [...DEFAULT_AGENT_ROLES, { id: "general", label: "General", prompt: generalBrief }],
+        configuredRoleBrief: generalBrief,
+      },
+    );
+    expect(generalPrompt).toContain(`<role_brief>\n${generalBrief}\n</role_brief>`);
+    expect(generalPrompt).not.toContain("Act as the reviewer");
+    expect(generalPrompt).not.toContain(reviewerDefaultBrief);
+    expect(generalPrompt).not.toContain(
+      "Independent read-only review with zero chat/scratchpad context",
+    );
+
+    const perfPrompt = taskPrompt({
+      teammateId: "performance-inspector",
+      role: "inspector",
+      task: "Implement something.",
+    });
+    expect(perfPrompt).toContain("Act as the performance-specialist sub-agent");
+    expect(perfPrompt).toContain("Read-only specialist role.");
+    expect(perfPrompt).not.toContain("ec_ws_replace");
+  });
+
+  it("keeps the planner prompt wrapper when role is planner even with a Performance Inspector title", () => {
+    const plannerBrief = "Planner private instructions.\nMap atomic slices only.";
+    for (const request of [
+      {
+        role: "planner" as const,
+        title: "Performance Inspector",
+        task: "Performance Inspector: plan the release.",
+      },
+      {
+        teammateId: "planner",
+        role: "planner" as const,
+        title: "Performance Inspector",
+        task: "Performance Inspector: plan the release.",
+      },
+    ]) {
+      const prompt = taskPrompt(request, {
+        roles: [
+          ...DEFAULT_AGENT_ROLES.map((role) =>
+            role.id === "planner" ? { ...role, prompt: plannerBrief } : role,
+          ),
+          {
+            id: "performance-specialist",
+            label: "Performance Inspector",
+            prompt: "Performance private brief.",
+          },
+        ],
+        configuredRoleBrief: plannerBrief,
+      });
+      expect(prompt).toContain("Act as the planner sub-agent");
+      expect(prompt).toContain(`<role_brief>\n${plannerBrief}\n</role_brief>`);
+      expect(prompt).not.toContain("Act as the performance-specialist");
+      expect(prompt).not.toContain("Performance private brief.");
+    }
   });
 });
 

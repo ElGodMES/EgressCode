@@ -51,23 +51,23 @@ function deriveUsageSaverTokenAndDurationBudget(usageSaver: UsageSaverSettings):
   switch (usageSaver.mode) {
     case "efficiency-first":
       return {
-        tokenBudget: { soft: 24_000, hard: 40_000 },
-        durationLimitMs: 120_000,
+        tokenBudget: { soft: 48_000, hard: 80_000 },
+        durationLimitMs: 240_000,
       };
     case "balanced":
       return {
-        tokenBudget: { soft: 64_000, hard: 100_000 },
-        durationLimitMs: 300_000,
+        tokenBudget: { soft: 128_000, hard: 200_000 },
+        durationLimitMs: 600_000,
       };
     case "quality-first":
       return {
-        tokenBudget: { soft: 120_000, hard: 180_000 },
-        durationLimitMs: 600_000,
+        tokenBudget: { soft: 240_000, hard: 360_000 },
+        durationLimitMs: 1_200_000,
       };
     case "maximum-verification":
       return {
-        tokenBudget: { soft: 200_000, hard: 300_000 },
-        durationLimitMs: 900_000,
+        tokenBudget: { soft: 400_000, hard: 600_000 },
+        durationLimitMs: 1_800_000,
       };
     case "custom": {
       const custom = usageSaver.customBudget;

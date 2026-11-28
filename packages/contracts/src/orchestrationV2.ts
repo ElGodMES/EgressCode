@@ -4168,6 +4168,8 @@ export const OrchestrationV2ChecklistCapExtension = Schema.Struct({
 );
 export type OrchestrationV2ChecklistCapExtension = typeof OrchestrationV2ChecklistCapExtension.Type;
 
+export const MAX_VERIFICATION_EVIDENCE_PER_ITEM = 100;
+
 export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
   id: Schema.String,
   text: Schema.String,
@@ -4188,7 +4190,9 @@ export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
   acceptanceCriteria: Schema.optional(ScratchpadAcceptanceCriteriaText),
   baseSha: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
   verificationEvidence: Schema.optional(
-    Schema.Array(VerificationEvidence).check(Schema.isMaxLength(50)),
+    Schema.Array(VerificationEvidence).check(
+      Schema.isMaxLength(MAX_VERIFICATION_EVIDENCE_PER_ITEM),
+    ),
   ),
   capExtensions: Schema.optionalKey(Schema.Array(OrchestrationV2ChecklistCapExtension)),
   verificationRetryCount: Schema.optional(NonNegativeInt),

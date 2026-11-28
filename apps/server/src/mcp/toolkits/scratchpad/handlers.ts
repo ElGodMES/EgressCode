@@ -4,7 +4,7 @@ import {
   OrchestratorMcpFailure,
   type ThreadId,
 } from "@egresscode/contracts";
-import { utf8TailSlice } from "@egresscode/shared/scratchpad";
+import { MAX_LINEAGE_DEPTH, utf8TailSlice } from "@egresscode/shared/scratchpad";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { Tool } from "effect/ai";
@@ -39,7 +39,6 @@ import {
 } from "../workspace/handlers.ts";
 import { ScratchpadToolkit } from "./tools.ts";
 
-const MAX_LINEAGE_DEPTH = 8;
 const LEAF_INSPECTOR_SCRATCHPAD_MUTATION_DENIED =
   "Leaf Inspector threads have read-only access to ec_scratchpad (action: 'read' only).";
 const LEAF_INSPECTOR_CHECKLIST_DENIED =
@@ -47,80 +46,83 @@ const LEAF_INSPECTOR_CHECKLIST_DENIED =
 const INDEPENDENT_REVIEWER_SCRATCHPAD_DENIED =
   "Independent Reviewer threads cannot access ec_scratchpad (zero-chat-context isolation policy). Use ec_checklist, ec_diff, and ec_verify instead.";
 
-const isCallerIndependentReviewer = Effect.fn("ScratchpadHandlers.isCallerIndependentReviewer")(
-  function* (scope: TeamScratchpadScope) {
-    const invocation = yield* McpInvocationContext.McpInvocationContext;
-    const callerThreadId = invocation.thread?.threadId;
-    if (callerThreadId === undefined) return false;
+export const isCallerIndependentReviewer = Effect.fn(
+  "ScratchpadHandlers.isCallerIndependentReviewer",
+)(function* (scope: TeamScratchpadScope) {
+  const invocation = yield* McpInvocationContext.McpInvocationContext;
+  const callerThreadId = invocation.thread?.threadId;
+  if (callerThreadId === undefined) return false;
 
-    const delegatedTask = yield* findTeamDelegatedTaskContextByChildThread(scope, callerThreadId);
-    if (delegatedTask !== undefined && isIndependentReviewerRole(delegatedTask.ownerRole)) {
+  const delegatedTask = yield* findTeamDelegatedTaskContextByChildThread(scope, callerThreadId);
+  if (delegatedTask !== undefined && isIndependentReviewerRole(delegatedTask.ownerRole)) {
+    return true;
+  }
+
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const shell = yield* threads
+    .getThreadShell(callerThreadId)
+    .pipe(Effect.orElseSucceed(() => null));
+  if (shell === null) return false;
+
+  let current:
+    | Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage" | "delegatedFrom">
+    | undefined = shell;
+  const visited = new Set<ThreadId>();
+  for (let depth = 0; depth <= MAX_LINEAGE_DEPTH && current !== undefined; depth += 1) {
+    if (visited.has(current.id)) return false;
+    visited.add(current.id);
+    if (current.delegatedFrom != null) {
+      const { messages } = yield* threads
+        .getThreadRecords(current.id, ["messages"], { messageRoles: ["user"] })
+        .pipe(
+          Effect.orElseSucceed(() => ({
+            messages: [] as ReadonlyArray<{ readonly text: string }>,
+          })),
+        );
+      const openingPrompt = messages[0]?.text;
+      return isIndependentReviewerRole(
+        delegatedRoleFromPrompt(openingPrompt),
+        openingPrompt,
+        current.title,
+      );
+    }
+    const currentId: ThreadId = current.id;
+    const parentId: ThreadId | null =
+      current.lineage.relationshipToParent === "subagent" ? current.lineage.parentThreadId : null;
+    if (parentId === null || depth === MAX_LINEAGE_DEPTH) return false;
+    const parentRecord:
+      | {
+          readonly thread: Pick<
+            OrchestrationV2ThreadShell,
+            "id" | "title" | "lineage" | "delegatedFrom"
+          >;
+          readonly subagents: ReadonlyArray<{
+            readonly origin: string;
+            readonly childThreadId: ThreadId | null;
+            readonly prompt: string;
+          }>;
+        }
+      | undefined = yield* threads
+      .getThreadRecords(parentId, ["subagents"], { subagentChildThreadIds: [currentId] })
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (parentRecord === undefined) return false;
+    const matchedTask = parentRecord.subagents.find(
+      (task) => task.origin === "app_owned" && task.childThreadId === currentId,
+    );
+    if (
+      matchedTask !== undefined &&
+      isIndependentReviewerRole(
+        delegatedRoleFromPrompt(matchedTask.prompt),
+        matchedTask.prompt,
+        current.title,
+      )
+    ) {
       return true;
     }
-
-    const threads = yield* ThreadManagementService.ThreadManagementService;
-    const shell = yield* threads
-      .getThreadShell(callerThreadId)
-      .pipe(Effect.orElseSucceed(() => null));
-    if (shell === null) return false;
-
-    let current:
-      | Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage" | "delegatedFrom">
-      | undefined = shell;
-    for (let depth = 0; depth < MAX_LINEAGE_DEPTH && current !== undefined; depth += 1) {
-      if (current.delegatedFrom != null) {
-        const { messages } = yield* threads
-          .getThreadRecords(current.id, ["messages"], { messageRoles: ["user"] })
-          .pipe(
-            Effect.orElseSucceed(() => ({
-              messages: [] as ReadonlyArray<{ readonly text: string }>,
-            })),
-          );
-        const openingPrompt = messages[0]?.text;
-        return isIndependentReviewerRole(
-          delegatedRoleFromPrompt(openingPrompt),
-          openingPrompt,
-          current.title,
-        );
-      }
-      const currentId: ThreadId = current.id;
-      const parentId: ThreadId | null =
-        current.lineage.relationshipToParent === "subagent" ? current.lineage.parentThreadId : null;
-      if (parentId === null) return false;
-      const parentRecord:
-        | {
-            readonly thread: Pick<
-              OrchestrationV2ThreadShell,
-              "id" | "title" | "lineage" | "delegatedFrom"
-            >;
-            readonly subagents: ReadonlyArray<{
-              readonly origin: string;
-              readonly childThreadId: ThreadId | null;
-              readonly prompt: string;
-            }>;
-          }
-        | undefined = yield* threads
-        .getThreadRecords(parentId, ["subagents"], { subagentChildThreadIds: [currentId] })
-        .pipe(Effect.orElseSucceed(() => undefined));
-      if (parentRecord === undefined) return false;
-      const matchedTask = parentRecord.subagents.find(
-        (task) => task.origin === "app_owned" && task.childThreadId === currentId,
-      );
-      if (
-        matchedTask !== undefined &&
-        isIndependentReviewerRole(
-          delegatedRoleFromPrompt(matchedTask.prompt),
-          matchedTask.prompt,
-          current.title,
-        )
-      ) {
-        return true;
-      }
-      current = parentRecord.thread;
-    }
-    return false;
-  },
-);
+    current = parentRecord.thread;
+  }
+  return false;
+});
 
 /**
  * The calling thread's team file pair. Subagents and delegated descendants
@@ -140,45 +142,47 @@ const resolveCallerTeamScope = Effect.fn("ScratchpadHandlers.resolveCallerTeamSc
   return yield* teamScratchpadScope(teamThreadId);
 });
 
-const isCallerLeafInspector = Effect.fn("ScratchpadHandlers.isCallerLeafInspector")(function* ({
-  caller,
-  threads,
-}: Caller) {
-  let childId = caller?.id ?? null;
-  let parentId =
-    caller?.lineage.relationshipToParent === "subagent" ? caller.lineage.parentThreadId : null;
-  for (
-    let depth = 0;
-    depth < MAX_LINEAGE_DEPTH && childId !== null && parentId !== null;
-    depth += 1
-  ) {
-    const { thread: parent, subagents } = yield* threads
-      .getThreadRecords(parentId, ["subagents"])
-      .pipe(
-        Effect.mapError(
-          () =>
-            new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: "Unable to verify delegate lineage for scratchpad access.",
-            }),
-        ),
-      );
-    if (
-      subagents.some(
-        (task) =>
-          task.origin === "app_owned" &&
-          task.childThreadId === childId &&
-          isLeafInspectorPrompt(task.prompt),
-      )
+export const isCallerLeafInspector = Effect.fn("ScratchpadHandlers.isCallerLeafInspector")(
+  function* ({ caller, threads }: Caller) {
+    let childId = caller?.id ?? null;
+    let parentId =
+      caller?.lineage.relationshipToParent === "subagent" ? caller.lineage.parentThreadId : null;
+    const visited = new Set<ThreadId>();
+    for (
+      let depth = 0;
+      depth < MAX_LINEAGE_DEPTH && childId !== null && parentId !== null;
+      depth += 1
     ) {
-      return true;
+      if (visited.has(childId)) return false;
+      visited.add(childId);
+      const { thread: parent, subagents } = yield* threads
+        .getThreadRecords(parentId, ["subagents"])
+        .pipe(
+          Effect.mapError(
+            () =>
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Unable to verify delegate lineage for scratchpad access.",
+              }),
+          ),
+        );
+      if (
+        subagents.some(
+          (task) =>
+            task.origin === "app_owned" &&
+            task.childThreadId === childId &&
+            isLeafInspectorPrompt(task.prompt),
+        )
+      ) {
+        return true;
+      }
+      childId = parent.id;
+      parentId =
+        parent.lineage.relationshipToParent === "subagent" ? parent.lineage.parentThreadId : null;
     }
-    childId = parent.id;
-    parentId =
-      parent.lineage.relationshipToParent === "subagent" ? parent.lineage.parentThreadId : null;
-  }
-  return false;
-});
+    return false;
+  },
+);
 
 const requireMutatingScratchpadCaller = Effect.fn(
   "ScratchpadHandlers.requireMutatingScratchpadCaller",

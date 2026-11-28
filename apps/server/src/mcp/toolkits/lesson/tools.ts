@@ -41,6 +41,9 @@ export type LessonSeverity = typeof LessonSeverity.Type;
 
 export const MAX_LESSON_PATHS = 20;
 const MAX_LESSON_PATH_LENGTH = 240;
+export const MAX_READ_LIMIT = 100;
+export const MIN_READ_MAX_BYTES = 2;
+export const MAX_READ_MAX_BYTES = 65_536;
 
 const LessonPaths = Schema.Array(
   Schema.String.check(Schema.isMaxLength(MAX_LESSON_PATH_LENGTH)),
@@ -196,10 +199,16 @@ export const LessonToolkit = Toolkit.make(
       includeAll: Schema.optional(Schema.Boolean),
       all: Schema.optional(Schema.Boolean),
       limit: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(50)),
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(1),
+          Schema.isLessThanOrEqualTo(MAX_READ_LIMIT),
+        ),
       ),
       maxBytes: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(2), Schema.isLessThanOrEqualTo(16_384)),
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(MIN_READ_MAX_BYTES),
+          Schema.isLessThanOrEqualTo(MAX_READ_MAX_BYTES),
+        ),
       ),
     }),
     success: Schema.Struct({

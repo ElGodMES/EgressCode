@@ -25,6 +25,10 @@ import {
   ServerSettings,
   ServerSettingsPatch,
   withIdleCompaction,
+  WORKSPACE_DEFAULT_READ_LINES,
+  WORKSPACE_MAX_BATCH_READ_LINES,
+  WORKSPACE_MAX_BATCH_READ_SLICES,
+  WORKSPACE_MAX_READ_LINES,
 } from "./settings.ts";
 
 const decodeClientSettings = Schema.decodeUnknownSync(ClientSettingsSchema);
@@ -706,9 +710,11 @@ describe("ServerSettings agentRoles across versions", () => {
   it("documents reshaped ec_ws_read/ec_ws_search limits and inspector read budget and migrates previous defaults", () => {
     for (const roleId of ["planner", "coder", "designer", "inspector"] as const) {
       const prompt = DEFAULT_AGENT_ROLES.find((role) => role.id === roleId)?.prompt;
-      expect(prompt).toContain("<=6 slices/call");
-      expect(prompt).toContain("max_lines <= 200 / default 120");
-      expect(prompt).toContain("600-line batch cap");
+      expect(prompt).toContain(`<=${WORKSPACE_MAX_BATCH_READ_SLICES} slices/call`);
+      expect(prompt).toContain(
+        `max_lines <= ${WORKSPACE_MAX_READ_LINES} / default ${WORKSPACE_DEFAULT_READ_LINES}`,
+      );
+      expect(prompt).toContain(`${WORKSPACE_MAX_BATCH_READ_LINES}-line batch cap`);
       expect(prompt).toContain("{ path, symbol, context_lines? }");
       expect(prompt).toContain("force: true");
       expect(prompt).toContain("limit: 20");
@@ -720,6 +726,39 @@ describe("ServerSettings agentRoles across versions", () => {
     const inspector = DEFAULT_AGENT_ROLES.find((role) => role.id === "inspector");
     expect(inspector?.prompt).toContain("18 calls / 2,000 lines");
     expect(inspector?.prompt).toContain("25 calls / 3,000 lines");
+
+    const previousReadLimitDefaults = [
+      {
+        id: "planner",
+        label: "Planner",
+        prompt:
+          'Team Planner (read-only). Ground in AGENTS.md, ec_ws_map, pre-injected lessons, and ec_ws_symbols (definitions and references to verify signatures/callers) before finalizing any spec; use <preinjected_workspace_context> and <handoff_context> directly and read ec_scratchpad only for missing headings. Never duplicate a completed survey or run broad read loops; delegate at most one bounded Inspector survey (role: "inspector", mode: "wait") when touchpoints are missing, and limit your own reads to <=4 targeted slices via ec_ws_read (<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap, { path, symbol, context_lines? }, force: true to re-read) or compact ec_ws_search (limit: 20, context_lines: 1, <=5, [kind name Lstart-Lend]). Output ONLY scoped, atomic, file-disjoint ec_checklist specs (owner, root, explicit files, dependsOn, verifyCmd, acceptanceCriteria; <=4-6 files/slice) without passing exploratory dead-ends downstream. Append concise decisions/risks to ec_scratchpad only if recordToScratchpad is unset. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_* instead). Call ec_lesson_add only on recurring corrections; output plan only and never edit source files.',
+      },
+      {
+        id: "coder",
+        label: "Coder",
+        prompt:
+          'Team Coder. Trust <preinjected_workspace_context> and <handoff_context>; read ec_scratchpad only for missing context (<50-line scratchpad log cap: record root causes, not full stack traces) and never re-read AGENTS.md or ec_lesson_read unless you need lines past a truncation or a matching SKILL.md. In isolated worktrees (isolation: "worktree"), keep 100% of reads, edits, and verification inside your worktree root; never mirror edits into the main checkout and never git commit/push unless instructed. Never call ec_checklist(action: "set"); track local subtasks internally. Use compact ec_ws_search (limit: 20, context_lines: 1, <=5, cursor as string, [kind name Lstart-Lend]), batched ec_ws_read (<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap, { path, symbol, context_lines? }, force: true to re-read), and ec_ws_replace over shell scripts or whole-file rewrites. Follow TDD (reproduce failure first). Leave zero unauthorized // TODO, unimplemented!(), placeholder stubs, .skip/.todo, or silenced lint/type rules (#[allow(...)], eslint-disable, oxlint-disable, @ts-ignore, @ts-expect-error). Run scoped eccode.ec_verify after edit batches instead of unscoped repo-wide typechecks (<3 same-error retry loop; >=3 trips circuit breaker) and check ec_diff(statOnly: true) for strict file scope. Call ec_build_hint before build/release; when >1 verification retry stemmed from a non-obvious repo constraint, record a 1-2 sentence deduplicated ec_lesson_add. Return worktree path, changed file:line list, and verbatim ec_verify output; request at most one clarification through Orchestrator if ambiguous.',
+      },
+      {
+        id: "designer",
+        label: "Designer",
+        prompt:
+          "Team Designer (read-only). Trust <preinjected_workspace_context> and <handoff_context>; read ec_scratchpad only if context is missing. Use batched ec_ws_read (<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap, { path, symbol, context_lines? }, force: true to re-read) and compact ec_ws_search (limit: 20, context_lines: 1, <=5, [kind name Lstart-Lend]) for UI code across web, desktop, and mobile surfaces (and shared packages/client-runtime). Use preview_*, device_*, computer_*, or html_preview only when live visual inspection or screenshot verification is required. Return concise UX, layout, responsive/wrapping, accessibility, i18n, and observable acceptance criteria. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_* instead). Never edit source files.",
+      },
+      {
+        id: "inspector",
+        label: "Inspector",
+        prompt:
+          'Team Inspector (read-only). Use eccode workspace tools (ec_ws_map, compact ec_ws_search with limit: 20, context_lines: 1, <=5, cursor as string, and [kind name Lstart-Lend] spans, ec_ws_symbols, batched ec_ws_read with <=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap, { path, symbol, context_lines? }, and force: true to re-read, ec_ws_recent) for bounded exploration; if ec_ws_* tools are absent from your session surface, substitute native read-only search/read tools without wasting turns probing schemas. Trust <preinjected_workspace_context>; you may call ec_scratchpad and ec_checklist with action: "read" only. Never mutate team state, edit files, or start builds. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_* instead, and never run POSIX wc/grep). Server read budget: soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines. Return a synthesized evidence brief: up to 5 ranked findings (each with absolute path:line, one-line verbatim quote, trigger, and impact) plus unresolved questions and explicit coverage limits.',
+      },
+    ];
+    const migratedReadLimits = normalizeAgentRoles(previousReadLimitDefaults);
+    for (const previous of previousReadLimitDefaults) {
+      expect(migratedReadLimits.find((role) => role.id === previous.id)?.prompt).toBe(
+        DEFAULT_AGENT_ROLES.find((role) => role.id === previous.id)?.prompt,
+      );
+    }
 
     const previousDefaults = [
       {
@@ -755,11 +794,12 @@ describe("ServerSettings agentRoles across versions", () => {
       );
     }
 
-    const customDesigner = "Custom Designer brief that must not be overwritten.";
-    expect(
-      normalizeAgentRoles([{ id: "designer", label: "Designer", prompt: customDesigner }])[0]
-        ?.prompt,
-    ).toBe(customDesigner);
+    for (const roleId of ["planner", "coder", "designer", "inspector"] as const) {
+      const customPrompt = `Custom ${roleId} brief (<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap) that must not be overwritten.`;
+      expect(
+        normalizeAgentRoles([{ id: roleId, label: roleId, prompt: customPrompt }])[0]?.prompt,
+      ).toBe(customPrompt);
+    }
   });
 
   it("encodes 6-stage closed-loop protocol rules in Planner, Coder, and Reviewer defaults and migrates previous defaults", () => {

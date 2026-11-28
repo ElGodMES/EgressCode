@@ -1,11 +1,13 @@
 // @effect-diagnostics nodeBuiltinImport:off - spying on NodeFS.promises.readdir and creating test symlinks
 import * as NodeFS from "node:fs";
 
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  NodeId,
   type OrchestrationV2ThreadShell,
   type Project,
   ProjectId,
@@ -14,8 +16,10 @@ import {
   type ServerProvider,
   type ServerSettings as ServerSettingsModel,
   ThreadId,
+  TrimmedNonEmptyString,
   VcsProcessSpawnError,
 } from "@egresscode/contracts";
+import { MAX_LINEAGE_DEPTH } from "@egresscode/shared/scratchpad";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -39,10 +43,14 @@ import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
+  listTeamCompletionReceipts,
+  MAX_TEAM_RECEIPTS,
+  recordTeamCompletionReceipt,
   releaseTeamReservation,
   reserveTeamFiles,
   teamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
+import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as KnownWorkspaces from "../../../workspace/KnownWorkspaces.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
@@ -55,12 +63,26 @@ import {
   PLANNER_PROMPT_MARKER,
   taskPrompt,
 } from "../../delegatedTaskModes.ts";
+import {
+  captureDelegatedTaskGitBaseline,
+  compareDelegatedTaskGitBaseline,
+} from "../../delegatedTaskReceiptGitState.ts";
+import { sanitizeToolArguments } from "../../McpArgumentSanitizer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as McpToolExposure from "../../McpToolExposure.ts";
+import { runWorkspaceDiff } from "./diff.ts";
 import { formatPathLabel, formatSymbolsResult } from "./format.ts";
 import * as WorkspaceHandlers from "./handlers.ts";
+import {
+  DEFAULT_DIFF_MAX_LINES,
+  DEFAULT_READ_LINES,
+  MAX_BATCH_READ_LINES,
+  MAX_BATCH_READ_SLICES,
+  MAX_DIFF_MAX_LINES,
+  MAX_READ_LINES,
+} from "./limits.ts";
 import { WorkspaceToolkit } from "./tools.ts";
 
 const environmentId = EnvironmentId.make("environment:workspace");
@@ -1931,7 +1953,7 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-read-" });
-        const lines = Array.from({ length: 300 }, (_, index) => `line ${index + 1}`);
+        const lines = Array.from({ length: 600 }, (_, index) => `line ${index + 1}`);
         yield* fs.writeFileString(path.join(workspaceRoot, "big.txt"), lines.join("\n") + "\n");
         yield* fs.writeFileString(path.join(workspaceRoot, "empty.txt"), "");
         const regexSource =
@@ -1966,21 +1988,21 @@ it.effect(
 
           const first = expectText(yield* call("ec_ws_read", { path: "big.txt" }));
           const firstLines = first.split("\n");
-          expect(firstLines[0]).toMatch(/^big\.txt L1-120\/300 \(text, \d+B, truncated\)$/);
+          expect(firstLines[0]).toMatch(/^big\.txt L1-500\/600 \(text, \d+B, truncated\)$/);
           expect(firstLines[1]).toBe("1| line 1");
-          expect(firstLines.at(-1)).toBe("120| line 120");
+          expect(firstLines.at(-1)).toBe("500| line 500");
 
           const ranged = expectText(
             yield* call("ec_ws_read", {
               path: "big.txt",
-              start_line: 250,
+              start_line: 550,
               max_lines: 200,
             }),
           );
           expect(ranged.split("\n")[0]).toMatch(
-            /^big\.txt L250-300\/300 \(text, \d+B, truncated\)$/,
+            /^big\.txt L550-600\/600 \(text, \d+B, truncated\)$/,
           );
-          expect(ranged.split("\n")[1]).toBe("250| line 250");
+          expect(ranged.split("\n")[1]).toBe("550| line 550");
 
           // camelCase, PascalCase, snake>camel>Pascal precedence, max_lines over end_line, reversed range.
           const camelCaseRanged = expectText(
@@ -1992,7 +2014,7 @@ it.effect(
             }),
           );
           expect(camelCaseRanged.split("\n")[0]).toMatch(
-            /^big\.txt L10-20\/300 \(text, \d+B, truncated\)$/,
+            /^big\.txt L10-20\/600 \(text, \d+B, truncated\)$/,
           );
           expect(camelCaseRanged.split("\n")).toHaveLength(12);
           expect(camelCaseRanged.split("\n")[1]).toBe("10| line 10");
@@ -2007,7 +2029,7 @@ it.effect(
             }),
           );
           expect(pascalCaseRanged.split("\n")[0]).toMatch(
-            /^big\.txt L1-50\/300 \(text, \d+B, truncated\)$/,
+            /^big\.txt L1-50\/600 \(text, \d+B, truncated\)$/,
           );
 
           const precedence = expectText(
@@ -2024,7 +2046,7 @@ it.effect(
             }),
           );
           expect(precedence.split("\n")[0]).toMatch(
-            /^big\.txt L5-7\/300 \(text, \d+B, truncated\)$/,
+            /^big\.txt L5-7\/600 \(text, \d+B, truncated\)$/,
           );
 
           const reversed = expectText(
@@ -2036,7 +2058,7 @@ it.effect(
             }),
           );
           expect(reversed.split("\n")[0]).toMatch(
-            /^big\.txt L20-20\/300 \(text, \d+B, truncated\)$/,
+            /^big\.txt L20-20\/600 \(text, \d+B, truncated\)$/,
           );
 
           // Legacy single-file read is NOT capped by the 64 KiB batch output cap.
@@ -2086,11 +2108,11 @@ it.effect(
         yield* fs.writeFileString(path.join(workspaceRoot, "big1.txt"), fiveMib);
         yield* fs.writeFileString(path.join(workspaceRoot, "big2.txt"), fiveMib);
 
-        // Output >64 KiB batch output cap test (using multibyte UTF-8 characters).
+        // Output >128 KiB batch output cap test (using multibyte UTF-8 characters).
         const wideLine = "é".repeat(500); // 1000 UTF-8 bytes per line
         yield* fs.writeFileString(
           path.join(workspaceRoot, "wide.txt"),
-          Array.from({ length: 80 }, () => wideLine).join("\n") + "\n",
+          Array.from({ length: 140 }, () => wideLine).join("\n") + "\n",
         );
 
         yield* Effect.gen(function* () {
@@ -2137,20 +2159,23 @@ it.effect(
           expect(sourceCapExceeded).toMatchObject({ code: "invalid_request" });
           expect(String((sourceCapExceeded as { message: string }).message)).toContain("reads[1]");
 
-          // 64 KiB batch output cap enforced on UTF-8 bytes.
+          // 128 KiB batch output cap enforced on UTF-8 bytes.
           const outputCapExceeded = yield* call("ec_ws_read", {
-            reads: [{ path: "wide.txt", start_line: 1, max_lines: 70 }],
+            reads: [{ path: "wide.txt", start_line: 1, max_lines: 135 }],
           });
           expect(outputCapExceeded).toMatchObject({ code: "invalid_request" });
           expect(String((outputCapExceeded as { message: string }).message)).toContain("reads[0]");
-          expect(String((outputCapExceeded as { message: string }).message)).toContain("65536");
+          expect(String((outputCapExceeded as { message: string }).message)).toContain("131072");
 
-          // Reject empty reads, >6 slices, neither form, mixed form, and escape inside batch.
+          // Reject empty reads, >12 slices, neither form, mixed form, and escape inside batch.
           expect(yield* call("ec_ws_read", { reads: [] })).toMatchObject({
             code: "invalid_request",
           });
           const tooManySlices = yield* call("ec_ws_read", {
-            reads: Array.from({ length: 7 }, () => ({ path: "src/a.ts", max_lines: 1 })),
+            reads: Array.from({ length: MAX_BATCH_READ_SLICES + 1 }, () => ({
+              path: "src/a.ts",
+              max_lines: 1,
+            })),
           });
           expect(AiError.isAiError(tooManySlices)).toBe(true);
           if (AiError.isAiError(tooManySlices)) {
@@ -4764,6 +4789,639 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live(
+  "ec_diff pages and filters a durable saved patch without reaching into another team or the reused worktree",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-receipt-" });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-ws-receipt-state-" }),
+          ),
+        );
+        const receiptId = "rcpt_saved";
+        const first = [
+          'diff --git "a/src/app one.ts" "b/src/app one.ts"',
+          '--- "a/src/app one.ts"',
+          '+++ "b/src/app one.ts"',
+          "@@ -1 +1 @@",
+          "-launch-time value",
+          "+task value",
+        ];
+        const second = [
+          'diff --git "a/other.txt " "b/other.txt "',
+          "new file mode 100644",
+          "--- /dev/null",
+          '+++ "b/other.txt "',
+          "@@ -0,0 +1 @@",
+          "+task added this",
+        ];
+        const literalPatches = (
+          [
+            [" ", " ", " "],
+            ["line1\nline2.txt", "line1\\nline2.txt", '"line1\\nline2.txt"'],
+            ["a\rb.txt", "a\\rb.txt", '"a\\rb.txt"'],
+            ["ctrl\x01.txt", "ctrl\\001.txt", '"ctrl\\001.txt"'],
+            [
+              "bell\x07\x08\x0b\x0c\x1b\x7f.txt",
+              "bell\\a\\b\\v\\f\\033\\177.txt",
+              '"bell\\a\\b\\v\\f\\033\\177.txt"',
+            ],
+            ["café.txt", "caf\\303\\251.txt", "café.txt"],
+            [
+              "sep\u0085\u2028\u2029.txt",
+              "sep\\302\\205\\342\\200\\250\\342\\200\\251.txt",
+              '"sep\\302\\205\\342\\200\\250\\342\\200\\251.txt"',
+            ],
+            ["a\nb", "a\\nb", '"a\\nb"'],
+            ['"a\\nb"', '\\"a\\\\nb\\"', '"\\"a\\\\nb\\""'],
+            [".agents\\notes.txt", ".agents\\\\notes.txt", '"'.concat(".agents\\\\notes.txt", '"')],
+          ] as const
+        ).map(([file, encoded, display]) => ({
+          file,
+          encoded,
+          display,
+          lines: [
+            `diff --git "a/${encoded}" "b/${encoded}"`,
+            "new file mode 100644",
+            "--- /dev/null",
+            `+++ "b/${encoded}"`,
+            "@@ -0,0 +1 @@",
+            "+literal filename",
+          ],
+        }));
+        const patch = [...first, ...second, ...literalPatches.flatMap(({ lines }) => lines)].join(
+          "\n",
+        );
+        const receipt = {
+          id: receiptId,
+          taskId: NodeId.make("node:receipt-saved"),
+          childThreadId,
+          baseSha: "a".repeat(40),
+          headSha: "a".repeat(40),
+          ownerRole: "coder" as const,
+          root: TrimmedNonEmptyString.make(workspaceRoot),
+          files: ["src/app one.ts", "other.txt "],
+          additions: 2,
+          deletions: 1,
+          checks: [],
+          status: "passed" as const,
+          completedAt: "2026-11-24T12:00:00.000Z",
+        };
+        const transitionReceiptId = "rcpt_file_type_transition";
+        const transitionFile = "pointer";
+        const transition = [
+          "diff --git a/pointer b/pointer",
+          "deleted file mode 100644",
+          "--- a/pointer",
+          "+++ /dev/null",
+          "@@ -1 +0,0 @@",
+          "-file contents",
+          "diff --git a/pointer b/pointer",
+          "new file mode 120000",
+          "--- /dev/null",
+          "+++ b/pointer",
+          "@@ -0,0 +1 @@",
+          "+link target",
+          "\\ No newline at end of file",
+        ];
+        const posixReceiptId = "rcpt_posix_drive_dir";
+        const posixDriveLines = [
+          "diff --git a/C:/guide.md b/C:/guide.md",
+          "new file mode 100644",
+          "--- /dev/null",
+          "+++ b/C:/guide.md",
+          "@@ -0,0 +1 @@",
+          "+posix guide",
+        ];
+        const posixAppLines = [
+          "diff --git a/src/app.ts b/src/app.ts",
+          "new file mode 100644",
+          "--- /dev/null",
+          "+++ b/src/app.ts",
+          "@@ -0,0 +1 @@",
+          "+posix app",
+        ];
+        const posixOtherLines = [
+          "diff --git a/other.txt b/other.txt",
+          "new file mode 100644",
+          "--- /dev/null",
+          "+++ b/other.txt",
+          "@@ -0,0 +1 @@",
+          "+other",
+        ];
+        const posixPatch = [...posixDriveLines, ...posixAppLines, ...posixOtherLines].join("\n");
+        const windowsReceiptId = "rcpt_windows_root";
+        const windowsFileLines = [
+          "diff --git a/src/app.ts b/src/app.ts",
+          "new file mode 100644",
+          "--- /dev/null",
+          "+++ b/src/app.ts",
+          "@@ -0,0 +1 @@",
+          "+windows file",
+        ];
+        const windowsOtherLines = [
+          "diff --git a/other.txt b/other.txt",
+          "new file mode 100644",
+          "--- /dev/null",
+          "+++ b/other.txt",
+          "@@ -0,0 +1 @@",
+          "+windows other",
+        ];
+        const windowsPatch = [...windowsFileLines, ...windowsOtherLines].join("\n");
+        const largeReceiptId = "rcpt_large";
+        const lastFile = path.join(workspaceRoot, "z-last.txt");
+        const largeDelta = yield* Effect.gen(function* () {
+          const { execute } = yield* GitVcsDriver.GitVcsDriver;
+          const git = (...args: string[]) =>
+            execute({ operation: "WorkspaceHandlersTest.git", cwd: workspaceRoot, args });
+          yield* git("init");
+          yield* git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Initial",
+          );
+          const parsed = yield* execute({
+            operation: "WorkspaceHandlersTest.savedPatchNumstat",
+            cwd: workspaceRoot,
+            args: ["-c", "core.quotePath=false", "apply", "--numstat", "-z"],
+            stdin: `${patch}\n`,
+            allowNonZeroExit: true,
+          });
+          expect(parsed.exitCode, parsed.stderr).toBe(0);
+          expect(parsed.stdout.split("\0")).toEqual([
+            "1\t1\tsrc/app one.ts",
+            "1\t0\tother.txt ",
+            ...literalPatches.map(({ file }) => `1\t0\t${file}`),
+            "",
+          ]);
+          const parsedPosix = yield* execute({
+            operation: "WorkspaceHandlersTest.savedPosixNumstat",
+            cwd: workspaceRoot,
+            args: ["-c", "core.quotePath=false", "apply", "--numstat", "-z"],
+            stdin: `${posixPatch}\n`,
+            allowNonZeroExit: true,
+          });
+          expect(parsedPosix.exitCode, parsedPosix.stderr).toBe(0);
+          expect(parsedPosix.stdout.split("\0")).toEqual([
+            "1\t0\tC:/guide.md",
+            "1\t0\tsrc/app.ts",
+            "1\t0\tother.txt",
+            "",
+          ]);
+          yield* fs.writeFileString(lastFile, "before\n");
+          const baseline = yield* captureDelegatedTaskGitBaseline(execute, workspaceRoot);
+          const contents = `${"x".repeat(150)}\n`.repeat(400);
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, "a-first.txt"),
+            `${"🌱".repeat(3_000)}\n${contents}`,
+          );
+          yield* fs.writeFileString(path.join(workspaceRoot, "b-second.txt"), contents);
+          yield* fs.writeFileString(lastFile, "after\nextra\n");
+          return yield* compareDelegatedTaskGitBaseline(execute, workspaceRoot, baseline);
+        }).pipe(
+          Effect.provide(
+            GitVcsDriver.layer.pipe(
+              Layer.provide(Layer.mergeAll(configLayer, VcsProcess.layer, NodeCrypto.layer)),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const scope = yield* teamScratchpadScope(parentThreadId);
+          yield* recordTeamCompletionReceipt(
+            scope,
+            {
+              ...receipt,
+              id: transitionReceiptId,
+              taskId: NodeId.make("node:receipt-file-type-transition"),
+              files: [transitionFile],
+              additions: 1,
+              deletions: 1,
+            },
+            { patch: transition.join("\n"), terminalKey: "type-transition", sealed: true },
+          );
+          yield* recordTeamCompletionReceipt(
+            scope,
+            {
+              ...receipt,
+              id: posixReceiptId,
+              taskId: NodeId.make("node:receipt-posix-drive-dir"),
+              root: TrimmedNonEmptyString.make("/posix-repo"),
+              files: ["C:/guide.md", "src/app.ts", "other.txt"],
+              additions: 3,
+              deletions: 0,
+            },
+            { patch: posixPatch, terminalKey: "posix-drive-dir", sealed: true },
+          );
+          yield* recordTeamCompletionReceipt(
+            scope,
+            {
+              ...receipt,
+              id: windowsReceiptId,
+              taskId: NodeId.make("node:receipt-windows-root"),
+              root: TrimmedNonEmptyString.make("C:\\windows-repo"),
+              files: ["src/app.ts", "other.txt"],
+              additions: 2,
+              deletions: 0,
+            },
+            { patch: windowsPatch, terminalKey: "windows-root", sealed: true },
+          );
+          yield* recordTeamCompletionReceipt(
+            scope,
+            {
+              ...receipt,
+              id: largeReceiptId,
+              taskId: NodeId.make("node:large-receipt"),
+              files: largeDelta.files,
+              additions: largeDelta.additions,
+              deletions: largeDelta.deletions,
+            },
+            { patch: largeDelta.patch, terminalKey: "large-terminal", sealed: true },
+          );
+          yield* fs.writeFileString(lastFile, "later task value\n");
+          yield* recordTeamCompletionReceipt(
+            scope,
+            {
+              ...receipt,
+              root: TrimmedNonEmptyString.make("/posix-saved-repo"),
+              files: [...receipt.files, ...literalPatches.map(({ file }) => file)],
+              additions: receipt.additions + literalPatches.length,
+            },
+            { patch, terminalKey: "saved-terminal", sealed: true },
+          );
+          yield* fs.makeDirectory(path.join(workspaceRoot, "src"));
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, "src", "app one.ts"),
+            "later task value\n",
+          );
+          for (let index = 0; index < MAX_TEAM_RECEIPTS + 1; index += 1) {
+            yield* recordTeamCompletionReceipt(scope, {
+              ...receipt,
+              id: `rcpt_new_${index}`,
+              taskId: NodeId.make(`node:receipt-new-${index}`),
+            });
+          }
+          const recent = yield* listTeamCompletionReceipts(scope);
+          expect(recent).toHaveLength(MAX_TEAM_RECEIPTS);
+          expect(recent.map(({ id }) => id)).not.toContain(receiptId);
+        }).pipe(Effect.provide(configLayer));
+
+        const otherTeam = ThreadId.make("thread:ws-other-team");
+        const shells = {
+          [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
+          [childThreadId]: {
+            ...liveThreadShell(childThreadId),
+            projectId,
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent" as const,
+            },
+          },
+          [otherTeam]: { ...liveThreadShell(otherTeam), projectId },
+        };
+        const layerFor = (callerId: ThreadId) =>
+          makeLayer({ callerId, configLayer, shells, workspaceRoot });
+
+        yield* Effect.gen(function* () {
+          const full = yield* call("ec_diff", { receiptId });
+          expect(full).toEqual(expect.any(String));
+          expect(expectText(full).split("\n").slice(1).join("\n")).toBe(patch);
+          const page = expectText(yield* call("ec_diff", { receiptId, maxLines: 6 }));
+          expect(page.split("\n")[0]).toContain("next_cursor=6");
+          expect(page.split("\n").slice(1)).toEqual(first);
+          const last = expectText(yield* call("ec_diff", { receiptId, cursor: "6", maxLines: 6 }));
+          expect(last.split("\n").slice(1)).toEqual(second);
+          for (const prefix of ["src/", "./src", "a/../src"]) {
+            const filtered = expectText(yield* call("ec_diff", { receiptId, paths: [prefix] }));
+            expect(filtered.split("\n").slice(1)).toEqual(first);
+          }
+          expect(yield* call("ec_diff", { receiptId, paths: ["."] })).toBe(full);
+          const stat = expectText(
+            yield* call("ec_diff", { receiptId, paths: ["src/app one.ts"], statOnly: true }),
+          );
+          expect(stat).toContain("src/app one.ts");
+          expect(stat).toContain("1 insertion(+), 1 deletion(-)");
+          expect(stat).not.toContain("other.txt");
+          expect(stat).not.toContain("task value");
+          const diffThroughTransport = (file: string, statOnly: boolean) => {
+            const sanitized = sanitizeToolArguments(
+              "ec_diff",
+              { receiptId, paths: [file], statOnly },
+              { defaultRoot: workspaceRoot, allowedRoots: [workspaceRoot], platform: "win32" },
+            );
+            return call("ec_diff", sanitized.args);
+          };
+          for (const { file, encoded, display, lines } of [
+            ...literalPatches,
+            { file: "other.txt ", encoded: "other.txt ", display: "other.txt ", lines: second },
+          ]) {
+            const selected = yield* diffThroughTransport(file, false);
+            const stats = yield* diffThroughTransport(file, true);
+            expect
+              .soft(
+                typeof selected === "string" ? selected.split("\n").slice(1).join("\n") : selected,
+                `patch filter for ${encoded}`,
+              )
+              .toBe(lines.join("\n"));
+            expect
+              .soft(
+                typeof stats === "string" ? stats.split("\n").slice(1).join("\n") : stats,
+                `stat filter for ${encoded}`,
+              )
+              .toBe(` ${display} | +1 -0\n 1 file changed, 1 insertion(+), 0 deletions(-)`);
+          }
+          const newlineStatPage1 = expectText(
+            yield* call("ec_diff", {
+              receiptId,
+              paths: ["line1\nline2.txt"],
+              statOnly: true,
+              maxLines: 1,
+            }),
+          ).split("\n");
+          expect(newlineStatPage1[0]).toContain("L1-1/2");
+          expect(newlineStatPage1[0]).toContain("next_cursor=1");
+          expect(newlineStatPage1.slice(1)).toEqual([' "line1\\nline2.txt" | +1 -0']);
+          const newlineStatPage2 = expectText(
+            yield* call("ec_diff", {
+              receiptId,
+              paths: ["line1\nline2.txt"],
+              statOnly: true,
+              maxLines: 1,
+              cursor: "1",
+            }),
+          ).split("\n");
+          expect(newlineStatPage2[0]).toContain("L2-2/2");
+          expect(newlineStatPage2[0]).not.toContain("next_cursor=");
+          expect(newlineStatPage2.slice(1)).toEqual([
+            " 1 file changed, 1 insertion(+), 0 deletions(-)",
+          ]);
+          const unicodeSepPageRaw = expectText(
+            yield* call("ec_diff", {
+              receiptId,
+              paths: ["sep\u0085\u2028\u2029.txt"],
+              statOnly: true,
+              maxLines: 1,
+            }),
+          );
+          expect(unicodeSepPageRaw).not.toContain("\u0085");
+          expect(unicodeSepPageRaw).not.toContain("\u2028");
+          expect(unicodeSepPageRaw).not.toContain("\u2029");
+          const unicodeSepPage = unicodeSepPageRaw.split("\n");
+          expect(unicodeSepPage[0]).toContain("L1-1/2");
+          expect(unicodeSepPage[0]).toContain("next_cursor=1");
+          expect(unicodeSepPage.slice(1)).toEqual([
+            ' "sep\\302\\205\\342\\200\\250\\342\\200\\251.txt" | +1 -0',
+          ]);
+          const quoteDistinctStats = expectText(
+            yield* call("ec_diff", {
+              receiptId,
+              paths: ["a\nb", '"a\\nb"'],
+              statOnly: true,
+            }),
+          )
+            .split("\n")
+            .slice(1);
+          expect(quoteDistinctStats).toEqual([
+            ' "\\"a\\\\nb\\"" | +1 -0',
+            ' "a\\nb" | +1 -0',
+            " 2 files changed, 2 insertions(+), 0 deletions(-)",
+          ]);
+
+          const transitionInput = { receiptId: transitionReceiptId, paths: [transitionFile] };
+          const transitionDiff = expectText(yield* call("ec_diff", transitionInput));
+          const transitionStats = expectText(
+            yield* call("ec_diff", { ...transitionInput, statOnly: true }),
+          );
+          expect.soft(transitionDiff.split("\n").slice(1)).toEqual(transition);
+          expect
+            .soft(transitionStats.split("\n").slice(1))
+            .toEqual([" pointer | +1 -1", " 1 file changed, 1 insertion(+), 1 deletion(-)"]);
+
+          const lastChange = "diff --git a/z-last.txt b/z-last.txt";
+          expect(largeDelta.files).toEqual(["a-first.txt", "b-second.txt", "z-last.txt"]);
+          const pages: string[] = [];
+          let nextCursor: string | undefined;
+          const bounded = expectText(
+            yield* call("ec_diff", { receiptId: largeReceiptId, maxLines: 500 }),
+          );
+          expect(Buffer.byteLength(JSON.stringify(bounded))).toBeLessThanOrEqual(64 * 1024);
+          expect(bounded.split("\n")[0]).toContain("next_cursor=");
+          do {
+            const output = expectText(
+              yield* call("ec_diff", {
+                receiptId: largeReceiptId,
+                ...(nextCursor === undefined ? {} : { cursor: nextCursor }),
+                maxLines: 150,
+              }),
+            );
+            const [header, ...rows] = output.split("\n");
+            pages.push(...rows);
+            nextCursor = /next_cursor=(\d+)/.exec(header!)?.[1];
+          } while (nextCursor !== undefined);
+          const lastPatch = pages.slice(pages.indexOf(lastChange));
+          expect(lastPatch.slice(0, 3)).toEqual([
+            lastChange,
+            "--- a/z-last.txt",
+            "+++ b/z-last.txt",
+          ]);
+          expect(lastPatch.slice(-3)).toEqual(["-before", "+after", "+extra"]);
+          expect(pages.join("\n")).toBe(largeDelta.patch.trimEnd());
+
+          const selected = expectText(
+            yield* call("ec_diff", { receiptId: largeReceiptId, paths: ["z-last.txt"] }),
+          );
+          expect(selected.split("\n").slice(1)).toEqual(lastPatch);
+          const selectedStat = expectText(
+            yield* call("ec_diff", {
+              receiptId: largeReceiptId,
+              paths: ["z-last.txt"],
+              statOnly: true,
+            }),
+          );
+          expect(selectedStat.split("\n").slice(1)).toEqual([
+            " z-last.txt | +2 -1",
+            " 1 file changed, 2 insertions(+), 1 deletion(-)",
+          ]);
+          const allStats = expectText(
+            yield* call("ec_diff", { receiptId: largeReceiptId, statOnly: true }),
+          );
+          expect(allStats.split("\n").slice(1)).toEqual([
+            " a-first.txt | +401 -0",
+            " b-second.txt | +400 -0",
+            " z-last.txt | +2 -1",
+            " 3 files changed, 803 insertions(+), 1 deletion(-)",
+          ]);
+
+          const posixGuideDiff = expectText(
+            yield* call("ec_diff", { receiptId: posixReceiptId, paths: ["C:/guide.md"] }),
+          );
+          expect(posixGuideDiff.split("\n").slice(1)).toEqual(posixDriveLines);
+          const sanitizedPosixGuide = expectText(
+            yield* call(
+              "ec_diff",
+              sanitizeToolArguments(
+                "ec_diff",
+                { receiptId: posixReceiptId, paths: ["C:/guide.md"] },
+                { defaultRoot: workspaceRoot, allowedRoots: [workspaceRoot], platform: "win32" },
+              ).args,
+            ),
+          );
+          expect(sanitizedPosixGuide.split("\n").slice(1)).toEqual(posixDriveLines);
+          const posixGuideStat = expectText(
+            yield* call("ec_diff", {
+              receiptId: posixReceiptId,
+              paths: ["C:/guide.md"],
+              statOnly: true,
+            }),
+          );
+          expect(posixGuideStat.split("\n").slice(1)).toEqual([
+            " C:/guide.md | +1 -0",
+            " 1 file changed, 1 insertion(+), 0 deletions(-)",
+          ]);
+          const posixDirDiff = expectText(
+            yield* call("ec_diff", { receiptId: posixReceiptId, paths: ["C:"] }),
+          );
+          expect(posixDirDiff.split("\n").slice(1)).toEqual(posixDriveLines);
+          for (const literalBackslash of ["C:\\guide.md", "src\\app.ts"]) {
+            const miss = expectText(
+              yield* call("ec_diff", { receiptId: posixReceiptId, paths: [literalBackslash] }),
+            );
+            expect(miss.split("\n").slice(1)).toEqual([]);
+          }
+          for (const badPosix of [["/guide.md"], ["../guide.md"]]) {
+            expect
+              .soft(yield* call("ec_diff", { receiptId: posixReceiptId, paths: badPosix }))
+              .toMatchObject({
+                code: "invalid_request",
+              });
+          }
+
+          for (const winPath of [
+            "src/app.ts",
+            "src\\app.ts",
+            ".\\src\\app.ts",
+            "src\\sub\\..\\app.ts",
+            "src\\",
+          ]) {
+            const windowsSelected = expectText(
+              yield* call("ec_diff", { receiptId: windowsReceiptId, paths: [winPath] }),
+            );
+            expect(windowsSelected.split("\n").slice(1)).toEqual(windowsFileLines);
+          }
+          const windowsBackslashStat = expectText(
+            yield* call("ec_diff", {
+              receiptId: windowsReceiptId,
+              paths: ["src\\app.ts"],
+              statOnly: true,
+            }),
+          );
+          expect(windowsBackslashStat.split("\n").slice(1)).toEqual([
+            " src/app.ts | +1 -0",
+            " 1 file changed, 1 insertion(+), 0 deletions(-)",
+          ]);
+          for (const badWindows of [
+            ["C:\\absolute.txt"],
+            ["C:/guide.md"],
+            ["C:"],
+            ["D:other/.."],
+            ["D:other/../src"],
+            ["D:src\\app.ts"],
+            ["d:app.ts"],
+            ["C:.\\src\\app.ts"],
+            ["\\root.txt"],
+            ["\\\\server\\share\\file.txt"],
+            ["/absolute.txt"],
+            ["..\\app.ts"],
+            ["a\\..\\..\\app.ts"],
+          ]) {
+            expect
+              .soft(yield* call("ec_diff", { receiptId: windowsReceiptId, paths: badWindows }))
+              .toMatchObject({ code: "invalid_request" });
+            expect
+              .soft(
+                yield* call("ec_diff", {
+                  receiptId: windowsReceiptId,
+                  paths: badWindows,
+                  statOnly: true,
+                }),
+              )
+              .toMatchObject({ code: "invalid_request" });
+          }
+
+          for (const options of [
+            { baseRef: "HEAD" },
+            { baseSha: "HEAD" },
+            { staged: false },
+            { root: workspaceRoot },
+            { cursor: "-1" },
+            { cursor: "9007199254740992" },
+            { paths: [""] },
+            { paths: ["has\0nul"] },
+            { paths: ["/absolute.txt"] },
+            { paths: ["../other.txt"] },
+            { paths: ["a/../../other.txt"] },
+          ]) {
+            expect.soft(yield* call("ec_diff", { receiptId, ...options })).toMatchObject({
+              code: "invalid_request",
+            });
+          }
+          for (const id of ["rcpt_unknown", `rcpt_new_${MAX_TEAM_RECEIPTS}`]) {
+            expect(yield* call("ec_diff", { receiptId: id })).toMatchObject({
+              code: "invalid_request",
+            });
+          }
+        }).pipe(Effect.provide(layerFor(childThreadId)));
+
+        yield* Effect.gen(function* () {
+          const pages: string[] = [];
+          let cursor: string | undefined;
+          do {
+            const output = expectText(
+              yield* call("ec_diff", {
+                receiptId: largeReceiptId,
+                paths: ["a-first.txt"],
+                ...(cursor === undefined ? {} : { cursor }),
+              }),
+            );
+            expect(Buffer.byteLength(JSON.stringify(output))).toBeLessThanOrEqual(
+              ACP_INLINE_CAP_BYTES,
+            );
+            const [header, ...rows] = output.split("\n");
+            if (cursor?.includes(":")) pages.push((pages.pop() ?? "") + (rows.shift() ?? ""));
+            pages.push(...rows);
+            cursor = /next_cursor=([\d:]+)/.exec(header!)?.[1];
+          } while (cursor !== undefined);
+          expect(pages).toContain(`+${"🌱".repeat(3_000)}`);
+          const section = largeDelta.patch.split("\ndiff --git a/b-second.txt")[0]!;
+          expect(pages.join("\n")).toBe(section);
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: childThreadId,
+              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              configLayer,
+              shells,
+              workspaceRoot,
+            }),
+          ),
+        );
+
+        expect(
+          yield* call("ec_diff", { receiptId }).pipe(Effect.provide(layerFor(otherTeam))),
+        ).toMatchObject({ code: "invalid_request" });
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ec_diff is registered read-only with baseSha unadvertised alias", () =>
   Effect.sync(() => {
     const tool = WorkspaceToolkit.tools.ec_diff;
@@ -4776,6 +5434,7 @@ it.effect("ec_diff is registered read-only with baseSha unadvertised alias", () 
     expect(schema.properties).toHaveProperty("root");
     expect(schema.properties).toHaveProperty("paths");
     expect(schema.properties).toHaveProperty("baseRef");
+    expect(schema.properties).toHaveProperty("receiptId");
     expect(schema.properties).toHaveProperty("staged");
     expect(schema.properties).toHaveProperty("statOnly");
     expect(schema.properties).toHaveProperty("cursor");
@@ -6005,88 +6664,139 @@ it.effect(
 );
 
 it.effect(
-  "ec_ws_read enforces 120-line default, 200-line slice cap, 6-slice batch limit, and 600-line batch ceiling",
+  "ec_ws_read enforces 500-line default, 1500-line slice cap, 12-slice batch limit, and 1500-line batch ceiling",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-read-limits-" });
-        for (const name of ["f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt", "f6.txt"]) {
+        const fileNames = Array.from({ length: MAX_BATCH_READ_SLICES }, (_, i) => `f${i + 1}.txt`);
+        for (const name of fileNames) {
           yield* fs.writeFileString(
             path.join(workspaceRoot, name),
-            Array.from({ length: 260 }, (_, i) => `${name}:line ${i + 1}`).join("\n") + "\n",
+            Array.from({ length: 1600 }, (_, i) => `${name}:l${i + 1}`).join("\n") + "\n",
           );
         }
 
         yield* Effect.gen(function* () {
-          // Default read returns 120 lines.
+          // Default unbounded-range read returns 500 lines.
           const def = expectText(yield* call("ec_ws_read", { path: "f1.txt" }));
           const defLines = def.split("\n");
-          expect(defLines[0]).toMatch(/^f1\.txt L1-120\/260 \(text, \d+B, truncated\)$/);
-          expect(defLines).toHaveLength(121);
-          expect(defLines.at(-1)).toBe("120| f1.txt:line 120");
-
-          // end_line > 200 lines from start_line clamps to 200 lines.
-          const endClamped = expectText(
-            yield* call("ec_ws_read", { path: "f2.txt", start_line: 10, end_line: 260 }),
+          expect(defLines[0]).toMatch(
+            new RegExp(`^f1\\.txt L1-${DEFAULT_READ_LINES}\\/1600 \\(text, \\d+B, truncated\\)$`),
           );
-          expect(endClamped.split("\n")[0]).toMatch(
-            /^f2\.txt L10-209\/260 \(text, \d+B, truncated\)$/,
+          expect(defLines).toHaveLength(DEFAULT_READ_LINES + 1);
+          expect(defLines.at(-1)).toBe(`${DEFAULT_READ_LINES}| f1.txt:l${DEFAULT_READ_LINES}`);
+
+          // Single read delivers all 1500 short lines.
+          const fullSingle = expectText(
+            yield* call("ec_ws_read", {
+              path: "f1.txt",
+              start_line: 1,
+              max_lines: MAX_READ_LINES,
+              force: true,
+            }),
           );
-          expect(endClamped.split("\n")).toHaveLength(201);
+          const fullSingleLines = fullSingle.split("\n");
+          expect(fullSingleLines[0]).toMatch(
+            new RegExp(`^f1\\.txt L1-${MAX_READ_LINES}\\/1600 \\(text, \\d+B, truncated\\)$`),
+          );
+          expect(fullSingleLines).toHaveLength(MAX_READ_LINES + 1);
+          expect(fullSingleLines.at(-1)).toBe(`${MAX_READ_LINES}| f1.txt:l${MAX_READ_LINES}`);
 
-          // max_lines > 200 rejected by schema validation.
-          const overMaxLines = yield* call("ec_ws_read", { path: "f2.txt", max_lines: 201 });
-          expect(AiError.isAiError(overMaxLines)).toBe(true);
-
-          // 7 slices rejected; 6 slices accepted.
-          const overSlices = yield* call("ec_ws_read", {
-            reads: Array.from({ length: 7 }, () => ({ path: "f1.txt", max_lines: 1 })),
-          });
-          expect(AiError.isAiError(overSlices)).toBe(true);
-
-          // Combined 600-line ceiling water-fills across 5 slices [200, 200, 150, 100, 40]:
-          // small slices (40, 100, 150) lock in full and donate unused lines so the two 200-line slices split 310 -> 155 + 155.
-          const cappedBatch = expectText(
+          // One-slice batch read also delivers all 1500 short lines.
+          const fullBatchOne = expectText(
             yield* call("ec_ws_read", {
               reads: [
-                { path: "f1.txt", start_line: 1, max_lines: 200, force: true },
-                { path: "f2.txt", start_line: 1, max_lines: 200, force: true },
-                { path: "f3.txt", start_line: 1, max_lines: 150 },
-                { path: "f4.txt", start_line: 10, max_lines: 100 },
-                { path: "f5.txt", start_line: 25, max_lines: 40 },
+                {
+                  path: "f1.txt",
+                  start_line: 1,
+                  max_lines: MAX_READ_LINES,
+                  force: true,
+                },
               ],
             }),
           );
+          const fullBatchOneLines = fullBatchOne.split("\n");
+          expect(fullBatchOneLines[0]).toMatch(
+            new RegExp(`^f1\\.txt L1-${MAX_READ_LINES}\\/1600 \\(text, \\d+B, truncated\\)$`),
+          );
+          expect(fullBatchOneLines).toHaveLength(MAX_READ_LINES + 1);
+          expect(fullBatchOneLines.at(-1)).toBe(`${MAX_READ_LINES}| f1.txt:l${MAX_READ_LINES}`);
+
+          // end_line > 1500 lines from start_line clamps to 1500 lines.
+          const endClamped = expectText(
+            yield* call("ec_ws_read", { path: "f2.txt", start_line: 10, end_line: 1600 }),
+          );
+          expect(endClamped.split("\n")[0]).toMatch(
+            /^f2\.txt L10-1509\/1600 \(text, \d+B, truncated\)$/,
+          );
+          expect(endClamped.split("\n")).toHaveLength(MAX_READ_LINES + 1);
+
+          // max_lines > 1500 rejected by schema validation.
+          const overMaxLines = yield* call("ec_ws_read", {
+            path: "f2.txt",
+            max_lines: MAX_READ_LINES + 1,
+          });
+          expect(AiError.isAiError(overMaxLines)).toBe(true);
+
+          // 13 slices rejected; 12 slices accepted.
+          const overSlices = yield* call("ec_ws_read", {
+            reads: Array.from({ length: MAX_BATCH_READ_SLICES + 1 }, () => ({
+              path: "f1.txt",
+              max_lines: 1,
+            })),
+          });
+          expect(AiError.isAiError(overSlices)).toBe(true);
+
+          // Combined 1500-line ceiling water-fills across 12 slices
+          // [300, 300, 200, 200, 150, 150, 100, 100, 80, 80, 50, 50] ->
+          // smaller slices lock in full (760 lines) and the 4 largest split 740 -> 185 each.
+          const requestedBySlice = [300, 300, 200, 200, 150, 150, 100, 100, 80, 80, 50, 50];
+          const cappedBatch = expectText(
+            yield* call("ec_ws_read", {
+              reads: requestedBySlice.map((maxLines, index) => ({
+                path: `f${index + 1}.txt`,
+                start_line: 1,
+                max_lines: maxLines,
+                force: true,
+              })),
+            }),
+          );
           const blocks = cappedBatch.split("\n\n");
-          expect(blocks).toHaveLength(5);
-          const block1Lines = blocks[0]!.split("\n");
-          expect(block1Lines[0]).toMatch(
-            /^f1\.txt L1-155\/260 \(text, \d+B, truncated, batch_line_cap, next_start_line=156\)$/,
+          expect(blocks).toHaveLength(MAX_BATCH_READ_SLICES);
+          const totalEmittedLines = blocks.reduce(
+            (sum, block) => sum + (block.split("\n").length - 1),
+            0,
           );
-          expect(block1Lines).toHaveLength(156);
-          const block2Lines = blocks[1]!.split("\n");
-          expect(block2Lines[0]).toMatch(
-            /^f2\.txt L1-155\/260 \(text, \d+B, truncated, batch_line_cap, next_start_line=156\)$/,
-          );
-          expect(block2Lines).toHaveLength(156);
-          expect(blocks[2]!.split("\n")[0]).toMatch(
-            /^f3\.txt L1-150\/260 \(text, \d+B, truncated\)$/,
-          );
-          expect(blocks[3]!.split("\n")[0]).toMatch(
-            /^f4\.txt L10-109\/260 \(text, \d+B, truncated\)$/,
-          );
-          expect(blocks[4]!.split("\n")[0]).toMatch(
-            /^f5\.txt L25-64\/260 \(text, \d+B, truncated\)$/,
-          );
-          expect(blocks[4]).not.toContain("batch_line_cap");
-          // Truncated continuation f1.txt L156+ was NOT falsely marked as read in run state.
+          expect(totalEmittedLines).toBe(MAX_BATCH_READ_LINES);
+          for (let index = 0; index < 4; index += 1) {
+            const blockLines = blocks[index]!.split("\n");
+            expect(blockLines[0]).toMatch(
+              new RegExp(
+                `^f${index + 1}\\.txt L1-185\\/1600 \\(text, \\d+B, truncated, batch_line_cap, next_start_line=186\\)$`,
+              ),
+            );
+            expect(blockLines).toHaveLength(186);
+          }
+          for (let index = 4; index < MAX_BATCH_READ_SLICES; index += 1) {
+            const expectedCount = requestedBySlice[index]!;
+            const blockLines = blocks[index]!.split("\n");
+            expect(blockLines[0]).toMatch(
+              new RegExp(
+                `^f${index + 1}\\.txt L1-${expectedCount}\\/1600 \\(text, \\d+B, truncated\\)$`,
+              ),
+            );
+            expect(blockLines).toHaveLength(expectedCount + 1);
+            expect(blocks[index]).not.toContain("batch_line_cap");
+          }
+          // Truncated continuation f3.txt L186+ was NOT falsely marked as read in run state.
           const followUp = expectText(
-            yield* call("ec_ws_read", { path: "f1.txt", start_line: 156, max_lines: 5 }),
+            yield* call("ec_ws_read", { path: "f3.txt", start_line: 186, max_lines: 5 }),
           );
           expect(followUp).not.toContain("already read earlier");
-          expect(followUp).toContain("156| f1.txt:line 156");
+          expect(followUp).toContain("186| f3.txt:l186");
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -6119,7 +6829,7 @@ it.effect(
             "}",
           ].join("\n") + "\n",
         );
-        const bigBody = Array.from({ length: 230 }, (_, i) => `  const step${i} = ${i};`).join(
+        const bigBody = Array.from({ length: 1520 }, (_, i) => `  const step${i} = ${i};`).join(
           "\n",
         );
         yield* fs.writeFileString(
@@ -6160,15 +6870,15 @@ it.effect(
           expect(mixed).toContain("service.ts [method OrderService.process L11-L13] L11-13/14");
           expect(mixed).toContain("12|     return computeTotal(id.length, 1);");
 
-          // Oversized symbol (>200 lines) truncates at 200 with symbol_truncated + next_start_line=201.
+          // Oversized symbol (>1500 lines) truncates at 1500 with symbol_truncated + next_start_line=1501.
           const oversized = expectText(
             yield* call("ec_ws_read", { path: "hugeFn.ts", symbol: "megaProcessor" }),
           );
           const oversizedLines = oversized.split("\n");
           expect(oversizedLines[0]).toMatch(
-            /^hugeFn\.ts \[fn megaProcessor L1-L233\] L1-200\/233 \(typescript, \d+B, truncated, symbol_truncated, next_start_line=201\)$/,
+            /^hugeFn\.ts \[fn megaProcessor L1-L1523\] L1-1500\/1523 \(typescript, \d+B, truncated, symbol_truncated, next_start_line=1501\)$/,
           );
-          expect(oversizedLines).toHaveLength(201);
+          expect(oversizedLines).toHaveLength(1501);
 
           // Combining symbol with start_line or end_line fails cleanly.
           expect(
@@ -6801,6 +7511,324 @@ it.effect(
               providerInstanceId: devinInstanceId,
               serverSettings: customSettings,
               workspaceRoot,
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "ec_diff supports 4500-line pages, 200-line default, cursor continuation, direct validation, and ACP byte-cap pagination on a real git diff",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        expect(MAX_DIFF_MAX_LINES).toBe(4500);
+        expect(DEFAULT_DIFF_MAX_LINES).toBe(200);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const vcs = yield* VcsProcess.VcsProcess;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-ws-diff-4500-",
+        });
+
+        const runGit = (args: ReadonlyArray<string>) =>
+          vcs.run({
+            operation: "WorkspaceHandlers.diff.test4500Git",
+            command: "git",
+            args,
+            cwd: workspaceRoot,
+          });
+
+        yield* runGit(["init"]);
+        yield* runGit(["config", "user.email", "test@example.com"]);
+        yield* runGit(["config", "user.name", "Test User"]);
+        const dataPath = path.join(workspaceRoot, "data.txt");
+        yield* fs.writeFileString(dataPath, "base\n");
+        yield* runGit(["add", "data.txt"]);
+        yield* runGit(["commit", "-m", "initial"]);
+
+        const addedRows = Array.from({ length: 4650 }, (_, index) => `r${index + 1}`);
+        yield* fs.writeFileString(dataPath, `base\n${addedRows.join("\n")}\n`);
+
+        const liveLayer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot,
+          vcsRun: (input) => vcs.run(input),
+        });
+
+        const fullDiffBody = yield* Effect.gen(function* () {
+          const defaultPage = expectText(yield* call("ec_diff", {}));
+          const [defaultHeader, ...defaultBody] = defaultPage.split("\n");
+          const defaultMatch = /^diff L1-200\/(\d+) \(working, truncated, next_cursor=200\)$/.exec(
+            defaultHeader!,
+          );
+          expect(defaultMatch).not.toBeNull();
+          const totalLines = Number(defaultMatch![1]);
+          expect(totalLines).toBeGreaterThan(MAX_DIFF_MAX_LINES);
+          expect(defaultBody).toHaveLength(DEFAULT_DIFF_MAX_LINES);
+
+          const page1 = expectText(yield* call("ec_diff", { maxLines: MAX_DIFF_MAX_LINES }));
+          const [page1Header, ...page1Body] = page1.split("\n");
+          expect(page1Header).toBe(
+            `diff L1-${MAX_DIFF_MAX_LINES}/${totalLines} (working, truncated, next_cursor=${MAX_DIFF_MAX_LINES})`,
+          );
+          expect(page1Body).toHaveLength(MAX_DIFF_MAX_LINES);
+
+          const page2 = expectText(
+            yield* call("ec_diff", {
+              cursor: String(MAX_DIFF_MAX_LINES),
+              maxLines: MAX_DIFF_MAX_LINES,
+            }),
+          );
+          const [page2Header, ...page2Body] = page2.split("\n");
+          expect(page2Header).toBe(
+            `diff L${MAX_DIFF_MAX_LINES + 1}-${totalLines}/${totalLines} (working, offset=${MAX_DIFF_MAX_LINES})`,
+          );
+          expect(page2Body).toHaveLength(totalLines - MAX_DIFF_MAX_LINES);
+
+          const combined = [...page1Body, ...page2Body];
+          expect(combined).toHaveLength(totalLines);
+          const addedInDiff = combined.filter((line) => /^\+r\d+$/.test(line));
+          expect(addedInDiff).toEqual(addedRows.map((row) => `+${row}`));
+
+          for (const invalidMaxLines of [0, MAX_DIFF_MAX_LINES + 1, 1.5]) {
+            const rejected = yield* call("ec_diff", { maxLines: invalidMaxLines });
+            expect(AiError.isAiError(rejected)).toBe(true);
+            if (AiError.isAiError(rejected)) {
+              expect(rejected.reason._tag).toBe("ToolParameterValidationError");
+            }
+          }
+
+          return combined;
+        }).pipe(Effect.provide(liveLayer));
+
+        let directVcsCalls = 0;
+        const countingVcsLayer = Layer.mock(VcsProcess.VcsProcess)({
+          run: (input) => {
+            directVcsCalls += 1;
+            return vcs.run(input);
+          },
+        });
+        for (const invalidMaxLines of [0, MAX_DIFF_MAX_LINES + 1, 1.5]) {
+          const directFailure = yield* Effect.flip(
+            runWorkspaceDiff({
+              rootAbsolute: workspaceRoot,
+              maxLines: invalidMaxLines,
+            }),
+          ).pipe(Effect.provide(countingVcsLayer));
+          expect(directFailure).toMatchObject({ code: "invalid_request" });
+        }
+        expect(directVcsCalls).toBe(0);
+
+        const devinInstanceId = ProviderInstanceId.make("devin-acp");
+        const customSettings: ServerSettingsModel = {
+          ...DEFAULT_SERVER_SETTINGS,
+          additionalWorkspaceRoots: [],
+          providerInstances: {
+            [devinInstanceId]: {
+              driver: ProviderDriverKind.make("acpRegistry"),
+            },
+          },
+        };
+        const serializedBytes = (value: string) => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+        for (const { cap, layer: acpLayer } of [
+          {
+            cap: ACP_INLINE_CAP_BYTES,
+            layer: makeLayer({
+              callerId: parentThreadId,
+              providerInstanceId: ProviderInstanceId.make("antigravity"),
+              workspaceRoot,
+              vcsRun: (input) => vcs.run(input),
+            }),
+          },
+          {
+            cap: ACP_REGISTRY_INLINE_CAP_BYTES,
+            layer: makeLayer({
+              callerId: parentThreadId,
+              providerInstanceId: devinInstanceId,
+              serverSettings: customSettings,
+              workspaceRoot,
+              vcsRun: (input) => vcs.run(input),
+            }),
+          },
+        ]) {
+          yield* Effect.gen(function* () {
+            const collected: string[] = [];
+            let cursor: string | undefined;
+            let expectedOffset = 0;
+            let pages = 0;
+            do {
+              pages += 1;
+              const page = expectText(
+                yield* call("ec_diff", {
+                  maxLines: MAX_DIFF_MAX_LINES,
+                  ...(cursor === undefined ? {} : { cursor }),
+                }),
+              );
+              expect(serializedBytes(page)).toBeLessThanOrEqual(cap);
+              const [header, ...body] = page.split("\n");
+              const headerMatch = /^diff L(\d+)-(\d+)\/(\d+) \(([^)]+)\)$/.exec(header!);
+              expect(headerMatch).not.toBeNull();
+              const start = Number(headerMatch![1]);
+              const end = Number(headerMatch![2]);
+              const total = Number(headerMatch![3]);
+              const flags = headerMatch![4]!;
+              expect(start).toBe(expectedOffset + 1);
+              expect(end).toBe(expectedOffset + body.length);
+              expect(total).toBe(fullDiffBody.length);
+              collected.push(...body);
+              expectedOffset = end;
+
+              const cursorMatch = /next_cursor=(\d+)/.exec(flags);
+              if (end < total) {
+                expect(cursorMatch?.[1]).toBe(String(end));
+                cursor = cursorMatch?.[1];
+              } else {
+                expect(cursorMatch).toBeNull();
+                cursor = undefined;
+              }
+            } while (cursor !== undefined);
+            expect(pages).toBeGreaterThan(1);
+            expect(collected).toEqual(fullDiffBody);
+          }).pipe(Effect.provide(acpLayer));
+        }
+      }),
+    ).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+it.effect(
+  "workspace lineage walk reaches depth MAX_LINEAGE_DEPTH (16), stops beyond 16, and handles cycles",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        expect(MAX_LINEAGE_DEPTH).toBe(16);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const rootDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-lineage-root-" });
+        const rootWorktree = path.join(rootDir, "wt-root");
+        const midDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-lineage-mid-" });
+        yield* fs.makeDirectory(rootWorktree, { recursive: true });
+        yield* fs.writeFileString(path.join(rootWorktree, "wt-root.txt"), "root worktree\n");
+        yield* fs.writeFileString(path.join(midDir, "mid-only.txt"), "mid project\n");
+
+        const rootProjectId = ProjectId.make("project:lineage-root");
+        const midProjectId = ProjectId.make("project:lineage-mid");
+        const makeProject = (id: ProjectId, workspaceRoot: string): Project => ({
+          id,
+          title: id,
+          workspaceRoot,
+          scripts: [],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          deletedAt: null,
+          defaultModelSelection: null,
+          defaultThreadEnvMode: null,
+          faviconPath: null,
+          autoPull: false,
+          projectIcon: null,
+          pinnedAt: null,
+          archivedAt: null,
+        });
+        const projects: Record<ProjectId, Project> = {
+          [rootProjectId]: makeProject(rootProjectId, rootDir),
+          [midProjectId]: makeProject(midProjectId, midDir),
+        };
+
+        const chainIds = Array.from({ length: MAX_LINEAGE_DEPTH + 2 }, (_, index) =>
+          ThreadId.make(`thread:ws-depth-${index}`),
+        );
+        const shells: Record<ThreadId, OrchestrationV2ThreadShell> = {
+          [chainIds[0]!]: {
+            ...liveThreadShell(chainIds[0]!),
+            projectId: rootProjectId,
+            worktreePath: rootWorktree,
+          },
+        };
+        for (let depth = 1; depth < chainIds.length; depth += 1) {
+          const id = chainIds[depth]!;
+          shells[id] = {
+            ...liveThreadShell(id),
+            projectId: midProjectId,
+            lineage: {
+              rootThreadId: chainIds[0]!,
+              parentThreadId: chainIds[depth - 1]!,
+              relationshipToParent: "subagent",
+            },
+          };
+        }
+
+        const cycleA = ThreadId.make("thread:ws-cycle-a");
+        const cycleB = ThreadId.make("thread:ws-cycle-b");
+        shells[cycleA] = {
+          ...liveThreadShell(cycleA),
+          projectId: midProjectId,
+          lineage: {
+            rootThreadId: cycleA,
+            parentThreadId: cycleB,
+            relationshipToParent: "subagent",
+          },
+        };
+        shells[cycleB] = {
+          ...liveThreadShell(cycleB),
+          projectId: midProjectId,
+          lineage: {
+            rootThreadId: cycleA,
+            parentThreadId: cycleA,
+            relationshipToParent: "subagent",
+          },
+        };
+
+        // Depth 16 leaf resolves the root ancestor's worktree binding.
+        yield* Effect.gen(function* () {
+          const fromRoot = expectText(yield* call("ec_ws_read", { path: "wt-root.txt" }));
+          expect(fromRoot).toBe("wt-root.txt L1-1/1 (text, 14B)\n1| root worktree");
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: chainIds[MAX_LINEAGE_DEPTH]!,
+              subagent: true,
+              workspaceRoot: midDir,
+              shells,
+              projects,
+            }),
+          ),
+        );
+
+        // Depth 17 leaf stops after 16 hops, falling back to depth-1 project and rejecting rootWorktree.
+        yield* Effect.gen(function* () {
+          const fromMid = expectText(yield* call("ec_ws_read", { path: "mid-only.txt" }));
+          expect(fromMid).toBe("mid-only.txt L1-1/1 (text, 12B)\n1| mid project");
+          const deniedRoot = yield* call("ec_ws_read", {
+            root: rootWorktree,
+            path: "wt-root.txt",
+          });
+          expect(deniedRoot).toMatchObject({ code: "invalid_request" });
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: chainIds[MAX_LINEAGE_DEPTH + 1]!,
+              subagent: true,
+              workspaceRoot: midDir,
+              shells,
+              projects,
+            }),
+          ),
+        );
+
+        // Cyclic parent pointers terminate cleanly.
+        yield* Effect.gen(function* () {
+          const fromCycle = expectText(yield* call("ec_ws_read", { path: "mid-only.txt" }));
+          expect(fromCycle).toBe("mid-only.txt L1-1/1 (text, 12B)\n1| mid project");
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: cycleA,
+              subagent: true,
+              workspaceRoot: midDir,
+              shells,
+              projects,
             }),
           ),
         );

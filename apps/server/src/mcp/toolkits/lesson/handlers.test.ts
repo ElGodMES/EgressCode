@@ -17,6 +17,7 @@ import {
   ThreadId,
 } from "@egresscode/contracts";
 import type { Project } from "@egresscode/contracts";
+import { AiError } from "effect/ai";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -60,7 +61,7 @@ import {
   type LessonEntry,
 } from "./handlers.ts";
 import * as LessonHandlers from "./handlers.ts";
-import { LessonToolkit } from "./tools.ts";
+import { LessonToolkit, MAX_READ_LIMIT, MAX_READ_MAX_BYTES, MIN_READ_MAX_BYTES } from "./tools.ts";
 
 const environmentId = EnvironmentId.make("environment:lesson");
 const parentThreadId = ThreadId.make("thread:lesson-parent");
@@ -475,17 +476,26 @@ it.effect("parses all migrated workspace lessons with valid metadata", () =>
 );
 
 it("advertises lesson roles and severities as strings and hides the all alias", () => {
+  expect(MAX_READ_LIMIT).toBe(100);
+  expect(MIN_READ_MAX_BYTES).toBe(2);
+  expect(MAX_READ_MAX_BYTES).toBe(65_536);
   expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_read).properties).toMatchObject({
     role: {
       type: "string",
       enum: ["orchestrator", "planner", "coder", "reviewer", "designer", "inspector"],
     },
     includeAll: { type: "boolean" },
+    limit: { type: "integer", minimum: 1, maximum: MAX_READ_LIMIT },
+    maxBytes: { type: "integer", minimum: MIN_READ_MAX_BYTES, maximum: MAX_READ_MAX_BYTES },
   });
   expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_read).properties).not.toHaveProperty(
     "all",
   );
+  expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_search).properties).toMatchObject({
+    query: { type: "string", minLength: 1, maxLength: 500 },
+  });
   expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_add).properties).toMatchObject({
+    text: { type: "string", minLength: 1, maxLength: 500 },
     severity: { type: "string", enum: ["high", "medium", "low"] },
   });
 });
@@ -1527,7 +1537,7 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("ec_lesson_search matches case-insensitively and caps at 20 hits", () =>
+it.effect("ec_lesson_search matches case-insensitively and caps at 40 hits", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const workspaceRoot = yield* FileSystem.FileSystem.pipe(
@@ -1539,12 +1549,12 @@ it.effect("ec_lesson_search matches case-insensitively and caps at 20 hits", () 
 
       yield* pinClock;
       yield* Effect.gen(function* () {
-        for (let i = 0; i < 25; i += 1) {
+        for (let i = 0; i < 41; i += 1) {
           yield* call("ec_lesson_add", { text: `SearchCAP token lesson number ${i}` });
         }
         const hits = yield* call("ec_lesson_search", { query: "searchcap" });
         expect(hits).not.toBeNull();
-        expect(hits!.lessons).toHaveLength(20);
+        expect(hits!.lessons).toHaveLength(40);
         expect(
           (hits!.lessons as Array<LessonEntry>).every(
             (lesson) =>
@@ -1692,7 +1702,7 @@ it.effect(
 );
 
 it.effect(
-  "ec_lesson_add advertises checklistItemId and validates 1-2 sentence rules for checklist-linked lessons",
+  "ec_lesson_add advertises checklistItemId and validates 1-10 sentence rules for checklist-linked lessons",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1714,16 +1724,29 @@ it.effect(
         const scope = yield* teamScratchpadScope(parentThreadId).pipe(Effect.provide(configLayer));
         yield* mutateTeamChecklist(scope, {
           action: "set",
-          items: [{ id: "slice-1", text: "Distill retry constraint", status: "in_progress" }],
+          items: [
+            { id: "slice-1", text: "Distill retry constraint", status: "in_progress" },
+            { id: "slice-2", text: "Distill ten-sentence constraint", status: "in_progress" },
+          ],
         });
+
+        const tenSentences = Array.from(
+          { length: 10 },
+          (_, index) => `Rule ${index + 1} applies cleanly.`,
+        ).join(" ");
+        const elevenSentences = `${tenSentences} Rule 11 exceeds cap.`;
 
         yield* pinClock;
         yield* Effect.gen(function* () {
           const tooLong = yield* callWithFailure("ec_lesson_add", {
             checklistItemId: "slice-1",
-            text: "First check handlers.ts before editing. Second run vp test run. Third verify lint passes.",
+            text: elevenSentences,
           });
-          expect(tooLong).toMatchObject({ code: "invalid_request" });
+          expect(tooLong).toEqual({
+            code: "invalid_request",
+            message:
+              "Checklist-linked lessons must be concise 1-10 sentence rules (got 11 sentences).",
+          });
           expect(yield* fs.exists(path.join(realRoot, ".agents", "lessons.md"))).toBe(false);
 
           const blankId = yield* callWithFailure("ec_lesson_add", {
@@ -1738,6 +1761,18 @@ it.effect(
           });
           expect(missingId).toMatchObject({ code: "invalid_request" });
           expect(yield* fs.exists(path.join(realRoot, ".agents", "lessons.md"))).toBe(false);
+
+          const acceptedTen = yield* call("ec_lesson_add", {
+            checklistItemId: "slice-2",
+            text: tenSentences,
+          });
+          const tenLesson = acceptedTen?.lesson as LessonEntry | undefined;
+          expect(acceptedTen).toMatchObject({
+            root: realRoot,
+            deduplicated: false,
+            checklistItemId: "slice-2",
+          });
+          expect(tenLesson?.id).toMatch(/^[0-9a-f]{8}$/);
 
           const accepted = yield* call("ec_lesson_add", {
             checklistItemId: "slice-1",
@@ -1756,6 +1791,11 @@ it.effect(
             id: "slice-1",
             lessonDistillationStatus: "distilled",
             distilledLessonId: lesson!.id,
+          });
+          expect(checklist.items[1]).toMatchObject({
+            id: "slice-2",
+            lessonDistillationStatus: "distilled",
+            distilledLessonId: tenLesson!.id,
           });
         }).pipe(
           Effect.provide(
@@ -1869,9 +1909,15 @@ it.effect(
         yield* pinClock;
         yield* Effect.gen(function* () {
           const rejected = yield* callWithFailure("ec_lesson_add", {
-            text: "First sentence. Second sentence. Third sentence.",
+            text: Array.from({ length: 11 }, (_, index) => `Sentence ${index + 1} fails.`).join(
+              " ",
+            ),
           });
-          expect(rejected).toMatchObject({ code: "invalid_request" });
+          expect(rejected).toEqual({
+            code: "invalid_request",
+            message:
+              "Checklist-linked lessons must be concise 1-10 sentence rules (got 11 sentences).",
+          });
 
           const linked = yield* call("ec_lesson_add", {
             text: "Keep delegated `checklistItemId` fallback scoped to unsettled tasks. Record the resulting ID on the checklist item.",
@@ -2010,6 +2056,242 @@ it.effect(
           lessonDistillationStatus: "distilled",
           distilledLessonId: lesson.id,
         });
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_lesson_read aligns schema and runtime limit/maxBytes boundaries, defaults, UTF-8 truncation, and 500-char text cap",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const shortRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-limit-short-" }),
+        );
+        const multibyteRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-limit-utf8-" }),
+        );
+        const addRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-text-cap-" }),
+        );
+
+        const buildLessonsDoc = (count: number, makeText: (index: number) => string) => {
+          const lines = ["## 2026-11-18", ""];
+          for (let i = 1; i <= count; i += 1) {
+            const id = i.toString(16).padStart(8, "0");
+            const updatedAt = DateTime.formatIso(DateTime.makeUnsafe(PINNED_TIME + i * 1_000));
+            lines.push(`- ${id} ${makeText(i)}`);
+            lines.push(`  <!-- ec_lesson: {"updatedAt":"${updatedAt}","occurrences":1} -->`);
+          }
+          return `${lines.join("\n")}\n`;
+        };
+
+        const callSchemaRejection = (name: ToolName, params: Record<string, unknown>) =>
+          Effect.exit(call(name, params)).pipe(
+            Effect.map((exit) => {
+              expect(Exit.isFailure(exit)).toBe(true);
+              if (Exit.isSuccess(exit)) return "";
+              const error = Cause.squash(exit.cause);
+              expect(AiError.isAiError(error)).toBe(true);
+              if (AiError.isAiError(error)) {
+                expect(error.reason._tag).toBe("ToolParameterValidationError");
+                return error.reason.message;
+              }
+              return String(error);
+            }),
+          );
+
+        const callRawHandlerFailure = (name: ToolName, params: Record<string, unknown>) =>
+          Effect.gen(function* () {
+            const ctx = yield* Effect.context<never>();
+            const entry = ctx.mapUnsafe.get(LessonToolkit.tools[name].id) as
+              | {
+                  readonly handler: (
+                    input: Record<string, unknown>,
+                  ) => Effect.Effect<unknown, OrchestratorMcpFailure>;
+                }
+              | undefined;
+            expect(entry).toBeDefined();
+            const exit = yield* Effect.exit(entry!.handler(params));
+            if (Exit.isSuccess(exit)) {
+              return exit.value;
+            }
+            const error = Cause.squash(exit.cause);
+            return isOrchestratorMcpFailure(error)
+              ? ({ code: error.code, message: error.message } satisfies Record<string, unknown>)
+              : ({ code: "unexpected", message: String(error) } satisfies Record<string, unknown>);
+          });
+
+        yield* fs.makeDirectory(path.join(shortRoot, ".agents"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(shortRoot, ".agents", "lessons.md"),
+          buildLessonsDoc(105, (i) => `Short lesson entry ${String(i).padStart(3, "0")}.`),
+        );
+
+        const multibyteSuffix = "日本語🚀".repeat(55);
+        const multibyteTexts = new Map<string, string>();
+        yield* fs.makeDirectory(path.join(multibyteRoot, ".agents"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(multibyteRoot, ".agents", "lessons.md"),
+          buildLessonsDoc(100, (i) => {
+            const id = i.toString(16).padStart(8, "0");
+            const text = `UTF8 lesson ${String(i).padStart(3, "0")} ${multibyteSuffix}`;
+            multibyteTexts.set(id, text);
+            return text;
+          }),
+        );
+
+        const decodeRead = Schema.decodeUnknownEffect(
+          LessonToolkit.tools.ec_lesson_read.parametersSchema,
+        );
+        for (const valid of [
+          {},
+          { limit: 1 },
+          { limit: 60 },
+          { limit: 100 },
+          { maxBytes: 2 },
+          { maxBytes: 256 },
+          { maxBytes: 32_768 },
+          { maxBytes: 65_536 },
+        ]) {
+          expect(Exit.isSuccess(yield* Effect.exit(decodeRead(valid)))).toBe(true);
+        }
+        for (const invalid of [
+          { limit: 0 },
+          { limit: 101 },
+          { maxBytes: 1 },
+          { maxBytes: 65_537 },
+        ]) {
+          expect(Exit.isFailure(yield* Effect.exit(decodeRead(invalid)))).toBe(true);
+        }
+
+        yield* pinClock;
+        yield* Effect.gen(function* () {
+          const defaulted = yield* call("ec_lesson_read", {});
+          const defaultedLessons = defaulted?.lessons as Array<{ id: string; text: string }>;
+          expect(defaultedLessons).toHaveLength(60);
+          expect(defaulted?.truncated).toBe(true);
+          expect(defaultedLessons[0]?.id).toBe((46).toString(16).padStart(8, "0"));
+          expect(defaultedLessons.at(-1)?.id).toBe((105).toString(16).padStart(8, "0"));
+
+          const one = yield* call("ec_lesson_read", { limit: 1 });
+          expect(one?.lessons).toHaveLength(1);
+          expect(one?.truncated).toBe(true);
+
+          const sixty = yield* call("ec_lesson_read", { limit: 60 });
+          expect(sixty?.lessons).toHaveLength(60);
+          expect(sixty?.truncated).toBe(true);
+
+          const hundred = yield* call("ec_lesson_read", { limit: 100 });
+          expect(hundred?.lessons).toHaveLength(100);
+          expect(hundred?.truncated).toBe(true);
+
+          expect(yield* callSchemaRejection("ec_lesson_read", { limit: 0 })).toContain("1");
+          expect(yield* callSchemaRejection("ec_lesson_read", { limit: 101 })).toContain("100");
+          expect(yield* callRawHandlerFailure("ec_lesson_read", { limit: 0 })).toEqual({
+            code: "invalid_request",
+            message: "Lesson read limit must be between 1 and 100.",
+          });
+          expect(yield* callRawHandlerFailure("ec_lesson_read", { limit: 101 })).toEqual({
+            code: "invalid_request",
+            message: "Lesson read limit must be between 1 and 100.",
+          });
+
+          expect(yield* callSchemaRejection("ec_lesson_read", { maxBytes: 1 })).toContain("2");
+          expect(yield* callRawHandlerFailure("ec_lesson_read", { maxBytes: 1 })).toEqual({
+            code: "invalid_request",
+            message: "Lesson read maxBytes must be between 2 and 65536.",
+          });
+          expect(yield* call("ec_lesson_read", { maxBytes: 2 })).toEqual({
+            lessons: [],
+            truncated: true,
+          });
+          const small = yield* call("ec_lesson_read", { maxBytes: 256 });
+          const smallLessons = small?.lessons as Array<{ id: string; text: string }>;
+          expect(smallLessons.length).toBeGreaterThan(0);
+          expect(small?.truncated).toBe(true);
+          expect(Buffer.byteLength(JSON.stringify(smallLessons), "utf8")).toBeLessThanOrEqual(256);
+
+          expect(yield* callSchemaRejection("ec_lesson_read", { maxBytes: 65_537 })).toContain(
+            "65536",
+          );
+          expect(yield* callRawHandlerFailure("ec_lesson_read", { maxBytes: 65_537 })).toEqual({
+            code: "invalid_request",
+            message: "Lesson read maxBytes must be between 2 and 65536.",
+          });
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: shortRoot })));
+
+        yield* Effect.gen(function* () {
+          const defaulted = yield* call("ec_lesson_read", {});
+          const defaultedLessons = defaulted?.lessons as Array<{
+            id: string;
+            date: string;
+            text: string;
+          }>;
+          const defaultedBytes = Buffer.byteLength(JSON.stringify(defaultedLessons), "utf8");
+          expect(defaulted?.truncated).toBe(true);
+          expect(defaultedLessons.length).toBeGreaterThan(0);
+          expect(defaultedLessons.length).toBeLessThan(60);
+          expect(defaultedBytes).toBeGreaterThan(16_384);
+          expect(defaultedBytes).toBeLessThanOrEqual(32_768);
+
+          const explicitDefaultBytes = yield* call("ec_lesson_read", {
+            limit: 100,
+            maxBytes: 32_768,
+          });
+          expect(explicitDefaultBytes).toEqual(defaulted);
+
+          const maxCap = yield* call("ec_lesson_read", { limit: 100, maxBytes: 65_536 });
+          const maxCapLessons = maxCap?.lessons as Array<{
+            id: string;
+            date: string;
+            text: string;
+          }>;
+          const maxCapBytes = Buffer.byteLength(JSON.stringify(maxCapLessons), "utf8");
+          expect(maxCap?.truncated).toBe(true);
+          expect(maxCapLessons.length).toBeGreaterThan(defaultedLessons.length);
+          expect(maxCapBytes).toBeGreaterThan(32_768);
+          expect(maxCapBytes).toBeLessThanOrEqual(65_536);
+
+          for (const entry of maxCapLessons) {
+            expect(entry.text).toBe(multibyteTexts.get(entry.id));
+            expect(entry.text).not.toContain("\uFFFD");
+          }
+
+          const nextDroppedId = (100 - maxCapLessons.length).toString(16).padStart(8, "0");
+          const nextDroppedEntry = {
+            id: nextDroppedId,
+            date: "2026-11-18",
+            text: multibyteTexts.get(nextDroppedId)!,
+          };
+          expect(
+            Buffer.byteLength(JSON.stringify([nextDroppedEntry, ...maxCapLessons]), "utf8"),
+          ).toBeGreaterThan(65_536);
+        }).pipe(
+          Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: multibyteRoot })),
+        );
+
+        const decodeAdd = Schema.decodeUnknownEffect(
+          LessonToolkit.tools.ec_lesson_add.parametersSchema,
+        );
+        const exact500 = `Keep text cap ${"a".repeat(500 - "Keep text cap ".length)}`;
+        const over500 = `${exact500}b`;
+        expect(exact500).toHaveLength(500);
+        expect(over500).toHaveLength(501);
+        expect(Exit.isSuccess(yield* Effect.exit(decodeAdd({ text: exact500 })))).toBe(true);
+        expect(Exit.isFailure(yield* Effect.exit(decodeAdd({ text: over500 })))).toBe(true);
+
+        yield* Effect.gen(function* () {
+          const accepted = yield* call("ec_lesson_add", { text: exact500 });
+          expect(accepted?.lesson).toMatchObject({ text: exact500 });
+          expect(yield* callSchemaRejection("ec_lesson_add", { text: over500 })).toContain("500");
+          expect(yield* callRawHandlerFailure("ec_lesson_add", { text: over500 })).toEqual({
+            code: "invalid_request",
+            message: "Lesson text must be 1 to 500 characters after trimming.",
+          });
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: addRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

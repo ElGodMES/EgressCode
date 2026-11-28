@@ -513,8 +513,8 @@ describe("SubagentTokenBudgetGuard Usage Saver integration & resumedFromTaskId c
       usageSaver: { mode: "efficiency-first", preserveVerificationQuality: true },
     });
     assert.strictEqual(eff.source, "usage_saver");
-    assert.deepStrictEqual(eff.tokenBudget, { soft: 24_000, hard: 40_000 });
-    assert.strictEqual(eff.durationLimitMs, 120_000);
+    assert.deepStrictEqual(eff.tokenBudget, { soft: 48_000, hard: 80_000 });
+    assert.strictEqual(eff.durationLimitMs, 240_000);
 
     const custom = resolveEffectiveSubagentBudget({
       usageSaver: {
@@ -534,14 +534,14 @@ describe("SubagentTokenBudgetGuard Usage Saver integration & resumedFromTaskId c
     });
     assert.strictEqual(explicit.source, "explicit");
     assert.deepStrictEqual(explicit.tokenBudget, { soft: 5_000, hard: 9_000 });
-    assert.strictEqual(explicit.durationLimitMs, 120_000);
+    assert.strictEqual(explicit.durationLimitMs, 240_000);
 
     // Verification roles with preserveVerificationQuality keep advisory soft warning only.
     const verifier = resolveEffectiveSubagentBudget({
       usageSaver: { mode: "efficiency-first", preserveVerificationQuality: true },
       isVerificationRole: true,
     });
-    assert.deepStrictEqual(verifier.tokenBudget, { soft: 24_000 });
+    assert.deepStrictEqual(verifier.tokenBudget, { soft: 48_000 });
     assert.strictEqual(verifier.durationLimitMs, undefined);
   });
 

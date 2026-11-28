@@ -1,11 +1,14 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ExecutionModeTransition,
+  MAX_VERIFICATION_EVIDENCE_PER_ITEM,
   NodeId,
   OrchestratorMcpFailure,
   type OrchestrationV2Subagent,
+  OrchestrationV2ThreadScratchpad,
   type OrchestrationV2ThreadScratchpadItem,
   type OrchestrationV2ThreadShell,
   type Project,
@@ -13,7 +16,14 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@egresscode/contracts";
-import { MAX_TEAM_SCRATCHPAD_FILE_BYTES, serializeScratchpad } from "@egresscode/shared/scratchpad";
+import {
+  DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+  MAX_TEAM_SCRATCHPAD_FILE_BYTES,
+  MAX_THREAD_SCRATCHPAD_WS_LIMIT,
+  MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES,
+  appendScratchpadNote,
+  serializeScratchpad,
+} from "@egresscode/shared/scratchpad";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -39,10 +49,12 @@ import {
   findOverlappingTeamReservations,
   listTeamCompletionReceipts,
   listTeamReservations,
+  mutateTeamChecklist,
   mutateTeamScratchpad,
   readFullTeamScratchpad,
   readTeamDelegatedTaskContext,
   readTeamScratchpad,
+  recordAdaptiveStateToScratchpadStore,
   recordChecklistVerificationAttempt,
   recordTeamCompletionReceipt,
   recordTeamDelegatedTaskContext,
@@ -72,6 +84,7 @@ import { ScratchpadToolkit } from "./tools.ts";
 const environmentId = EnvironmentId.make("environment:scratchpad");
 const PINNED_TIME = Date.UTC(2026, 10, 18, 18, 0, 0);
 const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
+const isExecutionModeTransition = Schema.is(ExecutionModeTransition);
 
 const pinClock = TestClock.adjust(Duration.millis(PINNED_TIME));
 
@@ -479,7 +492,7 @@ it.effect(
           const mediumRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
           expect(mediumRead?.truncated).toBe(false);
 
-          const longNote = `HEAD-${"a".repeat(39_990)}-TAIL`;
+          const longNote = `HEAD-${"a".repeat(DEFAULT_SCRATCHPAD_READ_MAX_BYTES + 1_000)}-TAIL`;
           yield* lastResult(
             toolkit.handle("ec_scratchpad", {
               action: "write",
@@ -491,7 +504,9 @@ it.effect(
             toolkit.handle("ec_scratchpad", { action: "read" }),
           );
           expect(defaultRead?.truncated).toBe(true);
-          expect(Buffer.byteLength(defaultRead?.notes ?? "", "utf8")).toBe(32_768);
+          expect(Buffer.byteLength(defaultRead?.notes ?? "", "utf8")).toBe(
+            DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+          );
           expect(defaultRead?.notes?.endsWith("-TAIL")).toBe(true);
 
           const smallerRead = yield* lastResult(
@@ -1910,27 +1925,27 @@ it.effect(
             scratchpadPath,
             serializeScratchpad({
               checklist,
-              notes: `### [Old]\n${"🚀".repeat(180_000)}\n\n### [Retained]\nKeep this note`,
+              notes: `### [Old]\n${"🚀".repeat(1_800_000)}\n\n### [Retained]\nKeep this note`,
             }),
           );
           const append = yield* mutateTeamScratchpad(scope, {
             action: "append",
             author: "Newest",
-            note: "日".repeat(150_000),
+            note: "日".repeat(1_500_000),
           });
           const pruned = yield* fs.readFileString(scratchpadPath);
           expect(Buffer.byteLength(pruned)).toBeLessThanOrEqual(MAX_TEAM_SCRATCHPAD_FILE_BYTES);
-          expect(pruned).not.toContain("### [Old]");
-          expect(pruned).toContain("### [Retained]");
-          expect(pruned).toContain("### [Newest]");
-          expect(pruned).toContain("Keep this item");
+          expect(pruned.includes("### [Old]")).toBe(false);
+          expect(pruned.includes("### [Retained]")).toBe(true);
+          expect(pruned.includes("### [Newest]")).toBe(true);
+          expect(pruned.includes("Keep this item")).toBe(true);
           for (const action of ["write", "append"] as const) {
             const error = yield* mutateTeamScratchpad(scope, {
               action,
               expectedRevision: append.revision,
-              note: "🚀".repeat(262_145),
+              note: "🚀".repeat(2_621_441),
             }).pipe(Effect.flip);
-            expect(error.message).toContain("1 MiB of UTF-8");
+            expect(error.message).toContain("10 MiB of UTF-8");
           }
           expect(yield* fs.readFileString(scratchpadPath)).toBe(pruned);
         }).pipe(Effect.provide(makeLayer(threadId, false)));
@@ -3711,6 +3726,2182 @@ it.effect(
         expect(done?.status).toBe("completed");
         expect(done?.lessonDistillationStatus).toBe("distilled");
         expect(done?.distilledLessonId).toBe("les-12345678");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it("validates aligned ec_checklist and ec_scratchpad MCP schema limits", () => {
+  const decodeChecklistParams = Schema.decodeUnknownSync(
+    ScratchpadToolkit.tools.ec_checklist.parametersSchema,
+  );
+  const decodeScratchpadParams = Schema.decodeUnknownSync(
+    ScratchpadToolkit.tools.ec_scratchpad.parametersSchema,
+  );
+
+  const makeEvidence = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      kind: "test" as const,
+      passed: true,
+      summary: `Verification check #${index + 1}`,
+      recordedAt: "2026-11-24T08:30:00.000Z",
+    }));
+
+  expect(MAX_VERIFICATION_EVIDENCE_PER_ITEM).toBe(100);
+  expect(
+    decodeChecklistParams({
+      action: "update_item",
+      id: "evidence-item",
+      verificationEvidence: makeEvidence(51),
+    }).verificationEvidence,
+  ).toHaveLength(51);
+  expect(
+    decodeChecklistParams({
+      action: "update_item",
+      id: "evidence-item",
+      verificationEvidence: makeEvidence(MAX_VERIFICATION_EVIDENCE_PER_ITEM),
+    }).verificationEvidence,
+  ).toHaveLength(100);
+  expect(() =>
+    decodeChecklistParams({
+      action: "update_item",
+      id: "evidence-item",
+      verificationEvidence: makeEvidence(MAX_VERIFICATION_EVIDENCE_PER_ITEM + 1),
+    }),
+  ).toThrow();
+
+  const hundredFiles = Array.from({ length: 100 }, (_, index) => `src/file-${index + 1}.ts`);
+  expect(
+    decodeScratchpadParams({
+      action: "read",
+      limit: MAX_THREAD_SCRATCHPAD_WS_LIMIT,
+      tail: MAX_THREAD_SCRATCHPAD_WS_LIMIT,
+      maxBytes: DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+    }),
+  ).toMatchObject({
+    limit: 400,
+    tail: 400,
+    maxBytes: 327_680,
+  });
+  expect(() =>
+    decodeScratchpadParams({ action: "read", limit: MAX_THREAD_SCRATCHPAD_WS_LIMIT + 1 }),
+  ).toThrow();
+  expect(() =>
+    decodeScratchpadParams({ action: "read", tail: MAX_THREAD_SCRATCHPAD_WS_LIMIT + 1 }),
+  ).toThrow();
+  expect(() =>
+    decodeScratchpadParams({
+      action: "read",
+      maxBytes: DEFAULT_SCRATCHPAD_READ_MAX_BYTES + 1,
+    }),
+  ).toThrow();
+  expect(
+    decodeScratchpadParams({
+      action: "append",
+      note: "files check",
+      files: hundredFiles,
+    }).files,
+  ).toHaveLength(100);
+  expect(() =>
+    decodeScratchpadParams({
+      action: "append",
+      note: "too many files",
+      files: [...hundredFiles, "src/file-101.ts"],
+    }),
+  ).toThrow();
+  expect(
+    decodeScratchpadParams({
+      action: "write",
+      note: "a".repeat(MAX_TEAM_SCRATCHPAD_FILE_BYTES),
+    }).note?.length,
+  ).toBe(MAX_TEAM_SCRATCHPAD_FILE_BYTES);
+  expect(() =>
+    decodeScratchpadParams({
+      action: "write",
+      note: "a".repeat(MAX_TEAM_SCRATCHPAD_FILE_BYTES + 1),
+    }),
+  ).toThrow();
+});
+
+it.effect(
+  "enforces aligned verificationEvidence, scratchpad MCP, multibyte file, and WS page limits",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "scratchpad-aligned-limits-" });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-aligned-limits");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const decodeWireScratchpad = Schema.decodeUnknownEffect(OrchestrationV2ThreadScratchpad);
+        const encodeWireScratchpad = Schema.encodeEffect(OrchestrationV2ThreadScratchpad);
+        const makeEvidence = (count: number) =>
+          Array.from({ length: count }, (_, index) => ({
+            kind: "test" as const,
+            passed: true,
+            summary: `Verification check #${index + 1}`,
+            recordedAt: "2026-11-24T08:30:00.000Z",
+          }));
+        const hundredFiles = Array.from({ length: 100 }, (_, index) => `src/file-${index + 1}.ts`);
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+
+          yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: [
+                { id: "legacy-item", text: "Legacy without evidence", status: "completed" },
+                {
+                  id: "evidence-item",
+                  text: "Track many verification runs",
+                  status: "in_progress",
+                },
+              ],
+            }),
+          );
+
+          for (const count of [51, MAX_VERIFICATION_EVIDENCE_PER_ITEM]) {
+            const updated = yield* lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "update_item",
+                id: "evidence-item",
+                verificationEvidence: makeEvidence(count),
+              }),
+            );
+            expect(
+              updated?.items.find((item) => item.id === "evidence-item")?.verificationEvidence,
+            ).toHaveLength(count);
+
+            const persisted = yield* readTeamScratchpad(teamThreadId);
+            const decodedWire = yield* decodeWireScratchpad(persisted);
+            const roundTripped = yield* encodeWireScratchpad(decodedWire);
+            const wireLegacy = roundTripped.checklist.find((item) => item.id === "legacy-item");
+            const wireItem = roundTripped.checklist.find((item) => item.id === "evidence-item");
+            expect(wireLegacy?.verificationEvidence).toBeUndefined();
+            expect(wireItem?.verificationEvidence).toHaveLength(count);
+          }
+
+          const persistenceOverflow = yield* expectMcpFailure(
+            mutateTeamChecklist(scope, {
+              action: "update_item",
+              id: "evidence-item",
+              verificationEvidence: makeEvidence(MAX_VERIFICATION_EVIDENCE_PER_ITEM + 1),
+            }),
+          );
+          expect(persistenceOverflow.code).toBe("invalid_request");
+          expect(persistenceOverflow.message).toMatch(/at most 100/i);
+
+          const persistedAfterOverflow = yield* readTeamScratchpad(teamThreadId);
+          const survivedItem = persistedAfterOverflow.checklist.find(
+            (item) => item.id === "evidence-item",
+          );
+          expect(survivedItem?.verificationEvidence).toHaveLength(
+            MAX_VERIFICATION_EVIDENCE_PER_ITEM,
+          );
+          expect(survivedItem?.verificationEvidence?.[0]?.summary).toBe("Verification check #1");
+          expect(
+            survivedItem?.verificationEvidence?.[MAX_VERIFICATION_EVIDENCE_PER_ITEM - 1]?.summary,
+          ).toBe("Verification check #100");
+
+          let manyEntriesRaw = "";
+          const baseMs = PINNED_TIME;
+          for (let index = 1; index <= 405; index += 1) {
+            manyEntriesRaw = appendScratchpadNote(manyEntriesRaw, {
+              author: "Coder",
+              note: `Entry #${index} ${"x".repeat(3_050)}`,
+              timestamp: DateTime.formatIso(DateTime.makeUnsafe(baseMs + index * 1_000)),
+            }).content;
+          }
+          yield* fs.makeDirectory(scope.dir, { recursive: true });
+          yield* fs.writeFileString(scope.scratchpadPath, manyEntriesRaw);
+
+          const read150 = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              limit: 150,
+              maxBytes: DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+            }),
+          );
+          expect(read150?.truncated).toBe(true);
+          expect(Buffer.byteLength(read150?.notes ?? "", "utf8")).toBeLessThanOrEqual(
+            DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+          );
+          expect(read150?.notes).toContain("Entry #405 ");
+
+          let compactEntriesRaw = "";
+          for (let index = 1; index <= 405; index += 1) {
+            compactEntriesRaw = appendScratchpadNote(compactEntriesRaw, {
+              author: "Coder",
+              note: `Compact #${index}`,
+              timestamp: DateTime.formatIso(DateTime.makeUnsafe(baseMs + index * 1_000)),
+            }).content;
+          }
+          yield* fs.writeFileString(scope.scratchpadPath, compactEntriesRaw);
+
+          const read250 = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", limit: 250 }),
+          );
+          expect(read250?.truncated).toBe(true);
+          const read250Blocks = (read250?.notes ?? "").split("\n\n");
+          expect(read250Blocks).toHaveLength(250);
+          expect(read250Blocks).toEqual(
+            Array.from({ length: 250 }, (_, offset) => `### [Coder]\nCompact #${offset + 156}`),
+          );
+
+          const tail400 = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", tail: 400 }),
+          );
+          expect(tail400?.truncated).toBe(true);
+          const tail400Blocks = (tail400?.notes ?? "").split("\n\n");
+          expect(tail400Blocks).toHaveLength(400);
+          expect(tail400Blocks).toEqual(
+            Array.from({ length: 400 }, (_, offset) => `### [Coder]\nCompact #${offset + 6}`),
+          );
+
+          // Exercise the WS scratchpad page path at 400 entries and >1.2 MiB payload.
+          yield* fs.writeFileString(scope.scratchpadPath, manyEntriesRaw);
+          const wsLarge400 = yield* readTeamScratchpad(teamThreadId, {
+            limit: MAX_THREAD_SCRATCHPAD_WS_LIMIT,
+            maxBytes: MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES,
+          });
+          const wsLarge400Wire = yield* decodeWireScratchpad(wsLarge400);
+          expect(wsLarge400Wire.entries).toHaveLength(400);
+          expect(wsLarge400Wire.truncated).toBe(true);
+          expect(wsLarge400Wire.nextCursor).not.toBeNull();
+          expect(Buffer.byteLength(wsLarge400Wire.notes, "utf8")).toBeGreaterThan(1_200_000);
+          expect(Buffer.byteLength(wsLarge400Wire.notes, "utf8")).toBeLessThanOrEqual(
+            MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES,
+          );
+
+          // Exercise exact 1,310,720-byte WS page cap and cursor continuation.
+          const singleHuge = appendScratchpadNote("", {
+            author: "Coder",
+            note: `WS-START-${"z".repeat(1_350_000)}-WS-END`,
+            timestamp: DateTime.formatIso(DateTime.makeUnsafe(baseMs + 900_000)),
+          }).content;
+          yield* fs.writeFileString(scope.scratchpadPath, singleHuge);
+          const wsMaxBytesPage = yield* readTeamScratchpad(teamThreadId, {
+            limit: MAX_THREAD_SCRATCHPAD_WS_LIMIT,
+            maxBytes: MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES,
+          });
+          const wsMaxBytesWire = yield* decodeWireScratchpad(wsMaxBytesPage);
+          expect(Buffer.byteLength(wsMaxBytesWire.notes, "utf8")).toBe(
+            MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES,
+          );
+          expect(wsMaxBytesWire.notes.endsWith("-WS-END")).toBe(true);
+          expect(wsMaxBytesWire.truncated).toBe(true);
+          expect(wsMaxBytesWire.nextCursor).not.toBeNull();
+          const wsRemainder = yield* readTeamScratchpad(teamThreadId, {
+            cursor: wsMaxBytesWire.nextCursor!,
+            maxBytes: MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES,
+          });
+          expect(wsRemainder.notes.startsWith("### [Coder]\nWS-START-")).toBe(true);
+          expect(wsRemainder.truncated).toBe(false);
+
+          // Exercise explicit 327,680-byte MCP read.
+          const explicitMaxRead = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              maxBytes: DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+            }),
+          );
+          expect(explicitMaxRead?.truncated).toBe(true);
+          expect(Buffer.byteLength(explicitMaxRead?.notes ?? "", "utf8")).toBe(
+            DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+          );
+          expect(explicitMaxRead?.notes?.endsWith("-WS-END")).toBe(true);
+
+          // Exercise 100 files accepted on ec_scratchpad and multibyte overflow preserving prior bytes.
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "write",
+              author: "Coder",
+              note: "Baseline before files and overflow",
+              expectedRevision: explicitMaxRead!.revision,
+            }),
+          );
+          const withHundredFiles = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              kind: "file_ref",
+              note: "Indexed 100 touched files",
+              files: hundredFiles,
+            }),
+          );
+          expect(withHundredFiles?.entryId).toBeDefined();
+          const byLastFile = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              files: [hundredFiles[99]!],
+            }),
+          );
+          expect(byLastFile?.entries?.[0]?.metadata?.files).toHaveLength(100);
+
+          const beforeOverflow = yield* fs.readFileString(scope.scratchpadPath);
+          const multibyteOverflow = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "append",
+                author: "Coder",
+                // 2,621,430 rockets = 10,485,720 UTF-8 bytes (< 10 MiB alone) and 5,242,860 UTF-16 units,
+                // so schema accepts it while whole-file UTF-8 byte accounting (with header/marker) rejects it.
+                note: "🚀".repeat(2_621_430),
+              }),
+            ),
+          );
+          expect(multibyteOverflow.code).toBe("invalid_request");
+          expect(multibyteOverflow.message).toContain("10 MiB of UTF-8");
+          expect(yield* fs.readFileString(scope.scratchpadPath)).toBe(beforeOverflow);
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("preserves 48-char slug directory compatibility for long alphanumeric thread IDs", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "scratchpad-legacy-slug-" });
+      const configLayer = Layer.succeedContext(
+        yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+      );
+      const longThreadId = ThreadId.make(
+        "legacyAlphaNum0123456789abcdef0123456789abcdef0123456789",
+      );
+      const makeLayer = makeCallerLayer(
+        { [longThreadId]: liveThreadShell(longThreadId) },
+        configLayer,
+      );
+      yield* pinClock;
+
+      // Compute the pre-upgrade 48-char slug + 12-char FNV-1a directory name independently.
+      const hashThreadId = (value: string): string => {
+        const bytes = new TextEncoder().encode(value);
+        let h1 = 0x811c9dc5;
+        let h2 = 0x050c5d1f;
+        for (const byte of bytes) {
+          h1 = Math.imul(h1 ^ byte, 0x01000193) >>> 0;
+          h2 = Math.imul(h2 ^ byte, 0x01000193) >>> 0;
+        }
+        return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`.slice(
+          0,
+          12,
+        );
+      };
+      const config = yield* Effect.provide(ServerConfig.ServerConfig, configLayer);
+      const legacyDirName = `${longThreadId.slice(0, 48)}-${hashThreadId(longThreadId)}`;
+      const legacyDir = path.join(config.stateDir, TEAM_SCRATCHPAD_ROOT_DIR, legacyDirName);
+      const seededRaw = appendScratchpadNote("", {
+        author: "Coder",
+        note: "Pre-upgrade long-thread scratchpad state",
+        timestamp: DateTime.formatIso(DateTime.makeUnsafe(PINNED_TIME)),
+      }).content;
+      yield* fs.makeDirectory(legacyDir, { recursive: true });
+      yield* fs.writeFileString(path.join(legacyDir, "scratchpad.md"), seededRaw);
+
+      const scope = yield* teamScratchpadScope(longThreadId).pipe(Effect.provide(configLayer));
+      expect(path.basename(scope.dir)).toBe(legacyDirName);
+      expect(yield* fs.readFileString(scope.scratchpadPath)).toBe(seededRaw);
+
+      const readResult = yield* readTeamScratchpad(longThreadId).pipe(
+        Effect.provide(makeLayer(longThreadId, false)),
+      );
+      expect(readResult.notes).toContain("Pre-upgrade long-thread scratchpad state");
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "caps scratchpad-index.json at 1 MiB for a single large structured checkpoint while preserving scratchpad.md",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "scratchpad-index-cap-" });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-index-cap");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+        const checkpointBody = `CKPT-START-${"c".repeat(1_200_000 - 20)}-CKPT-END`;
+        expect(Buffer.byteLength(checkpointBody, "utf8")).toBe(1_200_000);
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const appended = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              kind: "checkpoint",
+              heading: "Huge checkpoint",
+              note: checkpointBody,
+            }),
+          );
+          expect(appended?.entryId).toBeDefined();
+
+          const indexRaw = yield* fs.readFileString(indexPath);
+          const indexBytes = Buffer.byteLength(indexRaw, "utf8");
+          expect(indexBytes).toBeGreaterThan(0);
+          expect(indexBytes).toBeLessThanOrEqual(1_048_576);
+          const parsedIndex = JSON.parse(indexRaw) as {
+            readonly entries: ReadonlyArray<{
+              readonly id: string;
+              readonly text: string;
+              readonly body: string;
+              readonly metadata: { readonly kind: string };
+            }>;
+          };
+          expect(parsedIndex.entries).toHaveLength(1);
+          expect(parsedIndex.entries[0]?.id).toBe(appended?.entryId);
+          expect(parsedIndex.entries[0]?.metadata.kind).toBe("checkpoint");
+          expect(parsedIndex.entries[0]?.body.startsWith("CKPT-START-")).toBe(true);
+
+          const fullMarkdown = yield* fs.readFileString(scope.scratchpadPath);
+          expect(fullMarkdown).toContain(checkpointBody);
+
+          // Also verify multibyte UTF-8 + JSON-escaped characters stay <= 1 MiB and valid UTF-8.
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "clear",
+              expectedRevision: appended!.revision,
+            }),
+          );
+          const multibyteEscaped = `MB-START-${'🚀"'.repeat(160_000)}-MB-END`;
+          const appendedMultibyte = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              kind: "checkpoint",
+              note: multibyteEscaped,
+            }),
+          );
+          expect(appendedMultibyte?.entryId).toBeDefined();
+          const multibyteIndexRaw = yield* fs.readFileString(indexPath);
+          expect(Buffer.byteLength(multibyteIndexRaw, "utf8")).toBeLessThanOrEqual(1_048_576);
+          expect(multibyteIndexRaw).not.toContain("\uFFFD");
+          const parsedMultibyte = JSON.parse(multibyteIndexRaw) as {
+            readonly entries: ReadonlyArray<{ readonly id: string; readonly body: string }>;
+          };
+          expect(parsedMultibyte.entries).toHaveLength(1);
+          expect(parsedMultibyte.entries[0]?.id).toBe(appendedMultibyte?.entryId);
+          expect(parsedMultibyte.entries[0]?.body.startsWith("MB-START-")).toBe(true);
+          expect(yield* fs.readFileString(scope.scratchpadPath)).toContain(multibyteEscaped);
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "preserves checkpoint metadata lookup across index compaction and subsequent adaptive-state updates",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-compacted-ckpt-lookup-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-compacted-ckpt-lookup");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+        const checkpointBody = `CKPT-START-${"k".repeat(1_200_000 - 20)}-CKPT-END`;
+        expect(Buffer.byteLength(checkpointBody, "utf8")).toBe(1_200_000);
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const appended = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              kind: "checkpoint",
+              heading: "Compacted checkpoint without idempotencyKey",
+              note: checkpointBody,
+            }),
+          );
+          expect(appended?.entryId).toBeDefined();
+
+          const compactedIndexRaw = yield* fs.readFileString(indexPath);
+          expect(Buffer.byteLength(compactedIndexRaw, "utf8")).toBeLessThanOrEqual(1_048_576);
+
+          const filtered = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              kind: "checkpoint",
+            }),
+          );
+          expect(filtered?.entries).toHaveLength(1);
+          expect(filtered?.entries?.[0]?.metadata?.id).toBe(appended?.entryId);
+          expect(filtered?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
+          expect(filtered?.truncated).toBe(true);
+          expect(filtered?.notes).toContain("-CKPT-END");
+          expect(Buffer.byteLength(filtered?.notes ?? "", "utf8")).toBeGreaterThan(0);
+          expect(Buffer.byteLength(filtered?.notes ?? "", "utf8")).toBeLessThanOrEqual(
+            DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+          );
+
+          const wsRead = yield* readTeamScratchpad(teamThreadId);
+          expect(wsRead.entries).toHaveLength(1);
+          expect(wsRead.entries[0]?.metadata?.id).toBe(appended?.entryId);
+          expect(wsRead.entries[0]?.metadata?.kind).toBe("checkpoint");
+
+          const moderateTransition: ExecutionModeTransition = {
+            fromMode: "augmented",
+            toMode: "team",
+            direction: "escalate",
+            rationaleSummary: "Moderate escalation after compacted checkpoint",
+            reasonCodes: ["multi_module_scope", "r".repeat(4_096)],
+            activatedCapabilities: [],
+            releasedRoles: [],
+            transitionedAt: isoAtOffsetMs(1_000),
+          };
+          expect(isExecutionModeTransition(moderateTransition)).toBe(true);
+
+          yield* recordAdaptiveStateToScratchpadStore(scope, {
+            modeTransition: moderateTransition,
+          });
+
+          const indexAfterAdaptiveRaw = yield* fs.readFileString(indexPath);
+          expect(Buffer.byteLength(indexAfterAdaptiveRaw, "utf8")).toBeLessThanOrEqual(1_048_576);
+
+          const filteredAfterAdaptive = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              kind: "checkpoint",
+            }),
+          );
+          expect(filteredAfterAdaptive?.entries).toHaveLength(1);
+          expect(filteredAfterAdaptive?.entries?.[0]?.metadata?.id).toBe(appended?.entryId);
+          expect(filteredAfterAdaptive?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
+          expect(filteredAfterAdaptive?.truncated).toBe(true);
+          expect(filteredAfterAdaptive?.notes).toContain("-CKPT-END");
+
+          const wsReadAfterAdaptive = yield* readTeamScratchpad(teamThreadId);
+          expect(wsReadAfterAdaptive.entries).toHaveLength(1);
+          expect(wsReadAfterAdaptive.entries[0]?.metadata?.id).toBe(appended?.entryId);
+          expect(wsReadAfterAdaptive.entries[0]?.metadata?.kind).toBe("checkpoint");
+          expect(wsReadAfterAdaptive.modeTransitions).toHaveLength(1);
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "rejects oversized adaptive-state updates that exceed the 1 MiB index cap without mutating disk state",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-oversized-adaptive-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-oversized-adaptive");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const appended = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              kind: "checkpoint",
+              heading: "Seeded checkpoint",
+              note: "Seeded checkpoint before oversized transition",
+            }),
+          );
+          expect(appended?.entryId).toBeDefined();
+
+          const beforeIndexRaw = yield* fs.readFileString(indexPath);
+          const beforeMarkdown = yield* fs.readFileString(scope.scratchpadPath);
+          expect(Buffer.byteLength(beforeIndexRaw, "utf8")).toBeLessThanOrEqual(1_048_576);
+
+          const oversizedTransition: ExecutionModeTransition = {
+            fromMode: "augmented",
+            toMode: "team",
+            direction: "escalate",
+            rationaleSummary: "Oversized adaptive mode transition",
+            reasonCodes: ["r".repeat(1_050_000)],
+            activatedCapabilities: [],
+            releasedRoles: [],
+            transitionedAt: isoAtOffsetMs(2_000),
+          };
+          expect(isExecutionModeTransition(oversizedTransition)).toBe(true);
+
+          const failure = yield* expectMcpFailure(
+            recordAdaptiveStateToScratchpadStore(scope, {
+              modeTransition: oversizedTransition,
+            }),
+          );
+          expect(failure.code).toBe("invalid_request");
+          expect(failure.message).toContain("1 MiB");
+
+          expect(yield* fs.readFileString(indexPath)).toBe(beforeIndexRaw);
+          expect(yield* fs.readFileString(scope.scratchpadPath)).toBe(beforeMarkdown);
+
+          const filtered = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              kind: "checkpoint",
+            }),
+          );
+          expect(filtered?.entries).toHaveLength(1);
+          expect(filtered?.entries?.[0]?.metadata?.id).toBe(appended?.entryId);
+          expect(filtered?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "does not let an older note matching a compacted checkpoint prefix steal checkpoint identity",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-prefix-collision-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const probeThreadId = ThreadId.make("thread:team-prefix-collision-probe");
+        const teamThreadId = ThreadId.make("thread:team-prefix-collision");
+        const makeLayer = makeCallerLayer(
+          {
+            [probeThreadId]: liveThreadShell(probeThreadId),
+            [teamThreadId]: liveThreadShell(teamThreadId),
+          },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const checkpointBody = `CKPT-START-${"k".repeat(1_200_000 - 20)}-CKPT-END`;
+        expect(Buffer.byteLength(checkpointBody, "utf8")).toBe(1_200_000);
+
+        const probeScope = yield* teamScratchpadScope(probeThreadId).pipe(
+          Effect.provide(configLayer),
+        );
+        const probeIndexPath = path.join(probeScope.dir, "scratchpad-index.json");
+
+        const compactedPrefix = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              kind: "checkpoint",
+              heading: "Compacted checkpoint prefix test",
+              note: checkpointBody,
+            }),
+          );
+          const probeIndex = JSON.parse(yield* fs.readFileString(probeIndexPath)) as {
+            entries: ReadonlyArray<{ text: string }>;
+          };
+          expect(probeIndex.entries).toHaveLength(1);
+          return probeIndex.entries[0]!.text;
+        }).pipe(Effect.provide(makeLayer(probeThreadId, false)));
+
+        expect(compactedPrefix.length).toBeGreaterThan(0);
+        expect(compactedPrefix).not.toContain("-CKPT-END");
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "write",
+              note: compactedPrefix,
+            }),
+          );
+
+          const appended = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              kind: "checkpoint",
+              heading: "Compacted checkpoint prefix test",
+              note: checkpointBody,
+            }),
+          );
+          expect(appended?.entryId).toBeDefined();
+
+          const parsedIndex = JSON.parse(yield* fs.readFileString(indexPath)) as {
+            entries: ReadonlyArray<{ id: string; text: string }>;
+          };
+          expect(parsedIndex.entries).toHaveLength(1);
+          expect(parsedIndex.entries[0]?.id).toBe(appended?.entryId);
+          expect(parsedIndex.entries[0]?.text).toBe(compactedPrefix);
+
+          const filtered = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              kind: "checkpoint",
+            }),
+          );
+          expect(filtered?.entries).toHaveLength(1);
+          expect(filtered?.entries?.[0]?.metadata?.id).toBe(appended?.entryId);
+          expect(filtered?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
+          expect(filtered?.notes).toContain("-CKPT-END");
+          expect(filtered?.truncated).toBe(true);
+
+          const wsRead = yield* readTeamScratchpad(teamThreadId, { maxBytes: 1_310_720 });
+          expect(wsRead.entries).toHaveLength(1);
+          expect(wsRead.entries[0]?.text).toContain("-CKPT-END");
+          expect(wsRead.entries[0]?.metadata?.id).toBe(appended?.entryId);
+          expect(wsRead.entries[0]?.metadata?.kind).toBe("checkpoint");
+          expect(wsRead.nextCursor).not.toBeNull();
+
+          const wsOlderPage = yield* readTeamScratchpad(teamThreadId, {
+            cursor: wsRead.nextCursor!,
+            maxBytes: 1_310_720,
+          });
+          expect(wsOlderPage.entries).toHaveLength(1);
+          expect(wsOlderPage.entries[0]?.text).toBe(compactedPrefix);
+          expect(wsOlderPage.entries[0]?.metadata).toBeUndefined();
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "rejects adaptive transitions that only fit under 1 MiB by discarding the final checkpoint metadata",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-final-ckpt-adaptive-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-final-ckpt-adaptive");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const appended = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              kind: "checkpoint",
+              heading: "Final checkpoint",
+              note: "Final checkpoint body before tight adaptive transition",
+            }),
+          );
+          expect(appended?.entryId).toBeDefined();
+
+          const beforeIndexRaw = yield* fs.readFileString(indexPath);
+          const beforeMarkdown = yield* fs.readFileString(scope.scratchpadPath);
+          const beforeIndex = JSON.parse(beforeIndexRaw) as {
+            entries: ReadonlyArray<Record<string, unknown>>;
+          };
+          expect(beforeIndex.entries).toHaveLength(1);
+
+          const boundaryTransition: ExecutionModeTransition = {
+            fromMode: "augmented",
+            toMode: "team",
+            direction: "escalate",
+            rationaleSummary: "Transition fitting only after dropping final checkpoint",
+            reasonCodes: ["r".repeat(1_048_100)],
+            activatedCapabilities: [],
+            releasedRoles: [],
+            transitionedAt: isoAtOffsetMs(2_000),
+          };
+          expect(isExecutionModeTransition(boundaryTransition)).toBe(true);
+
+          const zeroEntryPayload = `${JSON.stringify(
+            {
+              version: 1,
+              entries: [],
+              modeTransitions: [boundaryTransition],
+            },
+            null,
+            2,
+          )}\n`;
+          const emptyCheckpointPayload = `${JSON.stringify(
+            {
+              version: 1,
+              entries: [{ ...beforeIndex.entries[0], text: "", body: "" }],
+              modeTransitions: [boundaryTransition],
+            },
+            null,
+            2,
+          )}\n`;
+          expect(Buffer.byteLength(zeroEntryPayload, "utf8")).toBeLessThanOrEqual(1_048_576);
+          expect(Buffer.byteLength(emptyCheckpointPayload, "utf8")).toBeGreaterThan(1_048_576);
+
+          const failure = yield* expectMcpFailure(
+            recordAdaptiveStateToScratchpadStore(scope, {
+              modeTransition: boundaryTransition,
+            }),
+          );
+          expect(failure.code).toBe("invalid_request");
+          expect(failure.message).toContain("1 MiB");
+
+          expect(yield* fs.readFileString(indexPath)).toBe(beforeIndexRaw);
+          expect(yield* fs.readFileString(scope.scratchpadPath)).toBe(beforeMarkdown);
+
+          const filtered = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              kind: "checkpoint",
+            }),
+          );
+          expect(filtered?.entries).toHaveLength(1);
+          expect(filtered?.entries?.[0]?.metadata?.id).toBe(appended?.entryId);
+          expect(filtered?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
+
+          const wsRead = yield* readTeamScratchpad(teamThreadId);
+          expect(wsRead.entries).toHaveLength(1);
+          expect(wsRead.entries[0]?.metadata?.id).toBe(appended?.entryId);
+          expect(wsRead.entries[0]?.metadata?.kind).toBe("checkpoint");
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "preserves exact-timestamp precedence across mixed legacy and hashed index entries with identical text",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-mixed-ts-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-mixed-ts");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+        const sharedBody = "Identical rendered note body";
+        const firstTs = "2026-01-01T00:00:00Z";
+        const secondTs = "2026-01-02T00:00:00Z";
+
+        const firstAppend = appendScratchpadNote("", {
+          author: "Coder",
+          heading: "Shared note",
+          note: sharedBody,
+          timestamp: firstTs,
+        });
+        const secondAppend = appendScratchpadNote(firstAppend.content, {
+          author: "Coder",
+          heading: "Shared note",
+          note: sharedBody,
+          timestamp: secondTs,
+        });
+        expect(secondAppend.entries).toHaveLength(2);
+        const renderedText = secondAppend.entries[0]!.text;
+        expect(secondAppend.entries[1]!.text).toBe(renderedText);
+        const textHash = Buffer.from(
+          yield* Effect.promise(() =>
+            globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(renderedText)),
+          ),
+        ).toString("hex");
+
+        yield* fs.makeDirectory(scope.dir, { recursive: true });
+        yield* fs.writeFileString(scope.scratchpadPath, secondAppend.content);
+        yield* fs.writeFileString(
+          indexPath,
+          `${JSON.stringify(
+            {
+              version: 1,
+              entries: [
+                {
+                  id: "legacy-note",
+                  timestamp: firstTs,
+                  timestampMs: Date.parse(firstTs),
+                  author: "Coder",
+                  heading: "Shared note",
+                  text: renderedText,
+                  body: sharedBody,
+                  metadata: {
+                    id: "legacy-note",
+                    kind: "note",
+                    scope: "team",
+                    verified: false,
+                    version: 1,
+                  },
+                },
+                {
+                  id: "new-checkpoint",
+                  timestamp: secondTs,
+                  timestampMs: Date.parse(secondTs),
+                  author: "Coder",
+                  heading: "Shared note",
+                  text: renderedText,
+                  textHash,
+                  body: sharedBody,
+                  metadata: {
+                    id: "new-checkpoint",
+                    kind: "checkpoint",
+                    scope: "team",
+                    verified: true,
+                    version: 1,
+                  },
+                },
+              ],
+            },
+            null,
+            2,
+          )}\n`,
+        );
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const filtered = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              kind: "checkpoint",
+            }),
+          );
+          expect(filtered?.entries).toHaveLength(1);
+          expect(filtered?.entries?.[0]?.timestamp).toBe(secondTs);
+          expect(filtered?.entries?.[0]?.metadata?.id).toBe("new-checkpoint");
+          expect(filtered?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
+
+          const wsRead = yield* readTeamScratchpad(teamThreadId);
+          expect(wsRead.entries).toHaveLength(2);
+          expect(wsRead.entries[0]?.timestamp).toBe(firstTs);
+          expect(wsRead.entries[0]?.metadata?.id).toBe("legacy-note");
+          expect(wsRead.entries[0]?.metadata?.kind).toBe("note");
+          expect(wsRead.entries[1]?.timestamp).toBe(secondTs);
+          expect(wsRead.entries[1]?.metadata?.id).toBe("new-checkpoint");
+          expect(wsRead.entries[1]?.metadata?.kind).toBe("checkpoint");
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "preserves index order for equal-timestamp mixed legacy and hashed index entries with identical text",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-mixed-equal-ts-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-mixed-equal-ts");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+        const sharedBody = "Identical equal-timestamp note body";
+        const sameTs = "2026-01-02T00:00:00.000Z";
+
+        const firstAppend = appendScratchpadNote("", {
+          author: "Coder",
+          heading: "Shared note",
+          note: sharedBody,
+          timestamp: sameTs,
+        });
+        const secondAppend = appendScratchpadNote(firstAppend.content, {
+          author: "Coder",
+          heading: "Shared note",
+          note: sharedBody,
+          timestamp: sameTs,
+        });
+        expect(secondAppend.entries).toHaveLength(2);
+        const renderedText = secondAppend.entries[0]!.text;
+        expect(secondAppend.entries[1]!.text).toBe(renderedText);
+        const textHash = Buffer.from(
+          yield* Effect.promise(() =>
+            globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(renderedText)),
+          ),
+        ).toString("hex");
+
+        yield* fs.makeDirectory(scope.dir, { recursive: true });
+        yield* fs.writeFileString(scope.scratchpadPath, secondAppend.content);
+        yield* fs.writeFileString(
+          indexPath,
+          `${JSON.stringify(
+            {
+              version: 1,
+              entries: [
+                {
+                  id: "legacy-note",
+                  timestamp: sameTs,
+                  timestampMs: Date.parse(sameTs),
+                  author: "Coder",
+                  heading: "Shared note",
+                  text: renderedText,
+                  body: sharedBody,
+                  metadata: {
+                    id: "legacy-note",
+                    kind: "note",
+                    scope: "team",
+                    verified: false,
+                    version: 1,
+                  },
+                },
+                {
+                  id: "hashed-checkpoint",
+                  timestamp: sameTs,
+                  timestampMs: Date.parse(sameTs),
+                  author: "Coder",
+                  heading: "Shared note",
+                  text: renderedText,
+                  textHash,
+                  body: sharedBody,
+                  metadata: {
+                    id: "hashed-checkpoint",
+                    kind: "checkpoint",
+                    scope: "team",
+                    verified: true,
+                    version: 1,
+                  },
+                },
+              ],
+            },
+            null,
+            2,
+          )}\n`,
+        );
+
+        yield* Effect.gen(function* () {
+          const wsRead = yield* readTeamScratchpad(teamThreadId);
+          expect(wsRead.entries).toHaveLength(2);
+          expect(wsRead.entries.map((entry) => entry.metadata?.id)).toEqual([
+            "legacy-note",
+            "hashed-checkpoint",
+          ]);
+          expect(wsRead.entries.map((entry) => entry.metadata?.kind)).toEqual([
+            "note",
+            "checkpoint",
+          ]);
+          expect(wsRead.entries[0]?.timestamp).toBe(sameTs);
+          expect(wsRead.entries[1]?.timestamp).toBe(sameTs);
+
+          const toolkit = yield* ScratchpadToolkit;
+          const latest = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              scope: "team",
+              tail: 1,
+            }),
+          );
+          expect(latest?.entries).toHaveLength(1);
+          expect(latest?.entries?.[0]?.metadata?.id).toBe("hashed-checkpoint");
+          expect(latest?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
+
+          const filtered = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              kind: "checkpoint",
+            }),
+          );
+          expect(filtered?.entries).toHaveLength(1);
+          expect(filtered?.entries?.[0]?.timestamp).toBe(sameTs);
+          expect(filtered?.entries?.[0]?.metadata?.id).toBe("hashed-checkpoint");
+          expect(filtered?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "rejects structured append before publication when adaptive index leaves no room for the new entry",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-adaptive-full-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-adaptive-full");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          yield* fs.makeDirectory(scope.dir, { recursive: true });
+          const initialMarkdown = serializeScratchpad({
+            checklist: [],
+            notes: "Existing baseline note before adaptive fill",
+          });
+          yield* fs.writeFileString(scope.scratchpadPath, initialMarkdown);
+
+          const fullAdaptiveTransition: ExecutionModeTransition = {
+            fromMode: "augmented",
+            toMode: "team",
+            direction: "escalate",
+            rationaleSummary: "Fill adaptive index near 1 MiB cap",
+            reasonCodes: ["r".repeat(1_048_140)],
+            activatedCapabilities: [],
+            releasedRoles: [],
+            transitionedAt: isoAtOffsetMs(1_000),
+          };
+          expect(isExecutionModeTransition(fullAdaptiveTransition)).toBe(true);
+
+          yield* recordAdaptiveStateToScratchpadStore(scope, {
+            modeTransition: fullAdaptiveTransition,
+          });
+
+          const beforeIndexRaw = yield* fs.readFileString(indexPath);
+          const beforeMarkdown = yield* fs.readFileString(scope.scratchpadPath);
+          const beforeIndexBytes = Buffer.byteLength(beforeIndexRaw, "utf8");
+          expect(beforeIndexBytes).toBeGreaterThan(1_048_000);
+          expect(beforeIndexBytes).toBeLessThanOrEqual(1_048_576);
+          const parsedBefore = JSON.parse(beforeIndexRaw) as {
+            entries: ReadonlyArray<unknown>;
+          };
+          expect(parsedBefore.entries).toHaveLength(0);
+
+          const hundredFiles = Array.from(
+            { length: 100 },
+            (_, idx) => `apps/server/src/file-${String(idx).padStart(3, "0")}.ts`,
+          );
+          const failure = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "append",
+                author: "Coder",
+                kind: "file_ref",
+                heading: "Referenced files",
+                note: "File reference list that cannot fit in the 1 MiB adaptive index",
+                files: hundredFiles,
+              }),
+            ),
+          );
+          expect(failure.code).toBe("invalid_request");
+          expect(failure.message).toContain("1 MiB");
+
+          expect(yield* fs.readFileString(indexPath)).toBe(beforeIndexRaw);
+          expect(yield* fs.readFileString(scope.scratchpadPath)).toBe(beforeMarkdown);
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "preserves both an existing compacted 1 MiB checkpoint and a new structured file_ref within 1 MiB",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-ckpt-plus-fileref-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-ckpt-plus-fileref");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+        const checkpointBody = `CKPT-START-${"m".repeat(1_200_000 - 20)}-CKPT-END`;
+        expect(Buffer.byteLength(checkpointBody, "utf8")).toBe(1_200_000);
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const ckptResult = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              kind: "checkpoint",
+              heading: "Oversized checkpoint",
+              note: checkpointBody,
+            }),
+          );
+          expect(ckptResult?.entryId).toBeDefined();
+
+          yield* TestClock.adjust(Duration.seconds(1));
+          const fileRefResult = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "append",
+              author: "Coder",
+              kind: "file_ref",
+              heading: "Key files",
+              note: "Tracked files after oversized checkpoint",
+              files: [
+                "apps/server/src/teamScratchpadStore.ts",
+                "packages/shared/src/scratchpad.ts",
+              ],
+            }),
+          );
+          expect(fileRefResult?.entryId).toBeDefined();
+          expect(fileRefResult?.entryId).not.toBe(ckptResult?.entryId);
+
+          const indexRaw = yield* fs.readFileString(indexPath);
+          expect(Buffer.byteLength(indexRaw, "utf8")).toBeLessThanOrEqual(1_048_576);
+          const parsedIndex = JSON.parse(indexRaw) as {
+            entries: ReadonlyArray<{ id: string; metadata: { kind: string } }>;
+          };
+          expect(parsedIndex.entries).toHaveLength(2);
+          expect(parsedIndex.entries.map((entry) => entry.id)).toEqual([
+            ckptResult?.entryId,
+            fileRefResult?.entryId,
+          ]);
+
+          const checkpointRead = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              kind: "checkpoint",
+            }),
+          );
+          expect(checkpointRead?.entries).toHaveLength(1);
+          expect(checkpointRead?.entries?.[0]?.metadata?.id).toBe(ckptResult?.entryId);
+          expect(checkpointRead?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
+
+          const fileRefRead = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              kind: "file_ref",
+            }),
+          );
+          expect(fileRefRead?.entries).toHaveLength(1);
+          expect(fileRefRead?.entries?.[0]?.metadata?.id).toBe(fileRefResult?.entryId);
+          expect(fileRefRead?.entries?.[0]?.metadata?.kind).toBe("file_ref");
+          expect(fileRefRead?.entries?.[0]?.metadata?.files).toEqual([
+            "apps/server/src/teamScratchpadStore.ts",
+            "packages/shared/src/scratchpad.ts",
+          ]);
+
+          const wsRead = yield* readTeamScratchpad(teamThreadId, { maxBytes: 1_310_720 });
+          expect(wsRead.entries).toHaveLength(2);
+          expect(wsRead.entries[0]?.metadata?.id).toBe(ckptResult?.entryId);
+          expect(wsRead.entries[0]?.metadata?.kind).toBe("checkpoint");
+          expect(wsRead.entries[1]?.metadata?.id).toBe(fileRefResult?.entryId);
+          expect(wsRead.entries[1]?.metadata?.kind).toBe("file_ref");
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("preserves the oldest sole checkpoint when appending at the 1000-entry index limit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "scratchpad-1000-cap-ckpt-",
+      });
+      const configLayer = Layer.succeedContext(
+        yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+      );
+      const teamThreadId = ThreadId.make("thread:team-1000-cap-ckpt");
+      const makeLayer = makeCallerLayer(
+        { [teamThreadId]: liveThreadShell(teamThreadId) },
+        configLayer,
+      );
+      yield* pinClock;
+
+      const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+      const indexPath = path.join(scope.dir, "scratchpad-index.json");
+
+      const baseMs = Date.parse("2026-01-01T00:00:00Z");
+      const seededEntries = Array.from({ length: 1000 }, (_, idx) => {
+        const ts = DateTime.formatIso(DateTime.makeUnsafe(baseMs + idx * 1000));
+        const isCheckpoint = idx === 0;
+        const id = isCheckpoint ? "sole-checkpoint" : `ordinary-${idx}`;
+        const body = isCheckpoint ? "Critical team checkpoint" : `Ordinary note ${idx}`;
+        const heading = isCheckpoint ? "Checkpoint" : `Note ${idx}`;
+        const text = `### [Coder] ${heading}\n${body}`;
+        return {
+          id,
+          timestamp: ts,
+          timestampMs: Date.parse(ts),
+          author: "Coder",
+          heading,
+          text,
+          body,
+          metadata: {
+            id,
+            kind: isCheckpoint ? ("checkpoint" as const) : ("note" as const),
+            scope: "team" as const,
+            verified: isCheckpoint,
+            version: 1,
+          },
+        };
+      });
+
+      const initialMarkdown = appendScratchpadNote("", {
+        author: "Coder",
+        heading: "Checkpoint",
+        note: "Critical team checkpoint",
+        timestamp: seededEntries[0]!.timestamp,
+      }).content;
+
+      yield* fs.makeDirectory(scope.dir, { recursive: true });
+      yield* fs.writeFileString(scope.scratchpadPath, initialMarkdown);
+      yield* fs.writeFileString(
+        indexPath,
+        `${JSON.stringify({ version: 1, entries: seededEntries }, null, 2)}\n`,
+      );
+
+      yield* Effect.gen(function* () {
+        const appendResult = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Coder",
+          kind: "file_ref",
+          heading: "Post-cap ref",
+          note: "Appended at the 1000-entry limit",
+          files: ["apps/server/src/teamScratchpadStore.ts"],
+        });
+        expect(appendResult.entryId).toBeDefined();
+
+        const indexRaw = yield* fs.readFileString(indexPath);
+        expect(Buffer.byteLength(indexRaw, "utf8")).toBeLessThanOrEqual(1_048_576);
+        const parsedIndex = JSON.parse(indexRaw) as {
+          entries: ReadonlyArray<{ id: string; metadata: { kind: string } }>;
+        };
+        expect(parsedIndex.entries).toHaveLength(1000);
+        expect(
+          parsedIndex.entries.some(
+            (entry) => entry.id === "sole-checkpoint" && entry.metadata.kind === "checkpoint",
+          ),
+        ).toBe(true);
+        expect(
+          parsedIndex.entries.some(
+            (entry) => entry.id === appendResult.entryId && entry.metadata.kind === "file_ref",
+          ),
+        ).toBe(true);
+        expect(parsedIndex.entries.some((entry) => entry.id === "ordinary-1")).toBe(false);
+        expect(parsedIndex.entries.some((entry) => entry.id === "ordinary-2")).toBe(true);
+
+        yield* fs.writeFileString(scope.scratchpadPath, initialMarkdown);
+        yield* fs.writeFileString(
+          indexPath,
+          `${JSON.stringify({ version: 1, entries: seededEntries }, null, 2)}\n`,
+        );
+
+        const adaptiveResult = yield* recordAdaptiveStateToScratchpadStore(scope, {
+          checkpoint: {
+            author: "Coordinator",
+            heading: "Adaptive Checkpoint",
+            note: "Adaptive checkpoint at the 1000-entry limit",
+          },
+        });
+        expect(adaptiveResult.checkpointEntryId).toBeDefined();
+
+        const adaptiveIndexRaw = yield* fs.readFileString(indexPath);
+        expect(Buffer.byteLength(adaptiveIndexRaw, "utf8")).toBeLessThanOrEqual(1_048_576);
+        const adaptiveParsedIndex = JSON.parse(adaptiveIndexRaw) as {
+          entries: ReadonlyArray<{ id: string; metadata: { kind: string } }>;
+        };
+        expect(adaptiveParsedIndex.entries).toHaveLength(1000);
+        expect(
+          adaptiveParsedIndex.entries.some(
+            (entry) => entry.id === "sole-checkpoint" && entry.metadata.kind === "checkpoint",
+          ),
+        ).toBe(true);
+        expect(
+          adaptiveParsedIndex.entries.some(
+            (entry) =>
+              entry.id === adaptiveResult.checkpointEntryId && entry.metadata.kind === "checkpoint",
+          ),
+        ).toBe(true);
+        expect(adaptiveParsedIndex.entries.some((entry) => entry.id === "ordinary-1")).toBe(false);
+        expect(adaptiveParsedIndex.entries.some((entry) => entry.id === "ordinary-2")).toBe(true);
+
+        const extraTs = DateTime.formatIso(DateTime.makeUnsafe(baseMs + 1000 * 1000));
+        const oversizedEntries = [
+          ...seededEntries,
+          {
+            id: "ordinary-1000",
+            timestamp: extraTs,
+            timestampMs: Date.parse(extraTs),
+            author: "Coder",
+            heading: "Note 1000",
+            text: "### [Coder] Note 1000\nOrdinary note 1000",
+            body: "Ordinary note 1000",
+            metadata: {
+              id: "ordinary-1000",
+              kind: "note" as const,
+              scope: "team" as const,
+              verified: false,
+              version: 1,
+            },
+          },
+        ];
+        yield* fs.writeFileString(scope.scratchpadPath, initialMarkdown);
+        yield* fs.writeFileString(
+          indexPath,
+          `${JSON.stringify({ version: 1, entries: oversizedEntries }, null, 2)}\n`,
+        );
+
+        const toolkit = yield* ScratchpadToolkit;
+        const decodedCheckpoints = yield* lastResult(
+          toolkit.handle("ec_scratchpad", { action: "read", kind: "checkpoint" }),
+        );
+        expect(
+          decodedCheckpoints?.entries?.some(
+            (entry) =>
+              entry.metadata?.id === "sole-checkpoint" && entry.metadata?.kind === "checkpoint",
+          ),
+        ).toBe(true);
+      }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "does not let an untimestamped legacy note steal a later timestamped hashed checkpoint match",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-untimestamped-mixed-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-untimestamped-mixed");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+        const sharedBody = "Identical rendered note body";
+        const checkpointTs = "2026-01-02T00:00:00Z";
+
+        const firstAppend = appendScratchpadNote("", {
+          author: "Coder",
+          heading: "Shared note",
+          note: sharedBody,
+        });
+        const secondAppend = appendScratchpadNote(firstAppend.content, {
+          author: "Coder",
+          heading: "Shared note",
+          note: sharedBody,
+          timestamp: checkpointTs,
+        });
+        expect(secondAppend.entries).toHaveLength(2);
+        expect(secondAppend.entries[0]?.timestamp).toBeUndefined();
+        expect(secondAppend.entries[1]?.timestamp).toBe(checkpointTs);
+        const renderedText = secondAppend.entries[0]!.text;
+        expect(secondAppend.entries[1]!.text).toBe(renderedText);
+        const textHash = Buffer.from(
+          yield* Effect.promise(() =>
+            globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(renderedText)),
+          ),
+        ).toString("hex");
+
+        yield* fs.makeDirectory(scope.dir, { recursive: true });
+        yield* fs.writeFileString(scope.scratchpadPath, secondAppend.content);
+        yield* fs.writeFileString(
+          indexPath,
+          `${JSON.stringify(
+            {
+              version: 1,
+              entries: [
+                {
+                  id: "legacy-untimestamped-note",
+                  author: "Coder",
+                  heading: "Shared note",
+                  text: renderedText,
+                  body: sharedBody,
+                  metadata: {
+                    id: "legacy-untimestamped-note",
+                    kind: "note",
+                    scope: "team",
+                    verified: false,
+                    version: 1,
+                  },
+                },
+                {
+                  id: "hashed-checkpoint",
+                  timestamp: checkpointTs,
+                  timestampMs: Date.parse(checkpointTs),
+                  author: "Coder",
+                  heading: "Shared note",
+                  text: renderedText,
+                  textHash,
+                  body: sharedBody,
+                  metadata: {
+                    id: "hashed-checkpoint",
+                    kind: "checkpoint",
+                    scope: "team",
+                    verified: true,
+                    version: 1,
+                  },
+                },
+              ],
+            },
+            null,
+            2,
+          )}\n`,
+        );
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const filtered = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              kind: "checkpoint",
+            }),
+          );
+          expect(filtered?.entries).toHaveLength(1);
+          expect(filtered?.entries?.[0]?.timestamp).toBe(checkpointTs);
+          expect(filtered?.entries?.[0]?.metadata?.id).toBe("hashed-checkpoint");
+          expect(filtered?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
+
+          const wsRead = yield* readTeamScratchpad(teamThreadId);
+          expect(wsRead.entries).toHaveLength(2);
+          expect(wsRead.entries[0]?.timestamp).toBeUndefined();
+          expect(wsRead.entries[0]?.metadata?.id).toBe("legacy-untimestamped-note");
+          expect(wsRead.entries[0]?.metadata?.kind).toBe("note");
+          expect(wsRead.entries[1]?.timestamp).toBe(checkpointTs);
+          expect(wsRead.entries[1]?.metadata?.id).toBe("hashed-checkpoint");
+          expect(wsRead.entries[1]?.metadata?.kind).toBe("checkpoint");
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "evicts and compacts a large structured note without O(N) full-payload re-serialization",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-linear-eviction-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-linear-eviction");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+
+        const baseMs = Date.parse("2026-01-01T00:00:00Z");
+        const seededEntries = Array.from({ length: 200 }, (_, idx) => {
+          const ts = DateTime.formatIso(DateTime.makeUnsafe(baseMs + idx * 1000));
+          const id = `prior-${idx}`;
+          const heading = `Prior ${idx}`;
+          const body = `Prior indexed note ${idx}`;
+          return {
+            id,
+            timestamp: ts,
+            timestampMs: Date.parse(ts),
+            author: "Coder",
+            heading,
+            text: `### [Coder] ${heading}\n${body}`,
+            body,
+            metadata: {
+              id,
+              kind: "note" as const,
+              scope: "team" as const,
+              verified: false,
+              version: 1,
+            },
+          };
+        });
+
+        yield* fs.makeDirectory(scope.dir, { recursive: true });
+        yield* fs.writeFileString(scope.scratchpadPath, "");
+        yield* fs.writeFileString(
+          indexPath,
+          `${JSON.stringify({ version: 1, entries: seededEntries }, null, 2)}\n`,
+        );
+
+        const largeNote = "A".repeat(2 * 1024 * 1024);
+        const originalStringify = JSON.stringify;
+        const containsOversizedNote = (candidate: unknown, needle: string): boolean => {
+          if (typeof candidate === "string") {
+            return candidate.length >= needle.length && candidate.includes(needle);
+          }
+          if (Array.isArray(candidate)) {
+            return candidate.some((item) => containsOversizedNote(item, needle));
+          }
+          if (typeof candidate === "object" && candidate !== null) {
+            return Object.values(candidate).some((item) => containsOversizedNote(item, needle));
+          }
+          return false;
+        };
+        let totalSerializedChars = 0;
+        let fullPayloadStringifyCalls = 0;
+        let maxSerializedUtf8Bytes = 0;
+        let receivedUncompactedOversized = false;
+        const stringifySpy = vi.spyOn(JSON, "stringify").mockImplementation(((
+          value: unknown,
+          replacer?: unknown,
+          space?: unknown,
+        ) => {
+          if (containsOversizedNote(value, largeNote)) {
+            receivedUncompactedOversized = true;
+          }
+          const result = originalStringify(
+            value,
+            replacer as Parameters<typeof JSON.stringify>[1],
+            space as Parameters<typeof JSON.stringify>[2],
+          );
+          if (typeof result === "string") {
+            totalSerializedChars += result.length;
+            maxSerializedUtf8Bytes = Math.max(
+              maxSerializedUtf8Bytes,
+              Buffer.byteLength(result, "utf8"),
+            );
+          }
+          if (
+            typeof value === "object" &&
+            value !== null &&
+            "entries" in value &&
+            Array.isArray((value as { entries?: unknown }).entries)
+          ) {
+            fullPayloadStringifyCalls += 1;
+          }
+          return result;
+        }) as typeof JSON.stringify);
+
+        const appendResult = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Coder",
+          kind: "verified_fact",
+          heading: "Oversized structured note",
+          note: largeNote,
+        }).pipe(
+          Effect.provide(makeLayer(teamThreadId, false)),
+          Effect.ensuring(Effect.sync(() => stringifySpy.mockRestore())),
+        );
+
+        expect(appendResult.entryId).toBeDefined();
+        expect(totalSerializedChars).toBeLessThanOrEqual(10_000_000);
+        expect(fullPayloadStringifyCalls).toBeLessThanOrEqual(25);
+        expect(receivedUncompactedOversized).toBe(false);
+        expect(maxSerializedUtf8Bytes).toBeLessThanOrEqual(1_048_576 + 4_096);
+
+        const indexRaw = yield* fs.readFileString(indexPath);
+        expect(Buffer.byteLength(indexRaw, "utf8")).toBeLessThanOrEqual(1_048_576);
+        const parsedIndex = JSON.parse(indexRaw) as {
+          entries: ReadonlyArray<{ id: string; metadata: { kind: string } }>;
+        };
+        expect(
+          parsedIndex.entries.some(
+            (entry) => entry.id === appendResult.entryId && entry.metadata.kind === "verified_fact",
+          ),
+        ).toBe(true);
+
+        const oversizedCheckpointCases = [
+          {
+            label: "multibyte-cjk",
+            threadId: ThreadId.make("thread:team-linear-eviction-cjk"),
+            heading: "Oversized multibyte CJK checkpoint",
+            note: "漢".repeat(400_000),
+          },
+          {
+            label: "json-escaped-quotes",
+            threadId: ThreadId.make("thread:team-linear-eviction-quotes"),
+            heading: "Oversized JSON-escaped quote checkpoint",
+            note: '"'.repeat(400_000),
+          },
+        ] as const;
+
+        const originalTextEncode = TextEncoder.prototype.encode;
+        const originalByteLength = Buffer.byteLength;
+
+        for (const testCase of oversizedCheckpointCases) {
+          expect(testCase.note.length * 2).toBeLessThan(1_048_576);
+          const caseLayer = makeCallerLayer(
+            { [testCase.threadId]: liveThreadShell(testCase.threadId) },
+            configLayer,
+          );
+          const caseScope = yield* teamScratchpadScope(testCase.threadId).pipe(
+            Effect.provide(configLayer),
+          );
+          const caseIndexPath = path.join(caseScope.dir, "scratchpad-index.json");
+
+          let caseReceivedUncompacted = false;
+          let caseMaxSerializedUtf8Bytes = 0;
+          const caseEncodeJsonCalls: Array<string> = [];
+          const caseByteLengthCalls: Array<string> = [];
+          const caseSpy = vi.spyOn(JSON, "stringify").mockImplementation(((
+            value: unknown,
+            replacer?: unknown,
+            space?: unknown,
+          ) => {
+            if (containsOversizedNote(value, testCase.note)) {
+              caseReceivedUncompacted = true;
+            }
+            const result = originalStringify(
+              value,
+              replacer as Parameters<typeof JSON.stringify>[1],
+              space as Parameters<typeof JSON.stringify>[2],
+            );
+            if (typeof result === "string") {
+              caseMaxSerializedUtf8Bytes = Math.max(
+                caseMaxSerializedUtf8Bytes,
+                originalByteLength(result, "utf8"),
+              );
+            }
+            return result;
+          }) as typeof JSON.stringify);
+          const caseEncodeSpy = vi
+            .spyOn(TextEncoder.prototype, "encode")
+            .mockImplementation(function (this: InstanceType<typeof TextEncoder>, input?: string) {
+              if (typeof input === "string" && input.startsWith("{")) {
+                caseEncodeJsonCalls.push(input);
+              }
+              return originalTextEncode.call(this, input);
+            });
+          const caseByteLengthSpy = vi.spyOn(Buffer, "byteLength").mockImplementation(((
+            value: Parameters<typeof Buffer.byteLength>[0],
+            encoding?: BufferEncoding,
+          ) => {
+            if (typeof value === "string" && value.startsWith("{")) {
+              caseByteLengthCalls.push(value);
+            }
+            return originalByteLength(value, encoding);
+          }) as typeof Buffer.byteLength);
+
+          const caseAppend = yield* mutateTeamScratchpad(caseScope, {
+            action: "append",
+            author: "Coder",
+            kind: "checkpoint",
+            heading: testCase.heading,
+            note: testCase.note,
+          }).pipe(
+            Effect.provide(caseLayer(testCase.threadId, false)),
+            Effect.ensuring(
+              Effect.sync(() => {
+                caseSpy.mockRestore();
+                caseEncodeSpy.mockRestore();
+                caseByteLengthSpy.mockRestore();
+              }),
+            ),
+          );
+
+          expect(caseAppend.entryId).toBeDefined();
+          expect(caseReceivedUncompacted, `${testCase.label} passed uncompacted note`).toBe(false);
+          expect(
+            caseMaxSerializedUtf8Bytes,
+            `${testCase.label} serialized over cap`,
+          ).toBeLessThanOrEqual(1_048_576 + 4_096);
+
+          const caseIndexRaw = yield* fs.readFileString(caseIndexPath);
+          expect(Buffer.byteLength(caseIndexRaw, "utf8")).toBeLessThanOrEqual(1_048_576);
+          // Only FileSystem.writeFileString may encode the final index JSON; zero TextEncoder sizing calls.
+          expect(
+            caseEncodeJsonCalls,
+            `${testCase.label} used TextEncoder for JSON index sizing`,
+          ).toEqual([caseIndexRaw]);
+          expect(
+            caseByteLengthCalls.filter((value) => value === caseIndexRaw),
+            `${testCase.label} measured final JSON index more than once`,
+          ).toHaveLength(1);
+
+          yield* Effect.gen(function* () {
+            const toolkit = yield* ScratchpadToolkit;
+            const filtered = yield* lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "read",
+                kind: "checkpoint",
+              }),
+            );
+            expect(filtered?.entries).toHaveLength(1);
+            expect(filtered?.entries?.[0]?.metadata?.id).toBe(caseAppend.entryId);
+            expect(filtered?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
+
+            const wsRead = yield* readTeamScratchpad(testCase.threadId);
+            expect(wsRead.entries).toHaveLength(1);
+            expect(wsRead.entries[0]?.metadata?.id).toBe(caseAppend.entryId);
+            expect(wsRead.entries[0]?.metadata?.kind).toBe("checkpoint");
+          }).pipe(Effect.provide(caseLayer(testCase.threadId, false)));
+        }
+
+        const fittingThreadId = ThreadId.make("thread:team-linear-eviction-fitting");
+        const fittingLayer = makeCallerLayer(
+          { [fittingThreadId]: liveThreadShell(fittingThreadId) },
+          configLayer,
+        );
+        const fittingScope = yield* teamScratchpadScope(fittingThreadId).pipe(
+          Effect.provide(configLayer),
+        );
+        const fittingIndexPath = path.join(fittingScope.dir, "scratchpad-index.json");
+        const fittingNote = "F".repeat(400_000);
+        const fittingEncodeJsonCalls: Array<string> = [];
+        const fittingByteLengthCalls: Array<string> = [];
+        const fittingEncodeSpy = vi
+          .spyOn(TextEncoder.prototype, "encode")
+          .mockImplementation(function (this: InstanceType<typeof TextEncoder>, input?: string) {
+            if (typeof input === "string" && input.startsWith("{")) {
+              fittingEncodeJsonCalls.push(input);
+            }
+            return originalTextEncode.call(this, input);
+          });
+        const fittingByteLengthSpy = vi.spyOn(Buffer, "byteLength").mockImplementation(((
+          value: Parameters<typeof Buffer.byteLength>[0],
+          encoding?: BufferEncoding,
+        ) => {
+          if (typeof value === "string" && value.startsWith("{")) {
+            fittingByteLengthCalls.push(value);
+          }
+          return originalByteLength(value, encoding);
+        }) as typeof Buffer.byteLength);
+
+        const fittingAppend = yield* mutateTeamScratchpad(fittingScope, {
+          action: "append",
+          author: "Coder",
+          kind: "checkpoint",
+          heading: "Fitting 800KB structured checkpoint",
+          note: fittingNote,
+        }).pipe(
+          Effect.provide(fittingLayer(fittingThreadId, false)),
+          Effect.ensuring(
+            Effect.sync(() => {
+              fittingEncodeSpy.mockRestore();
+              fittingByteLengthSpy.mockRestore();
+            }),
+          ),
+        );
+
+        expect(fittingAppend.entryId).toBeDefined();
+
+        const fittingIndexRaw = yield* fs.readFileString(fittingIndexPath);
+        const fittingIndexBytes = Buffer.byteLength(fittingIndexRaw, "utf8");
+        expect(fittingIndexBytes).toBeGreaterThan(700_000);
+        expect(fittingIndexBytes).toBeLessThanOrEqual(1_048_576);
+        expect(fittingEncodeJsonCalls).toEqual([fittingIndexRaw]);
+        expect(fittingByteLengthCalls.filter((value) => value === fittingIndexRaw)).toHaveLength(1);
+        const parsedFittingIndex = JSON.parse(fittingIndexRaw) as {
+          entries: ReadonlyArray<{ id: string; body: string; metadata: { kind: string } }>;
+        };
+        expect(parsedFittingIndex.entries).toHaveLength(1);
+        expect(parsedFittingIndex.entries[0]?.id).toBe(fittingAppend.entryId);
+        expect(parsedFittingIndex.entries[0]?.metadata.kind).toBe("checkpoint");
+        expect(parsedFittingIndex.entries[0]?.body).toBe(fittingNote);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "prefers an untimestamped legacy entry over an earlier conflicting-timestamp checkpoint when no exact timestamp matches",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-half-untimestamped-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-half-untimestamped");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+        const sharedBody = "Shared rendered note body";
+        const sourceTs = "2026-01-03T00:00:00.000Z";
+        const conflictingTs = "2026-01-01T00:00:00.000Z";
+
+        const appended = appendScratchpadNote("", {
+          author: "Coder",
+          heading: "Shared note",
+          note: sharedBody,
+          timestamp: sourceTs,
+        });
+        expect(appended.entries).toHaveLength(1);
+        expect(appended.entries[0]?.timestamp).toBe(sourceTs);
+        const renderedText = appended.entries[0]!.text;
+        const textHash = Buffer.from(
+          yield* Effect.promise(() =>
+            globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(renderedText)),
+          ),
+        ).toString("hex");
+
+        yield* fs.makeDirectory(scope.dir, { recursive: true });
+        yield* fs.writeFileString(scope.scratchpadPath, appended.content);
+        yield* fs.writeFileString(
+          indexPath,
+          `${JSON.stringify(
+            {
+              version: 1,
+              entries: [
+                {
+                  id: "stale-checkpoint",
+                  timestamp: conflictingTs,
+                  timestampMs: Date.parse(conflictingTs),
+                  author: "Coder",
+                  heading: "Shared note",
+                  text: renderedText,
+                  textHash,
+                  body: sharedBody,
+                  metadata: {
+                    id: "stale-checkpoint",
+                    kind: "checkpoint",
+                    scope: "team",
+                    verified: true,
+                    version: 1,
+                  },
+                },
+                {
+                  id: "legacy-note",
+                  author: "Coder",
+                  heading: "Shared note",
+                  text: renderedText,
+                  body: sharedBody,
+                  metadata: {
+                    id: "legacy-note",
+                    kind: "note",
+                    scope: "team",
+                    verified: false,
+                    version: 1,
+                  },
+                },
+              ],
+            },
+            null,
+            2,
+          )}\n`,
+        );
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const filtered = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              kind: "checkpoint",
+            }),
+          );
+          expect(filtered?.entries).toHaveLength(0);
+
+          const wsRead = yield* readTeamScratchpad(teamThreadId);
+          expect(wsRead.entries).toHaveLength(1);
+          expect(wsRead.entries[0]?.timestamp).toBe(sourceTs);
+          expect(wsRead.entries[0]?.metadata?.id).toBe("legacy-note");
+          expect(wsRead.entries[0]?.metadata?.kind).toBe("note");
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "evicts a historical entry when appending a distinct note with a caller-supplied repeated id at the 1000-entry cap",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-repeated-id-cap-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-repeated-id-cap");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const indexPath = path.join(scope.dir, "scratchpad-index.json");
+
+        const baseMs = Date.parse("2026-01-01T00:00:00Z");
+        const seededEntries = Array.from({ length: 1000 }, (_, idx) => {
+          const ts = DateTime.formatIso(DateTime.makeUnsafe(baseMs + idx * 1000));
+          const body = `Historical note ${idx}`;
+          const heading = `Historical ${idx}`;
+          return {
+            id: "shared-id",
+            timestamp: ts,
+            timestampMs: Date.parse(ts),
+            author: "Coder",
+            heading,
+            text: `### [Coder] ${heading}\n${body}`,
+            body,
+            metadata: {
+              id: "shared-id",
+              kind: "note" as const,
+              scope: "team" as const,
+              verified: false,
+              version: 1,
+            },
+          };
+        });
+
+        const initialMarkdown = appendScratchpadNote("", {
+          author: "Coder",
+          heading: "Historical 0",
+          note: "Historical note 0",
+          timestamp: seededEntries[0]!.timestamp,
+        }).content;
+
+        yield* fs.makeDirectory(scope.dir, { recursive: true });
+        yield* fs.writeFileString(scope.scratchpadPath, initialMarkdown);
+        yield* fs.writeFileString(
+          indexPath,
+          `${JSON.stringify({ version: 1, entries: seededEntries }, null, 2)}\n`,
+        );
+
+        const freshBody = "Distinct note appended with repeated caller-supplied id";
+        yield* Effect.gen(function* () {
+          const appendResult = yield* mutateTeamScratchpad(scope, {
+            action: "append",
+            id: "shared-id",
+            author: "Coder",
+            kind: "note",
+            heading: "Fresh distinct note",
+            note: freshBody,
+          });
+          expect(appendResult.entryId).toBe("shared-id");
+
+          const indexRaw = yield* fs.readFileString(indexPath);
+          const parsedIndex = JSON.parse(indexRaw) as {
+            entries: ReadonlyArray<{ id: string; body: string }>;
+          };
+          expect(parsedIndex.entries).toHaveLength(1000);
+          expect(parsedIndex.entries.some((entry) => entry.body === "Historical note 0")).toBe(
+            false,
+          );
+          expect(parsedIndex.entries.some((entry) => entry.body === "Historical note 1")).toBe(
+            true,
+          );
+          expect(
+            parsedIndex.entries.some(
+              (entry) => entry.id === "shared-id" && entry.body === freshBody,
+            ),
+          ).toBe(true);
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "reads a 150,000-entry legacy scratchpad under 10 MiB through MCP and WebSocket pagination",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "scratchpad-large-legacy-block-",
+        });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(tempDir, tempDir)),
+        );
+        const teamThreadId = ThreadId.make("thread:team-large-legacy-block");
+        const makeLayer = makeCallerLayer(
+          { [teamThreadId]: liveThreadShell(teamThreadId) },
+          configLayer,
+        );
+        yield* pinClock;
+
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const trailingEntries = ["### [A]\ntail-149999", "### [A]\ntail-150000"];
+        const raw = `${"### [A]\nx\n".repeat(149_998)}${trailingEntries.join("\n")}\n`;
+        expect(Buffer.byteLength(raw, "utf8")).toBeLessThan(MAX_TEAM_SCRATCHPAD_FILE_BYTES);
+
+        yield* fs.makeDirectory(scope.dir, { recursive: true });
+        yield* fs.writeFileString(scope.scratchpadPath, raw);
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const mcpRead = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", tail: 2 }),
+          );
+          expect(mcpRead?.exists).toBe(true);
+          expect(mcpRead?.truncated).toBe(true);
+          expect(mcpRead?.notes).toBe(trailingEntries.join("\n\n"));
+
+          const wsRead = yield* readTeamScratchpad(teamThreadId, { limit: 2 });
+          expect(wsRead.exists).toBe(true);
+          expect(wsRead.truncated).toBe(true);
+          expect(wsRead.nextCursor).not.toBeNull();
+          expect(wsRead.entries.map((entry) => entry.text)).toEqual(trailingEntries);
+          expect(wsRead.notes).toBe(trailingEntries.join("\n\n"));
+        }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

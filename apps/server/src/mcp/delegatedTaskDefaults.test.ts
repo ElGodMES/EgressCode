@@ -10,13 +10,13 @@ describe("defaultDelegatedTokenBudget", () => {
     "sizes %s budgets by tier, treating a missing tier as complex",
     (role) => {
       expect(defaultDelegatedTokenBudget({ role, tier: "complex" })).toEqual({
-        soft: 180_000,
-        hard: 280_000,
+        soft: 360_000,
+        hard: 720_000,
       });
-      expect(defaultDelegatedTokenBudget({ role })).toEqual({ soft: 180_000, hard: 280_000 });
+      expect(defaultDelegatedTokenBudget({ role })).toEqual({ soft: 360_000, hard: 720_000 });
       expect(defaultDelegatedTokenBudget({ role, tier: "routine" })).toEqual({
-        soft: 100_000,
-        hard: 160_000,
+        soft: 200_000,
+        hard: 400_000,
       });
     },
   );
@@ -25,13 +25,13 @@ describe("defaultDelegatedTokenBudget", () => {
     "sizes %s budgets by tier, treating a missing tier as complex",
     (role) => {
       expect(defaultDelegatedTokenBudget({ role, tier: "complex" })).toEqual({
-        soft: 120_000,
-        hard: 200_000,
+        soft: 240_000,
+        hard: 480_000,
       });
-      expect(defaultDelegatedTokenBudget({ role })).toEqual({ soft: 120_000, hard: 200_000 });
+      expect(defaultDelegatedTokenBudget({ role })).toEqual({ soft: 240_000, hard: 480_000 });
       expect(defaultDelegatedTokenBudget({ role, tier: "routine" })).toEqual({
-        soft: 64_000,
-        hard: 120_000,
+        soft: 128_000,
+        hard: 256_000,
       });
     },
   );
@@ -39,16 +39,16 @@ describe("defaultDelegatedTokenBudget", () => {
   it.each(["inspector", "planner"])("gives read-only %s the same budget at every tier", (role) => {
     for (const tier of ["routine", "complex", undefined] as const) {
       expect(defaultDelegatedTokenBudget({ role, tier })).toEqual({
-        soft: 64_000,
-        hard: 120_000,
+        soft: 256_000,
+        hard: 512_000,
       });
     }
   });
 
   it("normalizes role case and whitespace", () => {
     expect(defaultDelegatedTokenBudget({ role: " Coder ", tier: "routine" })).toEqual({
-      soft: 100_000,
-      hard: 160_000,
+      soft: 200_000,
+      hard: 400_000,
     });
   });
 

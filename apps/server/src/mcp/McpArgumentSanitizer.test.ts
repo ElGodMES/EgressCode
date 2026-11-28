@@ -10,6 +10,7 @@ import {
   sanitizeWinPath,
   type McpSanitizerRootContext,
 } from "./McpArgumentSanitizer.ts";
+import { MAX_READ_LINES } from "./toolkits/workspace/limits.ts";
 
 describe("sanitizeWinPath", () => {
   it("normalizes double-escaped backslashes, mixed separators, and drive casing", () => {
@@ -311,6 +312,44 @@ describe("sanitizeToolArguments", () => {
     });
   });
 
+  it("preserves literal saved ec_diff paths on Windows", () => {
+    const args = {
+      receiptId: "rcpt_saved",
+      paths: [
+        " ",
+        "other.txt ",
+        "line1\nline2.txt",
+        "a\rb.txt",
+        ".agents\\notes.txt",
+        '"quoted.txt"',
+      ],
+    };
+    expect(sanitizeToolArguments("ec_diff", args, winContext)).toEqual({
+      args,
+      coercions: [],
+    });
+  });
+
+  it("leaves a conflicting saved ec_diff root and its paths for the handler to reject", () => {
+    const args = {
+      receiptId: "rcpt_saved",
+      root: "C:\\Github\\EgressCode\\apps\\server",
+      paths: ["other.txt "],
+    };
+    expect(sanitizeToolArguments("ec_diff", args, winContext)).toEqual({
+      args,
+      coercions: [],
+    });
+  });
+
+  it("coerces a saved ec_diff numeric cursor without changing literal paths", () => {
+    const args = { receiptId: "rcpt_saved", cursor: 0, paths: [" "] };
+    expect(sanitizeToolArguments("ec_diff", args, winContext)).toEqual({
+      args: { ...args, cursor: "0" },
+      coercions: ["cursor_number_to_string"],
+    });
+  });
+
   it("handles subpath roots across ec_diff, ec_lesson_*, ec_checklist, ec_verify*, and ec_build_hint", () => {
     const diffNoPaths = sanitizeToolArguments(
       "ec_diff",
@@ -582,16 +621,29 @@ describe("sanitizeToolArguments", () => {
     });
     expect(normalEndLine.coercions).toEqual(["read_end_line_normalized"]);
 
-    const clampedHighEndLine = sanitizeToolArguments("ec_ws_read", {
+    const atMaxEndLine = sanitizeToolArguments("ec_ws_read", {
       path: "a.ts",
       start_line: 10,
-      end_line: 900,
+      end_line: 10 + MAX_READ_LINES - 1,
+    });
+    expect(atMaxEndLine.args).toEqual({
+      path: "a.ts",
+      start_line: 10,
+      end_line: 10 + MAX_READ_LINES - 1,
+      max_lines: MAX_READ_LINES,
+    });
+    expect(atMaxEndLine.coercions).toEqual(["read_end_line_normalized"]);
+
+    const clampedHighEndLine = sanitizeToolArguments("ec_ws_read", {
+      path: "a.ts",
+      start_line: 100,
+      end_line: 2000,
     });
     expect(clampedHighEndLine.args).toEqual({
       path: "a.ts",
-      start_line: 10,
-      end_line: 509,
-      max_lines: 500,
+      start_line: 100,
+      end_line: 100 + MAX_READ_LINES - 1,
+      max_lines: MAX_READ_LINES,
     });
     expect(clampedHighEndLine.coercions).toEqual(["read_end_line_clamped"]);
 
@@ -608,27 +660,44 @@ describe("sanitizeToolArguments", () => {
     });
     expect(reversedEndLine.coercions).toEqual(["read_end_line_clamped"]);
 
-    const explicitMaxLinesPreserved = sanitizeToolArguments("ec_ws_read", {
-      path: "a.ts",
-      startLine: 5,
-      endLine: 50,
-      maxLines: 3,
-    });
-    expect(explicitMaxLinesPreserved.args).toEqual({
-      path: "a.ts",
-      startLine: 5,
-      endLine: 50,
-      maxLines: 3,
-    });
-    expect(explicitMaxLinesPreserved.coercions).toEqual([]);
+    for (const explicitArgs of [
+      { path: "a.ts", startLine: 5, endLine: 50, maxLines: 3 },
+      { path: "a.ts", max_lines: MAX_READ_LINES },
+      { path: "a.ts", maxLines: MAX_READ_LINES },
+      { path: "a.ts", MaxLines: MAX_READ_LINES },
+      { path: "a.ts", max_lines: MAX_READ_LINES + 1 },
+      { path: "a.ts", maxLines: MAX_READ_LINES + 1 },
+      { path: "a.ts", MaxLines: MAX_READ_LINES + 1 },
+      { path: "a.ts", start_line: 1, end_line: 2000, max_lines: MAX_READ_LINES + 1 },
+      { path: "a.ts", symbol: "parseConfig" },
+      { path: "a.ts", symbol: "parseConfig", max_lines: MAX_READ_LINES },
+    ]) {
+      const preserved = sanitizeToolArguments("ec_ws_read", explicitArgs);
+      expect(preserved.args).toEqual(explicitArgs);
+      expect(preserved.coercions).toEqual([]);
+    }
 
     const readsArrayEndLine = sanitizeToolArguments("ec_ws_read", {
-      reads: [{ path: "a.ts", StartLine: 1, EndLine: 700 }],
+      reads: [
+        { path: "a.ts", StartLine: 1, EndLine: 700 },
+        { path: "b.ts", startLine: 25, endLine: 25 + MAX_READ_LINES },
+      ],
     });
     expect(readsArrayEndLine.args).toEqual({
-      reads: [{ path: "a.ts", StartLine: 1, EndLine: 500, max_lines: 500 }],
+      reads: [
+        { path: "a.ts", StartLine: 1, EndLine: 700, max_lines: 700 },
+        {
+          path: "b.ts",
+          startLine: 25,
+          endLine: 25 + MAX_READ_LINES - 1,
+          max_lines: MAX_READ_LINES,
+        },
+      ],
     });
-    expect(readsArrayEndLine.coercions).toEqual(["read_end_line_clamped"]);
+    expect(readsArrayEndLine.coercions).toEqual([
+      "read_end_line_clamped",
+      "read_end_line_normalized",
+    ]);
 
     const invalidEndLineLeftForSchema = sanitizeToolArguments("ec_ws_read", {
       path: "a.ts",
@@ -643,15 +712,83 @@ describe("sanitizeToolArguments", () => {
     expect(invalidEndLineLeftForSchema.coercions).toEqual([]);
   });
 
+  it("clamps all equal ec_ws_read end_line aliases and leaves conflicting, null, or mixed payloads untouched", () => {
+    const equalSingle = sanitizeToolArguments("ec_ws_read", {
+      path: "a.ts",
+      start_line: 1,
+      end_line: 2000,
+      endLine: 2000,
+    });
+    expect(equalSingle.args).toEqual({
+      path: "a.ts",
+      start_line: 1,
+      end_line: MAX_READ_LINES,
+      endLine: MAX_READ_LINES,
+      max_lines: MAX_READ_LINES,
+    });
+    expect(equalSingle.coercions).toEqual(["read_end_line_clamped"]);
+
+    const equalBatch = sanitizeToolArguments("ec_ws_read", {
+      reads: [{ path: "a.ts", start_line: 1, end_line: 2000, endLine: 2000 }],
+    });
+    expect(equalBatch.args).toEqual({
+      reads: [
+        {
+          path: "a.ts",
+          start_line: 1,
+          end_line: MAX_READ_LINES,
+          endLine: MAX_READ_LINES,
+          max_lines: MAX_READ_LINES,
+        },
+      ],
+    });
+    expect(equalBatch.coercions).toEqual(["read_end_line_clamped"]);
+
+    const untouchedPayloads: ReadonlyArray<Record<string, unknown>> = [
+      { path: "a.ts", end_line: 2000, endLine: 1500 },
+      { path: "a.ts", start_line: 1, startLine: 2, end_line: 2000 },
+      { reads: [{ path: "a.ts", end_line: 2000, endLine: 1500 }] },
+      { reads: [{ path: "a.ts", start_line: 1, startLine: 2, end_line: 2000 }] },
+      { path: "a.ts", end_line: 1500, max_lines: null },
+      { path: "a.ts", end_line: 1500, maxLines: null },
+      { path: "a.ts", end_line: 1500, MaxLines: null },
+      { path: "a.ts", end_line: 1500, start_line: null },
+      { path: "a.ts", end_line: 1500, endLine: null },
+      { reads: [{ path: "a.ts", end_line: 1500, max_lines: null }] },
+      { reads: [{ path: "a.ts", end_line: 1500, maxLines: null }] },
+      { reads: [{ path: "a.ts", end_line: 1500, MaxLines: null }] },
+      { reads: [{ path: "a.ts", end_line: 1500, start_line: null }] },
+      { reads: [{ path: "a.ts", end_line: 1500, endLine: null }] },
+      { end_line: 2000, symbol: "f", path: "a.ts" },
+      { end_line: 2000, reads: [{ path: "a.ts", end_line: 2000 }] },
+      { path: "a.ts", reads: [{ path: "a.ts", end_line: 2000 }] },
+      { path: "a.ts", end_line: 2000, force: null },
+      { context_lines: 2, contextLines: 3, reads: [{ path: "a.ts", end_line: 2000 }] },
+      { force: null, reads: [{ path: "a.ts", end_line: 2000 }] },
+      {
+        reads: [
+          { path: "a.ts", end_line: 2000 },
+          { path: "b.ts", force: null },
+        ],
+      },
+    ];
+
+    for (const payload of untouchedPayloads) {
+      const res = sanitizeToolArguments("ec_ws_read", payload);
+      expect(res.args).toEqual(payload);
+      expect(res.coercions).toEqual([]);
+    }
+  });
+
   it("does not mutate input payloads and returns empty coercions for non-object payloads", () => {
     const input = Object.freeze({
       root: "c:/github/egresscode/subdir",
-      reads: Object.freeze([Object.freeze({ path: "a.ts", end_line: 600 })]),
+      reads: Object.freeze([Object.freeze({ path: "a.ts", end_line: MAX_READ_LINES + 200 })]),
     });
     const res = sanitizeToolArguments("ec_ws_read", input, winContext);
     expect(res.args).toEqual({
       root: "C:\\Github\\EgressCode",
-      reads: [{ path: "subdir/a.ts", end_line: 500, max_lines: 500 }],
+      reads: [{ path: "subdir/a.ts", end_line: MAX_READ_LINES, max_lines: MAX_READ_LINES }],
     });
     expect(input.root).toBe("c:/github/egresscode/subdir");
 

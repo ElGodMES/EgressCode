@@ -582,6 +582,7 @@ describe("handoff delivery", () => {
 
   it.effect("bounds accumulated recovery markers while keeping omitted history discoverable", () =>
     Effect.gen(function* () {
+      const budget = 2_500;
       const many = Array.from({ length: 100 }, (_, index) => ({
         ...handoff,
         id: ContextHandoffId.make(`handoff:retry:${index}`),
@@ -590,7 +591,7 @@ describe("handoff delivery", () => {
       const result = yield* deliverContextHandoffs({
         handoffs: many,
         providerThread,
-        budget: 2_500,
+        budget,
         alreadyDeliveredItemIds: new Set(),
         inject: (history) =>
           Effect.sync(() => {
@@ -604,7 +605,7 @@ describe("handoff delivery", () => {
       assert.include(captured.context, "detailed coverage references omitted");
       assert.include(captured.context, "ec_thread_read");
       assert.include(captured.context, threadId);
-      assert.isAtMost(historyCost(captured.messages, captured.context), 2_500);
+      assert.isAtMost(historyCost(captured.messages, captured.context), budget);
       assert.isAbove(captured.messages.length, 0);
     }),
   );

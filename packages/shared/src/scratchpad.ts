@@ -1,13 +1,14 @@
 export const SCRATCHPAD_FILE_NAME = "scratchpad.md";
 
-export const DEFAULT_SCRATCHPAD_READ_LIMIT = 20;
-export const DEFAULT_SCRATCHPAD_READ_MAX_BYTES = 32_768;
+export const DEFAULT_SCRATCHPAD_READ_LIMIT = 100;
+export const DEFAULT_SCRATCHPAD_READ_MAX_BYTES = 327_680;
 
-export const MAX_TEAM_SCRATCHPAD_FILE_BYTES = 1_048_576;
-export const DEFAULT_THREAD_SCRATCHPAD_WS_MAX_BYTES = 32_768;
-export const MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES = 131_072;
-export const DEFAULT_THREAD_SCRATCHPAD_WS_LIMIT = 50;
-export const MAX_THREAD_SCRATCHPAD_WS_LIMIT = 200;
+export const MAX_TEAM_SCRATCHPAD_FILE_BYTES = 10_485_760;
+export const DEFAULT_THREAD_SCRATCHPAD_WS_MAX_BYTES = 327_680;
+export const MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES = 1_310_720;
+export const DEFAULT_THREAD_SCRATCHPAD_WS_LIMIT = 100;
+export const MAX_THREAD_SCRATCHPAD_WS_LIMIT = 400;
+export const MAX_LINEAGE_DEPTH = 16;
 
 export type ChecklistItemStatus = "pending" | "in_progress" | "completed";
 
@@ -581,7 +582,9 @@ export function parseScratchpad(markdown: string): ParsedScratchpad {
     legacyNoteLines = [];
     if (rawBlock.trim().length === 0) return;
     rawNoteChunks.push(rawBlock.trim());
-    entries.push(...parseLegacyNotesBlock(rawBlock));
+    for (const entry of parseLegacyNotesBlock(rawBlock)) {
+      entries.push(entry);
+    }
   };
 
   let section: "root" | "checklist" | "notes" = "root";

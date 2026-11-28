@@ -6,17 +6,17 @@ const CONFLICT_IDLE_MS = 7 * 24 * HOUR_MS;
 const NOTICE_MS = 72 * HOUR_MS;
 // A first run meets the whole backlog. These keep one run from flooding watchers or GitHub's
 // limit on how fast a token may comment.
-const MAX_REQUESTS_PER_RUN = 100;
-const MAX_CLOSES_PER_RUN = 50;
+const MAX_REQUESTS_PER_RUN = 200;
+const MAX_CLOSES_PER_RUN = 100;
 // A last look that ends in "not today" closes nothing, so the looks need a cap of their own.
-const MAX_RECHECKS_PER_RUN = 150;
-const WRITE_PAUSE_MS = 1_000;
+const MAX_RECHECKS_PER_RUN = 300;
+const WRITE_PAUSE_MS = 2_000;
 // Measured here: about two and a half minutes until every open PR has an answer.
-const MERGEABLE_WAIT_MS = 150_000;
+const MERGEABLE_WAIT_MS = 300_000;
 const READ_ATTEMPTS = 4;
-const READ_RETRY_MS = 5_000;
+const READ_RETRY_MS = 1_000;
 // GitHub stamps a label event and the PR's updatedAt a second or two apart.
-const SAME_MOMENT_MS = 15_000;
+const SAME_MOMENT_MS = 30_000;
 
 const REBASE_LABEL = "needs-rebase";
 const CLOSING_LABEL = "triage:closing";
@@ -71,14 +71,15 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // GitHub answers a heavy list request with a 502 now and then, and one of those must not end the
 // run. Only reads go through here: repeating a read is safe, repeating a comment is not.
-async function read(github, query, variables) {
+async function read(github, query, variables, sleep = pause) {
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await github.graphql(query, variables);
     } catch (error) {
-      const transient = typeof error.status === "number" && error.status >= 500;
+      const transient =
+        Number.isInteger(error?.status) && error.status >= 500 && error.status <= 599;
       if (attempt === READ_ATTEMPTS || !transient) throw error;
-      await pause(attempt * READ_RETRY_MS);
+      await sleep(attempt * READ_RETRY_MS);
     }
   }
 }
@@ -166,19 +167,32 @@ async function closeWithComment(github, context, number, body) {
   await github.rest.pulls.update({ ...context.repo, pull_number: number, state: "closed" });
 }
 
-async function sweep({ github, context, core, dryRun }) {
-  const exemptions = parseExemptions(fs.readFileSync(EXEMPTIONS_PATH, "utf8"));
+async function sweep({
+  github,
+  context,
+  core,
+  dryRun,
+  now: getNow = Date.now,
+  pause: sleep = pause,
+  readFile = fs.readFileSync,
+}) {
+  const exemptions = parseExemptions(readFile(EXEMPTIONS_PATH, "utf8"));
   const repo = { owner: context.repo.owner, repo: context.repo.repo };
 
   const list = async () => {
     const prs = [];
     for (let cursor = null; ;) {
       const page = (
-        await read(github, SWEEP_QUERY, {
-          ...repo,
-          cursor,
-          labels: [UNVOUCHED_LABEL, REBASE_LABEL, CLOSING_LABEL],
-        })
+        await read(
+          github,
+          SWEEP_QUERY,
+          {
+            ...repo,
+            cursor,
+            labels: [UNVOUCHED_LABEL, REBASE_LABEL, CLOSING_LABEL],
+          },
+          sleep,
+        )
       ).repository.pullRequests;
       prs.push(...page.nodes);
       if (!page.pageInfo.hasNextPage) return prs;
@@ -189,11 +203,11 @@ async function sweep({ github, context, core, dryRun }) {
   // computation, so ask once more. A PR that is still unknown waits for tomorrow's run.
   let prs = await list();
   if (prs.some((pr) => pr.mergeable === "UNKNOWN")) {
-    await pause(MERGEABLE_WAIT_MS);
+    await sleep(MERGEABLE_WAIT_MS);
     prs = await list();
   }
 
-  const now = Date.now();
+  const now = typeof getNow === "function" ? getNow() : getNow;
   // Start further down the list each day. The step is no larger than a run's cap, so a cap that
   // is reached cannot leave the same PRs waiting behind the same others every day.
   const start = (Math.floor(now / (24 * HOUR_MS)) * MAX_RECHECKS_PER_RUN) % (prs.length || 1);
@@ -216,7 +230,8 @@ async function sweep({ github, context, core, dryRun }) {
       if (rechecks >= MAX_RECHECKS_PER_RUN) continue;
       rechecks += 1;
       // The list is minutes old by now. Closing is the one step worth a second look.
-      const fresh = (await read(github, RECHECK_QUERY, { ...repo, number })).repository.pullRequest;
+      const fresh = (await read(github, RECHECK_QUERY, { ...repo, number }, sleep)).repository
+        .pullRequest;
       if (fresh.state !== "OPEN") continue;
       // A merge to the base can resolve a conflict without touching the PR, so this is re-read
       // too. An answer that is not ready yet reads as "not conflicting" and waits for tomorrow.
@@ -269,7 +284,7 @@ async function sweep({ github, context, core, dryRun }) {
       // Without this a maintainer's reopen would be closed again by the next run.
       await removeLabel(github, context, number, conflict ? REBASE_LABEL : CLOSING_LABEL);
     }
-    await pause(WRITE_PAUSE_MS);
+    await sleep(WRITE_PAUSE_MS);
   }
 
   const summary = Object.entries(count).map(([action, n]) => `${n} ${action}`);
@@ -279,14 +294,21 @@ async function sweep({ github, context, core, dryRun }) {
   return count;
 }
 
-async function enforceOpenLimit({ github, context, core, dryRun }) {
+async function enforceOpenLimit({
+  github,
+  context,
+  core,
+  dryRun,
+  pause: sleep = pause,
+  readFile = fs.readFileSync,
+}) {
   const pr = context.payload.pull_request;
   const author = pr.user.login;
   // Who is trusted is decided here rather than by the vouch action, which reports its own failed
   // lookups as "not vouched". Every read below throws on failure, and a throw closes nothing.
   if (pr.user.type === "Bot") return;
-  if (parseExemptions(fs.readFileSync(EXEMPTIONS_PATH, "utf8")).has(author.toLowerCase())) return;
-  const { vouched, denounced } = parseVouchList(fs.readFileSync(VOUCHED_PATH, "utf8"));
+  if (parseExemptions(readFile(EXEMPTIONS_PATH, "utf8")).has(author.toLowerCase())) return;
+  const { vouched, denounced } = parseVouchList(readFile(VOUCHED_PATH, "utf8"));
   if (vouched.has(author.toLowerCase())) return;
   const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
     ...context.repo,
@@ -314,7 +336,7 @@ async function enforceOpenLimit({ github, context, core, dryRun }) {
   }
 
   const q = `repo:${context.repo.owner}/${context.repo.repo} is:pr is:open author:${author} sort:created-asc`;
-  const { search } = await read(github, AUTHOR_OPEN_PRS_QUERY, { q });
+  const { search } = await read(github, AUTHOR_OPEN_PRS_QUERY, { q }, sleep);
   // A new PR counts only the older ones, so two opened together cannot close each other.
   const others = search.nodes.filter(
     (node) => node.number && (reopened ? node.number !== pr.number : node.number < pr.number),

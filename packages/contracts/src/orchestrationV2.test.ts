@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 
 import {
   EnvironmentId,
+  MAX_VERIFICATION_EVIDENCE_PER_ITEM,
   NodeId,
   RunAttemptId,
   ScheduledTaskId,
@@ -120,6 +121,52 @@ it("round-trips legacy and typed scratchpad items through the wire schema", () =
   expect(() => decode({ ...typed, verifyCmd: "v".repeat(2_001) })).toThrow();
   expect(() => decode({ ...typed, acceptanceCriteria: "a".repeat(4_001) })).toThrow();
   expect(() => decode({ ...typed, baseSha: "a".repeat(129) })).toThrow();
+});
+
+it("enforces MAX_VERIFICATION_EVIDENCE_PER_ITEM=100 while decoding legacy items without evidence", () => {
+  expect(MAX_VERIFICATION_EVIDENCE_PER_ITEM).toBe(100);
+  const decode = Schema.decodeUnknownSync(OrchestrationV2ThreadScratchpadItem);
+  const encode = Schema.encodeSync(OrchestrationV2ThreadScratchpadItem);
+  const makeEvidence = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      kind: "test" as const,
+      passed: true,
+      summary: `Evidence check ${index + 1}`,
+      recordedAt: "2026-04-20T00:00:00.000Z",
+    }));
+
+  const legacyDecoded = decode({
+    id: "legacy-no-evidence",
+    text: "Legacy item",
+    status: "completed",
+  });
+  expect(legacyDecoded.verificationEvidence).toBeUndefined();
+  expect(encode(legacyDecoded)).toEqual({
+    id: "legacy-no-evidence",
+    text: "Legacy item",
+    status: "completed",
+  });
+
+  for (const count of [51, MAX_VERIFICATION_EVIDENCE_PER_ITEM]) {
+    const evidence = makeEvidence(count);
+    const decoded = decode({
+      id: `evidence-${count}`,
+      text: `Item with ${count} evidence rows`,
+      status: "completed",
+      verificationEvidence: evidence,
+    });
+    expect(decoded.verificationEvidence).toHaveLength(count);
+    expect(encode(decoded).verificationEvidence).toEqual(evidence);
+  }
+
+  expect(() =>
+    decode({
+      id: "evidence-101",
+      text: "Item with 101 evidence rows",
+      status: "completed",
+      verificationEvidence: makeEvidence(MAX_VERIFICATION_EVIDENCE_PER_ITEM + 1),
+    }),
+  ).toThrow();
 });
 
 it("round-trips and validates retry, circuit-breaker, and lesson-distillation fields on scratchpad items", () => {

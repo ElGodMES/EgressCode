@@ -1,5 +1,4 @@
 import {
-  ALL_BUILT_IN_AGENT_ROLES,
   DEFAULT_AGENT_ROLES,
   normalizeAgentRoles,
   type AgentRole,
@@ -58,33 +57,45 @@ const LEGACY_TEAM_PLANNER_INSTRUCTIONS = `Multi-step: Planner first (role: "plan
 const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` if current state is missing. Turn 1 team rules (Rules 1-12) and teammate roster still apply.`;
 
 const BUILTIN_TEAMMATE_CAPABILITIES = new Map<string, readonly [OrchestratorMcpTaskRole, string]>([
-  ["planner", ["planner", "read-only checklist planning"]],
+  ["planner", ["planner", "read-only planning"]],
   ["coder", ["implementation", "scoped edits and targeted tests"]],
-  ["designer", ["design", "UI/UX specs and visual acceptance"]],
+  ["designer", ["design", "UI/UX specs, visual checks"]],
   ["reviewer", ["review", "independent read-only verification"]],
-  ["inspector", ["inspector", "bounded read-only workspace probes"]],
+  ["inspector", ["inspector", "bounded read-only probes"]],
   ["architect", ["planner", "read-only system boundaries, contracts, and workstream splits"]],
-  ["researcher", ["research", "read-only codebase research"]],
+  ["researcher", ["research", "read-only research"]],
   ["implementer", ["implementation", "scoped edits and targeted ec_verify"]],
   ["debugger", ["implementation", "deterministic reproduction, failing test first, minimal fix"]],
   ["security-reviewer", ["review", "independent zero-context security and boundary audit"]],
-  ["test-engineer", ["test", "deterministic behavior tests"]],
-  [
-    "performance-specialist",
-    ["inspector", "read-only hot-path, render, query, and bundle bottleneck evidence"],
-  ],
+  ["test-engineer", ["test", "behavior tests"]],
+  ["performance-specialist", ["inspector", "read-only bottleneck evidence"]],
   ["integration-specialist", ["implementation", "cross-surface wiring and parity verification"]],
 ]);
 
-function summarizeTeammateBrief(prompt: string): string {
-  const compact = prompt.trim().replace(/\s+/gu, " ");
-  const limit = 140;
-  const prefix = compact.slice(0, limit);
-  const summary =
-    compact.length > limit && compact[limit] !== " "
-      ? prefix.replace(/ \S*$/u, "").replace(/[\uD800-\uDBFF]$/u, "")
-      : prefix;
-  return summary.trimEnd().replace(/[.!?]+$/u, "");
+function canonicalTeammateId(id: string): string {
+  const normalized = id
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/gu, "-");
+  return normalized === "performance-inspector" ? "performance-specialist" : normalized;
+}
+
+export function agentTeamTeammateLane(id: string): OrchestratorMcpTaskRole {
+  return BUILTIN_TEAMMATE_CAPABILITIES.get(canonicalTeammateId(id))?.[0] ?? "general";
+}
+
+const IMPLICIT_TEAMMATE_IDS: Partial<Record<OrchestratorMcpTaskRole, string>> = {
+  implementation: "coder",
+  design: "designer",
+  review: "reviewer",
+  research: "researcher",
+  test: "test-engineer",
+};
+
+export function implicitAgentTeamTeammateId(
+  role: OrchestratorMcpTaskRole | undefined,
+): string | undefined {
+  return role === undefined ? undefined : IMPLICIT_TEAMMATE_IDS[role];
 }
 
 export type AgentTeamProviderSnapshot = {
@@ -253,6 +264,18 @@ export function formatAgentTeamLeadPrompt(input: {
   readonly sanitizeSelection?: (selection: ModelSelection) => ModelSelection;
   readonly isFollowUp: boolean;
 }): string {
+  const assignedSelectionKey = (lane: OrchestratorMcpTaskRole, selection: ModelSelection) =>
+    `${lane}\0${selection.instanceId}\0${selection.model}`;
+  const laneSelectionCounts = new Map<string, number>();
+  for (const role of input.roles) {
+    if (role.id === "orchestrator") continue;
+    const assigned = input.roleAssignments.get(role.id);
+    if (!assigned) continue;
+    const selection = input.sanitizeSelection?.(assigned) ?? assigned;
+    const lane = agentTeamTeammateLane(canonicalTeammateId(role.id));
+    const key = assignedSelectionKey(lane, selection);
+    laneSelectionCounts.set(key, (laneSelectionCounts.get(key) ?? 0) + 1);
+  }
   const rosterLine = (assigned: ModelSelection, role?: AgentRole) => {
     const selection = input.sanitizeSelection?.(assigned) ?? assigned;
     const provider = input.providerFor(selection.instanceId);
@@ -262,20 +285,20 @@ export function formatAgentTeamLeadPrompt(input: {
       provider?.enabled && provider.isAvailable && provider.status === "ready"
         ? ""
         : "\n  (provider unavailable, report it instead of delegating to it)";
-    const builtInRole = ALL_BUILT_IN_AGENT_ROLES.find((candidate) => candidate.id === role?.id);
-    const [lane, presetSummary] = BUILTIN_TEAMMATE_CAPABILITIES.get(role?.id ?? "") ?? [
-      "general",
-      "general support",
-    ];
-    const summary =
-      role?.prompt !== undefined && role.prompt !== builtInRole?.prompt
-        ? summarizeTeammateBrief(role.prompt) || presetSummary
-        : presetSummary;
+    const canonicalId = canonicalTeammateId(role?.id ?? "");
+    const lane = agentTeamTeammateLane(canonicalId);
+    const summary = BUILTIN_TEAMMATE_CAPABILITIES.get(canonicalId)?.[1] ?? "general support";
+    const teammateHint =
+      role !== undefined &&
+      (role.id !== IMPLICIT_TEAMMATE_IDS[lane] ||
+        (laneSelectionCounts.get(assignedSelectionKey(lane, selection)) ?? 0) > 1)
+        ? ` teammateId ${JSON.stringify(role.id)}.`
+        : "";
     const optionsHint =
       selection.options && selection.options.length > 0
         ? `, options ${JSON.stringify(selection.options)}`
         : "";
-    return `- ${label} (${providerName}): providerInstanceId ${JSON.stringify(selection.instanceId)}, model ${JSON.stringify(selection.model)}${optionsHint}. role "${lane}". Use for: ${summary}.${availability}`;
+    return `- ${label} (${providerName}): providerInstanceId ${JSON.stringify(selection.instanceId)}, model ${JSON.stringify(selection.model)}${optionsHint}. role "${lane}". Use for: ${summary}.${teammateHint}${availability}`;
   };
   const coveredModels = new Set<string>();
   const rosterLines: string[] = [];

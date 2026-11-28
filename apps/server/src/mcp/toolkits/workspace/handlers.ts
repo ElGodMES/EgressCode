@@ -8,6 +8,7 @@ import {
 } from "@egresscode/contracts";
 import { isAbsolutePath, normalizeProjectPathForComparison } from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
+import { MAX_LINEAGE_DEPTH } from "@egresscode/shared/scratchpad";
 import type { ThreadId } from "@egresscode/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -24,6 +25,7 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
   findOverlappingTeamReservations,
+  readTeamCompletionReceiptPatch,
   resolveTeamThreadId,
   type TeamReservationOverlap,
   teamScratchpadScope,
@@ -32,6 +34,10 @@ import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
+import {
+  delegatedReceiptPatchFile,
+  includeDelegatedReceiptPatchFiles,
+} from "../../delegatedTaskReceiptGitState.ts";
 import { exactLessonRootPath } from "../../projectLessonStorage.ts";
 import { unavailable } from "../../threadAccess.ts";
 import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
@@ -55,6 +61,7 @@ import {
   countReadBlockContentLines,
   countSearchResultLines,
   fitReadBlockToByteCap,
+  formatCappedDiffResult,
   formatCappedReadBlocks,
   formatCappedSearchResult,
   formatMapResult,
@@ -87,24 +94,26 @@ import {
   scanTypeScriptBindings,
 } from "./symbolsAndDiagnostics.ts";
 import { runWorkspaceDiff } from "./diff.ts";
+import {
+  DEFAULT_READ_LINES,
+  MAX_BATCH_READ_LINES,
+  MAX_BATCH_READ_SLICES,
+  MAX_READ_LINES,
+} from "./limits.ts";
 import { WorkspaceToolkit } from "./tools.ts";
 
-const MAX_LINEAGE_DEPTH = 8;
 const MAX_WALK_ENTRIES = 20_000;
 const MAX_MAP_CACHE_ROOTS = 8;
 const DEFAULT_SEARCH_HITS = 20;
 const MAX_SEARCH_HITS = 50;
 const DEFAULT_SEARCH_CONTEXT_LINES = 1;
 const DEFAULT_SEARCH_CAP_BYTES = 9_000;
+const SAVED_RECEIPT_DIFF_PAGE_BYTES = 64 * 1024;
 const MAX_MATCHES_PER_FILE = 1_000;
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
 const MAX_READ_FILE_BYTES = 8 * 1024 * 1024;
-const DEFAULT_READ_LINES = 120;
-const MAX_READ_LINES = 200;
-const MAX_BATCH_READ_SLICES = 6;
-const MAX_BATCH_READ_LINES = 600;
 const MAX_BATCH_READ_SOURCE_BYTES = MAX_READ_FILE_BYTES;
-const MAX_BATCH_READ_OUTPUT_BYTES = 64 * 1024;
+const MAX_BATCH_READ_OUTPUT_BYTES = 128 * 1024;
 const INSPECTOR_WARNING_RESERVE_BYTES = 160;
 const MAX_CONTEXT_LINE_CHARS = 400;
 const MAX_SYMBOL_HITS = 50;
@@ -3084,6 +3093,232 @@ const guardInspectorReadOrSearch = Effect.fn("WorkspaceHandlers.guardInspectorRe
   },
 );
 
+function needsSavedReceiptStatPathEscape(code: number): boolean {
+  return (
+    code < 0x20 ||
+    code === 0x7f ||
+    (code >= 0x80 && code <= 0x9f) ||
+    code === 0x2028 ||
+    code === 0x2029
+  );
+}
+
+function formatSavedReceiptStatPath(file: string): string {
+  let needsQuote = false;
+  for (const char of file) {
+    const code = char.codePointAt(0)!;
+    if (needsSavedReceiptStatPathEscape(code) || code === 0x22 || code === 0x5c) {
+      needsQuote = true;
+      break;
+    }
+  }
+  if (!needsQuote) return file;
+  let body = "";
+  for (const char of file) {
+    const code = char.codePointAt(0)!;
+    if (code === 0x07) body += "\\a";
+    else if (code === 0x08) body += "\\b";
+    else if (code === 0x09) body += "\\t";
+    else if (code === 0x0a) body += "\\n";
+    else if (code === 0x0b) body += "\\v";
+    else if (code === 0x0c) body += "\\f";
+    else if (code === 0x0d) body += "\\r";
+    else if (code === 0x22) body += '\\"';
+    else if (code === 0x5c) body += "\\\\";
+    else if (needsSavedReceiptStatPathEscape(code)) {
+      for (const byte of Buffer.from(char, "utf8")) {
+        body += `\\${byte.toString(8).padStart(3, "0")}`;
+      }
+    } else {
+      body += char;
+    }
+  }
+  return `"${body}"`;
+}
+
+const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(function* (
+  receiptId: string,
+  input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_diff>,
+  inlineCapBytes: number | undefined,
+) {
+  if (
+    input.baseRef !== undefined ||
+    input.baseSha !== undefined ||
+    input.staged !== undefined ||
+    input.root !== undefined
+  ) {
+    return yield* invalidRequest(
+      "Cannot combine 'receiptId' with 'baseRef', 'baseSha', 'staged', or 'root'.",
+    );
+  }
+  const cursor = input.cursor ?? "0";
+  const cursorParts = /^(0|[1-9]\d*)(?::([1-9]\d*))?$/.exec(cursor);
+  if (cursorParts === null) {
+    return yield* invalidRequest(
+      `Invalid pagination cursor '${cursor}'. Use the returned next_cursor.`,
+    );
+  }
+  const offset = Number(cursorParts[1]);
+  const column = Number(cursorParts[2] ?? 0);
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(column)) {
+    return yield* invalidRequest(
+      `Invalid pagination cursor '${cursor}'. Cursor exceeds safe integer bounds.`,
+    );
+  }
+
+  const invocation = yield* McpInvocationContext.McpInvocationContext;
+  const callerId = invocation.thread?.threadId;
+  const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  if (callerId === undefined || Option.isNone(config)) {
+    return yield* invalidRequest("Reading a saved patch requires a live team thread.");
+  }
+  const saved = yield* readTeamCompletionReceiptPatch(callerId, receiptId).pipe(
+    Effect.provideService(ServerConfig.ServerConfig, config.value),
+    Effect.mapError(() => ioFailure("Unable to read the team receipt.")),
+  );
+  if (saved === undefined) {
+    return yield* invalidRequest("No saved patch found for this receipt in the caller's team.");
+  }
+
+  const { receipt, patch, exactFiles } = saved;
+  const windowsRoot = /^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(receipt.root);
+  const paths: string[] = [];
+  for (const raw of input.paths ?? []) {
+    const absolutePath = windowsRoot
+      ? isAbsolutePath(raw) || raw.startsWith("\\") || /^[a-z]:/i.test(raw)
+      : raw.startsWith("/");
+    if (raw.length === 0 || raw.includes("\0") || absolutePath) {
+      return yield* invalidRequest(
+        `Invalid receipt diff path '${raw}'. Expected a repository-relative path.`,
+      );
+    }
+    const segments: string[] = [];
+    for (const segment of raw.split(windowsRoot ? /[\\/]/ : "/")) {
+      if (segment === "" || segment === ".") continue;
+      if (segment === "..") {
+        if (segments.length === 0) {
+          return yield* invalidRequest(`Path '${raw}' escapes the workspace.`);
+        }
+        segments.pop();
+      } else {
+        segments.push(segment);
+      }
+    }
+    paths.push(segments.length === 0 ? "." : segments.join("/"));
+  }
+
+  const statOnly = input.statOnly === true;
+  const patchLines = patch.split("\n");
+  if (patchLines.at(-1) === "") patchLines.pop();
+  let lines = patchLines;
+  const filtered = paths.length > 0 && !paths.includes(".");
+  let incomplete = false;
+  if (statOnly || filtered) {
+    const matches = (file: string) =>
+      !filtered || paths.some((prefix) => file === prefix || file.startsWith(`${prefix}/`));
+    const sections: { file: string; rows: string[] }[] = [];
+    let section: string[] | undefined;
+    for (const line of patchLines) {
+      if (line === "[... delegated receipt patch truncated ...]") {
+        incomplete = true;
+        break;
+      }
+      if (line.startsWith("diff --git ")) {
+        const file = delegatedReceiptPatchFile(line);
+        if (file === undefined) {
+          section = undefined;
+        } else {
+          section = [];
+          sections.push({ file, rows: section });
+        }
+      }
+      section?.push(line);
+    }
+
+    if (statOnly && incomplete) {
+      return yield* ioFailure(
+        "The saved receipt patch is incomplete. Exact diff stats are unavailable.",
+      );
+    }
+    const files = includeDelegatedReceiptPatchFiles(
+      sections.map(({ file }) => file),
+      receipt.files,
+      exactFiles,
+    )
+      .filter(matches)
+      .toSorted();
+    const selected = sections.filter(({ file }) => matches(file));
+    lines = statOnly ? [] : selected.flatMap(({ rows }) => rows);
+    if (statOnly && files.length > 0) {
+      const stats = new Map<string, { added: number; deleted: number }>();
+      for (const { file, rows } of selected) {
+        const counts = stats.get(file) ?? { added: 0, deleted: 0 };
+        let inHunk = false;
+        for (const line of rows) {
+          if (line.startsWith("@@ ")) inHunk = true;
+          else if (inHunk && line.startsWith("+")) counts.added++;
+          else if (inHunk && line.startsWith("-")) counts.deleted++;
+        }
+        stats.set(file, counts);
+      }
+      let additions = 0;
+      let deletions = 0;
+      for (const file of files) {
+        const { added, deleted } = stats.get(file) ?? { added: 0, deleted: 0 };
+        additions += added;
+        deletions += deleted;
+        lines.push(` ${formatSavedReceiptStatPath(file)} | +${added} -${deleted}`);
+      }
+      lines.push(
+        ` ${files.length} file${files.length === 1 ? "" : "s"} changed, ${additions} insertion${additions === 1 ? "" : "s"}(+), ${deletions} deletion${deletions === 1 ? "" : "s"}(-)`,
+      );
+    }
+  }
+  const pageLines = lines.slice(offset, offset + (input.maxLines ?? 200));
+  if (column > 0) {
+    const line = pageLines[0];
+    if (
+      line === undefined ||
+      column >= line.length ||
+      (line.codePointAt(column - 1) ?? 0) > 0xffff
+    ) {
+      return yield* invalidRequest(`Invalid saved receipt line continuation '${cursor}'.`);
+    }
+    pageLines[0] = line.slice(column);
+  }
+  const page = {
+    scope: `receipt=${receiptId}`,
+    statOnly,
+    lines: pageLines,
+    offset,
+    totalLines: lines.length,
+    processTruncated: incomplete,
+    invalidUtf8: false,
+  };
+  const maxPageBytes = Math.min(
+    inlineCapBytes ?? SAVED_RECEIPT_DIFF_PAGE_BYTES,
+    SAVED_RECEIPT_DIFF_PAGE_BYTES,
+  );
+  const rendered = formatCappedDiffResult(page, maxPageBytes);
+  if (!rendered.split("\n", 1)[0]!.includes(", line_truncated")) {
+    return rendered;
+  }
+
+  // Allow space to replace a line cursor with a line-and-column cursor.
+  const [header, clipped] = formatCappedDiffResult(page, maxPageBytes - 40).split("\n", 2);
+  if (
+    header === undefined ||
+    clipped === undefined ||
+    !clipped.endsWith("…") ||
+    clipped.length < 2
+  ) {
+    return rendered;
+  }
+  const fragment = clipped.slice(0, -1);
+  const next = `${offset}:${column + fragment.length}`;
+  return `${header.replace(/(?:, next_cursor=\d+)?\)$/, `, next_cursor=${next})`)}\n${fragment}`;
+});
+
 const handlers = {
   ec_ws_map: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_map>) =>
@@ -4020,8 +4255,14 @@ const handlers = {
   ec_diff: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_diff>) =>
       Effect.gen(function* () {
-        const root = yield* resolveSelectedWorkspaceRoot(input.root);
         const inlineCapBytes = yield* resolveCallerInlineCapBytes();
+        if (input.receiptId !== undefined) {
+          return yield* runSavedReceiptDiff(input.receiptId, input, inlineCapBytes);
+        }
+        if (input.paths?.includes("")) {
+          return yield* invalidRequest("Diff paths must not be empty.");
+        }
+        const root = yield* resolveSelectedWorkspaceRoot(input.root);
         return yield* runWorkspaceDiff({
           rootAbsolute: root,
           paths: input.paths,

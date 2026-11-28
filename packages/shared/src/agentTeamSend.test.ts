@@ -8,14 +8,32 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   type AgentTeamProviderSnapshot,
+  agentTeamTeammateLane,
   buildAgentTeamLeadPrompt,
   formatAgentTeamLeadPrompt,
   hasAgentTeamLeadPreamble,
+  implicitAgentTeamTeammateId,
   initialAgentTeamRequest,
   isAgentTeamThread,
   resolveTeamSelectionsFromRoleAssignments,
   sanitizeModelSelectionOptions,
 } from "./agentTeamSend.ts";
+
+it("uses the Inspector lane for the Performance Inspector alias", () => {
+  expect(agentTeamTeammateLane(" Performance_Inspector ")).toBe("inspector");
+});
+
+it("resolves implicit roster teammate IDs only for implicit role lanes", () => {
+  expect(implicitAgentTeamTeammateId("implementation")).toBe("coder");
+  expect(implicitAgentTeamTeammateId("design")).toBe("designer");
+  expect(implicitAgentTeamTeammateId("review")).toBe("reviewer");
+  expect(implicitAgentTeamTeammateId("research")).toBe("researcher");
+  expect(implicitAgentTeamTeammateId("test")).toBe("test-engineer");
+  expect(implicitAgentTeamTeammateId("planner")).toBeUndefined();
+  expect(implicitAgentTeamTeammateId("inspector")).toBeUndefined();
+  expect(implicitAgentTeamTeammateId("general")).toBeUndefined();
+  expect(implicitAgentTeamTeammateId(undefined)).toBeUndefined();
+});
 
 describe("agent team lead preamble", () => {
   it.each([
@@ -176,12 +194,12 @@ describe("buildAgentTeamLeadPrompt", () => {
     }
     const roster = leadPrompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n");
     expect(roster).toEqual([
-      '- Planner (Claude): providerInstanceId "claude", model "claude-opus-4-6", options [{"id":"effort","value":"medium"}]. role "planner". Use for: read-only checklist planning.',
+      '- Planner (Claude): providerInstanceId "claude", model "claude-opus-4-6", options [{"id":"effort","value":"medium"}]. role "planner". Use for: read-only planning. teammateId "planner".',
       '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"high"}]. role "implementation". Use for: scoped edits and targeted tests.',
-      '- Designer (Antigravity): providerInstanceId "antigravity", model "gemini-3.1-pro". role "design". Use for: UI/UX specs and visual acceptance.',
+      '- Designer (Antigravity): providerInstanceId "antigravity", model "gemini-3.1-pro". role "design". Use for: UI/UX specs, visual checks.',
       "  (provider unavailable, report it instead of delegating to it)",
       '- Reviewer (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"high"}]. role "review". Use for: independent read-only verification.',
-      '- Inspector (Codex): providerInstanceId "codex", model "gpt-5.4-mini". role "inspector". Use for: bounded read-only workspace probes.',
+      '- Inspector (Codex): providerInstanceId "codex", model "gpt-5.4-mini". role "inspector". Use for: bounded read-only probes. teammateId "inspector".',
     ]);
     expect(leadPrompt).toContain("User request:");
   });
@@ -245,17 +263,21 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(stripped).not.toContain('"mode"');
   });
 
-  it("preserves the custom lead prompt and bounds multiline teammate summaries", () => {
+  it("preserves the custom lead prompt without exposing teammate briefs in the roster", () => {
     const orchestrator = { instanceId: claudeId, model: "claude-opus-4-6" };
     const coder = { instanceId: codexId, model: "gpt-5.4" };
-    const customPrompt = `Custom\tcoder brief\n\nCheck the parser. ${"Review the fixtures. ".repeat(10)}Private tail.`;
+    const coderOpening = "Inspect the quartz parser";
+    const generalOpening = "Verify the amber glossary";
+    const auditorOpening = "Reconcile the violet ledger";
+    const customPrompt = `${coderOpening}. ${"Review the fixtures. ".repeat(10)}Private tail.`;
     const result = buildAgentTeamLeadPrompt({
       selections: [orchestrator, coder],
-      roleAssignments: { orchestrator, coder, auditor: coder },
+      roleAssignments: { orchestrator, coder, general: coder, auditor: coder },
       roles: [
         { id: "orchestrator", label: "Orchestrator", prompt: "Custom lead brief" },
         { id: "coder", label: "Coder", prompt: customPrompt },
-        { id: "auditor", label: "Auditor", prompt: "Audit the docs.\nUse local evidence." },
+        { id: "general", label: "General", prompt: `${generalOpening}.\nUse local evidence.` },
+        { id: "auditor", label: "Auditor", prompt: `${auditorOpening}.\nUse local evidence.` },
       ],
       isFollowUp: false,
       providerFor,
@@ -263,16 +285,22 @@ describe("buildAgentTeamLeadPrompt", () => {
 
     const leadPrompt = result!.leadPrompt;
     expect(leadPrompt).toContain("Custom lead brief\n\nYou are leading an agent team.");
-    const [coderRow, auditorRow] = leadPrompt.split("\n\nTeammates:\n")[1]!.split("\n");
-    const coderPrefix =
-      '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: ';
-    expect(coderRow).toMatch(/^.*Use for: Custom coder brief Check the parser\..*\.$/);
-    expect(coderRow?.startsWith(coderPrefix)).toBe(true);
-    expect(coderRow!.slice(coderPrefix.length, -1).length).toBeLessThanOrEqual(140);
+    const [coderRow, generalRow, auditorRow] = leadPrompt.split("\n\nTeammates:\n")[1]!.split("\n");
+    expect(leadPrompt).not.toContain(coderOpening);
+    expect(leadPrompt).not.toContain(generalOpening);
+    expect(leadPrompt).not.toContain(auditorOpening);
+    expect(coderRow).toBe(
+      '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: scoped edits and targeted tests.',
+    );
+    expect(generalRow).toBe(
+      '- General (Codex): providerInstanceId "codex", model "gpt-5.4". role "general". Use for: general support. teammateId "general".',
+    );
     expect(auditorRow).toBe(
-      '- Auditor (Codex): providerInstanceId "codex", model "gpt-5.4". role "general". Use for: Audit the docs. Use local evidence.',
+      '- Auditor (Codex): providerInstanceId "codex", model "gpt-5.4". role "general". Use for: general support. teammateId "auditor".',
     );
     expect(leadPrompt).not.toContain("Private tail.");
+    expect(leadPrompt).not.toContain(customPrompt);
+    expect(leadPrompt).toContain('teammateId "auditor"');
     expect(leadPrompt).not.toContain("Brief:");
     expect(hasAgentTeamLeadPreamble(leadPrompt)).toBe(true);
   });
@@ -306,31 +334,89 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(leadPrompt).not.toContain("Brief:");
     for (const capability of [
       'role "planner". Use for: read-only system boundaries, contracts, and workstream splits.',
-      'role "research". Use for: read-only codebase research.',
+      'role "research". Use for: read-only research.',
       'role "implementation". Use for: scoped edits and targeted ec_verify.',
       'role "implementation". Use for: deterministic reproduction, failing test first, minimal fix.',
       'role "review". Use for: independent zero-context security and boundary audit.',
-      'role "test". Use for: deterministic behavior tests.',
-      '- Performance Inspector (Codex): providerInstanceId "codex", model "gpt-5.4". role "inspector". Use for: read-only hot-path, render, query, and bundle bottleneck evidence.',
+      'role "test". Use for: behavior tests.',
+      '- Performance Inspector (Codex): providerInstanceId "codex", model "gpt-5.4". role "inspector". Use for: read-only bottleneck evidence. teammateId "performance-specialist".',
       'role "implementation". Use for: cross-surface wiring and parity verification.',
     ]) {
       expect(leadPrompt).toContain(capability);
     }
 
+    const performanceAlias = "performance-inspector";
+    const aliasPrompt = buildAgentTeamLeadPrompt({
+      selections: [orchestrator, codexSpecialist],
+      roleAssignments: { orchestrator, [performanceAlias]: codexSpecialist },
+      roles: ALL_BUILT_IN_AGENT_ROLES.map((role) =>
+        role.id === "performance-specialist" ? { ...role, id: performanceAlias } : role,
+      ),
+      isFollowUp: false,
+      providerFor,
+    })!.leadPrompt;
+    expect(aliasPrompt).toContain(
+      'role "inspector". Use for: read-only bottleneck evidence. teammateId "performance-inspector".',
+    );
+
+    const architectOpening = "Sketch the cobalt boundaries";
     const customOverride = buildAgentTeamLeadPrompt({
       selections: [orchestrator, claudeSpecialist],
       roleAssignments: { orchestrator, architect: claudeSpecialist },
       roles: ALL_BUILT_IN_AGENT_ROLES.map((role) =>
-        role.id === "architect" ? { ...role, prompt: "Custom architect brief" } : role,
+        role.id === "architect"
+          ? { ...role, prompt: `${architectOpening}.\nReport interface assumptions.` }
+          : role,
       ),
       isFollowUp: false,
       providerFor,
     });
 
+    expect(customOverride?.leadPrompt).not.toContain(architectOpening);
     expect(customOverride?.leadPrompt).toContain(
-      'role "planner". Use for: Custom architect brief.',
+      'Use for: read-only system boundaries, contracts, and workstream splits. teammateId "architect".',
     );
-    expect(customOverride?.leadPrompt).not.toContain("Use for: read-only system boundaries");
+  });
+
+  it("emits teammateId on the leaf Inspector row when Inspector and Performance Inspector share a model", () => {
+    const orchestrator: ModelSelection = { instanceId: claudeId, model: "claude-opus-4-6" };
+    const sharedInspectorModel: ModelSelection = { instanceId: codexId, model: "gpt-5.4" };
+    const roleAssignments = {
+      orchestrator,
+      inspector: sharedInspectorModel,
+      "performance-specialist": sharedInspectorModel,
+    };
+
+    const sharedPrompt = buildAgentTeamLeadPrompt({
+      selections: [orchestrator, sharedInspectorModel],
+      roleAssignments,
+      roles: ALL_BUILT_IN_AGENT_ROLES,
+      isFollowUp: false,
+      providerFor,
+    })!.leadPrompt;
+    const sharedRows = sharedPrompt.split("\n\nTeammates:\n")[1]!.split("\n\n")[0]!.split("\n");
+    expect(sharedRows).toEqual([
+      '- Inspector (Codex): providerInstanceId "codex", model "gpt-5.4". role "inspector". Use for: bounded read-only probes. teammateId "inspector".',
+      '- Performance Inspector (Codex): providerInstanceId "codex", model "gpt-5.4". role "inspector". Use for: read-only bottleneck evidence. teammateId "performance-specialist".',
+    ]);
+
+    const distinctInspectorOnly = buildAgentTeamLeadPrompt({
+      selections: [orchestrator, sharedInspectorModel],
+      roleAssignments: { orchestrator, inspector: sharedInspectorModel },
+      roles: ALL_BUILT_IN_AGENT_ROLES,
+      isFollowUp: false,
+      providerFor,
+    })!.leadPrompt;
+    expect(distinctInspectorOnly).toContain('teammateId "inspector".');
+
+    const distinctPlannerOnly = buildAgentTeamLeadPrompt({
+      selections: [orchestrator, sharedInspectorModel],
+      roleAssignments: { orchestrator, planner: sharedInspectorModel },
+      roles: ALL_BUILT_IN_AGENT_ROLES,
+      isFollowUp: false,
+      providerFor,
+    })!.leadPrompt;
+    expect(distinctPlannerOnly).toContain('Use for: read-only planning. teammateId "planner".');
   });
 
   it("preserves updated orchestratorSelection and concise follow-up instructions on existing team threads", () => {

@@ -172,6 +172,9 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
+  teammateId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))).annotate({
+    description: "Copy the roster's optional teammateId to select its configured brief.",
+  }),
   tier: Schema.optional(OrchestratorMcpTaskTier),
   isolation: Schema.optional(Schema.Literals(["shared", "worktree"])),
   mode: Schema.optional(Schema.Literals(["async", "wait"])),
@@ -192,6 +195,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     Schema.Array(NodeId).check(Schema.isMinLength(1), Schema.isMaxLength(8)),
   ),
   resumeFromTaskId: Schema.optional(NodeId),
+  reuseWorktreeFromTaskId: Schema.optional(NodeId),
   tokenBudget: Schema.optional(SubagentTokenBudget),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
@@ -259,6 +263,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   // Older environments omit both fields; null means no commit was captured.
   baseSha: Schema.optionalKey(Schema.NullOr(Schema.String)),
   receipt: Schema.optionalKey(Schema.NullOr(CompletionReceiptSummary)),
+  receiptError: Schema.optionalKey(Schema.String),
   resumedFromTaskId: Schema.optionalKey(NodeId),
   tokenBudget: Schema.optionalKey(SubagentTokenBudget),
   tokenBudgetState: Schema.optionalKey(OrchestrationV2SubagentTokenBudgetState),
@@ -670,6 +675,7 @@ export const OrchestratorMcpModelOption = Schema.Struct({
   id: Schema.String,
   values: Schema.Array(ProviderOptionSelectionValue),
   default: Schema.optional(ProviderOptionSelectionValue),
+  valueLabels: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
 export type OrchestratorMcpModelOption = typeof OrchestratorMcpModelOption.Type;
 

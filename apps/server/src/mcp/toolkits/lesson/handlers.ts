@@ -50,20 +50,21 @@ import {
   lessonSeverityRank,
   LessonToolkit,
   MAX_LESSON_PATHS,
+  MAX_READ_LIMIT,
+  MAX_READ_MAX_BYTES,
+  MIN_READ_MAX_BYTES,
   normalizeLessonPath,
   normalizeLessonRoles,
 } from "./tools.ts";
 
 const LESSONS_RELATIVE = ".agents/lessons.md";
-const MAX_SEARCH_HITS = 20;
-const DEFAULT_READ_LIMIT = 30;
-const MIN_READ_MAX_BYTES = 2;
-const DEFAULT_READ_MAX_BYTES = 8_192;
-const MAX_READ_MAX_BYTES = 16_384;
+const MAX_SEARCH_HITS = 40;
+const DEFAULT_READ_LIMIT = 60;
+const DEFAULT_READ_MAX_BYTES = 32_768;
 const AGENTS_FILE = "AGENTS.md";
-const MAX_DISTILLED_LESSON_SENTENCES = 5;
-const LOCKED_RENAME_RETRIES = 20;
-const LOCKED_RENAME_RETRY_DELAY = "100 millis";
+const MAX_DISTILLED_LESSON_SENTENCES = 10;
+const LOCKED_RENAME_RETRIES = 40;
+const LOCKED_RENAME_RETRY_DELAY = "200 millis";
 
 export { lessonIdForText, normalizeLessonText, parseLessonsDocument, type LessonEntry };
 
@@ -866,10 +867,10 @@ const handlers = {
       Effect.gen(function* () {
         const { root, overlay } = yield* resolveLessonRoot(input.root);
         const limit = input.limit ?? DEFAULT_READ_LIMIT;
-        if (limit < 1 || limit > 50) {
+        if (limit < 1 || limit > MAX_READ_LIMIT) {
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
-            message: "Lesson read limit must be between 1 and 50.",
+            message: `Lesson read limit must be between 1 and ${MAX_READ_LIMIT}.`,
           });
         }
         const maxBytes = input.maxBytes ?? DEFAULT_READ_MAX_BYTES;
@@ -972,7 +973,7 @@ const handlers = {
               if (sentenceCount < 1 || sentenceCount > MAX_DISTILLED_LESSON_SENTENCES) {
                 return yield* new OrchestratorMcpFailure({
                   code: "invalid_request",
-                  message: `Checklist-linked lessons must be concise 1-5 sentence rules (got ${sentenceCount} sentences).`,
+                  message: `Checklist-linked lessons must be concise 1-${MAX_DISTILLED_LESSON_SENTENCES} sentence rules (got ${sentenceCount} sentences).`,
                 });
               }
             }

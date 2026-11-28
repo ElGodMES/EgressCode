@@ -13,6 +13,7 @@ import {
   resolveWorkspaceFilePath,
 } from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
+import { MAX_LINEAGE_DEPTH } from "@egresscode/shared/scratchpad";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -43,8 +44,6 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import { unavailable } from "../../threadAccess.ts";
 import { WorkspaceNativePathIdentity } from "../workspace/handlers.ts";
 import { BuildHintToolkit } from "./tools.ts";
-
-const MAX_LINEAGE_DEPTH = 8;
 
 const ACTIVE_SHELL_STATUSES: ReadonlySet<OrchestrationV2ShellThreadStatus> = new Set([
   "queued",
@@ -497,60 +496,66 @@ const workspaceLineageParentId = (
     ? shell.lineage.parentThreadId
     : (shell.delegatedFrom?.threadId ?? null);
 
-const resolveLaunchBoundRoot = Effect.fn("BuildHintHandlers.resolveLaunchBoundRoot")(function* (
-  initialShell: OrchestrationV2ThreadShell,
-) {
-  const threads = yield* ThreadManagementService.ThreadManagementService;
-  let shell = initialShell;
-  for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
-    if (shell.worktreePath !== null && isAbsoluteBuildHintInput(shell.worktreePath)) {
-      return normalizeBuildHintAbsolutePath(shell.worktreePath);
-    }
-    const records = yield* threads
-      .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
-      .pipe(Effect.orElseSucceed(() => null));
-    if (records !== null) {
-      let bound: { ordinal: number; root: string | null } | null = null;
-      for (const run of records.runs) {
-        const prep = run.workspacePreparation;
-        if (prep === undefined || prep.type !== "root") continue;
-        if (bound === null || run.ordinal < bound.ordinal) {
-          const root = prep.root?.trim();
-          bound = {
-            ordinal: run.ordinal,
-            root:
-              root !== undefined && root.length > 0 && isAbsoluteBuildHintInput(root)
-                ? normalizeBuildHintAbsolutePath(root)
-                : null,
-          };
+export const resolveLaunchBoundRoot = Effect.fn("BuildHintHandlers.resolveLaunchBoundRoot")(
+  function* (initialShell: OrchestrationV2ThreadShell) {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    let shell = initialShell;
+    const visited = new Set<ThreadId>([shell.id]);
+    for (let depth = 0; depth <= MAX_LINEAGE_DEPTH; depth += 1) {
+      if (shell.worktreePath !== null && isAbsoluteBuildHintInput(shell.worktreePath)) {
+        return normalizeBuildHintAbsolutePath(shell.worktreePath);
+      }
+      const records = yield* threads
+        .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
+        .pipe(Effect.orElseSucceed(() => null));
+      if (records !== null) {
+        let bound: { ordinal: number; root: string | null } | null = null;
+        for (const run of records.runs) {
+          const prep = run.workspacePreparation;
+          if (prep === undefined || prep.type !== "root") continue;
+          if (bound === null || run.ordinal < bound.ordinal) {
+            const root = prep.root?.trim();
+            bound = {
+              ordinal: run.ordinal,
+              root:
+                root !== undefined && root.length > 0 && isAbsoluteBuildHintInput(root)
+                  ? normalizeBuildHintAbsolutePath(root)
+                  : null,
+            };
+          }
+        }
+        if (bound !== null) {
+          if (bound.root !== null) return bound.root;
+          break;
         }
       }
-      if (bound !== null) {
-        if (bound.root !== null) return bound.root;
-        break;
-      }
+      if (depth === MAX_LINEAGE_DEPTH) break;
+      const parentId = workspaceLineageParentId(shell);
+      if (parentId === null || visited.has(parentId)) break;
+      visited.add(parentId);
+      const parentShell = yield* threads
+        .getThreadShell(parentId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (parentShell === null || parentShell.deletedAt !== null) break;
+      shell = parentShell;
     }
-    const parentId = workspaceLineageParentId(shell);
-    if (parentId === null) break;
-    const parentShell = yield* threads
-      .getThreadShell(parentId)
-      .pipe(Effect.orElseSucceed(() => null));
-    if (parentShell === null || parentShell.deletedAt !== null) break;
-    shell = parentShell;
-  }
-  return null;
-});
+    return null;
+  },
+);
 
-const isCallerChild = Effect.fn("BuildHintHandlers.isCallerChild")(function* (
+export const isCallerChild = Effect.fn("BuildHintHandlers.isCallerChild")(function* (
   shell: OrchestrationV2ThreadShell,
   callerId: ThreadId,
 ) {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   let current: OrchestrationV2ThreadShell | null = shell;
+  const visited = new Set<ThreadId>([shell.id]);
   for (let depth = 0; depth < MAX_LINEAGE_DEPTH && current !== null; depth += 1) {
     const parentId = parentThreadIdForChildWalk(current);
     if (parentId === null) return false;
     if (parentId === callerId) return true;
+    if (visited.has(parentId)) return false;
+    visited.add(parentId);
     current = yield* threads.getThreadShell(parentId).pipe(Effect.orElseSucceed(() => null));
     if (current === null || current.deletedAt !== null) return false;
   }

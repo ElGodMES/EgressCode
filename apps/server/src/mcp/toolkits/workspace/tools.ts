@@ -12,6 +12,7 @@ import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import { UnadvertisedAliases } from "../../advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { MAX_BATCH_READ_SLICES, MAX_DIFF_MAX_LINES, MAX_READ_LINES } from "./limits.ts";
 
 const dependencies = [
   McpInvocationContext.McpInvocationContext,
@@ -31,7 +32,7 @@ const WorkspacePath = Schema.optional(Schema.String.check(Schema.isMaxLength(1_0
 
 const PositiveLine = Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)));
 const MaxReadLines = Schema.optional(
-  Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(200)),
+  Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(MAX_READ_LINES)),
 );
 const ReadSymbol = Schema.optional(
   Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
@@ -158,7 +159,9 @@ export const WorkspaceToolkit = Toolkit.make(
       context_lines: ReadContextLines,
       contextLines: ReadContextLines,
       force: Schema.optional(Schema.Boolean),
-      reads: Schema.optional(Schema.Array(ReadSlice).check(Schema.isMaxLength(6))),
+      reads: Schema.optional(
+        Schema.Array(ReadSlice).check(Schema.isMaxLength(MAX_BATCH_READ_SLICES)),
+      ),
     },
     success: Schema.String,
   }).annotate(
@@ -212,17 +215,21 @@ export const WorkspaceToolkit = Toolkit.make(
     parameters: {
       root: WorkspaceRoot,
       paths: Schema.optional(
-        Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))).check(
-          Schema.isMaxLength(200),
-        ),
+        Schema.Array(Schema.String.check(Schema.isMaxLength(1_000))).check(Schema.isMaxLength(200)),
       ),
       baseRef: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
       baseSha: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
+      receiptId: Schema.optional(
+        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+      ),
       staged: Schema.optional(Schema.Boolean),
       statOnly: Schema.optional(Schema.Boolean),
       cursor: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
       maxLines: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(500)),
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(1),
+          Schema.isLessThanOrEqualTo(MAX_DIFF_MAX_LINES),
+        ),
       ),
     },
     success: Schema.String,

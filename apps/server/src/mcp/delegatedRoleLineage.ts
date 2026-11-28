@@ -2,7 +2,9 @@ import {
   type OrchestrationV2ThreadShell,
   OrchestratorMcpFailure,
   type SpecialistAgentRoleId,
+  type ThreadId,
 } from "@egresscode/contracts";
+import { MAX_LINEAGE_DEPTH } from "@egresscode/shared/scratchpad";
 import * as Effect from "effect/Effect";
 
 import type { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
@@ -19,8 +21,6 @@ export type DelegatedToolAccessRole = DelegatedLineageRole | SpecialistAgentRole
 
 type LineageThread = Pick<OrchestrationV2ThreadShell, "id" | "lineage" | "delegatedFrom">;
 type LineageThreads = Pick<ThreadManagementService["Service"], "getThreadRecords">;
-
-const MAX_LINEAGE_DEPTH = 8;
 
 function activeRole(
   prompt: string | undefined,
@@ -64,6 +64,7 @@ export const resolveDelegatedToolAccessRoles = Effect.fn("DelegatedRoleLineage.r
         .pipe(Effect.mapError(lineageDenied))).thread;
 
     const roles: DelegatedToolAccessRole[] = [];
+    const visited = new Set<ThreadId>([child.id]);
     for (let depth = 0; depth <= MAX_LINEAGE_DEPTH; depth++) {
       if (child.delegatedFrom != null) {
         // Linked delegates have no local parent task. The launch prompt is the first user message.
@@ -79,7 +80,8 @@ export const resolveDelegatedToolAccessRoles = Effect.fn("DelegatedRoleLineage.r
       const relationshipToParent = child.lineage?.relationshipToParent;
       const parentThreadId = child.lineage?.parentThreadId ?? null;
       if (relationshipToParent !== "subagent" || parentThreadId === null) return roles;
-      if (depth === MAX_LINEAGE_DEPTH) return yield* lineageDenied();
+      if (depth === MAX_LINEAGE_DEPTH || visited.has(parentThreadId)) return yield* lineageDenied();
+      visited.add(parentThreadId);
 
       const childId = child.id;
       const parent = yield* threads

@@ -72,6 +72,11 @@ import { MCP_TOOL_EXPOSURE_HEADER } from "@egresscode/provider-core/server/mcpSe
 import { runAcpMcpStdioBridge } from "./AcpMcpStdioBridge.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
+import {
+  MAX_BATCH_READ_LINES,
+  MAX_BATCH_READ_SLICES,
+  MAX_READ_LINES,
+} from "./toolkits/workspace/limits.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -4057,6 +4062,20 @@ it.effect(
           path.join(workspaceMain, "big.txt"),
           `${Array.from({ length: 600 }, (_, i) => `row ${i + 1}`).join("\n")}\n`,
         );
+        yield* fs.writeFileString(
+          path.join(workspaceMain, "huge.txt"),
+          `${Array.from({ length: 2_200 }, (_, i) => `r${i + 1}`).join("\n")}\n`,
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceMain, "mod.ts"),
+          [
+            ...Array.from({ length: 40 }, (_, i) => `const pad${i} = ${i};`),
+            "export function targetFn(x: number): number {",
+            "  return x + 1;",
+            "}",
+            "",
+          ].join("\n"),
+        );
         yield* fs.writeFileString(path.join(workspaceWorktree, "wt-only.txt"), "worktree line\n");
 
         const spillDir = path.join(
@@ -4258,7 +4277,8 @@ it.effect(
         expect(JSON.stringify(searchAttrs)).not.toContain("SAN_NEEDLE");
         expect(JSON.stringify(searchAttrs)).not.toContain(canonicalMain);
 
-        // 2. ec_ws_read with end_line > 500 clamped cleanly before schema validation.
+        // 2. ec_ws_read end_line normalization/clamping, explicit 1500/1501 validation,
+        //    batched reads[], and symbol reads over HTTP.
         const spansBeforeBigRead = traced.spans.length;
         const bigReadRes = yield* callMain("ec_ws_read", {
           path: "big.txt",
@@ -4268,13 +4288,124 @@ it.effect(
         expect(bigReadRes.error).toBeUndefined();
         expect(bigReadRes.result?.isError).toBe(false);
         const bigReadText = bigReadRes.result?.content?.[0]?.text ?? "";
-        expect(bigReadText).toContain("big.txt L1-200/600");
+        expect(bigReadText).toContain("big.txt L1-600/600");
         const bigReadSpan = traced.spans
           .slice(spansBeforeBigRead)
           .find((span) => span.name === "mcp.tool.ec_ws_read");
         const bigReadAttrs = Object.fromEntries(bigReadSpan?.attributes ?? []);
         expect(bigReadAttrs["mcp.sanitizer.coercions_count"]).toBe(1);
-        expect(bigReadAttrs["mcp.sanitizer.coercion_kinds"]).toBe("read_end_line_clamped");
+        expect(bigReadAttrs["mcp.sanitizer.coercion_kinds"]).toBe("read_end_line_normalized");
+
+        // Synthesized end_line at MAX_READ_LINES (1500) with non-one start_line normalizes cleanly.
+        const spansBeforeAtMax = traced.spans.length;
+        const atMaxRes = yield* callMain("ec_ws_read", {
+          path: "huge.txt",
+          start_line: 10,
+          end_line: 10 + MAX_READ_LINES - 1,
+        });
+        expect(atMaxRes.error).toBeUndefined();
+        expect(atMaxRes.result?.isError).toBe(false);
+        expect(atMaxRes.result?.content?.[0]?.text).toContain(
+          `huge.txt L10-${10 + MAX_READ_LINES - 1}/2200`,
+        );
+        const atMaxAttrs = Object.fromEntries(
+          traced.spans.slice(spansBeforeAtMax).find((span) => span.name === "mcp.tool.ec_ws_read")
+            ?.attributes ?? [],
+        );
+        expect(atMaxAttrs["mcp.sanitizer.coercions_count"]).toBe(1);
+        expect(atMaxAttrs["mcp.sanitizer.coercion_kinds"]).toBe("read_end_line_normalized");
+
+        // Synthesized end_line beyond MAX_READ_LINES with non-one start_line clamps cleanly.
+        const spansBeforeClamped = traced.spans.length;
+        const clampedRes = yield* callMain("ec_ws_read", {
+          path: "huge.txt",
+          start_line: 100,
+          end_line: 2000,
+        });
+        expect(clampedRes.error).toBeUndefined();
+        expect(clampedRes.result?.isError).toBe(false);
+        expect(clampedRes.result?.content?.[0]?.text).toContain(
+          `huge.txt L100-${100 + MAX_READ_LINES - 1}/2200`,
+        );
+        const clampedAttrs = Object.fromEntries(
+          traced.spans.slice(spansBeforeClamped).find((span) => span.name === "mcp.tool.ec_ws_read")
+            ?.attributes ?? [],
+        );
+        expect(clampedAttrs["mcp.sanitizer.coercions_count"]).toBe(1);
+        expect(clampedAttrs["mcp.sanitizer.coercion_kinds"]).toBe("read_end_line_clamped");
+
+        // Explicit canonical and alias 1500 succeed; explicit 1501 fails validation (never clamped).
+        for (const args of [
+          { path: "huge.txt", start_line: 1, max_lines: MAX_READ_LINES, force: true },
+          { path: "huge.txt", startLine: 1, maxLines: MAX_READ_LINES, force: true },
+          { path: "huge.txt", StartLine: 1, MaxLines: MAX_READ_LINES, force: true },
+        ]) {
+          const ok1500 = yield* callMain("ec_ws_read", args);
+          expect(ok1500.error).toBeUndefined();
+          expect(ok1500.result?.isError).toBe(false);
+          expect(ok1500.result?.content?.[0]?.text).toContain(`huge.txt L1-${MAX_READ_LINES}/2200`);
+        }
+
+        for (const invalidArgs of [
+          { path: "huge.txt", start_line: 1, max_lines: MAX_READ_LINES + 1 },
+          { path: "huge.txt", startLine: 1, maxLines: MAX_READ_LINES + 1 },
+          { path: "huge.txt", StartLine: 1, MaxLines: MAX_READ_LINES + 1 },
+          { path: "huge.txt", start_line: 1, end_line: 2000, max_lines: MAX_READ_LINES + 1 },
+          {
+            reads: [
+              { path: "huge.txt", start_line: 1, end_line: 2000 },
+              { path: "huge.txt", start_line: 1, max_lines: MAX_READ_LINES + 1 },
+            ],
+          },
+        ]) {
+          const rejected1501 = yield* callMain("ec_ws_read", invalidArgs);
+          const rejectedText =
+            rejected1501.error?.message ?? rejected1501.result?.content?.[0]?.text ?? "";
+          expect(rejected1501.error !== undefined || rejected1501.result?.isError === true).toBe(
+            true,
+          );
+          expect(rejectedText).toContain(`<= ${MAX_READ_LINES}`);
+        }
+
+        // Batched reads[] up to MAX_BATCH_READ_SLICES (12) share MAX_BATCH_READ_LINES (1500);
+        // 13 slices fails validation.
+        const sliceLen = Math.floor(MAX_BATCH_READ_LINES / MAX_BATCH_READ_SLICES);
+        const batchOk = yield* callMain("ec_ws_read", {
+          reads: Array.from({ length: MAX_BATCH_READ_SLICES }, (_, index) => {
+            const start = index * sliceLen + 1;
+            return {
+              path: "huge.txt",
+              start_line: start,
+              end_line: start + sliceLen - 1,
+              force: true,
+            };
+          }),
+        });
+        expect(batchOk.error).toBeUndefined();
+        expect(batchOk.result?.isError).toBe(false);
+        expect(batchOk.result?.content?.[0]?.text).toContain(`huge.txt L1-${sliceLen}/2200`);
+
+        const batchTooMany = yield* callMain("ec_ws_read", {
+          reads: Array.from({ length: MAX_BATCH_READ_SLICES + 1 }, () => ({
+            path: "huge.txt",
+            start_line: 1,
+            max_lines: 1,
+          })),
+        });
+        expect(batchTooMany.error !== undefined || batchTooMany.result?.isError === true).toBe(
+          true,
+        );
+
+        // Symbol reads (plain and with explicit max_lines) succeed over HTTP.
+        const symRead = yield* callMain("ec_ws_read", {
+          path: "mod.ts",
+          symbol: "targetFn",
+          max_lines: MAX_READ_LINES,
+        });
+        expect(symRead.error).toBeUndefined();
+        expect(symRead.result?.isError).toBe(false);
+        expect(symRead.result?.content?.[0]?.text).toContain("[fn targetFn L41-L43]");
+        expect(symRead.result?.content?.[0]?.text).toContain("41| export function targetFn");
 
         // 3. Lowercase/mixed-slash root casing + root subpath auto-splitting.
         const spansBeforeSplit = traced.spans.length;
@@ -4626,6 +4757,215 @@ it.effect(
         expect(textOf(resetRead)).not.toContain("already read earlier in this run");
         expect(textOf(resetRead)).not.toContain("[Inspector budget warning:");
         expect(notesDiskReads).toBe(readsBeforeBlockedRead + 1);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "preserves leaf-inspector 2000/3000 cumulative line wrap-up and block accounting across large trimmed reads",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-insp-lines-" });
+        const canonicalWorkspace = yield* fs.realPath(workspace);
+        const hugePath = path.join(canonicalWorkspace, "huge.txt");
+        yield* fs.writeFileString(
+          hugePath,
+          `${Array.from({ length: 3_500 }, (_, i) => `r${i + 1}`).join("\n")}\n`,
+        );
+
+        let hugeDiskReads = 0;
+        const countedFs = Layer.succeed(FileSystem.FileSystem, {
+          ...fs,
+          readFile: (target) =>
+            Effect.suspend(() => {
+              if (path.resolve(target) === path.resolve(hugePath)) {
+                hugeDiskReads += 1;
+              }
+              return fs.readFile(target);
+            }),
+        });
+
+        const projectId = ProjectId.make("project-insp-lines");
+        const parentThreadId = ThreadId.make("thread-insp-lines-parent");
+        const inspectorThreadId = ThreadId.make("thread-insp-lines-leaf");
+        const activeRunId = RunId.make("run-insp-lines-1");
+
+        const inspectorScope: McpInvocationContext.McpThreadInvocationScope = {
+          environmentId,
+          requestNamespace: "insp-lines-ns",
+          thread: {
+            threadId: inspectorThreadId,
+            providerSessionId: "insp-lines-sess",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        const shellFor = (id: ThreadId) => {
+          const base = {
+            ...McpToolAccessTestkit.liveThreadShell(id),
+            projectId,
+            activeRunId: id === inspectorThreadId ? activeRunId : null,
+          };
+          return id === inspectorThreadId
+            ? {
+                ...base,
+                lineage: {
+                  rootThreadId: parentThreadId,
+                  parentThreadId,
+                  relationshipToParent: "subagent" as const,
+                },
+              }
+            : base;
+        };
+
+        const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (id) => Effect.succeed(shellFor(id)),
+          getThreadRecords: (id, _fields, filter) =>
+            Effect.sync(() => {
+              const projection = McpToolAccessTestkit.idleThreadProjection(shellFor(id));
+              return {
+                ...projection,
+                runs:
+                  id === inspectorThreadId
+                    ? [
+                        {
+                          id: activeRunId,
+                          ordinal: 1,
+                          status: "running",
+                        } as never,
+                      ]
+                    : [],
+                subagents:
+                  id === parentThreadId &&
+                  filter?.subagentChildThreadIds?.includes(inspectorThreadId)
+                    ? [
+                        {
+                          childThreadId: inspectorThreadId,
+                          prompt: taskPrompt({ role: "inspector", task: "Inspect large file." }),
+                        } as OrchestrationV2Subagent,
+                      ]
+                    : [],
+              };
+            }),
+          getProjectThreadRecords: () =>
+            Effect.succeed({
+              thread: null,
+              runs: [],
+              messages: [],
+              turnItems: [],
+              providerSessions: [],
+              providerThreads: [],
+              providerTurns: [],
+              checkpoints: [],
+              pendingRequests: [],
+              subagents: [],
+              transfers: [],
+            } as never),
+        });
+
+        const serverConfigLayer = ServerConfig.layerTest(canonicalWorkspace, {
+          prefix: "ec-mcp-insp-lines-cfg-",
+        });
+        const workspaceSupport = makeWorkspaceSupportLayer({
+          projects: { [projectId]: canonicalWorkspace },
+          threadProjects: { [parentThreadId]: projectId, [inspectorThreadId]: projectId },
+        });
+        const serverLayer = McpHttpServer.layerWorkspaceToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(countedFs),
+          Layer.provide(threadsLayer),
+          Layer.provide(workspaceSupport),
+          Layer.provide(serverConfigLayer),
+          Layer.provide(ServerSettings.layerTest()),
+        );
+        const serverContext = yield* Layer.build(serverLayer);
+        const server = Context.get(serverContext, McpServer.McpServer);
+
+        const callInspector = (name: string, args: Record<string, unknown>) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, inspectorScope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+              Effect.provide(countedFs),
+            );
+
+        const textOf = (result: McpSchema.CallToolResult) =>
+          result.content
+            .filter(
+              (block): block is { readonly type: "text"; readonly text: string } =>
+                block.type === "text",
+            )
+            .map((block) => block.text)
+            .join("\n");
+
+        // Read 1: 1,500 lines (< 2,000 warning threshold).
+        const r1 = yield* callInspector("ec_ws_read", {
+          path: "huge.txt",
+          start_line: 1,
+          max_lines: MAX_READ_LINES,
+        });
+        expect(r1.isError).toBe(false);
+        expect(textOf(r1)).toContain(`huge.txt L1-${MAX_READ_LINES}/3500`);
+        expect(textOf(r1)).not.toContain("[inspector_budget:");
+        expect(hugeDiskReads).toBe(1);
+
+        // Read 2: overlaps [1400..1500] and trims to [1501..2200] (700 lines > old 200 cap).
+        // Cumulative 2,200 lines triggers the 2,000-line soft wrap-up warning.
+        const r2 = yield* callInspector("ec_ws_read", {
+          path: "huge.txt",
+          start_line: 1_400,
+          end_line: 2_200,
+        });
+        expect(r2.isError).toBe(false);
+        expect(textOf(r2)).toContain("[huge.txt L1400-1500 already read earlier in this run]");
+        expect(textOf(r2)).toContain("huge.txt L1501-2200/3500");
+        expect(textOf(r2)).toContain("[inspector_budget: 2/25 calls, 2200/3000 lines");
+        expect(hugeDiskReads).toBe(2);
+
+        // Read 3: exact overlap within merged [1..2200] short-circuits with zero disk read.
+        const r3 = yield* callInspector("ec_ws_read", {
+          path: "huge.txt",
+          start_line: 1_400,
+          end_line: 2_200,
+        });
+        expect(r3.isError).toBe(false);
+        expect(textOf(r3)).toContain("already read earlier in this run (covered by L1-2200)");
+        expect(hugeDiskReads).toBe(2);
+
+        // Read 4: 900 more lines brings cumulative total to 3,100 (>= 3,000 hard cap).
+        const r4 = yield* callInspector("ec_ws_read", {
+          path: "huge.txt",
+          start_line: 2_201,
+          max_lines: 900,
+        });
+        expect(r4.isError).toBe(false);
+        expect(textOf(r4)).toContain("huge.txt L2201-3100/3500");
+        expect(textOf(r4)).toContain("[inspector_budget: 3/25 calls, 3100/3000 lines");
+        expect(hugeDiskReads).toBe(3);
+
+        // Subsequent read and search are hard-blocked at the 3,000-line budget without disk I/O.
+        const blockedRead = yield* callInspector("ec_ws_read", {
+          path: "huge.txt",
+          start_line: 3_101,
+          max_lines: 100,
+        });
+        expect(blockedRead.isError).toBe(true);
+        expect(textOf(blockedRead)).toContain("capability_denied:");
+        expect(textOf(blockedRead)).toContain("Leaf-inspector read budget exhausted");
+        expect(textOf(blockedRead)).toContain("3100/3,000 lines");
+        expect(hugeDiskReads).toBe(3);
+
+        const blockedSearch = yield* callInspector("ec_ws_search", { query: "r3200" });
+        expect(blockedSearch.isError).toBe(true);
+        expect(textOf(blockedSearch)).toContain("capability_denied:");
+        expect(textOf(blockedSearch)).toContain("Leaf-inspector read budget exhausted");
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
