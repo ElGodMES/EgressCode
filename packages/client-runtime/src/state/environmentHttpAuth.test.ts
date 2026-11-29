@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_HEADER,
+  ORCHESTRATION_V2_WS_METHODS,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
   OrchestrationV2ConversationExport,
   ProjectId,
@@ -12,8 +13,11 @@ import {
   OrchestrationV2ThreadBoundedSnapshot,
   OrchestrationV2ThreadTranscript,
   type OrchestrationV2ThreadHistoryPage,
+  type OrchestrationV2ThreadUsage,
 } from "@egresscode/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -21,17 +25,26 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import type { HttpClient } from "effect/http";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import {
+  AVAILABLE_CONNECTION_STATE,
   ConnectionTransientError,
+  type SupervisorConnectionState,
   RelayConnectionTarget,
   type PreparedConnection,
   type PreparedHttpAuthorization,
 } from "../connection/model.ts";
+import * as EnvironmentRegistry from "../connection/registry.ts";
+import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import type { EnvironmentRpcInput, EnvironmentRpcStreamValue } from "../rpc/client.ts";
+import type { RpcSession } from "../rpc/session.ts";
+import { createThreadUsageAtom } from "./orchestration.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import { type RemoteEnvironmentRequestError } from "../rpc/http.ts";
 import * as RpcHttp from "../rpc/http.ts";
@@ -302,7 +315,316 @@ const LOADERS: ReadonlyArray<{
   },
 ];
 
+const usage = {
+  turnCount: 2,
+  countedTurns: 1,
+  timedTurns: 0,
+  inputTokens: 0,
+  outputTokens: 0,
+  cachedInputTokens: 0,
+  reasoningTokens: 0,
+  otherTokens: 0,
+  durationMs: null,
+  costAmount: null,
+  costCurrency: null,
+} satisfies OrchestrationV2ThreadUsage;
+
+const usageChanges = ORCHESTRATION_V2_WS_METHODS.subscribeThreadUsageChanges;
+
+function usageSession(
+  subscribe?: (
+    input: EnvironmentRpcInput<typeof usageChanges>,
+  ) => Stream.Stream<EnvironmentRpcStreamValue<typeof usageChanges>>,
+): RpcSession {
+  return {
+    initialConfig: Effect.succeed(subscribe === undefined ? {} : { threadUsageChanges: true }),
+    client: subscribe === undefined ? {} : { [usageChanges]: subscribe },
+  } as unknown as RpcSession;
+}
+
+const makeUsageHarness = Effect.fn("test.makeUsageHarness")(function* (
+  initialSession: RpcSession,
+  other?: { environmentId: EnvironmentId; session: RpcSession },
+) {
+  const requests = yield* Queue.unbounded<(response: Response) => void>();
+  const harness = makeHarness(
+    () =>
+      new Promise<Response>((resolve) => {
+        Queue.offerUnsafe(requests, resolve);
+      }),
+  );
+  const state = yield* SubscriptionRef.make<SupervisorConnectionState>({
+    ...AVAILABLE_CONNECTION_STATE,
+    desired: true,
+    phase: "connected",
+    network: "online",
+  });
+  const session = yield* SubscriptionRef.make<Option.Option<RpcSession>>(
+    Option.some(initialSession),
+  );
+  const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+    target: TARGET,
+    prepared: yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(Option.some(PREPARED)),
+    state,
+    session,
+    connect: Effect.void,
+    disconnect: Effect.void,
+    retryNow: Effect.void,
+  });
+  const supervisors = new Map([[TARGET.environmentId, supervisor]]);
+  if (other) {
+    const target = new RelayConnectionTarget({
+      environmentId: other.environmentId,
+      label: "Other",
+    });
+    supervisors.set(other.environmentId, {
+      ...supervisor,
+      target,
+      prepared: yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
+        Option.some({ ...PREPARED, target, environmentId: other.environmentId }),
+      ),
+      session: yield* SubscriptionRef.make<Option.Option<RpcSession>>(Option.some(other.session)),
+    });
+  }
+  const resolve = (id: EnvironmentId) =>
+    supervisors.get(id) ?? expect.unreachable("Unknown environment");
+  const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (id, effect) =>
+    Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, resolve(id));
+  const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
+    id,
+    stream,
+  ) => Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, resolve(id));
+  const runtime = Atom.runtime(
+    Layer.mergeAll(
+      harness.httpLayer,
+      Layer.succeed(Clock.Clock, yield* Clock.Clock),
+      Layer.succeed(ManagedRelay.ManagedRelayDpopSigner, Option.getOrThrow(harness.input.signer)),
+      Layer.succeed(
+        RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization,
+        harness.remoteAuthorization,
+      ),
+      Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+        run,
+        followStream,
+      } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+    ),
+  );
+  const registry = AtomRegistry.make();
+  yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+  return { runtime, registry, requests, harness, state, session };
+});
+
 describe("authenticated environment HTTP requests", () => {
+  it.effect("refreshes legacy thread usage on local turn changes and reconnect", () =>
+    Effect.gen(function* () {
+      const { runtime, registry, requests, harness, state, session } =
+        yield* makeUsageHarness(usageSession());
+      const thread = { environmentId: TARGET.environmentId, projection: v2Projection };
+      const detail = Atom.make(thread);
+      const ref = { environmentId: TARGET.environmentId, threadId: v2Projection.thread.id };
+      const family = createThreadUsageAtom(runtime, () => detail);
+      const atom = family(ref);
+      expect(family({ ...ref })).toBe(atom);
+      expect(family({ ...ref, threadId: ThreadId.make("other") })).not.toBe(atom);
+      expect(family({ ...ref, environmentId: EnvironmentId.make("other") })).not.toBe(atom);
+      const unmount = registry.mount(atom);
+      yield* Effect.addFinalizer(() => Effect.sync(unmount));
+      const read = AtomRegistry.getResult(registry, atom, { suspendOnWaiting: true });
+      const firstRequest = yield* Effect.raceFirst(
+        Queue.take(requests),
+        read.pipe(Effect.andThen(Effect.die("Usage resolved before sending a request."))),
+      );
+      firstRequest(Response.json(usage));
+      expect(yield* read).toEqual(usage);
+      expect(harness.calls[0]?.url).toBe(
+        `${CURRENT_ORIGIN}/api/orchestration/threads/${ref.threadId}/usage`,
+      );
+      const headers = new Headers(harness.calls[0]?.init.headers);
+      expect(headers.get("authorization")).toBe("DPoP current-token");
+      expect(headers.get("dpop")).toBe("proof-1");
+      expect(headers.get(ORCHESTRATION_PROTOCOL_HEADER)).toBe(ORCHESTRATION_PROTOCOL_VERSION_TEXT);
+      registry.set(detail, { ...thread, projection: { ...v2Projection, visibleTurnItems: [] } });
+      expect(registry.get(atom).waiting).toBe(false);
+      registry.set(detail, { ...thread, projection: { ...v2Projection, providerTurns: [] } });
+      const stale = yield* Queue.take(requests);
+      yield* SubscriptionRef.update(state, (current) => ({
+        ...current,
+        generation: current.generation + 1,
+      }));
+      const latest = yield* Queue.take(requests);
+      latest(Response.json({ ...usage, inputTokens: 42 }));
+      expect((yield* read).inputTokens).toBe(42);
+      expect(harness.calls[1]?.init.signal?.aborted).toBe(true);
+      stale(Response.json(usage));
+      registry.set(detail, thread);
+      (yield* Queue.take(requests))(new Response(null, { status: 404 }));
+      expect(yield* Effect.isFailure(read)).toBe(true);
+      const opened = yield* Deferred.make<void>();
+      const revision = yield* Deferred.make<{ sequence: number }>();
+      yield* SubscriptionRef.set(
+        session,
+        Option.some(
+          usageSession(() =>
+            Stream.fromEffect(
+              Deferred.succeed(opened, undefined).pipe(Effect.andThen(Deferred.await(revision))),
+            ),
+          ),
+        ),
+      );
+      yield* Deferred.await(opened);
+      expect(harness.calls).toHaveLength(4);
+      yield* Deferred.succeed(revision, { sequence: 1 });
+      (yield* Queue.take(requests))(Response.json(usage));
+      expect(yield* read).toEqual(usage);
+    }),
+  );
+
+  it.effect("coalesces subtree revisions and cancels the old GET on reconnect and unmount", () =>
+    Effect.gen(function* () {
+      const root = { environmentId: TARGET.environmentId, threadId: v2Projection.thread.id };
+      const child = { ...root, threadId: ThreadId.make("child") };
+      const opened = yield* Queue.unbounded<ThreadId>();
+      const closed = yield* Queue.unbounded<ThreadId>();
+      const makeSession = Effect.gen(function* () {
+        const batches = yield* Queue.unbounded<Stream.Stream<{ sequence: number }>>();
+        const session = usageSession(({ threadId }) =>
+          Stream.fromEffect(Queue.offer(opened, threadId)).pipe(
+            Stream.drain,
+            Stream.concat(Stream.fromQueue(batches).pipe(Stream.flatten())),
+            Stream.ensuring(Queue.offer(closed, threadId)),
+          ),
+        );
+        const publish = Effect.fn("test.publishUsageRevisions")(function* (...sequences: number[]) {
+          const delivered = yield* Deferred.make<void>();
+          yield* Queue.offer(
+            batches,
+            Stream.fromIterable(sequences.map((sequence) => ({ sequence }))).pipe(
+              Stream.concat(
+                Stream.fromEffect(Deferred.succeed(delivered, undefined)).pipe(Stream.drain),
+              ),
+            ),
+          );
+          yield* Deferred.await(delivered);
+        });
+        return { publish, session };
+      });
+      const first = yield* makeSession;
+      const { runtime, registry, session, requests, harness } = yield* makeUsageHarness(
+        first.session,
+      );
+      const family = createThreadUsageAtom(runtime, () => {
+        return expect.unreachable("A revision-capable card opened thread detail.");
+      });
+      const parent = family(root);
+      const unmount = registry.mount(parent);
+      const unmountSecond = registry.mount(family({ ...root }));
+      expect(yield* Queue.take(opened)).toBe(root.threadId);
+      expect(harness.calls).toHaveLength(0);
+      yield* first.publish(1);
+      const initial = yield* Queue.take(requests);
+      yield* first.publish(1, 2, 3, 4, 4);
+      expect(harness.calls).toHaveLength(1);
+      expect(harness.calls[0]?.init.signal?.aborted).toBe(false);
+      initial(Response.json(usage));
+      const correction = yield* Queue.take(requests);
+      correction(Response.json({ ...usage, inputTokens: 42 }));
+      const answer = (tokens: number) =>
+        AtomRegistry.toStream(registry, parent).pipe(
+          Stream.filter(
+            (result) => AsyncResult.isSuccess(result) && result.value.inputTokens === tokens,
+          ),
+          Stream.runHead,
+        );
+      yield* answer(42);
+      yield* first.publish(4);
+      yield* TestClock.adjust("10 minutes");
+      expect(harness.calls).toHaveLength(2);
+      expect(new Headers(harness.calls[1]?.init.headers).get("authorization")).toBe(
+        "DPoP current-token",
+      );
+      unmountSecond();
+      yield* first.publish(5);
+      const stale = yield* Queue.take(requests);
+      const second = yield* makeSession;
+      yield* SubscriptionRef.set(session, Option.none());
+      expect(yield* Queue.take(closed)).toBe(root.threadId);
+      yield* SubscriptionRef.set(session, Option.some(second.session));
+      expect(yield* Queue.take(opened)).toBe(root.threadId);
+      yield* second.publish(5);
+      const latest = yield* Queue.take(requests);
+      latest(Response.json({ ...usage, inputTokens: 99 }));
+      yield* answer(99);
+      expect(harness.calls[2]?.init.signal?.aborted).toBe(true);
+      stale(Response.json(usage));
+      yield* second.publish(6);
+      const abandoned = yield* Queue.take(requests);
+      unmount();
+      expect(yield* Queue.take(closed)).toBe(root.threadId);
+      expect(harness.calls[4]?.init.signal?.aborted).toBe(true);
+      const childAtom = family(child);
+      const closeChild = registry.mount(childAtom);
+      expect(yield* Queue.take(opened)).toBe(child.threadId);
+      yield* second.publish(7);
+      (yield* Queue.take(requests))(Response.json({ ...usage, inputTokens: 7 }));
+      abandoned(Response.json(usage));
+      expect((yield* AtomRegistry.getResult(registry, childAtom)).inputTokens).toBe(7);
+      expect(harness.calls[5]?.url).toBe(
+        `${CURRENT_ORIGIN}/api/orchestration/threads/${child.threadId}/usage`,
+      );
+      closeChild();
+      expect(yield* Queue.take(closed)).toBe(child.threadId);
+      expect(harness.calls).toHaveLength(6);
+      expect(Queue.sizeUnsafe(opened)).toBe(0);
+    }),
+  );
+
+  it.effect(
+    "switches environments for the same thread ID and recovers from a failed usage read",
+    () =>
+      Effect.gen(function* () {
+        const otherId = EnvironmentId.make("usage-other");
+        const makeSession = Effect.gen(function* () {
+          const revisions = yield* Queue.unbounded<{ sequence: number }>();
+          const session = usageSession(() => Stream.fromQueue(revisions));
+          return { revisions, session };
+        });
+        const first = yield* makeSession;
+        const second = yield* makeSession;
+        const { runtime, registry, requests, harness } = yield* makeUsageHarness(first.session, {
+          environmentId: otherId,
+          session: second.session,
+        });
+        const family = createThreadUsageAtom(runtime, () =>
+          expect.unreachable("Opened thread detail"),
+        );
+        const ref = { environmentId: TARGET.environmentId, threadId: v2Projection.thread.id };
+        const closeFirst = registry.mount(family(ref));
+        yield* Queue.offer(first.revisions, { sequence: 10 });
+        const late = yield* Queue.take(requests);
+        const next = family({ ...ref, environmentId: otherId });
+        const closeSecond = registry.mount(next);
+        closeFirst();
+        yield* Queue.offer(second.revisions, { sequence: 1 });
+        (yield* Queue.take(requests))(new Response(null, { status: 404 }));
+        expect(yield* Effect.isFailure(AtomRegistry.getResult(registry, next))).toBe(true);
+        expect(harness.calls[0]?.init.signal?.aborted).toBe(true);
+        late(Response.json({ ...usage, inputTokens: 500 }));
+        yield* Queue.offer(second.revisions, { sequence: 2 });
+        (yield* Queue.take(requests))(Response.json({ ...usage, inputTokens: 8 }));
+        const recovered = yield* AtomRegistry.toStream(registry, next).pipe(
+          Stream.filter(AsyncResult.isSuccess),
+          Stream.runHead,
+        );
+        expect(Option.getOrThrow(recovered).value.inputTokens).toBe(8);
+        expect(harness.authorizations.map((auth) => auth.expectedEnvironmentId)).toEqual([
+          TARGET.environmentId,
+          otherId,
+          otherId,
+        ]);
+        closeSecond();
+      }),
+  );
+
   it.effect.each(LOADERS)("rejects an invalid $name response", (loader) =>
     Effect.gen(function* () {
       const harness = makeHarness(() => Response.json({}));

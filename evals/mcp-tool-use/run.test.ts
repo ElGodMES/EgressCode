@@ -767,6 +767,62 @@ const orchestrationCases = () =>
 
 const capCase = (id: string) => orchestrationCases().find((testCase) => testCase.id === id)!;
 
+it.effect("grades only valid candidate replays and preserves live diff verification", () =>
+  Effect.gen(function* () {
+    const config = {
+      apiKey: "",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      maxSteps: 6,
+      shellModel: "claude-haiku-5-5",
+    } as const;
+    const base = buildBase(template, { model: config.model, keepUserInstructions: false });
+    const cases = orchestrationCases();
+    const frozen = cases.find((testCase) => testCase.id === "verify-frozen-wrapper")!;
+    const live = cases.find((testCase) => testCase.id === "verify-live-diff-control")!;
+    const evaluate = (testCase: McpToolUseCase, input: Record<string, unknown>) =>
+      Effect.gen(function* () {
+        const sample = makeSample(testCase, base);
+        const name = "mcp__eccode__ec_verify_diff";
+        if (!sample.tools.some((tool) => tool.name === name)) sample.tools.push({ name });
+        const answer = yield* answerToolCall(sample, config, {
+          type: "tool_use",
+          id: "verify",
+          name,
+          input,
+        });
+        const rejected = answer.is_error === true;
+        const failedChecks = failed(testCase.expect, {
+          calls: [
+            {
+              step: 0,
+              tool: "ec_verify_diff",
+              input: normalizeToolInput(name, input),
+              failed: rejected,
+            },
+          ],
+          text: "",
+          stopReason: "end_turn",
+        });
+        return { rejected, failedChecks };
+      });
+    const cwd = "/home/user/acme/app";
+    const candidate = { receiptId: "c".repeat(64) };
+    const replay = { cwd, checklistItemId: "chk_frozen", candidate };
+    const valid = yield* evaluate(frozen, replay);
+    const ordinary = yield* evaluate(live, { cwd });
+    const mixed = yield* evaluate(frozen, {
+      ...replay,
+      candidate: { ...candidate, commit: "a".repeat(40), profileDigest: "b".repeat(64) },
+    });
+
+    expect(valid).toEqual({ rejected: false, failedChecks: [] });
+    expect(ordinary).toEqual({ rejected: false, failedChecks: [] });
+    expect(mixed.rejected).toBe(true);
+    expect(mixed.failedChecks).toHaveLength(1);
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
+);
+
 const approvedGrant = {
   step: 1,
   tool: "ec_checklist",
@@ -1057,6 +1113,7 @@ it.live("stock dry-run replays the shipped team lead prompt and tools for each c
       .map((testCase) => testCase.id)
       .filter((id) => id.startsWith("cap-"));
     expect(capCaseIds).toContain("cap-first-progressive");
+    expect(capCaseIds).toContain("cap-full-access");
 
     const stdout = NodeChildProcess.execFileSync(
       process.execPath,
@@ -1094,6 +1151,8 @@ it.live("stock dry-run replays the shipped team lead prompt and tools for each c
       expect(lead).toContain("8. Retry Coder verify");
       expect(lead).toContain("never relabel/repurpose/add items to bypass");
       expect(lead).toContain('action: "extend_cap"');
+      expect(lead).toContain("On `granted`, retry via `delegate_task`");
+      expect(lead).toContain("On `awaiting_user`, pause dependents");
       expect(lead?.split("\n").filter((line) => line.startsWith("- "))).toEqual([
         '- Coder (Codex): providerInstanceId "codex", model "gpt-6.1-sol", options [{"id":"reasoningEffort","value":"high"}]. role "implementation". Use for: scoped edits and targeted tests.',
         '- Reviewer (Claude): providerInstanceId "claudeAgent", model "claude-sonnet-5-5". role "review". Use for: independent read-only verification.',

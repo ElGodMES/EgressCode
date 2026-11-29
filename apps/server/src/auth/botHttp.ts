@@ -37,6 +37,10 @@ import * as BotPostAudit from "./BotPostAudit.ts";
 import { acceptsPrivateNetworkConnection, isLoopbackHost } from "../startupAccess.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { parseBearerToken } from "./EnvironmentAuth.ts";
+import {
+  isReservedChecklistCapCommandId,
+  isReservedChecklistCapMessageId,
+} from "../orchestration-v2/ChecklistCapContinuation.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadMessageIntake from "../orchestration-v2/ThreadMessageIntake.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -268,6 +272,14 @@ const createBotThread = Effect.fn("environment.bot.createThread")(function* (arg
 }) {
   const principal = yield* EnvironmentBotAuthenticatedPrincipal;
   const callerText = yield* validateBotCreateText(args.payload);
+  const requestedId = args.payload.commandId;
+  if (
+    requestedId !== undefined &&
+    (isReservedChecklistCapCommandId(CommandId.make(requestedId)) ||
+      isReservedChecklistCapMessageId(MessageId.make(requestedId)))
+  ) {
+    return yield* failEnvironmentInvalidRequest("invalid_command");
+  }
   const projectService = yield* ProjectService.ProjectService;
 
   let targetProjectId: ProjectId;

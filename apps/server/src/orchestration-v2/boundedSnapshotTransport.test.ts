@@ -20,6 +20,8 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
+  ProviderTurnId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -69,6 +71,7 @@ const projectId = ProjectId.make("project:compact-transport");
 const PARENT = ThreadId.make("thread:compact-transport:parent");
 const FORK = ThreadId.make("thread:compact-transport:fork");
 const LONG = ThreadId.make("thread:compact-transport:long");
+const LONG_CHILD = ThreadId.make("thread:compact-transport:long-child");
 const BODIES = ThreadId.make("thread:compact-transport:bodies");
 const parentRun = RunId.make("run:compact-transport:parent");
 const longRun = RunId.make("run:compact-transport:long");
@@ -99,18 +102,23 @@ const management = Layer.unwrap(
 class OrchestrationApi extends HttpApi.make("environment").add(
   EnvironmentHttpApi.groups.orchestration,
 ) {}
-const auth = Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
-  effect.pipe(
-    Effect.provideService(EnvironmentAuthenticatedPrincipal, {
-      sessionId: AuthSessionId.make("compact-transport"),
-      subject: "compact-transport",
-      method: "browser-session-cookie",
-      scopes: new Set([AuthOrchestrationReadScope]),
-    }),
-  ),
-);
+const auth = (allowRead: boolean) =>
+  Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
+    effect.pipe(
+      Effect.provideService(EnvironmentAuthenticatedPrincipal, {
+        sessionId: AuthSessionId.make("compact-transport"),
+        subject: "compact-transport",
+        method: "browser-session-cookie",
+        scopes: new Set(allowRead ? [AuthOrchestrationReadScope] : []),
+      }),
+    ),
+  );
 
-function threadCreated(id: ThreadId, at: DateTime.Utc, forkOf?: RunId): OrchestrationV2DomainEvent {
+function threadCreated(
+  id: ThreadId,
+  at: DateTime.Utc,
+  origin?: { forkOf: RunId } | { subagentOf: ThreadId },
+): OrchestrationV2DomainEvent {
   return {
     id: EventId.make(`event:${id}:created`),
     type: "thread.created",
@@ -130,10 +138,19 @@ function threadCreated(id: ThreadId, at: DateTime.Utc, forkOf?: RunId): Orchestr
       worktreePath: null,
       activeProviderThreadId: null,
       lineage:
-        forkOf === undefined
+        origin === undefined
           ? { parentThreadId: null, relationshipToParent: null, rootThreadId: id }
-          : { parentThreadId: PARENT, relationshipToParent: "fork", rootThreadId: PARENT },
-      forkedFrom: forkOf === undefined ? null : { type: "run", threadId: PARENT, runId: forkOf },
+          : "forkOf" in origin
+            ? { parentThreadId: PARENT, relationshipToParent: "fork", rootThreadId: PARENT }
+            : {
+                parentThreadId: origin.subagentOf,
+                relationshipToParent: "subagent",
+                rootThreadId: origin.subagentOf,
+              },
+      forkedFrom:
+        origin !== undefined && "forkOf" in origin
+          ? { type: "run", threadId: PARENT, runId: origin.forkOf }
+          : null,
       createdAt: at,
       updatedAt: at,
       archivedAt: null,
@@ -371,6 +388,42 @@ function bodiesLiveTail(): OrchestrationV2StoredEvent[] {
   ].map((event, index) => ({ sequence: 1_000 + index, commandId: null, event }));
 }
 
+function recordedTurn(
+  threadId: ThreadId,
+  at: DateTime.Utc,
+  inputTokens: number,
+  outputTokens: number,
+  durationMs: number,
+): OrchestrationV2DomainEvent {
+  const nodeId = NodeId.make(`node:${threadId}:old`);
+  const startedAt = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+  return {
+    id: EventId.make(`event:${threadId}:old-provider-turn`),
+    type: "provider-turn.updated",
+    threadId,
+    nodeId,
+    occurredAt: at,
+    payload: {
+      id: ProviderTurnId.make(`provider-turn:${threadId}:old`),
+      nodeId,
+      providerThreadId: ProviderThreadId.make(`provider-thread:${threadId}:old`),
+      runAttemptId: null,
+      nativeTurnRef: null,
+      ordinal: 1,
+      status: "completed",
+      startedAt,
+      completedAt: DateTime.add(startedAt, { milliseconds: durationMs }),
+      turnTokenUsage: {
+        usageStatus: "complete",
+        usageScope: "main_agent",
+        inputTokens,
+        outputTokens,
+        hasSubagents: false,
+      },
+    },
+  };
+}
+
 const seed = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const at = yield* DateTime.now;
@@ -378,7 +431,7 @@ const seed = Effect.gen(function* () {
     threadCreated(PARENT, at),
     runCreated(PARENT, parentRun, at),
     ...[1, 2, 3].map((n) => itemUpdated(PARENT, parentRun, `parent-${n}`, n, at)),
-    threadCreated(FORK, at, parentRun),
+    threadCreated(FORK, at, { forkOf: parentRun }),
     ...[1, 2, 3, 4].map((n) => itemUpdated(FORK, null, `fork-${n}`, n, at)),
     threadCreated(LONG, at),
     runCreated(LONG, longRun, at),
@@ -387,6 +440,37 @@ const seed = Effect.gen(function* () {
       itemUpdated(LONG, longRun, `tool-${index}`, index + 2, at),
     ),
     itemUpdated(LONG, longRun, "result", 92, at, "run_interrupt_result"),
+    recordedTurn(LONG, at, 71, 28, 1_015),
+    threadCreated(LONG_CHILD, at, { subagentOf: LONG }),
+    {
+      id: EventId.make(`event:${LONG}:child-task`),
+      type: "subagent.updated",
+      threadId: LONG,
+      runId: longRun,
+      occurredAt: at,
+      payload: {
+        id: NodeId.make(`node:${LONG}:child-task`),
+        threadId: LONG,
+        runId: longRun,
+        parentNodeId: NodeId.make(`node:${longRun}`),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: provider,
+        providerThreadId: null,
+        childThreadId: LONG_CHILD,
+        nativeTaskRef: null,
+        prompt: "Check the output.",
+        title: null,
+        model: null,
+        status: "completed",
+        result: null,
+        startedAt: at,
+        completedAt: at,
+        updatedAt: at,
+      },
+    },
+    recordedTurn(LONG_CHILD, at, 31, 12, 2_000),
     ...bodiesEvents(at),
   ];
   for (const event of events) yield* projections.apply(event);
@@ -403,13 +487,16 @@ const TestLayer = Layer.mergeAll(
   Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({}),
 ).pipe(Layer.provideMerge(store));
 
-const withHttp = <A>(use: (get: (path: string) => Promise<Response>) => Promise<A>) =>
+const withHttp = <A>(
+  use: (get: (path: string) => Promise<Response>) => Promise<A>,
+  allowRead = true,
+) =>
   Effect.gen(function* () {
     const context = yield* Effect.context<Layer.Success<typeof TestLayer>>();
     const appLayer = HttpApiBuilder.layer(OrchestrationApi).pipe(
       Layer.provide(OrchestrationHttp.layer),
       Layer.provide(Layer.mock(ConversationExportService)({})),
-      Layer.provide(auth),
+      Layer.provide(auth(allowRead)),
       Layer.provide(Layer.succeedContext(context)),
       Layer.provide(NodeHttpPlatform.layer),
       Layer.provide(Etag.layerWeak),
@@ -449,6 +536,63 @@ function itemIds(projection: OrchestrationV2ThreadProjection): string[] {
 }
 
 it.layer(TestLayer)("compact bounded snapshot transport", (it) => {
+  it.effect("HTTP: thread usage reads turns outside the bounded snapshot with read scope", () =>
+    withHttp(async (get) => {
+      const base = `/api/orchestration/threads/${encodeURIComponent(LONG)}`;
+      const bounded = await get(`${base}/bounded`);
+      assert.strictEqual(bounded.status, 200);
+      assert.deepEqual(
+        boundedSnapshotProjection(decodeBounded(await bounded.text())).providerTurns,
+        [],
+      );
+
+      const parent = await get(`${base}/usage`);
+      const child = await get(`/api/orchestration/threads/${encodeURIComponent(LONG_CHILD)}/usage`);
+      assert.strictEqual(parent.status, 200);
+      assert.strictEqual(child.status, 200);
+      const unpriced = {
+        cachedInputTokens: 0,
+        reasoningTokens: 0,
+        otherTokens: 0,
+        costAmount: null,
+        costCurrency: null,
+      };
+      assert.deepEqual(await parent.json(), {
+        ...unpriced,
+        turnCount: 2,
+        countedTurns: 2,
+        timedTurns: 2,
+        inputTokens: 102,
+        outputTokens: 40,
+        durationMs: 3_015,
+      });
+      assert.deepEqual(await child.json(), {
+        ...unpriced,
+        turnCount: 1,
+        countedTurns: 1,
+        timedTurns: 1,
+        inputTokens: 31,
+        outputTokens: 12,
+        durationMs: 2_000,
+      });
+
+      const missing = await get("/api/orchestration/threads/missing/usage");
+      assert.strictEqual(missing.status, 404);
+      assert.include(await missing.json(), { code: "not_found", reason: "thread_not_found" });
+    }),
+  );
+
+  it.effect("HTTP: thread usage rejects a session without orchestration read scope", () =>
+    withHttp(async (get) => {
+      const response = await get(`/api/orchestration/threads/${encodeURIComponent(LONG)}/usage`);
+      assert.strictEqual(response.status, 403);
+      assert.include(await response.json(), {
+        code: "insufficient_scope",
+        requiredScope: AuthOrchestrationReadScope,
+      });
+    }, false),
+  );
+
   describe.each([
     ["fork", FORK],
     ["long run with a retained interrupt request", LONG],

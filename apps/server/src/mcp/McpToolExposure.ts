@@ -50,6 +50,7 @@ export const REVIEWER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_checklist",
   "ec_verify",
   "ec_verify_diff",
+  "ec_candidate_evidence",
   "ec_build_hint",
 ]);
 
@@ -75,6 +76,7 @@ export const CODER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_build_hint",
 ]);
 
+// Omit lesson writes so both candidate tools fit the lead's initial list.
 export const ORCHESTRATOR_CORE_TOOLS: ReadonlySet<string> = new Set([
   "delegate_task",
   "task_status",
@@ -83,10 +85,11 @@ export const ORCHESTRATOR_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_checklist",
   "ec_lesson_read",
   "ec_lesson_search",
-  "ec_lesson_add",
   "ec_build_hint",
   "ec_diff",
   "ec_verify",
+  "ec_verify_diff",
+  "ec_candidate_evidence",
   "send_to_user",
 ]);
 
@@ -119,9 +122,11 @@ function isDirectToolForRole(role: DelegatedLineageRole | undefined, tool: strin
     case "planner":
       return PLANNER_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
     case "reviewer":
-      return REVIEWER_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
+      return (
+        (REVIEWER_CORE_TOOLS.has(tool) && tool !== "ec_candidate_evidence") || tool === TOOL_SEARCH
+      );
     case "coder":
-      return CODER_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
+      return (CODER_CORE_TOOLS.has(tool) && tool !== "ec_ws_recent") || tool === TOOL_SEARCH;
     case undefined:
       return ORCHESTRATOR_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
     default:

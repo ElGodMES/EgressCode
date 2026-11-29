@@ -13,6 +13,7 @@ import {
   MessageId,
   type ModelSelection,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
   type OrchestrationV2TurnItem,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadShellSnapshot,
@@ -4116,6 +4117,333 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
       const replaced = yield* projectionStore.getThreadProjection(threadId);
       assert.deepEqual(replaced.providerTurns[0]?.tokenUsage, replacementUsage);
+    }),
+  );
+
+  it.effect("sums recorded usage and elapsed turn time across the local delegation subtree", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = yield* addRolledBackRecoveryCandidate("thread-usage");
+      const otherThreadId = yield* addRolledBackRecoveryCandidate("thread-usage-other");
+      const at = (ms: number) => DateTime.makeUnsafe(Date.UTC(2026, 0, 1) + ms);
+      const complete = {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 0,
+        outputTokens: 0,
+      } as const;
+      let eventOrdinal = 0;
+      const writeTurn = (
+        owner: ThreadId,
+        ordinal: number,
+        update: Partial<OrchestrationV2ProviderTurn>,
+      ) => {
+        const id = ProviderTurnId.make(`provider-turn:${owner}:${ordinal}`);
+        const nodeId = NodeId.make(`node:${owner}:${ordinal}`);
+        return store.apply({
+          id: EventId.make(`event:${id}:${++eventOrdinal}`),
+          type: "provider-turn.updated",
+          threadId: owner,
+          nodeId,
+          driver,
+          occurredAt: at(0),
+          payload: {
+            id,
+            nodeId,
+            ordinal,
+            providerThreadId: ProviderThreadId.make(`provider-thread:${owner}`),
+            runAttemptId: null,
+            nativeTurnRef: null,
+            status: "completed",
+            startedAt: null,
+            completedAt: null,
+            ...update,
+          },
+        });
+      };
+
+      yield* writeTurn(threadId, 1, {
+        status: "running",
+        startedAt: at(1),
+        turnTokenUsage: { ...complete, inputTokens: 300 },
+      });
+      yield* writeTurn(threadId, 1, {
+        startedAt: at(1),
+        completedAt: at(2_502),
+        turnTokenUsage: {
+          ...complete,
+          inputTokens: 10,
+          outputTokens: 20,
+          cachedInputTokens: 3,
+          reasoningTokens: 4,
+          hasSubagents: true,
+          otherUsage: { inputTokens: 7, outputTokens: 8 },
+          cost: { amount: 1.5, currency: "USD" },
+        },
+      });
+      yield* writeTurn(threadId, 1, { startedAt: at(1), completedAt: at(2_502) });
+      yield* writeTurn(threadId, 2, {
+        status: "interrupted",
+        startedAt: at(60_000),
+        completedAt: at(61_499),
+        turnTokenUsage: {
+          ...complete,
+          usageStatus: "partial",
+          inputTokens: 999,
+          cost: { amount: 10, currency: "EUR" },
+        },
+      });
+      yield* writeTurn(threadId, 3, {
+        startedAt: at(80_000),
+        completedAt: at(79_999),
+        turnTokenUsage: complete,
+      });
+      yield* writeTurn(threadId, 4, { status: "failed", completedAt: at(90_000) });
+      yield* writeTurn(threadId, 5, {
+        status: "failed",
+        startedAt: at(100_000),
+        completedAt: at(100_000),
+        turnTokenUsage: {
+          ...complete,
+          inputTokens: 30,
+          outputTokens: 40,
+          cost: { amount: 2.25, currency: "USD" },
+        },
+      });
+
+      const empty = {
+        turnCount: 0,
+        countedTurns: 0,
+        timedTurns: 0,
+        inputTokens: null,
+        outputTokens: null,
+        durationMs: null,
+        cachedInputTokens: 0,
+        reasoningTokens: 0,
+        otherTokens: 0,
+        costAmount: null,
+        costCurrency: null,
+      };
+      assert.deepEqual(yield* store.getThreadUsage(otherThreadId), empty);
+      yield* writeTurn(otherThreadId, 1, { status: "running" });
+      assert.deepEqual(yield* store.getThreadUsage(otherThreadId), { ...empty, turnCount: 1 });
+
+      yield* writeTurn(otherThreadId, 1, {
+        startedAt: at(0),
+        completedAt: at(0),
+        turnTokenUsage: complete,
+      });
+      assert.deepEqual(yield* store.getThreadUsage(otherThreadId), {
+        ...empty,
+        turnCount: 1,
+        countedTurns: 1,
+        timedTurns: 1,
+        inputTokens: 0,
+        outputTokens: 0,
+        durationMs: 0,
+      });
+
+      const expected = {
+        turnCount: 5,
+        countedTurns: 3,
+        timedTurns: 3,
+        inputTokens: 40,
+        outputTokens: 60,
+        durationMs: 4_000,
+        cachedInputTokens: 3,
+        reasoningTokens: 4,
+        otherTokens: 15,
+        costAmount: 3.75,
+        costCurrency: "USD",
+      };
+      assert.deepEqual(yield* store.getThreadUsage(threadId), expected);
+
+      const child = yield* addRolledBackRecoveryCandidate("thread-usage-child");
+      const grandchild = yield* addRolledBackRecoveryCandidate("thread-usage-grandchild");
+      const deleted = yield* addRolledBackRecoveryCandidate("thread-usage-deleted");
+      const behindDeleted = yield* addRolledBackRecoveryCandidate("thread-usage-behind-deleted");
+      const native = yield* addRolledBackRecoveryCandidate("thread-usage-native");
+      const remoteCollision = yield* addRolledBackRecoveryCandidate(
+        "thread-usage-remote-collision",
+      );
+      const fork = ThreadId.make("thread:thread-usage-fork");
+      const parentThread = (yield* store.getThreadProjection(threadId)).thread;
+      yield* store.apply({
+        id: EventId.make("event:thread-usage:fork"),
+        type: "thread.created",
+        threadId: fork,
+        occurredAt: at(0),
+        payload: {
+          ...parentThread,
+          id: fork,
+          lineage: {
+            parentThreadId: threadId,
+            relationshipToParent: "fork",
+            rootThreadId: threadId,
+          },
+          forkedFrom: {
+            type: "run",
+            threadId,
+            runId: RunId.make("run:thread-usage:rolled-back"),
+          },
+        },
+      });
+      const attach = (
+        name: string,
+        owner: ThreadId,
+        childThreadId: ThreadId | null,
+        kind: "local" | "native" | "remote" = "local",
+      ) => {
+        const id = NodeId.make(`task:thread-usage:${name}`);
+        return store.apply({
+          id: EventId.make(`event:${id}`),
+          type: "subagent.updated",
+          threadId: owner,
+          nodeId: id,
+          occurredAt: at(0),
+          payload: {
+            id,
+            threadId: owner,
+            runId: null,
+            parentNodeId: NodeId.make(`node:${owner}`),
+            origin: kind === "native" ? "provider_native" : "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId,
+            ...(kind === "remote"
+              ? {
+                  remoteChild: {
+                    environmentId: EnvironmentId.make("remote"),
+                    threadId: remoteCollision,
+                    label: "Remote",
+                  },
+                }
+              : {}),
+            nativeTaskRef: null,
+            prompt: name,
+            title: null,
+            model: null,
+            status: "running",
+            result: null,
+            startedAt: null,
+            completedAt: null,
+            updatedAt: at(0),
+          },
+        });
+      };
+      yield* attach("child", threadId, child);
+      yield* attach("duplicate", threadId, child);
+      yield* attach("grandchild", child, grandchild);
+      yield* attach("cycle", grandchild, child);
+      const pending = ThreadId.make("thread-usage-pending");
+      yield* attach("pending", grandchild, pending);
+      yield* attach("remote-pending", child, ThreadId.make("remote-pending"), "remote");
+      yield* attach("native-pending", child, ThreadId.make("native-pending"), "native");
+      yield* attach("deleted-pending", deleted, ThreadId.make("deleted-pending"));
+      yield* attach("deleted", threadId, deleted);
+      yield* attach("behind-deleted", deleted, behindDeleted);
+      yield* attach("native", threadId, native, "native");
+      yield* attach("remote", threadId, null, "remote");
+      yield* attach("remote-with-local-id", threadId, remoteCollision, "remote");
+
+      for (const excluded of [deleted, behindDeleted, native, remoteCollision, fork]) {
+        yield* writeTurn(excluded, 1, {
+          startedAt: at(0),
+          completedAt: at(2_000),
+          turnTokenUsage: { ...complete, inputTokens: 123, outputTokens: 456 },
+        });
+      }
+      const deletedThread = (yield* store.getThreadProjection(deleted)).thread;
+      yield* store.apply({
+        id: EventId.make("event:thread-usage:deleted"),
+        type: "thread.deleted",
+        threadId: deleted,
+        occurredAt: at(0),
+        payload: { ...deletedThread, deletedAt: at(0) },
+      });
+      const grandchildThread = (yield* store.getThreadProjection(grandchild)).thread;
+      yield* store.apply({
+        id: EventId.make("event:thread-usage:archived"),
+        type: "thread.archived",
+        threadId: grandchild,
+        occurredAt: at(0),
+        payload: { ...grandchildThread, archivedAt: at(0) },
+      });
+
+      yield* writeTurn(child, 1, {
+        startedAt: at(0),
+        completedAt: at(2_000),
+        turnTokenUsage: {
+          ...complete,
+          inputTokens: 11,
+          outputTokens: 12,
+          cost: { amount: 0.25, currency: "USD" },
+        },
+      });
+      yield* writeTurn(grandchild, 1, {
+        startedAt: at(0),
+        completedAt: at(2_000),
+        turnTokenUsage: { ...complete, usageStatus: "partial", inputTokens: 999 },
+      });
+      const subtree = {
+        ...expected,
+        turnCount: 7,
+        countedTurns: 4,
+        timedTurns: 5,
+        inputTokens: 51,
+        outputTokens: 72,
+        durationMs: 8_000,
+        costAmount: 4,
+      };
+      assert.deepEqual(yield* store.getThreadUsage(threadId), subtree);
+      const membership = yield* store.getThreadUsageMembership(threadId);
+      assert.sameMembers([...membership.members], [threadId, child, grandchild]);
+      assert.sameMembers([...membership.pendingChildren], [pending]);
+      const childMembership = yield* store.getThreadUsageMembership(child);
+      assert.sameMembers([...childMembership.members], [child, grandchild]);
+      assert.sameMembers([...childMembership.pendingChildren], [pending]);
+      assert.deepEqual(yield* store.getThreadUsage(child), {
+        ...empty,
+        turnCount: 2,
+        countedTurns: 1,
+        timedTurns: 2,
+        inputTokens: 11,
+        outputTokens: 12,
+        durationMs: 4_000,
+        costAmount: 0.25,
+        costCurrency: "USD",
+      });
+      assert.equal(
+        (yield* store.getThreadUsage(deleted).pipe(Effect.flip))._tag,
+        "ProjectionStoreThreadNotFoundError",
+      );
+      assert.equal(
+        (yield* store.getThreadUsageMembership(ThreadId.make("missing-thread")).pipe(Effect.flip))
+          ._tag,
+        "ProjectionStoreThreadNotFoundError",
+      );
+
+      yield* writeTurn(child, 1, {
+        startedAt: at(0),
+        completedAt: at(3_000),
+        turnTokenUsage: {
+          ...complete,
+          inputTokens: 13,
+          outputTokens: 14,
+          cost: { amount: 1, currency: "EUR" },
+        },
+      });
+      assert.deepEqual(yield* store.getThreadUsage(threadId), {
+        ...subtree,
+        inputTokens: 53,
+        outputTokens: 74,
+        durationMs: 9_000,
+        costAmount: null,
+        costCurrency: null,
+      });
     }),
   );
 

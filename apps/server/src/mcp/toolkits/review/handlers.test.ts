@@ -2,6 +2,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  CandidateSelector,
+  type CandidateReceipt,
   EnvironmentId,
   NodeId,
   type OrchestrationV2Subagent,
@@ -45,6 +47,7 @@ import {
 } from "../../../teamScratchpadStore.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as KnownWorkspaces from "../../../workspace/KnownWorkspaces.ts";
+import { linkWorktreeNodeModules } from "../../../workspace/worktreeNodeModules.ts";
 import { ACP_INLINE_CAP_BYTES, ACP_REGISTRY_INLINE_CAP_BYTES } from "../../acpCallers.ts";
 import { taskPrompt } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -55,6 +58,7 @@ import * as ReviewHandlers from "./handlers.ts";
 import { ReviewToolkit } from "./tools.ts";
 
 const orchestratorThreadId = ThreadId.make("thread:orchestrator");
+const otherTeamThreadId = ThreadId.make("thread:other-team");
 const coderThreadId = ThreadId.make("thread:coder");
 const designerThreadId = ThreadId.make("thread:designer");
 const reviewerThreadId = ThreadId.make("thread:reviewer");
@@ -78,7 +82,9 @@ const delegatedRoles: ReadonlyArray<{
 
 const shellFor = (threadId: ThreadId) => {
   const base = liveThreadShell(threadId);
-  if (threadId === orchestratorThreadId) return { ...base, projectId };
+  if (threadId === orchestratorThreadId || threadId === otherTeamThreadId) {
+    return { ...base, projectId };
+  }
   return {
     ...base,
     projectId,
@@ -1083,42 +1089,75 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-handler-base-" });
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-handler-ws-" });
+      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-handler-ws-" });
+      const workspaceRoot = path.join(workspaceDir, "node_modules");
+      const original = path.join(workspaceDir, "original");
+      const replacement = path.join(workspaceDir, "replacement");
+      const originalRoot = path.join(original, "node_modules");
+      const replacementRoot = path.join(replacement, "node_modules");
+      yield* fs.makeDirectory(originalRoot, { recursive: true });
+      yield* fs.makeDirectory(replacementRoot, { recursive: true });
+      const originalCanonicalRoot = yield* fs.realPath(originalRoot);
+      const replacementCanonicalRoot = yield* fs.realPath(replacementRoot);
+      const linkCheckout = (sourceRoot: string) =>
+        linkWorktreeNodeModules({ sourceRoot, worktreePath: workspaceDir }).pipe(
+          Effect.provideService(HostProcess.Platform, HostProcess.Platform.defaultValue()),
+        );
+      const retargetCheckout = (sourceRoot: string) =>
+        fs.remove(workspaceRoot).pipe(Effect.andThen(linkCheckout(sourceRoot)));
+      const alternateRoot = path.join(workspaceDir, "physical");
+      yield* fs.makeDirectory(alternateRoot);
       const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir);
 
-      // Seed checklist item with pinned verifyCmd and delegated contexts for coder & reviewer
-      const seededScope = yield* Effect.gen(function* () {
+      const pinnedSpec = {
+        text: "Verify protocol gate",
+        status: "in_progress" as const,
+        owner: "Coder",
+        root: workspaceRoot,
+        baseSha: "1".repeat(40),
+        files: ["apps/server/src/demo.ts"],
+        verifyCmd: "vp test run apps/server/src/demo.test.ts",
+      };
+      const legacyItem = { ...pinnedSpec, id: TrimmedNonEmptyString.make("item-verify-gate") };
+      const physicalSpec = { ...pinnedSpec, root: alternateRoot, status: "pending" as const };
+      const { seededScope, otherScope, pinnedId, siblingId } = yield* Effect.gen(function* () {
+        const otherScope = yield* teamScratchpadScope(otherTeamThreadId);
+        yield* mutateTeamChecklist(otherScope, { action: "set", items: [legacyItem] });
+        yield* linkCheckout(original);
+        expect((yield* fs.lstat(workspaceRoot)).type).toBe("SymbolicLink");
+        expect(yield* fs.realPath(workspaceRoot)).toBe(originalCanonicalRoot);
         const scope = yield* teamScratchpadScope(orchestratorThreadId);
-        yield* mutateTeamChecklist(scope, {
+        const { items } = yield* mutateTeamChecklist(scope, {
           action: "set",
-          items: [
-            {
-              id: "item-verify-gate",
-              text: "Verify protocol gate",
-              status: "in_progress",
-              owner: "Coder",
-              files: ["apps/server/src/demo.ts"],
-              verifyCmd: "vp test run apps/server/src/demo.test.ts",
-            },
-          ],
+          items: [pinnedSpec, physicalSpec],
+          authorizedCandidateRoots: new Map([
+            [workspaceRoot, originalCanonicalRoot],
+            [alternateRoot, yield* fs.realPath(alternateRoot)],
+          ]),
         });
+        const pinnedId = items[0]!.id;
+        const siblingId = items[1]!.id;
         yield* recordTeamDelegatedTaskContext(scope, {
           taskId: NodeId.make("task-reviewer-1"),
           childThreadId: reviewerThreadId,
-          checklistItemId: "item-verify-gate",
+          checklistItemId: pinnedId,
           ownerRole: "review",
           baseSha: null,
         });
         yield* recordTeamDelegatedTaskContext(scope, {
           taskId: NodeId.make("task-coder-1"),
           childThreadId: coderThreadId,
-          checklistItemId: "item-verify-gate",
+          checklistItemId: pinnedId,
           ownerRole: "implementation",
           baseSha: null,
         });
-        return scope;
-      }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+        return { seededScope: scope, otherScope, pinnedId, siblingId };
+      }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
+      const pinnedItem = { ...pinnedSpec, id: TrimmedNonEmptyString.make(pinnedId) };
+      const siblingItem = TrimmedNonEmptyString.make(siblingId);
+      const physicalItem = { ...physicalSpec, id: siblingItem };
 
       const seen: Array<{
         readonly input: ReviewVerifyDiffInput;
@@ -1143,9 +1182,10 @@ it.effect(
                 })
               : Effect.succeedNone,
         }),
-        mockSettings,
-        configLayer,
-        NodeServices.layer,
+        ServerSettings.ServerSettingsService.layerTest({
+          additionalWorkspaceRoots: [alternateRoot],
+        }),
+        configLayer.pipe(Layer.provideMerge(NodeServices.layer)),
         NodeCrypto.layer,
         Layer.mock(ReviewVerificationService.ReviewVerificationService)({
           verifyDiff: (input, options) =>
@@ -1170,7 +1210,7 @@ it.effect(
           const built = yield* ReviewToolkit;
           return yield* built
             .handle("ec_verify_diff", {
-              checklistItemId: TrimmedNonEmptyString.make("item-verify-gate"),
+              checklistItemId: pinnedItem.id,
               ...(verifyCmd !== undefined
                 ? { verifyCmd: TrimmedNonEmptyString.make(verifyCmd) }
                 : {}),
@@ -1185,6 +1225,257 @@ it.effect(
           Effect.provide(layer),
           Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(callerId)),
         );
+
+      const selected = { commit: "a".repeat(40), profileDigest: "b".repeat(64) };
+      const artifactDigest = "e".repeat(64);
+      const candidateReceipt: CandidateReceipt = {
+        id: "c".repeat(64),
+        inputId: "d".repeat(64),
+        checklistItemId: pinnedItem.id,
+        baseCommit: pinnedItem.baseSha,
+        ...selected,
+        tree: "f".repeat(40),
+        checks: { verify_cmd: { stdout: artifactDigest } },
+      };
+      const replay = { receiptId: candidateReceipt.id };
+      const candidateInput = { checklistItemId: pinnedItem.id, candidate: selected };
+      type CandidateBinding = ReviewVerificationService.CandidateBinding;
+      let storedPolicyHash: CandidateBinding["policyHash"] | undefined;
+      const verificationCalls: CandidateBinding[] = [];
+      const receiptLookups: CandidateBinding[] = [];
+      const artifactReads: CandidateBinding[] = [];
+      const backend = ReviewVerificationService.CandidateVerificationBackend.of({
+        verify: (binding, selector, runId) =>
+          Effect.sync(() => {
+            verificationCalls.push(binding);
+            expect(binding).toMatchObject({
+              teamScope: { teamThreadId: orchestratorThreadId },
+              baseCommit: pinnedItem.baseSha,
+            });
+            if (binding.callerThreadId === orchestratorThreadId) {
+              expect(binding).toMatchObject({
+                command: pinnedItem.verifyCmd,
+                authority: "select-and-replay",
+              });
+              storedPolicyHash = binding.policyHash;
+              expect(selector).toEqual(selected);
+            } else {
+              expect(binding.callerThreadId).toBe(reviewerThreadId);
+              expect(binding.authority).toBe("replay");
+              expect(selector).toEqual(replay);
+            }
+            return {
+              runId,
+              cwd: TrimmedNonEmptyString.make(binding.root),
+              status: "passed" as const,
+              startedAt: "2026-11-22T00:00:00.000Z",
+              completedAt: "2026-11-22T00:00:01.000Z",
+              checks: [],
+              diagnostics: [],
+              truncated: false,
+              candidateReceipt: { ...candidateReceipt, checklistItemId: binding.checklistItemId },
+            };
+          }),
+        readReceipt: (binding) =>
+          Effect.sync(() => {
+            receiptLookups.push(binding);
+            return storedPolicyHash === undefined
+              ? undefined
+              : {
+                  teamThreadId: orchestratorThreadId,
+                  ...(binding.teamScope.teamThreadId === otherTeamThreadId
+                    ? {
+                        // Match every field except the owner to isolate the team check.
+                        receipt: { ...candidateReceipt, checklistItemId: binding.checklistItemId },
+                        policyHash: binding.policyHash,
+                      }
+                    : { receipt: candidateReceipt, policyHash: storedPolicyHash }),
+                };
+          }),
+        readArtifactPage: (binding, input) =>
+          Effect.sync(() => {
+            artifactReads.push(binding);
+            expect(binding.teamScope.teamThreadId).toBe(orchestratorThreadId);
+            expect(input).toMatchObject({
+              receiptId: replay.receiptId,
+              artifactDigest,
+              offset: 4096,
+            });
+            return { bytesBase64: "YQ==", nextOffset: null, sha256: artifactDigest };
+          }),
+      });
+
+      const runCandidate = (
+        callerId: ThreadId,
+        input: Partial<
+          Pick<ReviewVerifyDiffInput, "checklistItemId" | "candidate" | "paths" | "cwd">
+        >,
+      ) =>
+        Effect.gen(function* () {
+          const built = yield* ReviewToolkit;
+          return yield* built
+            .handle("ec_verify_diff", input)
+            .pipe(
+              Stream.unwrap,
+              Stream.run(Sink.last()),
+              Effect.flatMap(Effect.fromOption),
+              Effect.result,
+            );
+        }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(callerId)),
+        );
+
+      const unavailableCandidate = yield* runCandidate(orchestratorThreadId, candidateInput);
+      expect(unavailableCandidate).toMatchObject({
+        failure: {
+          message: expect.stringContaining("Immutable candidate verification is unavailable"),
+        },
+      });
+
+      const invalid = yield* runCandidate(orchestratorThreadId, { ...candidateInput, paths: [] });
+      expect(invalid).toMatchObject({ failure: { code: "invalid_request" } });
+      const wrongRoot = yield* runCandidate(orchestratorThreadId, {
+        ...candidateInput,
+        cwd: TrimmedNonEmptyString.make(baseDir),
+      });
+      expect(wrongRoot).toMatchObject({ failure: { code: "capability_denied" } });
+      const selectCandidate = (checklistItemId = pinnedItem.id, callerId = orchestratorThreadId) =>
+        runCandidate(callerId, { ...candidateInput, checklistItemId }).pipe(
+          Effect.provideService(ReviewVerificationService.CandidateVerificationBackend, backend),
+        );
+      const denied = { failure: { code: "capability_denied" } };
+      yield* retargetCheckout(replacement);
+      expect(yield* fs.realPath(workspaceRoot)).toBe(replacementCanonicalRoot);
+      expect(yield* selectCandidate()).toMatchObject(denied);
+      expect(yield* selectCandidate(legacyItem.id, otherTeamThreadId)).toMatchObject(denied);
+      expect(verificationCalls).toHaveLength(0);
+
+      for (const removal of ["remove_item", "clear", "set"] as const) {
+        const { revision } = yield* readTeamChecklist(otherScope);
+        const removed = yield* mutateTeamChecklist(otherScope, {
+          action: removal,
+          id: legacyItem.id,
+          items: [],
+          expectedRevision: revision,
+        });
+        yield* mutateTeamChecklist(otherScope, {
+          action: removal === "remove_item" ? "add" : "set",
+          items: [legacyItem],
+          expectedRevision: removed.revision,
+          authorizedCandidateRoots: new Map([[workspaceRoot, replacementCanonicalRoot]]),
+        });
+        expect(
+          yield* readTeamChecklist(otherScope, { candidateItemId: legacyItem.id }),
+        ).not.toHaveProperty("candidateSource");
+        expect(yield* selectCandidate(legacyItem.id, otherTeamThreadId)).toMatchObject(denied);
+      }
+      const sourceRead = { candidateItemId: pinnedItem.id, strict: true };
+      const beforeRemoval = yield* readTeamChecklist(seededScope, sourceRead);
+      expect(beforeRemoval.candidateSource).toMatchObject({ root: originalCanonicalRoot });
+      const removed = yield* mutateTeamChecklist(seededScope, {
+        action: "remove_item",
+        id: pinnedItem.id,
+        expectedRevision: beforeRemoval.revision,
+      });
+      const reopenedScope = yield* teamScratchpadScope(orchestratorThreadId).pipe(
+        Effect.provide(configLayer),
+      );
+      yield* mutateTeamChecklist(reopenedScope, {
+        action: "set",
+        items: [pinnedItem, physicalItem],
+        expectedRevision: removed.revision,
+        authorizedCandidateRoots: new Map([[workspaceRoot, replacementCanonicalRoot]]),
+      });
+      expect((yield* readTeamChecklist(reopenedScope, sourceRead)).candidateSource).toEqual(
+        beforeRemoval.candidateSource,
+      );
+      expect(yield* selectCandidate()).toMatchObject(denied);
+      expect(verificationCalls).toHaveLength(0);
+
+      yield* retargetCheckout(original);
+      expect(yield* selectCandidate()).toMatchObject({ success: { result: { candidateReceipt } } });
+      expect(verificationCalls).toMatchObject([{ root: originalCanonicalRoot }]);
+      const substitute = yield* runCandidate(reviewerThreadId, {
+        checklistItemId: siblingItem,
+        candidate: replay,
+      });
+      expect(substitute).toMatchObject({ failure: { code: "capability_denied" } });
+      const reviewerSelection = yield* runCandidate(reviewerThreadId, candidateInput);
+      expect(reviewerSelection).toMatchObject({ failure: { code: "capability_denied" } });
+      const replayResult = yield* runCandidate(reviewerThreadId, {
+        checklistItemId: pinnedItem.id,
+        candidate: replay,
+        cwd: TrimmedNonEmptyString.make(workspaceRoot),
+      }).pipe(
+        Effect.provideService(ReviewVerificationService.CandidateVerificationBackend, backend),
+      );
+      expect(replayResult).toMatchObject({ success: { result: { candidateReceipt } } });
+      expect(seen).toHaveLength(0);
+
+      const readEvidence = (callerId: ThreadId, digest: string, checklistItemId = pinnedItem.id) =>
+        Effect.gen(function* () {
+          const built = yield* ReviewToolkit;
+          return yield* built
+            .handle("ec_candidate_evidence", {
+              checklistItemId,
+              receiptId: replay.receiptId,
+              artifactDigest: digest,
+              offset: 4096,
+            })
+            .pipe(
+              Stream.unwrap,
+              Stream.run(Sink.last()),
+              Effect.flatMap(Effect.fromOption),
+              Effect.result,
+            );
+        }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(callerId)),
+          Effect.provideService(ReviewVerificationService.CandidateVerificationBackend, backend),
+        );
+
+      expect(yield* readEvidence(reviewerThreadId, artifactDigest)).toMatchObject({
+        success: { result: { bytesBase64: "YQ==", nextOffset: null, sha256: artifactDigest } },
+      });
+      const lookupStart = receiptLookups.length;
+      expect(yield* readEvidence(reviewerThreadId, "0".repeat(64))).toMatchObject(denied);
+      expect(yield* readEvidence(otherTeamThreadId, artifactDigest, legacyItem.id)).toMatchObject(
+        denied,
+      );
+      expect(receiptLookups.slice(lookupStart)).toMatchObject([
+        { teamScope: { teamThreadId: orchestratorThreadId }, checklistItemId: pinnedItem.id },
+      ]);
+
+      const foreign = yield* mutateTeamChecklist(otherScope, {
+        action: "add",
+        items: [{ ...pinnedSpec, status: "pending" }],
+        authorizedCandidateRoots: new Map([[workspaceRoot, originalCanonicalRoot]]),
+      });
+      const foreignId = TrimmedNonEmptyString.make(foreign.items[1]!.id);
+      const foreignLookupStart = receiptLookups.length;
+      expect(yield* readEvidence(otherTeamThreadId, artifactDigest, foreignId)).toMatchObject(
+        denied,
+      );
+      expect(receiptLookups.slice(foreignLookupStart)).toMatchObject([
+        {
+          teamScope: { teamThreadId: otherTeamThreadId },
+          checklistItemId: foreignId,
+          root: originalCanonicalRoot,
+        },
+      ]);
+      expect(artifactReads).toMatchObject([
+        { teamScope: { teamThreadId: orchestratorThreadId }, checklistItemId: pinnedItem.id },
+      ]);
+
+      const decodeSelector = Schema.decodeUnknownOption(CandidateSelector);
+      expect(decodeSelector({ ...selected, ...replay })._tag).toBe("None");
+      expect(decodeSelector({ ...selected, commit: "HEAD" })._tag).toBe("None");
+      expect(decodeSelector({ ...replay, commit: "HEAD" })._tag).toBe("None");
+      expect(decodeSelector({ ...replay, baseRef: "HEAD" })._tag).toBe("None");
+      expect(decodeSelector({ ...replay, profileDigest: selected.profileDigest })._tag).toBe(
+        "None",
+      );
 
       // Reviewer cannot override verifyCmd to an arbitrary command
       const reviewerOverride = yield* runDiff(reviewerThreadId, "echo hijacked");
@@ -1208,14 +1499,87 @@ it.effect(
       expect(Result.isSuccess(reviewerMatching)).toBe(true);
       expect(seen).toHaveLength(1);
       expect(seen[0]?.options?.isIndependentReviewer).toBe(true);
-      expect(seen[0]?.options?.checklistItemId).toBe("item-verify-gate");
+      expect(seen[0]?.options?.checklistItemId).toBe(pinnedItem.id);
 
       // Checklist retry count was never mutated
       const checklistAfter = yield* readTeamChecklist(seededScope).pipe(
         Effect.provide(NodeServices.layer),
       );
-      const itemAfter = checklistAfter.items.find((entry) => entry.id === "item-verify-gate");
+      const itemAfter = checklistAfter.items.find((entry) => entry.id === pinnedItem.id);
       expect(itemAfter?.verificationRetryCount ?? 0).toBe(0);
+
+      const policyChanges = [{ verifyCmd: "vp test run other.test.ts" }, { root: alternateRoot }];
+      const outcomes = yield* Effect.forEach(policyChanges, (change) =>
+        Effect.gen(function* () {
+          const { revision } = yield* readTeamChecklist(seededScope);
+          yield* mutateTeamChecklist(seededScope, {
+            action: "set",
+            expectedRevision: revision,
+            items: [{ ...pinnedItem, ...change }, physicalItem],
+          });
+          const receiptLookupStart = receiptLookups.length;
+          const replayOutcome = yield* runCandidate(reviewerThreadId, {
+            checklistItemId: pinnedItem.id,
+            candidate: replay,
+            cwd: TrimmedNonEmptyString.make(change.root ?? workspaceRoot),
+          }).pipe(
+            Effect.provideService(ReviewVerificationService.CandidateVerificationBackend, backend),
+          );
+          const evidenceOutcome = yield* readEvidence(reviewerThreadId, artifactDigest);
+          const lookups = receiptLookups.slice(receiptLookupStart);
+          if (change.root === undefined) {
+            const expectedBinding = { root: originalCanonicalRoot, command: change.verifyCmd };
+            expect(lookups).toMatchObject([expectedBinding, expectedBinding]);
+          } else {
+            expect(lookups).toHaveLength(0);
+          }
+          return { replayOutcome, evidenceOutcome };
+        }),
+      );
+      const expected = { replayOutcome: denied, evidenceOutcome: denied };
+      expect(outcomes).toMatchObject([expected, expected]);
+
+      const { revision } = yield* readTeamChecklist(seededScope);
+      yield* mutateTeamChecklist(seededScope, {
+        action: "set",
+        expectedRevision: revision,
+        items: [pinnedItem, physicalItem],
+      });
+      yield* retargetCheckout(replacement);
+      expect(yield* fs.realPath(workspaceRoot)).toBe(replacementCanonicalRoot);
+      const verificationCallCount = verificationCalls.length;
+      expect(yield* selectCandidate()).toMatchObject(denied);
+      expect(verificationCalls).toHaveLength(verificationCallCount);
+
+      const retargetedLookupStart = receiptLookups.length;
+      const retargetedReplay = yield* runCandidate(reviewerThreadId, {
+        checklistItemId: pinnedItem.id,
+        candidate: replay,
+        cwd: TrimmedNonEmptyString.make(workspaceRoot),
+      }).pipe(
+        Effect.provideService(ReviewVerificationService.CandidateVerificationBackend, backend),
+      );
+      const retargetedEvidence = yield* readEvidence(reviewerThreadId, artifactDigest);
+      expect(receiptLookups).toHaveLength(retargetedLookupStart);
+      expect({
+        replayOutcome: retargetedReplay,
+        evidenceOutcome: retargetedEvidence,
+      }).toMatchObject(expected);
+
+      const alternateCanonicalRoot = yield* fs.realPath(alternateRoot);
+      expect(yield* selectCandidate(siblingItem)).toMatchObject({
+        success: { result: { candidateReceipt: { checklistItemId: siblingItem } } },
+      });
+      expect(verificationCalls.at(-1)).toMatchObject({
+        root: alternateCanonicalRoot,
+        checklistItemId: siblingItem,
+      });
+      const afterPhysicalSelection = verificationCalls.length;
+      yield* fs.rename(alternateRoot, path.join(workspaceDir, "previous-physical"));
+      yield* fs.makeDirectory(alternateRoot);
+      expect(yield* fs.realPath(alternateRoot)).toBe(alternateCanonicalRoot);
+      expect(yield* selectCandidate(siblingItem)).toMatchObject(denied);
+      expect(verificationCalls).toHaveLength(afterPhysicalSelection);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -1390,6 +1754,23 @@ it.effect(
       const layer = McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer).pipe(
         Layer.provideMerge(depsLayer),
       );
+
+      const noTrustedCaller = yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        return yield* service
+          .verifyDiff({
+            runId: TrimmedNonEmptyString.make("untrusted-candidate"),
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            threadId: reviewerThreadId,
+            checklistItemId: TrimmedNonEmptyString.make("item-zerodep-win"),
+            candidate: { receiptId: "a".repeat(64) },
+          })
+          .pipe(Effect.result);
+      }).pipe(Effect.provide(depsLayer));
+      expect(noTrustedCaller).toMatchObject({
+        failure: { operation: "CandidateVerification.denied" },
+      });
+      expect(spawns).toHaveLength(0);
 
       const omittedVerifyDiff = yield* Effect.gen(function* () {
         const built = yield* ReviewToolkit;

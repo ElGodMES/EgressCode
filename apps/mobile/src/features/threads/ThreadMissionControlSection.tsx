@@ -111,7 +111,9 @@ function ChecklistCapDecision({
         ? gt("Declined")
         : request.status === "stale"
           ? gt("Expired")
-          : gt("Approved");
+          : request.continuationPending
+            ? gt("Approved, waiting to resume")
+            : gt("Approved");
   return (
     <View className="gap-1 px-3.5 py-2">
       <Text className="font-ec-bold">
@@ -146,8 +148,21 @@ function ChecklistCapDecision({
         </Text>
       )}
       <Text>{request.grant.reason}</Text>
-      {request.status === "pending" && decisionFailed && (
-        <Text accessibilityRole="alert">{gt("Failed to submit approval decision.")}</Text>
+      {decisionFailed && (request.status === "pending" || request.continuationPending) && (
+        <Text accessibilityRole="alert">
+          {request.continuationPending
+            ? gt("Could not queue the lead continuation.")
+            : gt("Failed to submit approval decision.")}
+        </Text>
+      )}
+      {request.continuationPending && canDecide && (
+        <View className="flex-row">
+          <Chip
+            label={gt("Retry continuation")}
+            disabled={busy}
+            onPress={() => void submit("approve")}
+          />
+        </View>
       )}
       {request.status === "pending" && canDecide ? (
         <View className="flex-row gap-2">

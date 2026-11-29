@@ -6,6 +6,28 @@ desktop when the terminal is not focused. Customize `usage.open` in
 
 On mobile, choose **Usage** in the workspace navigation.
 
+## Check usage for one thread
+
+On web and desktop, open **Thread details** in a saved chat. On mobile, open **Thread settings**
+from the chat composer. **Thread usage** shows recorded input and output tokens and a combined
+total when both are known.
+
+Totals include the selected thread and all levels of local subagents launched through Egress Code,
+including archived subagent threads. Open a subagent's thread to see only its own usage and that
+of its subagents. Forks, subagents managed by the provider, tasks on other environments, and deleted
+subagent threads and their descendants are not included.
+
+**Turn time** adds up the time spent in recorded provider turns, excluding idle time between turns.
+It measures cumulative agent time, not wall-clock time. Two overlapping 30-second turns contribute
+60 seconds. Token counts and timing can cover different numbers of turns. When either total is
+partial, the card shows how many of the included turns contributed to it.
+**Not recorded** means the data is missing, not zero.
+
+On web and desktop, hover or focus **Total tokens** for cached input, reasoning, and other tokens
+reported by the provider. The provider's other-token count is listed separately from the input and
+output totals, which already include local delegated subagents' recorded input and output. Cost
+appears separately when the reported costs are in one currency.
+
 ## Understand your usage
 
 **Usage** combines Codex, Claude Code, Grok Build, OpenCode, Antigravity, Pi, Muse Code, and Cursor history

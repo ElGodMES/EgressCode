@@ -1,11 +1,16 @@
 import {
+  FullGitCommitOid,
   OrchestratorMcpFailure,
+  type ReviewVerificationError,
   type ThreadId,
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../../../config.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
@@ -13,6 +18,7 @@ import * as ReviewVerificationService from "../../../review/ReviewVerificationSe
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
   findTeamDelegatedTaskContextByChildThread,
+  readChecklistSourceDirectory,
   readTeamChecklist,
   resolveTeamThreadId,
   teamScratchpadScope,
@@ -21,7 +27,7 @@ import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
 import { isIndependentReviewerRole } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { assertVerificationAccess, loadCaller } from "../../threadAccess.ts";
+import { assertVerificationAccess, loadCaller, type Caller } from "../../threadAccess.ts";
 import {
   resolvePathWithinAllowedRoots,
   resolveWorkspaceRootsContext,
@@ -106,6 +112,126 @@ const resolveCallerVerificationProtocol = Effect.fn(
   };
 });
 
+const candidateBindingDenied = () =>
+  new OrchestratorMcpFailure({
+    code: "capability_denied",
+    message:
+      "Candidate mode requires the original team checklist item, pinned base, command, and source root. Only the team lead can select a new candidate.",
+  });
+
+const candidateFailure = (error: ReviewVerificationError) =>
+  new OrchestratorMcpFailure({
+    code:
+      error.operation === "CandidateVerification.denied"
+        ? "capability_denied"
+        : "orchestration_error",
+    message: error.detail,
+  });
+
+const decodeFullGitCommitOid = Schema.decodeUnknownOption(FullGitCommitOid);
+
+const resolveCandidateBinding = Effect.fn("ReviewHandlers.resolveCandidateBinding")(function* (
+  caller: Caller,
+  checklistItemId: ReviewVerificationService.CandidateBinding["checklistItemId"] | undefined,
+  requestedCwd?: string,
+) {
+  const shell = caller.caller;
+  if (shell === undefined || checklistItemId === undefined) return yield* candidateBindingDenied();
+  const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  if (Option.isNone(config)) return yield* candidateBindingDenied();
+
+  const teamThreadId = yield* resolveTeamThreadId(shell.id, { strict: true });
+  if (teamThreadId === null) return yield* candidateBindingDenied();
+  const teamScope = yield* teamScratchpadScope(teamThreadId).pipe(
+    Effect.provideService(ServerConfig.ServerConfig, config.value),
+  );
+  const isDelegated =
+    shell.lineage.relationshipToParent === "subagent" || shell.delegatedFrom != null;
+  if (isDelegated) {
+    if (teamThreadId === shell.id) return yield* candidateBindingDenied();
+    const task = yield* findTeamDelegatedTaskContextByChildThread(teamScope, shell.id);
+    if (
+      task === undefined ||
+      task.checklistItemId !== checklistItemId ||
+      task.registrationState === "intent" ||
+      !isIndependentReviewerRole(task.ownerRole)
+    ) {
+      return yield* candidateBindingDenied();
+    }
+  }
+
+  const checklist = yield* readTeamChecklist(teamScope, {
+    strict: true,
+    candidateItemId: checklistItemId,
+  });
+  const item = checklist.items.find(({ id }) => id === checklistItemId);
+  const pinnedSource = checklist.candidateSource;
+  const base = decodeFullGitCommitOid(item?.baseSha);
+  const path = yield* Path.Path;
+  if (
+    item?.root === undefined ||
+    !path.isAbsolute(item.root) ||
+    pinnedSource === undefined ||
+    pinnedSource.itemRoot !== item.root ||
+    item.verifyCmd === undefined ||
+    item.verifyCmd.trim().length === 0 ||
+    Option.isNone(base)
+  ) {
+    return yield* candidateBindingDenied();
+  }
+
+  const roots = yield* resolveWorkspaceRootsContext();
+  const configuredRoot = yield* resolvePathWithinAllowedRoots(roots, item.root);
+  if (configuredRoot === undefined || !roots.allowedRoots.includes(configuredRoot)) {
+    return yield* candidateBindingDenied();
+  }
+  if (requestedCwd !== undefined) {
+    const cwd = yield* resolvePathWithinAllowedRoots(roots, requestedCwd);
+    if (cwd !== configuredRoot) return yield* candidateBindingDenied();
+  }
+
+  const source = yield* readChecklistSourceDirectory(configuredRoot);
+  if (
+    source === undefined ||
+    source.root !== roots.realPathByAllowedRoot.get(configuredRoot) ||
+    source.root !== pinnedSource.root ||
+    source.directoryId !== pinnedSource.directoryId
+  ) {
+    return yield* candidateBindingDenied();
+  }
+
+  const digest = yield* Digest.Digest;
+  const policyFields = [
+    "ec-candidate-checklist-policy/v3",
+    teamThreadId,
+    checklistItemId,
+    configuredRoot,
+    pinnedSource.root,
+    pinnedSource.directoryId,
+    base.value,
+    item.verifyCmd,
+    item.acceptanceCriteria ?? "",
+    ...(item.files ?? []),
+  ];
+  const policyHash = yield* digest.digestHex(
+    Digest.sha256,
+    new TextEncoder().encode(
+      policyFields.map((field) => `${Buffer.byteLength(field, "utf8")}:${field}`).join(""),
+    ),
+  );
+  return {
+    teamScope,
+    checklistItemId,
+    callerThreadId: shell.id,
+    authority: isDelegated ? "replay" : "select-and-replay",
+    root: pinnedSource.root,
+    sourceDirectoryId: pinnedSource.directoryId,
+    baseCommit: base.value,
+    command: item.verifyCmd,
+    policyHash,
+  } satisfies ReviewVerificationService.CandidateBinding;
+});
+
 const resolveCallerInlineCapBytes = Effect.fn("ReviewHandlers.resolveCallerInlineCapBytes")(
   function* () {
     const invocation = yield* McpInvocationContext.McpInvocationContext;
@@ -133,6 +259,35 @@ const handlers = {
         caller,
         "ec_verify_diff runs workspace build and test commands and requires a live full-access/default thread or live independentReviewer thread.",
       );
+      if (input.candidate !== undefined) {
+        if (
+          input.baseRef !== undefined ||
+          input.paths !== undefined ||
+          input.scopedOnly !== undefined ||
+          input.verifyCmd !== undefined
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Candidate mode does not accept baseRef, paths, scopedOnly, or verifyCmd.",
+          });
+        }
+        const binding = yield* resolveCandidateBinding(caller, input.checklistItemId, input.cwd);
+        if ("commit" in input.candidate && !access.hasFullAccess) {
+          return yield* candidateBindingDenied();
+        }
+        const random = yield* SecureRandom.SecureRandom;
+        return yield* ReviewVerificationService.verifyCandidateDiff(
+          {
+            runId: TrimmedNonEmptyString.make(yield* random.uuidV4()),
+            cwd: TrimmedNonEmptyString.make(binding.root),
+            threadId: thread.threadId,
+            checklistItemId: binding.checklistItemId,
+            candidate: input.candidate,
+          },
+          binding,
+        ).pipe(Effect.mapError(candidateFailure));
+      }
+
       const target = yield* resolveWorkspaceBoundTarget(input.cwd);
       const protocol = yield* resolveCallerVerificationProtocol({
         callerThreadId: thread.threadId,
@@ -193,6 +348,21 @@ const handlers = {
               }),
           ),
         );
+    }),
+  ),
+  ec_candidate_evidence: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      yield* McpInvocationContext.requireThreadScope(scope, "ec_candidate_evidence");
+      const caller = yield* loadCaller();
+      yield* assertVerificationAccess(
+        caller,
+        "Candidate evidence requires a live authorized team thread.",
+      );
+      const binding = yield* resolveCandidateBinding(caller, input.checklistItemId);
+      return yield* ReviewVerificationService.readCandidateEvidence(input, binding).pipe(
+        Effect.mapError(candidateFailure),
+      );
     }),
   ),
   ec_verify: McpToolAccess.actsAsCaller((input) =>

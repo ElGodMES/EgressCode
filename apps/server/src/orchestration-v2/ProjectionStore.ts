@@ -11,6 +11,7 @@ import type {
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadUsage,
 } from "@egresscode/contracts";
 import {
   latestRootProviderFailure,
@@ -569,6 +570,15 @@ export interface ProjectionStoreV2Shape {
     conversationOnly?: boolean,
     workMode?: "deferred" | "work",
   ) => Effect.Effect<OrchestrationV2ThreadHistoryPage, ProjectionStoreV2Error>;
+  readonly getThreadUsage: (
+    threadId: ThreadId,
+  ) => Effect.Effect<OrchestrationV2ThreadUsage, ProjectionStoreV2Error>;
+  readonly getThreadUsageMembership: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    { readonly members: ReadonlySet<ThreadId>; readonly pendingChildren: ReadonlySet<ThreadId> },
+    ProjectionStoreV2Error
+  >;
   readonly getTimelinePage: (
     threadId: ThreadId,
     options: ProjectionTimelinePageOptions,
@@ -977,6 +987,9 @@ function upsertProviderTurn(
     ...((next.tokenUsage ?? current?.tokenUsage) === undefined
       ? {}
       : { tokenUsage: next.tokenUsage ?? current?.tokenUsage }),
+    ...(next.turnTokenUsage === undefined && current?.turnTokenUsage !== undefined
+      ? { turnTokenUsage: current.turnTokenUsage }
+      : {}),
   });
 }
 
@@ -2947,7 +2960,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             }
             case "provider-turn.updated": {
               const existingRows =
-                event.payload.tokenUsage === undefined
+                event.payload.tokenUsage === undefined || event.payload.turnTokenUsage === undefined
                   ? yield* sql<PayloadRow>`
                     SELECT payload_json
                     FROM orchestration_v2_projection_provider_turns
@@ -6698,6 +6711,81 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError(controlReadError(threadId)),
       );
 
+    // Each ID has one pending flag within a snapshot, so UNION terminates even for cyclic tasks.
+    const threadUsageMembersCte = (threadId: ThreadId) => sql`
+      WITH RECURSIVE usage_edges(thread_id, pending) AS (
+        SELECT thread_id, 0 FROM orchestration_v2_projection_threads
+        WHERE thread_id = ${threadId} AND deleted_at IS NULL
+        UNION
+        SELECT task.child_thread_id, child.thread_id IS NULL
+        FROM usage_edges AS member
+        JOIN orchestration_v2_projection_subagents AS task ON task.thread_id = member.thread_id
+        LEFT JOIN orchestration_v2_projection_threads AS child ON child.thread_id = task.child_thread_id
+        WHERE member.pending = 0 AND task.child_thread_id IS NOT NULL AND task.origin = 'app_owned'
+          AND json_type(task.payload_json, '$.remoteChild') IS NULL
+          AND child.deleted_at IS NULL
+      )
+    `;
+
+    const getThreadUsageMembership: ProjectionStoreV2Shape["getThreadUsageMembership"] = Effect.fn(
+      "ProjectionStore.getThreadUsageMembership",
+    )(function* (threadId) {
+      const rows = yield* sql<{ readonly thread_id: string; readonly pending: number }>`
+        ${threadUsageMembersCte(threadId)}
+        SELECT thread_id, pending FROM usage_edges
+      `.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
+      if (rows.length === 0) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+      const members = new Set<ThreadId>();
+      const pendingChildren = new Set<ThreadId>();
+      for (const row of rows) {
+        const ids = row.pending ? pendingChildren : members;
+        ids.add(ThreadId.make(row.thread_id));
+      }
+      return { members, pendingChildren };
+    });
+
+    const getThreadUsage: ProjectionStoreV2Shape["getThreadUsage"] = Effect.fn(
+      "ProjectionStore.getThreadUsage",
+    )(function* (threadId) {
+      const [usage] = yield* sql<OrchestrationV2ThreadUsage>`
+        ${threadUsageMembersCte(threadId)},
+        usage_members AS (SELECT thread_id FROM usage_edges WHERE pending = 0),
+        recorded_turns AS (
+          SELECT
+            CASE WHEN json_extract(payload_json, '$.turnTokenUsage.usageStatus') = 'complete'
+              THEN json_extract(payload_json, '$.turnTokenUsage') END AS usage,
+            (unixepoch(completed_at, 'subsec') - unixepoch(started_at, 'subsec')) * 1000 AS elapsed
+          FROM orchestration_v2_projection_provider_turns
+          WHERE thread_id IN (SELECT thread_id FROM usage_members)
+        ),
+        counted_turns AS (
+          SELECT usage,
+            CASE WHEN elapsed >= 0 THEN CAST(ROUND(elapsed) AS INTEGER) END AS duration,
+            CASE WHEN json_extract(usage, '$.cost.amount') > 0
+              THEN json_extract(usage, '$.cost') END AS price
+          FROM recorded_turns
+        )
+        SELECT COUNT(*) AS "turnCount",
+          COUNT(usage) AS "countedTurns",
+          COUNT(duration) AS "timedTurns",
+          SUM(json_extract(usage, '$.inputTokens')) AS "inputTokens",
+          SUM(json_extract(usage, '$.outputTokens')) AS "outputTokens",
+          SUM(duration) AS "durationMs",
+          COALESCE(SUM(json_extract(usage, '$.cachedInputTokens')), 0) AS "cachedInputTokens",
+          COALESCE(SUM(json_extract(usage, '$.reasoningTokens')), 0) AS "reasoningTokens",
+          COALESCE(SUM(json_extract(usage, '$.otherUsage.inputTokens')), 0) +
+            COALESCE(SUM(json_extract(usage, '$.otherUsage.outputTokens')), 0) AS "otherTokens",
+          CASE WHEN COUNT(DISTINCT json_extract(price, '$.currency')) = 1
+            THEN SUM(json_extract(price, '$.amount')) END AS "costAmount",
+          CASE WHEN COUNT(DISTINCT json_extract(price, '$.currency')) = 1
+            THEN MIN(json_extract(price, '$.currency')) END AS "costCurrency"
+        FROM counted_turns
+        HAVING EXISTS (SELECT 1 FROM usage_members)
+      `.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
+      if (usage === undefined) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+      return usage;
+    });
+
     const getMessageCount: ProjectionStoreV2Shape["getMessageCount"] = (threadId) =>
       sql<{
         count: number;
@@ -9884,6 +9972,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRunProviderRecords: readOnReader(getRunProviderRecords),
       getRunCardRecords: readOnReader(getRunCardRecords),
       isNodeStored: readOnReader(isNodeStored),
+      getThreadUsage: readOnReader(getThreadUsage),
+      getThreadUsageMembership: readOnReader(getThreadUsageMembership),
       getMessageCount: readOnReader(getMessageCount),
       getTranscriptByteFloor: readOnReader(getTranscriptByteFloor),
       getSubagentCount: readOnReader(getSubagentCount),

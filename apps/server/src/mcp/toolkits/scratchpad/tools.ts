@@ -17,6 +17,7 @@ import {
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import * as ServerConfig from "../../../config.ts";
@@ -48,7 +49,7 @@ const ChecklistMetadataParams = {
   acceptanceCriteria: Schema.optional(ChecklistAcceptanceCriteriaText),
   baseSha: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
   verificationEvidence: Schema.optional(
-    Schema.Array(VerificationEvidence)
+    Schema.Array(VerificationEvidence.mapFields(Struct.omit(["candidateReceiptId"])))
       .check(Schema.isMaxLength(MAX_VERIFICATION_EVIDENCE_PER_ITEM))
       .annotate({ identifier: "ChecklistVerificationEvidence" }),
   ),
@@ -140,7 +141,7 @@ export const ScratchpadToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_checklist", {
     description:
-      "Read/update checklist. Lead: extend_cap needs checklistItemId, reason, positive total (defaults +8 reviews/+6 fixes). First self-grant needs exhaustion and progress. At ceiling request +1 fix/+0 reviews explicitly. On awaiting_user wait for Mission Control approval.",
+      "Read/update checklist. Lead: extend_cap needs the item, reason and a positive total (default +8 reviews/+6 fixes). Full access grants now. Else first grant needs proven exhaustion/progress. At ceiling use +1 fix/+0 reviews. On awaiting_user, wait in Mission Control.",
     parameters: Schema.Struct({
       ...ChecklistMetadataParams,
       action: Schema.Literals([

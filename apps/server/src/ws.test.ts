@@ -17,6 +17,7 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   EnvironmentId,
+  CommandId,
   EventId,
   GitManagerError,
   VcsProcessSpawnError,
@@ -823,6 +824,7 @@ it.effect("shell snapshots omit idle children and older settled threads only on 
 
 // Build the production RPC layer; unrelated capabilities fail if this test calls them.
 const layerUnusedConfigRpcServices = Layer.mergeAll(
+  Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
   Layer.mock(DocumentText.DocumentText)({}),
   Layer.mock(ServerSecretStore.ServerSecretStore)({}),
   Layer.mock(SecretCheck.SecretCheck)({}),
@@ -2710,7 +2712,10 @@ const seedChecklistFixUsage = Effect.fn("test.seedChecklistFixUsage")(function* 
 });
 
 const phase3RpcTags = [
+  ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+  ORCHESTRATION_V2_WS_METHODS.launchThread,
   ORCHESTRATION_V2_WS_METHODS.getThreadScratchpad,
+  WS_METHODS.projectsMutate,
   ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension,
   ORCHESTRATION_V2_WS_METHODS.releaseReservation,
   WS_METHODS.reviewVerifyDiff,
@@ -2733,6 +2738,7 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
   (identity) =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
       const sql = yield* SqlClient.SqlClient;
       const fileSystem = yield* FileSystem.FileSystem;
       const workspaceDir = yield* fileSystem.makeTempDirectoryScoped({
@@ -2764,6 +2770,7 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
 
       const verifyCalls: Array<string> = [];
       const cancelCalls: Array<string> = [];
+      let continuationAttempts = 0;
 
       const servicesContext = yield* Layer.build(
         Layer.mergeAll(
@@ -2780,7 +2787,60 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
           Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
           Layer.mock(ProjectService.ProjectService)({}),
           Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({}),
+          Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
+            enqueueCommand: (operation) => operation,
+          }),
           Layer.mock(ThreadManagement.ThreadManagementService)({
+            dispatch: (command) =>
+              Effect.gen(function* () {
+                assert.equal(command.type, "message.dispatch");
+                assert.propertyVal(command, "threadId", teamThreadId);
+                assert.propertyVal(command, "requireActiveThread", true);
+                continuationAttempts++;
+                if (continuationAttempts === 1) {
+                  return yield* new Orchestrator.OrchestratorProjectionError({
+                    threadId: teamThreadId,
+                    cause: "Dispatch unavailable before delivery",
+                  });
+                }
+                if (command.type !== "message.dispatch") return yield* Effect.die("Expected send");
+                const now = yield* DateTime.now;
+                const committed = yield* sink
+                  .commitCommand({
+                    commandId: command.commandId,
+                    threadId: teamThreadId,
+                    commandType: command.type,
+                    acceptedAt: now,
+                    events: [
+                      {
+                        type: "message.updated",
+                        id: EventId.make("event:phase3-cap-continuation"),
+                        threadId: teamThreadId,
+                        occurredAt: now,
+                        payload: {
+                          id: command.messageId,
+                          threadId: teamThreadId,
+                          role: "user",
+                          text: command.text,
+                          createdBy: command.createdBy,
+                          creationSource: command.creationSource,
+                          runId: null,
+                          nodeId: null,
+                          attachments: [],
+                          streaming: false,
+                          createdAt: now,
+                          updatedAt: now,
+                        },
+                      },
+                    ],
+                    effects: [],
+                  })
+                  .pipe(Effect.orDie);
+                return {
+                  sequence: committed.receipt.resultSequence,
+                  storedEvents: committed.storedEvents,
+                };
+              }),
             getThreadShell: (threadId) =>
               projections
                 .getThreadShell(threadId)
@@ -2896,6 +2956,48 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
           ),
         ),
       );
+      if (identity === "operator") {
+        const dispatch = client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand];
+        const reservedCommandId = CommandId.make("server:checklist-cap-continuation:fixture");
+        const reservedMessageId = MessageId.make("message:checklist-cap-continuation:fixture");
+        const denied = yield* dispatch({
+          type: "thread.stop",
+          threadId: teamThreadId,
+          commandId: reservedCommandId,
+        }).pipe(Effect.flip);
+        assert.equal(denied._tag, "OrchestrationV2DispatchCommandError");
+        assert.include(denied.message, "reserved for server use");
+        const deniedMessage = yield* dispatch({
+          type: "message.dispatch",
+          threadId: teamThreadId,
+          commandId: CommandId.make("test:normal-command"),
+          messageId: reservedMessageId,
+          text: "Test message",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        }).pipe(Effect.flip);
+        assert.include(deniedMessage.message, "reserved for server use");
+        const deniedLaunch = yield* client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+          commandId: reservedCommandId,
+          projectId: acpProjectId,
+          title: "Test launch",
+          modelSelection: { instanceId: acpInstanceId, model: "test" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+        }).pipe(Effect.flip);
+        assert.include(deniedLaunch.message, "reserved for server use");
+        const deniedProject = yield* client[WS_METHODS.projectsMutate]({
+          type: "project.update",
+          projectId: acpProjectId,
+          commandId: reservedCommandId,
+          title: "Test project",
+        }).pipe(Effect.flip);
+        assert.include(deniedProject.message, "reserved for server use");
+        assert.equal(continuationAttempts, 0);
+      }
       const decision = {
         threadId: teamThreadId,
         checklistItemId: "S2",
@@ -2924,6 +3026,7 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
         }
         assert.equal((yield* requestCap).extension, "awaiting_user");
         assert.deepEqual(yield* getScratchpad({ threadId: teamThreadId }), beforeApproval);
+        assert.equal(continuationAttempts, 0);
         return;
       }
 
@@ -2949,8 +3052,14 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
       });
       assert.equal(released.released, true);
       assert.equal(released.reservation?.id, reservationId);
+      assert.equal((yield* Effect.result(decide(decision)))._tag, "Failure");
+      const refreshed = yield* getScratchpad({ threadId: teamThreadId });
+      assert.equal(refreshed.checklist[0]?.capRequest?.status, "approved");
+      assert.equal(refreshed.checklist[0]?.capRequest?.continuationPending, true);
+      assert.lengthOf(refreshed.checklist[0]!.capExtensions!, 9);
+      yield* decide({ ...decision, requestId: refreshed.checklist[0]!.capRequest!.requestId });
       yield* decide(decision);
-      yield* decide(decision);
+      assert.equal(continuationAttempts, 2);
       const approved = yield* getScratchpad({ threadId: teamThreadId });
       assert.deepEqual(approved.checklist, [
         {

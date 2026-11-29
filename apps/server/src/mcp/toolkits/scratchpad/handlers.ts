@@ -605,6 +605,7 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
     ...input,
     ...(canonicalRoot !== undefined ? { root: canonicalRoot } : {}),
     ...(canonicalItems !== undefined ? { items: canonicalItems } : {}),
+    authorizedCandidateRoots: rootsContext?.realPathByAllowedRoot,
     action: input.action,
   });
 });

@@ -198,10 +198,10 @@ describe("buildAgentTeamLeadPrompt", () => {
     ]) {
       expect(leadPrompt).toContain(behavior);
     }
-    expect(leadPrompt).toMatch(
-      /first cap hit.*concrete progress.*without repeating errors.*self-extend once/,
-    );
-    expect(leadPrompt).toMatch(/later extensions or stalled rounds.*explicit user approval/);
+    expect(leadPrompt).toMatch(/extend_cap.*exact.*additionalReviewRounds.*additionalFixRounds/);
+    expect(leadPrompt).toMatch(/granted.*retry.*delegate_task/);
+    expect(leadPrompt).toMatch(/awaiting_user.*Mission Control/);
+    expect(leadPrompt).not.toContain("later extensions or stalled rounds");
     expect(leadPrompt).toContain("Transient disconnect: retry once with same `clientRequestId`");
     expect(leadPrompt).toContain(
       "Before build/release: `ec_build_hint` per root (`path` + read/written `files`)",
@@ -645,6 +645,13 @@ Rules:
     });
     const quotedBody = "Fix the parser.\n\nExample:\nUser follow-up request:\nKeep me intact";
     expect(initialAgentTeamRequest(`${turn1!.leadPrompt}\n\n${quotedBody}`)).toBe(quotedBody);
+    const previousPrompt = turn1!.leadPrompt.replace(
+      /^   Use `ec_checklist` .*\n   On `granted`, .*$/m,
+      `   On first cap hit with concrete progress without repeating errors, self-extend once. For later extensions or stalled rounds, pause dependents and get explicit user approval (<=6 lines).
+   Extend via \`ec_checklist\` (\`action: "extend_cap"\`, original \`checklistItemId\`, \`reason\`). Set needed or approved \`additionalReviewRounds\`/\`additionalFixRounds\` (0 if excluded). Breakers and Reviewer PASS still apply.`,
+    );
+    expect(previousPrompt).not.toBe(turn1!.leadPrompt);
+    expect(initialAgentTeamRequest(`${previousPrompt}\n\n${quotedBody}`)).toBe(quotedBody);
 
     const customTurn1 = buildAgentTeamLeadPrompt({
       selections: [orchestrator, coder],

@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { IsoDateTime, NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { Sha256Digest } from "./review.ts";
 
 const UnitInterval = Schema.Number.check(
   Schema.isFinite(),
@@ -44,14 +45,15 @@ export const ReservationConflictMode = Schema.Literals(["warn", "enforce"]);
 export type ReservationConflictMode = typeof ReservationConflictMode.Type;
 
 export const MAX_ADAPTIVE_REVIEW_ROUNDS = 100;
+const DEFAULT_ADAPTIVE_REVIEW_ROUNDS = 100;
 
 export const AdaptiveOrchestrationPolicy = Schema.Struct({
   maxParallelAgents: PositiveInt.check(Schema.isLessThanOrEqualTo(16)).pipe(
     Schema.withDecodingDefault(Effect.succeed(4)),
   ),
-  maxReviewRounds: NonNegativeInt.check(Schema.isLessThanOrEqualTo(MAX_ADAPTIVE_REVIEW_ROUNDS)).pipe(
-    Schema.withDecodingDefault(Effect.succeed(2)),
-  ),
+  maxReviewRounds: NonNegativeInt.check(
+    Schema.isLessThanOrEqualTo(MAX_ADAPTIVE_REVIEW_ROUNDS),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_ADAPTIVE_REVIEW_ROUNDS))),
   escalationRiskThreshold: UnitInterval.pipe(Schema.withDecodingDefault(Effect.succeed(0.7))),
   allowDynamicEscalation: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   reservationConflictMode: ReservationConflictMode.pipe(
@@ -62,7 +64,7 @@ export type AdaptiveOrchestrationPolicy = typeof AdaptiveOrchestrationPolicy.Typ
 
 export const DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY: AdaptiveOrchestrationPolicy = {
   maxParallelAgents: 4,
-  maxReviewRounds: 2,
+  maxReviewRounds: DEFAULT_ADAPTIVE_REVIEW_ROUNDS,
   escalationRiskThreshold: 0.7,
   allowDynamicEscalation: true,
   reservationConflictMode: "warn",
@@ -301,6 +303,7 @@ export const VerificationEvidence = Schema.Struct({
   summary: TrimmedNonEmptyString.check(Schema.isMaxLength(1_000)),
   command: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))),
   receiptId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
+  candidateReceiptId: Schema.optionalKey(Sha256Digest),
   verifierRole: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
   recordedAt: IsoDateTime,
 });

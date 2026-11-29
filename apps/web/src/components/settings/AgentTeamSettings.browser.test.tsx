@@ -233,7 +233,9 @@ it("wraps cleanly at 300px, sanitizes fallback options, isolates primary/fallbac
   expect(state.onPatch.mock.calls.at(-1)?.[0].agentRoleAssignments?.orchestrator).toEqual(
     initialAssignments.orchestrator,
   );
-  await expect.element(page.getByRole("button", { name: /^Team 2 Coder model\b/ })).toHaveTextContent("GPT-5.4");
+  await expect
+    .element(page.getByRole("button", { name: /^Team 2 Coder model\b/ }))
+    .toHaveTextContent("GPT-5.4");
   await expect
     .element(page.getByRole("button", { name: /^Team 1 Coder model\b/ }))
     .toHaveTextContent("Unassigned");
@@ -246,7 +248,9 @@ it("wraps cleanly at 300px, sanitizes fallback options, isolates primary/fallbac
   await expect
     .element(page.getByRole("button", { name: /^Team 2 Coder model\b/ }))
     .toHaveTextContent("None");
-  await expect.element(page.getByRole("button", { name: "Clear Team 1 Orchestrator model" })).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Clear Team 1 Orchestrator model" }))
+    .toBeVisible();
 
   // Setting a fallback on Orchestrator marks team settings dirty again, and team Reset restores defaults.
   await orchestratorFallback.click();

@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   ProjectId,
   ThreadId,
+  type OrchestrationV2ThreadUsage,
   type ScopedThreadRef,
   type ThreadPullRequestLink,
 } from "@egresscode/contracts";
@@ -16,7 +17,21 @@ const state = vi.hoisted(() => ({
   folder: "",
   pullRequests: [] as unknown[],
   configLoaded: true,
+  threadUsageAtom: undefined as
+    | Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ThreadUsage>>
+    | undefined,
 }));
+
+vi.mock(import("@egresscode/client-runtime/state/orchestration"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    createThreadUsageAtom: () => () => {
+      if (!state.threadUsageAtom) throw new Error("Thread usage fixture not set up");
+      return state.threadUsageAtom;
+    },
+  };
+});
 
 vi.mock(import("~/state/entities"), async (importOriginal) => ({
   ...(await importOriginal()),
@@ -81,7 +96,7 @@ vi.mock(import("~/state/vcs"), async (importOriginal) => {
   };
 });
 
-import { render } from "../../../test/render";
+import { act, render } from "../../../test/render";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { PopoverCreateHandle } from "../ui/popover";
 import { ChatCanvasContext } from "./ChatCanvasContext";
@@ -110,11 +125,15 @@ function setup(input: {
   folder: string;
   pullRequests?: ThreadPullRequestLink[];
   configLoaded?: boolean;
+  threadUsage?: OrchestrationV2ThreadUsage;
 }) {
   state.configLoaded = input.configLoaded ?? true;
   state.workspaceRoot = input.workspaceRoot;
   state.folder = input.folder;
   state.pullRequests = input.pullRequests ?? [];
+  state.threadUsageAtom = Atom.make(
+    input.threadUsage ? AsyncResult.success(input.threadUsage) : AsyncResult.initial(),
+  );
   useRightPanelStore.setState({ threadPanelVisibilityByThreadKey: {} });
   const anchor = document.createElement("div");
   document.body.append(anchor);
@@ -214,4 +233,76 @@ it("offers no Initialize Git before the server config says where No project live
   await expect
     .element(page.getByRole("button", { name: "Initialize Git" }))
     .not.toBeInTheDocument();
+});
+
+it("opens a persisted thread's usage at default settings and shows partial recorded totals", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/plain",
+    folder: "/work/plain",
+    threadUsage: {
+      turnCount: 5,
+      countedTurns: 2,
+      timedTurns: 4,
+      inputTokens: 1200,
+      outputTokens: 0,
+      durationMs: 91_000,
+      cachedInputTokens: 60,
+      reasoningTokens: 3,
+      otherTokens: 20,
+      costAmount: 0.03,
+      costCurrency: "USD",
+    },
+  });
+  useRightPanelStore.getState().setThreadPanelOpen(threadRef, "inline", false);
+  await using screen = await render(<Panel fixture={fixture} />);
+  await act(() => useRightPanelStore.getState().setThreadPanelOpen(threadRef, "inline", true));
+
+  const usage = screen.getByRole("region", { name: "Thread usage" });
+  await expect.element(usage.getByLabelText("Input: 1,200")).toBeVisible();
+  await expect.element(usage.getByLabelText("Output: 0")).toBeVisible();
+  await expect.element(usage.getByLabelText("Total tokens: 1,200")).toBeVisible();
+  await expect.element(usage.getByLabelText("Turn time: 1m 31s")).toBeVisible();
+  await expect.element(usage.getByText("Turns with token counts: 2 / 5")).toBeVisible();
+  await expect.element(usage.getByText("Turns with timing: 4 / 5")).toBeVisible();
+  await expect.element(usage.getByLabelText("Cost: $0.03")).toBeVisible();
+  await expect
+    .element(screen.getByRole("region", { name: "Usage limits" }))
+    .not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("region", { name: "Context window" }))
+    .not.toBeInTheDocument();
+
+  await act(() => usage.getByLabelText("Total tokens: 1,200").element().focus());
+  await expect.element(page.getByText("60 cached input")).toBeVisible();
+  await expect.element(page.getByText("3 reasoning")).toBeVisible();
+  await expect.element(page.getByText("20 other tokens reported by the provider")).toBeVisible();
+});
+
+it("keeps known turn timing when token counts are missing", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/plain",
+    folder: "/work/plain",
+    threadUsage: {
+      turnCount: 1,
+      countedTurns: 0,
+      timedTurns: 1,
+      inputTokens: null,
+      outputTokens: null,
+      durationMs: 0,
+      cachedInputTokens: 0,
+      reasoningTokens: 0,
+      otherTokens: 0,
+      costAmount: null,
+      costCurrency: null,
+    },
+  });
+  await using screen = await render(<Panel fixture={fixture} />);
+
+  const usage = screen.getByRole("region", { name: "Thread usage" });
+  await expect.element(usage.getByLabelText("Input: Not recorded")).toBeVisible();
+  await expect.element(usage.getByLabelText("Output: Not recorded")).toBeVisible();
+  await expect.element(usage.getByLabelText("Turn time: 0ms")).toBeVisible();
+  await expect.element(usage.getByText("Turns with token counts: 0 / 1")).toBeVisible();
+  await expect.element(usage.getByText("Total tokens")).not.toBeInTheDocument();
+  await expect.element(usage.getByText("Cost")).not.toBeInTheDocument();
 });

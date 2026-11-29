@@ -16,6 +16,7 @@ import { GitManager } from "../git/GitManager.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { ThreadIssueService } from "../orchestration-v2/ThreadIssueService.ts";
 import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
@@ -75,6 +76,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ProjectCloneTracker)({}),
   Layer.mock(ProjectService)({}),
   Layer.mock(ProjectSetupScriptRunner)({}),
+  Layer.mock(ProjectStoreV2)({}),
   Layer.mock(ProviderAdapterRegistryV2)({}),
   Layer.mock(ProviderRegistry)({}),
   Layer.mock(PullRequestReviewGuideService)({}),
@@ -336,10 +338,32 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
         exposure.isListed("s-orchestrator", "ec_ws_read", undefined),
     ).toBe(true);
 
+    expect(exposure.isListed("s-orchestrator", "ec_lesson_add")).toBe(false);
+    yield* exposure.search("s-orchestrator", "ec_lesson_add");
+    expect(exposure.isListed("s-orchestrator", "ec_lesson_add")).toBe(true);
+
     yield* exposure.search("s-inspector", "pull_request_read ec_diff ec_verify");
     expect(exposure.isListed("s-inspector", "pull_request_read", "inspector")).toBe(false);
     expect(exposure.isListed("s-inspector", "ec_diff", "inspector")).toBe(false);
     expect(exposure.isListed("s-inspector", "ec_verify", "inspector")).toBe(false);
+  }).pipe(Effect.provide(layerAdvertisedToolsWithSearch)),
+);
+
+it.effect("finds ordinary diff verification by typecheck, lint, or test in fresh sessions", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const allTools = server.tools.map(({ tool }) => tool);
+    const exposure = McpToolExposure.make(
+      () => allTools.map(({ name, description }) => ({ name, description: description ?? "" })),
+      () => Effect.void,
+    );
+
+    for (const query of ["typecheck", "lint", "test"]) {
+      const found = yield* exposure.search(`fresh-coder-${query}`, query, ["coder"]);
+      const names = found.map(({ name }) => name);
+      expect.soft(names, query).toContain("ec_verify_diff");
+    }
+    expect(exposure.isListed("unsearched-coder", "ec_verify_diff", "coder")).toBe(true);
   }).pipe(Effect.provide(layerAdvertisedToolsWithSearch)),
 );
 
@@ -418,8 +442,15 @@ it.effect(
       yield* exposure.search("s-reviewer-core", "ec_thread_read");
       expect(exposure.isListed("s-reviewer-core", "ec_thread_read", "reviewer")).toBe(true);
 
-      // Every eagerly listed tool for every delegated role must also be allowed by
-      // isToolListedForDelegatedRole and initially listed in deferred exposure.
+      expect(exposure.isListed("s-reviewer-evidence", "ec_candidate_evidence", "reviewer")).toBe(
+        false,
+      );
+      yield* exposure.search("s-reviewer-evidence", "ec_candidate_evidence");
+      expect(exposure.isListed("s-reviewer-evidence", "ec_candidate_evidence", "reviewer")).toBe(
+        true,
+      );
+
+      // Deferring clients can find tools omitted from their initial wire budget.
       for (const role of ["inspector", "planner", "reviewer", "coder"] as const) {
         for (const tool of allTools) {
           if (tool.name === McpToolExposure.TOOL_SEARCH) continue;
@@ -431,7 +462,10 @@ it.effect(
             expect(
               exposure.isListed(`s-${role}-parity`, tool.name, role),
               `${role} deferred parity for eager ${tool.name}`,
-            ).toBe(true);
+            ).toBe(
+              !(role === "reviewer" && tool.name === "ec_candidate_evidence") &&
+                !(role === "coder" && tool.name === "ec_ws_recent"),
+            );
           }
         }
       }

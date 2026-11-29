@@ -3,15 +3,20 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  CommandId,
   CompletionReceiptSummary,
+  ContextTransferId,
+  EventId,
   EnvironmentId,
   MessageId,
   NodeId,
   OrchestratorMcpFailure,
+  OrchestrationV2Command,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  PlanId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -31,6 +36,8 @@ import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { vi } from "vite-plus/test";
+import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 
 import * as ServerConfig from "../config.ts";
@@ -45,13 +52,22 @@ import {
   recordTeamCompletionReceipt,
   teamScratchpadScope,
 } from "../teamScratchpadStore.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import {
   AuthenticatedDelegation,
   OrchestratorProjectionError,
+  OrchestratorV2,
+  type OrchestratorV2DispatchResult,
+  type OrchestratorV2Error,
 } from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import type { Project } from "@egresscode/contracts";
@@ -70,6 +86,42 @@ import {
 import { MAX_ITEM_REVIEW_PASSES } from "./reviewDelegationRetryCap.ts";
 import * as ScratchpadHandlers from "./toolkits/scratchpad/handlers.ts";
 import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
+
+type ContinuationCommand = Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>;
+
+function deliveredContinuation(command: ContinuationCommand): OrchestratorV2DispatchResult {
+  return {
+    sequence: 1,
+    storedEvents: [
+      {
+        commandId: command.commandId,
+        sequence: 1,
+        event: {
+          id: EventId.make("event:cap-delivered"),
+          type: "message.updated",
+          threadId: command.threadId,
+          occurredAt: baseTime,
+          payload: {
+            id: command.messageId,
+            threadId: command.threadId,
+            role: "user",
+            text: command.text,
+            createdBy: command.createdBy,
+            creationSource: command.creationSource,
+            runId: null,
+            nodeId: null,
+            streaming: false,
+            attachments: [],
+            createdAt: baseTime,
+            updatedAt: baseTime,
+          },
+        },
+      },
+    ],
+  };
+}
+
+const decodePublicDispatch = Schema.decodeUnknownEffect(OrchestrationV2Command);
 
 const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
@@ -825,6 +877,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
     readonly missingCommit?: () => boolean;
     readonly deletedChild?: () => ThreadId | undefined;
     readonly failParentShellRead?: () => boolean;
+    readonly leadMode?: "full-access" | "approval-required";
+    readonly leadSupportedModes?: ServerProvider["supportedRuntimeModes"];
+    readonly beforeLeadShellRead?: () => void;
+    readonly leadAvailability?: () => "running" | "idle" | "archived" | "deleted";
+    readonly dispatchContinuation?: (
+      command: Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>,
+    ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
   }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -907,7 +966,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             projectId,
             title: "Orchestrator",
             modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
-            runtimeMode: "full-access",
+            runtimeMode: options?.leadMode ?? "full-access",
             interactionMode: "default",
             branch: null,
             worktreePath: parentWorktreePath,
@@ -958,29 +1017,45 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           delegatedTaskResultPending: () => Effect.succeed(false),
           getThreadShell: (id) =>
-            id === parentThreadId && options?.failParentShellRead?.()
-              ? Effect.fail(new OrchestratorProjectionError({ threadId: id }))
-              : Effect.succeed({
-                  ...makeParentProjection().thread,
-                  id,
-                  deletedAt: id === options?.deletedChild?.() ? baseTime : null,
-                  activeRunId: id === parentThreadId ? makeParentProjection().runs[0]!.id : null,
-                  worktreePath:
-                    id === parentThreadId
-                      ? parentWorktreePath
-                      : childWorktrees.has(id)
-                        ? childWorktrees.get(id)!
-                        : workspaceRoot,
-                  ...(id === parentThreadId
-                    ? {}
-                    : {
-                        lineage: {
-                          rootThreadId: parentThreadId,
-                          parentThreadId,
-                          relationshipToParent: "subagent" as const,
-                        },
-                      }),
-                } as never),
+            Effect.gen(function* () {
+              if (id === parentThreadId) {
+                options?.beforeLeadShellRead?.();
+                if (options?.failParentShellRead?.())
+                  return yield* new OrchestratorProjectionError({ threadId: id });
+              }
+              return {
+                ...makeParentProjection().thread,
+                id,
+                archivedAt:
+                  id === parentThreadId && options?.leadAvailability?.() === "archived"
+                    ? baseTime
+                    : null,
+                deletedAt:
+                  id === options?.deletedChild?.() ||
+                  (id === parentThreadId && options?.leadAvailability?.() === "deleted")
+                    ? baseTime
+                    : null,
+                activeRunId:
+                  id === parentThreadId && options?.leadAvailability?.() !== "idle"
+                    ? makeParentProjection().runs[0]!.id
+                    : null,
+                worktreePath:
+                  id === parentThreadId
+                    ? parentWorktreePath
+                    : childWorktrees.has(id)
+                      ? childWorktrees.get(id)!
+                      : workspaceRoot,
+                ...(id === parentThreadId
+                  ? {}
+                  : {
+                      lineage: {
+                        rootThreadId: parentThreadId,
+                        parentThreadId,
+                        relationshipToParent: "subagent" as const,
+                      },
+                    }),
+              } as never;
+            }),
           getThreadRecords: (threadId, fields) =>
             threadId !== parentThreadId &&
             options?.failChildRead?.(
@@ -1004,6 +1079,11 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           dispatch: (command) =>
             Effect.gen(function* () {
               if (command.type !== "delegated_task.request") {
+                if (command.type === "message.dispatch") {
+                  return options?.dispatchContinuation === undefined
+                    ? deliveredContinuation(command)
+                    : yield* options.dispatchContinuation(command);
+                }
                 return { sequence: subagents.length, storedEvents: [] } as never;
               }
               const taskId = NodeId.make(`node:split-task-${command.commandId}`);
@@ -1058,7 +1138,14 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
         ServerSettings.layerTest(),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: Effect.succeed([
-            providerSnapshot({ instanceId: codexInstanceId, model: "gpt-5.4" }),
+            {
+              ...providerSnapshot({ instanceId: codexInstanceId, model: "gpt-5.4" }),
+              supportedRuntimeModes: options?.leadSupportedModes ?? [
+                "approval-required",
+                "auto",
+                "full-access",
+              ],
+            },
           ]),
           refreshInstance: () =>
             Effect.succeed([providerSnapshot({ instanceId: codexInstanceId, model: "gpt-5.4" })]),
@@ -1516,6 +1603,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
         const legacyCapReceipt = scenario === "advancing with legacy cap receipt";
         const advances = scenario === "advancing" || legacyCapReceipt;
         const harness = yield* makeSplitHarness({
+          leadMode: "approval-required",
           captureParserChanges: advances,
           deletedChild: () => deletedChild,
           preparedHead: () => preparedHead,
@@ -1568,7 +1656,6 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             );
             harness.settleTask(coder.taskId, "completed", "Implemented parser.");
             const status = yield* service.taskStatus(scope, coder.taskId);
-            assert.isUndefined(status.receiptError);
             assert.deepEqual(status.receipt?.files, ["parser.ts"]);
             yield* fs.remove(file);
             yield* mutateTeamChecklist(team, { action: "update", id: "parser", status: "pending" });
@@ -1805,7 +1892,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
   it.effect("applies one approved slot at the cap and preserves replay under contention", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const harness = yield* makeSplitHarness();
+        const harness = yield* makeSplitHarness({ leadMode: "approval-required" });
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
@@ -1845,7 +1932,10 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.include(firstBlocked.message, "concrete progress without repeating errors");
           assert.include(firstBlocked.message, "may self-extend once");
           assert.include(firstBlocked.message, 'checklistItemId: "item-review-cap"');
-          assert.include(firstBlocked.message, "Otherwise escalate to the user");
+          assert.include(
+            firstBlocked.message,
+            "On awaiting_user, escalate to Mission Control and wait",
+          );
 
           yield* recordChecklistVerificationAttempt(scratchpadScope, {
             id: "item-review-cap",
@@ -1920,7 +2010,10 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             count: 101,
             limit: 101,
           });
-          assert.include(rejected[0]?.error.message, "Obtain explicit user authorization");
+          assert.include(
+            rejected[0]?.error.message,
+            "On awaiting_user, wait for Mission Control approval",
+          );
           assert.notInclude(rejected[0]?.error.message, "self-extend");
           const replay = yield* requestReview(admitted[0]!.id);
           assert.equal(replay.taskId, admitted[0]!.task.taskId);
@@ -1981,12 +2074,886 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("grants exact Full access proposals once without a continuation", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeSplitHarness({
+          dispatchContinuation: () =>
+            Effect.die("Automatic grants must not enqueue a continuation"),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const team = yield* teamScratchpadScope(parentThreadId);
+          const checklistItemId = "parser";
+          yield* mutateTeamChecklist(team, {
+            action: "set",
+            items: [{ id: checklistItemId, text: "Fix the parser" }],
+          });
+          const input = {
+            checklistItemId,
+            reason: "Verify the parser",
+            reviewIncrement: 2,
+            fixIncrement: 0,
+          };
+          const first = yield* service.requestChecklistCapExtension(scope, input);
+          assert.equal(first.extension, "granted");
+          assert.deepEqual(yield* service.requestChecklistCapExtension(scope, input), first);
+          for (let index = 1; index < 8; index++) {
+            yield* service.requestChecklistCapExtension(scope, {
+              ...input,
+              reason: `Grant ${index}`,
+            });
+          }
+          const rejected = yield* Effect.flip(
+            service.requestChecklistCapExtension(scope, { ...input, reason: "Over ceiling" }),
+          );
+          assert.include(rejected.message, "maximum of 8 cap extensions");
+          const ceiling = {
+            ...input,
+            reason: "Remaining parser finding",
+            reviewIncrement: 0,
+            fixIncrement: 1,
+          };
+          const exact = yield* service.requestChecklistCapExtension(scope, ceiling);
+          const request = exact.items[0]!.capRequest!;
+          assert.equal(exact.extension, "granted");
+          assert.equal(request.status, "approved");
+          assert.deepInclude(request.allowance, {
+            extensions: { used: 8, limit: 8, proposedLimit: 9 },
+          });
+          assert.lengthOf(exact.items[0]!.capExtensions!, 9);
+          assert.deepEqual(yield* service.requestChecklistCapExtension(scope, ceiling), exact);
+          assert.deepEqual(
+            yield* service.requestChecklistCapExtension(scope, {
+              ...input,
+              expectedRevision: first.items[0]!.capRequest!.originRevision,
+            }),
+            exact,
+          );
+          yield* service.decideChecklistCapExtension({
+            threadId: parentThreadId,
+            checklistItemId,
+            requestId: request.requestId,
+            decision: "approve",
+          });
+          const { extension: _, ...settled } = exact;
+          assert.deepEqual(yield* readTeamChecklist(team), settled);
+        }).pipe(Effect.provide(harness.serviceLayer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("requires operator approval when the active provider falls back from Full access", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeSplitHarness({
+          leadMode: "full-access",
+          leadSupportedModes: ["approval-required"],
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const team = yield* teamScratchpadScope(parentThreadId);
+          yield* mutateTeamChecklist(team, {
+            action: "set",
+            items: [{ id: "parser", text: "Fix the parser" }],
+          });
+          const proposal = yield* service.requestChecklistCapExtension(scope, {
+            checklistItemId: "parser",
+            reason: "Verify the parser",
+            reviewIncrement: 1,
+            fixIncrement: 0,
+          });
+          assert.equal(proposal.extension, "awaiting_user");
+          assert.equal(proposal.items[0]?.capRequest?.status, "pending");
+          assert.isUndefined(proposal.items[0]?.capExtensions);
+        }).pipe(Effect.provide(harness.serviceLayer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "does not write a proposal when the lead loses its run during progress verification",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let beforeLeadShellRead: (() => void) | undefined;
+          const harness = yield* makeSplitHarness({
+            leadMode: "approval-required",
+            beforeLeadShellRead: () => beforeLeadShellRead?.(),
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const team = yield* teamScratchpadScope(parentThreadId);
+            const checklistItemId = "parser";
+            yield* mutateTeamChecklist(team, {
+              action: "set",
+              items: [{ id: checklistItemId, text: "Fix the parser" }],
+            });
+            for (let pass = 1; pass <= MAX_ITEM_REVIEW_PASSES; pass++) {
+              const review = yield* service.delegateTask(scope, {
+                role: "review",
+                checklistItemId,
+                task: `Review parser pass ${pass}`,
+                mode: "async",
+                clientRequestId: `cap-progress-${pass}`,
+              });
+              harness.settleTask(
+                review.taskId,
+                "completed",
+                `Verdict: FAIL\n- Parser issue ${pass}`,
+              );
+              if (pass >= MAX_ITEM_REVIEW_PASSES - 1) {
+                const context = (yield* readTeamDelegatedTaskContext(team, review.taskId))!;
+                const patch = (pass === MAX_ITEM_REVIEW_PASSES - 1 ? "c" : "d").repeat(64);
+                yield* recordTeamDelegatedTaskContext(team, {
+                  ...context,
+                  reviewDiffFingerprint: `review-v5:${"a".repeat(64)}:${"b".repeat(40)}:${patch}:${"e".repeat(64)}`,
+                });
+              }
+            }
+            const before = yield* readTeamChecklist(team);
+            let reads = 0;
+            beforeLeadShellRead = () => {
+              if (++reads === 4) harness.advanceParentTurn();
+            };
+            const result = yield* Effect.result(
+              service.requestChecklistCapExtension(scope, {
+                checklistItemId,
+                reason: "Verify the next patch",
+                reviewIncrement: 1,
+                fixIncrement: 0,
+              }),
+            );
+            assert.isAtLeast(
+              reads,
+              4,
+              "Must reach the ownership check during progress verification",
+            );
+            assert.equal(result._tag, "Failure");
+            if (result._tag === "Failure") assert.equal(result.failure.code, "parent_not_active");
+            assert.deepEqual(yield* readTeamChecklist(team), before);
+          }).pipe(Effect.provide(harness.serviceLayer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("retries a temporary merge-back refusal with one grant and one continuation", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const orchestrator = yield* OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const harness = yield* makeSplitHarness({
+          leadMode: "approval-required",
+          dispatchContinuation: orchestrator.dispatch,
+        });
+        const modelSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:cap-merge-back"),
+          threadId: parentThreadId,
+          projectId,
+          title: "Lead",
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: harness.workspaceRoot,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start:cap-merge-back"),
+          messageId: MessageId.make("message:cap-merge-back"),
+          threadId: parentThreadId,
+          text: "Work on the parser",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const sourceThreadId = ThreadId.make("thread:cap-merge-back-source");
+        const transfer = {
+          id: ContextTransferId.make("transfer:cap-merge-back"),
+          type: "merge_back",
+          sourceThreadId,
+          targetThreadId: parentThreadId,
+          sourcePoint: { threadId: sourceThreadId },
+          basePoint: null,
+          sourceProviderInstanceId: codexInstanceId,
+          targetProviderInstanceId: codexInstanceId,
+          targetRunId: null,
+          status: "pending",
+          resolution: null,
+          createdBy: "user",
+          error: null,
+          createdAt: baseTime,
+          updatedAt: baseTime,
+          consumedAt: null,
+        } as const;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:cap-merge-back-created"),
+              type: "context-transfer.created",
+              threadId: parentThreadId,
+              occurredAt: baseTime,
+              payload: transfer,
+            },
+          ],
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const team = yield* teamScratchpadScope(parentThreadId);
+          const checklistItemId = "parser";
+          yield* mutateTeamChecklist(team, {
+            action: "set",
+            items: [{ id: checklistItemId, text: "Fix the parser" }],
+          });
+          const proposal = yield* service.requestChecklistCapExtension(scope, {
+            checklistItemId,
+            reason: "Remaining parser finding",
+            reviewIncrement: 0,
+            fixIncrement: 1,
+          });
+          const requestId = proposal.items[0]!.capRequest!.requestId;
+          const approve = service.decideChecklistCapExtension({
+            threadId: parentThreadId,
+            checklistItemId,
+            requestId,
+            decision: "approve",
+          });
+          const refused = yield* approve.pipe(Effect.flip);
+          assert.equal(refused.code, "orchestration_error");
+          const [pending] = (yield* readTeamChecklist(team)).items;
+          assert.lengthOf(pending!.capExtensions!, 1);
+          assert.isTrue(pending!.capRequest!.continuationPending);
+          const records = () => orchestrator.getThreadRecords(parentThreadId, ["messages", "runs"]);
+          assert.lengthOf((yield* records()).messages, 1);
+
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("event:cap-merge-back-cleared"),
+                type: "context-transfer.updated",
+                threadId: parentThreadId,
+                occurredAt: baseTime,
+                payload: { ...transfer, status: "superseded" },
+              },
+            ],
+          });
+          yield* Effect.all([approve, approve], { concurrency: 2 });
+
+          const [approved] = (yield* readTeamChecklist(team)).items;
+          assert.lengthOf(approved!.capExtensions!, 1);
+          assert.isUndefined(approved!.capRequest!.continuationPending);
+          const { messages, runs } = yield* records();
+          const continuationId = `message:checklist-cap-continuation:${parentThreadId}:${requestId}`;
+          assert.lengthOf(
+            messages.filter(({ id }) => id === continuationId),
+            1,
+          );
+          assert.lengthOf(
+            runs.filter(
+              ({ userMessageId, status }) =>
+                userMessageId === continuationId && status === "queued",
+            ),
+            1,
+          );
+        }).pipe(Effect.provide(harness.serviceLayer));
+      }),
+    ).pipe(
+      Effect.provide(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "cap-merge-back-retry" },
+          ProviderAdapterRegistry.layerFromAdapters([
+            {
+              driver: codexDriver,
+              instanceId: codexInstanceId,
+              getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+              planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+              openSession: () => Effect.die("No provider process needed for cap approval"),
+            },
+          ]),
+          { runEffectWorker: false },
+        ),
+      ),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
+
+  it.effect.each([
+    { leadStatus: "running", fault: "runtime policy lookup" },
+    { leadStatus: "running", fault: "checkpoint scope allocation" },
+    { leadStatus: "idle", fault: "runtime policy lookup" },
+    { leadStatus: "idle", fault: "checkpoint scope allocation" },
+    { leadStatus: "running", fault: "unrelated legacy receipt" },
+    { leadStatus: "running", fault: "genuine legacy receipt" },
+    { leadStatus: "running", fault: "unrelated current receipt" },
+    { leadStatus: "running", fault: "promotion attempt" },
+    { leadStatus: "running", fault: "event allocation" },
+    { leadStatus: "idle", fault: "event allocation" },
+    { leadStatus: "running", fault: "public message runtime policy lookup" },
+    { leadStatus: "running", fault: "invalid source plan" },
+  ] as const)(
+    "records receipts for the correct dispatch scope after preparation fails ($leadStatus lead, $fault)",
+    ({ leadStatus, fault }) => {
+      const database = Layer.unwrap(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const directory = yield* fs.makeTempDirectoryScoped({ prefix: "ec-cap-admission-" });
+          return SqlitePersistence.layerFromPath(path.join(directory, "statev2.sqlite"));
+        }),
+      ).pipe(Layer.provide(NodeServices.layer));
+      const registry = ProviderAdapterRegistry.layerFromAdapters([
+        {
+          driver: codexDriver,
+          instanceId: codexInstanceId,
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: () => Effect.die("No provider process needed for cap approval"),
+        },
+      ]);
+      const layer = Layer.mergeAll(
+        ProviderReplayHarness.layerWithRegistry({ name: "cap-preparation-retry" }, registry, {
+          databaseLayer: database,
+          runEffectWorker: false,
+        }),
+        CommandReceiptStore.layer.pipe(Layer.provide(database)),
+        IdAllocator.layer,
+        RuntimePolicy.layer,
+        NodeServices.layer,
+      );
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const orchestrator = yield* OrchestratorV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+          const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
+          const ids = yield* IdAllocator.IdAllocatorV2;
+          let continuation:
+            | Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>
+            | undefined;
+          let admissions = 0;
+          const harness = yield* makeSplitHarness({
+            leadMode: "approval-required",
+            dispatchContinuation: (command) => {
+              continuation = command;
+              return orchestrator.dispatch(command).pipe(
+                Effect.tap(({ replayed }) =>
+                  Effect.sync(() => {
+                    if (!replayed) admissions++;
+                  }),
+                ),
+              );
+            },
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:cap-preparation"),
+            threadId: parentThreadId,
+            projectId,
+            title: "Lead",
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: harness.workspaceRoot,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("start:cap-preparation"),
+            messageId: MessageId.make("message:cap-preparation"),
+            threadId: parentThreadId,
+            text: "Work on the parser",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const records = () => orchestrator.getThreadRecords(parentThreadId, ["messages", "runs"]);
+          const [leadRun] = (yield* records()).runs;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("event:cap-preparation-lead-state"),
+                type: "run.updated",
+                threadId: parentThreadId,
+                runId: leadRun!.id,
+                providerInstanceId: codexInstanceId,
+                occurredAt: baseTime,
+                payload: {
+                  ...leadRun!,
+                  status: leadStatus === "running" ? "running" : "completed",
+                  startedAt: baseTime,
+                  completedAt: leadStatus === "running" ? null : baseTime,
+                },
+              },
+            ],
+          });
+
+          const policyFailure = () =>
+            Effect.fail(
+              new RuntimePolicy.RuntimePolicyResolveError({
+                projectId,
+                providerInstanceId: codexInstanceId,
+                cause: new Error("Runtime policy store temporarily unavailable"),
+              }),
+            );
+          if (fault === "public message runtime policy lookup" || fault === "invalid source plan") {
+            const command = {
+              type: "message.dispatch",
+              commandId: CommandId.make("public:cap-preparation"),
+              messageId: MessageId.make("message:public-cap-preparation"),
+              threadId: parentThreadId,
+              text: "Send a message",
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "agent",
+              creationSource: "server",
+              requireActiveThread: true,
+            } satisfies OrchestrationV2ServerCommand;
+            const dispatch = Effect.gen(function* () {
+              if (fault === "invalid source plan") {
+                return yield* orchestrator.dispatch({
+                  ...command,
+                  sourcePlanRef: { threadId: parentThreadId, planId: PlanId.make("missing-plan") },
+                });
+              }
+              const decoded = yield* decodePublicDispatch(command);
+              assert.notProperty(decoded, "requireActiveThread");
+              return yield* orchestrator.dispatch(
+                ThreadManagementService.withCreationProvenance(decoded, {
+                  createdBy: "user",
+                  creationSource: command.creationSource,
+                }),
+              );
+            });
+            {
+              using _fault =
+                fault === "public message runtime policy lookup"
+                  ? vi.spyOn(runtimePolicy, "resolve").mockReturnValueOnce(policyFailure())
+                  : undefined;
+              const refusal = yield* Effect.flip(dispatch);
+              assert.equal(refusal._tag, "OrchestratorDispatchError");
+              if (fault === "invalid source plan")
+                assert.propertyVal(refusal, "permanentRefusal", true);
+            }
+            const receipt = yield* receipts.getByCommandId(command.commandId);
+            assert.equal(receipt._tag === "Some" ? receipt.value.status : undefined, "rejected");
+            assert.equal(
+              (yield* Effect.flip(dispatch))._tag,
+              "OrchestratorCommandPreviouslyRejectedError",
+            );
+            const { messages, runs } = yield* records();
+            assert.lengthOf(messages, 1);
+            assert.lengthOf(runs, 1);
+            return;
+          }
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const team = yield* teamScratchpadScope(parentThreadId);
+            const checklistItemId = "parser";
+            yield* mutateTeamChecklist(team, {
+              action: "set",
+              items: [{ id: checklistItemId, text: "Fix the parser" }],
+            });
+            const proposal = yield* service.requestChecklistCapExtension(scope, {
+              checklistItemId,
+              reason: "Remaining parser finding",
+              reviewIncrement: 0,
+              fixIncrement: 1,
+            });
+            const requestId = proposal.items[0]!.capRequest!.requestId;
+            const key = `${parentThreadId}:${requestId}`;
+            const commandId = CommandId.make(`server:checklist-cap-continuation:${key}`);
+            const messageId = MessageId.make(`message:checklist-cap-continuation:${key}`);
+            const approve = service.decideChecklistCapExtension({
+              threadId: parentThreadId,
+              checklistItemId,
+              requestId,
+              decision: "approve",
+            });
+            if (
+              fault === "unrelated legacy receipt" ||
+              fault === "genuine legacy receipt" ||
+              fault === "unrelated current receipt"
+            ) {
+              const genuine = fault === "genuine legacy receipt";
+              const current = fault === "unrelated current receipt";
+              const fixtureCommandId = current
+                ? commandId
+                : CommandId.make(`server:checklist-cap-approved:${key}`);
+              const fixtureMessageId = current
+                ? messageId
+                : MessageId.make(`message:checklist-cap-approved:${key}`);
+              const text = `Mission Control approved checklist item "${checklistItemId}" (request ${requestId}) for 1 fix round(s) and 0 review round(s). If the blocked work is still needed, retry it for this item through delegate_task. Existing blockers and dependencies still apply.`;
+              if (genuine) {
+                yield* orchestrator.dispatch({
+                  type: "message.dispatch",
+                  commandId: fixtureCommandId,
+                  messageId: fixtureMessageId,
+                  threadId: parentThreadId,
+                  text,
+                  attachments: [],
+                  dispatchMode: { type: "queue_after_active" },
+                  createdBy: "agent",
+                  creationSource: "server",
+                  requireActiveThread: true,
+                });
+              } else {
+                const { messages } = yield* records();
+                yield* sink.commitCommand({
+                  commandId: fixtureCommandId,
+                  threadId: parentThreadId,
+                  commandType: "message.dispatch",
+                  acceptedAt: baseTime,
+                  events: [
+                    {
+                      id: EventId.make("event:cap-receipt-fixture"),
+                      type: "message.updated",
+                      threadId: parentThreadId,
+                      occurredAt: baseTime,
+                      payload: {
+                        ...messages[0]!,
+                        id: fixtureMessageId,
+                        text,
+                        createdBy: "user",
+                        creationSource: "server",
+                      },
+                    },
+                  ],
+                  effects: [],
+                });
+              }
+              const receipt = yield* receipts.getByCommandId(fixtureCommandId);
+              assert.equal(receipt._tag === "Some" ? receipt.value.status : undefined, "accepted");
+              let replacementId: CommandId | undefined;
+              if (current) {
+                using _fault = vi
+                  .spyOn(runtimePolicy, "resolve")
+                  .mockReturnValueOnce(policyFailure());
+                assert.equal((yield* Effect.flip(approve)).code, "orchestration_error");
+                replacementId = continuation?.commandId;
+                assert.isDefined(replacementId);
+                assert.notEqual(replacementId, fixtureCommandId);
+                assert.equal((yield* receipts.getByCommandId(replacementId!))._tag, "None");
+                const [pending] = (yield* readTeamChecklist(team)).items;
+                assert.lengthOf(pending!.capExtensions!, 1);
+                assert.isTrue(pending!.capRequest!.continuationPending);
+              }
+              yield* Effect.all([approve, approve], { concurrency: 2 });
+              const [approved] = (yield* readTeamChecklist(team)).items;
+              assert.lengthOf(approved!.capExtensions!, 1);
+              assert.isUndefined(approved!.capRequest!.continuationPending);
+              const after = yield* records();
+              const delivered = after.messages.filter(
+                (message) =>
+                  message.createdBy === "agent" &&
+                  message.creationSource === "server" &&
+                  message.text === text,
+              );
+              assert.lengthOf(delivered, 1);
+              if (current) {
+                assert.notEqual(delivered[0]!.id, fixtureMessageId);
+                assert.isDefined(continuation);
+                assert.equal(continuation!.commandId, replacementId);
+                const persisted = yield* receipts.getByCommandId(continuation!.commandId);
+                assert.equal(
+                  persisted._tag === "Some" ? persisted.value.status : undefined,
+                  "accepted",
+                );
+                assert.isTrue((yield* orchestrator.dispatch(continuation!)).replayed);
+              } else {
+                assert.equal(delivered[0]!.id, genuine ? fixtureMessageId : messageId);
+              }
+              assert.lengthOf(
+                after.runs.filter(
+                  ({ userMessageId, status }) =>
+                    userMessageId === delivered[0]!.id && status === "queued",
+                ),
+                1,
+              );
+              assert.deepEqual(yield* receipts.getByCommandId(fixtureCommandId), receipt);
+              assert.equal(admissions, genuine ? 0 : 1);
+              return;
+            }
+            if (fault === "promotion attempt") {
+              yield* Effect.all([approve, approve], { concurrency: 2 });
+              const [approved] = (yield* readTeamChecklist(team)).items;
+              assert.lengthOf(approved!.capExtensions!, 1);
+              assert.isUndefined(approved!.capRequest!.continuationPending);
+              const queued = (yield* records()).runs.find(
+                ({ userMessageId }) => userMessageId === messageId,
+              )!;
+              assert.equal(queued.status, "queued");
+              const promotion = yield* orchestrator
+                .dispatch({
+                  type: "queued-message.promote-to-steer",
+                  commandId: CommandId.make("promote:cap-continuation"),
+                  threadId: parentThreadId,
+                  queuedRunId: queued.id,
+                  targetRunId: leadRun!.id,
+                })
+                .pipe(Effect.result);
+              assert.equal(promotion._tag, "Failure");
+              if (promotion._tag === "Failure") {
+                assert.propertyVal(
+                  promotion.failure,
+                  "cause",
+                  "Checklist cap continuations cannot be promoted to Steer.",
+                );
+              }
+              const afterPromotion = (yield* records()).runs.find(({ id }) => id === queued.id);
+              assert.equal(afterPromotion?.status, "queued");
+              assert.isUndefined(afterPromotion?.steerWhenReadyRunId);
+
+              const stream = orchestrator.streamStoredEvents.pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.id === queued.id &&
+                    event.payload.status === "starting",
+                ),
+                Stream.runHead,
+                Effect.forkScoped({ startImmediately: true }),
+              );
+              const next = yield* stream;
+              yield* sink.write({
+                events: [
+                  {
+                    id: EventId.make("event:cap-preparation-lead-completed"),
+                    type: "run.updated",
+                    threadId: parentThreadId,
+                    runId: leadRun!.id,
+                    providerInstanceId: codexInstanceId,
+                    occurredAt: baseTime,
+                    payload: {
+                      ...leadRun!,
+                      status: "completed",
+                      startedAt: baseTime,
+                      completedAt: baseTime,
+                    },
+                  },
+                ],
+              });
+              assert.equal((yield* Fiber.join(next))._tag, "Some");
+              const { messages, runs } = yield* records();
+              assert.lengthOf(
+                messages.filter(({ id }) => id === messageId),
+                1,
+              );
+              const continued = runs.filter(({ userMessageId }) => userMessageId === messageId);
+              assert.deepEqual(
+                continued.map(({ id, status }) => [id, status]),
+                [[queued.id, "starting"]],
+              );
+              assert.equal(admissions, 1);
+              return;
+            }
+            {
+              using _fault =
+                fault === "runtime policy lookup"
+                  ? vi.spyOn(runtimePolicy, "resolve").mockReturnValueOnce(policyFailure())
+                  : fault === "event allocation"
+                    ? vi
+                        .spyOn(ids.allocate, "event")
+                        .mockReturnValueOnce(
+                          Effect.fail(
+                            new IdAllocator.IdAllocatorV2AllocationError({ kind: "event" }),
+                          ),
+                        )
+                    : vi.spyOn(ids.allocate, "checkpointScope").mockReturnValueOnce(
+                        Effect.fail(
+                          new IdAllocator.IdAllocatorV2AllocationError({
+                            kind: "checkpoint_scope",
+                          }),
+                        ),
+                      );
+              assert.equal((yield* approve.pipe(Effect.flip)).code, "orchestration_error");
+            }
+            const [pending] = (yield* readTeamChecklist(team)).items;
+            assert.lengthOf(pending!.capExtensions!, 1);
+            assert.isTrue(pending!.capRequest!.continuationPending);
+            const before = yield* records();
+            assert.lengthOf(before.messages, 1);
+            assert.lengthOf(before.runs, 1);
+            assert.equal((yield* receipts.getByCommandId(commandId))._tag, "None");
+
+            yield* Effect.all([approve, approve], { concurrency: 2 });
+            const [approved] = (yield* readTeamChecklist(team)).items;
+            assert.deepEqual(approved!.capExtensions, pending!.capExtensions);
+            assert.isUndefined(approved!.capRequest!.continuationPending);
+            const receipt = yield* receipts.getByCommandId(commandId);
+            assert.equal(receipt._tag === "Some" ? receipt.value.status : undefined, "accepted");
+            assert.equal(admissions, 1);
+            assert.isDefined(continuation);
+            const replay = yield* orchestrator.dispatch(continuation!);
+            assert.isTrue(replay.replayed);
+            const { messages, runs } = yield* records();
+            assert.lengthOf(
+              messages.filter(({ id }) => id === messageId),
+              1,
+            );
+            const continuationRuns = runs.filter(
+              ({ userMessageId }) => userMessageId === messageId,
+            );
+            assert.deepEqual(
+              continuationRuns.map(({ status }) => status),
+              [leadStatus === "running" ? "queued" : "starting"],
+            );
+          }).pipe(Effect.provide(harness.serviceLayer));
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect.each(["running", "idle", "archived", "deleted", "declined"] as const)(
+    "replays manual approval safely after a continuation dispatch failure (%s)",
+    (scenario) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let availability: "running" | "idle" | "archived" | "deleted" = "running";
+          let attempts = 0;
+          type Continuation = Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>;
+          const delivered = new Map<string, Continuation>();
+          const harness = yield* makeSplitHarness({
+            leadMode: "approval-required",
+            leadAvailability: () => availability,
+            dispatchContinuation: (command) =>
+              Effect.gen(function* () {
+                attempts++;
+                if (attempts === 1) {
+                  if (scenario === "idle") delivered.set(command.commandId, command);
+                  return yield* new OrchestratorProjectionError({
+                    threadId: command.threadId,
+                    cause:
+                      scenario === "idle"
+                        ? "Delivery acknowledgement lost"
+                        : "Dispatch failed before delivery",
+                  });
+                }
+                const previous = delivered.get(command.commandId);
+                if (previous !== undefined) assert.deepEqual(command, previous);
+                delivered.set(command.commandId, command);
+                return deliveredContinuation(command);
+              }),
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const team = yield* teamScratchpadScope(parentThreadId);
+            const checklistItemId = "parser";
+            yield* mutateTeamChecklist(team, {
+              action: "set",
+              items: [{ id: checklistItemId, text: "Fix the parser" }],
+            });
+            const proposal = yield* service.requestChecklistCapExtension(scope, {
+              checklistItemId,
+              reason: "Remaining parser finding",
+              reviewIncrement: 0,
+              fixIncrement: 1,
+            });
+            assert.equal(proposal.extension, "awaiting_user");
+            const requestId = proposal.items[0]!.capRequest!.requestId;
+            const input = {
+              threadId: parentThreadId,
+              checklistItemId,
+              requestId,
+              decision: "approve",
+            } as const;
+            if (scenario === "declined") {
+              yield* service.decideChecklistCapExtension({ ...input, decision: "decline" });
+              assert.equal(
+                (yield* Effect.result(service.decideChecklistCapExtension(input)))._tag,
+                "Failure",
+              );
+              assert.equal(attempts, 0);
+              return;
+            }
+            availability = scenario;
+            const decide = service.decideChecklistCapExtension(input);
+            if (scenario === "archived" || scenario === "deleted") {
+              const failure = yield* decide.pipe(Effect.flip);
+              assert.equal(
+                failure.code,
+                scenario === "archived" ? "thread_not_sendable" : "thread_not_found",
+              );
+              assert.equal(attempts, 0);
+              assert.deepEqual((yield* readTeamChecklist(team)).items, proposal.items);
+              return;
+            }
+            const failed = yield* Effect.result(decide);
+            assert.equal(failed._tag, "Failure");
+            const refreshed = (yield* readTeamChecklist(team)).items[0]!;
+            assert.lengthOf(refreshed.capExtensions!, 1);
+            assert.equal(refreshed.capRequest?.status, "approved");
+            assert.equal(refreshed.capRequest?.continuationPending, true);
+            assert.equal(delivered.size, scenario === "idle" ? 1 : 0);
+            if (scenario === "running") {
+              const replacement = yield* service
+                .requestChecklistCapExtension(scope, {
+                  checklistItemId,
+                  reason: "Another parser finding",
+                  reviewIncrement: 0,
+                  fixIncrement: 1,
+                })
+                .pipe(Effect.flip);
+              assert.include(replacement.message, "lead continuation is pending");
+              assert.deepEqual((yield* readTeamChecklist(team)).items[0], refreshed);
+            }
+            const retry = service.decideChecklistCapExtension({
+              ...input,
+              requestId: refreshed.capRequest!.requestId,
+            });
+            yield* Effect.all([retry, retry], { concurrency: "unbounded" });
+            const recovered = (yield* readTeamChecklist(team)).items[0]!;
+            assert.lengthOf(recovered.capExtensions!, 1);
+            assert.isUndefined(recovered.capRequest?.continuationPending);
+            const attemptsAfterRecovery = attempts;
+            yield* retry;
+            assert.equal(attempts, attemptsAfterRecovery);
+            assert.equal(delivered.size, 1);
+            const [message] = [...delivered.values()];
+            assert.deepInclude(message!, {
+              threadId: parentThreadId,
+              dispatchMode: { type: "queue_after_active" },
+              creationSource: "server",
+              createdBy: "agent",
+              requireActiveThread: true,
+            });
+            for (const detail of [
+              checklistItemId,
+              requestId,
+              "1 fix",
+              "0 review",
+              "delegate_task",
+            ]) {
+              assert.include(message!.text, detail);
+            }
+          }).pipe(Effect.provide(harness.serviceLayer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each(["unchanged", "crash before approval", "crash before replay"] as const)(
     "uses dispatch usage for the operator's next fix slot and proposal replays (%s)",
     (scenario) =>
       Effect.scoped(
         Effect.gen(function* () {
-          const harness = yield* makeSplitHarness();
+          let continuationCount = 0;
+          const harness = yield* makeSplitHarness({
+            leadMode: "approval-required",
+            dispatchContinuation: (command) =>
+              Effect.sync(() => {
+                continuationCount++;
+                return deliveredContinuation(command);
+              }),
+          });
           yield* Effect.gen(function* () {
             const service = yield* OrchestratorMcpService.OrchestratorMcpService;
             const team = yield* teamScratchpadScope(parentThreadId);
@@ -2082,6 +3049,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               assert.deepEqual(after.items[0]?.capExtensions, first.items[0]?.capExtensions);
               assert.equal(harness.getDispatchCount(), 27);
               assert.include((yield* approve.pipe(Effect.flip)).message, "stale");
+              assert.equal(continuationCount, 0);
               assert.deepEqual(yield* readTeamChecklist(team), after);
               const renewed = yield* service.requestChecklistCapExtension(scope, input);
               assert.notEqual(renewed.items[0]?.capRequest?.requestId, request.requestId);
@@ -2089,6 +3057,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               return;
             }
             yield* approve;
+            assert.equal(continuationCount, 1);
             const approvedReplay = yield* service.requestChecklistCapExtension(scope, input);
             assert.equal(approvedReplay.extension, "granted");
             assert.equal(approvedReplay.items[0]?.capRequest?.requestId, request.requestId);

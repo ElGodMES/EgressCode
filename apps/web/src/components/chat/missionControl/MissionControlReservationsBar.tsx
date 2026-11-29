@@ -12,15 +12,21 @@ import type {
 } from "@egresscode/contracts";
 import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react";
-import { AlertTriangleIcon, FileCodeIcon, LockIcon, UnlockIcon } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  ChevronDownIcon,
+  FileCodeIcon,
+  LockIcon,
+  UnlockIcon,
+} from "lucide-react";
 import { useState } from "react";
 
+import { cn } from "~/lib/utils";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { Alert, AlertDescription, AlertTitle } from "../../ui/alert";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
-import { MiddleTruncate } from "../../ui/middle-truncate";
 import { toastManager } from "../../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
 
@@ -37,6 +43,65 @@ export interface MissionControlReservationsBarProps {
 }
 
 const RELEASE_DISABLED_ATOM = Atom.make(false);
+const INLINE_FILE_LIMIT = 3;
+
+function ReservationFileList({
+  files,
+  onOpenFile,
+}: {
+  readonly files: ReadonlyArray<string>;
+  readonly onOpenFile: MissionControlReservationsBarProps["onOpenFile"];
+}) {
+  const gt = useGT();
+  const [expanded, setExpanded] = useState(false);
+  const canCollapse = files.length > INLINE_FILE_LIMIT;
+
+  if (files.length === 0) return null;
+
+  return (
+    <div className="min-w-0 space-y-1">
+      {canCollapse ? (
+        <Button
+          variant="ghost-muted"
+          size="micro"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          <FileCodeIcon aria-hidden="true" />
+          <span>{gt("Files ({count})", { count: String(files.length) })}</span>
+          <ChevronDownIcon
+            aria-hidden="true"
+            className={cn(
+              "transition-transform motion-reduce:transition-none",
+              !expanded && "-rotate-90",
+            )}
+          />
+        </Button>
+      ) : null}
+
+      {!canCollapse || expanded ? (
+        <ul className="flex max-h-48 min-w-0 flex-wrap items-start gap-1 overflow-y-auto [scrollbar-width:thin]">
+          {files.map((filePath) => (
+            <li key={filePath} className="min-w-0 max-w-full">
+              <button
+                type="button"
+                disabled={!onOpenFile}
+                onClick={() => onOpenFile?.(filePath)}
+                className="inline-flex max-w-full cursor-pointer items-start gap-1 rounded border border-border/60 bg-background/70 px-1.5 py-0.5 text-start font-mono text-2xs text-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:hover:bg-background/70"
+              >
+                <FileCodeIcon
+                  className="size-3 shrink-0 text-muted-foreground"
+                  aria-hidden="true"
+                />
+                <span className="min-w-0 wrap-anywhere">{filePath}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
 
 export function MissionControlReservationsBar({
   environmentId,
@@ -135,20 +200,7 @@ export function MissionControlReservationsBar({
             })}
           </AlertTitle>
           <AlertDescription>
-            <div className="flex min-w-0 flex-wrap gap-1">
-              {uniqueConflictPaths.map((filePath) => (
-                <button
-                  key={filePath}
-                  type="button"
-                  disabled={!onOpenFile}
-                  onClick={() => onOpenFile?.(filePath)}
-                  className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded bg-background/60 px-1 py-0.5 font-mono text-2xs text-foreground hover:bg-background disabled:cursor-default"
-                >
-                  <FileCodeIcon className="size-3 shrink-0" aria-hidden="true" />
-                  <MiddleTruncate value={filePath} showTitle={false} className="min-w-0" />
-                </button>
-              ))}
-            </div>
+            <ReservationFileList files={uniqueConflictPaths} onOpenFile={onOpenFile} />
           </AlertDescription>
         </Alert>
       ) : null}
@@ -173,7 +225,7 @@ export function MissionControlReservationsBar({
               className="min-w-0 max-w-full space-y-1 rounded-md border border-border/60 bg-muted/20 p-1.5"
             >
               <div className="flex min-w-0 flex-wrap items-center justify-between gap-1">
-                <div className="flex min-w-0 flex-wrap items-center gap-1">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
                   <Tooltip>
                     <TooltipTrigger
                       render={
@@ -194,7 +246,7 @@ export function MissionControlReservationsBar({
                       {gt("Overlap")}
                     </Badge>
                   ) : null}
-                  <span className="min-w-0 max-w-full truncate text-2xs font-medium text-foreground">
+                  <span className="min-w-0 max-w-full text-2xs font-medium text-foreground wrap-anywhere">
                     {ownerDisplay}
                   </span>
                 </div>
@@ -222,31 +274,7 @@ export function MissionControlReservationsBar({
                 </Tooltip>
               </div>
 
-              {reservation.files.length > 0 ? (
-                <div className="flex min-w-0 max-w-full flex-wrap gap-1">
-                  {reservation.files.map((filePath) => (
-                    <Tooltip key={filePath}>
-                      <TooltipTrigger
-                        render={
-                          <button
-                            type="button"
-                            disabled={!onOpenFile}
-                            onClick={() => onOpenFile?.(filePath)}
-                            className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded border border-border/60 bg-background/70 px-1.5 py-0.5 font-mono text-2xs text-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:hover:bg-background/70"
-                          />
-                        }
-                      >
-                        <FileCodeIcon
-                          className="size-3 shrink-0 text-muted-foreground"
-                          aria-hidden="true"
-                        />
-                        <MiddleTruncate value={filePath} showTitle={false} className="min-w-0" />
-                      </TooltipTrigger>
-                      <TooltipPopup side="top">{filePath}</TooltipPopup>
-                    </Tooltip>
-                  ))}
-                </div>
-              ) : null}
+              <ReservationFileList files={reservation.files} onOpenFile={onOpenFile} />
             </li>
           );
         })}

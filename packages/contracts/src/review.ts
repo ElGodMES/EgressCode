@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { GitCommandError } from "./git.ts";
 import { VcsError } from "./vcs.ts";
 
@@ -149,6 +149,84 @@ export const ReviewVerifyCheckResult = Schema.Struct({
 });
 export type ReviewVerifyCheckResult = typeof ReviewVerifyCheckResult.Type;
 
+export const FullGitCommitOid = Schema.String.check(
+  Schema.isPattern(/^[0-9a-f]{40}([0-9a-f]{24})?$/u),
+).annotate({ identifier: "GitOid" });
+export type FullGitCommitOid = typeof FullGitCommitOid.Type;
+
+export const Sha256Digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)).annotate({
+  identifier: "Sha256",
+});
+export type Sha256Digest = typeof Sha256Digest.Type;
+
+const CandidateSelectorParams = Schema.Struct({
+  commit: Schema.optionalKey(Schema.String),
+  profileDigest: Schema.optionalKey(Schema.String),
+  receiptId: Schema.optionalKey(Schema.String),
+});
+
+export const CandidateSelector = Schema.StructWithRest(CandidateSelectorParams, [
+  Schema.Record(Schema.String, Schema.Unknown),
+])
+  .check(
+    Schema.makeFilter((input) => {
+      const unknown = Object.keys(input).find(
+        (key) => !Object.hasOwn(CandidateSelectorParams.fields, key),
+      );
+      if (unknown !== undefined)
+        return { path: [unknown], issue: "Unknown candidate selector field." };
+    }),
+  )
+  .pipe(
+    Schema.decodeTo(
+      Schema.Union([
+        Schema.Struct({
+          commit: FullGitCommitOid,
+          profileDigest: Sha256Digest,
+          receiptId: Schema.optionalKey(Schema.Never),
+        }),
+        Schema.Struct({
+          receiptId: Sha256Digest,
+          commit: Schema.optionalKey(Schema.Never),
+          profileDigest: Schema.optionalKey(Schema.Never),
+        }),
+      ]),
+    ),
+  );
+export type CandidateSelector = typeof CandidateSelector.Type;
+
+export const CandidateReceipt = Schema.Struct({
+  id: Sha256Digest,
+  inputId: Sha256Digest,
+  checklistItemId: TrimmedNonEmptyString,
+  baseCommit: FullGitCommitOid,
+  commit: FullGitCommitOid,
+  tree: FullGitCommitOid,
+  profileDigest: Sha256Digest,
+  checks: Schema.Record(Schema.String, Schema.Record(Schema.String, Sha256Digest)),
+});
+export type CandidateReceipt = typeof CandidateReceipt.Type;
+
+export const CandidateEvidenceInput = Schema.Struct({
+  checklistItemId: TrimmedNonEmptyString,
+  receiptId: Sha256Digest,
+  artifactDigest: Sha256Digest,
+  offset: Schema.optionalKey(NonNegativeInt),
+});
+export type CandidateEvidenceInput = typeof CandidateEvidenceInput.Type;
+
+export const CANDIDATE_EVIDENCE_PAGE_BYTES = 4_096;
+
+export const CandidateEvidencePage = Schema.Struct({
+  bytesBase64: Schema.String.check(
+    Schema.isBase64(),
+    Schema.isMaxLength(Math.ceil(CANDIDATE_EVIDENCE_PAGE_BYTES / 3) * 4),
+  ),
+  nextOffset: Schema.NullOr(NonNegativeInt),
+  sha256: Sha256Digest,
+});
+export type CandidateEvidencePage = typeof CandidateEvidencePage.Type;
+
 export const ReviewVerifyDiffInput = Schema.Struct({
   runId: TrimmedNonEmptyString,
   cwd: TrimmedNonEmptyString,
@@ -158,6 +236,7 @@ export const ReviewVerifyDiffInput = Schema.Struct({
   verifyCmd: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(2_000))),
   threadId: Schema.optionalKey(ThreadId),
   checklistItemId: Schema.optionalKey(TrimmedNonEmptyString),
+  candidate: Schema.optionalKey(CandidateSelector),
 });
 export type ReviewVerifyDiffInput = typeof ReviewVerifyDiffInput.Type;
 
@@ -170,6 +249,7 @@ export const ReviewVerifyDiffResult = Schema.Struct({
   checks: Schema.Array(ReviewVerifyCheckResult),
   diagnostics: Schema.Array(ReviewDiagnosticItem),
   truncated: Schema.Boolean,
+  candidateReceipt: Schema.optionalKey(CandidateReceipt),
 });
 export type ReviewVerifyDiffResult = typeof ReviewVerifyDiffResult.Type;
 

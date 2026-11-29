@@ -492,6 +492,7 @@ const EC_MCP_TOOLS: Readonly<Record<string, EcMcpToolDefinition>> = {
   ec_lesson_add: tool(["Record", "Recording", "Recorded", "a workspace lesson"], "edit"),
   ec_build_hint: tool(["Check", "Checking", "Checked", "workspace build hints"], "other"),
   ec_verify_diff: tool(["Verify", "Verifying", "Verified", "the diff"], "other"),
+  ec_candidate_evidence: tool(["Read", "Reading", "Read", "candidate evidence"], "other"),
   ec_verify: tool(["Verify", "Verifying", "Verified", "the workspace"], "other"),
   component_workbench: tool(["Open", "Opening", "Opened", "the component workbench"], "other"),
   tool_search: tool(["Search", "Searching", "Searched", "MCP tools"], "search"),

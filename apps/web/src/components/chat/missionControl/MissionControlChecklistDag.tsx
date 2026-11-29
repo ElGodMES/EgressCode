@@ -114,7 +114,9 @@ function ChecklistCapDecision({
         ? gt("Declined")
         : request.status === "stale"
           ? gt("Expired")
-          : gt("Approved");
+          : request.continuationPending
+            ? gt("Approved, waiting to resume")
+            : gt("Approved");
   return (
     <div className="space-y-1 rounded-md border p-2 text-xs">
       <p className="font-medium">
@@ -149,8 +151,17 @@ function ChecklistCapDecision({
         </p>
       )}
       <p>{request.grant.reason}</p>
-      {request.status === "pending" && decisionFailed && (
-        <p role="alert">{gt("Failed to submit approval decision.")}</p>
+      {decisionFailed && (request.status === "pending" || request.continuationPending) && (
+        <p role="alert">
+          {request.continuationPending
+            ? gt("Could not queue the lead continuation.")
+            : gt("Failed to submit approval decision.")}
+        </p>
+      )}
+      {request.continuationPending && canDecide && (
+        <Button size="xs" disabled={busy} onClick={() => void submit("approve")}>
+          {gt("Retry continuation")}
+        </Button>
       )}
       {request.status === "pending" && canDecide ? (
         <div className="flex gap-2">

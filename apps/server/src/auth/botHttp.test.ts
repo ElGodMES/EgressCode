@@ -1088,16 +1088,25 @@ it.effect("creates bot thread with formatted prefix, audit, and ensures idempote
             commandId: "bot-cmd-12345",
           };
 
-          const createRes = await env.handler(
-            new Request("http://127.0.0.1/bot/v1/threads", {
-              method: "POST",
-              headers: {
-                authorization: `Bearer ${token}`,
-                "content-type": "application/json",
-              },
-              body: encodeJson(createPayload),
-            }),
-          );
+          const create = (payload: typeof createPayload) =>
+            env.handler(
+              new Request("http://127.0.0.1/bot/v1/threads", {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${token}`,
+                  "content-type": "application/json",
+                },
+                body: encodeJson(payload),
+              }),
+            );
+          const denied = await create({
+            ...createPayload,
+            commandId: "server:checklist-cap-approved:fixture",
+          });
+          expect(denied.status).toBe(400);
+          expect(launchState.launches).toHaveLength(0);
+
+          const createRes = await create(createPayload);
           expect(createRes.status).toBe(200);
           const body = (await createRes.json()) as { threadId: string };
           expect(body.threadId).toBe("bot-cmd-12345");

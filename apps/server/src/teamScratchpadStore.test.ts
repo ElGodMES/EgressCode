@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   AdaptiveExecutionDecision,
+  type ChecklistCapRequest,
   CompletionReceiptSummary,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
@@ -44,6 +45,7 @@ import * as ProjectService from "./project/ProjectService.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import {
   requestChecklistCapExtension,
+  confirmChecklistCapContinuation,
   decideChecklistCapExtension,
   claimChecklistItemForDelegation,
   findOverlappingTeamReservations,
@@ -1615,10 +1617,13 @@ it.effect("raises a full item ceiling only by an approved one-fix proposal", () 
         requestId: request.requestId,
         decision: "approve" as const,
       };
-      yield* Effect.all(
+      const [continuation, replay] = yield* Effect.all(
         [decideChecklistCapExtension(approve, usage), decideChecklistCapExtension(approve, usage)],
         { concurrency: 2 },
       );
+      expect(continuation).toMatchObject({ ...request, status: "approved" });
+      expect(replay).toEqual(continuation);
+      yield* confirmChecklistCapContinuation(scope, request);
       const approved = yield* readTeamChecklist(scope);
       expect(approved.items[0]?.capExtensions).toEqual([
         ...persisted.items[0]!.capExtensions!,
@@ -1647,8 +1652,8 @@ it.effect("raises a full item ceiling only by an approved one-fix proposal", () 
         requestId: nextRequest.requestId,
         decision: "decline" as const,
       };
-      yield* decideChecklistCapExtension(decline);
-      yield* decideChecklistCapExtension(decline);
+      expect(yield* decideChecklistCapExtension(decline)).toBeUndefined();
+      expect(yield* decideChecklistCapExtension(decline)).toBeUndefined();
       const declined = yield* readTeamChecklist(scope);
       expect(declined.items[0]?.capExtensionLimit).toBe(9);
       expect(declined.items[0]?.capExtensions).toEqual(approved.items[0]?.capExtensions);
@@ -1688,9 +1693,65 @@ it.effect("raises a full item ceiling only by an approved one-fix proposal", () 
       expect(extendedAgain.items[0]?.capExtensionLimit).toBe(10);
       expect(extendedAgain.items[0]?.capExtensions).toHaveLength(10);
       expect(extendedAgain.items[1]).toEqual(afterEdit.items[1]);
+
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const metaPath = path.join(scope.dir, "checklist-meta.json");
+      const oldSidecar = JSON.parse(yield* fs.readFileString(metaPath)) as {
+        items: Record<string, { capDecisionReceipts: Record<string, unknown> }>;
+      };
+      oldSidecar.items.target!.capDecisionReceipts[approve.requestId] = "approved";
+      yield* fs.writeFileString(metaPath, JSON.stringify(oldSidecar));
+      expect(yield* decideChecklistCapExtension(approve)).toBeUndefined();
+      expect((yield* readTeamChecklist(scope)).items[0]?.capExtensions).toHaveLength(10);
     }).pipe(
       Effect.provide(
         ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-team-store-test-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  ),
+);
+
+it.effect("confirming a continuation does not expire another item's pending approval", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [
+          { id: "first", text: "Fix the parser" },
+          { id: "second", text: "Fix the tokenizer" },
+        ],
+      });
+      const propose = (checklistItemId: string) =>
+        requestChecklistCapExtension(
+          scope,
+          { checklistItemId, reason: "Remaining finding", reviewIncrement: 0, fixIncrement: 1 },
+          false,
+        );
+      const approve = (request: ChecklistCapRequest) =>
+        decideChecklistCapExtension({
+          threadId: request.threadId,
+          checklistItemId: request.checklistItemId,
+          requestId: request.requestId,
+          decision: "approve",
+        });
+      const first = (yield* propose("first")).items[0]!.capRequest!;
+      yield* approve(first);
+      const second = (yield* propose("second")).items[1]!.capRequest!;
+      yield* confirmChecklistCapContinuation(scope, first);
+      const refreshed = yield* readTeamChecklist(scope);
+      expect(refreshed.items[0]?.capRequest?.continuationPending).toBeUndefined();
+      expect(refreshed.items[1]?.capRequest).toEqual(second);
+      expect(yield* approve(second)).toMatchObject({
+        requestId: second.requestId,
+        status: "approved",
+      });
+    }).pipe(
+      Effect.provide(
+        ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-cap-delivery-" }).pipe(
           Layer.provideMerge(NodeServices.layer),
         ),
       ),
@@ -1755,6 +1816,7 @@ it.effect("binds decisions to the proposed item, amounts and state across replay
       const settled = (yield* readTeamChecklist(scope)).items[0]!;
       const accepted = settled.capRequest!.status === "approved";
       expect(settled.capExtensions ?? []).toEqual(accepted ? [request.grant] : []);
+      if (accepted) yield* confirmChecklistCapContinuation(scope, request);
       const second = yield* requestChecklistCapExtension(
         scope,
         { ...input, reason: "Verify a new patch" },

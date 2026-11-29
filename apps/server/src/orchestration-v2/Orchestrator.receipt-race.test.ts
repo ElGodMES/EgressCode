@@ -2,6 +2,7 @@ import { vi } from "vite-plus/test";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  MessageId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -164,5 +165,60 @@ it.effect("a command id reused concurrently for two threads succeeds for only on
         winnerExit.value.storedEvents.map((stored) => stored.sequence),
       );
     }
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("refuses a cap continuation when archive wins before serialized admission", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:cap-approval-archive");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create:cap-approval-archive"),
+      threadId,
+      projectId: ProjectId.make("project:receipt-race"),
+      title: "Lead",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    assert.isNull((yield* projections.getThreadShell(threadId))!.archivedAt);
+    const dispatch = orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("server:checklist-cap-approved:archive-race"),
+      messageId: MessageId.make("message:checklist-cap-approved:archive-race"),
+      threadId,
+      text: "Mission Control approved the cap.",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "agent",
+      creationSource: "server",
+      requireActiveThread: true,
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.archive",
+      commandId: CommandId.make("archive:cap-approval-archive"),
+      threadId,
+    });
+    const error = yield* Effect.flip(dispatch);
+    assert.instanceOf(error, Orchestrator.OrchestratorDispatchError);
+    assert.propertyVal(error, "cause", `Thread ${threadId} is not active.`);
+    const records = () => projections.getThreadRecords(threadId, ["messages", "runs"]);
+    assert.lengthOf((yield* records()).messages, 0);
+
+    yield* orchestrator.dispatch({
+      type: "thread.unarchive",
+      commandId: CommandId.make("unarchive:cap-approval-archive"),
+      threadId,
+    });
+    yield* dispatch;
+    yield* dispatch;
+    assert.lengthOf((yield* records()).messages, 1);
+    assert.lengthOf((yield* records()).runs, 1);
   }).pipe(Effect.provide(layerTest)),
 );

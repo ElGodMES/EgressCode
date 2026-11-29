@@ -596,6 +596,13 @@ export interface TeamChecklistResult {
   readonly totalCount: number;
 }
 
+const ChecklistCandidateSource = Schema.Struct({
+  itemRoot: Schema.String,
+  root: Schema.String,
+  directoryId: Schema.String,
+});
+const decodeChecklistCandidateSource = Schema.decodeUnknownOption(ChecklistCandidateSource);
+
 interface ChecklistReassignmentRecord {
   readonly previousOwner?: string | undefined;
   readonly newOwner?: string | undefined;
@@ -612,10 +619,21 @@ const CapDecisionReceipts = Schema.Record(
     Schema.Struct({
       ...ChecklistCapRequest.fields,
       status: Schema.Literals(["approved", "declined", "self_granted"]),
+      continueLead: Schema.optionalKey(Schema.Literals([true, "delivered"])),
+      continuationDeliveryId: Schema.optionalKey(Schema.String),
     }),
   ]),
 );
 const decodeCapDecisionReceipts = Schema.decodeUnknownOption(CapDecisionReceipts);
+type CapDecisionReceipt = (typeof CapDecisionReceipts.Type)[string];
+
+function pendingCapContinuation(receipt: CapDecisionReceipt | undefined) {
+  return typeof receipt === "object" &&
+    receipt.status === "approved" &&
+    receipt.continueLead === true
+    ? receipt
+    : undefined;
+}
 
 interface ChecklistItemSidecarMeta {
   readonly capDecisionReceipts?: typeof CapDecisionReceipts.Type;
@@ -626,6 +644,7 @@ interface ChecklistItemSidecarMeta {
   readonly failureReason?: string | undefined;
   readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
   readonly reassignmentHistory?: ReadonlyArray<ChecklistReassignmentRecord> | undefined;
+  readonly candidateSource?: typeof ChecklistCandidateSource.Type;
   readonly capRequest?: ChecklistCapRequest;
   readonly capExtensions?: ReadonlyArray<OrchestrationV2ChecklistCapExtension>;
   readonly verificationRetryCount?: number | undefined;
@@ -777,6 +796,10 @@ function decodeChecklistMetaJson(
     }
     if (strict && Array.isArray(value)) throw new Error("Invalid checklist metadata item.");
     const record = value as Record<string, unknown>;
+    const candidateSource = decodeChecklistCandidateSource(record.candidateSource);
+    if (strict && record.candidateSource !== undefined && Option.isNone(candidateSource)) {
+      throw new Error(`Invalid candidate source metadata for checklist item ${id}.`);
+    }
     const status =
       record.status === "blocked" || record.status === "failed" ? record.status : undefined;
     const parentId =
@@ -893,6 +916,7 @@ function decodeChecklistMetaJson(
       throw new Error(`Invalid delegation metadata for checklist item ${id}.`);
     }
     const entry: ChecklistItemSidecarMeta = {
+      ...(Option.isSome(candidateSource) ? { candidateSource: candidateSource.value } : {}),
       ...(status !== undefined ? { status } : {}),
       ...(Option.isSome(receipts) ? { capDecisionReceipts: receipts.value } : {}),
       ...(Option.isSome(request) ? { capRequest: request.value } : {}),
@@ -924,6 +948,7 @@ function encodeChecklistMetaJson(meta: ReadonlyMap<string, ChecklistItemSidecarM
   let count = 0;
   for (const [id, entry] of meta) {
     const cleaned: ChecklistItemSidecarMeta = {
+      ...(entry.candidateSource !== undefined ? { candidateSource: entry.candidateSource } : {}),
       ...(entry.status !== undefined ? { status: entry.status } : {}),
       ...(entry.capDecisionReceipts !== undefined
         ? { capDecisionReceipts: entry.capDecisionReceipts }
@@ -984,6 +1009,11 @@ const mergeChecklistWithSidecar = (
   items.map(({ owner, status, ...item }) => {
     const meta = sidecar.get(item.id);
     const capExtensionLimit = approvedChecklistCapExtensionLimit(meta);
+    const capRequest = meta?.capRequest;
+    const continuation =
+      capRequest === undefined
+        ? undefined
+        : pendingCapContinuation(meta?.capDecisionReceipts?.[capRequest.requestId]);
     const effectiveStatus: ChecklistItemStatus =
       status === "pending" && (meta?.status === "blocked" || meta?.status === "failed")
         ? meta.status
@@ -999,7 +1029,14 @@ const mergeChecklistWithSidecar = (
       ...(meta?.verificationEvidence !== undefined && meta.verificationEvidence.length > 0
         ? { verificationEvidence: meta.verificationEvidence }
         : {}),
-      ...(meta?.capRequest !== undefined ? { capRequest: meta.capRequest } : {}),
+      ...(capRequest === undefined
+        ? {}
+        : {
+            capRequest:
+              continuation === undefined
+                ? capRequest
+                : { ...capRequest, continuationPending: true },
+          }),
       ...(meta?.capExtensions !== undefined ? { capExtensions: meta.capExtensions } : {}),
       ...(capExtensionLimit !== MAX_ITEM_CAP_EXTENSIONS ? { capExtensionLimit } : {}),
       ...(meta?.verificationRetryCount !== undefined
@@ -1154,7 +1191,7 @@ const readChecklistSidecar = Effect.fn("TeamScratchpadStore.readChecklistSidecar
 
 export const readTeamChecklist = Effect.fn("TeamScratchpadStore.readTeamChecklist")(function* (
   scope: TeamScratchpadScope,
-  options?: { readonly strict?: boolean },
+  options?: { readonly strict?: boolean; readonly candidateItemId?: string },
 ) {
   yield* assertConfinedTeamFile(scope.dir, scope.checklistPath);
   const current = yield* readScratchpadFile(scope.checklistPath).pipe(
@@ -1163,7 +1200,14 @@ export const readTeamChecklist = Effect.fn("TeamScratchpadStore.readTeamChecklis
   const sidecar = yield* readChecklistSidecar(scope, options);
   const parsed = parseScratchpad(current.raw);
   const merged = mergeChecklistWithSidecar(parsed.checklist, sidecar.meta);
-  return buildChecklistResult(scope.checklistPath, current.raw, merged, sidecar.raw);
+  const candidateSource =
+    options?.candidateItemId === undefined
+      ? undefined
+      : sidecar.meta.get(options.candidateItemId)?.candidateSource;
+  return {
+    ...buildChecklistResult(scope.checklistPath, current.raw, merged, sidecar.raw),
+    ...(candidateSource !== undefined ? { candidateSource } : {}),
+  };
 });
 
 interface TeamChecklistItemInput extends Omit<ChecklistItemInput, "status"> {
@@ -1206,10 +1250,12 @@ interface TeamChecklistMutationInput extends ChecklistItemMetadata {
   readonly checklistItemId?: string | undefined;
   readonly onlyCompleted?: boolean | undefined;
   readonly expectedRevision?: string | undefined;
+  readonly authorizedCandidateRoots?: ReadonlyMap<string, string> | undefined;
 }
 
 const buildItemsWithStableIds = (
   inputs: ReadonlyArray<TeamChecklistItemInput>,
+  allocateId: () => string,
   reason?: string | undefined,
 ):
   | {
@@ -1243,7 +1289,7 @@ const buildItemsWithStableIds = (
       }
       id = trimmedId;
     } else {
-      id = generateChecklistItemId(usedIds);
+      id = allocateId();
     }
     usedIds.add(id);
     const trimmedOwner = rawItem.owner?.trim();
@@ -1703,6 +1749,21 @@ const canonicalizeTeamRootPath = (raw: string): string => {
   return unquoted;
 };
 
+export const readChecklistSourceDirectory = Effect.fn(
+  "TeamScratchpadStore.readChecklistSourceDirectory",
+)(
+  function* (configuredRoot: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.realPath(configuredRoot);
+    const info = yield* fs.lstat(root);
+    if (info.type !== "Directory" || Option.isNone(info.ino) || info.ino.value === 0n) {
+      return undefined;
+    }
+    return { root, directoryId: `${info.dev}:${info.ino.value}` };
+  },
+  Effect.orElseSucceed(() => undefined),
+);
+
 const canonicalizeOptionalTeamRoot = (raw: string | undefined): string | undefined => {
   if (raw === undefined) return undefined;
   const canonical = canonicalizeTeamRootPath(raw);
@@ -1814,6 +1875,19 @@ function capStateDigest(
     ...normalized.get(request.checklistItemId),
     capRequest: { ...request, stateDigest: "" },
   });
+  // Confirming delivery changes no allowance and must not stale another item's proposal.
+  for (const [id, entry] of normalized) {
+    const receipts = entry.capDecisionReceipts;
+    if (receipts === undefined) continue;
+    let normalizedReceipts: Record<string, CapDecisionReceipt> | undefined;
+    for (const [requestId, receipt] of Object.entries(receipts)) {
+      if (typeof receipt !== "object" || receipt.continueLead !== "delivered") continue;
+      normalizedReceipts ??= { ...receipts };
+      normalizedReceipts[requestId] = { ...receipt, continueLead: true };
+    }
+    if (normalizedReceipts !== undefined)
+      normalized.set(id, { ...entry, capDecisionReceipts: normalizedReceipts });
+  }
   return NodeCrypto.createHash("sha256")
     .update(content)
     .update("\0")
@@ -1898,8 +1972,9 @@ export const requestChecklistCapExtension = Effect.fn(
 )(function* (
   scope: TeamScratchpadScope,
   input: ChecklistCapExtensionInput,
-  verifyProgress: false | ((item: ChecklistItem) => Effect.Effect<boolean>),
+  verifyProgress: false | ((item: ChecklistItem) => Effect.Effect<boolean, OrchestratorMcpFailure>),
   readSlotUsage?: ReadChecklistCapSlotUsage,
+  allowFullAccessApproval?: Effect.Effect<boolean, OrchestratorMcpFailure>,
 ) {
   return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
     Effect.gen(function* () {
@@ -2013,20 +2088,31 @@ export const requestChecklistCapExtension = Effect.fn(
       ) {
         return { result: result("granted", sidecar.raw) };
       }
+      if (
+        prior !== undefined &&
+        pendingCapContinuation(entry?.capDecisionReceipts?.[prior.requestId]) !== undefined
+      ) {
+        return yield* invalidCapRequest(
+          "The previous cap was approved, but the lead continuation is pending. Retry it in Mission Control before requesting another extension for this item.",
+        );
+      }
       const proposedLimit = proposedChecklistCapExtensionLimit(grants.length, limit, grant.value);
       if (proposedLimit === undefined)
         return yield* invalidCapRequest(
           `Checklist item '${id}' has reached the maximum of ${limit} cap extensions. Above that ceiling, Mission Control can only approve one fix and zero reviews per request. Split or revise the item if more is needed.`,
         );
       const usage = retryUsage ?? (yield* readUsage());
+      const fullAccessGrant = yield* allowFullAccessApproval ?? Effect.succeed(false);
       const selfGrant =
+        !fullAccessGrant &&
         verifyProgress !== false &&
         grants.length === 0 &&
         prior === undefined &&
         !entry?.circuitBreakerTripped &&
         (entry?.consecutiveSameRootErrorCount ?? 0) < 2 &&
         (yield* verifyProgress(item));
-      const request: ChecklistCapRequest = {
+      const status = fullAccessGrant ? "approved" : selfGrant ? "self_granted" : "pending";
+      const request = {
         requestId: NodeCrypto.randomUUID(),
         threadId: scope.teamThreadId,
         checklistItemId: id,
@@ -2048,23 +2134,25 @@ export const requestChecklistCapExtension = Effect.fn(
               }
             : {}),
         },
-        status: selfGrant ? "self_granted" : "pending",
-      };
-      const selfGrantReceipt = selfGrant
-        ? request
-        : prior?.status === "self_granted" &&
-            entry?.capDecisionReceipts?.[prior.requestId] === undefined
+        status,
+      } satisfies ChecklistCapRequest;
+      const legacySelfGrant =
+        prior?.status === "self_granted" &&
+        entry?.capDecisionReceipts?.[prior.requestId] === undefined
           ? prior
           : undefined;
       meta.set(id, {
         ...entry,
         capRequest: request,
-        ...(selfGrant ? { capExtensions: [grant.value] } : {}),
-        ...(selfGrantReceipt !== undefined
+        ...(status !== "pending" ? { capExtensions: [...grants, grant.value] } : {}),
+        ...(legacySelfGrant !== undefined || status !== "pending"
           ? {
               capDecisionReceipts: {
                 ...entry?.capDecisionReceipts,
-                [selfGrantReceipt.requestId]: { ...selfGrantReceipt, status: "self_granted" },
+                ...(legacySelfGrant !== undefined
+                  ? { [legacySelfGrant.requestId]: { ...legacySelfGrant, status: "self_granted" } }
+                  : {}),
+                ...(status !== "pending" ? { [request.requestId]: { ...request, status } } : {}),
               },
             }
           : {}),
@@ -2080,7 +2168,7 @@ export const requestChecklistCapExtension = Effect.fn(
       });
       const raw = encodeChecklistMetaJson(meta);
       yield* publishTeamFile(scope.dir, sidecar.metaPath, raw);
-      return { result: result(selfGrant ? "granted" : "awaiting_user", raw) };
+      return { result: result(status === "pending" ? "awaiting_user" : "granted", raw) };
     }),
   );
 });
@@ -2103,7 +2191,15 @@ export const decideChecklistCapExtension = Effect.fn(
       }
       const receipt = entry?.capDecisionReceipts?.[input.requestId];
       if ((typeof receipt === "string" ? receipt : receipt?.status) === status) {
-        return { result: undefined };
+        const pending = pendingCapContinuation(receipt);
+        return {
+          result:
+            pending?.threadId === input.threadId &&
+            pending.checklistItemId === input.checklistItemId &&
+            pending.requestId === input.requestId
+              ? pending
+              : undefined,
+        };
       }
       const request = entry?.capRequest;
       if (
@@ -2151,18 +2247,76 @@ export const decideChecklistCapExtension = Effect.fn(
         }
       }
       const settled = { ...request, status } as const;
+      const decisionReceipt: Exclude<CapDecisionReceipt, string> = {
+        ...settled,
+        ...(status === "approved" ? { continueLead: true } : {}),
+      };
       meta.set(input.checklistItemId, {
         ...entry,
         capRequest: settled,
-        capDecisionReceipts: { ...entry.capDecisionReceipts, [input.requestId]: settled },
+        capDecisionReceipts: { ...entry.capDecisionReceipts, [input.requestId]: decisionReceipt },
         ...(status === "approved" ? { capExtensions: [...grants, request.grant] } : {}),
       });
       yield* publishTeamFile(scope.dir, sidecar.metaPath, encodeChecklistMetaJson(meta));
-      return { result: undefined };
+      return { result: status === "approved" ? decisionReceipt : undefined };
     }),
   );
-  yield* withTeamDelegatedTaskRegistration(scope, decide);
+  return yield* withTeamDelegatedTaskRegistration(scope, decide);
 });
+
+type CapContinuationIdentity = Pick<
+  NonNullable<ReturnType<typeof pendingCapContinuation>>,
+  "checklistItemId" | "requestId" | "continuationDeliveryId"
+>;
+
+const updateChecklistCapContinuation = Effect.fn(
+  "TeamScratchpadStore.updateChecklistCapContinuation",
+)(function* (
+  scope: TeamScratchpadScope,
+  request: CapContinuationIdentity,
+  action: "confirm" | "replace_delivery",
+) {
+  return yield* withTeamFileMutation(scope.dir, scope.checklistPath, () =>
+    Effect.gen(function* () {
+      const sidecar = yield* readChecklistSidecar(scope, { strict: true });
+      const meta = new Map(sidecar.meta);
+      const { checklistItemId, requestId } = request;
+      const entry = meta.get(checklistItemId);
+      const pending = pendingCapContinuation(entry?.capDecisionReceipts?.[requestId]);
+      if (
+        pending?.threadId !== scope.teamThreadId ||
+        pending.checklistItemId !== checklistItemId ||
+        pending.requestId !== requestId
+      ) {
+        return { result: undefined };
+      }
+      // Concurrent retries must share the identity that replaced the colliding one.
+      if (pending.continuationDeliveryId !== request.continuationDeliveryId) {
+        return { result: pending };
+      }
+      const updated =
+        action === "confirm"
+          ? { ...pending, continueLead: "delivered" as const }
+          : { ...pending, continuationDeliveryId: NodeCrypto.randomUUID() };
+      meta.set(checklistItemId, {
+        ...entry,
+        capDecisionReceipts: { ...entry?.capDecisionReceipts, [requestId]: updated },
+      });
+      yield* publishTeamFile(scope.dir, sidecar.metaPath, encodeChecklistMetaJson(meta));
+      return { result: pendingCapContinuation(updated) };
+    }),
+  );
+});
+
+export const confirmChecklistCapContinuation = (
+  scope: TeamScratchpadScope,
+  request: CapContinuationIdentity,
+) => updateChecklistCapContinuation(scope, request, "confirm").pipe(Effect.asVoid);
+
+export const replaceChecklistCapContinuationDelivery = (
+  scope: TeamScratchpadScope,
+  request: CapContinuationIdentity,
+) => updateChecklistCapContinuation(scope, request, "replace_delivery");
 
 export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChecklist")(function* (
   scope: TeamScratchpadScope,
@@ -2217,6 +2371,18 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
       let nextChecklist: ReadonlyArray<ChecklistItem> = existing.checklist;
       const nextSidecar = new Map<string, ChecklistItemSidecarMeta>(sidecar.meta);
       const explicitEvidenceItemIds = new Set<string>();
+      const allocatedIds = new Set<string>();
+      const reservedIds = new Set([
+        ...sidecar.meta.keys(),
+        ...existing.checklist.map(({ id }) => id),
+        ...(input.items ?? []).flatMap(({ id }) => (id === undefined ? [] : [id.trim()])),
+      ]);
+      const allocateId = () => {
+        const id = generateChecklistItemId(reservedIds);
+        reservedIds.add(id);
+        allocatedIds.add(id);
+        return id;
+      };
       const mdStatus =
         input.status !== undefined ? toMarkdownChecklistStatus(input.status) : undefined;
 
@@ -2377,7 +2543,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         }
         nextChecklist = removed.items;
       } else if (input.action === "set") {
-        const built = buildItemsWithStableIds(input.items ?? [], input.reason);
+        const built = buildItemsWithStableIds(input.items ?? [], allocateId, input.reason);
         if (!built.ok) return yield* failFromMetaError(built);
         nextChecklist = built.items;
         nextSidecar.clear();
@@ -2437,6 +2603,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         for (const itemInput of addedInputs) {
           const added = addChecklistItem(working, {
             ...itemInput,
+            id: itemInput.id ?? allocateId(),
             status:
               itemInput.status !== undefined
                 ? toMarkdownChecklistStatus(itemInput.status)
@@ -2489,11 +2656,15 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
       }
 
       const survivingIds = new Set(nextChecklist.map((item) => item.id));
-      // Review history is keyed by ID even while an item is absent. Keep only its cap authority.
-      for (const [id, { capExtensions, capRequest, capDecisionReceipts }] of sidecar.meta) {
+      // Keep authority keyed by ID even while an item is absent.
+      for (const [
+        id,
+        { candidateSource, capExtensions, capRequest, capDecisionReceipts },
+      ] of sidecar.meta) {
         if (survivingIds.has(id)) continue;
-        if (capExtensions || capRequest || capDecisionReceipts) {
+        if (candidateSource || capExtensions || capRequest || capDecisionReceipts) {
           nextSidecar.set(id, {
+            ...(candidateSource && { candidateSource }),
             ...(capExtensions && { capExtensions }),
             ...(capRequest && { capRequest }),
             ...(capDecisionReceipts && { capDecisionReceipts }),
@@ -2577,6 +2748,22 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           code: "orchestration_error",
           message: "Checklist serialization round-trip verification failed; aborted write.",
         });
+      }
+
+      // Only mint proof for IDs allocated by the host in this write.
+      // A caller-supplied ID may restore prior proof, but never gains it from today's directory.
+      for (const { id, root } of nextChecklist) {
+        let candidateSource = sidecar.meta.get(id)?.candidateSource;
+        if (candidateSource === undefined && allocatedIds.has(id) && root !== undefined) {
+          const authorizedRoot = input.authorizedCandidateRoots?.get(root);
+          if (authorizedRoot !== undefined) {
+            const source = yield* readChecklistSourceDirectory(root);
+            if (source?.root === authorizedRoot) candidateSource = { itemRoot: root, ...source };
+          }
+        }
+        if (candidateSource !== undefined) {
+          nextSidecar.set(id, { ...nextSidecar.get(id), candidateSource });
+        }
       }
 
       expireChangedCapRequests(content, nextSidecar);
@@ -2725,6 +2912,9 @@ export const recordChecklistVerificationAttempt = Effect.fn(
       const nextSidecar = new Map<string, ChecklistItemSidecarMeta>(sidecar.meta);
       const nextStatus = nextTripped ? ("blocked" as const) : prevMeta?.status;
       const nextMeta: ChecklistItemSidecarMeta = {
+        ...(prevMeta?.candidateSource !== undefined
+          ? { candidateSource: prevMeta.candidateSource }
+          : {}),
         ...(nextStatus !== undefined ? { status: nextStatus } : {}),
         ...(prevMeta?.parentId !== undefined ? { parentId: prevMeta.parentId } : {}),
         ...(prevMeta?.discoveredFromId !== undefined

@@ -1,5 +1,5 @@
 import type {
-  OrchestrationV2ProviderTurn,
+  ScopedThreadRef,
   ProviderInstanceId,
   ServerProvider,
   ServerProviderUsageWindow,
@@ -16,13 +16,19 @@ import {
 } from "@egresscode/shared/usageLimits";
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
-import { DateTime } from "effect";
+import { useAtomValue } from "@effect/atom-react";
+import { AsyncResult } from "effect/reactivity";
+import { useGT, useLocale, useMessages } from "gt-react";
+import { createThreadUsageAtom } from "@egresscode/client-runtime/state/orchestration";
+import { formatDuration as formatTurnDuration } from "@egresscode/shared/orchestrationTimingCopy";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import type { ContextWindowSnapshot } from "@egresscode/client-runtime/state/context-window";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
-import { formatTurnUsage, formatUsd, summarizeTurnUsage } from "./turnUsage";
+import { formatUsd } from "./turnUsage";
+import { connectionAtomRuntime } from "../../connection/runtime";
+import { environmentThreadDetails } from "../../state/threads";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -40,7 +46,6 @@ export interface ThreadDetailsUsageInput {
   readonly providers: readonly ServerProvider[];
   readonly sources: UsageLimitSourceSnapshots;
   readonly contextWindow: ContextWindowSnapshot | null;
-  readonly providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
 }
 
 type UsageTone = "error" | "warning" | null;
@@ -145,113 +150,124 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
   );
 }
 
-/** The thread's lifetime token spend and agent time, summed over provider turns. */
-export function ThreadDetailsTokenUsage({
-  turns,
-}: {
-  readonly turns: ReadonlyArray<OrchestrationV2ProviderTurn>;
-}) {
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cachedInputTokens = 0;
-  let reasoningTokens = 0;
-  let otherTokens = 0;
-  let countedTurns = 0;
-  let durationMs = 0;
-  for (const turn of turns) {
-    const usage = turn.turnTokenUsage;
-    if (usage !== undefined && usage.usageStatus === "complete") {
-      countedTurns += 1;
-      inputTokens += usage.inputTokens;
-      outputTokens += usage.outputTokens;
-      cachedInputTokens += usage.cachedInputTokens ?? 0;
-      reasoningTokens += usage.reasoningTokens ?? 0;
-      otherTokens += usage.otherUsage
-        ? usage.otherUsage.inputTokens + usage.otherUsage.outputTokens
-        : 0;
-    }
-    if (turn.startedAt !== null && turn.completedAt !== null) {
-      durationMs += Math.max(
-        0,
-        DateTime.toEpochMillis(turn.completedAt) - DateTime.toEpochMillis(turn.startedAt),
-      );
-    }
-  }
-  if (turns.length === 0) return null;
-  const priced = summarizeTurnUsage(turns);
+const threadUsageAtom = createThreadUsageAtom(
+  connectionAtomRuntime,
+  environmentThreadDetails.threadAtom,
+);
+
+export function ThreadDetailsTokenUsage({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+  const result = useAtomValue(threadUsageAtom(threadRef));
+  const gt = useGT();
+  const locale = useLocale();
+  const m = useMessages();
+  const number = new Intl.NumberFormat(locale);
+  const usage = AsyncResult.isSuccess(result) ? result.value : null;
+  const unavailable = AsyncResult.isInitial(result)
+    ? gt("Loading thread usage…")
+    : usage === null
+      ? gt("Unavailable")
+      : gt("Not recorded");
+  const input = usage?.inputTokens ?? null;
+  const output = usage?.outputTokens ?? null;
+  const total = input !== null && output !== null ? input + output : null;
+  const duration = usage?.durationMs ?? null;
+  const tokenCoverage = usage
+    ? gt("Turns with token counts: {count} / {total}", {
+        count: number.format(usage.countedTurns),
+        total: number.format(usage.turnCount),
+      })
+    : null;
+  const timeCoverage = usage
+    ? gt("Turns with timing: {count} / {total}", {
+        count: number.format(usage.timedTurns),
+        total: number.format(usage.turnCount),
+      })
+    : null;
+  const cost =
+    usage?.costAmount != null && usage.costCurrency !== null
+      ? usage.costCurrency === "USD"
+        ? formatUsd(usage.costAmount)
+        : `${number.format(usage.costAmount)} ${usage.costCurrency}`
+      : null;
+
   return (
     <ThreadDetailsSection
       headingId="thread-details-token-usage-heading"
-      title="Thread usage"
+      title={gt("Thread usage")}
       showHeading={false}
     >
       <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
         <UsageRow
-          label="Turns"
+          label={gt("Input")}
+          fill={null}
+          tone={null}
+          value={input === null ? unavailable : number.format(input)}
+          tooltip={tokenCoverage ?? unavailable}
+        />
+        <UsageRow
+          label={gt("Output")}
+          fill={null}
+          tone={null}
+          value={output === null ? unavailable : number.format(output)}
+          tooltip={tokenCoverage ?? unavailable}
+        />
+        {total !== null && usage ? (
+          <UsageRow
+            label={gt("Total tokens")}
+            fill={null}
+            tone={null}
+            value={number.format(total)}
+            tooltip={
+              <>
+                <span>{tokenCoverage}</span>
+                {usage.cachedInputTokens > 0 ? (
+                  <span className="text-muted-foreground">
+                    {gt("{count} cached input", { count: number.format(usage.cachedInputTokens) })}
+                  </span>
+                ) : null}
+                {usage.reasoningTokens > 0 ? (
+                  <span className="text-muted-foreground">
+                    {gt("{count} reasoning", { count: number.format(usage.reasoningTokens) })}
+                  </span>
+                ) : null}
+                {usage.otherTokens > 0 ? (
+                  <span className="text-muted-foreground">
+                    {gt("{count} other tokens reported by the provider", {
+                      count: number.format(usage.otherTokens),
+                    })}
+                  </span>
+                ) : null}
+              </>
+            }
+          />
+        ) : null}
+        <UsageRow
+          label={gt("Turn time")}
           fill={null}
           tone={null}
           value={
-            durationMs > 0 ? `${turns.length} · ${formatDuration(durationMs)}` : `${turns.length}`
+            duration === null
+              ? unavailable
+              : duration === 0
+                ? gt("{ms}ms", { ms: 0 })
+                : formatTurnDuration(duration, m)
           }
-          tooltip={
-            <>
-              <span className="text-foreground">
-                {turns.length} agent {turns.length === 1 ? "turn" : "turns"}
-                {durationMs > 0 ? ` over ${formatDuration(durationMs)}` : ""}
-              </span>
-              <span className="text-muted-foreground">
-                {countedTurns} with complete token counts
-              </span>
-            </>
-          }
+          tooltip={timeCoverage ?? unavailable}
         />
-        <UsageRow
-          label="Tokens"
-          fill={null}
-          tone={null}
-          muted
-          value={`${formatContextWindowTokens(inputTokens)} in / ${formatContextWindowTokens(outputTokens)} out`}
-          tooltip={
-            <>
-              <span className="text-foreground">
-                {inputTokens.toLocaleString("en-US")} in · {outputTokens.toLocaleString("en-US")}{" "}
-                out
-              </span>
-              {cachedInputTokens > 0 ? (
-                <span className="text-muted-foreground">
-                  {cachedInputTokens.toLocaleString("en-US")} cached input
-                </span>
-              ) : null}
-              {reasoningTokens > 0 ? (
-                <span className="text-muted-foreground">
-                  {reasoningTokens.toLocaleString("en-US")} reasoning
-                </span>
-              ) : null}
-              {otherTokens > 0 ? (
-                <span className="text-muted-foreground">
-                  {otherTokens.toLocaleString("en-US")} subagent/other
-                </span>
-              ) : null}
-            </>
-          }
-        />
-        {priced?.costAmount != null && priced.costCurrency != null ? (
+        {cost !== null ? (
           <UsageRow
-            label="Cost"
+            label={gt("Cost")}
             fill={null}
             tone={null}
-            muted
-            value={
-              priced.costCurrency === "USD"
-                ? formatUsd(priced.costAmount)
-                : `${priced.costAmount.toLocaleString("en-US")} ${priced.costCurrency}`
-            }
-            tooltip={
-              <span className="text-foreground">
-                {formatTurnUsage(priced)} reported by the provider
-              </span>
-            }
+            value={cost}
+            tooltip={gt("Cost reported by the provider")}
           />
+        ) : null}
+        {usage && usage.countedTurns < usage.turnCount ? (
+          <p className="col-span-3 px-2.5 pt-1 text-muted-foreground">{tokenCoverage}</p>
+        ) : null}
+        {usage && usage.timedTurns < usage.turnCount ? (
+          <p className="col-span-3 px-2.5 pt-1 text-muted-foreground">{timeCoverage}</p>
         ) : null}
       </div>
     </ThreadDetailsSection>

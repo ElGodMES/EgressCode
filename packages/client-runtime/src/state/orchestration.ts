@@ -1,17 +1,19 @@
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type EnvironmentId,
+  type ScopedThreadRef,
   type ThreadId,
   type OrchestrationV2ThreadLinkMetadata,
   type OrchestrationGetTurnDiffResult,
   type OrchestrationV2GetTurnItemInput,
 } from "@egresscode/contracts";
+import { msg } from "gt-i18n";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import type { HttpClient } from "effect/http";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 
 import {
   applyCommandOutputFrame,
@@ -25,16 +27,113 @@ import {
   createEnvironmentRpcQueryAtomFamily,
   createEnvironmentRpcSubscriptionAtomFamily,
   createEnvironmentCommand,
+  environmentConnectionAtom,
+  followStreamInEnvironment,
   type QueryAnswerHandler,
 } from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as ManagedRelayDpopSigner from "../relay/managedRelay.ts";
-import { EnvironmentRpcUnavailableError, request } from "../rpc/client.ts";
+import {
+  EnvironmentRpcUnavailableError,
+  getInitialServerConfig,
+  request,
+  subscribeDynamic,
+} from "../rpc/client.ts";
+import { translatableMessage } from "../errors/translatable.ts";
+import type { RpcSession } from "../rpc/session.ts";
+import { parseThreadKey, threadKey } from "./entities.ts";
 import type { EnvironmentShellState } from "./shell.ts";
 import { fetchEnvironmentThreadExport } from "./threadExportHttp.ts";
 import { fetchEnvironmentThreadTranscript } from "./threadTranscriptHttp.ts";
+
+import type { EnvironmentThread } from "./models.ts";
+import { fetchEnvironmentThreadUsage } from "./threadUsageHttp.ts";
+
+const fetchLegacyThreadUsage = Effect.fn("orchestration.fetchLegacyThreadUsage")(function* (input: {
+  readonly threadId: ThreadId;
+}) {
+  // The query can see a replacement session before its card switches to the revision stream.
+  const config = yield* getInitialServerConfig();
+  if (config.threadUsageChanges === true) return yield* Effect.never;
+  return yield* fetchEnvironmentThreadUsage(input);
+});
+
+export function createThreadUsageAtom<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry | HttpClient.HttpClient | R, E>,
+  threadAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThread | null>,
+) {
+  const legacyUsage = createEnvironmentQueryAtomFamily(runtime, {
+    label: "environment-data:orchestration:thread-usage",
+    staleTimeMs: 0,
+    idleTtlMs: 0,
+    execute: fetchLegacyThreadUsage,
+    refreshTrigger: ({ environmentId, input }) => {
+      const thread = threadAtom({ environmentId, threadId: input.threadId });
+      return Atom.make((get) => get(thread)?.projection.providerTurns);
+    },
+  });
+  const capability = Atom.family((session: RpcSession) =>
+    runtime.atom(
+      session.initialConfig.pipe(Effect.map((config) => config.threadUsageChanges === true)),
+    ),
+  );
+  const family = Atom.family((key: string) => {
+    const { environmentId, threadId } = parseThreadKey(key);
+    const input = { threadId };
+    const connection = environmentConnectionAtom(runtime, environmentId);
+    const live = Atom.family((session: RpcSession) =>
+      runtime
+        .atom(
+          followStreamInEnvironment(
+            environmentId,
+            subscribeDynamic(ORCHESTRATION_V2_WS_METHODS.subscribeThreadUsageChanges, (current) =>
+              current === session ? Effect.succeed(input) : Effect.never,
+            ).pipe(
+              Stream.map(({ sequence }) => sequence),
+              Stream.changes,
+              // The first revision covers startup. Keep the newest invalidation while its GET runs.
+              Stream.buffer({ capacity: 1, strategy: "sliding" }),
+              Stream.mapEffect(() =>
+                fetchEnvironmentThreadUsage(input).pipe(
+                  Effect.exit,
+                  Effect.map(AsyncResult.fromExit),
+                ),
+              ),
+            ),
+          ),
+        )
+        .pipe(Atom.setIdleTTL(0)),
+    );
+    return Atom.make((get) => {
+      const current = AsyncResult.getOrElse(get(connection), () => null);
+      if (current === null) return AsyncResult.initial(true);
+      const [state, activeSession] = current;
+      const session = Option.getOrNull(activeSession);
+      if (state.phase !== "connected" || session === null) {
+        if (state.lastFailure !== null) return AsyncResult.fail(state.lastFailure);
+        if (state.phase === "available" || state.phase === "offline" || state.phase === "blocked") {
+          return AsyncResult.fail(
+            new EnvironmentRpcUnavailableError({
+              environmentId,
+              ...translatableMessage(
+                msg("Environment {environmentId} is not connected.", { environmentId }),
+              ),
+            }),
+          );
+        }
+        return AsyncResult.initial(true);
+      }
+      return AsyncResult.flatMap(get(capability(session)), (supported) =>
+        supported
+          ? AsyncResult.flatMap(get(live(session)), (answer) => answer)
+          : get(legacyUsage({ environmentId, input })),
+      );
+    }).pipe(Atom.setIdleTTL(0));
+  });
+  return (ref: ScopedThreadRef) => family(threadKey(ref));
+}
 
 export function createOrchestrationEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | HttpClient.HttpClient | R, E>,

@@ -18,6 +18,7 @@ import type {
   ProviderOptionDescriptor,
   ProviderOptionSelection,
   RuntimeMode,
+  ScopedThreadRef,
   ServerSettings,
   ThreadId,
 } from "@egresscode/contracts";
@@ -108,6 +109,7 @@ import {
 import { useSearchToolbarInset } from "../../components/ui/useBarInset";
 import type { AppBarSearch } from "../../components/ui/AppBar";
 import { ModelRow, ChoiceRow } from "./ThreadSettingsRows";
+import { ThreadUsageSection } from "./ThreadUsageSection";
 import {
   compatibleRuntimeModeForChoices,
   runtimeModeChoicesForSupportedModes,
@@ -272,6 +274,7 @@ type ThreadSettingsSubmenuPage =
 
 type ThreadSettingsSessionProps = {
   readonly environmentId: EnvironmentId | null;
+  readonly usageThreadRef?: ScopedThreadRef;
   readonly projectId: ProjectId | null;
   readonly cwd: string | null;
   readonly providerInstanceId?: ProviderInstanceId;
@@ -298,6 +301,7 @@ export type ExistingThreadSettingsRouteParams = {
 
 type ThreadSettingsSessionValue = {
   readonly environmentId: EnvironmentId | null;
+  readonly usageThreadRef: ScopedThreadRef | undefined;
   readonly providerInstanceId?: ProviderInstanceId;
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
   readonly favoriteKeys: ReadonlySet<string>;
@@ -622,6 +626,7 @@ function ThreadSettingsSessionProvider(
 
   const value = {
     environmentId,
+    usageThreadRef: props.usageThreadRef,
     providerInstanceId: props.providerInstanceId,
     providerGroups,
     manageHidden,
@@ -1092,6 +1097,9 @@ function ThreadSettingsMainContent(props: {
       getItemType={(item) => item.kind}
       itemLayoutAnimation={THREAD_SETTINGS_CATALOG_LAYOUT_TRANSITION}
       keyExtractor={(item) => item.key}
+      ListHeaderComponent={
+        session.usageThreadRef ? <ThreadUsageSection threadRef={session.usageThreadRef} /> : null
+      }
       keyboardDismissMode="on-drag"
       keyboardShouldPersistTaps="handled"
       maintainVisibleContentPosition={THREAD_SETTINGS_MAINTAIN_VISIBLE_CONTENT_POSITION}
@@ -1439,6 +1447,7 @@ export function ExistingThreadSettingsRouteScreen({
   return (
     <ThreadSettingsPickerScreen
       environmentId={selectedThread.environmentId}
+      usageThreadRef={route.params}
       projectId={selectedThread.projectId}
       cwd={selectedThreadCwd}
       providerInstanceId={modelSelection.instanceId}

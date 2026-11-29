@@ -69,6 +69,7 @@ import {
   CHILD_PULL_REQUEST_REPORT_NEXT,
   PullRequestsToolkit,
 } from "../../apps/server/src/mcp/toolkits/pullRequests/tools.ts";
+import { ReviewToolkit } from "../../apps/server/src/mcp/toolkits/review/tools.ts";
 import { ScratchpadToolkit } from "../../apps/server/src/mcp/toolkits/scratchpad/tools.ts";
 import { ThemeToolkit } from "../../apps/server/src/mcp/toolkits/theme/tools.ts";
 import { ThreadToolkit } from "../../apps/server/src/mcp/toolkits/thread/tools.ts";
@@ -537,8 +538,11 @@ const ecSourceTools: ReadonlyArray<Tool.Any> = [
   MessageToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
 const teamSourceTools: ReadonlyArray<Tool.Any> = Object.values(ScratchpadToolkit.tools);
-const workspaceSourceTools: ReadonlyArray<Tool.Any> = Object.values(WorkspaceToolkit.tools);
-const WORKSPACE_TOOL_NAMES = new Set(workspaceSourceTools.map((tool) => tool.name));
+const workspaceSourceTools: ReadonlyArray<Tool.Any> = [
+  ...Object.values(WorkspaceToolkit.tools),
+  ...Object.values(ReviewToolkit.tools),
+];
+const WORKSPACE_TOOL_NAMES = new Set(Object.keys(WorkspaceToolkit.tools));
 const isWorkspaceTool = (name: string) => WORKSPACE_TOOL_NAMES.has(name);
 // McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.
 const ecInputDecoders = new Map(
@@ -2411,6 +2415,13 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   }
   if (isPageTool(name) && typeof input.path === "string" && !input.path.startsWith("/")) {
     return failed(`${input.path} is not a readable HTML document. Pass an absolute path.`);
+  }
+  if (
+    name === "ec_verify_diff" &&
+    Object.hasOwn(input, "candidate") &&
+    ecInputDecoders.get(name)?.(input)._tag !== "Some"
+  ) {
+    return failed("InputValidationError: Invalid ec_verify_diff candidate request.");
   }
   const mocks = testCase.setup.mocks;
   const actionKey = typeof input.action === "string" ? `${name}.${input.action}` : name;

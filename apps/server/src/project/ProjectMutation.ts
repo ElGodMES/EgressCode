@@ -1,8 +1,9 @@
 import { type ProjectMutation } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
 
+import { isReservedChecklistCapCommandId } from "../orchestration-v2/ChecklistCapContinuation.ts";
 import { type ProjectCloneTracker } from "./ProjectCloneTracker.ts";
-import { type ProjectService } from "./ProjectService.ts";
+import { ProjectInvalidError, type ProjectService } from "./ProjectService.ts";
 
 type ProjectMutations = Pick<ProjectService["Service"], "create" | "delete" | "update">;
 
@@ -61,6 +62,12 @@ export const mutateProjectWithClone = Effect.fn("mutateProjectWithClone")(functi
   clones: Pick<ProjectCloneTracker["Service"], "discard">,
   mutation: ProjectMutation,
 ) {
+  if (isReservedChecklistCapCommandId(mutation.commandId)) {
+    return yield* new ProjectInvalidError({
+      projectId: mutation.projectId,
+      detail: "Checklist cap continuation IDs are reserved for server use.",
+    });
+  }
   if (mutation.type !== "project.delete")
     return yield* projectMutationOperation(projects, mutation);
   return yield* projectMutationOperation(projects, mutation).pipe(

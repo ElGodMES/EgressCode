@@ -512,6 +512,7 @@ const reviewerTools = new Set([
   ...sharedReadOnlyTools.filter((tool) => tool !== "ec_thread_search"),
   "ec_verify",
   "ec_verify_diff",
+  "ec_candidate_evidence",
 ]);
 
 const leafInspectorListedTools = INSPECTOR_CORE_TOOLS;

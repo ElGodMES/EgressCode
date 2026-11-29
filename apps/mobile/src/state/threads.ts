@@ -1,3 +1,4 @@
+import { createThreadUsageAtom } from "@egresscode/client-runtime/state/orchestration";
 import { createChildThreadApprovalsAtom } from "@egresscode/client-runtime/state/thread-requests";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -41,6 +42,10 @@ export const threadEnvironment = createThreadEnvironmentAtoms(
 export const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime);
 export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
   environmentThreads.stateAtom,
+);
+export const threadUsageAtom = createThreadUsageAtom(
+  connectionAtomRuntime,
+  environmentThreadDetails.threadAtom,
 );
 export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,

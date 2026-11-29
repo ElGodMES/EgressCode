@@ -165,10 +165,12 @@ describe("OrchestrationV2ProviderCapabilities adaptiveExecution replay safety", 
 });
 
 describe("AdaptiveOrchestrationPolicy review rounds", () => {
-  it("accepts values through 100 and preserves the default", () => {
+  it("defaults to 100 and preserves explicit lower review limits", () => {
     const decode = Schema.decodeUnknownSync(AdaptiveOrchestrationPolicy);
-    expect(decode({}).maxReviewRounds).toBe(2);
+    expect(decode({}).maxReviewRounds).toBe(100);
+    expect(DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY.maxReviewRounds).toBe(100);
     expect(decode({ maxReviewRounds: 0 }).maxReviewRounds).toBe(0);
+    expect(decode({ maxReviewRounds: 2 }).maxReviewRounds).toBe(2);
     expect(decode({ maxReviewRounds: 3 }).maxReviewRounds).toBe(3);
     expect(decode({ maxReviewRounds: 100 }).maxReviewRounds).toBe(100);
     expect(() => decode({ maxReviewRounds: 101 })).toThrow();

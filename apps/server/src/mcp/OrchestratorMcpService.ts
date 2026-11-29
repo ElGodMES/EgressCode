@@ -105,6 +105,11 @@ import {
   sanitizeModelSelectionOptions,
 } from "@egresscode/shared/agentTeamSend";
 import { exhaustedUsageWindow } from "@egresscode/shared/usageLimits";
+import {
+  checklistCapContinuationIds,
+  hasChecklistCapContinuation,
+  legacyChecklistCapContinuation,
+} from "../orchestration-v2/ChecklistCapContinuation.ts";
 import { teamSelectionAvailable } from "../orchestration-v2/teamLeadSelection.ts";
 import { formatThreadLink } from "@egresscode/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@egresscode/shared/threadPullRequests";
@@ -135,6 +140,7 @@ import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import { providerRuntimeMode } from "../orchestration-v2/RuntimePolicy.ts";
 import {
   resolveDelegationFallbackRole,
   resolveEligibleRoleFallbackSelection,
@@ -284,7 +290,9 @@ import {
   listTeamCompletionReceiptRecords,
   listTeamCompletionReceipts,
   mutateTeamChecklist,
+  confirmChecklistCapContinuation,
   decideChecklistCapExtension,
+  replaceChecklistCapContinuationDelivery,
   requestChecklistCapExtension,
   type ChecklistCapExtensionInput,
   normalizeRootErrorSignature,
@@ -4892,6 +4900,8 @@ const make = Effect.gen(function* () {
     };
   }
 
+  const quoteChecklistItemId = (id: string) => JSON.stringify(id);
+
   function checklistCapGuidance(item: TeamScratchpadChecklistItem, kind: "review" | "fix") {
     if (item.capRequest?.status === "pending") {
       return "A cap request is pending. Wait for the operator's decision in Mission Control before retrying delegate_task.";
@@ -4901,24 +4911,24 @@ const make = Effect.gen(function* () {
     }
     const used = item.capExtensions?.length ?? 0;
     const ceiling = reachedChecklistCapExtensionLimit(used, item.capExtensionLimit);
-    const id = JSON.stringify(item.id);
+    const id = quoteChecklistItemId(item.id);
     const stale =
       item.capRequest?.status === "stale" ? "Reread the checklist before proposing again. " : "";
     if (ceiling !== undefined) {
       if (kind === "fix" && used === ceiling && Number.isSafeInteger(ceiling + 1)) {
         return (
           stale +
-          `Only an operator can raise the extension limit (${used}/${ceiling}). The active lead may request one fix via ec_checklist(action: "extend_cap", checklistItemId: ${id}, additionalFixRounds: 1, additionalReviewRounds: 0, reason: "<remaining finding>"). Wait for approval in Mission Control before retrying delegate_task.`
+          `The extension limit is exhausted (${used}/${ceiling}). The active lead may request one fix via ec_checklist(action: "extend_cap", checklistItemId: ${id}, additionalFixRounds: 1, additionalReviewRounds: 0, reason: "<remaining finding>"). Retry delegate_task on granted. On awaiting_user, wait for Mission Control.`
         );
       }
       return `It has reached the maximum of ${ceiling} cap extensions for this request. The active lead cannot override this limit. Split or revise the checklist item.`;
     }
     if (used === 0 && item.capRequest === undefined) {
-      return `If rounds are making concrete progress without repeating errors, the active lead may self-extend once via ec_checklist(action: "extend_cap", checklistItemId: ${id}, reason: "<progress summary>") before retrying delegate_task. Otherwise escalate to the user.`;
+      return `The active lead may request exact rounds via ec_checklist(action: "extend_cap", checklistItemId: ${id}, reason: "<progress summary>"). Outside Full access, the lead may self-extend once when the server verifies exhaustion and concrete progress without repeating errors. Retry delegate_task on granted. On awaiting_user, escalate to Mission Control and wait.`;
     }
     return (
       stale +
-      `Obtain explicit user authorization in Mission Control. The active lead may request it via ec_checklist(action: "extend_cap", checklistItemId: ${id}, reason: "<reason>"). Wait for approval before retrying delegate_task.`
+      `The active lead may request exact rounds via ec_checklist(action: "extend_cap", checklistItemId: ${id}, reason: "<reason>"). Retry delegate_task on granted. On awaiting_user, wait for Mission Control approval.`
     );
   }
 
@@ -7982,13 +7992,28 @@ const make = Effect.gen(function* () {
   return OrchestratorMcpService.of({
     decideChecklistCapExtension: Effect.fn("OrchestratorMcpService.decideChecklistCapExtension")(
       function* (input) {
+        const checkLead = Effect.gen(function* () {
+          const shell = yield* threadManagement
+            .getThreadShell(input.threadId)
+            .pipe(Effect.mapError(threadManagementFailure));
+          if (shell === null || shell.deletedAt != null) {
+            return yield* failure(
+              "thread_not_found",
+              "The checklist lead thread no longer exists.",
+            );
+          }
+          if (shell.archivedAt !== null) {
+            return yield* failure("thread_not_sendable", "The checklist lead thread is archived.");
+          }
+        });
+        if (input.decision === "approve") yield* checkLead;
         const team = yield* resolveTeamScopeResult(input.threadId, {
           knownTeamThreadId: input.threadId,
         }).pipe(Effect.mapError(delegationBudgetReadFailure));
         if (Option.isNone(team)) {
           return yield* failure("orchestration_error", "Unable to read the checklist cap request.");
         }
-        return yield* team.value
+        const approved = yield* team.value
           .provide(
             decideChecklistCapExtension(input, (item) =>
               checklistBudgetUsage(input.threadId, team.value, item.id, "fix").pipe(
@@ -8001,6 +8026,61 @@ const make = Effect.gen(function* () {
               isOrchestratorMcpFailure(error) ? error : delegationBudgetReadFailure(error),
             ),
           );
+        if (approved === undefined) return;
+
+        yield* checkLead;
+        const { fixIncrement, reviewIncrement } = approved.grant;
+        const unconfirmed =
+          "The cap was approved, but the continuation could not be confirmed. Retry the continuation in Mission Control.";
+        let delivery = approved;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const command = {
+            type: "message.dispatch",
+            ...checklistCapContinuationIds(
+              delivery.threadId,
+              delivery.continuationDeliveryId ?? delivery.requestId,
+            ),
+            threadId: approved.threadId,
+            text: `Mission Control approved checklist item ${quoteChecklistItemId(approved.checklistItemId)} (request ${approved.requestId}) for ${fixIncrement} fix round(s) and ${reviewIncrement} review round(s). If the blocked work is still needed, retry it for this item through delegate_task. Existing blockers and dependencies still apply.`,
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            requireActiveThread: true,
+          } as const;
+          const dispatched = yield* threadManagement.dispatch(command).pipe(Effect.result);
+          if (dispatched._tag === "Failure") {
+            const error = dispatched.failure;
+            if (
+              attempt === 0 &&
+              error._tag === "OrchestratorDispatchError" &&
+              error.checklistCapReceiptCollision === true
+            ) {
+              const replacement = yield* team.value
+                .provide(replaceChecklistCapContinuationDelivery(team.value.scope, delivery))
+                .pipe(Effect.mapError(delegationBudgetReadFailure));
+              if (replacement === undefined) return;
+              delivery = replacement;
+              continue;
+            }
+            return yield* failure(
+              "orchestration_error",
+              `${unconfirmed} ${threadManagementFailure(error).message}`,
+            );
+          }
+          const { storedEvents } = dispatched.success;
+          const legacy = legacyChecklistCapContinuation(command);
+          if (
+            !hasChecklistCapContinuation(storedEvents, command) &&
+            (legacy === undefined || !hasChecklistCapContinuation(storedEvents, legacy))
+          ) {
+            return yield* failure("orchestration_error", unconfirmed);
+          }
+          yield* team.value
+            .provide(confirmChecklistCapContinuation(team.value.scope, delivery))
+            .pipe(Effect.mapError(delegationBudgetReadFailure));
+          return;
+        }
       },
     ),
     requestChecklistCapExtension: Effect.fn("OrchestratorMcpService.requestChecklistCapExtension")(
@@ -8021,18 +8101,43 @@ const make = Effect.gen(function* () {
         return yield* withTeamDelegatedTaskRegistration(
           team.scope,
           Effect.gen(function* () {
-            const shell = yield* threadManagement
-              .getThreadShell(threadId)
-              .pipe(Effect.mapError(threadManagementFailure));
-            if (
-              !isLiveCallerShell(shell, scope.thread?.providerInstanceId) ||
-              !shell?.activeRunId ||
-              isDelegatedAppThread(shell)
-            )
-              return yield* failure(
-                "parent_not_active",
-                "The calling lead no longer owns an active run.",
-              );
+            const readActiveLead = Effect.fn("OrchestratorMcpService.readActiveCapLead")(function* (
+              expectedRunId?: RunId,
+            ) {
+              const shell = yield* threadManagement
+                .getThreadShell(threadId)
+                .pipe(Effect.mapError(threadManagementFailure));
+              if (
+                !isLiveCallerShell(shell, scope.thread?.providerInstanceId) ||
+                !shell?.activeRunId ||
+                shell.deletedAt != null ||
+                isDelegatedAppThread(shell) ||
+                (expectedRunId !== undefined && shell.activeRunId !== expectedRunId)
+              ) {
+                return yield* failure(
+                  "parent_not_active",
+                  "The calling lead no longer owns an active run.",
+                );
+              }
+              const { runs } = yield* loadThreadRecords(threadId, ["runs"], {
+                runIds: [shell.activeRunId],
+              });
+              const run = runs.find((candidate) => candidate.id === shell.activeRunId);
+              if (
+                run === undefined ||
+                !ThreadManagementService.isActiveRun(run) ||
+                run.providerInstanceId !== scope.thread?.providerInstanceId ||
+                run.modelSelection.instanceId !== run.providerInstanceId
+              ) {
+                return yield* failure(
+                  "parent_not_active",
+                  "The calling lead no longer owns an active run.",
+                );
+              }
+              return { shell, run };
+            });
+            const initialLead = yield* readActiveLead();
+            const runId = initialLead.run.id;
             const budget = yield* Effect.cached(
               checklistBudgetUsage(
                 threadId,
@@ -8055,49 +8160,64 @@ const make = Effect.gen(function* () {
                         fixes.fixForReviewTaskId !== undefined);
                     const rounds = exhausted ? advancingReview(attempts) : undefined;
                     if (!rounds) return false;
-                    const currentShell = yield* threadManagement.getThreadShell(threadId);
-                    if (
-                      !isLiveCallerShell(currentShell, scope.thread?.providerInstanceId) ||
-                      currentShell?.activeRunId !== shell.activeRunId
-                    )
-                      return false;
-                    const records = yield* team.provide(
-                      listTeamCompletionReceiptRecords(team.scope, { strict: true }),
-                    );
-                    for (const round of rounds) {
-                      const review = round.taskId && contexts.get(round.taskId);
-                      if (
-                        !review ||
-                        review.registrationState !== "bound" ||
-                        !review.childThreadId ||
-                        tasks.get(review.taskId)?.childThreadId !== review.childThreadId ||
-                        review.handoffTaskIds?.length !== 1
-                      )
-                        return false;
-                      const id = review.handoffTaskIds[0]!;
-                      const implementation = contexts.get(id);
-                      if (
-                        round === rounds[1] &&
-                        implementation?.fixForReviewTaskId !== rounds[0].taskId
-                      )
-                        return false;
-                      const record = records.find((entry) => entry.receipt.taskId === id);
-                      if (
-                        !record ||
-                        (yield* receiptFingerprint(
-                          scope,
-                          item,
-                          record,
-                          tasks.get(id),
-                          implementation,
-                        )) !== round.diffFingerprint
-                      )
-                        return false;
-                      yield* team.provide(verifyTeamCompletionReceiptPatch(team.scope, record));
-                    }
-                    return true;
-                  }).pipe(Effect.catchCause(() => Effect.succeed(false))),
+                    yield* readActiveLead(runId);
+                    const verified = yield* Effect.gen(function* () {
+                      const records = yield* team.provide(
+                        listTeamCompletionReceiptRecords(team.scope, { strict: true }),
+                      );
+                      for (const round of rounds) {
+                        const review = round.taskId && contexts.get(round.taskId);
+                        if (
+                          !review ||
+                          review.registrationState !== "bound" ||
+                          !review.childThreadId ||
+                          tasks.get(review.taskId)?.childThreadId !== review.childThreadId ||
+                          review.handoffTaskIds?.length !== 1
+                        )
+                          return false;
+                        const id = review.handoffTaskIds[0]!;
+                        const implementation = contexts.get(id);
+                        if (
+                          round === rounds[1] &&
+                          implementation?.fixForReviewTaskId !== rounds[0].taskId
+                        )
+                          return false;
+                        const record = records.find((entry) => entry.receipt.taskId === id);
+                        if (
+                          !record ||
+                          (yield* receiptFingerprint(
+                            scope,
+                            item,
+                            record,
+                            tasks.get(id),
+                            implementation,
+                          )) !== round.diffFingerprint
+                        )
+                          return false;
+                        yield* team.provide(verifyTeamCompletionReceiptPatch(team.scope, record));
+                      }
+                      return true;
+                    }).pipe(Effect.catchCause(() => Effect.succeed(false)));
+                    yield* readActiveLead(runId);
+                    return verified;
+                  }),
                 (item) => Effect.map(budget, (usage) => checklistCapSlotUsage(item, usage)),
+                Effect.gen(function* () {
+                  const providers =
+                    initialLead.shell.runtimeMode === "full-access" ? yield* loadProviders : [];
+                  const { shell, run } = yield* readActiveLead(runId);
+                  const provider = providers.find(
+                    (candidate) => candidate.instanceId === run.modelSelection.instanceId,
+                  );
+                  const ceiling = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
+                  return (
+                    provider !== undefined &&
+                    (ceiling === undefined || ceiling === "full-access") &&
+                    providerRuntimeMode(shell.runtimeMode, provider.supportedRuntimeModes) ===
+                      "full-access" &&
+                    shell.interactionMode === "default"
+                  );
+                }),
               ),
             );
           }),

@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import {
+  confirmChecklistCapContinuation,
   decideChecklistCapExtension,
   readTeamChecklist,
   requestChecklistCapExtension,
@@ -19,5 +20,6 @@ export const approveChecklistCap = Effect.fn("test.approveChecklistCap")(functio
     requestId: request.requestId,
     decision: "approve",
   });
+  yield* confirmChecklistCapContinuation(scope, request);
   return yield* readTeamChecklist(scope);
 });

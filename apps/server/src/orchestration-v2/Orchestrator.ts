@@ -137,6 +137,7 @@ import {
 } from "./CheckpointRestoreSafety.ts";
 import { CheckpointServiceV2 } from "./CheckpointService.ts";
 import {
+  CommandPolicyCapabilityUnsupportedError,
   CommandPolicyV2,
   followUpOwnerRun,
   goalCommandStopsActiveRun,
@@ -146,6 +147,13 @@ import {
   providerTurnCapabilities,
   resolveMessageDispatchIntent,
 } from "./CommandPolicy.ts";
+import {
+  hasChecklistCapContinuation,
+  isReservedChecklistCapCommandId,
+  isReservedChecklistCapMessageId,
+  legacyChecklistCapContinuation,
+  usesReservedChecklistCapIds,
+} from "./ChecklistCapContinuation.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import {
   ContextHandoffServiceV2,
@@ -365,6 +373,8 @@ export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDi
     commandId: CommandId,
     commandType: Schema.String,
     cause: Schema.optional(Schema.Defect()),
+    permanentRefusal: Schema.optional(Schema.Literal(true)),
+    checklistCapReceiptCollision: Schema.optional(Schema.Literal(true)),
     staleReason: Schema.optional(
       Schema.Literals([
         "run_mismatch",
@@ -480,12 +490,22 @@ export class OrchestratorProviderSelectionBusyError extends Schema.TaggedError<O
 }
 
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
+const isCommandPolicyRefusal = Schema.is(CommandPolicyCapabilityUnsupportedError);
 
-/** The ceiling refusal under however many dispatch errors wrapped it on the way out. */
-function runtimePolicyCeilingCause(error: unknown) {
+function unwrapDispatchError(error: unknown): unknown {
   let current = error;
-  while (isOrchestratorDispatchError(current)) current = current.cause;
-  return isRuntimePolicyAboveCeilingError(current) ? current : undefined;
+  while (isOrchestratorDispatchError(current) && current.permanentRefusal !== true)
+    current = current.cause;
+  return current;
+}
+
+function isPermanentDispatchRefusal(error: OrchestratorV2Error, underlyingCause: unknown) {
+  return (
+    error._tag === "OrchestratorSubagentThreadReadOnlyError" ||
+    error._tag === "OrchestratorCommandRejectedError" ||
+    isCommandPolicyRefusal(underlyingCause) ||
+    (isOrchestratorDispatchError(underlyingCause) && underlyingCause.permanentRefusal === true)
+  );
 }
 
 export class OrchestratorRuntimeModeAboveCeilingError extends Schema.TaggedError<OrchestratorRuntimeModeAboveCeilingError>()(
@@ -1950,6 +1970,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
+          permanentRefusal: true,
           cause:
             "Antigravity accepts /goal followed by an objective. Interrupt the running turn, then ask Antigravity to stop the current goal.",
         });
@@ -1959,6 +1980,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
+        permanentRefusal: true,
         cause: "Claude goals cannot be paused or resumed. Send /goal clear to remove the goal.",
       });
     },
@@ -6622,6 +6644,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
+        permanentRefusal: true,
         cause:
           message.text.trim().toLowerCase() === "/compact"
             ? "Context compaction must run as a separate turn. Queue it or wait for the active turn to finish."
@@ -6632,6 +6655,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
+        permanentRefusal: true,
         cause:
           "Goal commands must run as a separate turn. Queue it or wait for the active turn to finish.",
       });
@@ -7653,6 +7677,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
+          permanentRefusal: true,
           cause: "This thread can no longer be resumed from that run.",
         });
       }
@@ -8043,6 +8068,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
+        permanentRefusal: true,
         cause: "Notifications must be server- or provider-created queued messages.",
       });
     }
@@ -8057,6 +8083,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
+          permanentRefusal: true,
           cause: "Delegated completion delivery must be a server-created queued message.",
         });
       }
@@ -8076,6 +8103,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
+          permanentRefusal: true,
           cause: "Delegated completion delivery is no longer dispatchable.",
         });
       }
@@ -8220,6 +8248,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
+        permanentRefusal: true,
         cause: `Proposed plan ${command.sourcePlanRef.planId} does not exist on thread ${command.sourcePlanRef.threadId}.`,
       });
     }
@@ -8230,6 +8259,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
+        permanentRefusal: true,
         cause: `Proposed plan ${command.sourcePlanRef?.planId} belongs to a different project.`,
       });
     }
@@ -8237,6 +8267,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
+        permanentRefusal: true,
         cause: `Proposed plan ${sourcePlan.id} is not active.`,
       });
     }
@@ -12813,6 +12844,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: "Automatic completion deliveries cannot be promoted to Steer.",
+      });
+    }
+    if (
+      queuedMessage.createdBy === "agent" &&
+      queuedMessage.creationSource === "server" &&
+      isReservedChecklistCapMessageId(queuedMessage.id)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Checklist cap continuations cannot be promoted to Steer.",
       });
     }
 
@@ -17672,6 +17714,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   });
 
+  const checklistCapReceiptCollision = (command: OrchestrationV2ServerCommand) =>
+    new OrchestratorDispatchError({
+      commandId: command.commandId,
+      commandType: command.type,
+      cause: "An unrelated receipt already uses the checklist cap continuation ID.",
+      checklistCapReceiptCollision: true,
+    });
+
   /** `sideChatIds` are the live side chats a delete, archive, or unarchive cascades to, read under their locks. */
   const dispatchWithReceiptEffect = Effect.fn("orchestrationV2.dispatch.withReceipt")(function* (
     command: OrchestrationV2ServerCommand,
@@ -17684,6 +17734,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       "orchestration_v2.thread_id": commandThreadId(command),
     });
 
+    const trustedContinuation =
+      command.type === "message.dispatch" &&
+      command.requireActiveThread === true &&
+      command.createdBy === "agent" &&
+      command.creationSource === "server";
+    if (!trustedContinuation && usesReservedChecklistCapIds(command)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Checklist cap continuation IDs are reserved for server use.",
+      });
+    }
+
     const existingReceipt = yield* commandReceipts.getByCommandId(command.commandId).pipe(
       Effect.mapError(
         (cause) =>
@@ -17695,8 +17758,69 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
-    if (Option.isSome(existingReceipt)) {
+    const capContinuation =
+      trustedContinuation && isReservedChecklistCapCommandId(command.commandId);
+    if (!capContinuation && Option.isSome(existingReceipt)) {
       return yield* replayCommandReceipt(command, existingReceipt.value);
+    }
+
+    // The target may become active again, so refuse before recording a rejected receipt.
+    if (trustedContinuation) {
+      const shell = yield* projectionStore
+        .getThreadShell(command.threadId)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+          ),
+        );
+      if (shell === null || shell.archivedAt !== null || shell.deletedAt !== null) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Thread ${command.threadId} is not active.`,
+        });
+      }
+
+      const existing = Option.isSome(existingReceipt) ? existingReceipt.value : undefined;
+      if (existing?.threadId === command.threadId && existing.status === "accepted") {
+        const replay = yield* replayCommandReceipt(command, existing);
+        if (hasChecklistCapContinuation(replay.storedEvents, command)) return replay;
+      }
+
+      const legacy = legacyChecklistCapContinuation(command);
+      if (legacy !== undefined) {
+        const receipt = yield* commandReceipts
+          .getByCommandId(legacy.commandId)
+          .pipe(mapDispatchError(command));
+        if (
+          Option.isSome(receipt) &&
+          receipt.value.threadId === legacy.threadId &&
+          receipt.value.status === "accepted"
+        ) {
+          const replay = yield* replayCommandReceipt({ ...command, ...legacy }, receipt.value);
+          // A pre-reservation receipt may belong to an unrelated public command.
+          if (hasChecklistCapContinuation(replay.storedEvents, legacy)) return replay;
+        }
+      }
+      if (existing !== undefined) {
+        if (
+          existing.status === "rejected" &&
+          existing.threadId === command.threadId &&
+          existing.commandType === command.type
+        ) {
+          // A rejected receipt has no events to establish that it belongs to another command.
+          return yield* replayCommandReceipt(command, existing);
+        }
+        return yield* checklistCapReceiptCollision(command);
+      }
+      if (capContinuation) {
+        const projectReceipt = yield* commandReceipts
+          .getProjectByCommandId(command.commandId)
+          .pipe(mapDispatchError(command));
+        if (Option.isSome(projectReceipt)) {
+          return yield* checklistCapReceiptCollision(command);
+        }
+      }
     }
 
     // Recheck under the lock; the user may have raised modes since sender preflight.
@@ -17753,11 +17877,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             commandId: command.commandId,
             commandType: command.type,
             cause: "Command produced no domain events.",
+            permanentRefusal: true,
           }),
       ),
       Effect.catch((cause) =>
         Effect.gen(function* () {
-          // Refusals depend on modes the user can change; a recorded rejection would block the retry.
+          // A rejected receipt would make a temporary refusal permanent for this command ID.
           if (
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
@@ -17765,10 +17890,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ) {
             return yield* cause;
           }
+          const underlyingCause = unwrapDispatchError(cause);
           // Resolving a turn's policy refuses the same way, from inside the decision.
-          const ceiling = runtimePolicyCeilingCause(cause);
-          if (ceiling !== undefined) {
-            const { threadId, runtimeMode, maxRuntimeMode, organization } = ceiling;
+          if (isRuntimePolicyAboveCeilingError(underlyingCause)) {
+            const { threadId, runtimeMode, maxRuntimeMode, organization } = underlyingCause;
             return yield* new OrchestratorRuntimeModeAboveCeilingError({
               commandId: command.commandId,
               threadId,
@@ -17777,6 +17902,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               maxRuntimeMode,
               organization,
             });
+          }
+          // An approved continuation retries with the same command ID after preparation recovers.
+          if (trustedContinuation && !isPermanentDispatchRefusal(cause, underlyingCause)) {
+            return yield* cause;
           }
           const rejectedAt = yield* DateTime.now;
           const receipt = yield* eventSink
@@ -17936,6 +18065,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )
         : yield* commit;
 
+    if (
+      capContinuation &&
+      !committed.committed &&
+      (committed.receipt.threadId !== command.threadId ||
+        committed.receipt.commandType !== command.type ||
+        (committed.receipt.status === "accepted" &&
+          !hasChecklistCapContinuation(committed.storedEvents, command)))
+    ) {
+      return yield* checklistCapReceiptCollision(command);
+    }
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,

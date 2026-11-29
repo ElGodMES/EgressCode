@@ -1368,6 +1368,21 @@ export const OrchestrationV2ProviderTurn = Schema.Struct({
 });
 export type OrchestrationV2ProviderTurn = typeof OrchestrationV2ProviderTurn.Type;
 
+export const OrchestrationV2ThreadUsage = Schema.Struct({
+  turnCount: NonNegativeInt,
+  countedTurns: NonNegativeInt,
+  timedTurns: NonNegativeInt,
+  inputTokens: Schema.NullOr(NonNegativeInt),
+  outputTokens: Schema.NullOr(NonNegativeInt),
+  durationMs: Schema.NullOr(NonNegativeInt),
+  cachedInputTokens: NonNegativeInt,
+  reasoningTokens: NonNegativeInt,
+  otherTokens: NonNegativeInt,
+  costAmount: Schema.NullOr(Schema.Number.check(Schema.isFinite())),
+  costCurrency: Schema.NullOr(TrimmedNonEmptyString),
+});
+export type OrchestrationV2ThreadUsage = typeof OrchestrationV2ThreadUsage.Type;
+
 /** Codex goals can span multiple native turns within one attempt. */
 export function latestProviderTurnForAttempt<
   Turn extends Pick<OrchestrationV2ProviderTurn, "runAttemptId" | "ordinal">,
@@ -4010,7 +4025,13 @@ export const OrchestrationV2InternalCommand = Schema.Union([
 ]);
 export type OrchestrationV2InternalCommand = typeof OrchestrationV2InternalCommand.Type;
 
-export type OrchestrationV2ServerCommand = OrchestrationV2Command | OrchestrationV2InternalCommand;
+export type OrchestrationV2ServerCommand =
+  | Exclude<OrchestrationV2Command, { readonly type: "message.dispatch" }>
+  | (Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> & {
+      /** Server continuations admit only to active threads and can retry preparation. */
+      readonly requireActiveThread?: true;
+    })
+  | OrchestrationV2InternalCommand;
 
 export const ORCHESTRATION_V2_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",
@@ -4037,6 +4058,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   launchThread: "orchestration.launchThread",
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
+  subscribeThreadUsageChanges: "orchestration.subscribeThreadUsageChanges",
   subscribeCommandOutput: "orchestration.subscribeCommandOutput",
   subscribePromptSuggestion: "orchestration.subscribePromptSuggestion",
 } as const;
@@ -4226,6 +4248,7 @@ export const ChecklistCapRequest = Schema.Struct({
   grant: OrchestrationV2ChecklistCapExtension,
   allowance: Schema.optionalKey(ChecklistCapAllowance),
   status: Schema.Literals(["pending", "approved", "declined", "self_granted", "stale"]),
+  continuationPending: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ChecklistCapRequest = typeof ChecklistCapRequest.Type;
 
@@ -5000,6 +5023,10 @@ export const OrchestrationV2RpcSchemas = {
   subscribeShell: {
     input: OrchestrationV2SubscribeShellInput,
     output: OrchestrationV2ShellStreamItem,
+  },
+  subscribeThreadUsageChanges: {
+    input: OrchestrationV2GetThreadProjectionInput,
+    output: Schema.Struct({ sequence: NonNegativeInt }),
   },
   subscribeThread: {
     input: OrchestrationV2SubscribeThreadInput,

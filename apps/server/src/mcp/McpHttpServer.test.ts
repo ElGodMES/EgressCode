@@ -93,6 +93,7 @@ import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
+import { ReviewToolkit } from "./toolkits/review/tools.ts";
 import * as ScratchpadHandlers from "./toolkits/scratchpad/handlers.ts";
 import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
 import { teamScratchpadScope } from "../teamScratchpadStore.ts";
@@ -2259,6 +2260,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           failure: OrchestratorMcpFailure,
           failureMode: "return",
         });
+      const verifyDiffDescription = ReviewToolkit.tools.ec_verify_diff.description;
       const OptionalToolkit = Toolkit.make(
         tool("ec_lesson_read"),
         tool("ec_lesson_search"),
@@ -2269,7 +2271,11 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         tool("ec_ws_search"),
         tool("ec_ws_symbols"),
         tool("ec_diff", "Shows workspace git diff."),
-        tool("ec_verify_diff", "Verifies diff review coverage."),
+        tool("ec_verify_diff", verifyDiffDescription),
+        tool("ec_candidate_evidence").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenFromOutsideClients,
+        ),
         tool("ec_verify", "Runs scoped workspace verification."),
         tool("ec_thread_read"),
         tool("ec_thread_search", "Searches threads."),
@@ -2295,6 +2301,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
               ec_ws_symbols: reads,
               ec_diff: reads,
               ec_verify_diff: reads,
+              ec_candidate_evidence: reads,
               ec_verify: reads,
               ec_thread_read: reads,
               ec_thread_search: reads,
@@ -2397,6 +2404,8 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "ec_lesson_search",
         "ec_scratchpad",
         "ec_verify",
+        "ec_verify_diff",
+        "ec_candidate_evidence",
       ].sort();
       const directDeferred = [...orchestratorCore, "tool_search"].sort();
       const plannerCore = [
@@ -2413,8 +2422,12 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "ec_diff",
         "ec_verify",
         "ec_verify_diff",
+        "ec_candidate_evidence",
       ].sort();
-      const reviewerDeferred = [...reviewerCore, "tool_search"].sort();
+      const reviewerDeferred = [
+        ...reviewerCore.filter((name) => name !== "ec_candidate_evidence"),
+        "tool_search",
+      ].sort();
       const coderCore = [
         ...inspectorTools,
         "ec_build_hint",
@@ -2422,7 +2435,10 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "ec_verify",
         "ec_verify_diff",
       ].sort();
-      const coderDeferred = [...coderCore, "tool_search"].sort();
+      const coderDeferred = [
+        ...coderCore.filter((name) => name !== "ec_ws_recent"),
+        "tool_search",
+      ].sort();
       const fullEager = [
         ...inspectorTools,
         "component_workbench",
@@ -2436,8 +2452,8 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "preview_open",
         "schedule_task",
       ].sort();
+      expect(yield* other.listed, "fresh eager lead without tool_search").toEqual(orchestratorCore);
       expect(yield* deferring.listed).toEqual(directDeferred);
-      expect(yield* other.listed).toEqual(orchestratorCore);
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).structuredContent).toEqual({});
 
@@ -2559,9 +2575,13 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         expect((yield* coder.call("ec_thread_search", {})).structuredContent).toEqual({});
         expect((yield* coder.call("schedule_task", {})).structuredContent).toEqual({});
         if (deferred) {
-          yield* coder.call("tool_search", { query: "browser workbench" });
+          const verification = yield* coder.call("tool_search", { query: "typecheck" });
+          expect(verification.structuredContent).toEqual({
+            tools: [{ name: "ec_verify_diff", description: verifyDiffDescription }],
+          });
+          yield* coder.call("tool_search", { query: "browser workbench recent" });
           expect(yield* coder.listed).toEqual(
-            [...coderDeferred, "component_workbench", "preview_open"].sort(),
+            [...coderDeferred, "component_workbench", "ec_ws_recent", "preview_open"].sort(),
           );
         }
         const outside = yield* session("outsideToken", deferred);

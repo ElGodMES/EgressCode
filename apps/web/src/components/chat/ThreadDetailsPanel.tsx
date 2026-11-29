@@ -372,7 +372,9 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 <ThreadDetailsContext usage={props.usage.contextWindow} />
               ) : null}
 
-              {visible.usage ? <ThreadDetailsTokenUsage turns={props.usage.providerTurns} /> : null}
+              {props.isServerThread && !props.draftId ? (
+                <ThreadDetailsTokenUsage threadRef={activeThreadRef} />
+              ) : null}
               {visible.usage && !props.draftId ? (
                 <ThreadDetailsTeamUsage
                   environmentId={props.environmentId}

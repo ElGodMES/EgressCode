@@ -4,6 +4,7 @@ import {
   type OrchestrationProjectShell,
 } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
@@ -21,7 +22,7 @@ import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ConversationExportService from "./ConversationExportService.ts";
-import { isThreadNotFound } from "./ProjectionStore.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import {
   buildBoundedThreadProjection,
   decodeThreadHistoryCursor,
@@ -57,6 +58,7 @@ export const layer = HttpApiBuilder.group(
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+    const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
       (projects: ReadonlyArray<OrchestrationProjectShell>) =>
@@ -127,7 +129,7 @@ export const layer = HttpApiBuilder.group(
         })),
         Effect.catch(
           Effect.fnUntraced(function* (error) {
-            if (isThreadNotFound(error)) {
+            if (ProjectionStore.isThreadNotFound(error)) {
               return yield* failEnvironmentNotFound("thread_not_found");
             }
             return yield* failEnvironmentInternal(failureReason, error);
@@ -165,7 +167,7 @@ export const layer = HttpApiBuilder.group(
             })),
             Effect.catch(
               Effect.fnUntraced(function* (error) {
-                if (isThreadNotFound(error)) {
+                if (ProjectionStore.isThreadNotFound(error)) {
                   return yield* failEnvironmentNotFound("thread_not_found");
                 }
                 return yield* failEnvironmentInternal("orchestration_thread_history_failed", error);
@@ -205,6 +207,24 @@ export const layer = HttpApiBuilder.group(
         }),
       )
       .handle(
+        "threadUsage",
+        Effect.fn("environment.orchestration.threadUsage")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.name);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          return yield* projectionStore.getThreadUsage(args.params.threadId).pipe(
+            traceLocalHandlerWork,
+            Effect.catch(
+              Effect.fnUntraced(function* (cause) {
+                if (ProjectionStore.isThreadNotFound(cause)) {
+                  return yield* failEnvironmentNotFound("thread_not_found");
+                }
+                return yield* failEnvironmentInternal("orchestration_thread_usage_failed", cause);
+              }),
+            ),
+          );
+        }),
+      )
+      .handle(
         "threadTranscript",
         Effect.fn("environment.orchestration.threadTranscript")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
@@ -217,7 +237,7 @@ export const layer = HttpApiBuilder.group(
                 if (isThreadTranscriptTooLargeError(error)) {
                   return yield* failEnvironmentInvalidRequest("thread_transcript_too_large");
                 }
-                if (isThreadNotFound(error)) {
+                if (ProjectionStore.isThreadNotFound(error)) {
                   return yield* failEnvironmentNotFound("thread_not_found");
                 }
                 return yield* failEnvironmentInternal(
@@ -241,7 +261,7 @@ export const layer = HttpApiBuilder.group(
                 if (error._tag === "ThreadExportTooLargeError") {
                   return yield* failEnvironmentInvalidRequest("thread_export_too_large");
                 }
-                if (isThreadNotFound(error)) {
+                if (ProjectionStore.isThreadNotFound(error)) {
                   return yield* failEnvironmentNotFound("thread_not_found");
                 }
                 return yield* failEnvironmentInternal(
@@ -310,7 +330,7 @@ export const layer = HttpApiBuilder.group(
               traceLocalHandlerWork,
               Effect.catch(
                 Effect.fnUntraced(function* (cause) {
-                  if (isThreadNotFound(cause))
+                  if (ProjectionStore.isThreadNotFound(cause))
                     return yield* failEnvironmentNotFound("thread_not_found");
                   return yield* failEnvironmentInternal(
                     "orchestration_thread_history_failed",
@@ -322,4 +342,4 @@ export const layer = HttpApiBuilder.group(
         }),
       );
   }),
-);
+).pipe(Layer.provide(ProjectionStore.layer));

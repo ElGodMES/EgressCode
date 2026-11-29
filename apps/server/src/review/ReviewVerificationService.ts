@@ -16,8 +16,15 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import {
+  CANDIDATE_EVIDENCE_PAGE_BYTES,
   ReviewVerificationError,
   TrimmedNonEmptyString,
+  type CandidateEvidenceInput,
+  type CandidateEvidencePage,
+  type CandidateReceipt,
+  type CandidateSelector,
+  type FullGitCommitOid,
+  type Sha256Digest,
   type ReviewCancelVerifyDiffInput,
   type ReviewCancelVerifyDiffResult,
   type ReviewDiagnosticItem,
@@ -634,7 +641,51 @@ interface LinkedChecklistItemSnapshot {
   readonly verifyCmd?: string;
 }
 
+export interface CandidateBinding {
+  readonly teamScope: TeamScratchpadScope;
+  readonly checklistItemId: CandidateEvidenceInput["checklistItemId"];
+  readonly callerThreadId: ThreadId;
+  readonly authority: "select-and-replay" | "replay";
+  readonly root: string;
+  readonly sourceDirectoryId: string;
+  readonly baseCommit: FullGitCommitOid;
+  readonly command: string;
+  readonly policyHash: Sha256Digest;
+}
+
+export class CandidateVerificationBackend extends Context.Service<
+  CandidateVerificationBackend,
+  {
+    readonly verify: (
+      binding: CandidateBinding,
+      selector: CandidateSelector,
+      runId: ReviewVerifyDiffInput["runId"],
+    ) => Effect.Effect<
+      ReviewVerifyDiffResult & { readonly candidateReceipt: CandidateReceipt },
+      ReviewVerificationError
+    >;
+    readonly readReceipt: (
+      binding: CandidateBinding,
+      receiptId: Sha256Digest,
+    ) => Effect.Effect<
+      | {
+          readonly teamThreadId: ThreadId;
+          // Load the original policy hash from the receipt record, not the requested binding.
+          readonly policyHash: Sha256Digest;
+          readonly receipt: CandidateReceipt;
+        }
+      | undefined,
+      ReviewVerificationError
+    >;
+    readonly readArtifactPage: (
+      binding: CandidateBinding,
+      input: CandidateEvidenceInput,
+    ) => Effect.Effect<CandidateEvidencePage, ReviewVerificationError>;
+  }
+>()("ec/review/ReviewVerificationService/CandidateVerificationBackend") {}
+
 export interface VerificationProtocolOptions {
+  readonly candidateBinding?: CandidateBinding;
   readonly teamThreadId?: ThreadId;
   readonly teamScope?: TeamScratchpadScope;
   readonly checklistItemId?: string;
@@ -643,6 +694,115 @@ export interface VerificationProtocolOptions {
   readonly isolation?: "worktree" | "shared";
   readonly checklistItem?: LinkedChecklistItemSnapshot;
 }
+
+const candidateDenied = () =>
+  new ReviewVerificationError({
+    operation: "CandidateVerification.denied",
+    detail: "The caller is not authorized for this candidate, checklist item, or artifact.",
+  });
+
+const candidateBackend = Effect.fn("CandidateVerification.requireBackend")(function* () {
+  const backend = yield* Effect.serviceOption(CandidateVerificationBackend);
+  if (Option.isNone(backend)) {
+    return yield* new ReviewVerificationError({
+      operation: "CandidateVerification.unavailable",
+      detail: "Immutable candidate verification is unavailable. Live verification was not run.",
+    });
+  }
+  return backend.value;
+});
+
+const readBoundCandidateReceipt = Effect.fn("CandidateVerification.readBoundReceipt")(function* (
+  backend: CandidateVerificationBackend["Service"],
+  binding: CandidateBinding,
+  receiptId: Sha256Digest,
+) {
+  const record = yield* backend.readReceipt(binding, receiptId);
+  if (
+    record === undefined ||
+    record.teamThreadId !== binding.teamScope.teamThreadId ||
+    record.policyHash !== binding.policyHash ||
+    record.receipt.id !== receiptId ||
+    record.receipt.checklistItemId !== binding.checklistItemId ||
+    record.receipt.baseCommit !== binding.baseCommit
+  ) {
+    return yield* candidateDenied();
+  }
+  return record.receipt;
+});
+
+export const verifyCandidateDiff = Effect.fn("CandidateVerification.verifyDiff")(function* (
+  input: ReviewVerifyDiffInput,
+  binding?: CandidateBinding,
+) {
+  const selector = input.candidate;
+  if (
+    binding === undefined ||
+    selector === undefined ||
+    input.threadId !== binding.callerThreadId ||
+    input.checklistItemId !== binding.checklistItemId ||
+    input.cwd !== binding.root ||
+    input.baseRef !== undefined ||
+    input.verifyCmd !== undefined ||
+    input.paths !== undefined ||
+    input.scopedOnly !== undefined ||
+    ("commit" in selector && binding.authority !== "select-and-replay")
+  ) {
+    return yield* candidateDenied();
+  }
+  const backend = yield* candidateBackend();
+  const previous =
+    selector.receiptId === undefined
+      ? undefined
+      : yield* readBoundCandidateReceipt(backend, binding, selector.receiptId);
+  const result = yield* backend.verify(binding, selector, input.runId);
+  const receipt = result.candidateReceipt;
+  if (
+    receipt === undefined ||
+    receipt.checklistItemId !== binding.checklistItemId ||
+    receipt.baseCommit !== binding.baseCommit ||
+    receipt.commit !== (previous?.commit ?? selector.commit) ||
+    receipt.profileDigest !== (previous?.profileDigest ?? selector.profileDigest) ||
+    (previous !== undefined &&
+      (receipt.inputId !== previous.inputId || receipt.tree !== previous.tree))
+  ) {
+    return yield* new ReviewVerificationError({
+      operation: "CandidateVerification.verifyDiff",
+      detail: "The verification result did not attest to the selected immutable input.",
+    });
+  }
+  return result;
+});
+
+export const readCandidateEvidence = Effect.fn("CandidateVerification.readEvidence")(function* (
+  input: CandidateEvidenceInput,
+  binding: CandidateBinding,
+) {
+  if (input.checklistItemId !== binding.checklistItemId) return yield* candidateDenied();
+  const backend = yield* candidateBackend();
+  const receipt = yield* readBoundCandidateReceipt(backend, binding, input.receiptId);
+  if (
+    !Object.values(receipt.checks).some((artifacts) =>
+      Object.values(artifacts).includes(input.artifactDigest),
+    )
+  ) {
+    return yield* candidateDenied();
+  }
+  const page = yield* backend.readArtifactPage(binding, input);
+  const byteLength = Buffer.byteLength(page.bytesBase64, "base64");
+  if (
+    page.sha256 !== input.artifactDigest ||
+    byteLength > CANDIDATE_EVIDENCE_PAGE_BYTES ||
+    (page.nextOffset !== null &&
+      (byteLength === 0 || page.nextOffset !== (input.offset ?? 0) + byteLength))
+  ) {
+    return yield* new ReviewVerificationError({
+      operation: "CandidateVerification.readEvidence",
+      detail: "The evidence backend returned an invalid artifact page.",
+    });
+  }
+  return page;
+});
 
 interface ActiveVerificationRun {
   readonly fiber: Fiber.Fiber<ReviewVerifyDiffResult, ReviewVerificationError>;
@@ -1756,6 +1916,10 @@ export const make = Effect.gen(function* () {
   const verifyDiff: ReviewVerificationService["Service"]["verifyDiff"] = Effect.fn(
     "ReviewVerificationService.verifyDiff",
   )(function* (input, options) {
+    if (input.candidate !== undefined) {
+      return yield* verifyCandidateDiff(input, options?.candidateBinding);
+    }
+
     const candidateCwd = yield* assertWorkspaceBoundCwd(input.cwd);
 
     let normalizedPaths: ReadonlyArray<typeof TrimmedNonEmptyString.Type> | undefined;
